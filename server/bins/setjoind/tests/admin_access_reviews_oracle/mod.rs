@@ -1,39 +1,14 @@
-//! F01 slice `access-reviews` frozen-Go oracle: HTTP wire, committed rows and audit.
-//! Record mode runs the covered Go binary behind the front door; replay mode
-//! serves the same requests from Rust with no Go upstream.
+//! Scoped admin reviews from the HTTP request through commit.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::admin_access_reviews::AdminAccessReviewsRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::AppPool;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-struct Probe {
-    inner: AdminAccessReviewsRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -66,7 +41,6 @@ fn route(action: &str) -> (&'static str, &'static str) {
     }
 }
 
-// Fixed ids keep the goldens free of run-specific numbers.
 const C1: i64 = 940001; // open, global
 const C2: i64 = 940002; // closed, scoped to the target's domain
 const C3: i64 = 940003; // open, global, revoke decisions
@@ -74,80 +48,6 @@ const C4: i64 = 940004; // open, scoped to the other domain
 const C5: i64 = 940005; // open, one item whose user is gone
 const C6: i64 = 940006; // open, no items
 const ORPHAN: i64 = 999999991;
-
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Run-specific identities, by the kind of thing the key names.
-struct Names<'a> {
-    users: &'a [(i64, &'a str)],
-    domains: &'a [(i64, &'a str)],
-    roles: &'a [(i64, &'a str)],
-    assignments: &'a [(i64, &'a str)],
-    new_campaign: Option<i64>,
-}
-impl Names<'_> {
-    fn find(list: &[(i64, &str)], n: i64) -> Option<Value> {
-        list.iter().find(|(i, _)| *i == n).map(|(_, s)| json!(s))
-    }
-}
-
-/// Mask run-specific identities by the key that names them.
-fn mask(v: &mut Value, n: &Names) {
-    match v {
-        Value::Object(map) => {
-            let target = map
-                .get("target_type")
-                .and_then(|t| t.as_str())
-                .map(str::to_owned);
-            let assignment_row = map.contains_key("role_group_id") && map.contains_key("user_id");
-            for (k, x) in map.iter_mut() {
-                if let Some(num) = x.as_i64() {
-                    let replaced = match k.as_str() {
-                        "user_id" | "actor_id" | "granted_by" | "decided_by" | "created_by"
-                        | "closed_by" | "actor" => Names::find(n.users, num),
-                        "role_group_id" => Names::find(n.roles, num),
-                        "domain_id" | "domain_override" | "domain_scope" | "scope" => {
-                            Names::find(n.domains, num)
-                        }
-                        "assignment_id" => Names::find(n.assignments, num),
-                        "id" if assignment_row => Names::find(n.assignments, num),
-                        "target_id" if target.as_deref() == Some("admin_role_assignment") => {
-                            Names::find(n.assignments, num)
-                        }
-                        "target_id" | "campaign_id" | "id" if n.new_campaign == Some(num) => {
-                            Some(json!("<new-campaign>"))
-                        }
-                        _ => None,
-                    };
-                    if let Some(r) = replaced {
-                        *x = r;
-                    }
-                } else {
-                    mask(x, n);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, n)),
-        Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-01") {
-                *s = "<timestamp>".into();
-            }
-        }
-        _ => {}
-    }
-}
-fn masked(mut v: Value, n: &Names, names: &dyn Fn(&str) -> String) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&names(&v.to_string()))?;
-    mask(&mut v, n);
-    Ok(v)
-}
 
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[])
@@ -158,14 +58,12 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 }
 async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     Ok(json!({
-        "campaigns": rows(c, "SELECT jsonb_build_object('id',CASE WHEN id BETWEEN 940001 AND 940099 THEN id ELSE 0 END,'name',name,'status',status,'domain_scope',domain_scope,'created_by',created_by,'created_at',created_at::text,'closed_by',closed_by,'closed_at',closed_at::text)::text FROM access_review_campaigns ORDER BY (id BETWEEN 940001 AND 940099) DESC, id").await?,
-        "items": rows(c, "SELECT jsonb_build_object('campaign',CASE WHEN campaign_id BETWEEN 940001 AND 940099 THEN campaign_id ELSE 0 END,'id',CASE WHEN id BETWEEN 950001 AND 950099 THEN id ELSE 0 END,'user_id',user_id,'role_group_id',role_group_id,'domain_override',domain_override,'granted_by',granted_by,'granted_at',granted_at::text,'is_sso',is_sso,'eligible',eligible,'decision',decision,'decided_by',decided_by,'decided_at',decided_at::text,'applied_at',applied_at::text,'note',note,'live',assignment_id IS NOT NULL)::text FROM access_review_items i ORDER BY campaign_id IS NOT NULL AND campaign_id BETWEEN 940001 AND 940099 DESC, campaign_id, (SELECT email FROM users WHERE id=i.user_id) NULLS LAST, id").await?,
-        "assignments": rows(c, "SELECT jsonb_build_object('user_id',ra.user_id,'role_group_id',ra.role_group_id,'granted_by',ra.granted_by)::text FROM admin_role_assignments ra JOIN admin_role_groups rg ON rg.id=ra.role_group_id WHERE rg.name LIKE 'admin4-%' ORDER BY (SELECT email FROM users WHERE id=ra.user_id), rg.name").await?,
+
+    "campaigns":rows(c,"SELECT to_jsonb(c)::text FROM access_review_campaigns c ORDER BY id").await?,
+    "items":rows(c,"SELECT to_jsonb(i)::text FROM access_review_items i ORDER BY id").await?,
+    "assignments":rows(c,"SELECT to_jsonb(a)::text FROM admin_role_assignments a JOIN admin_role_groups g ON g.id=a.role_group_id WHERE g.name LIKE 'admin4-%' ORDER BY a.id").await?,
     }))
 }
-
-/// Every case owns the fixed-id campaigns, the audit window, the F01 receipts and
-/// the fault schemas: libtest threads must not interleave them.
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The adapter's default 1 s pool and 2 s statement waits turn into a Go forward
@@ -184,11 +82,158 @@ fn loaded_host_exec(dsn: &str) -> Result<AppPool, BoxError> {
     .map_err(|e| e.0)?)
 }
 
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
+fn refusal(action: &str, label: &str, path: &str, index: usize) -> Option<Value> {
+    let bad = |message| check::problem(400, path, message);
+    let problem = |status, code, detail| admin::reducer(status, path, code, detail);
+    Some(match (action, label) {
+        (_, "denied") => check::problem(403, "", "Forbidden"),
+        ("start", "invalid" | "empty" | "typed" | "folded") => bad("name required"),
+        (_, "invalid" | "bad-item") => bad("invalid id"),
+        ("get", "foreign" | "missing") => check::problem(404, path, "no such campaign"),
+        ("decide" | "bulk" | "close", "foreign") => problem(403, "BZ061", "campaign out of scope"),
+        (_, "foreign-item") => problem(403, "BZ061", "item out of scope"),
+        (_, "missing") => problem(404, "BZ060", "no such campaign"),
+        (_, "missing-item" | "wrong-campaign") => problem(404, "BZ060", "no such item"),
+        ("decide", "self") => problem(
+            403,
+            "BZ069",
+            "cannot review your own access (separation of duties)",
+        ),
+        ("decide", "sso-revoke") => problem(
+            409,
+            "BZ063",
+            "revoke won't persist — remove the IdP group mapping in Auth settings",
+        ),
+        ("decide", "bad-json" | "bad-decision" | "typed-note" | "folded") => {
+            bad("decision must be keep or revoke")
+        }
+        ("bulk", "empty" | "bad-decision" | "null-element" | "bad-json") => {
+            bad("itemIds + keep/revoke required")
+        }
+        ("decide" | "bulk" | "close", "closed") => problem(409, "BZ062", "campaign is closed"),
+        ("close", "repeat") if index == 1 => problem(409, "BZ062", "campaign is closed"),
+        _ => return None,
+    })
+}
+
+fn pg_text(at: &Value) -> Value {
+    if let Some(s) = at.as_str() {
+        json!(s.trim_end_matches(":00").replace('T', " "))
+    } else {
+        Value::Null
+    }
+}
+
+async fn listing(
+    c: &tokio_postgres::Client,
+    state: &Value,
+    campaign: Option<i64>,
+    scope: Option<i64>,
+    actor: i64,
+) -> Result<Value, BoxError> {
+    let mut results = vec![];
+    let mut records = vec![];
+    let mut campaigns = state["campaigns"]
+        .as_array()
+        .ok_or("campaigns")?
+        .iter()
+        .collect::<Vec<_>>();
+    campaigns.sort_by_key(|r| std::cmp::Reverse((r["status"] == "open", r["created_at"].as_str())));
+    let users = c
+        .query("SELECT id,email FROM users", &[])
+        .await?
+        .into_iter()
+        .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let names = c
+        .query("SELECT id,name FROM admin_role_groups", &[])
+        .await?
+        .into_iter()
+        .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let email = |key: &Value| {
+        key.as_i64()
+            .and_then(|id| users.get(&id))
+            .map(String::as_str)
+            .unwrap_or("")
+    };
+    for row in campaigns {
+        if campaign.is_some_and(|id| id != row["id"])
+            || scope.is_some_and(|id| id != row["domain_scope"])
+        {
+            continue;
+        }
+        let mut items = state["items"]
+            .as_array()
+            .ok_or("review items")?
+            .iter()
+            .filter(|i| i["campaign_id"] == row["id"])
+            .collect::<Vec<_>>();
+        let reviewed = items
+            .iter()
+            .filter(|i| i["decision"] != "undecided")
+            .count();
+        let mut summary = json!({"id":row["id"],"name":row["name"],"status":row["status"],
+           "reviewed":reviewed,"total":items.len(),"createdBy":email(&row["created_by"]),"createdAt":pg_text(&row["created_at"])});
+        if row["status"] == "closed" {
+            summary["closedBy"] = json!(email(&row["closed_by"]));
+            summary["closedAt"] = pg_text(&row["closed_at"]);
+        }
+        results.push(summary);
+        if campaign.is_none() {
+            continue;
+        }
+        items.sort_by_key(|i| {
+            (
+                i["decision"] != "undecided",
+                email(&i["user_id"]),
+                i["id"].as_i64(),
+            )
+        });
+        for item in items {
+            let mut it = json!({"id":item["id"],"userEmail":email(&item["user_id"]),"roleName":names.get(&item["role_group_id"].as_i64().ok_or("role")?).ok_or("missing role name")?,
+                "scope":item["domain_override"],"grantedAt":pg_text(&item["granted_at"]),"isSso":item["is_sso"],"isSelf":item["user_id"]==actor,
+                "decision":item["decision"],"appliedAt":pg_text(&item["applied_at"])});
+            if !item["granted_by"].is_null() {
+                it["grantedBy"] = json!(email(&item["granted_by"]));
+            }
+            records.push(it)
+        }
+    }
+    if campaign.is_some() {
+        Ok(json!({"campaign":results.pop().ok_or("missing campaign")?,"items":records}))
+    } else {
+        Ok(json!(results))
+    }
+}
+
+async fn decide(
+    expected: &mut Value,
+    after: &Value,
+    window: &admin::Window<'_>,
+    actor: i64,
+    item: i64,
+    input: &Value,
+    bulk: bool,
+) -> Result<(), BoxError> {
+    let row = check::row_mut(&mut expected["items"], "id", &json!(item))?;
+    let changed = after["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .find(|r| r["id"] == item)
+        .ok_or("lost item")?;
+    row["decision"] = input["decision"].clone();
+    row["decided_by"] = json!(actor);
+    row["decided_at"] = window.timestamp(&changed["decided_at"]).await?;
+    if !bulk {
+        row["note"] = input["note"].clone();
+    }
+    Ok(())
+}
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let Some(mut db) = Db::for_case("admin4-http") else {
+    let Some(db) = Db::for_case("admin4-http") else {
         return Ok(());
     };
     let owner = db.connect().await?;
@@ -203,32 +248,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
     let b = fixture::account(&owner, "admin4-other").await?;
     let t = fixture::account(&owner, "admin4-target").await?;
     let s = fixture::account(&owner, "admin4-sso").await?;
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-        (domain_of(t.domain).await?, "host-t.test"),
-        (domain_of(s.domain).await?, "host-s.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        // Role names carry the admin's user id.
-        out = out.replace(&format!("admin4-reviewed-{}", a.user), "admin4-reviewed");
-        out.replace(&format!("admin4-{}", a.user), "admin4-admin-role")
-    };
     // Grant shapes: global admin, scoped to the other domain, or no permission.
     let scoped = matches!(label, "foreign" | "foreign-item" | "scoped" | "scoped-skip");
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
@@ -489,60 +508,12 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    // Faults run real mutated database objects against the unchanged expectation.
-    let schema = format!("gofree_admin4_fault_{}", a.user);
-    let mut private = false;
-    let mut trigger = None;
-    match fault {
-        Some("no-audit") => {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.user_id={} THEN RETURN NULL; END IF; RETURN NEW; END $fault$;CREATE TRIGGER {schema} BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION {schema}.fault();", a.user)).await?;
-            trigger = Some("admin_audit_log");
-        }
-        Some("reach-bypass") => {
-            // A private admin_can_reach that always answers yes (neutralizes the reach rule).
-            owner.batch_execute(&format!("CREATE SCHEMA {schema};GRANT USAGE ON SCHEMA {schema} TO PUBLIC;CREATE FUNCTION {schema}.admin_can_reach(bigint,bigint) RETURNS boolean LANGUAGE sql AS 'SELECT true';GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO PUBLIC;")).await?;
-            private = true;
-        }
-        _ => {}
-    }
-    let mut worker_dsn = db.worker_dsn().to_owned();
-    if private {
-        let extend = |dsn: &str| {
-            format!(
-                "{dsn}{}options=-csearch_path%3D{schema}%2Cpublic",
-                if dsn.contains('?') { "&" } else { "?" }
-            )
-        };
-        db.app = Some(extend(db.app.as_deref().unwrap_or(&db.dsn)));
-        worker_dsn = extend(&worker_dsn);
-    }
-    let users: Vec<(i64, &str)> = vec![
-        (t.user, "<target>"),
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-        (s.user, "<sso>"),
-        (ORPHAN, "<orphan>"),
-    ];
-    let domains: Vec<(i64, &str)> = vec![
-        (a.domain, "<admin-domain>"),
-        (b.domain, "<other-domain>"),
-        (t.domain, "<target-domain>"),
-        (s.domain, "<sso-domain>"),
-    ];
-    let roles: Vec<(i64, &str)> = vec![(role, "<admin-role>"), (reviewed_role, "<reviewed-role>")];
-    let assignments: Vec<(i64, &str)> = vec![
-        (aa, "<admin-assignment>"),
-        (at, "<target-assignment>"),
-        (asso, "<sso-assignment>"),
-    ];
+
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin4-http").await?;
-        let recording = go.is_some();
         let exec = loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?
             .with_audit_keys("22".repeat(32), String::new());
         let worker = setjoin_pg::WorkerPool::from_dsn_with(
-            &worker_dsn,
+            db.worker_dsn(),
             4,
             setjoin_pg::Timeouts {
                 pool_wait: std::time::Duration::from_secs(30),
@@ -552,9 +523,11 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: AdminAccessReviewsRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
+        let adapter = AdminAccessReviewsRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            exec,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
 
         let gateway = Gateway::new(
@@ -591,189 +564,251 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
             "foreign-item" => "950010".to_string(),
             _ => "950001".to_string(),
         };
-        let path = pattern.replace("{id}", &campaign_part).replace("{itemId}", &item_part);
-        let (mut body, mut recorded_body) = (String::new(), String::new());
-        let mut both = |sent: String, recorded: String| {
-            body = sent;
-            recorded_body = recorded;
+        let path = pattern
+            .replace("{id}", &campaign_part)
+            .replace("{itemId}", &item_part);
+
+        let same = |text: &str| text.to_string();
+        let body = match (action, label) {
+            ("start", l) => match l {
+                "invalid" => same("{\"name\":"),
+                "empty" => same("{\"name\":\"\"}"),
+                "typed" => same("{\"name\":7}"),
+                "folded" => same("{\"NAME\":\"admin4-folded <&>\",\"extra\":1} trailing"),
+                "repeat" => same("{\"name\":\"admin4-again\"}"),
+                _ => same("{\"name\":\"admin4-new\"}"),
+            },
+            ("decide", l) => match l {
+                "bad-json" => same("{\"decision\":"),
+                "bad-decision" => same("{\"decision\":\"maybe\"}"),
+                "typed-note" => same("{\"decision\":\"keep\",\"note\":5}"),
+                "folded" => same("{\"DECISION\":\"keep\",\"Note\":null} trailing"),
+                "keep" | "sso-keep" => same("{\"decision\":\"keep\"}"),
+                "success" => same("{\"decision\":\"revoke\",\"note\":\"stale <access> & more\"}"),
+                _ => same("{\"decision\":\"revoke\"}"),
+            },
+            ("bulk", l) => match l {
+                "invalid" | "bad-json" => same("{\"itemIds\":"),
+                "empty" => same("{\"itemIds\":[],\"decision\":\"keep\"}"),
+                "bad-decision" => same("{\"itemIds\":[950001],\"decision\":\"maybe\"}"),
+                "missing-items" => same("{\"itemIds\":[99999998,99999999],\"decision\":\"keep\"}"),
+                "null-element" => same("{\"itemIds\":[null,950001],\"decision\":\"keep\"}"),
+                "revoke" => same("{\"itemIds\":[950001,950002,950003],\"decision\":\"revoke\"}"),
+                "scoped-skip" => same("{\"itemIds\":[950010],\"decision\":\"revoke\"}"),
+                _ => same("{\"itemIds\":[950001,950002,950003],\"decision\":\"keep\"}"),
+            },
+            _ => String::new(),
         };
-        let same = |text: &str| (text.to_string(), text.to_string());
-        match (action, label) {
-            ("start", l) => {
-                let (sent, rec) = match l {
-                    "invalid" => same("{\"name\":"),
-                    "empty" => same("{\"name\":\"\"}"),
-                    "typed" => same("{\"name\":7}"),
-                    "folded" => same("{\"NAME\":\"admin4-folded <&>\",\"extra\":1} trailing"),
-                    "repeat" => same("{\"name\":\"admin4-again\"}"),
-                    _ => same("{\"name\":\"admin4-new\"}"),
-                };
-                both(sent, rec);
-            }
-            ("decide", l) => {
-                let (sent, rec) = match l {
-                    "bad-json" => same("{\"decision\":"),
-                    "bad-decision" => same("{\"decision\":\"maybe\"}"),
-                    "typed-note" => same("{\"decision\":\"keep\",\"note\":5}"),
-                    "folded" => same("{\"DECISION\":\"keep\",\"Note\":null} trailing"),
-                    "keep" | "sso-keep" => same("{\"decision\":\"keep\"}"),
-                    "success" => same("{\"decision\":\"revoke\",\"note\":\"stale <access> & more\"}"),
-                    _ => same("{\"decision\":\"revoke\"}"),
-                };
-                both(sent, rec);
-            }
-            ("bulk", l) => {
-                let (sent, rec) = match l {
-                    "invalid" | "bad-json" => same("{\"itemIds\":"),
-                    "empty" => same("{\"itemIds\":[],\"decision\":\"keep\"}"),
-                    "bad-decision" => same("{\"itemIds\":[950001],\"decision\":\"maybe\"}"),
-                    "missing-items" => same("{\"itemIds\":[99999998,99999999],\"decision\":\"keep\"}"),
-                    "null-element" => same("{\"itemIds\":[null,950001],\"decision\":\"keep\"}"),
-                    "revoke" => same("{\"itemIds\":[950001,950002,950003],\"decision\":\"revoke\"}"),
-                    "scoped-skip" => same("{\"itemIds\":[950010],\"decision\":\"revoke\"}"),
-                    _ => same("{\"itemIds\":[950001,950002,950003],\"decision\":\"keep\"}"),
-                };
-                both(sent, rec);
-            }
-            _ => {}
-        }
         let send = |body: String| {
             let uri = format!("/api{path}");
             let token = admin_token(a.user);
             async move {
-                let request = Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-admin4-oracle").header("authorization", format!("Bearer {token}"));
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {token}"));
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        if label == "repeat" {
-            let first = send(body.clone()).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && !matches!(status, 200 | 201 | 204) {
-                return Err(format!("initial {action}: {status} {data:?}").into());
+
+        let campaign = campaign_part.parse::<i64>().unwrap_or(0);
+        let item = item_part.parse::<i64>().unwrap_or(0);
+        for index in 0..if label == "repeat" { 2 } else { 1 } {
+            let mut expected = snapshot(&owner).await?;
+            let window = admin::Window::open(&db, &owner).await?;
+            let reply = admin::Reply::read(send(body.clone()).await?).await?;
+            let after = snapshot(&owner).await?;
+            let window = window.collect().await?;
+            let mut audits = vec![];
+            if let Some(problem) = refusal(action, label, &path, index) {
+                reply.problem(&problem)?;
+                if label == "denied" {
+                    audits.push(admin::denied(&path, "roles.manage"));
+                }
+            } else {
+                match action {
+                    "get" | "list" => {
+                        let id = (action == "get").then_some(campaign);
+                        reply.expect(200, &listing(&owner, &expected, id, scope, a.user).await?)?;
+                    }
+                    "start" => {
+                        let input: Value = serde_json::from_str(&body)?;
+                        let previous = expected["campaigns"].as_array_mut().ok_or("campaigns")?;
+                        let row = after["campaigns"]
+                            .as_array()
+                            .ok_or("new campaign")?
+                            .iter()
+                            .find(|r| !previous.iter().any(|p| p["id"] == r["id"]))
+                            .ok_or("campaign was not created")?;
+                        let id = row["id"].as_i64().filter(|n| *n > 0).ok_or("campaign id")?;
+                        let created = window.timestamp(&row["created_at"]).await?;
+                        previous.push(json!({"id":id,"name":input["name"],"created_by":a.user,"created_at":created,"domain_scope":scope,"status":"open","closed_at":null,"closed_by":null}));
+                        previous.sort_by_key(|r| r["id"].as_i64());
+                        reply.expect(201, &json!({"id":id}))?;
+                        let assignments = expected["assignments"]
+                            .as_array()
+                            .ok_or("assignments")?
+                            .clone();
+                        let items = expected["items"].as_array_mut().ok_or("items")?;
+                        let mut count = 0;
+                        if !scoped {
+                            for assignment in &assignments {
+                                let found = after["items"]
+                                    .as_array()
+                                    .ok_or("items")?
+                                    .iter()
+                                    .find(|i| {
+                                        i["campaign_id"] == id && i["assignment_id"] == assignment["id"]
+                                    })
+                                    .ok_or("missing review assignment")?;
+                                let item_id = found["id"]
+                                    .as_i64()
+                                    .filter(|v| *v > 0)
+                                    .ok_or("review item id")?;
+                                let mut new = json!({"id":item_id,"campaign_id":id,"assignment_id":assignment["id"],
+                              "is_sso":assignment["granted_by"].is_null(),"decision":"undecided","decided_by":null,
+                              "decided_at":null,"applied_at":null,"note":null});
+                                for k in [
+                                    "user_id",
+                                    "role_group_id",
+                                    "domain_override",
+                                    "granted_by",
+                                    "granted_at",
+                                    "eligible",
+                                    "activated_until",
+                                ] {
+                                    new[k] = assignment[k].clone();
+                                }
+                                items.push(new);
+                                count += 1;
+                            }
+                            items.sort_by_key(|r| r["id"].as_i64());
+                        }
+                        let mut rec =
+                            admin::audit(a.user, "access_review_start", "access_review_campaign", id);
+                        rec["after_state"] =
+                            json!({"domain_scope":scope,"item_count":count,"name":input["name"]});
+                        rec["notes"] = input["name"].clone();
+                        audits.push(rec);
+                    }
+                    "decide" => {
+                        let input: Value = serde_json::from_str(&body)?;
+                        decide(&mut expected, &after, &window, a.user, item, &input, false).await?;
+                        reply.expect(204, &Value::Null)?;
+                        let mut rec =
+                            admin::audit(a.user, "access_review_decide", "access_review_item", item);
+                        rec["after_state"] =
+                            json!({"campaign_id":campaign,"decision":input["decision"]});
+                        audits.push(rec);
+                    }
+                    "bulk" => {
+                        let input: Value = serde_json::from_str(&body)?;
+                        let mut applied = 0;
+                        let ids = input["itemIds"].as_array().ok_or("item ids")?;
+                        for id in ids {
+                            if id == 950001 || (id == 950002 && input["decision"] == "keep") {
+                                decide(
+                                    &mut expected,
+                                    &after,
+                                    &window,
+                                    a.user,
+                                    id.as_i64().ok_or("ID")?,
+                                    &input,
+                                    true,
+                                )
+                                .await?;
+                                applied += 1;
+                            }
+                        }
+                        let mut counts = json!({"applied":applied,"skipped":ids.len()-applied});
+                        reply.expect(200, &counts)?;
+                        counts["decision"] = input["decision"].clone();
+                        let mut rec = admin::audit(
+                            a.user,
+                            "access_review_decide_bulk",
+                            "access_review_campaign",
+                            campaign,
+                        );
+                        rec["after_state"] = counts;
+                        audits.push(rec);
+                    }
+                    "close" => {
+                        reply.expect(204, &Value::Null)?;
+                        let changed = after["campaigns"]
+                            .as_array()
+                            .ok_or("campaigns")?
+                            .iter()
+                            .find(|r| r["id"] == campaign)
+                            .ok_or("lost campaign")?;
+                        let now = window.timestamp(&changed["closed_at"]).await?;
+                        let row = check::row_mut(&mut expected["campaigns"], "id", &json!(campaign))?;
+                        row["closed_by"] = json!(a.user);
+                        row["closed_at"] = now.clone();
+                        row["status"] = json!("closed");
+                        if campaign == C3 {
+                            let id = assignment["target"];
+                            let entries = expected["assignments"]
+                                .as_array_mut()
+                                .ok_or("assignments")?;
+                            let at = entries
+                                .iter()
+                                .position(|r| r["id"] == id)
+                                .ok_or("missing grant")?;
+                            let removed = entries.remove(at);
+                            for row in expected["items"].as_array_mut().ok_or("items")? {
+                                if row["assignment_id"] == id {
+                                    row["assignment_id"] = Value::Null;
+                                }
+                                if row["id"] == 950006 {
+                                    row["applied_at"] = now.clone();
+                                }
+                            }
+                            let mut rec = admin::audit(
+                                a.user,
+                                "access_review_revoke",
+                                "admin_role_assignment",
+                                id,
+                            );
+                            rec["before_state"] = removed;
+                            rec["ip"] = json!("127.0.0.1");
+                            rec["notes"] = json!(format!("access review #{campaign} item #950006"));
+                            audits.push(rec);
+                        }
+                        let mut rec = admin::audit(
+                            a.user,
+                            "access_review_close",
+                            "access_review_campaign",
+                            campaign,
+                        );
+                        rec["after_state"] = json!({"status":"closed"});
+                        rec["ip"] = json!("127.0.0.1");
+                        audits.push(rec);
+                    }
+                    _ => return Err("unexpected review action".into()),
+                }
             }
+            check::same("access review state", &expected, &after)?;
+            window.verify(&audits, &[])?;
         }
-        let before = snapshot(&owner).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut alerts = db.listen("admin:alert").await?;
-        let response = send(body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let after = snapshot(&owner).await?;
-        let new_campaign: Option<i64> = owner.query_opt("SELECT id FROM access_review_campaigns WHERE id NOT BETWEEN 940001 AND 940099 ORDER BY id DESC LIMIT 1", &[]).await?.map(|r| r.get(0));
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        let n = Names { users: &users, domains: &domains, roles: &roles, assignments: &assignments, new_campaign };
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) { row[key] = json!("<checksum>"); }
-            }
-            let mut inner = row.clone();
-            inner.as_object_mut().map(|m| m.remove("id"));
-            let mut done = masked(inner, &n, &names)?;
-            done["id"] = json!("<audit>");
-            *row = done;
-        }
-        let mut notify = vec![];
-        for event in alerts.drain(&owner).await? {
-            let payload: Value = serde_json::from_str(&event)?;
-            notify.push(json!({"channel":"admin:alert","payload":masked(payload, &n, &names)?}));
-        }
-        let wanted = match (action, label) {
-            (_, "denied") => 403,
-            ("get", "orphan") => 500,
-            (_, "foreign") if action != "list" => if action == "get" { 404 } else if action == "start" { 201 } else { 403 },
-            (_, "foreign-item" | "self") => 403,
-            ("get" | "close" | "decide" | "bulk", "missing") => 404,
-            ("decide", "missing-item" | "wrong-campaign") => 404,
-            (_, "closed") if action != "get" => 409,
-            ("close", "repeat") => 409,
-            ("decide", "sso-revoke") => 409,
-            (_, "invalid" | "bad-json" | "empty" | "typed" | "bad-decision" | "typed-note" | "bad-item") if action != "list" && !(action == "get" && label == "empty") => 400,
-            ("get", "empty") => 200,
-            ("start", _) => 201,
-            ("decide" | "close", _) => 204,
-            _ => 200,
-        };
-        if recording && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        // Normalize identities that differ per run; fixtures are otherwise deterministic.
-        let mut text = names(&raw);
-        if let Some(c) = new_campaign {
-            text = text.replace(&format!("{{\"id\":{c}}}"), "{\"id\":\"<new-campaign>\"}");
-        }
-        for (id, name) in &domains {
-            let name = name.trim_matches(['<', '>']);
-            text = text.replace(&format!("\"scope\":{id},"), &format!("\"scope\":\"{name}\","));
-        }
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let (before, after) = (masked(before, &n, &names)?, masked(after, &n, &names)?);
-        let effects = json!([{"table":"access_review_*","before":before,"after":after}]);
-        let mut request = json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}")});
-        if !recorded_body.is_empty() { request["body"] = json!(names(&recorded_body)); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/admin-identity/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("access-reviews-{name}.json"));
-        let row_file = dir.join(format!("access-reviews-{name}-row-effects.json"));
-        let route_name = format!("{method} {pattern}");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(fault) = fault {
-                eprintln!("FAULT-OBSERVED {fault}: {status} {}", observation["response"]["body"]);
-                compared.err().ok_or("planted family fault survived")?;
-                eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
-    if let Some(table) = trigger {
-        owner
-            .batch_execute(&format!("DROP TRIGGER {schema} ON {table}"))
-            .await?;
-    }
-    if fault.is_some() {
-        owner
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-    }
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute("DELETE FROM access_review_campaigns WHERE id BETWEEN 940001 AND 940099 OR created_by=ANY($1)", &[&vec![a.user, b.user, t.user, s.user]])
@@ -796,15 +831,4 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

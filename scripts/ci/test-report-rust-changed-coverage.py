@@ -604,11 +604,6 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "+++ b/server/crates/authz/tests/suite_misc.rs\n"
                 "@@ -1,0 +1,1 @@\n"
                 "+#[test] fn t() {}\n"
-                "diff --git a/server/crates/contracts/src/mutants.rs b/server/crates/contracts/src/mutants.rs\n"
-                "--- a/server/crates/contracts/src/mutants.rs\n"
-                "+++ b/server/crates/contracts/src/mutants.rs\n"
-                "@@ -1,0 +1,1 @@\n"
-                "+pub fn on(_: &str) -> bool { false }\n"
                 "diff --git a/server/crates/mime/src/lib.rs b/server/crates/mime/src/lib.rs\n"
                 "--- a/server/crates/mime/src/lib.rs\n"
                 "+++ b/server/crates/mime/src/lib.rs\n"
@@ -678,7 +673,7 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(doc["status"], "pass")
             self.assertEqual(doc["executableLines"], 3)
             self.assertEqual(doc["coveredLines"], 3)
-            self.assertEqual(len(doc["excludedFiles"]), 3)
+            self.assertEqual(len(doc["excludedFiles"]), 2)
 
     def test_singular_test_suffix_module_mechanically_excluded(self):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s4-test-suffix-") as d:
@@ -1134,6 +1129,7 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(doc["files"][0]["missedLines"], [11, 12, 13, 14])
 
     def test_export_rust_shard_coverage_end_to_end(self):
+        import hashlib
         import os
 
         exporter = ROOT / "scripts/ci/export-rust-shard-coverage.py"
@@ -1183,6 +1179,7 @@ class RustChangedCoverageTests(unittest.TestCase):
             )
             prof_dir = tmp / "shard-profs"
             prof_dir.mkdir()
+            profile = hashlib.sha256(b"setjoin-mime|t").hexdigest()[:32] + ".profdata"
             subprocess.run(
                 [
                     str(tools / "llvm-profdata"),
@@ -1190,12 +1187,34 @@ class RustChangedCoverageTests(unittest.TestCase):
                     "-sparse",
                     str(raw),
                     "-o",
-                    str(prof_dir / "c1.profdata"),
+                    str(prof_dir / profile),
                 ],
                 check=True,
             )
             binaries_json = tmp / "binaries.json"
-            binaries_json.write_text(json.dumps({"setjoin-mime::lib": str(binp)}))
+            binaries_json.write_text(json.dumps({"setjoin-mime": str(binp)}))
+            listing = tmp / "lane-list.json"
+            listing.write_text(
+                json.dumps(
+                    {
+                        "test-count": 1,
+                        "rust-suites": {
+                            "setjoin-mime": {
+                                "binary-id": "setjoin-mime",
+                                "binary-path": str(binp),
+                                "status": "listed",
+                                "testcases": {
+                                    "t": {
+                                        "kind": "test",
+                                        "ignored": False,
+                                        "filter-match": {"status": "matches"},
+                                    }
+                                },
+                            }
+                        },
+                    }
+                )
+            )
             out_json = tmp / "rust-coverage.json"
             res = subprocess.run(
                 [
@@ -1203,6 +1222,10 @@ class RustChangedCoverageTests(unittest.TestCase):
                     str(exporter),
                     "--prof-dir",
                     str(prof_dir),
+                    "--lane-list",
+                    str(listing),
+                    "--shard",
+                    "1/1",
                     "--binaries",
                     str(binaries_json),
                     "--output",
@@ -1230,6 +1253,10 @@ class RustChangedCoverageTests(unittest.TestCase):
                     str(exporter),
                     "--prof-dir",
                     str(empty_dir),
+                    "--lane-list",
+                    str(listing),
+                    "--shard",
+                    "1/1",
                     "--binaries",
                     str(binaries_json),
                     "--output",
@@ -1464,6 +1491,61 @@ class RustChangedCoverageTests(unittest.TestCase):
                         doc["nonExecutableFiles"], [] if has_functions else [filename]
                     )
                     self.assertEqual(doc["noExecutableChanges"], not has_functions)
+
+    def test_empty_profile_beside_valid_mapping_is_missing_for_production(self):
+        with tempfile.TemporaryDirectory(prefix="rust-cov-missing-") as d:
+            root = Path(d)
+            changed = "server/crates/contracts/src/changed.rs"
+            other = "server/crates/contracts/src/other.rs"
+            source = root / changed
+            source.parent.mkdir(parents=True)
+            source.write_text("pub fn run() -> u8 { 1 }\n")
+            diff = root / "changes.diff"
+            diff.write_text(f"+++ b/{changed}\n@@ -0,0 +1,1 @@\n")
+            profile = root / "coverage.json"
+            good = root / "good.info"
+            out = root / "report.json"
+            good.write_text(f"SF:{other}\nDA:1,1\nend_of_record\n")
+            args = [
+                "--root",
+                str(root),
+                "--diff-file",
+                str(diff),
+                "--config",
+                str(ROOT / "config/rust-coverage-exclusions.json"),
+                "--fail-missing",
+                "--output",
+                str(out),
+                "--coverage",
+                str(good),
+                str(profile),
+            ]
+            # Empty records and gap-only segments cannot establish coverage.
+            for data in (
+                json.dumps(llvm_cov_doc([llvm_file(changed, [])])),
+                json.dumps(
+                    llvm_cov_doc([llvm_file(changed, [[1, 1, 0, True, True, True]])])
+                ),
+                f"SF:{changed}\nend_of_record\n",
+            ):
+                with self.subTest(data=data):
+                    profile.write_text(data)
+                    res = run_reporter(args)
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    report = json.loads(out.read_text())
+                    self.assertEqual(report["status"], "not-ready")
+                    self.assertEqual(report["unattributedFiles"], [changed])
+                    self.assertFalse(report["noExecutableChanges"])
+
+            # Coverage from another shard can supply the missing mapping.
+            # A mapped zero is a real missed line, not an absent profile.
+            good.write_text(f"SF:{changed}\nDA:1,0\nend_of_record\n")
+            res = run_reporter(args)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            report = json.loads(out.read_text())
+            self.assertEqual(report["unattributedFiles"], [])
+            self.assertEqual(report["executableLines"], 1)
+            self.assertEqual(report["coveredLines"], 0)
 
     def test_declaration_only_cfg_test_addition_is_not_unattributed(self):
         real_cfg = ROOT / "config/rust-coverage-exclusions.json"

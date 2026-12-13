@@ -1,12 +1,9 @@
-//! Slice `tls` (#323): Go's `admin.TLSHandler` (status, config read and write, certificate
-//! import audit) and `admin.TLSPolicyHandler` (outbound policy read and write).
+//! TLS status, configuration, certificate import audits and outbound policy (#323).
 //!
-//! `system_config` is global, so there is no tenant filter; the gateway adapter checks the
-//! console gate (`requireMailPerm` for reads, `requireSecurityWrite` for writes) before any of
-//! Reads run via `AdminReadTx`; writes run via `UserTx` calling the receipted
-//! reducers (`rust_mailsec_tls_policy_set`, `rust_mailsec_tls_config_set`) or the certificate
-//! import audit statement. Secret (`_enc`) values are sealed via `ConfigSecretCodec`
-//! (failing closed if no codec is configured), while `[ENCRYPTED]` preserves an existing secret.
+//! Settings are global. The gateway checks mail read or security write permission.
+//! Admin reads propagate query and decoding errors. User transactions run the
+//! receipted policy, configuration and import audit reducers.
+
 use super::{command, deadline, done, envelope, invalid, s, sql};
 use serde_json::{Map, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -44,7 +41,7 @@ pub fn go_float(f: f64) -> String {
 }
 
 /// `json.Marshal` of a JSON value: exact integers keep full 64-bit precision, floats follow
-/// Go's `strconv.FormatFloat` rules, map keys are sorted, strings are HTML-escaped.
+/// the existing decimal formatting rules and map keys are sorted. Strings use JSON escaping.
 pub fn go_marshal(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
@@ -56,7 +53,7 @@ pub fn go_marshal(value: &Value) -> String {
                 go_float(n.as_f64().unwrap_or(0.0))
             }
         }
-        Value::String(text) => super::go_escape(&s(text)),
+        Value::String(text) => s(text),
         Value::Array(items) => format!(
             "[{}]",
             items.iter().map(go_marshal).collect::<Vec<_>>().join(",")
@@ -67,7 +64,7 @@ pub fn go_marshal(value: &Value) -> String {
                 "{{{}}}",
                 sorted
                     .iter()
-                    .map(|(k, v)| format!("{}:{}", super::go_escape(&s(k)), go_marshal(v)))
+                    .map(|(k, v)| format!("{}:{}", s(k), go_marshal(v)))
                     .collect::<Vec<_>>()
                     .join(",")
             )
@@ -77,7 +74,7 @@ pub fn go_marshal(value: &Value) -> String {
 
 // ---- outbound TLS policy ----
 
-/// `validateTLSPolicyRequest`: the 400 detail, or `None` when valid.
+/// Return the validation detail for a 400 response. Quote invalid modes as JSON strings.
 pub fn validate_policy(
     enforce: &Option<Vec<String>>,
     skip: &Option<Vec<String>>,
@@ -95,7 +92,7 @@ pub fn validate_policy(
     if mode != "enforce" && mode != "opportunistic" {
         return Some(format!(
             "global_mode must be 'enforce' or 'opportunistic', got {}",
-            setjoin_contracts::go_quote::quote(mode.as_bytes())
+            s(mode)
         ));
     }
     None
@@ -118,12 +115,17 @@ fn lenient_strings(raw: &str) -> Option<Vec<String>> {
     }
 }
 
-async fn stored(factory: &TxFactory, admin: &AdminPermissionProof, key: &str) -> Option<String> {
+async fn stored(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    key: &str,
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::TLS_STORED_VALUE, &[&key])
-        .await
-        .ok()?;
-    rows.first()?.try_get::<_, String>(0).ok()
+        .await?;
+    rows.first()
+        .map(|row| row.try_get(0).map_err(|_| invalid()))
+        .transpose()
 }
 
 fn parse_pqc_enabled(raw: Option<String>) -> bool {
@@ -133,19 +135,22 @@ fn parse_pqc_enabled(raw: Option<String>) -> bool {
     }
 }
 
-/// `GET /admin/outbound-tls-policy`: every failed key read falls back to the default.
-pub async fn policy_get(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
-    let enforce = match stored(factory, admin, "outbound_tls_enforce_domains").await {
+/// Policy defaults apply to absent or malformed values. Database errors propagate.
+pub async fn policy_get(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
+    let enforce = match stored(factory, admin, "outbound_tls_enforce_domains").await? {
         Some(raw) => lenient_strings(&raw),
         None => None,
     }
     .unwrap_or_default();
-    let skip = match stored(factory, admin, "outbound_tls_skip_domains").await {
+    let skip = match stored(factory, admin, "outbound_tls_skip_domains").await? {
         Some(raw) => lenient_strings(&raw),
         None => None,
     }
     .unwrap_or_default();
-    let mode = match stored(factory, admin, "outbound_tls_global_mode").await {
+    let mode = match stored(factory, admin, "outbound_tls_global_mode").await? {
         Some(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(Value::String(text)) => text,
             _ => String::new(),
@@ -157,15 +162,15 @@ pub async fn policy_get(factory: &TxFactory, admin: &AdminPermissionProof) -> St
     } else {
         mode
     };
-    let pqc_enabled = parse_pqc_enabled(stored(factory, admin, "outbound_tls_pqc_enabled").await);
+    let pqc_enabled = parse_pqc_enabled(stored(factory, admin, "outbound_tls_pqc_enabled").await?);
     let list = |items: &[String]| items.iter().map(|d| s(d)).collect::<Vec<_>>().join(",");
-    done(format!(
+    Ok(done(format!(
         "{{\"enforce_domains\":[{}],\"skip_domains\":[{}],\"global_mode\":{},\"pqc_enabled\":{}}}",
         list(&enforce),
         list(&skip),
         s(&mode),
         pqc_enabled
-    ))
+    )))
 }
 
 fn encode_policy_inputs(
@@ -418,18 +423,20 @@ pub fn import_body(cert_path: &str, key_path: &str) -> String {
 
 // ---- status ----
 
-/// Go's `getConfig`: the scalar text of one key, "" on any error or absence.
-async fn config_value(factory: &TxFactory, admin: &AdminPermissionProof, key: &str) -> String {
-    match factory
+/// SQL supplies an empty string for an absent value. A failed query or
+/// missing scalar row must not disable the status report silently.
+async fn config_value(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    key: &str,
+) -> Result<String, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::TLS_CONFIG_SCALAR, &[&key])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, String>(0).ok())
-            .unwrap_or_default(),
-        Err(_) => String::new(),
-    }
+        .await?;
+    rows.first()
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())
 }
 
 pub struct CertInfo {
@@ -459,13 +466,16 @@ fn split_csv(text: &str) -> Vec<String> {
     text.split(',').map(|p| p.trim().to_owned()).collect()
 }
 
-pub async fn status_input(factory: &TxFactory, admin: &AdminPermissionProof) -> StatusInput {
-    let challenge = config_value(factory, admin, "tls_autocert_challenge").await;
-    let domains = config_value(factory, admin, "tls_autocert_domains").await;
-    let email = config_value(factory, admin, "tls_autocert_email").await;
-    let dns_provider = config_value(factory, admin, "tls_dns_provider").await;
-    let cache_dir = config_value(factory, admin, "tls_autocert_cache_dir").await;
-    StatusInput {
+pub async fn status_input(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<StatusInput, StatementFailure> {
+    let challenge = config_value(factory, admin, "tls_autocert_challenge").await?;
+    let domains = config_value(factory, admin, "tls_autocert_domains").await?;
+    let email = config_value(factory, admin, "tls_autocert_email").await?;
+    let dns_provider = config_value(factory, admin, "tls_dns_provider").await?;
+    let cache_dir = config_value(factory, admin, "tls_autocert_cache_dir").await?;
+    Ok(StatusInput {
         enabled: !challenge.is_empty() && !domains.is_empty(),
         domains: split_csv(&domains),
         challenge: if challenge.is_empty() {
@@ -476,7 +486,7 @@ pub async fn status_input(factory: &TxFactory, admin: &AdminPermissionProof) -> 
         email,
         dns_provider,
         cache_dir,
-    }
+    })
 }
 
 /// `filepath.Join(dir, name)` for a plain file name: joined, then lexically cleaned.
@@ -620,14 +630,14 @@ mod tests {
     }
 
     #[test]
-    fn marshal_sorts_keys_escapes_html_and_preserves_64bit_integers() {
+    fn marshal_sorts_keys_preserves_html_and_64bit_integers() {
         let v: Value = serde_json::from_str(
             r#"{"b":[1,"<a>"],"a":{"z":null,"y":true},"big":12345678901234567890,"neg":-9007199254740993}"#,
         )
         .unwrap();
         assert_eq!(
             go_marshal(&v),
-            r#"{"a":{"y":true,"z":null},"b":[1,"\u003ca\u003e"],"big":12345678901234567890,"neg":-9007199254740993}"#
+            r#"{"a":{"y":true,"z":null},"b":[1,"<a>"],"big":12345678901234567890,"neg":-9007199254740993}"#
         );
     }
 

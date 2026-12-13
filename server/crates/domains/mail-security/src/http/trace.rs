@@ -1,13 +1,15 @@
 //! F06 slice `trace`: HTTP side of the admin trace list, CSV export, timeline
 //! and user trace routes (#684).
 
-use super::{bare, chunked_json_response, segment, Action, Body, RequestContext};
+use super::{chunked_json_response, segment, Action, Body, RequestContext};
 use crate::received::{self, Identity};
 use crate::trace as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_authz::Authorized;
-use setjoin_http_wire::query::{query_param, query_param_bytes, unescape_percent};
+use setjoin_http_wire::input::time::timestamp;
+use setjoin_http_wire::query::{parse_query, query_param, unescape_percent};
+use setjoin_http_wire::response::status_problem;
 
 pub const DEFAULT_JMAP_BASE: &str = "http://127.0.0.1/jmap/download";
 
@@ -143,27 +145,26 @@ async fn fetch_header_bytes(config: &TraceConfig, r: &Request<Body>, url: &str) 
     Some(out)
 }
 
-fn bad_text(r: &Request<Body>, name: &str) -> bool {
-    let raw_q = r.uri().query().unwrap_or("");
-    query_param_bytes(raw_q, name).is_some_and(|v| std::str::from_utf8(&v).is_err())
-}
-
 fn filters(r: &Request<Body>) -> Option<db::Filters> {
-    let get = |name: &str| query_param(r.uri().query(), name).unwrap_or_default();
-    if ["from", "to", "subject", "event", "status"]
-        .iter()
-        .any(|n| bad_text(r, n))
-    {
+    let (fields, malformed) = parse_query(r.uri().query());
+    if malformed {
         return None;
     }
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let text = |name| get(name).unwrap_or_default().to_owned();
     Some(db::Filters {
-        from: get("from"),
-        to: get("to"),
-        subject: get("subject"),
-        event: get("event"),
-        status: get("status"),
-        date_from: get("dateFrom"),
-        date_to: get("dateTo"),
+        from: text("from"),
+        to: text("to"),
+        subject: text("subject"),
+        event: text("event"),
+        status: text("status"),
+        date_from: get("dateFrom").map(timestamp).transpose().ok()?,
+        date_to: get("dateTo").map(timestamp).transpose().ok()?,
     })
 }
 
@@ -181,15 +182,15 @@ pub async fn handle(
 ) -> Response<Body> {
     let head = r.method() == hyper::Method::HEAD;
     let reply = |body: String, status: u16| chunked_json_response(body, status, head, c.scheme, id);
-    let db_error = || bare(500, "database error", c.scheme, id);
+    let db_error = || status_problem(500, "database error", c.scheme, id);
     let path = r.uri().path().to_owned();
     match what {
         Action::TraceList => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let Some(f) = filters(&r) else {
-                return db_error();
+                return status_problem(400, "invalid filter", c.scheme, id);
             };
             let get = |name: &str| query_param(r.uri().query(), name).unwrap_or_default();
             let (limit, offset) = db::page(&get("limit"), &get("offset"));
@@ -200,11 +201,11 @@ pub async fn handle(
         }
         Action::TraceExport => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let result = match filters(&r) {
                 Some(f) => db::admin_export(factory, admin, &f).await,
-                None => Ok(db::export_empty()),
+                None => return status_problem(400, "invalid filter", c.scheme, id),
             };
             match result {
                 Ok(body) => {
@@ -227,11 +228,11 @@ pub async fn handle(
         }
         Action::TraceTimeline => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let raw = unescape_percent(path.split('/').nth(4).unwrap_or(""));
             if std::str::from_utf8(&raw).is_err() {
-                return db_error();
+                return status_problem(400, "invalid message ID", c.scheme, id);
             }
             let message_id = segment(&path, 4);
             match db::timeline(factory, admin, &message_id).await {
@@ -241,10 +242,10 @@ pub async fn handle(
         }
         Action::MessageTrace => {
             let Some(identity) = config.identity.as_ref() else {
-                return bare(503, "service unavailable", c.scheme, id);
+                return status_problem(503, "service unavailable", c.scheme, id);
             };
             let Ok(email_id) = segment(&path, 3).parse::<i64>() else {
-                return bare(400, "invalid email ID", c.scheme, id);
+                return status_problem(400, "invalid email ID", c.scheme, id);
             };
             let Ok(mb) = factory
                 .mint_primary_mailbox_from_authorized(auth, client_ip)
@@ -253,23 +254,27 @@ pub async fn handle(
                 return db_error();
             };
             let Ok(cap) = mb.require_read() else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let om = match db::owned(factory, &cap, email_id).await {
                 Ok(Some(om)) => om,
-                Ok(None) => return bare(404, "email not found", c.scheme, id),
+                Ok(None) => return status_problem(404, "email not found", c.scheme, id),
                 Err(_) => return db_error(),
             };
-            if db::is_sent(factory, &cap, &om).await {
-                return reply(
-                    db::outbound(factory, &cap, &om, &config.jmap_base).await,
-                    200,
-                );
+            match db::is_sent(factory, &cap, &om).await {
+                Ok(true) => {
+                    return match db::outbound(factory, &cap, &om, &config.jmap_base).await {
+                        Ok(body) => reply(body, 200),
+                        Err(_) => db_error(),
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => return db_error(),
             }
             let url = db::download_url(&config.jmap_base, &om);
             match fetch_header_bytes(config, &r, &url).await {
                 Some(raw) => reply(
-                    received::parse_trace(&raw, identity).unwrap_or_default(),
+                    received::parse_trace(&raw, identity).unwrap_or_else(received::empty_trace),
                     200,
                 ),
                 None => reply(received::empty_trace(), 200),

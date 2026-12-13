@@ -47,7 +47,6 @@ pub mod recovery;
 
 pub mod webauthn;
 
-pub mod mutants;
 pub mod oidc;
 pub mod possession;
 

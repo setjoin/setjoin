@@ -1,7 +1,10 @@
-//! #357: without LiveKit configuration frozen Go registers no `/rtc` handler, so its
-//! root mux answers; the route's catch-all fallback answers the same bytes natively.
+//! An unconfigured RTC listener uses the root fallback or a plain 404.
 use crate::common;
-use common::mux_oracle::{run, MuxCase, Website};
+use common::mux_oracle::{
+    run, MuxCase,
+    Outcome::{Missing, Page},
+    Website,
+};
 use common::BoxError;
 use hyper::Request;
 use setjoin_http_adapters::catchall::CatchallRoute;
@@ -9,8 +12,6 @@ use setjoin_http_adapters::rtc::{RtcRoute, SFU_SIGNAL};
 use setjoind::RouteTable;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-
-const CORPUS: &str = "meet/goldens/rtc-unconfigured";
 
 fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
     let keys = Arc::new(common::recovery_keys());
@@ -32,7 +33,7 @@ fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
 }
 
 macro_rules! case {
-    ($name:ident, $method:literal, $uri:literal, $bearer:literal, $website:literal) => {
+    ($name:ident, $method:literal, $uri:literal, $bearer:literal, $website:literal, $outcome:expr) => {
         #[tokio::test]
         async fn $name() -> Result<(), BoxError> {
             let case = MuxCase {
@@ -41,24 +42,40 @@ macro_rules! case {
                 uri: $uri,
                 bearer: $bearer,
                 website: $website,
+                expected: $outcome,
             };
-            run(CORPUS, &case, &[], &table).await
+            run(&case, &table).await
         }
     };
 }
 
-case!(rtc_unconfigured_root, "GET", "/rtc", false, false);
+case!(rtc_unconfigured_root, "GET", "/rtc", false, false, Missing);
 case!(
     rtc_unconfigured_signal,
     "GET",
     "/rtc/rtc/validate?access_token=x",
     false,
-    false
+    false,
+    Missing
 );
-case!(rtc_unconfigured_head, "HEAD", "/rtc/", false, false);
-case!(rtc_unconfigured_post, "POST", "/rtc/x", false, false);
-case!(rtc_unconfigured_member, "GET", "/rtc", true, false);
-case!(rtc_unconfigured_website, "GET", "/rtc/x", false, true);
+case!(
+    rtc_unconfigured_head,
+    "HEAD",
+    "/rtc/",
+    false,
+    false,
+    Missing
+);
+case!(
+    rtc_unconfigured_post,
+    "POST",
+    "/rtc/x",
+    false,
+    false,
+    Missing
+);
+case!(rtc_unconfigured_member, "GET", "/rtc", true, false, Missing);
+case!(rtc_unconfigured_website, "GET", "/rtc/x", false, true, Page);
 
 /// Without a catch-all fallback, unconfigured `/rtc` still answers 404 natively.
 #[tokio::test]
@@ -67,7 +84,7 @@ async fn without_a_fallback_unconfigured_rtc_answers_404_natively() -> Result<()
     let seen = hits.clone();
     let upstream = common::fake_upstream(move |_| {
         seen.fetch_add(1, Ordering::SeqCst);
-        async { hyper::Response::new(common::full("go")) }
+        async { hyper::Response::new(common::full("unexpected routing")) }
     })
     .await;
     let exec = setjoin_pg::AppPool::from_dsn(

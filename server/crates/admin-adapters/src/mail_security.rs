@@ -227,8 +227,8 @@ impl MailSecurityWorkerPort for GatewayMailSecurityWorkerPort<'_> {
             tx.commit().await?;
             Ok((
                 rows.iter()
-                    .filter_map(|r| threat_db::lockout_item(r).ok())
-                    .collect(),
+                    .map(threat_db::lockout_item)
+                    .collect::<Result<Vec<_>, _>>()?,
                 total,
             ))
         })

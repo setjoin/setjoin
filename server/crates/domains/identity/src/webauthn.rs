@@ -701,9 +701,6 @@ impl RelyingParty {
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 Err(LoginFailure::Unknown(operation))
             }
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure)) => {
-                Err(refuse(&statement_error(&failure)))
-            }
             _ => Err(refuse("database error")),
         }
     }
@@ -1520,117 +1517,8 @@ fn safetynet_policy(
     auth: &[u8],
     client: &[u8],
 ) -> Result<(), String> {
-    #[cfg(feature = "oracle-mutants")]
-    if setjoin_contracts::mutants::on("safetynet-accepted") {
-        return verify_safetynet(statement, auth, client);
-    }
     let _ = (statement, auth, client);
     Err("Invalid attestation format".into())
-}
-
-/// Frozen Go's SafetyNet profile, kept only so the test-only mutant can restore it.
-#[cfg(feature = "oracle-mutants")]
-/// Leaf JWT signature, hostname, nonce, CTS and
-/// timestamp; Go does not anchor the supplied leaf in a trusted certificate chain.
-/// DER parsing, DNS validation and RSA verification remain library-owned.
-fn verify_safetynet(
-    statement: Option<&serde_cbor_2::Value>,
-    auth: &[u8],
-    client: &[u8],
-) -> Result<(), String> {
-    use rsa::pkcs8::DecodePublicKey;
-    use rsa::traits::PublicKeyParts;
-    use serde_cbor_2::Value as C;
-    use sha2::{Digest, Sha256};
-    use subtle::ConstantTimeEq;
-    let invalid = || "Invalid attestation data".to_owned();
-    let Some(C::Map(m)) = statement else {
-        return Err("Invalid attestation format".into());
-    };
-    if !matches!(m.get(&C::Text("ver".into())),Some(C::Text(s)) if !s.is_empty()) {
-        return Err("Invalid attestation format".into());
-    }
-    let Some(C::Bytes(raw)) = m.get(&C::Text("response".into())) else {
-        return Err("Invalid attestation format".into());
-    };
-    let token = std::str::from_utf8(raw).map_err(|_| invalid())?;
-    let parts: Vec<_> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(invalid());
-    }
-    let header: serde_json::Value =
-        serde_json::from_slice(&decode_url(parts[0]).ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-    let claims: serde_json::Value =
-        serde_json::from_slice(&decode_url(parts[1]).ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-    if header["alg"] != "RS256" {
-        return Err(invalid());
-    }
-    let cert =
-        decode_standard(header["x5c"][0].as_str().ok_or_else(invalid)?).ok_or_else(invalid)?;
-    let (_, parsed) = x509_parser::parse_x509_certificate(&cert).map_err(|_| invalid())?;
-    // Owner-approved security fix 2026-11-05 (#504): a self-signed (self-issued)
-    // leaf proves nothing about Google's attestation service, so it is refused.
-    if parsed.issuer().as_raw() == parsed.subject().as_raw() {
-        return Err(invalid());
-    }
-    let der = cert.as_slice().into();
-    let leaf = webpki::EndEntityCert::try_from(&der).map_err(|_| invalid())?;
-    leaf.verify_is_valid_for_subject_name(&"attest.android.com".try_into().map_err(|_| invalid())?)
-        .map_err(|_| invalid())?;
-    let key =
-        rsa::RsaPublicKey::from_public_key_der(parsed.public_key().raw).map_err(|_| invalid())?;
-    if key.n().bits() < 1024 {
-        return Err(invalid());
-    }
-    key.verify(
-        rsa::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
-        &Sha256::digest(format!("{}.{}", parts[0], parts[1]).as_bytes()),
-        &decode_url(parts[2]).ok_or_else(invalid)?,
-    )
-    .map_err(|_| invalid())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| invalid())?
-        .as_secs_f64();
-    for (name, before) in [("exp", false), ("nbf", true)] {
-        if let Some(value) = claims.get(name) {
-            let n = value.as_f64().ok_or_else(invalid)?;
-            if if before { now < n } else { now >= n } {
-                return Err(invalid());
-            }
-        }
-    }
-    let mut message = auth.to_vec();
-    message.extend_from_slice(&Sha256::digest(client));
-    let nonce =
-        decode_standard(claims["nonce"].as_str().ok_or_else(invalid)?).ok_or_else(invalid)?;
-    if !bool::from(Sha256::digest(&message)[..].ct_eq(&nonce)) || claims["ctsProfileMatch"] != true
-    {
-        return Err(invalid());
-    }
-    let timestamp = claims
-        .get("timestampMs")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
-    if (timestamp / 1000.0).trunc() > now {
-        return Err(invalid());
-    }
-    // The response must be fresh (one minute, as Go enforces only with metadata
-    // enabled). Owner-approved security fix 2026-11-05 (#504): always enforced.
-    if (timestamp / 1000.0).trunc() < now - 60.0 {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-/// Match pgx's PostgreSQL error rendering at the frozen public error seam.
-pub fn statement_error(failure: &StatementFailure) -> String {
-    match &failure.sqlstate {
-        Some(code) => format!("ERROR: {} (SQLSTATE {code})", failure.message),
-        None => failure.message.clone(),
-    }
 }
 
 /// Go RawURLEncoding accepts unused trailing bits and CR/LF, but no padding.

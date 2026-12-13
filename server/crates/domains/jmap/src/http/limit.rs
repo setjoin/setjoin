@@ -206,18 +206,14 @@ pub fn has_route_limit(method: &hyper::Method, path: &str) -> bool {
     route_bucket(method, path).is_some()
 }
 
-/// What Go's `coreLimit` writes (`httputil.WriteProblemStatus(w, 429,
-/// "rate limit exceeded")` under `CacheControl` and `RequestID`), captured
-/// from mailserverd on the real stack; the same for every path.
-pub const RATE_LIMITED_BODY: &str = "{\"type\":\"about:blank\",\"title\":\"Too Many Requests\",\"status\":429,\"detail\":\"rate limit exceeded\",\"instance\":\"\"}\n";
-
-/// Go's `429` for a spent budget: `Cache-Control: no-store`,
-/// `Content-Type: application/problem+json`, `X-Request-Id` (Go's rule).
+/// A spent rate budget uses the shared problem envelope and request ID.
 pub fn rate_limited(inbound_request_id: Option<&HeaderValue>) -> Response<Body> {
     let mut resp = Response::new(
-        Full::new(Bytes::from_static(RATE_LIMITED_BODY.as_bytes()))
-            .map_err(|n| match n {})
-            .boxed(),
+        Full::new(Bytes::from(
+            setjoin_http_wire::problem::Problem::new(429, "rate limit exceeded").body(),
+        ))
+        .map_err(|n| match n {})
+        .boxed(),
     );
     *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
     let h = resp.headers_mut();

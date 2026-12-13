@@ -105,17 +105,6 @@ pub const DOMAINS_WRITE: [&str; 1] = ["domains.write"];
 /// `requireFederationManage`.
 pub const FEDERATION_MANAGE: [&str; 1] = ["federation.manage"];
 
-/// Go's `encoding/json` key folding (ASCII case plus the two Unicode simple folds).
-pub(crate) fn fold_key(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
 pub(crate) fn invalid() -> StatementFailure {
     StatementFailure {
         sqlstate: None,
@@ -130,11 +119,7 @@ pub(crate) fn invalid() -> StatementFailure {
 pub async fn storage_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("storage-scoped-grant-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &["system.config"]).await
 }
 
@@ -142,11 +127,7 @@ pub async fn storage_org_wide(
 pub async fn upgrade_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("upgrade-scoped-grant-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &SYSTEM_UPGRADE).await
 }
 
@@ -155,11 +136,7 @@ pub async fn upgrade_org_wide(
 pub async fn storage_read_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("storage-read-scoped-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &MAIL_CONSOLE).await
 }
 
@@ -242,15 +219,13 @@ pub async fn console_denied(
         .await
 }
 
-/// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
-
+/// Encode a single JSON string without changing valid Unicode text.
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
 pub fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 
 #[allow(dead_code)]

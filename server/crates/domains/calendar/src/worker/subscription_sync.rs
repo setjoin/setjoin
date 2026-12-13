@@ -308,7 +308,8 @@ impl SubscriptionSyncRunner {
                             return Err(FetchError::CouldNotReach);
                         }
                     }
-                    let (events, parse_errors) = ics::split_and_parse(&body);
+                    let calendar = complete_feed(&body).ok_or(FetchError::NoEvents(1))?;
+                    let (events, parse_errors) = ics::split_and_parse(calendar.as_bytes());
                     if events.is_empty() && parse_errors > 0 {
                         return Err(FetchError::NoEvents(parse_errors));
                     }
@@ -347,6 +348,34 @@ fn rand_jitter() -> Duration {
     let mut b = [0u8; 8];
     let _ = getrandom::getrandom(&mut b);
     Duration::from_nanos(u64::from_le_bytes(b) % JITTER_MAX.as_nanos() as u64)
+}
+
+/// Refresh replaces the previous snapshot, so an empty event list is meaningful
+/// only inside a complete calendar. A partial document may contain valid events.
+fn complete_feed(body: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut stack = Vec::new();
+    let mut found = false;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if stack.is_empty() {
+            if line != "BEGIN:VCALENDAR" {
+                return None;
+            }
+            found = true;
+            stack.push("VCALENDAR");
+        } else if let Some(kind) = line.strip_prefix("BEGIN:") {
+            if kind.is_empty() || kind == "VCALENDAR" {
+                return None;
+            }
+            stack.push(kind);
+        } else if let Some(kind) = line.strip_prefix("END:") {
+            if stack.pop() != Some(kind) {
+                return None;
+            }
+        }
+    }
+    (found && stack.is_empty()).then_some(text)
 }
 
 pub fn valid_validator(value: &[u8]) -> bool {

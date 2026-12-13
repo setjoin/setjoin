@@ -25,7 +25,8 @@ export interface RoleMember {
 	userEmail: string;
 	displayName: string;
 	domainOverride?: number | null;
-	grantedBy: number;
+	/** Administrator ID, or null for an SSO assignment. */
+	grantedBy: number | null;
 	grantedAt: string;
 	expiresAt?: string | null;
 	/** Whether the caller has sufficient authority to remove or reassign this member.

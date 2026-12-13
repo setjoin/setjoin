@@ -1,4 +1,4 @@
-//! RFC 6238 SHA-1 vectors projected to frozen Go's six-digit profile.
+//! RFC 6238 SHA-1 vectors for the six-digit profile.
 #[test]
 fn accepts_rfc6238_codes_only_within_the_go_time_window() {
     let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -50,9 +50,7 @@ fn replays_go_stored_secret_encoding_vectors() {
         let secret = case["secret"].as_str().unwrap();
         let unix = case["unix"].as_i64().unwrap();
         let expected = case["code"].as_str();
-        // #458 (identity-mfa/divergences.json `failclosed-empty-totp-key`):
-        // frozen Go accepted an empty decoded key ("" -> 812658); Rust refuses
-        // empty keys in `secret_key`, so both `code` and `validate` reject it.
+        // Both code generation and verification reject an empty key (#458).
         if secret.trim().is_empty() {
             assert!(
                 setjoin_identity::totp::code(secret, unix).is_none(),

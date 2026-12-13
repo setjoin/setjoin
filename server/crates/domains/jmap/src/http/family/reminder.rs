@@ -53,7 +53,7 @@ fn clamp_limit(limit: i64) -> i32 {
 fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("limit", Kind::Int)];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let limit = clamp_limit(args.int("limit"));
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(
@@ -77,7 +77,7 @@ fn dismiss<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("reminderId", Kind::Str),
             ("all", Kind::Bool),
         ];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let reminder_id = args.str("reminderId");
         let raw = if args.bool("all") || reminder_id.is_empty() {
@@ -115,7 +115,7 @@ fn snooze<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("reminderId", Kind::Str),
             ("until", Kind::Str),
         ];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let rid = super::parse_id(args.str("reminderId"))
             .ok_or_else(|| MethodError::new("invalidArguments", "invalid reminderId"))?;
@@ -188,28 +188,22 @@ mod tests {
     }
 
     #[test]
-    fn arg_decode_preserves_go_type_errors() {
+    fn typed_argument_errors_identify_the_public_field() {
         const GET: &[(&str, Kind)] = &[("accountId", Kind::Str), ("limit", Kind::Int)];
-        let err = args::decode(r#"{"accountId":"1","limit":"bad"}"#, "", GET)
+        let err = args::decode(r#"{"accountId":"1","limit":"bad"}"#, GET)
             .err()
             .expect("type error");
         assert_eq!(err.kind, "invalidArguments");
-        assert_eq!(
-            err.detail,
-            "json: cannot unmarshal string into Go struct field .limit of type int"
-        );
+        assert_eq!(err.detail, "limit must be an integer");
 
         const DISMISS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("reminderId", Kind::Str),
             ("all", Kind::Bool),
         ];
-        let err = args::decode(r#"{"accountId":"1","all":"yes"}"#, "", DISMISS)
+        let err = args::decode(r#"{"accountId":"1","all":"yes"}"#, DISMISS)
             .err()
             .expect("type error");
-        assert_eq!(
-            err.detail,
-            "json: cannot unmarshal string into Go struct field .all of type bool"
-        );
+        assert_eq!(err.detail, "all must be a boolean");
     }
 }

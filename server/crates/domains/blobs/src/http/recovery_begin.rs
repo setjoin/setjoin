@@ -7,9 +7,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use setjoin_http_wire::input::Object;
 use setjoin_pg::CommandOutcome;
 use sha2::{Digest, Sha256};
 
@@ -111,33 +111,10 @@ pub async fn handle_begin(
     let Some(keys) = keys else {
         return fail(404, "client-assisted recovery is disabled");
     };
-    let mut bytes = Vec::new();
-    while let Some(frame) = req.body_mut().frame().await {
-        let Ok(frame) = frame else {
-            return fail(400, "invalid recovery request");
-        };
-        if let Ok(data) = frame.into_data() {
-            if bytes.len() + data.len() > 1 << 20 {
-                return fail(400, "invalid recovery request");
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
-    let Ok(GoValue(value)) = GoValue::deserialize(&mut deserializer) else {
-        return fail(400, "invalid recovery request");
+    let offer = match super::recovery::read_command::<Offer>(&mut req).await {
+        Ok(offer) => offer,
+        Err(detail) => return fail(400, detail),
     };
-    let offer = if value.is_null() {
-        Offer::default()
-    } else {
-        match serde_json::from_value::<Offer>(value) {
-            Ok(offer) => offer,
-            Err(_) => return fail(400, "invalid recovery request"),
-        }
-    };
-    if deserializer.end().is_err() {
-        return fail(400, "recovery request must contain exactly one JSON object");
-    }
     let header = req
         .headers()
         .get("idempotency-key")
@@ -248,6 +225,7 @@ struct Claims {
     eligibility: String,
     raw_mime_sha256: String,
     raw_mime_size: String,
+    #[serde(deserialize_with = "named_blobs")]
     blobs: Option<Vec<BlobDigest>>,
     timeline_generation: String,
     state_watermark: String,
@@ -259,6 +237,7 @@ struct Claims {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Receipt {
+    #[serde(deserialize_with = "named")]
     claims: Claims,
     signature: String,
 }
@@ -281,10 +260,29 @@ struct Offer {
     device_id: String,
     artifact_identity: String,
     eligibility: String,
+    #[serde(deserialize_with = "named")]
     receipt: Receipt,
+    #[serde(deserialize_with = "named_items")]
     inventory: Vec<Item>,
     consented_at: String,
     idempotency_key: String,
+}
+
+// Enforce named fields inside the signed envelope too. The serializer and
+// canonical receipt representation stay independent of this wire constraint.
+fn named<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+    Object::<T>::deserialize(d).map(|o| o.0)
+}
+
+fn named_items<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Item>, D::Error> {
+    Vec::<Object<Item>>::deserialize(d).map(|items| items.into_iter().map(|o| o.0).collect())
+}
+
+fn named_blobs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<BlobDigest>>, D::Error> {
+    Option::<Vec<Object<BlobDigest>>>::deserialize(d)
+        .map(|blobs| blobs.map(|entries| entries.into_iter().map(|o| o.0).collect()))
 }
 
 fn decimal(s: &str) -> Option<i64> {
@@ -349,7 +347,7 @@ impl Claims {
         }
         canonical.blobs = if blobs.is_empty() { None } else { Some(blobs) };
         serde_json::to_string(&canonical)
-            .map(|raw| setjoin_http_wire::go_escape(&raw).into_bytes())
+            .map(|raw| raw.into_bytes())
             .map_err(|_| ())
     }
 }
@@ -410,133 +408,4 @@ fn inventory(claims: &Claims, items: &[Item]) -> Result<(), &'static str> {
         return Err("recovery inventory is incomplete");
     }
     Ok(())
-}
-
-struct GoValue(serde_json::Value);
-impl<'de> Deserialize<'de> for GoValue {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = GoValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON value")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<GoValue, E> {
-                Ok(GoValue(serde_json::Value::Null))
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<GoValue, E> {
-                Ok(GoValue(v.into()))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<GoValue, E> {
-                Ok(GoValue(v.into()))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<GoValue, E> {
-                Ok(GoValue(v.into()))
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<GoValue, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|v| GoValue(v.into()))
-                    .ok_or_else(|| E::custom("non-finite JSON number"))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<GoValue, E> {
-                Ok(GoValue(v.into()))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<GoValue, E> {
-                Ok(GoValue(v.into()))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> Result<GoValue, A::Error> {
-                let mut items = Vec::new();
-                while let Some(GoValue(v)) = a.next_element()? {
-                    items.push(v);
-                }
-                Ok(GoValue(items.into()))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> Result<GoValue, A::Error> {
-                const NAMES: &[&str] = &[
-                    "sessionId",
-                    "incidentId",
-                    "accountId",
-                    "deviceId",
-                    "artifactIdentity",
-                    "eligibility",
-                    "receipt",
-                    "inventory",
-                    "consentedAt",
-                    "idempotencyKey",
-                    "claims",
-                    "signature",
-                    "v",
-                    "installationId",
-                    "originalMessageId",
-                    "rawMimeSha256",
-                    "rawMimeSize",
-                    "blobs",
-                    "timelineGeneration",
-                    "stateWatermark",
-                    "bootEpoch",
-                    "issuedAt",
-                    "keyId",
-                    "blobId",
-                    "itemId",
-                    "role",
-                    "sha256",
-                    "size",
-                ];
-                let mut fields = serde_json::Map::new();
-                while let Some(raw) = a.next_key::<String>()? {
-                    let folded: String = raw
-                        .chars()
-                        .map(|c| match c {
-                            '\u{212a}' => 'k',
-                            '\u{017f}' => 's',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect();
-                    let known = NAMES
-                        .iter()
-                        .find(|name| name.to_ascii_lowercase() == folded)
-                        .copied();
-                    let key = known.unwrap_or(&raw).to_owned();
-                    let GoValue(value) = a.next_value()?;
-                    if value.is_null()
-                        && known.is_some()
-                        && !matches!(key.as_str(), "inventory" | "blobs")
-                    {
-                        continue;
-                    }
-                    if matches!(key.as_str(), "receipt" | "claims") && value.is_object() {
-                        if let Some(old) = fields.get_mut(&key) {
-                            merge_struct(old, value);
-                            continue;
-                        }
-                    }
-                    fields.insert(key, value);
-                }
-                Ok(GoValue(fields.into()))
-            }
-        }
-        d.deserialize_any(Visitor)
-    }
-}
-
-fn merge_struct(old: &mut serde_json::Value, new: serde_json::Value) {
-    if let (Some(old), Some(new)) = (old.as_object_mut(), new.as_object()) {
-        for (key, value) in new {
-            if key == "claims" {
-                if let Some(previous) = old.get_mut(key) {
-                    merge_struct(previous, value.clone());
-                    continue;
-                }
-            }
-            old.insert(key.clone(), value.clone());
-        }
-    } else {
-        *old = new;
-    }
 }

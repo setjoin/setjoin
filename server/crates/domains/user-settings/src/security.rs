@@ -25,16 +25,18 @@ pub async fn sessions_list(
             r.try_get::<_, bool>(7).ok()?
         ))
     };
-    let items: Vec<String> = rows.iter().filter_map(render).collect();
-    Ok(done(format!("{{\"sessions\":[{}]}}", items.join(","))))
+    let items = super::render_rows(&rows, render)?;
+    Ok(done(format!("{{\"sessions\":[{}]}}", items)))
 }
 
-pub async fn devices_list(factory: &TxFactory, user: &UserPrincipal) -> String {
+pub async fn devices_list(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<String, StatementFailure> {
     let uid = user.user().get();
     let rows = factory
         .run_user_read_contract(user, &crate::sql::DEVICES_LIST, &[&uid])
-        .await
-        .unwrap_or_default();
+        .await?;
     let render = |r: &Row| -> Option<String> {
         Some(format!(
             "{{\"device_fingerprint\":{},\"device_name\":{},\"platform\":{},\"last_seen\":{},\"trust_tier\":{},\"created_at\":{},\"has_active_session\":false,\"is_current_device\":false}}",
@@ -46,8 +48,8 @@ pub async fn devices_list(factory: &TxFactory, user: &UserPrincipal) -> String {
             s(&r.try_get::<_, String>(5).ok()?)
         ))
     };
-    let items: Vec<String> = rows.iter().filter_map(render).collect();
-    done(format!("{{\"devices\":[{}]}}", items.join(",")))
+    let items = super::render_rows(&rows, render)?;
+    Ok(done(format!("{{\"devices\":[{items}]}}")))
 }
 
 pub async fn login_history(
@@ -94,10 +96,9 @@ pub async fn login_history(
                 r.try_get::<_, i64>(12).ok()?,
             ))
         };
-        if let Some((text, count)) = one() {
-            total = count;
-            items.push(text);
-        }
+        let (text, count) = one().ok_or_else(invalid)?;
+        total = count;
+        items.push(text);
     }
     let row = factory
         .run_user_read_contract(user, &crate::sql::LOGIN_HISTORY_SUMMARY, &[&uid])
@@ -119,23 +120,24 @@ async fn one_value<T>(
     user: &UserPrincipal,
     contract: &'static SqlContract,
     get: impl Fn(&Row) -> Option<T>,
-) -> Option<T> {
+) -> Result<T, StatementFailure> {
     let uid = user.user().get();
     let rows = factory
         .run_user_read_contract(user, contract, &[&uid])
-        .await
-        .ok()?;
-    rows.first().and_then(get)
+        .await?;
+    rows.first().and_then(get).ok_or_else(invalid)
 }
 
-pub async fn security_score(factory: &TxFactory, user: &UserPrincipal) -> String {
+pub async fn security_score(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<String, StatementFailure> {
     let mut score = 50;
     let mut checks: Vec<String> = vec![];
     let totp = one_value(factory, user, &crate::sql::SECURITY_SCORE_TOTP, |r| {
         r.try_get::<_, bool>(0).ok()
     })
-    .await
-    .unwrap_or(false);
+    .await?;
     if totp {
         score += 20;
         checks.push("{\"name\":\"TOTP enabled\",\"pass\":true,\"points\":20}".into());
@@ -148,8 +150,7 @@ pub async fn security_score(factory: &TxFactory, user: &UserPrincipal) -> String
         &crate::sql::SECURITY_SCORE_BACKUP_CODES,
         |r| r.try_get::<_, i32>(0).ok(),
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     if backup > 0 {
         score += 15;
         checks.push(format!(
@@ -164,8 +165,7 @@ pub async fn security_score(factory: &TxFactory, user: &UserPrincipal) -> String
         &crate::sql::SECURITY_SCORE_FAILED_LOGINS,
         |r| r.try_get::<_, i64>(0).ok(),
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     if fails == 0 {
         score += 10;
         checks.push("{\"name\":\"No recent failed logins\",\"pass\":true,\"points\":10}".into());
@@ -178,19 +178,18 @@ pub async fn security_score(factory: &TxFactory, user: &UserPrincipal) -> String
         &crate::sql::SECURITY_SCORE_DEVICE_COUNT,
         |r| r.try_get::<_, i64>(0).ok(),
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     if devices <= 5 {
         score += 5;
-        checks.push(format!("{{\"device_count\":{devices},\"name\":\"Device count \\u003c= 5\",\"pass\":true,\"points\":5}}"));
+        checks.push(format!("{{\"device_count\":{devices},\"name\":\"Device count <= 5\",\"pass\":true,\"points\":5}}"));
     } else {
-        checks.push(format!("{{\"action\":\"Review and remove unused devices\",\"device_count\":{devices},\"name\":\"Device count \\u003c= 5\",\"pass\":false,\"points\":0}}"));
+        checks.push(format!("{{\"action\":\"Review and remove unused devices\",\"device_count\":{devices},\"name\":\"Device count <= 5\",\"pass\":false,\"points\":0}}"));
     }
-    done(format!(
+    Ok(done(format!(
         "{{\"checks\":[{}],\"score\":{}}}",
         checks.join(","),
         score.min(100)
-    ))
+    )))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

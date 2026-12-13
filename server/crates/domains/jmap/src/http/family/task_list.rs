@@ -98,7 +98,7 @@ fn raw_value(json: String) -> Result<Box<RawValue>, MethodError> {
 }
 
 fn json_string(value: &str) -> Result<Box<RawValue>, MethodError> {
-    raw_value(crate::problem::go_string(value))
+    raw_value(super::seam::json_string(value))
 }
 
 fn encode_raw_map(map: &BTreeMap<&str, Box<RawValue>>) -> Result<String, MethodError> {
@@ -161,7 +161,6 @@ fn task_list_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "SetRequest",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -177,11 +176,7 @@ fn task_list_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
                 .map_err(|e| MethodError::new("invalidArguments", &e.to_string()))?;
             let mut items = Vec::with_capacity(entries.len());
             for (key, item_raw) in entries {
-                let item = decode(
-                    item_raw.get(),
-                    "",
-                    &[("name", Kind::Str), ("color", Kind::Str)],
-                )?;
+                let item = decode(item_raw.get(), &[("name", Kind::Str), ("color", Kind::Str)])?;
                 items.push((key, item));
             }
             for (key, item) in items {
@@ -303,7 +298,6 @@ fn task_list_member_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("listId", Kind::Str),
                 ("add", Kind::Strings),
@@ -389,7 +383,7 @@ fn task_list_member_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_list_tasks<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = decode(cx.args(), "", &[("listId", Kind::Str)])?;
+        let args = decode(cx.args(), &[("listId", Kind::Str)])?;
         let list_id = parse_id(args.str("listId"))
             .ok_or_else(|| MethodError::new("invalidArguments", "invalid listId"))?;
         let raw = worker_read(cx, WorkerRead::TaskListTasks { list: list_id }).await?;
@@ -404,7 +398,6 @@ fn task_list_task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("listId", Kind::Str),
                 ("create", Kind::Raw),
@@ -461,11 +454,7 @@ fn task_assigned_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_assigned_set_status<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = decode(
-            cx.args(),
-            "",
-            &[("taskId", Kind::Str), ("status", Kind::Str)],
-        )?;
+        let args = decode(cx.args(), &[("taskId", Kind::Str), ("status", Kind::Str)])?;
         let task_id = parse_id(args.str("taskId"))
             .ok_or_else(|| MethodError::new("invalidArguments", "invalid taskId"))?;
         let status = args.str("status");

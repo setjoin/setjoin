@@ -31,7 +31,7 @@ impl Watchers {
         }
         let flags = named(direct, &format!("{name}-flags"));
         let policy = named(direct, &format!("{name}-policy"));
-        // feature_toggles is boot-critical in Go; CA setup is separately supervised.
+        // Feature toggles are boot-critical. CA setup is separately supervised.
         let initial = DirectListener::connect(&flags, "config_changed").await?;
         gate.reload_flags().await?;
         Ok(Self(vec![

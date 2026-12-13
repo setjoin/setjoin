@@ -1,13 +1,11 @@
-//! F07 slice `mam` frozen-Go oracle: HTTP wire, committed rows, audit and notifications.
-//! Record mode runs the covered Go binary behind the front door; replay serves the
-//! same requests from Rust with no Go upstream. Every case builds and removes its own
-//! two-domain fixtures and policy maps; `SERIAL` keeps cases from overlapping.
+//! MAM policy, device evidence, scope checks and commit outcomes.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::devices::DevicesRoute;
-use setjoin_conformance::{golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
@@ -23,30 +21,6 @@ struct CutTask(tokio::task::JoinHandle<std::io::Result<commit_wire::CommitCut>>)
 impl Drop for CutTask {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-struct Probe {
-    inner: DevicesRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
     }
 }
 
@@ -70,45 +44,6 @@ pub fn admin_token(user: i64) -> String {
     )
 }
 
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Replace run-specific identities: numeric ids by the key that names them (as numbers
-/// or strings) and timestamps.
-fn mask(v: &mut Value, ids: &[(&str, i64, String)]) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                let named = |n: i64| {
-                    ids.iter()
-                        .find(|(key, id, _)| key == k && *id == n)
-                        .map(|(_, _, name)| name.clone())
-                };
-                if let Some(name) = x.as_i64().and_then(named) {
-                    *x = json!(name);
-                } else if let Some(name) = x
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .and_then(named)
-                {
-                    *x = json!(name);
-                } else {
-                    mask(x, ids);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, ids)),
-        Value::String(s) if timestamp_like(s) => *s = "<timestamp>".into(),
-        _ => {}
-    }
-}
-
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[])
         .await?
@@ -127,9 +62,213 @@ async fn snapshot(c: &tokio_postgres::Client, fx: &Fx, since: &str) -> Result<Va
     }))
 }
 
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
+/// Compare each returned timestamp with a separately queried fixture column.
+async fn time(db: &tokio_postgres::Client, sql: &str, id: i64) -> Result<String, BoxError> {
+    let raw: String = db.query_one(sql, &[&id]).await?.get(0);
+    Ok(raw.parse::<jiff::Timestamp>()?.to_string())
+}
+
+async fn read_body(
+    db: &tokio_postgres::Client,
+    fx: &Fx,
+    action: &str,
+    label: &str,
+) -> Result<Value, BoxError> {
+    match action {
+        "policies" if label == "empty" => Ok(json!({"global":null,"groups":null})),
+        "policies" => {
+            let global = time(
+                db,
+                "SELECT to_jsonb(updated_at)#>>'{}' FROM device_policy WHERE id=$1",
+                981001,
+            )
+            .await?;
+            let group = time(
+                db,
+                "SELECT to_jsonb(updated_at)#>>'{}' FROM device_policy_groups WHERE id=$1",
+                982001,
+            )
+            .await?;
+            Ok(
+                json!({"global":[{"id":981001,"policy_key":"require_pin","policy_value":"true","updated_at":global}],
+         "groups":[{"id":982001,"group_type":"role","group_id":5,"policy_key":"pin_length","policy_value":"6","updated_at":group}]}),
+            )
+        }
+        "devices" => {
+            let mut list = vec![];
+            if label != "empty" {
+                for (id, user, platform, name, os, app, compliance, wipe) in [
+                    (
+                        983001,
+                        fx.a.user,
+                        "ios",
+                        "Own <phone> & device",
+                        "17.2",
+                        "2.1",
+                        "compliant",
+                        false,
+                    ),
+                    (
+                        983002,
+                        fx.b.user,
+                        "android",
+                        "Other phone",
+                        "14",
+                        "2.0",
+                        "non_compliant",
+                        true,
+                    ),
+                    (983003, fx.a.user, "unknown", "", "", "", "unknown", false),
+                    (983004, fx.a.user, "unknown", "", "", "", "unknown", false),
+                ] {
+                    if matches!(label, "foreign" | "rls-scoped") && user == fx.b.user {
+                        continue;
+                    }
+                    let (checked, created) = if id < 983003 {
+                        let by_user="SELECT to_jsonb(last_checkin_at)#>>'{}',to_jsonb(created_at)#>>'{}' FROM mdm_device_state WHERE user_id=$1";
+                        let row = db.query_one(by_user, &[&user]).await?;
+                        (
+                            row.get::<_, String>(0)
+                                .parse::<jiff::Timestamp>()?
+                                .to_string(),
+                            row.get::<_, String>(1)
+                                .parse::<jiff::Timestamp>()?
+                                .to_string(),
+                        )
+                    } else {
+                        (time(db,"SELECT to_jsonb(last_seen)#>>'{}' FROM device_registry WHERE id=$1",id).await?,
+             time(db,"SELECT to_jsonb(first_seen)#>>'{}' FROM device_registry WHERE id=$1",id).await?)
+                    };
+                    list.push(json!({"id":id,"user_id":user,"platform":platform,"device_name":name,"os_version":os,"app_version":app,"compliance_status":compliance,"last_checkin_at":checked,"created_at":created,"wipe_requested":wipe}));
+                }
+            }
+            Ok(json!({"devices":list,"total":list.len()}))
+        }
+        "events" => {
+            let mut events = Vec::new();
+            if !matches!(
+                label,
+                "scope-error" | "registry-only" | "no-fingerprint" | "no-events"
+            ) {
+                let times=db.query("SELECT to_jsonb(occurred_at)#>>'{}' FROM device_events WHERE device_id=984001 ORDER BY occurred_at DESC",&[]).await?;
+                let mut stamps = times.iter().map(|r| {
+                    r.get::<_, String>(0)
+                        .parse::<jiff::Timestamp>()
+                        .map(|t| t.to_string())
+                });
+                if label == "numeric-details" {
+                    let at = stamps.next().ok_or("numeric event")??;
+                    let details: Value = serde_json::from_str(
+                        r#"{"big":9007199254740993,"decimal":1.23456789012345678901234567,"fixed":100000000000000000000,"nested":[1.0,{"minus":0.0}],"scientific":1000000000000000000000,"small":0.0000001,"whole":1.0}"#,
+                    )?;
+                    events.push(json!({"device_id":984001,"event_type":"device_locked","severity":"warn","details":details,"occurred_at":at}));
+                }
+                let at = stamps.next().ok_or("unlocked event")??;
+                events.push(json!({"device_id":984001,"event_type":"device_unlocked","severity":"info","occurred_at":at}));
+                if !matches!(label, "limit-one" | "offset") {
+                    let at = stamps.next().ok_or("locked event")??;
+                    events.push(json!({"device_id":984001,"event_type":"device_locked","severity":"warn","details":{"locked_by":"seed"},"occurred_at":at}));
+                }
+            }
+            Ok(json!({"events":events,"total":events.len()}))
+        }
+        _ => Err("unknown MAM read".into()),
+    }
+}
+
+fn apply_policy(action: &str, label: &str, state: &mut Value) -> Result<(), BoxError> {
+    let policy = state["policies"].as_array_mut().ok_or("policies")?;
+    match action {
+        "global" if label != "empty-map" => {
+            policy[0]["policy_value"] = if label == "html" {
+                expected::keys(label)["require_pin"].clone()
+            } else {
+                json!("false")
+            };
+            policy[0]["touched"] = json!(true);
+        }
+        "device-set" => {
+            let keys = expected::keys(label);
+            for (name, value) in keys.as_object().ok_or("expected object")? {
+                if let Some(row) = policy
+                    .iter_mut()
+                    .find(|v| v["device_id"] == 984001 && v["policy_key"] == *name)
+                {
+                    row["policy_value"] = value.clone();
+                    row["touched"] = json!(true);
+                } else {
+                    let index = policy
+                        .iter()
+                        .position(|v| v["device_id"] == 984001)
+                        .unwrap_or(policy.len());
+                    policy.insert(index,json!({"device_id":984001,"policy_key":name,"policy_value":value,"touched":true}));
+                }
+            }
+        }
+        "device-delete" => policy
+            .retain(|v| v["device_id"] != 984001 || v["policy_key"] != expected::policy_key(label)),
+        "group" if label != "empty-map" => {
+            let group = match label {
+                "negative-id" => -5,
+                "zero-id" => 0,
+                _ => 5,
+            };
+            let row = json!({"group_type":"role","group_id":group,"policy_key":"pin_length","policy_value":"8","touched":true});
+            let groups = state["groups"].as_array_mut().ok_or("group collection")?;
+            if group == 5 {
+                groups[0] = row;
+            } else {
+                groups.insert(0, row);
+            }
+        }
+        "group-delete" => {
+            let name = if label == "escaped-key" {
+                expected::policy_key(label)
+            } else {
+                "pin_length"
+            };
+            state["groups"]
+                .as_array_mut()
+                .ok_or("group collection")?
+                .retain(|r| r["policy_key"] != name);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn evidence(action: &str, label: &str, state: &mut Value) -> Result<&'static str, BoxError> {
+    let (kind, level, details, notice) = match action {
+        "lock" => (
+            "device_locked",
+            "warn",
+            json!({"locked_by":"admin"}),
+            "device_locked",
+        ),
+        "unlock" => (
+            "device_unlocked",
+            "info",
+            json!({"unlocked_by":"admin"}),
+            "device_unlocked",
+        ),
+        "device-set" => (
+            "policy_applied",
+            "info",
+            json!({"keys":expected::keys(label),"source":"admin"}),
+            "policy_updated",
+        ),
+        "group" | "group-delete" => return Ok("group_policy_updated"),
+        _ => return Ok("policy_updated"),
+    };
+    state["events"]
+        .as_array_mut()
+        .ok_or("events")?
+        .push(json!({"device_id":984001,"type":kind,"severity":level,"details":details}));
+    Ok(notice)
+}
+pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let fault = fault.or_else(|| match kind {
+    let fault = match kind {
         "policy-error" => Some("policy-error"),
         "event-error" => Some("event-error"),
         "notify-error" => Some("notify-error"),
@@ -140,23 +279,8 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         "scope-error" => Some("scope-error"),
         "evidence-scope-error" => Some("evidence-scope-error"),
         _ => None,
-    });
-    if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some()
-        && (kind.starts_with("commit-")
-            || kind.ends_with("-status-mutant")
-            || matches!(
-                fault,
-                Some("no-audit" | "no-notify" | "no-tenant-filter" | "double-bump")
-            ))
-    {
-        return Err("mutants require Rust replay without Go".into());
-    }
-    run_inner(action, kind, fault).await
-}
-
-async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
+    };
+    let label = kind;
     let cut = match label {
         "commit-before" => Some(commit_wire::CommitCut::BeforeCommit),
         "commit-after" => Some(commit_wire::CommitCut::AfterCommit),
@@ -168,7 +292,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     let owner = db.connect().await?;
     let fx = Fx::build(&owner, label, action).await?;
     let seeded = fx.seed(&owner, action, label).await;
-    let p = plan(action, label, &fx);
+    let p = plan(action, label);
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -182,8 +306,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    // Faults run real mutated database objects against the unchanged expectation.
-    let schema = format!("gofree_dev2_fault_{}", fx.a.user);
+    let schema = format!("mam_failure_{}", fx.a.user);
     let mut trigger: Option<&str> = None;
     let mut private = false;
     let fault_setup: Result<(), BoxError> = async {
@@ -191,22 +314,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             owner.batch_execute(&format!("CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO setjoin_app, setjoin_worker")).await?;
         }
         match fault {
-            Some("no-audit") => {
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NULL; END $f$; CREATE TRIGGER {schema} BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION {schema}.fault()")).await?;
-                trigger=Some("admin_audit_log");
-            }
-            Some("double-bump") => {
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO device_events(device_id,event_type,severity,details,occurred_at) VALUES(NEW.device_id,NEW.event_type,NEW.severity,NEW.details || '{{\"duplicate\":true}}'::jsonb,NEW.occurred_at); RETURN NEW; END $f$; CREATE TRIGGER {schema} AFTER INSERT ON device_events FOR EACH ROW WHEN (pg_trigger_depth()=0) EXECUTE FUNCTION {schema}.fault()")).await?;
-                trigger=Some("device_events");
-            }
-            Some("no-notify"|"notify-error") => {
-                let stop=if fault==Some("no-notify") {"RETURN;"} else {"RAISE EXCEPTION 'fixture notification rejected';"};
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.pg_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $f$ BEGIN IF p_channel='device_policy' THEN {stop} END IF; PERFORM pg_catalog.pg_notify(p_channel,p_payload); END $f$")).await?;
-                private=true;
-            }
-            Some("no-tenant-filter") => {
-                let columns:String=owner.query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='users' AND column_name<>'domain_id'",&[]).await?.get(0);
-                owner.batch_execute(&format!("CREATE VIEW {schema}.users AS SELECT {columns},{}::bigint AS domain_id FROM public.users; GRANT SELECT ON {schema}.users TO setjoin_app, setjoin_worker",fx.a.domain)).await?;
+            Some("notify-error") => {
+                owner.batch_execute(&format!("CREATE FUNCTION {schema}.pg_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $f$ BEGIN IF p_channel='device_policy' THEN RAISE EXCEPTION 'fixture notification rejected'; END IF; PERFORM pg_catalog.pg_notify(p_channel,p_payload); END $f$")).await?;
                 private=true;
             }
             Some("policy-error"|"event-error") => {
@@ -246,10 +355,6 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         Ok(())
     }.await;
     let mut db = db;
-    // Go's historical non-RLS recordings used the owner request credential.
-    if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() && !label.starts_with("rls") {
-        db.app = Some(db.dsn.clone());
-    }
     if private {
         let with_fault_schema = |dsn: &str| {
             let separator = if dsn.contains('?') { "&" } else { "?" };
@@ -258,34 +363,40 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         db.app = Some(with_fault_schema(db.app_dsn()));
         db.worker = Some(with_fault_schema(db.worker_dsn()));
     }
+
     let result = async {
         seeded?;
         fault_setup?;
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-devices2-http").await?;
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let mut wire=None;
-        let request_dsn=if let Some(cut)=cut {
-            let (dsn,task)=commit_wire::commit_cut_proxy(db.app_dsn(),cut).await;
-            wire=Some(CutTask(task)); dsn
-        } else { db.app_dsn().to_owned() };
-        let exec = setjoin_pg::AppPool::from_dsn_with(&request_dsn, if cut.is_some() {1}else{4}, timeouts)
-            .map_err(|e| e.0)?
-            .with_audit_keys("22".repeat(32), String::new());
+        let timeouts = setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        };
+        let mut wire = None;
+        let request_dsn = if let Some(cut) = cut {
+            let (dsn, task) = commit_wire::commit_cut_proxy(db.app_dsn(), cut).await;
+            wire = Some(CutTask(task));
+            dsn
+        } else {
+            db.app_dsn().to_owned()
+        };
+        let exec = setjoin_pg::AppPool::from_dsn_with(
+            &request_dsn,
+            if cut.is_some() { 1 } else { 4 },
+            timeouts,
+        )
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
         let worker = setjoin_pg::WorkerPool::from_dsn_with(db.worker_dsn(), 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: DevicesRoute {
-                tx_factory: crate::common::tx_factory_with(&exec, &worker),
-                worker,
-                exec,
-                keys: Arc::new(common::recovery_keys()),
-                issuer: "mailserver".into(),
-            },
-            changed_status: mutant,
+        let adapter = DevicesRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
+            worker,
+            exec,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
 
         let gateway = Gateway::new(
@@ -299,10 +410,10 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
-        let send = |sent: &plan::Plan| {
+        let send = |sent: &plan::Plan, head: bool| {
             let uri = format!("/api{}{}", sent.path, sent.query);
             let token = admin_token(fx.a.user);
-            let method = if sent.head { "HEAD" } else { sent.method };
+            let method = if head { "HEAD" } else { sent.method };
             let body = sent.body.clone();
             async move {
                 let request = Request::builder()
@@ -311,165 +422,146 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                     .header("host", "mail.test")
                     .header("origin", "http://mail.test")
                     .header("content-type", "application/json")
-                    .header("x-request-id", "gofree-devices2-oracle")
+                    .header("x-request-id", admin::REQUEST)
                     .header("authorization", format!("Bearer {token}"));
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        if p.repeat {
-            let first = send(&p).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && !(200..300).contains(&status) {
-                return Err(format!("initial {action}: {status} {data:?}").into());
-            }
-        }
-        let since: String = owner.query_one("SELECT clock_timestamp()::text", &[]).await?.get(0);
-        let before = snapshot(&owner, &fx, &since).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut policy_events = db.listen("device_policy").await?;
-        let mut access_events = db.listen("conditional_access").await?;
-        let response = send(&p).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let bytes = common::body_bytes(response).await;
-        let raw = String::from_utf8(bytes.to_vec())?;
-        let after = snapshot(&owner, &fx, &since).await?;
-        let wanted = expected::status(action, label);
-        if recording && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        let ids = fx.ids();
-        let mut audit: Vec<Value> = owner
-            .query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last])
-            .await?
-            .iter()
-            .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
-            .collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) {
-                return Err("invalid audit id".into());
-            }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) {
-                    row[key] = json!("<checksum>");
-                }
-            }
-            let text = fx
-                .names(&row.to_string())
-                .replace(&format!("domain={})", fx.a.domain), "domain=<domain-a>)");
-            *row = serde_json::from_str(&text)?;
-            mask(row, &ids);
-        }
-        let mut notify = vec![];
-        for event in policy_events.drain(&owner).await? {
-            notify.push(json!({"channel":"device_policy","payload":serde_json::from_str::<Value>(&event)?}));
-        }
-        for event in access_events.drain(&owner).await? {
-            let mut payload: Value = serde_json::from_str(&event)?;
-            if payload["at"].is_string() {
-                payload["at"] = json!("<timestamp>");
-            }
-            notify.push(json!({"channel":"conditional_access","payload":payload}));
-        }
-        let text = mask_json_text(&fx.names(&raw), &ids);
-        if let Some(date) = headers.get_mut("date") {
-            *date = json!(["<timestamp>"]);
-        }
-        if let Some(length) = headers.get_mut("content-length") {
-            if p.head {
-                // A HEAD answer carries the length a GET would, which varies with the ids.
-                *length = json!(["<get-length>"]);
+
+        for step in 0..if p.repeat { 2 } else { 1 } {
+            let label = if p.repeat && step == 0 {
+                "success"
             } else {
-                if *length != json!([raw.len().to_string()]) {
-                    return Err("bad wire length".into());
+                label
+            };
+            let window = admin::Window::open(&db, &owner).await?;
+            let mut before = snapshot(&owner, &fx, &window.started).await?;
+            let mut policy_events = db.listen("device_policy").await?;
+            let mut access_events = db.listen("conditional_access").await?;
+            let reply = admin::Reply::read(send(&p, false).await?).await?;
+            if p.head {
+                let head = admin::Reply::read(send(&p, true).await?).await?;
+                check::reply(
+                    head.status,
+                    &head.headers,
+                    &reply.bytes,
+                    200,
+                    Some("application/json"),
+                )?;
+                check::api_headers(&head.headers, admin::REQUEST, &[])?;
+                if !head.bytes.is_empty() {
+                    return Err("nonempty HEAD response".into());
                 }
-                *length = json!([text.len().to_string()]);
             }
-        }
-        let (before, after) = (mask_all(before, &ids, &fx), mask_all(after, &ids, &fx));
-        let effects = json!([{"table":"device_policy+device_policy_groups+device_events","before":before,"after":after}]);
-        let mut request = json!({"method":p.method,"path":p.pattern,"external_path":format!("/api{}",p.pattern)});
-        if !p.query.is_empty() {
-            request["query"] = json!(fx.names(&p.query).replace(&fx.a.user.to_string(), "<admin>").replace(&fx.b.user.to_string(), "<other>"));
-        }
-        if p.head {
-            request["head"] = json!(true);
-        }
-        if !p.recorded_body.is_empty() {
-            request["body"] = json!(p.recorded_body);
-        }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
+            let window = window.collect().await?;
+            let mut audit = vec![];
+            let mut alerts = vec![];
+            let status = expected::status(action, label);
+            let changed = if let Some(cut) = cut {
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    &mut wire.as_mut().ok_or("missing wire proxy")?.0,
+                )
+                .await???;
+                if outcome != cut {
+                    return Err("unexpected COMMIT cut".into());
+                }
+                let op = reply
+                    .headers
+                    .get("x-operation-id")
+                    .ok_or("operation ID")?
+                    .to_str()?;
+                if op.len() != 32 || !op.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("invalid operation ID".into());
+                }
+                reply.with_headers(
+                    503,
+                    &expected::failure(action, label, 503),
+                    &[("x-operation-id", op)],
+                )?;
+                let committed:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE family='F07' AND operation_id=$1::text::uuid)",&[&op]).await?.get(0);
+                if committed != (cut == commit_wire::CommitCut::AfterCommit) {
+                    return Err("missing or unexpected receipt".into());
+                }
+                committed
+            } else if status != 200 {
+                reply.problem(&expected::failure(action, label, status))?;
+                if status == 403 {
+                    audit.push(admin::denied(
+                        &p.path,
+                        if plan::is_read(action) {
+                            "mam.read"
+                        } else {
+                            "mam.write"
+                        },
+                    ));
+                }
+                label == "notify-error"
+                    || (action == "device-set"
+                        && matches!(label, "event-error" | "evidence-scope-error"))
+            } else if plan::is_read(action) {
+                reply.expect(200, &read_body(&owner, &fx, action, label).await?)?;
+                if label == "numeric-details" {
+                    let bytes = std::str::from_utf8(&reply.bytes)?;
+                    if !bytes.contains(r#""decimal":1.23456789012345678901234567"#) {
+                        return Err("event detail decimal was rounded".into());
+                    }
+                }
+                false
+            } else {
+                reply.expect(200, &expected::applied(action, label))?;
+                true
+            };
+            if changed {
+                apply_policy(action, label, &mut before)?;
+                if !matches!(label, "event-error" | "evidence-scope-error") {
+                    let event = evidence(action, label, &mut before)?;
+                    if status == 200 && cut.is_none() {
+                        let version = i64::from(action == "global");
+                        let device =
+                            if matches!(action, "lock" | "unlock" | "device-set" | "device-delete") {
+                                984001
+                            } else {
+                                0
+                            };
+                        alerts.push(json!({"device_id":device,"version":version,"action":event}));
+                    }
+                }
             }
+            let events = policy_events
+                .drain(&owner)
+                .await?
+                .iter()
+                .map(|e| serde_json::from_str::<Value>(e))
+                .collect::<Result<Vec<_>, _>>()?;
+            check::same(
+                "device policy notifications",
+                &json!(alerts),
+                &json!(events),
+            )?;
+            check::same(
+                "access notifications",
+                &json!([]),
+                &json!(access_events.drain(&owner).await?),
+            )?;
+            check::same(
+                "mobile policies and evidence",
+                &before,
+                &snapshot(&owner, &fx, &window.started).await?,
+            )?;
+            window.verify(&audit, &[])?;
+        }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/mam/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{name}.json"));
-        let row_file = dir.join(format!("{name}-row-effects.json"));
-        let route_name = format!("{} {}", p.method, p.pattern);
-        if let Some(cut)=cut {
-            let actual=tokio::time::timeout(std::time::Duration::from_secs(5),&mut wire.as_mut().ok_or("missing wire proxy")?.0).await???;
-            if actual!=cut || status!=503 {return Err(format!("lost COMMIT answered {status}, cut {actual:?}").into());}
-            let op=observation["response"]["headers"]["x-operation-id"][0].as_str().ok_or("unknown outcome omitted operation id")?;
-            if op.len()!=32 || !op.bytes().all(|b|b.is_ascii_hexdigit()) {return Err("invalid unknown operation id".into());}
-            let body:Value=serde_json::from_str(observation["response"]["body"].as_str().ok_or("body")?)?;
-            if body["detail"]!="operation outcome unknown" || body["status"]!=503 {return Err("lost COMMIT claimed a known outcome".into());}
-            let committed:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE family='F07' AND operation_id=$1::text::uuid)",&[&op]).await?.get(0);
-            if committed!=(cut==commit_wire::CommitCut::AfterCommit) {return Err("receipt disagrees with actual COMMIT".into());}
-            if observation["notify"]!=json!([]) || observation["audit"]!=json!([]) {return Err("unknown outcome ran a later phase".into());}
-            let effect=&observation["effects"][0];
-            if committed {
-                let mut success: Value = serde_json::from_slice(&std::fs::read(
-                    dir.join(format!("{action}-success.json")),
-                )?)?;
-                normalize_wave4b_mam_expected(action, "success", &mut success["observation"]);
-                golden::compare(&success["observation"]["effects"][0]["after"], &effect["after"])?;
-            } else {golden::compare(&effect["before"],&effect["after"])?;}
-            eprintln!("COMMIT-LOSS-VERIFIED: {route_name} :: {label}");
-            return Ok(());
-        }
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-            normalize_wave4b_mam_expected(action, label, &mut expected["observation"]);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") {
-                    return Err(format!("mutant failed outside response status: {error}").into());
-                }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(part)=match fault {
-                Some("no-audit")=>Some("/audit"),Some("no-notify")=>Some("/notify"),
-                Some("no-tenant-filter")=>Some("/response/body"),Some("double-bump")=>Some("/effects"),_=>None,
-            } {
-                let error=compared.err().ok_or("planted family mutant survived")?;
-                if status!=expected::status(action,label) || !error.contains(part) {return Err(format!("mutant failed outside {part}: {error}").into());}
-                eprintln!("MUTANT-REJECTED: {route_name} :: {}",fault.unwrap());
-                return Ok(());
-            }
-            compared?;
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
-            normalize_wave4b_mam_effects(action, label, &mut expected["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
@@ -492,125 +584,4 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
     result
-}
-
-/// Wave 4B (#217) deterministic expectation normalization for immutable frozen-Go
-/// MAM goldens (never copies from `actual`):
-/// 1. `events/numeric-details`: exact 64-bit integer formatting preserves
-///    `9007199254740993` (> 2^53) instead of Go float64 rounding (`9007199254740992`).
-/// 2. `global/*`: `rust_mam_global_policy_set` updates the existing global
-///    (`device_id IS NULL`) row in place rather than inserting duplicates, and
-///    emits the true deduplicated global policy count as `version`.
-fn normalize_wave4b_mam_expected(action: &str, label: &str, obs: &mut Value) {
-    if action == "events" && label == "numeric-details" {
-        if let Some(body) = obs
-            .pointer_mut("/response/body")
-            .and_then(|v| v.as_str().map(str::to_owned))
-        {
-            obs["response"]["body"] =
-                json!(body.replace("\"big\":9007199254740992", "\"big\":9007199254740993"));
-        }
-        return;
-    }
-    if action == "global" {
-        normalize_wave4b_mam_effects(action, label, &mut obs["effects"]);
-        if let Some(global_count) = obs
-            .pointer("/effects/0/after/policies")
-            .and_then(Value::as_array)
-            .map(|rows| rows.iter().filter(|r| r["device_id"].is_null()).count())
-        {
-            if let Some(notify) = obs.get_mut("notify").and_then(Value::as_array_mut) {
-                for ev in notify {
-                    if ev.pointer("/payload/version").is_some() {
-                        ev["payload"]["version"] = json!(global_count);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn normalize_wave4b_mam_effects(action: &str, _label: &str, effects: &mut Value) {
-    if action != "global" {
-        return;
-    }
-    for phase in ["before", "after"] {
-        if let Some(rows) = effects
-            .pointer_mut(&format!("/0/{phase}/policies"))
-            .and_then(Value::as_array_mut)
-        {
-            let mut deduped: Vec<Value> = Vec::with_capacity(rows.len());
-            for row in rows.drain(..) {
-                if row["device_id"].is_null() {
-                    let key = row["policy_key"].as_str().unwrap_or("").to_owned();
-                    if let Some(slot) = deduped
-                        .iter_mut()
-                        .find(|r| r["device_id"].is_null() && r["policy_key"] == key)
-                    {
-                        *slot = row;
-                        continue;
-                    }
-                }
-                deduped.push(row);
-            }
-            *rows = deduped;
-        }
-    }
-}
-
-/// JSON text whose key order and spacing are the contract: replace `"key":<id>` values.
-fn mask_json_text(text: &str, ids: &[(&'static str, i64, String)]) -> String {
-    let mut out = text.to_owned();
-    for (key, id, name) in ids {
-        let id = id.to_string();
-        for sep in [":", ": "] {
-            out = out.replace(
-                &format!("\"{key}\"{sep}{id},"),
-                &format!("\"{key}\"{sep}\"{name}\","),
-            );
-            out = out.replace(
-                &format!("\"{key}\"{sep}{id}}}"),
-                &format!("\"{key}\"{sep}\"{name}\"}}"),
-            );
-        }
-    }
-    // Timestamps inside string values.
-    let mut result = String::new();
-    let mut i = 0;
-    while i < out.len() {
-        let rest = &out[i..];
-        if rest.starts_with('"')
-            && rest.len() > 20
-            && rest.is_char_boundary(20)
-            && timestamp_like(&rest[1..20])
-        {
-            if let Some(close) = rest[1..].find('"') {
-                result.push_str("\"<timestamp>\"");
-                i += close + 2;
-                continue;
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        result.push(ch);
-        i += ch.len_utf8();
-    }
-    result
-}
-
-fn mask_all(mut v: Value, ids: &[(&'static str, i64, String)], fx: &Fx) -> Value {
-    let text = fx.names(&v.to_string());
-    v = serde_json::from_str(&text).expect("json");
-    mask(&mut v, ids);
-    v
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if path.exists() || std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

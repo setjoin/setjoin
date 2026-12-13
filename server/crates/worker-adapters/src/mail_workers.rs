@@ -61,8 +61,7 @@ struct Effect {
     targets: Vec<serde_json::Value>,
     event: Option<LifecycleEvent>,
 }
-/// `mailboxlifecycle.event`: `data` stays the reducer's exact jsonb text (Go's
-/// `json.RawMessage`), so the delivered body keeps jsonb's key order.
+/// Keep the reducer's exact JSONB payload and key order through durable enqueue.
 #[derive(Deserialize)]
 struct LifecycleEvent {
     #[serde(default)]
@@ -73,7 +72,7 @@ struct LifecycleEvent {
     data: Option<Box<serde_json::value::RawValue>>,
 }
 impl LifecycleEvent {
-    /// `Time.UTC().Format(time.RFC3339Nano)`; a missing time is Go's zero time.
+    /// UTC with up to nanosecond precision. Missing timestamps use the existing year-one sentinel.
     fn rfc3339_nano(&self) -> Option<String> {
         let Some(text) = &self.time else {
             return Some("0001-01-01T00:00:00Z".into());
@@ -97,8 +96,7 @@ impl MailboxLifecycle {
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) {
         poll_until(stop, || self.tick()).await;
     }
-    /// Go's `webhooks` argument: lifecycle events are enqueued durably through it.
-    /// Without one every lifecycle webhook effect fails, as in Go.
+    /// Lifecycle webhooks require a dispatcher for durable enqueue.
     pub fn with_dispatcher(mut self, dispatcher: Dispatcher) -> Self {
         self.webhooks = Some(dispatcher);
         self
@@ -201,7 +199,7 @@ impl MailboxLifecycle {
             let Ok(id) = effect.effect_id.parse::<i64>() else {
                 return;
             };
-            // Go decodes the whole claim: an unparseable event time fails it.
+            // An unparseable event timestamp fails the whole claim.
             if effect
                 .event
                 .as_ref()
@@ -265,7 +263,7 @@ impl MailboxLifecycle {
                 .await;
             } else if matches!(effect.kind.as_str(), "evict_media" | "lifecycle_webhook") {
                 // A lost/failed acknowledgement is not a processing failure.
-                // Go leaves the lease for recovery rather than calling fail.
+                // Leave the lease available for recovery after a completion failure.
                 if let Err(error) = query_rw(
                     &self.pool,
                     "SELECT mailbox_lifecycle_effect_complete($1,$2)",
@@ -285,7 +283,7 @@ impl MailboxLifecycle {
         for t in targets {
             let room = t["room"].as_str().unwrap_or_default();
             let identity = t["identity"].as_str().unwrap_or_default();
-            // Go continues through the committed horizon even after NotFound.
+            // Continue through the committed horizon even after NotFound.
             // Nil/past horizons perform exactly one attempt.
             let until = t["evictUntil"]
                 .as_str()
@@ -328,9 +326,8 @@ fn uuid(text: &str) -> bool {
         })
 }
 impl MailWork {
-    /// `Worker.dispatchWebhook`: the approved event, a payload reduced to five safe
-    /// keys (values as Go's `map[string]any` decode holds them), the outbox event id
-    /// as the CloudEvent id, then a durable enqueue.
+    /// Durably enqueue only the five approved fields with the original outbox
+    /// event ID. Preserve exact integer generation and mailbox identifiers.
     async fn webhook(&self, item: &Claim) -> Result<(), String> {
         let Some(dispatcher) = &self.webhooks else {
             return Err("mail-work webhook dispatcher unavailable".into());
@@ -339,7 +336,8 @@ impl MailWork {
         let get = |key: &str| {
             payload
                 .and_then(|p| p.get(key))
-                .map_or(serde_json::Value::Null, as_go_decoded)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
         };
         let event_type = payload
             .and_then(|p| p.get("eventType"))
@@ -368,7 +366,7 @@ impl MailWork {
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) {
         poll_until(stop, || self.tick()).await;
     }
-    /// Go's `webhooks` argument: mail-work events are enqueued durably through it.
+    /// Configure durable enqueue of mail-work events.
     pub fn with_dispatcher(mut self, dispatcher: Dispatcher) -> Self {
         self.webhooks = Some(dispatcher);
         self
@@ -380,7 +378,7 @@ impl MailWork {
         }
     }
     pub async fn tick(&self) {
-        // Go isolates the two maintenance failures and still attempts the claim.
+        // A maintenance failure must not prevent claiming queued work.
         for sql in [
             "SELECT mail_work_sla_scan(100)",
             "SELECT mail_work_digest_dispatch(100)",
@@ -460,7 +458,7 @@ impl MailWork {
     }
 }
 
-// Both Go workers drain immediately, then create a five-second ticker. A
+// Both workers drain immediately, then create a five-second ticker. A
 // shutdown cancels in-flight DB/peripheral work, including horizon sleeps.
 async fn poll_until<F, Fut>(stop: impl std::future::Future<Output = ()>, mut tick: F)
 where
@@ -475,24 +473,5 @@ where
     loop {
         tokio::select! {biased; _=&mut stop=>return,_=ticks.tick()=>{}}
         tokio::select! {biased; _=&mut stop=>return,_=tick()=>{}}
-    }
-}
-
-/// A JSON value as Go's `map[string]any` decode holds it: every number is a float64.
-fn as_go_decoded(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .and_then(serde_json::Number::from_f64)
-            .map_or_else(|| value.clone(), serde_json::Value::Number),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(as_go_decoded).collect())
-        }
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), as_go_decoded(v)))
-                .collect(),
-        ),
-        other => other.clone(),
     }
 }

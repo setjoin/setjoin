@@ -19,7 +19,6 @@ pub struct Fx {
     pub tf: i64,
     pub role: i64,
     pub a_domain: String,
-    pub b_domain: String,
     /// Global admins who request purges (`req` in A, `reqb` in B) and the designated approver.
     pub req: i64,
     pub reqb: i64,
@@ -34,8 +33,6 @@ pub struct Fx {
     pub preview: String,
     pub purge: String,
     pub approval: i64,
-    /// Schedule bodies embed a per-run preview digest, so their request digest is unverifiable.
-    pub hide_request_digest: bool,
 }
 
 pub const KEY: &str = "5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10";
@@ -66,27 +63,16 @@ pub fn is_lifecycle(action: &str) -> bool {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Mailbox,
-    Folder,
-}
-
 pub struct Plan {
     pub method: &'static str,
-    pub pattern: &'static str,
     pub path: String,
     pub query: String,
-    pub recorded_query: String,
     pub body: String,
-    pub recorded_body: String,
     pub lifecycle: bool,
     pub language: Option<&'static str>,
-    /// Whether a response `id` names a folder (else a mailbox).
-    pub id_is_folder: bool,
     /// Extra request headers (sent form; the key and reason are fixed text).
     pub headers: Vec<(&'static str, String)>,
-    /// Send the request once before the observed one.
+    /// Check both attempts independently.
     pub repeat: bool,
 }
 
@@ -146,12 +132,9 @@ impl Fx {
             &[&tu, &a.domain, &format!("mbox1-t@{a_domain}")]).await?.get(0);
         let s: i64 = c.query_one("INSERT INTO mailboxes (user_id,domain_id,email,display_name,type,is_primary) VALUES ($1,$2,$3,'Secondary','personal',FALSE) RETURNING id",
             &[&tu, &a.domain, &format!("mbox1-s@{a_domain}")]).await?.get(0);
-        let folder = |mb: i64, parent: Option<i64>, name: &'static str, path: &'static str| {
-            let c = c;
-            async move {
-                let id: i64 = c.query_one("INSERT INTO folders (mailbox_id,parent_id,name,path) VALUES ($1,$2,$3,$4) RETURNING id", &[&mb, &parent, &name, &path]).await?.get(0);
-                Ok::<i64, BoxError>(id)
-            }
+        let folder = |mb: i64, parent: Option<i64>, name: &'static str, path: &'static str| async move {
+            let id: i64 = c.query_one("INSERT INTO folders (mailbox_id,parent_id,name,path) VALUES ($1,$2,$3,$4) RETURNING id", &[&mb, &parent, &name, &path]).await?.get(0);
+            Ok::<i64, BoxError>(id)
         };
         let proj = folder(s, None, "Projects", "Projects").await?;
         let child = folder(s, Some(proj), "2026", "Projects/2026").await?;
@@ -172,16 +155,12 @@ impl Fx {
             .await?
             .get(0);
         fixture::message(c, s, inbox, &[inbox], false).await?;
-        // The frozen Go process recomputes used_bytes at startup; set what it would (the
-        // replay has no Go process, and the list responses show the value).
+        // The list response includes the exact number of bytes used by the seeded message.
         c.execute(
             "UPDATE mailboxes SET used_bytes=COALESCE((SELECT sum(size_bytes) FROM messages WHERE mailbox_id=mailboxes.id),0) WHERE domain_id=ANY($1)",
             &[&vec![a.domain, b.domain]],
         )
         .await?;
-        // The frozen Go process recomputes used_bytes at startup; set what it would (the
-        // replay has no Go process, and the list responses show the value).
-        c.execute("UPDATE mailboxes SET used_bytes=COALESCE((SELECT sum(size_bytes) FROM messages WHERE mailbox_id=mailboxes.id),0) WHERE domain_id=ANY($1)", &[&vec![a.domain, b.domain]]).await?;
         let ru = user(
             c,
             a.domain,
@@ -236,7 +215,6 @@ impl Fx {
             tf,
             role,
             a_domain,
-            b_domain,
             req,
             reqb,
             appr,
@@ -248,7 +226,6 @@ impl Fx {
             preview: String::new(),
             purge: String::new(),
             approval: 0,
-            hide_request_digest: false,
         })
     }
 
@@ -304,6 +281,14 @@ impl Fx {
 
     /// The database state a lifecycle case starts from (seeded the way an operator would).
     pub async fn seed(&mut self, c: &Client, action: &str, label: &str) -> Result<(), BoxError> {
+        if matches!(action, "list" | "get") || label == "rename-held" {
+            c.execute(
+                "UPDATE mailboxes SET litigation_hold=TRUE, deleted_purge_days=60, spam_purge_days=0 \
+                 WHERE id=$1 AND domain_id=$2",
+                &[&self.s, &self.a.domain],
+            )
+            .await?;
+        }
         if !is_lifecycle(action) {
             return Ok(());
         }
@@ -451,158 +436,21 @@ impl Fx {
         fixture::remove(c, &self.b).await?;
         Ok(())
     }
-
-    /// `(key, id, placeholder)`: every id a response, audit row or snapshot may carry.
-    pub async fn ids(
-        &self,
-        c: &Client,
-        id_is_folder: bool,
-    ) -> Result<Vec<(&'static str, i64, String)>, BoxError> {
-        let mut out: Vec<(&'static str, i64, String)> = vec![];
-        let users = [
-            (self.a.user, "<admin>"),
-            (self.b.user, "<other>"),
-            (self.tu, "<target>"),
-            (self.u2, "<second>"),
-            (self.ub, "<other-user>"),
-            (self.guest, "<guest>"),
-            (self.req, "<requester>"),
-            (self.reqb, "<other-requester>"),
-            (self.appr, "<approver>"),
-            (self.ru, "<reconnect-owner>"),
-        ];
-        for key in [
-            "userId",
-            "user_id",
-            "actor_id",
-            "bound_user_id",
-            "boundUserId",
-            "target_user_id",
-            "from_user_id",
-            "to_user_id",
-            "approverUserId",
-            "updated_by",
-            "created_by",
-            "requested_by",
-            "approved_by",
-            "actor_user_id",
-            "purged_by",
-            "requester_user_id",
-            "approver_ref",
-        ] {
-            for (id, name) in users {
-                out.push((key, id, name.to_string()));
-            }
-        }
-        let domains = vec![self.a.domain, self.b.domain];
-        let mailboxes = c
-            .query(
-                "SELECT id, email FROM mailboxes WHERE domain_id=ANY($1)",
-                &[&domains],
-            )
-            .await?;
-        for row in &mailboxes {
-            let (id, email): (i64, String) = (row.get(0), row.get(1));
-            let name = format!(
-                "<mailbox {}>",
-                email
-                    .replace(&self.a_domain, "host-a.test")
-                    .replace(&self.b_domain, "host-b.test")
-                    .replace(&self.a_email_domain(), "host-a.test")
-            );
-            for key in [
-                "mailboxId",
-                "mailbox_id",
-                "target_id",
-                "targetId",
-                "target_mailbox_id",
-            ] {
-                out.push((key, id, name.clone()));
-            }
-            if !id_is_folder {
-                out.push(("id", id, name));
-            }
-        }
-        let folders = c.query("SELECT f.id, m.email, f.path FROM folders f JOIN mailboxes m ON m.id=f.mailbox_id WHERE m.domain_id=ANY($1)", &[&domains]).await?;
-        for row in &folders {
-            let (id, email, path): (i64, String, String) = (row.get(0), row.get(1), row.get(2));
-            let name = format!(
-                "<folder {}:{path}>",
-                email
-                    .replace(&self.a_domain, "host-a.test")
-                    .replace(&self.b_domain, "host-b.test")
-            );
-            out.push(("parentId", id, name.clone()));
-            if id_is_folder {
-                out.push(("id", id, name));
-            }
-        }
-        let requesters = vec![self.a.user, self.req, self.reqb];
-        let approvals = c
-            .query(
-                "SELECT id FROM approval_requests WHERE consumer_type='mailbox.purge' AND requester_user_id=ANY($1)",
-                &[&requesters],
-            )
-            .await?;
-        for row in &approvals {
-            let id: i64 = row.get(0);
-            for key in ["approvalRequestId", "approval_request_id"] {
-                out.push((key, id, "<approval>".to_string()));
-            }
-        }
-        Ok(out)
-    }
-
-    fn a_email_domain(&self) -> String {
-        self.a_domain.clone()
-    }
-
-    /// Domain names carry a per-run suffix.
-    pub fn names(&self, text: &str) -> String {
-        let text = text
-            .replace(&self.a_domain, "host-a.test")
-            .replace(&self.b_domain, "host-b.test");
-        if self.purge.is_empty() {
-            text
-        } else {
-            text.replace(&self.purge, "<purge>")
-        }
-    }
 }
 
-fn get(pattern: &'static str, path: String) -> Plan {
+fn get(path: String) -> Plan {
     Plan {
         method: "GET",
-        pattern,
         path,
         query: String::new(),
-        recorded_query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         lifecycle: false,
         language: None,
-        id_is_folder: false,
         headers: Vec::new(),
         repeat: false,
     }
 }
-fn with_body(
-    method: &'static str,
-    pattern: &'static str,
-    path: String,
-    body: impl Into<String>,
-) -> Plan {
-    let body = body.into();
-    Plan {
-        method,
-        recorded_body: body.clone(),
-        body,
-        ..get(pattern, path)
-    }
-}
-
-/// The request of an (action, label) case. Bodies use `<name>` tokens for ids; the sent
-/// form substitutes real ids, the recorded form keeps the token.
+/// Bind the fixture IDs to the request body and query.
 pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
     let mailbox_target = match label {
         "global" if action == "delete" => fx.s,
@@ -611,9 +459,8 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
         "invalid" | "bad-id" => 0,
         _ => fx.s,
     };
-    let sub = |text: &str| -> (String, String) {
-        let real = text
-            .replace("<s>", &fx.s.to_string())
+    let sub = |text: &str| {
+        text.replace("<s>", &fx.s.to_string())
             .replace("<t>", &fx.tu.to_string())
             .replace("<u2>", &fx.u2.to_string())
             .replace("<ub>", &fx.ub.to_string())
@@ -635,41 +482,23 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
             .replace("<approver>", &fx.appr.to_string())
             .replace("<admin>", &fx.a.user.to_string())
             .replace("<reason>", REASON)
-            .replace("<other-admin>", &fx.b.user.to_string());
-        (real, text.to_owned())
+            .replace("<other-admin>", &fx.b.user.to_string())
     };
-    let json_body = |method: &'static str, pattern: &'static str, path: String, body: &str| {
-        let (real, recorded) = sub(body);
-        Plan {
-            method,
-            pattern,
-            path,
-            query: String::new(),
-            recorded_query: String::new(),
-            body: real,
-            recorded_body: recorded,
-            lifecycle: false,
-            language: None,
-            id_is_folder: false,
-            headers: Vec::new(),
-            repeat: false,
-        }
+    let json_body = |method: &'static str, path: String, body: &str| Plan {
+        method,
+        path,
+        query: String::new(),
+        body: sub(body),
+        lifecycle: false,
+        language: None,
+        headers: Vec::new(),
+        repeat: false,
     };
     let with_query = |mut p: Plan, query: &str| {
-        let (real, recorded) = sub(query);
-        p.query = real;
-        p.recorded_query = recorded;
+        p.query = sub(query);
         p
     };
-    let mut p = plan_inner(
-        action,
-        label,
-        fx,
-        &sub,
-        &json_body,
-        &with_query,
-        mailbox_target,
-    );
+    let mut p = plan_inner(action, label, fx, &json_body, &with_query, mailbox_target);
     if label == "repeat" {
         p.repeat = true;
     }
@@ -680,14 +509,13 @@ fn plan_inner(
     action: &str,
     label: &str,
     fx: &Fx,
-    sub: &dyn Fn(&str) -> (String, String),
-    json_body: &dyn Fn(&'static str, &'static str, String, &str) -> Plan,
+    json_body: &dyn Fn(&'static str, String, &str) -> Plan,
     with_query: &dyn Fn(Plan, &str) -> Plan,
     mailbox_target: i64,
 ) -> Plan {
     match action {
         "list" => {
-            let p = get("/admin/mailboxes", "/admin/mailboxes".to_owned());
+            let p = get("/admin/mailboxes".to_owned());
             let q = match label {
                 "q" | "global-q" => "?q=mbox1-s",
                 "q-escape" => "?q=%25%5F",
@@ -703,18 +531,15 @@ fn plan_inner(
             };
             with_query(p, q)
         }
-        "get" => get(
-            "/admin/mailboxes/{id}",
-            format!(
-                "/admin/mailboxes/{}",
-                match label {
-                    "invalid" => "abc".into(),
-                    "zero" => "0".into(),
-                    "plus" => format!("+{}", fx.s),
-                    _ => mailbox_target.to_string(),
-                }
-            ),
-        ),
+        "get" => get(format!(
+            "/admin/mailboxes/{}",
+            match label {
+                "invalid" => "abc".into(),
+                "zero" => "0".into(),
+                "plus" => format!("+{}", fx.s),
+                _ => mailbox_target.to_string(),
+            }
+        )),
         "create" => {
             let body = match label {
                 "success" => {
@@ -726,12 +551,18 @@ fn plan_inner(
                 "display-email" => {
                     r#"{"userId":<t>,"email":"mbox1-new@<a-domain>","quotaBytes":5}"#
                 }
+                "quoted-display" => {
+                    r#"{"userId":<t>,"email":"\"(Team)\" <mbox1-new@<a-domain>>","quotaBytes":5}"#
+                }
                 "zero-quota" => r#"{"userId":<t>,"email":"mbox1-new@<a-domain>","quotaBytes":0}"#,
                 "foreign" => r#"{"userId":<ub>,"email":"mbox1-new@<a-domain>","quotaBytes":1000}"#,
                 "invalid" => r#"{"userId":0,"email":""}"#,
                 "bad-json" => r#"{"userId":"#,
                 "typed" => r#"{"userId":"1","email":"x@y.test"}"#,
                 "bad-email" => r#"{"userId":<t>,"email":"not-an-email","quotaBytes":1}"#,
+                "leading-comment" => {
+                    r#"{"userId":<t>,"email":" (c)mbox1-new@<a-domain>","quotaBytes":1}"#
+                }
                 "dots" => r#"{"userId":<t>,"email":"a..b@example.test","quotaBytes":1}"#,
                 "leading-dot" => r#"{"userId":<t>,"email":".ab@example.test","quotaBytes":1}"#,
                 "no-dot-domain" => r#"{"userId":<t>,"email":"ab@localhost","quotaBytes":1}"#,
@@ -741,7 +572,6 @@ fn plan_inner(
                 "long-email" => {
                     return json_body(
                         "POST",
-                        "/admin/mailboxes",
                         "/admin/mailboxes".into(),
                         &format!(
                             r#"{{"userId":<t>,"email":"{}@<a-domain>","quotaBytes":1}}"#,
@@ -771,7 +601,7 @@ fn plan_inner(
                 }
                 _ => r#"{"userId":<t>,"email":"mbox1-new@<a-domain>","quotaBytes":1000}"#,
             };
-            json_body("POST", "/admin/mailboxes", "/admin/mailboxes".into(), body)
+            json_body("POST", "/admin/mailboxes".into(), body)
         }
         "update" => {
             let body = match label {
@@ -779,6 +609,9 @@ fn plan_inner(
                     r#"{"displayName":"Renamed","quotaBytes":2048,"enabled":false,"litigationHold":true,"deletedPurgeDays":30,"spamPurgeDays":7}"#
                 }
                 "partial" => r#"{"displayName":"Only Name"}"#,
+                "rename-held" => {
+                    r#"{"displayName":"Renamed","deletedPurgeDays":60,"spamPurgeDays":0}"#
+                }
                 "empty" => r#"{}"#,
                 "bad-json" => r#"{"displayName":"#,
                 "typed" => r#"{"enabled":"yes"}"#,
@@ -796,12 +629,7 @@ fn plan_inner(
                 "huge-purge-missing" => MISSING.to_string(),
                 _ => mailbox_target.to_string(),
             };
-            json_body(
-                "PUT",
-                "/admin/mailboxes/{id}",
-                format!("/admin/mailboxes/{target}"),
-                body,
-            )
+            json_body("PUT", format!("/admin/mailboxes/{target}"), body)
         }
         "delete" => {
             let target = if label == "invalid" {
@@ -809,10 +637,7 @@ fn plan_inner(
             } else {
                 mailbox_target.to_string()
             };
-            let mut p = get(
-                "/admin/mailboxes/{id}",
-                format!("/admin/mailboxes/{target}"),
-            );
+            let mut p = get(format!("/admin/mailboxes/{target}"));
             p.method = "DELETE";
             p.lifecycle = label == "gate";
             p
@@ -823,13 +648,7 @@ fn plan_inner(
                 "zero" => "0".to_string(),
                 _ => mailbox_target.to_string(),
             };
-            let mut p = get(
-                "/admin/mailboxes/{id}/folders",
-                format!("/admin/mailboxes/{target}/folders"),
-            );
-            // Each listed folder's `id` names a folder, not the mailbox.
-            p.id_is_folder = true;
-            p
+            get(format!("/admin/mailboxes/{target}/folders"))
         }
         "folder-create" => {
             let target = match label {
@@ -850,14 +669,7 @@ fn plan_inner(
                 "slash" => r#"{"name":"a/b"}"#,
                 _ => r#"{"name":"Archive2"}"#,
             };
-            let mut p = json_body(
-                "POST",
-                "/admin/mailboxes/{id}/folders",
-                format!("/admin/mailboxes/{target}/folders"),
-                body,
-            );
-            p.id_is_folder = true;
-            p
+            json_body("POST", format!("/admin/mailboxes/{target}/folders"), body)
         }
         "folder-update" | "folder-delete" => {
             let target = match label {
@@ -872,10 +684,9 @@ fn plan_inner(
                 "child" => fx.child.to_string(),
                 _ => fx.proj.to_string(),
             };
-            let pattern = "/admin/mailboxes/{id}/folders/{folderId}";
             let path = format!("/admin/mailboxes/{target}/folders/{folder}");
             if action == "folder-delete" {
-                let mut p = get(pattern, path);
+                let mut p = get(path);
                 p.method = "DELETE";
                 p
             } else {
@@ -891,7 +702,7 @@ fn plan_inner(
                     "backslash" => r#"{"name":"a\\1b"}"#,
                     _ => r#"{"name":"Work"}"#,
                 };
-                json_body("PUT", pattern, path, body)
+                json_body("PUT", path, body)
             }
         }
         "preview" | "retained" | "parity" | "transition" | "purge" | "approval" | "execute"
@@ -908,7 +719,7 @@ fn lifecycle_plan(
     action: &str,
     label: &str,
     fx: &Fx,
-    json_body: &dyn Fn(&'static str, &'static str, String, &str) -> Plan,
+    json_body: &dyn Fn(&'static str, String, &str) -> Plan,
     _with_query: &dyn Fn(Plan, &str) -> Plan,
 ) -> Plan {
     let target = match label {
@@ -952,9 +763,8 @@ fn lifecycle_plan(
         p.headers = headers.clone();
         p
     };
-    let jb = |method: &'static str, pattern: &'static str, path: String, body: String| {
-        with(json_body(method, pattern, path, &body))
-    };
+    let jb =
+        |method: &'static str, path: String, body: String| with(json_body(method, path, &body));
     let shape = |body: String| -> String {
         match label {
             "bad-json" => "{\"action\":".into(),
@@ -973,18 +783,9 @@ fn lifecycle_plan(
         }
     };
     match action {
-        "preview" => with(get_with(
-            "/admin/mailboxes/{id}/lifecycle/preview",
-            format!("/admin/mailboxes/{target}/lifecycle/preview"),
-        )),
-        "retained" => with(get_with(
-            "/admin/mailboxes/retained",
-            "/admin/mailboxes/retained".into(),
-        )),
-        "parity" => with(get_with(
-            "/admin/mailboxes/lifecycle/parity",
-            "/admin/mailboxes/lifecycle/parity".into(),
-        )),
+        "preview" => with(get(format!("/admin/mailboxes/{target}/lifecycle/preview"))),
+        "retained" => with(get("/admin/mailboxes/retained".into())),
+        "parity" => with(get("/admin/mailboxes/lifecycle/parity".into())),
         "transition" => {
             let (act, extra) = match label {
                 "resume" | "resume-disabled" | "not-bound" => ("resume", String::new()),
@@ -1013,7 +814,6 @@ fn lifecycle_plan(
             );
             let mut p = jb(
                 "POST",
-                "/admin/mailboxes/{id}/lifecycle",
                 format!("/admin/mailboxes/{target}/lifecycle"),
                 shape(body),
             );
@@ -1035,13 +835,11 @@ fn lifecycle_plan(
             );
             let mut p = jb(
                 "POST",
-                "/admin/mailboxes/{id}/purge",
                 format!("/admin/mailboxes/{target}/purge"),
                 shape(body),
             );
             if label == "upper-digest" {
                 p.body = p.body.replace("<digest-upper>", &fx.preview.to_uppercase());
-                p.recorded_body = p.recorded_body.replace("<digest-upper>", "<DIGEST>");
             }
             p
         }
@@ -1066,12 +864,7 @@ fn lifecycle_plan(
                 "unknown-field" => body.replacen('{', "{\"extra\":1,", 1),
                 _ => body,
             };
-            let mut p = jb(
-                "POST",
-                "/admin/mailbox-purge-approvals/{id}",
-                format!("/admin/mailbox-purge-approvals/{id}"),
-                body,
-            );
+            let mut p = jb("POST", format!("/admin/mailbox-purge-approvals/{id}"), body);
             p.headers.clear();
             p.repeat = label == "repeat";
             p
@@ -1087,19 +880,10 @@ fn lifecycle_plan(
             };
             let body =
                 format!("{{\"idempotencyKey\":\"{key_text}\",\"reason\":\"{reason_text}\"}}");
-            let pattern: &'static str = if action == "execute" {
-                "/admin/mailbox-purges/{id}/execute"
-            } else {
-                "/admin/mailbox-purges/{id}/cancel"
-            };
             let path = format!("/admin/mailbox-purges/{id}/{action}");
-            let mut p = jb("POST", pattern, path, shape(body));
+            let mut p = jb("POST", path, shape(body));
             p.repeat = label == "repeat";
             p
         }
     }
-}
-
-fn get_with(pattern: &'static str, path: String) -> Plan {
-    get(pattern, path)
 }

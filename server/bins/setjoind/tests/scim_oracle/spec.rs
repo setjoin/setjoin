@@ -1,5 +1,4 @@
-//! Request shapes per (route action, case label). Placeholders in goldens use
-//! names (`<alice>`); the real ids are substituted here.
+//! SCIM requests and their status and asynchronous effects.
 use super::World;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
@@ -25,10 +24,7 @@ pub struct Request {
 }
 pub struct Case {
     pub request: Request,
-    pub method_name: &'static str,
-    pub pattern: &'static str,
-    pub query_label: String,
-    pub body_label: String,
+
     pub status: u16,
     /// Expected welcome mails and authserver revocation calls.
     pub welcome: usize,
@@ -37,28 +33,7 @@ pub struct Case {
 
 const SCIM: &str = "application/scim+json";
 
-struct B<'a> {
-    w: &'a World,
-}
-
 pub fn spec(action: &str, label: &str, w: &World) -> Case {
-    let mut case = build(action, label, w);
-    match (action, label) {
-        ("users-list", "sync") => {
-            case.query_label = "syncToken=<source-a>|2026-10-01T12:00:02Z".into()
-        }
-        ("users-list", "sync-foreign") => {
-            case.query_label = "syncToken=<source-b>|2026-10-01T12:00:00Z".into()
-        }
-        ("users-list", "filter-id") => case.query_label = "filter=id%20eq%20<alice>".into(),
-        ("users-create", "too-large") => case.body_label = "<userName of 1 MiB + 10 bytes>".into(),
-        _ => {}
-    }
-    case
-}
-
-fn build(action: &str, label: &str, w: &World) -> Case {
-    let b = B { w };
     let (alice, bob, group) = (w.alice, w.bob, w.group_a);
     // (method, pattern, path, query, body, token, status, welcome, revokes)
     let user = |id: &str| format!("/scim/v2/Users/{id}");
@@ -69,7 +44,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ))
     };
     let mk = |method: &'static str,
-              pattern: &'static str,
+              _pattern: &'static str,
               path: String,
               query: &str,
               body: &str,
@@ -94,16 +69,11 @@ fn build(action: &str, label: &str, w: &World) -> Case {
                 auth: Auth::Token(tok),
                 body: body.to_owned(),
             },
-            method_name: method,
-            pattern,
-            query_label: query.to_owned(),
-            body_label: body.to_owned(),
             status,
             welcome,
             revokes,
         }
     };
-    let _ = &b;
     let new_user = |ext: &str| {
         format!(
             "{{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"externalId\":\"{ext}\",\"userName\":\"{ext}-{}@{}\",\"name\":{{\"givenName\":\"New\",\"familyName\":\"Person\"}},\"displayName\":\"New <Person>\",\"emails\":[{{\"value\":\"{ext}-{}@{}\",\"primary\":true}}],\"phoneNumbers\":[{{\"value\":\"555\"}}],\"title\":\"Analyst\",\"active\":true,\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User\":{{\"department\":\"\"}}}}",
@@ -113,8 +83,6 @@ fn build(action: &str, label: &str, w: &World) -> Case {
     let patch = |ops: &str| {
         format!("{{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":{ops}}}")
     };
-    let name = |n: &str| w_id(w, n).to_string();
-    let _ = &name;
 
     const USERS: &str = "/scim/v2/Users";
     const USER: &str = "/scim/v2/Users/{id}";
@@ -136,6 +104,14 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("sp", "empty-bearer") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Bearer "),
         ("sp", "wrong-scheme") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Basic abc"),
         // Users list
+        ("users-list", "bad-user-row") => mk("GET", USERS, USERS.into(), "", "", Tok::A, 500, 0, 0),
+        ("users-get", "bad-user-row") => mk("GET", USER, user(&alice_id), "", "", Tok::A, 500, 0, 0),
+        ("users-put", "bad-user-row") => mk("PUT", USER, user(&alice_id), "", "{\"userName\":\"x\"}", Tok::A, 500, 0, 0),
+        ("users-patch", "bad-user-row") => mk("PATCH", USER, user(&alice_id), "", &patch("[]"), Tok::A, 500, 0, 0),
+        ("users-delete", "bad-user-row") => mk("DELETE", USER, user(&bob_id), "", "", Tok::A, 500, 0, 0),
+        ("groups-list", "bad-group-row" | "bad-member-row") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 500, 0, 0),
+        ("groups-get", "bad-group-row" | "bad-member-row") => mk("GET", GROUP, grp(&group_id), "", "", Tok::A, 500, 0, 0),
+        ("groups-patch", "bad-group-row") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[]"), Tok::A, 500, 0, 0),
         ("users-list", "success") => mk("GET", USERS, USERS.into(), "", "", Tok::A, 200, 0, 0),
         ("users-list", "foreign") => mk("GET", USERS, USERS.into(), "", "", Tok::B, 200, 0, 0),
         ("users-list", "invalid") => mk("GET", USERS, USERS.into(), "filter=bogus", "", Tok::A, 400, 0, 0),
@@ -147,14 +123,14 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("users-list", "filter-active") => mk("GET", USERS, USERS.into(), &filter("active eq true"), "", Tok::A, 200, 0, 0),
         ("users-list", "filter-unsupported") => mk("GET", USERS, USERS.into(), &filter("password_hash eq x"), "", Tok::A, 400, 0, 0),
         ("users-list", "filter-bad-op") => mk("GET", USERS, USERS.into(), &filter("userName gt x"), "", Tok::A, 400, 0, 0),
-        ("users-list", "filter-co-bool") => mk("GET", USERS, USERS.into(), &filter("active co tr"), "", Tok::A, 500, 0, 0),
-        ("users-list", "filter-bad-bool") => mk("GET", USERS, USERS.into(), &filter("active eq maybe"), "", Tok::A, 500, 0, 0),
+        ("users-list", "filter-co-bool") => mk("GET", USERS, USERS.into(), &filter("active co tr"), "", Tok::A, 400, 0, 0),
+        ("users-list", "filter-bad-bool") => mk("GET", USERS, USERS.into(), &filter("active eq maybe"), "", Tok::A, 400, 0, 0),
         ("users-list", "filter-empty") => mk("GET", USERS, USERS.into(), &filter("userName eq nobody"), "", Tok::A, 200, 0, 0),
         ("users-list", "page") => mk("GET", USERS, USERS.into(), "startIndex=2&count=1", "", Tok::A, 200, 0, 0),
         ("users-list", "page-bad") => mk("GET", USERS, USERS.into(), "startIndex=0&count=abc", "", Tok::A, 200, 0, 0),
         ("users-list", "sync") => mk("GET", USERS, USERS.into(), &format!("syncToken={}", sync_token(w.src_a, "2026-10-01T12:00:02Z")), "", Tok::A, 200, 0, 0),
-        ("users-list", "sync-bad") => mk("GET", USERS, USERS.into(), "syncToken=%25%25", "", Tok::A, 500, 0, 0),
-        ("users-list", "sync-foreign") => mk("GET", USERS, USERS.into(), &format!("syncToken={}", sync_token(w.src_b, "2026-10-01T12:00:00Z")), "", Tok::A, 500, 0, 0),
+        ("users-list", "sync-bad") => mk("GET", USERS, USERS.into(), "syncToken=%25%25", "", Tok::A, 400, 0, 0),
+        ("users-list", "sync-foreign") => mk("GET", USERS, USERS.into(), &format!("syncToken={}", sync_token(w.src_b, "2026-10-01T12:00:00Z")), "", Tok::A, 400, 0, 0),
         ("users-list", "legacy") => mk("GET", USERS, USERS.into(), "", "", Tok::Legacy, 401, 0, 0),
         // Users create
         ("users-create", "success") => mk("POST", USERS, USERS.into(), "", &new_user("new-one"), Tok::A, 201, 1, 0),
@@ -168,7 +144,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("users-create", "json-content-type") => with_ct(mk("POST", USERS, USERS.into(), "", &new_user("new-json"), Tok::A, 201, 1, 0), Some("application/json; charset=utf-8")),
         ("users-create", "too-large") => mk("POST", USERS, USERS.into(), "", &format!("{{\"userName\":\"{}\"}}", "x".repeat((1 << 20) + 10)), Tok::A, 413, 0, 0),
         ("users-create", "repeat") => mk("POST", USERS, USERS.into(), "", &new_user("new-one"), Tok::A, 201, 1, 0),
-        ("users-create", "disabled-on-create") => mk("POST", USERS, USERS.into(), "", &new_user("new-off").replace("\"active\":true", "\"active\":false"), Tok::A, 500, 0, 0),
+        ("users-create", "disabled-on-create") => mk("POST", USERS, USERS.into(), "", &new_user("new-off").replace("\"active\":true", "\"active\":false"), Tok::A, 201, 0, 0),
         // Users get
         ("users-get", "success") => mk("GET", USER, user(&alice_id), "", "", Tok::A, 200, 0, 0),
         ("users-get", "foreign") => mk("GET", USER, user(&alice_id), "", "", Tok::B, 404, 0, 0),
@@ -191,7 +167,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("users-patch", "bad-id") => mk("PATCH", USER, user("abc"), "", &patch("[]"), Tok::A, 400, 0, 0),
         ("users-patch", "bad-json") => mk("PATCH", USER, user(&alice_id), "", "[", Tok::A, 400, 0, 0),
         ("users-patch", "deactivate") => mk("PATCH", USER, user(&bob_id), "", &patch("[{\"op\":\"replace\",\"path\":\"active\",\"value\":false}]"), Tok::A, 200, 0, 1),
-        ("users-patch", "null-active") => mk("PATCH", USER, user(&bob_id), "", &patch("[{\"op\":\"replace\",\"value\":null}]"), Tok::A, 200, 0, 1),
+        ("users-patch", "null-active") => mk("PATCH", USER, user(&bob_id), "", &patch("[{\"op\":\"replace\",\"value\":null}]"), Tok::A, 400, 0, 0),
         ("users-patch", "object-active") => mk("PATCH", USER, user(&bob_id), "", &patch("[{\"op\":\"replace\",\"value\":{\"active\":false}}]"), Tok::A, 400, 0, 0),
         ("users-patch", "remove-title") => mk("PATCH", USER, user(&alice_id), "", &patch("[{\"op\":\"remove\",\"path\":\"title\"}]"), Tok::A, 200, 0, 0),
         ("users-patch", "remove-active") => mk("PATCH", USER, user(&alice_id), "", &patch("[{\"op\":\"remove\",\"path\":\"active\"}]"), Tok::A, 400, 0, 0),
@@ -207,6 +183,8 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("users-delete", "missing") => mk("DELETE", USER, user("999999999"), "", "", Tok::A, 404, 0, 0),
         ("users-delete", "repeat") => mk("DELETE", USER, user(&bob_id), "", "", Tok::A, 204, 0, 1),
         // Groups list
+        ("groups-list", "members-unavailable") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 500, 0, 0),
+        ("groups-get", "members-unavailable") => mk("GET", GROUP, grp(&group_id), "", "", Tok::A, 500, 0, 0),
         ("groups-list", "success") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 200, 0, 0),
         ("groups-list", "foreign") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::B, 200, 0, 0),
         ("groups-list", "invalid") => none_auth(mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 401, 0, 0)),
@@ -218,7 +196,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("groups-create", "invalid") => mk("POST", GROUPS, GROUPS.into(), "", "{\"externalId\":\"new-team\"}", Tok::A, 400, 0, 0),
         ("groups-create", "invalid-json") => mk("POST", GROUPS, GROUPS.into(), "", "nope", Tok::A, 400, 0, 0),
         ("groups-create", "unknown-member") => mk("POST", GROUPS, GROUPS.into(), "", "{\"externalId\":\"new-team\",\"displayName\":\"T\",\"members\":[{\"value\":\"ext-ghost\"}]}", Tok::A, 403, 0, 0),
-        ("groups-create", "rls-members") => mk("POST", GROUPS, GROUPS.into(), "", "{\"externalId\":\"new-team\",\"displayName\":\"T\",\"members\":[{\"value\":\"ext-alice\"}]}", Tok::A, 403, 0, 0),
+        ("groups-create", "rls-members") => mk("POST", GROUPS, GROUPS.into(), "", "{\"externalId\":\"new-team\",\"displayName\":\"T\",\"members\":[{\"value\":\"ext-alice\"}]}", Tok::A, 201, 0, 0),
         ("groups-create", "repeat") => mk("POST", GROUPS, GROUPS.into(), "", "{\"externalId\":\"new-team\",\"displayName\":\"New <Team>\",\"members\":[{\"value\":\"ext-alice\"}]}", Tok::A, 201, 0, 0),
         // Groups get
         ("groups-get", "success") => mk("GET", GROUP, grp(&group_id), "", "", Tok::A, 200, 0, 0),
@@ -234,7 +212,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("groups-patch", "single-member") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[{\"op\":\"add\",\"path\":\"members\",\"value\":{\"value\":\"ext-bob\"}}]"), Tok::A, 200, 0, 0),
         ("groups-patch", "unknown-member") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"ext-ghost\"}]}]"), Tok::A, 403, 0, 0),
         ("groups-patch", "bad-id") => mk("PATCH", GROUP, grp("abc"), "", &patch("[]"), Tok::A, 400, 0, 0),
-        ("groups-patch", "rls-members") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"ext-bob\"}]}]"), Tok::A, 403, 0, 0),
+        ("groups-patch", "rls-members") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"ext-bob\"}]}]"), Tok::A, 200, 0, 0),
         ("groups-patch", "repeat") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"ext-bob\"}]}]"), Tok::A, 200, 0, 0),
         // Groups delete
         ("groups-delete", "success") => mk("DELETE", GROUP, grp(&group_id), "", "", Tok::A, 204, 0, 0),
@@ -245,9 +223,6 @@ fn build(action: &str, label: &str, w: &World) -> Case {
     }
 }
 
-fn w_id(_w: &World, _n: &str) -> i64 {
-    0
-}
 fn none_auth(mut c: Case) -> Case {
     c.request.auth = Auth::None;
     c

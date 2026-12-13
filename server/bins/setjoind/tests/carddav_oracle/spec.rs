@@ -27,7 +27,7 @@ pub fn spec(route: &str, label: &str, user: i64, other: i64) -> Spec {
         match label {
             "cross-tenant"=>{
                 if matches!(kind,"get"|"propfind"){s.path=format!("/carddav/gal/u{other}.vcf");s.wanted=404;}
-                if kind=="query"{s.body=s.body.replace("</r:addressbook-query>",&format!("<c:filter><c:prop-filter name=\"FN\"><c:text-match>cal5-other</c:text-match></c:prop-filter></c:filter></r:addressbook-query>"));}
+                if kind=="query"{s.body=s.body.replace("</r:addressbook-query>","<c:filter><c:prop-filter name=\"FN\"><c:text-match>cal5-other</c:text-match></c:prop-filter></c:filter></r:addressbook-query>");}
                 if kind=="multiget"{s.body=s.body.replace(&format!("<d:href>/gal/u{user}.vcf</d:href>"),"");}
             }
             "invalid-input"=>match kind {
@@ -53,7 +53,7 @@ pub fn spec(route: &str, label: &str, user: i64, other: i64) -> Spec {
             s.body = "x".repeat((1 << 20) + 1);
             s.wanted = 413;
         }
-        if label == "db-fault" {
+        if matches!(label, "db-fault" | "directory-fault" | "missing-revision") {
             s.wanted = 500;
         }
         return s;
@@ -203,7 +203,23 @@ pub fn spec(route: &str, label: &str, user: i64, other: i64) -> Spec {
             s.path = format!("/carddav/{BOOK}/");
             s.headers.push(("depth", "0".into()));
         }
-        "bad-json" => s.wanted = if route == "put-update" { 400 } else { 404 },
+        "bad-json" | "bad-resource" | "unloaded" | "late-read" | "book-fault" => {
+            if route == "multiget" {
+                s.body = s.body.replace(
+                    "</r:addressbook-multiget>",
+                    &format!("<d:href>/{BOOK}/cal5-later.vcf</d:href></r:addressbook-multiget>"),
+                );
+            }
+            if route == "propfind" && label != "book-fault" {
+                let target = if label == "bad-resource" {
+                    "resource"
+                } else {
+                    "members"
+                };
+                s = spec(route, target, user, other);
+            }
+            s.wanted = 500;
+        }
         "encoded" => {
             s.path = s.path.replacen("/carddav/", "/%63arddav/", 1);
             s.wanted = 404;

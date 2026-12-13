@@ -2,6 +2,14 @@
 
 Family 9 has 24 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
+The [HTTP adapter](../../admin-adapters/src/rules.rs) checks the entire UTF-8
+JSON document, including ignored fields, and rejects duplicate keys. Command
+fields, condition nodes, actions and template parameters require named
+properties. DELETE accepts an empty body or a JSON object. Malformed bodies
+return 400 `invalid-json` before a mutation. The
+[rule cases](../../../bins/setjoind/tests/rules_oracle/cases.rs) exercise these
+requests against the gateway and verify stored state, audit and notifications.
+
 Rule and template writes, including retroactive apply, have a 64 KiB streaming body cap. Overflow returns a 413 Problem Details response. Personal programs
 have a separate 16 KiB per-program cap, 20 conditions and 20 actions, and
 200-byte names. JSON condition programs support a root leaf, a flat conjunction,
@@ -99,15 +107,16 @@ or a normalized sender for 168 hours from each application. A program with
 only suppressed actions leaves no attribution. Each match and
 rescue advances Rule state, sync intent and mailbox audit with its own data.
 The [SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue) describes
-retention after deletion, retries and cleanup. The legacy rule oracle also
-requires zero match and rescue counts and NULL last-match times on its
-unapplied configuration fixtures.
+retention after deletion, retries and cleanup. The unapplied configuration fixtures
+require zero match and rescue counts and NULL last-match times.
 
-Gateway tests include the legacy oracle with explicit #833 wire and #834
-enqueue-effect expectations,
-transaction cut checks, and the EdgeContract cutover scenarios in the
-suite_calendar_mail target. The suite_misc target covers concurrent admission,
-duplicate requests at the cap, and status compatibility with legacy handles.
+The `rules::` cases in `suite_calendar_mail` submit personal, administrator
+and template requests through the gateway. They check complete wire and
+enqueue effects (#833, #834), both actors' persisted rows, journal and audit,
+notifications, repeat operations and transport cuts. EdgeContract scenarios
+decode the generated DTOs for all three unsaved rule previews. `suite_misc`
+covers concurrent admission, duplicate requests at the cap and compatibility
+with legacy handles.
 SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.

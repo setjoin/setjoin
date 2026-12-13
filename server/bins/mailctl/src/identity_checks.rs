@@ -1,4 +1,4 @@
-//! Typed identity response validation mirrors frozen Go; unknown additive fields are ignored.
+//! Typed identity response validation permits unknown additive fields.
 use crate::{
     client::Failure,
     part_b::{array, number, text, uuid},

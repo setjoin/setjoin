@@ -1,39 +1,12 @@
-//! F01 slice `users` frozen-Go oracle: HTTP wire, committed rows and audit.
-//! Record mode runs the covered Go binary behind the front door; replay mode
-//! serves the same requests from Rust with no Go upstream.
+//! Admin user operations against the HTTP host and disposable PostgreSQL.
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::admin_identity::AdminIdentityRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-struct Probe {
-    inner: AdminIdentityRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
-
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use p256::ecdsa::{signature::Signer, SigningKey};
@@ -70,55 +43,6 @@ fn route(action: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn timestamp_like(s: &str) -> bool {
-    s.len() >= 20 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b'T'
-}
-
-fn mask(v: &mut Value, ids: &[(i64, &str)], key: &str) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                mask(x, ids, k);
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, ids, key)),
-        Value::Number(n) => {
-            if matches!(
-                key,
-                "user_id" | "target_id" | "actor_id" | "user" | "by" | "mailbox" | "domain"
-            ) {
-                // Users, mailboxes and domains draw from separate sequences that
-                // can coincide; each key only names its own kind.
-                let wanted = match key {
-                    "mailbox" => "-mailbox>",
-                    "domain" => "-domain>",
-                    _ => "",
-                };
-                if let Some(id) = n.as_i64() {
-                    if let Some((_, name)) = ids.iter().find(|(i, name)| {
-                        *i == id
-                            && if wanted.is_empty() {
-                                matches!(*name, "<target>" | "<admin>" | "<other>")
-                            } else {
-                                name.ends_with(wanted)
-                            }
-                    }) {
-                        *v = json!(name);
-                    }
-                }
-            }
-        }
-        Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-01") {
-                *s = "<timestamp>".into();
-            } else if matches!(key, "checksum" | "prev_checksum") && !s.is_empty() {
-                *s = "<checksum>".into();
-            }
-        }
-        _ => {}
-    }
-}
-
 async fn rows(c: &tokio_postgres::Client, sql: &str, ids: &[i64]) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[&ids])
         .await?
@@ -126,70 +50,209 @@ async fn rows(c: &tokio_postgres::Client, sql: &str, ids: &[i64]) -> Result<Vec<
         .map(|r| serde_json::from_str(&r.get::<_, String>(0)).map_err(Into::into))
         .collect()
 }
+
 async fn snapshot(
     c: &tokio_postgres::Client,
     users: &[i64],
     mailboxes: &[i64],
 ) -> Result<Value, BoxError> {
     Ok(json!({
-        "aliases": rows(c, "SELECT jsonb_build_object('mailbox',mailbox_id,'email',email,'primary',is_primary,'domain',domain_id)::text FROM aliases WHERE mailbox_id=ANY($1) ORDER BY email", mailboxes).await?,
-        "quota": rows(c, "SELECT jsonb_build_object('mailbox',id,'quota_bytes',quota_bytes,'sending_quota_day',sending_quota_day,'email',jmap_email_state,'tags',jmap_mailbox_state)::text FROM mailboxes WHERE id=ANY($1) ORDER BY id", mailboxes).await?,
-        "entitlements": rows(c, "SELECT jsonb_build_object('user',user_id,'app',app,'enabled',enabled,'by',updated_by)::text FROM user_app_entitlements WHERE user_id=ANY($1) ORDER BY user_id,app", users).await?,
-        "passwords": rows(c, "SELECT jsonb_build_object('user',user_id,'name',name,'revoked',revoked_at IS NOT NULL)::text FROM app_passwords WHERE user_id=ANY($1) ORDER BY user_id,name", users).await?,
+        "aliases": rows(c, "SELECT to_jsonb(a)::text FROM aliases a WHERE mailbox_id=ANY($1) ORDER BY id", mailboxes).await?,
+        "quota": rows(c, "SELECT to_jsonb(m)::text FROM mailboxes m WHERE id=ANY($1) ORDER BY id", mailboxes).await?,
+        "users": rows(c, "SELECT to_jsonb(u)::text FROM users u WHERE id=ANY($1) ORDER BY id", users).await?,
+        "entitlements": rows(c, "SELECT to_jsonb(e)::text FROM user_app_entitlements e WHERE user_id=ANY($1) ORDER BY user_id,app", users).await?,
+        "passwords": rows(c, "SELECT to_jsonb(p)::text FROM app_passwords p WHERE user_id=ANY($1) ORDER BY user_id,id", users).await?,
+        "sessions": rows(c, "SELECT to_jsonb(s)::text FROM sessions s WHERE user_id=ANY($1) ORDER BY user_id,id", users).await?,
+        "tokens": rows(c, "SELECT to_jsonb(o)::text FROM oauth_tokens o WHERE user_id=ANY($1) ORDER BY user_id,id", users).await?,
     }))
 }
 
-/// Name the target user and alias ids that appear in request paths (`instance`, audit targets).
-fn name_paths(text: &str, target: i64, alias: &str) -> String {
-    let mut out = text.to_owned();
-    for suffix in ["/", "\"", "?", "\\", "|"] {
-        out = out.replace(
-            &format!("/admin/users/{target}{suffix}"),
-            &format!("/admin/users/<target>{suffix}"),
-        );
-        if !alias.is_empty() {
-            out = out.replace(
-                &format!("/aliases/{alias}{suffix}"),
-                &format!("/aliases/<alias>{suffix}"),
-            );
+async fn timestamp(c: &tokio_postgres::Client) -> Result<String, BoxError> {
+    Ok(c.query_one("SELECT clock_timestamp()::text", &[])
+        .await?
+        .get(0))
+}
+
+async fn generated(
+    c: &tokio_postgres::Client,
+    start: &str,
+    value: &Value,
+) -> Result<Value, BoxError> {
+    let stamp = value.as_str().ok_or("missing generated timestamp")?;
+    if !c
+        .query_one(
+            "SELECT $1::text::timestamptz BETWEEN $2::text::timestamptz AND clock_timestamp()",
+            &[&stamp, &start],
+        )
+        .await?
+        .get::<_, bool>(0)
+    {
+        return Err("timestamp outside command window".into());
+    }
+    Ok(value.clone())
+}
+const REQUEST_ID: &str = "admin-user-api";
+const APPS: [&str; 7] = [
+    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet",
+];
+
+/// Match the public status and problem payload, including endpoint-specific extensions.
+fn refusal(action: &str, label: &str, path: &str) -> Option<Value> {
+    let blank = |status, detail| Some(check::problem(status, path, detail));
+    let typed = |status, kind: &str, title: &str, detail| {
+        let mut value = check::problem(status, path, detail);
+        value["type"] = json!(format!("https://setjoin.com/errors/{kind}"));
+        value["title"] = json!(title);
+        value
+    };
+    match (action, label) {
+        (_, "denied") => Some(check::problem(403, "", "Forbidden")),
+        ("users", "invalid") => Some(check::problem(400, "", "invalid URL encoding")),
+        ("users", "bad-user-row" | "flags-unavailable") => blank(500, "database error"),
+        ("sessions", "invalid") => Some(check::problem(400, "", "bad id")),
+        ("sessions", "foreign" | "missing") => Some(check::problem(404, "", "not found")),
+        ("app-passwords", "invalid") => Some(check::problem(400, "", "invalid user id")),
+        ("alias-remove", "invalid") => blank(400, "invalid id"),
+        ("alias-add", "invalid" | "folded") | ("quota-set", "bad-json" | "folded") => {
+            blank(400, "invalid JSON")
         }
-    }
-    out
-}
-
-/// Replace `"key":N` and `"key":"N"` occurrences for the named ids.
-fn name_ids(text: &str, key: &str, ids: &[(i64, String)]) -> String {
-    let mut out = text.to_owned();
-    for (id, name) in ids {
-        out = out
-            .replace(
-                &format!("\"{key}\":{id},"),
-                &format!("\"{key}\":\"{name}\","),
-            )
-            .replace(
-                &format!("\"{key}\":{id}}}"),
-                &format!("\"{key}\":\"{name}\"}}"),
-            )
-            .replace(
-                &format!("\"{key}\":\"{id}\""),
-                &format!("\"{key}\":\"{name}\""),
+        ("alias-add", "empty") => blank(400, "email required"),
+        ("alias-add", "bad-email") => blank(400, "invalid email format"),
+        ("alias-add", "reserved") => blank(400, "email local-part is reserved (RFC 2142)"),
+        ("alias-add", "foreign") => blank(404, "primary mailbox not found"),
+        ("alias-add", "dup" | "repeat") => blank(409, "alias already exists"),
+        ("quota-set", "invalid" | "nonpositive") => blank(400, "no fields to update"),
+        ("quota" | "quota-set", "foreign" | "missing") => blank(404, "mailbox not found"),
+        ("user", "foreign" | "missing") => blank(404, "user not found"),
+        ("app-access", "invalid") => Some(typed(
+            400,
+            "validation-failed",
+            "Bad Request",
+            "invalid user id",
+        )),
+        ("app-access-set", "invalid") => Some(typed(
+            400,
+            "validation-failed",
+            "Validation Failed",
+            "invalid user id",
+        )),
+        ("app-access-set", "empty" | "bad-body") => Some(typed(
+            400,
+            "validation-failed",
+            "Bad Request",
+            "request body must be JSON with an 'enabled' boolean",
+        )),
+        ("app-access-set", "foreign") => {
+            Some(typed(404, "not-found", "Not Found", "user not found"))
+        }
+        ("app-access-set", "missing-user") => {
+            let mut v = check::problem(404, path, "notFound");
+            v["type"] = json!("https://setjoin.com/problems/reducer/bz033");
+            v["code"] = json!("BZ033");
+            v["retryable"] = json!(false);
+            v["remediation"] =
+                json!("Refresh the target identifier and retry only if the resource still exists.");
+            Some(v)
+        }
+        ("app-access-set", "bad-app") => {
+            let mut v = typed(
+                422,
+                "validation-failed",
+                "Validation Failed",
+                "unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet",
             );
+            v["invalid-params"] = json!([{"field":"app","message":"unknown app"}]);
+            Some(v)
+        }
+        (_, "invalid" | "zero") => blank(400, "invalid user id"),
+        _ => None,
     }
-    out
 }
 
-/// Cases share fixed fixture keys and global windows (audit id, receipts), so they run one at a time.
+fn view(
+    account: &fixture::Account,
+    label: &str,
+    domain: &str,
+    timestamp: &str,
+    list: bool,
+) -> Value {
+    let name = format!("admin1-{label}");
+    let mut v = json!({"id":account.user,"email":format!("{name}@{domain}"),"displayName":name,
+        "enabled":true,"isLocalAdmin":false,"createdAt":timestamp,"manageable":list,"isSelf":label=="admin"});
+    if list {
+        v["mailboxId"] = json!(account.mailbox);
+    }
+    v
+}
+
+struct Users<'a> {
+    admin: &'a fixture::Account,
+    other: &'a fixture::Account,
+    target: &'a fixture::Account,
+    domains: [&'a str; 3],
+    alias: i64,
+    oauth: i64,
+    passwords: &'a [(i64, String)],
+}
+
+impl Users<'_> {
+    fn read(&self, action: &str, label: &str) -> Result<Value, BoxError> {
+        let [a, b, t] = self.domains;
+        let target = || {
+            view(
+                self.target,
+                "target",
+                t,
+                "2026-10-01T12:00:02.25Z",
+                action == "users",
+            )
+        };
+        let other = || view(self.other, "other", b, "2026-10-01T12:00:01.5Z", true);
+        let admin = || view(self.admin, "admin", a, "2026-10-01T12:00:00Z", true);
+        Ok(match (action, label) {
+            ("user", _) => target(),
+            ("users", "foreign" | "filtered" | "paged") => json!([other()]),
+            ("users", "scoped") => json!([target()]),
+            ("users", _) => json!([target(), other(), admin()]),
+            ("aliases" | "app-passwords", "foreign") => json!([]),
+            ("aliases", _) => {
+                json!([{"id":self.alias,"isPrimary":false,"email":format!("admin1-alt@{t}")}])
+            }
+            ("quota", _) => {
+                json!({"quotaBytes":50_i64*1024*1024*1024,"usedBytes":0,"sendingQuotaDay":500,"sendingSentToday":0})
+            }
+            ("app-access", _) => {
+                json!(APPS.map(|app| json!({"app":app,"enabled":label=="foreign"||app!="chat"})))
+            }
+            ("app-passwords", _) => {
+                let password = |name: &str| -> Result<Value, BoxError> {
+                    let id = self
+                        .passwords
+                        .iter()
+                        .find(|p| p.1 == name)
+                        .ok_or("missing password fixture")?
+                        .0;
+                    Ok(json!({"id":id,"name":name,"createdAt":"2026-10-01T09:00:00Z"}))
+                };
+                let mut laptop = password("laptop")?;
+                laptop["lastUsedAt"] = json!("2026-10-01T10:00:00.125Z");
+                let mut phone = password("phone")?;
+                phone["expiresAt"] = json!("2100-01-01T00:00:00Z");
+                phone["revokedAt"] = json!("2026-10-01T11:00:00Z");
+                json!([laptop, password("watch")?, phone])
+            }
+            ("sessions", _) => json!({"sessions":[
+                {"id":"admin1-session","kind":"web","client_id":"","device":"Agent <1>","location":"192.0.2.7","last_used_at":"2026-10-01T10:00:00Z","auth_method":"password"},
+                {"id":self.oauth.to_string(),"kind":"oauth","client_id":"admin1-client","device":"","location":"","last_used_at":"2026-10-01T08:00:00Z","auth_method":"imap"}]}),
+            _ => return Err(format!("unspecified action {action}/{label}").into()),
+        })
+    }
+}
+
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run_inner(action, kind, fault).await
-}
-
-async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let Some(mut db) = Db::for_case("admin1-http") else {
+    let Some(db) = Db::for_case("admin1-http") else {
         return Ok(());
     };
     let owner = db.connect().await?;
@@ -212,7 +275,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         domain_of(b.domain).await?,
         domain_of(t.domain).await?,
     );
-    // Deterministic creation times exercise Go's trimmed RFC 3339 rendering.
+    // Include both whole-second and fractional creation times.
     for (user, at) in [
         (a.user, "2026-10-01T12:00:00Z"),
         (b.user, "2026-10-01T12:00:01.5Z"),
@@ -290,19 +353,14 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         )
         .await?
         .get(0);
-    let aliases: Vec<(i64, String)> = owner
-        .query(
-            "SELECT id, replace(email,'@'||$2,'@host-t.test') FROM aliases WHERE mailbox_id=$1",
-            &[&t.mailbox, &domain_t],
+
+    let alias_id: i64 = owner
+        .query_one(
+            "SELECT id FROM aliases WHERE mailbox_id=$1 AND email=$2",
+            &[&t.mailbox, &alt],
         )
         .await?
-        .iter()
-        .map(|r| {
-            let id: i64 = r.get(0);
-            let email: String = r.get(1);
-            (id, format!("alias:{email}"))
-        })
-        .collect();
+        .get(0);
     let passwords: Vec<(i64, String)> = owner
         .query(
             "SELECT id,name FROM app_passwords WHERE user_id=$1",
@@ -310,9 +368,9 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         )
         .await?
         .iter()
-        .map(|r| (r.get(0), format!("password:{}", r.get::<_, String>(1))))
+        .map(|r| (r.get(0), r.get::<_, String>(1)))
         .collect();
-    // Go's usage recount would otherwise write the fixture's message sizes into the golden.
+    // These cases start with an empty mailbox for each principal.
     for mailbox in [a.mailbox, b.mailbox, t.mailbox] {
         owner
             .execute("DELETE FROM messages WHERE mailbox_id=$1", &[&mailbox])
@@ -334,89 +392,18 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    // Faults run real mutated database objects against the unchanged expectation.
-    let schema = format!("gofree_admin1_fault_{}", a.user);
-    let mut private = false;
-    let mut trigger = None;
-    match fault {
-        Some("no-audit") => {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.user_id={} THEN RETURN NULL; END IF; RETURN NEW; END $fault$;CREATE TRIGGER {schema} BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION {schema}.fault();", a.user)).await?;
-            trigger = Some("admin_audit_log");
-        }
-        Some("double-bump") => {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.id={} THEN UPDATE mailboxes SET jmap_email_state=jmap_email_state+2 WHERE id={}; END IF; RETURN NEW; END $fault$;CREATE TRIGGER {schema} AFTER UPDATE ON mailboxes FOR EACH ROW EXECUTE FUNCTION {schema}.fault();", t.mailbox, a.mailbox)).await?;
-            trigger = Some("mailboxes");
-        }
-        Some("no-tenant-filter") => {
-            // Private views that drop domain scoping so cross-tenant requests
-            // reach the underlying handler / reducer unguarded.
-            let mut statements = format!(
-                "CREATE SCHEMA {schema};GRANT USAGE ON SCHEMA {schema} TO setjoin_app, setjoin_worker;"
-            );
-            for (table, col, expr) in [
-                ("users", "domain_id", format!("{}::bigint", b.domain)),
-                ("mailboxes", "domain_id", format!("{}::bigint", b.domain)),
-                (
-                    "admin_role_assignments",
-                    "domain_override",
-                    "NULL::bigint".to_string(),
-                ),
-                (
-                    "admin_role_groups",
-                    "domain_scope",
-                    "NULL::bigint".to_string(),
-                ),
-            ] {
-                let columns: String = owner
-                    .query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name<>$2", &[&table, &col])
-                    .await?
-                    .get(0);
-                statements.push_str(&format!("CREATE VIEW {schema}.{table} AS SELECT {columns},{expr} AS {col} FROM public.{table};GRANT SELECT,UPDATE ON {schema}.{table} TO setjoin_app, setjoin_worker;"));
-            }
-            owner.batch_execute(&statements).await?;
-            private = true;
-        }
-        _ => {}
-    }
-    let worker_dsn = if private {
-        let sep = if db.app.as_deref().unwrap_or(&db.dsn).contains('?') {
-            "&"
-        } else {
-            "?"
-        };
-        db.app = Some(format!(
-            "{}{sep}options=-csearch_path%3D{schema}%2Cpublic",
-            db.app.as_deref().unwrap_or(&db.dsn)
-        ));
-        let wsep = if db.dsn.contains('?') { "&" } else { "?" };
-        format!("{}{wsep}options=-csearch_path%3D{schema}%2Cpublic", db.dsn)
-    } else {
-        db.dsn.clone()
-    };
-    let ids: Vec<(i64, &str)> = vec![
-        (t.user, "<target>"),
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-        (a.mailbox, "<admin-mailbox>"),
-        (b.mailbox, "<other-mailbox>"),
-        (t.mailbox, "<target-mailbox>"),
-        (a.domain, "<admin-domain>"),
-        (b.domain, "<other-domain>"),
-        (t.domain, "<target-domain>"),
-    ];
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin1-http").await?;
-        let recording = go.is_some();
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = common::patient_worker(&worker_dsn, 4)?
-            .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
+        let worker =
+            common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+        let adapter = AdminIdentityRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            exec,
+            worker: Some(worker),
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
-
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
@@ -438,14 +425,17 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         };
         let alias_part = match (action, label) {
             ("alias-remove", "invalid") => "bad".to_string(),
-            _ => aliases.iter().find(|(_, n)| n.contains("alt")).map(|(i, _)| i.to_string()).unwrap_or_default(),
+            _ => alias_id.to_string(),
         };
         let app_part = match (action, label) {
             ("app-access-set", "bad-app") => "nope".to_string(),
             ("app-access-set", "update") => "chat".to_string(),
             _ => "tasks".to_string(),
         };
-        let mut path = pattern.replace("{id}", &user_part).replace("{aliasId}", &alias_part).replace("{app}", &app_part);
+        let mut path = pattern
+            .replace("{id}", &user_part)
+            .replace("{aliasId}", &alias_part)
+            .replace("{app}", &app_part);
         let mut query = String::new();
         let mut body = String::new();
         match (action, label) {
@@ -453,192 +443,271 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             ("users", "filtered") => query = "q=ADMIN1-oth".into(),
             ("users", "paged") => query = "q=admin1-&limit=1&offset=1".into(),
             ("users", _) => query = "q=admin1-".into(),
-            ("alias-add", l) => body = match l {
-                "invalid" => "{\"email\":".into(),
-                "empty" => json!({"email":""}).to_string(),
-                "bad-email" => json!({"email":"not-an-email"}).to_string(),
-                "reserved" => json!({"email":format!("postmaster@{domain_t}")}).to_string(),
-                "dup" => json!({"email":alt}).to_string(),
-                "folded" => json!({"EMAIL":format!(" Admin1-New@{} ", domain_t.to_uppercase())}).to_string() + " trailing",
-                _ => json!({"email":format!("Admin1-New@{domain_t}")}).to_string(),
-            },
-            ("quota-set", l) => body = match l {
-                "invalid" => "{}".into(),
-                "bad-json" => "{\"quotaBytes\":".into(),
-                "partial" => json!({"quotaBytes":5000}).to_string(),
-                "nonpositive" => json!({"quotaBytes":-1,"sendingQuotaDay":0}).to_string(),
-                "folded" => json!({"QUOTABYTES":4096,"sendingQuotaDay":null}).to_string() + " trailing",
-                _ => json!({"quotaBytes":123456789,"sendingQuotaDay":77}).to_string(),
-            },
-            ("app-access-set", l) => body = match l {
-                "bad-body" => json!({"enabled":"yes"}).to_string(),
-                "empty" => String::new(),
-                "update" => json!({"enabled":true}).to_string(),
-                _ => json!({"enabled":false}).to_string(),
-            },
+            ("alias-add", l) => {
+                body = match l {
+                    "invalid" => "{\"email\":".into(),
+                    "empty" => json!({"email":""}).to_string(),
+                    "bad-email" => json!({"email":"not-an-email"}).to_string(),
+                    "reserved" => json!({"email":format!("postmaster@{domain_t}")}).to_string(),
+                    "dup" => json!({"email":alt}).to_string(),
+                    "folded" => {
+                        json!({"EMAIL":format!(" Admin1-New@{} ", domain_t.to_uppercase())}).to_string()
+                            + " trailing"
+                    }
+                    _ => json!({"email":format!("Admin1-New@{domain_t}")}).to_string(),
+                }
+            }
+            ("quota-set", l) => {
+                body = match l {
+                    "invalid" => "{}".into(),
+                    "bad-json" => "{\"quotaBytes\":".into(),
+                    "partial" => json!({"quotaBytes":5000}).to_string(),
+                    "nonpositive" => json!({"quotaBytes":-1,"sendingQuotaDay":0}).to_string(),
+                    "folded" => {
+                        json!({"QUOTABYTES":4096,"sendingQuotaDay":null}).to_string() + " trailing"
+                    }
+                    _ => json!({"quotaBytes":123456789,"sendingQuotaDay":77}).to_string(),
+                }
+            }
+            ("app-access-set", l) => {
+                body = match l {
+                    "bad-body" => json!({"enabled":"yes"}).to_string(),
+                    "empty" => String::new(),
+                    "update" => json!({"enabled":true}).to_string(),
+                    _ => json!({"enabled":false}).to_string(),
+                }
+            }
             _ => {}
         }
-        if !query.is_empty() { path = format!("{path}?{query}"); }
+        if !query.is_empty() {
+            path = format!("{path}?{query}");
+        }
         let send = |body: String| {
             let uri = format!("/api{path}");
             let token = admin_token(a.user);
             async move {
-                Ok::<_, BoxError>(common::send(address, Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-admin1-oracle").header("authorization", format!("Bearer {token}")).body(common::full(body))?).await)
+                Ok::<_, BoxError>(
+                    common::send(
+                        address,
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("host", "mail.test")
+                            .header("origin", "http://mail.test")
+                            .header("content-type", "application/json")
+                            .header("x-request-id", REQUEST_ID)
+                            .header("authorization", format!("Bearer {token}"))
+                            .body(common::full(body))?,
+                    )
+                    .await,
+                )
             }
         };
-        if label == "repeat" {
-            let first = send(body.clone()).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && !matches!(status, 201 | 204) {
-                return Err(format!("initial {action}: {status} {data:?}").into());
-            }
-        }
         let users = [t.user, a.user, b.user];
         let mailboxes = [a.mailbox, b.mailbox, t.mailbox];
-        let before = snapshot(&owner, &users, &mailboxes).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut alerts = db.listen("admin:alert").await?;
-        let response = send(body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let after = snapshot(&owner, &users, &mailboxes).await?;
-        let audit_raw: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        let mut audit = audit_raw;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            let text = name_paths(&row.to_string().replace(&domain_a, "host-a.test").replace(&domain_b, "host-b.test").replace(&domain_t, "host-t.test"), t.user, &alias_part)
-                .replace(&format!("domain={}", b.domain), "domain=<other-domain>")
-                .replace(&format!("domain={}", t.domain), "domain=<target-domain>");
-            *row = serde_json::from_str(&text)?;
-            mask(row, &ids, "");
-        }
-        let mut notify = vec![];
-        for event in alerts.drain(&owner).await? {
-            let mut payload: Value = serde_json::from_str(&event)?;
-            mask(&mut payload, &ids, "");
-            notify.push(json!({"channel":"admin:alert","payload":payload}));
-        }
-        let wanted = match (action, label) {
-            ("sessions", "foreign" | "scoped") => 403,
-            (_, "denied") => 403,
-            ("user" | "quota" | "quota-set" | "alias-add", "foreign") => 404,
-            ("app-access-set", "foreign" | "missing-user") => 404,
-            ("sessions", "missing") => 404,
-            ("quota", "missing") => 404,
-            ("app-access-set", "bad-app") => 422,
-            ("user" | "user-get", "missing") => 404,
-            (_, "invalid" | "zero") if action == "alias-add" => 400,
-            ("alias-add", "empty" | "bad-email" | "reserved") => 400,
-            ("alias-add", "dup" | "repeat") => 409,
-            ("alias-add", _) => 201,
-            ("quota-set", "invalid" | "bad-json" | "nonpositive") => 400,
-            ("app-access-set", "bad-body" | "empty") => 400,
-            ("alias-remove", "invalid") => 400,
-            ("app-access-set", "invalid") => 400,
-            ("aliases", "zero") => 400,
-            ("app-access-set" | "quota-set" | "alias-remove", _) => 204,
-            ("users" | "aliases" | "app-passwords" | "app-access", "invalid") if action != "users" => 400,
-            ("user" | "quota" | "sessions", "invalid") => 400,
-            ("user" | "quota" | "sessions", "zero") => 400,
-            _ => 200,
+        let accounts = Users {
+            admin: &a,
+            other: &b,
+            target: &t,
+            domains: [&domain_a, &domain_b, &domain_t],
+            alias: alias_id,
+            oauth,
+            passwords: &passwords,
         };
-        if recording && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        // Normalize identities that differ per run; fixtures are otherwise deterministic.
-        let mut text = name_paths(&raw.replace(&domain_a, "host-a.test").replace(&domain_b, "host-b.test").replace(&domain_t, "host-t.test"), t.user, &alias_part);
-        let named = |list: &[(i64, &str)]| list.iter().map(|(i, n)| (*i, n.trim_matches(['<', '>']).to_string())).collect::<Vec<_>>();
-        text = match action {
-            "users" | "user" => {
-                let users = named(&ids[..3]);
-                let mailboxes = named(&ids[3..6]);
-                name_ids(&name_ids(&text, "id", &users), "mailboxId", &mailboxes)
+        let endpoint = path.split('?').next().ok_or("missing path")?;
+        let attempts = if label == "repeat" { 2 } else { 1 };
+        for attempt in 0..attempts {
+            let case = if attempts == 2 && attempt == 0 {
+                "success"
+            } else {
+                label
+            };
+            let mut expected = snapshot(&owner, &users, &mailboxes).await?;
+            let last: i64 = owner
+                .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
+                .await?
+                .get(0);
+            let mut alerts = db.listen("admin:alert").await?;
+            let started = timestamp(&owner).await?;
+            let bad_user = format!(
+                "ALTER TABLE users RENAME COLUMN display_name TO saved_name; \
+                 ALTER TABLE users ADD COLUMN display_name text GENERATED ALWAYS AS \
+                 (CASE WHEN id = {} THEN NULL ELSE saved_name END) STORED",
+                b.user
+            );
+            let change = match label {
+                "bad-user-row" => Some((
+                    bad_user.as_str(),
+                    "ALTER TABLE users DROP COLUMN display_name; \
+                     ALTER TABLE users RENAME COLUMN saved_name TO display_name",
+                )),
+                "flags-unavailable" => Some((
+                    "ALTER FUNCTION admin_can_reach(bigint,bigint) RENAME TO unavailable_admin_can_reach",
+                    "ALTER FUNCTION unavailable_admin_can_reach(bigint,bigint) RENAME TO admin_can_reach",
+                )),
+                _ => None,
+            };
+            let response = common::with_read_fixture(&owner, change, send(body.clone())).await??;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let raw = common::body_bytes_unchecked(response).await;
+            let after = snapshot(&owner, &users, &mailboxes).await?;
+            let audit: Vec<Value> = owner
+                .query(
+                    "SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id",
+                    &[&last],
+                )
+                .await?
+                .iter()
+                .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
+                .collect::<Result<_, _>>()?;
+            if !alerts.drain(&owner).await?.is_empty() {
+                return Err("unexpected admin alert".into());
             }
-            "aliases" => name_ids(&text, "id", &aliases),
-            "app-passwords" => name_ids(&text, "id", &passwords),
-            "sessions" => name_ids(&text, "id", &[(oauth, "oauth".to_string())]),
-            "alias-add" if status == 201 => {
-                let created: i64 = owner.query_one("SELECT id FROM aliases WHERE mailbox_id=$1 AND email=lower($2)", &[&t.mailbox, &format!("Admin1-New@{domain_t}")]).await?.get(0);
-                name_ids(&text, "id", &[(created, "new-alias".to_string())])
+            let mut expected_audit = None;
+            let (want, doc) = if let Some(problem) = refusal(action, case, endpoint) {
+                if case == "denied" {
+                    let permission = if action == "users" {
+                        "users.read|identity.write|access.policy_read|access.policy_write"
+                    } else {
+                        "users.create"
+                    };
+                    expected_audit = Some(
+                        json!({"user_id":null,"action":"console.denied","target_type":"console","target_id":null,"ip":null,
+                  "before_state":{"actor":"x@test","missingPermission":permission,"target":endpoint},"after_state":null,"notes":endpoint}),
+                    );
+                }
+                (
+                    problem["status"].as_u64().ok_or("invalid refusal")? as u16,
+                    Some(problem),
+                )
+            } else {
+                match action {
+                    "alias-add" => {
+                        let email = format!("admin1-new@{domain_t}");
+                        let id:i64=owner.query_one("SELECT id FROM aliases WHERE mailbox_id=$1 AND email=$2 AND domain_id=$3",&[&t.mailbox,&email,&t.domain]).await?.get(0);
+                        if id <= 0 || id == alias_id {
+                            return Err("new alias must have its own id".into());
+                        }
+                        let created = after["aliases"]
+                            .as_array()
+                            .and_then(|rows| rows.iter().find(|r| r["id"] == id))
+                            .ok_or("missing created alias")?;
+                        let time = generated(&owner, &started, &created["created_at"]).await?;
+                        expected["aliases"].as_array_mut().ok_or("missing aliases")?.push(json!({"id":id,
+                      "email":email,"mailbox_id":t.mailbox,"domain_id":t.domain,"is_primary":false,"display_name":null,
+                      "signature":null,"reply_to":null,"bcc_send":null,"updated_at":time,"created_at":time}));
+                        (201, Some(json!({"id":id})))
+                    }
+                    "alias-remove" => {
+                        if case != "foreign" && case != "repeat" {
+                            let rows = expected["aliases"]
+                                .as_array_mut()
+                                .ok_or("missing aliases")?;
+                            let i = rows
+                                .iter()
+                                .position(|r| r["id"] == alias_id && r["mailbox_id"] == t.mailbox)
+                                .ok_or("missing seeded alias")?;
+                            rows.remove(i);
+                        }
+                        (204, None)
+                    }
+                    "quota-set" => {
+                        let quota = check::row_mut(&mut expected["quota"], "id", &json!(t.mailbox))?;
+                        let changed = after["quota"]
+                            .as_array()
+                            .and_then(|rows| rows.iter().find(|r| r["id"] == t.mailbox))
+                            .ok_or("missing target mailbox")?;
+                        quota["updated_at"] =
+                            generated(&owner, &started, &changed["updated_at"]).await?;
+                        if case == "partial" {
+                            quota["quota_bytes"] = json!(5000);
+                        } else {
+                            quota["quota_bytes"] = json!(123456789);
+                            quota["sending_quota_day"] = json!(77);
+                        }
+                        (204, None)
+                    }
+                    "app-access-set" => {
+                        let enabled = case == "update";
+                        let actual = after["entitlements"]
+                            .as_array()
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|r| r["app"] == app_part && r["user_id"] == t.user)
+                            })
+                            .ok_or("missing entitlement")?;
+                        let updated = generated(&owner, &started, &actual["updated_at"]).await?;
+                        let row = json!({"app":app_part,"user_id":t.user,"updated_by":a.user,"enabled":enabled,"updated_at":updated});
+                        if case == "success" {
+                            expected["entitlements"]
+                                .as_array_mut()
+                                .ok_or("entitlements")?
+                                .push(row);
+                        } else {
+                            *check::row_mut(&mut expected["entitlements"], "app", &json!(app_part))? =
+                                row;
+                        }
+                        expected_audit = Some(
+                            json!({"action":"set_app_entitlement","user_id":a.user,"target_type":"user",
+                      "target_id":t.user,"ip":null,"notes":null,"before_state":null,"after_state":{"app":app_part,"enabled":enabled}}),
+                        );
+                        (204, None)
+                    }
+                    _ => (200, Some(accounts.read(action, case)?)),
+                }
+            };
+            let media = match want {
+                204 => None,
+                400..=599 => Some("application/problem+json"),
+                _ => Some("application/json"),
+            };
+            check::reply(status, &headers, &raw, want, media)?;
+            let extra = if want >= 400 && doc.as_ref().is_some_and(|v| v["instance"] != "") {
+                &[("content-language", "en")][..]
+            } else {
+                &[]
+            };
+            check::api_headers(&headers, REQUEST_ID, extra)?;
+            if let Some(doc) = doc {
+                if want >= 400 {
+                    common::problem_bytes::check(status, &raw)?;
+                }
+                let value: Value = setjoin_http_wire::input::parse_json(&raw)?;
+                check::same("response", &doc, &value)?;
             }
-            _ => text,
-        };
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let (mut before, mut after) = (before, after);
-        for state in [&mut before, &mut after] {
-            let text = state.to_string().replace(&domain_a, "host-a.test").replace(&domain_b, "host-b.test").replace(&domain_t, "host-t.test");
-            *state = serde_json::from_str(&text)?;
-            mask(state, &ids, "");
-        }
-        let effects = json!([{"table":"users","before":before,"after":after}]);
-        let mut request = json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}")});
-        let scrub = |s: &str| s.replace(&domain_t, "host-t.test").replace(&domain_t.to_uppercase(), "HOST-T.TEST");
-        if !query.is_empty() { request["query"] = json!(scrub(&query)); }
-        if !body.is_empty() { request["body"] = json!(scrub(&body)); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
+            check::same("account state", &expected, &after)?;
+            match (expected_audit, audit.as_slice()) {
+                (None, []) => {}
+                (Some(mut want), [row]) => {
+                    if row["id"].as_i64().is_none_or(|id| id <= last)
+                        || row["checksum"].as_str().is_none_or(str::is_empty)
+                    {
+                        return Err("invalid audit sequence or checksum".into());
+                    }
+                    want["id"] = row["id"].clone();
+                    want["checksum"] = row["checksum"].clone();
+                    want["occurred_at"] = generated(&owner, &started, &row["occurred_at"]).await?;
+                    check::same("admin audit", &want, row)?;
+                }
+                _ => return Err("unexpected admin audit count".into()),
             }
+        }
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/admin-identity/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{name}.json"));
-        let row_file = dir.join(format!("{name}-row-effects.json"));
-        let route_name = format!("{method} {pattern}");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(fault) = fault {
-                eprintln!("FAULT-OBSERVED {fault}: {status} {}", observation["response"]["body"]);
-                compared.err().ok_or("planted family fault survived")?;
-                eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
-    if let Some(table) = trigger {
-        owner
-            .batch_execute(&format!("DROP TRIGGER {schema} ON {table}"))
-            .await?;
-    }
-    if fault.is_some() {
-        owner
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-    }
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     let all = vec![t.user, a.user, b.user];
     let boxes = vec![a.mailbox, b.mailbox, t.mailbox];
@@ -677,15 +746,4 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         common::remove_blob_account(&owner, account).await?;
     }
     result
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

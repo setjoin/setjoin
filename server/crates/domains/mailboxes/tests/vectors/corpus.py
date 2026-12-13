@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Corpus for the mimeutil differential vectors: raw messages, address and
-media-type strings. `dump_go.txt` (copied to a Go main package inside the
-mailserver module) records frozen Go's answers into vectors.json."""
+"""Build the raw message, address, and media-type inputs for mailbox import tests.
+Run in this directory after intentionally changing a case. Expectations live
+in ../mimeutil_vectors.rs and are checked independently.
+"""
 import base64, json
 
 M = []
@@ -185,11 +186,11 @@ A = ["", "a@b.co", " a@b.co ", "<a@b.co>", "Name <a@b.co>", '"Quoted Name" <a@b.
 A += ["\xff@b.co", "a@\xffb.co", "\"\xff\" <a@b.co>", "N\xffe <a@b.co>"]
 A += ['a@b.co' + ' ' * 3, '"" <a@b.co>', '"" a@b.co', '""@b.co', "<a@b.co>, ", "A <a@b.co>,\r\n B <c@d.co>"]
 
-MT = ["text/plain", "text/plain; charset=utf-8", "TEXT/PLAIN; CHARSET=UTF-8", "text/plain;charset=utf-8;", "text/plain; ;", "text/plain; charset", "text/plain; charset=", 
- 'text/plain; charset=""', "text/plain; charset=a; charset=b", "text/plain; charset=a; charset=a", 'text/plain; charset="a\\"b"', 'text/plain; charset="a\\b"', 'multipart/mixed; boundary="a;b"', 
+MT = ["text/plain", "text/plain; charset=utf-8", "TEXT/PLAIN; CHARSET=UTF-8", "text/plain;charset=utf-8;", "text/plain; ;", "text/plain; charset", "text/plain; charset=",
+ 'text/plain; charset=""', "text/plain; charset=a; charset=b", "text/plain; charset=a; charset=a", 'text/plain; charset="a\\"b"', 'text/plain; charset="a\\b"', 'multipart/mixed; boundary="a;b"',
  "multipart/mixed; boundary=a:b", "multipart/mixed; boundary=a/b", "text", "text/", "/plain", "text/plain/x", "text/pla in", " text/plain ", "text/plain ; a=b", "text/plain; a = b",
- "text/plain; a*=utf-8''%C3%A9", "text/plain; a*=iso-8859-1''%E9", "text/plain; a*0=x; a*1=y", "text/plain; a*0*=utf-8''%C3; a*1*=%A9", "text/plain; a*0=x; a*2=z", "text/plain; a*=utf-8''%C3%", 
- "text/plain; a=é", "text/plainK; a=b", "Kext/plain", "", ";", "text/plain; ; charset=utf-8", "text/plain;\tcharset=utf-8", "text/plain; charset=utf-8", 
+ "text/plain; a*=utf-8''%C3%A9", "text/plain; a*=iso-8859-1''%E9", "text/plain; a*0=x; a*1=y", "text/plain; a*0*=utf-8''%C3; a*1*=%A9", "text/plain; a*0=x; a*2=z", "text/plain; a*=utf-8''%C3%",
+ "text/plain; a=é", "text/plainK; a=b", "Kext/plain", "", ";", "text/plain; ; charset=utf-8", "text/plain;\tcharset=utf-8", "text/plain; charset=utf-8",
  'text/plain; charset="utf-8', "text/plain; a=\"b\r\nc\"", "multipart/mixed; boundary=", "multipart/mixed; boundary=\"\"", "multipart/ mixed; boundary=x", "multipart/mixed;boundary=x;"]
 
 json.dump({"messages": M, "addresses": [base64.b64encode(a.encode('utf-8','surrogateescape')).decode() for a in A],

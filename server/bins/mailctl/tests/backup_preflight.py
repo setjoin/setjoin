@@ -1,13 +1,12 @@
-"""Exercise oracle preflight at its subprocess/PostgreSQL-tool boundary."""
+"""Exercise restore preflight at its subprocess/PostgreSQL-tool boundary."""
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_DSN = "postgres://fixture@127.0.0.1:55451/gofree_preflight_test"
@@ -15,7 +14,7 @@ ROUNDTRIP_DSN = "postgres://fixture@127.0.0.1:55452/gofree_preflight_test"
 
 
 class BackupPreflight(unittest.TestCase):
-    def invoke(self, settings, override=None, case="roundtrip-rust"):
+    def invoke(self, settings, override=None, case="roundtrip-full"):
         with tempfile.TemporaryDirectory(prefix="gofree-mctl4-preflight-") as tmp:
             root = Path(tmp)
             trace = root / "trace.jsonl"
@@ -40,7 +39,6 @@ class BackupPreflight(unittest.TestCase):
             env = os.environ | {
                 "PATH": str(root) + os.pathsep + os.environ["PATH"],
                 "TEST_DB_DSN": DEFAULT_DSN,
-                "MAILCTL_BACKUP_CASE": case,
                 "PREFLIGHT_TRACE": str(trace),
                 "PREFLIGHT_SETTINGS": json.dumps(settings),
             }
@@ -48,8 +46,18 @@ class BackupPreflight(unittest.TestCase):
             if override is not None:
                 env["MAILCTL_BACKUP_ROUNDTRIP_DB_DSN"] = override
             result = subprocess.run(
-                [sys.executable, str(HERE / "backup_oracle.py"), "replay", "/unused-mailctl"],
-                env=env, capture_output=True, text=True, timeout=30, check=False,
+                [
+                    sys.executable,
+                    "-c",
+                    "import backup,os,sys; backup.run_case(sys.argv[1], '/unused-mailctl', os.environ['TEST_DB_DSN'])",
+                    case,
+                ],
+                cwd=HERE,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
             )
             calls = [json.loads(line) for line in trace.read_text().splitlines()]
             return result, calls
@@ -74,7 +82,8 @@ class BackupPreflight(unittest.TestCase):
     def test_roundtrip_override_leaves_other_cases_on_default_database(self):
         result, calls = self.invoke(
             {DEFAULT_DSN: 64, ROUNDTRIP_DSN: 512},
-            override=ROUNDTRIP_DSN, case="restore-auth",
+            override=ROUNDTRIP_DSN,
+            case="restore-auth",
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("fixture stopped at pg_dump", result.stderr)

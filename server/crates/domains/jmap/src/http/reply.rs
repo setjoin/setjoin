@@ -54,7 +54,7 @@ pub(super) fn seen_call(
                 r#"{{"accountId":"{mailbox}","newState":"{state}","notUpdated":{{"{message}":{{"type":"notFound"}}}},"oldState":"{state}","updated":{{}}}}"#
             ),
         ),
-        Outcome::NotUpdated { state, set_error } => match go_compact(set_error) {
+        Outcome::NotUpdated { state, set_error } => match compact_json(set_error) {
             Some(entry) => (
                 "Email/set",
                 format!(
@@ -88,15 +88,11 @@ pub fn body(
     ) + "\n"
 }
 
-/// What Go's `json.Encoder` writes for a `json.RawMessage`: the text
-/// compacted (whitespace outside strings removed, nothing reordered or
-/// re-escaped) with `<`, `>`, `&`, U+2028 and U+2029 inside strings written
-/// as `\u003c`, `\u003e`, `\u0026`, `\u2028`, `\u2029`. `None` when `raw`
-/// is not JSON.
-pub use setjoin_http_wire::input::go_compact;
+/// Compact JSON while preserving string contents, key order and numeric spelling.
+pub use setjoin_http_wire::input::compact_json;
 
-/// Go's `json.Marshal` of a `map[string]json.RawMessage`: keys sorted bytewise
-/// and escaped as Go escapes strings, each raw value compacted.
+/// Encode sorted keys as UTF-8 JSON and compact each raw value without
+/// rewriting string contents or numeric literals.
 pub fn marshal_sorted(
     object: &std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
 ) -> Option<String> {
@@ -105,9 +101,9 @@ pub fn marshal_sorted(
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&go_compact(&serde_json::to_string(key).ok()?)?);
+        out.push_str(&compact_json(&serde_json::to_string(key).ok()?)?);
         out.push(':');
-        out.push_str(&go_compact(value.get())?);
+        out.push_str(&compact_json(value.get())?);
     }
     out.push('}');
     Some(out)
@@ -127,7 +123,7 @@ pub fn method_response(
     raw: &str,
     client_id: &str,
 ) -> Option<String> {
-    let args = go_compact(raw)?;
+    let args = compact_json(raw)?;
     Some(
         format!(
             r#"{{"sessionState":"{session_state}","methodResponses":[["{name}",{args},"{client_id}"]]}}"#
@@ -241,7 +237,7 @@ pub(super) fn http_batch_response(
 ) -> String {
     let mut out = format!(
         "{{\"sessionState\":{},\"methodResponses\":[",
-        setjoin_http_wire::problem::go_string(session_state)
+        setjoin_http_wire::json_string(session_state)
     );
     for (index, call) in calls.iter().enumerate() {
         if index > 0 {
@@ -249,9 +245,9 @@ pub(super) fn http_batch_response(
         }
         out.push_str(&format!(
             "[{},{},{}]",
-            setjoin_http_wire::problem::go_string(&call.name),
+            setjoin_http_wire::json_string(&call.name),
             call.args.get(),
-            setjoin_http_wire::problem::go_string(&call.id)
+            setjoin_http_wire::json_string(&call.id)
         ));
     }
     out.push(']');
@@ -259,7 +255,7 @@ pub(super) fn http_batch_response(
     if !created_ids.is_empty() {
         out.push_str(",\"createdIds\":");
         out.push_str(
-            &go_compact(&serde_json::to_string(&created_ids).expect("created IDs"))
+            &compact_json(&serde_json::to_string(&created_ids).expect("created IDs"))
                 .expect("created IDs JSON"),
         );
     }
@@ -292,89 +288,81 @@ mod tests {
     use super::*;
     use hyper::header::HeaderValue;
 
-    /// Review item 6: the expected bytes are REAL Go output, captured from
-    /// mailserverd's `emailSet` on the real stack (rp07 review-fix kit,
-    /// `capture.sh`: account 1, HS256 token, same request bodies the webmail
-    /// sends) and committed under `tests/golden/`. The inputs are the values
-    /// that capture ran with.
     #[test]
-    fn bodies_equal_captured_go_output() {
-        const S0: &str = "69-0-0-69-0-0-0-1793295569";
-        const S1: &str = "70-0-0-69-0-0-0-1793295569";
+    fn mark_read_acknowledges_exactly_one_item_or_reports_a_method_error() {
+        use serde_json::{json, Value};
+        let expected = |old, updated, failed| {
+            json!({
+                "accountId":"37","oldState":format!("{old}"),"newState":"70",
+                "updated":updated,"notUpdated":failed
+            })
+        };
         let cases = [
             (
-                body(
-                    S0,
-                    1,
-                    11,
-                    "0",
-                    Outcome::Updated {
-                        old_state: 69,
-                        new_state: 70,
-                    },
+                11,
+                Outcome::Updated {
+                    old_state: 69,
+                    new_state: 70,
+                },
+                "Email/set",
+                expected(69, json!({"11":null}), json!({})),
+            ),
+            (
+                11,
+                Outcome::Updated {
+                    old_state: 70,
+                    new_state: 70,
+                },
+                "Email/set",
+                expected(70, json!({"11":null}), json!({})),
+            ),
+            (
+                999_999_999,
+                Outcome::NotFound { state: 70 },
+                "Email/set",
+                expected(70, json!({}), json!({"999999999":{"type":"notFound"}})),
+            ),
+            (
+                13,
+                Outcome::NotUpdated {
+                    state: 70,
+                    set_error: r#"{"type": "invalidArguments", "description": "Update failed"}"#,
+                },
+                "Email/set",
+                expected(
+                    70,
+                    json!({}),
+                    json!({"13":{"type":"invalidArguments","description":"Update failed"}}),
                 ),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-updated.json"),
             ),
             (
-                body(
-                    S1,
-                    1,
-                    11,
-                    "0",
-                    Outcome::Updated {
-                        old_state: 70,
-                        new_state: 70,
-                    },
-                ),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-unchanged.json"),
-            ),
-            (
-                body(S1, 1, 999_999_999, "0", Outcome::NotFound { state: 70 }),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-notfound.json"),
-            ),
-            (
-                // The reducer's notUpdated entry, as PostgreSQL prints the JSONB.
-                body(
-                    S1,
-                    1,
-                    13,
-                    "0",
-                    Outcome::NotUpdated {
-                        state: 70,
-                        set_error: r#"{"type": "invalidArguments", "description": "Update failed"}"#,
-                    },
-                ),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-invalid.json"),
-            ),
-            (
-                body(S1, 1, 12, "0", Outcome::Failed),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-fail.json"),
+                12,
+                Outcome::Failed,
+                "error",
+                json!({"type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"database error"}),
             ),
         ];
-        for (rust, go) in cases {
-            // #263: RFC 8620 Email/set updated is an ID-keyed object {"<id>":null} (or {});
-            // frozen-Go captures on disk stay immutable and recorded array shape.
-            let expected = go
-                .replace(r#""updated":[11]"#, r#""updated":{"11":null}"#)
-                .replace(r#""updated":[]"#, r#""updated":{}"#);
-            assert_eq!(rust, expected);
+        for (message, outcome, method, args) in cases {
+            let response = body("session-42", 37, message, "s1", outcome);
+            assert!(response.ends_with('\n'));
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap(),
+                json!({"sessionState":"session-42","methodResponses":[[method,args,"s1"]]})
+            );
         }
     }
 
-    /// Go's `json.Encoder` compacts a `json.RawMessage` and HTML-escapes it
-    /// (`<`, `>`, `&`, U+2028, U+2029 → `\u003c` …); escapes already in the
-    /// text and key order are kept.
     #[test]
-    fn raw_entries_are_compacted_as_go_compacts_them() {
+    fn raw_entries_are_compacted_without_rewriting_strings() {
         assert_eq!(
-            go_compact(r#"{"type": "x", "description": "a <b> & \"c\"   d"}"#).as_deref(),
-            Some(r#"{"type":"x","description":"a \u003cb\u003e \u0026 \"c\"   d"}"#)
+            compact_json(r#"{"type": "x", "description": "a <b> & \"c\"   d"}"#).as_deref(),
+            Some(r#"{"type":"x","description":"a <b> & \"c\"   d"}"#)
         );
         assert_eq!(
-            go_compact("{\"d\": \"line\u{2028}sep\"}").as_deref(),
-            Some(r#"{"d":"line\u2028sep"}"#)
+            compact_json("{\"d\": \"line\u{2028}sep\"}").as_deref(),
+            Some("{\"d\":\"line\u{2028}sep\"}")
         );
-        assert_eq!(go_compact("{not json"), None);
+        assert_eq!(compact_json("{not json"), None);
     }
 
     #[test]

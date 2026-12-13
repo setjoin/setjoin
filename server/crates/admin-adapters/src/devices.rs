@@ -1,14 +1,14 @@
 //! F07 MDM/MAM HTTP adapter (#310–#311): the MDM device and policy console
 //! (`/admin/mdm/*`) and the CA-2 device lockdown console (`/admin/devices*`).
-//! Gates mirror Go's chain: `requireMamRead`/`requireMamWrite` from the live
+//! Check `requireMamRead`/`requireMamWrite` from the live
 //! governed grants, then (MDM policy writes only) `requireOrgWideSurface`.
 //! Offline governance and user routes live in the sibling `offline` adapter (#312).
 use crate::admin_identity_input::query;
-use crate::mailboxes::{bare, parse_uuid, segment, segment_path, unknown_outcome};
+use crate::mailboxes::{parse_uuid, segment, segment_path, unknown_outcome};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_devices::gojson::{self, Kind, V};
+use setjoin_devices::input::{self, Kind, V};
 use setjoin_devices::{lockdown, mam, mdm};
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
@@ -154,7 +154,7 @@ async fn read_body(r: &mut Request<Body>, cap: usize) -> Option<Vec<u8>> {
 }
 
 fn json_string(text: &str) -> String {
-    setjoin_devices::go_escape(&serde_json::to_string(text).expect("string"))
+    serde_json::to_string(text).expect("string")
 }
 
 impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
@@ -189,15 +189,15 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let path = r.uri().path().to_owned();
-            let go_path = segment_path(&path);
+            let target_path = segment_path(&path);
             let write = !matches!(
                 what,
                 Action::MamEvents
@@ -230,12 +230,12 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 let _ = setjoin_devices::console_denied(
                     &factory,
                     &user,
-                    &go_path,
+                    &target_path,
                     required[0],
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = admin.enforced_domain_scope().unwrap_or(0);
             // `requireOrgWideSurface` guards the global policy writes only.
@@ -249,41 +249,32 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
             if org_wide && scope != 0 {
                 let detail =
                     format!("org-wide-only surface (domain-scoped principal; domain={scope})");
-                let _ =
-                    setjoin_devices::console_denied(&factory, &user, &go_path, &detail, operation)
-                        .await;
-                return bare(403, "Forbidden", &c, &id);
+                let _ = setjoin_devices::console_denied(
+                    &factory,
+                    &user,
+                    &target_path,
+                    &detail,
+                    operation,
+                )
+                .await;
+                return c.problem(403, "Forbidden", &id);
             }
-            let head = r.method() == Method::HEAD;
             let reply = |status: u16, body: String| {
-                // net/http buffers 2 KiB of a handler's output; a larger single
-                // write is flushed before the handler returns and sent chunked.
-                let big = body.len() > 2048;
-                let chunked = big && !head;
-                let unsized_body = big && head;
-                let mut response =
-                    crate::jmap::reply::response(body.clone(), c.identity.proto, id.clone());
-                if unsized_body {
-                    // Go flushes the copy before the handler returns, so HEAD advertises
-                    // neither a synthesized length nor chunking.
-                    use http_body_util::BodyExt;
-                    let stream = futures_util::stream::once(async move {
-                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(hyper::body::Frame::data(
-                            bytes::Bytes::from(body),
-                        ))
-                    });
-                    *response.body_mut() = http_body_util::StreamBody::new(stream).boxed();
-                }
+                let mut response = crate::jmap::reply::response(body, c.identity.proto, id.clone());
                 *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-                if chunked {
-                    response.headers_mut().insert(
-                        "transfer-encoding",
-                        hyper::header::HeaderValue::from_static("chunked"),
-                    );
-                }
                 response
             };
-            let problem = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let problem = |status: u16, detail: &str| c.problem(status, detail, &id);
+            let invalid_field = |status: u16, field: &str, message: &str| {
+                let error = crate::problem::Problem::new(status, message);
+                setjoin_http_wire::response::problem_response(
+                    error.invalid_parameter_body(field, message),
+                    error.status(),
+                    None,
+                    c.identity.proto,
+                    &id,
+                )
+            };
             match what {
                 Action::MamGroupDelete => {
                     let group = segment(&path, 6);
@@ -331,11 +322,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         return problem(400, "group_type is required");
                     }
                     if !matches!(group.as_str(), "department" | "role" | "domain") {
-                        return reply(
-                            400,
-                            "{\"error\":\"group_type must be department, role, or domain\"}\n"
-                                .into(),
-                        );
+                        return problem(400, "group_type must be department, role, or domain");
                     }
                     match mam::set_group(&factory, &user, &group, group_id, &policies, operation)
                         .await
@@ -598,8 +585,9 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         return problem(400, "invalid device_id");
                     };
                     match mdm::get_device(&factory, &proof, &device, scope).await {
-                        Some(body) => reply(200, body),
-                        None => problem(404, "device not found"),
+                        Ok(Some(body)) => reply(200, body),
+                        Ok(None) => problem(404, "device not found"),
+                        Err(_) => problem(500, "failed to read device"),
                     }
                 }
                 Action::MdmWipe => {
@@ -607,9 +595,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         return problem(400, "invalid device_id");
                     };
                     let level = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => gojson::first(&bytes)
+                        Some(bytes) => input::fields(&bytes, &[("level", Kind::Str)], &[])
                             .ok()
-                            .and_then(|v| gojson::fields(&v, &[("level", Kind::Str)], "", "").ok())
                             .map(|mut f| match f.remove(0) {
                                 Some(V::Str(s)) => s,
                                 _ => String::new(),
@@ -637,15 +624,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         ),
                         CommandOutcome::RolledBack(refusal) => match mdm::wipe_refusal(&refusal) {
                             mdm::WipeRefusal::NotFound => problem(404, "device not found"),
-                            mdm::WipeRefusal::Conflict { field, message } => reply(
-                                409,
-                                format!(
-                                    "{{\"error\":{},\"field\":{}}}\n",
-                                    json_string(&message),
-                                    json_string(field)
-                                ),
-                            ),
-                            mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
+                            mdm::WipeRefusal::Conflict { field, message } => invalid_field(409, field, &message),
+mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                         },
                         CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
                     }
@@ -670,20 +650,13 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     };
                     let fields = match decoded {
                         Ok(f) => f,
-                        Err(e) => return problem(400, &format!("invalid JSON: {e}")),
+                        Err(_) => return problem(400, "invalid JSON"),
                     };
                     if !update && fields.name.as_deref().is_none_or(str::is_empty) {
                         return problem(400, "name is required");
                     }
                     if let Some((field, message)) = fields.validate() {
-                        return reply(
-                            400,
-                            format!(
-                                "{{\"error\":{},\"field\":{}}}\n",
-                                json_string(message),
-                                json_string(field)
-                            ),
-                        );
+                        return invalid_field(400, field, message);
                     }
                     if update {
                         match mdm::update_policy(&factory, &user, policy_id, &fields, operation)
@@ -723,10 +696,9 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::Committed(mdm::Deleted::Done) => {
                             reply(200, "{\"message\":\"policy deleted\"}\n".into())
                         }
-                        CommandOutcome::Committed(mdm::Deleted::LastGlobal) => reply(
-                            409,
-                            "{\"error\":\"cannot delete the last global policy\"}\n".into(),
-                        ),
+                        CommandOutcome::Committed(mdm::Deleted::LastGlobal) => {
+                            problem(409, "cannot delete the last global policy")
+                        }
                         CommandOutcome::Committed(mdm::Deleted::Missing) => {
                             problem(404, "policy not found")
                         }
@@ -738,14 +710,12 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 }
                 Action::PolicyReorder => {
                     let decoded = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => {
-                            gojson::first(&bytes).and_then(|v| gojson::int_list(&v, "ids"))
-                        }
+                        Some(bytes) => input::ids(&bytes),
                         None => Err("http: request body too large".to_owned()),
                     };
                     let ids = match decoded {
-                        Ok(ids) => ids.unwrap_or_default(),
-                        Err(e) => return problem(400, &format!("invalid JSON: {e}")),
+                        Ok(ids) => ids,
+                        Err(_) => return problem(400, "invalid JSON"),
                     };
                     if ids.is_empty() {
                         return problem(400, "ids array is required");
@@ -764,7 +734,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     let state = query(r.uri(), "state").unwrap_or_default();
                     let text = query(r.uri(), "q").unwrap_or_default();
                     let limit = query(r.uri(), "limit").unwrap_or_default();
-                    // Go keeps the limit only when Atoi succeeds and it is positive.
+                    // Use the default limit for missing or invalid values.
                     let limit = limit.parse::<i64>().ok().filter(|n| *n > 0).unwrap_or(0);
                     match lockdown::queue(&factory, &proof, &state, &text, limit).await {
                         Ok(body) => reply(200, body),
@@ -795,17 +765,22 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     let Ok(device) = segment(&path, 4).parse::<i64>() else {
                         return problem(400, "invalid device id");
                     };
-                    // The body is optional: any decode error leaves the reason empty.
-                    let reason = match read_body(&mut r, 1 << 16).await {
-                        Some(bytes) => gojson::first(&bytes)
-                            .ok()
-                            .and_then(|v| gojson::fields(&v, &[("reason", Kind::Str)], "", "").ok())
-                            .and_then(|mut f| match f.remove(0) {
-                                Some(V::Str(s)) => Some(s),
-                                _ => None,
-                            })
-                            .unwrap_or_default(),
-                        None => String::new(),
+                    // A body may be omitted. Never perform a transition if a supplied
+                    // reason cannot be read or decoded.
+                    let Some(bytes) = read_body(&mut r, 1 << 16).await else {
+                        return problem(400, "invalid JSON");
+                    };
+                    let reason = if bytes.is_empty() {
+                        String::new()
+                    } else {
+                        match input::fields(&bytes, &[("reason", Kind::Str)], &[]) {
+                            Ok(fields) => match fields.into_iter().next().flatten() {
+                                Some(V::Str(s)) => s,
+                                None => String::new(),
+                                _ => return problem(400, "invalid JSON"),
+                            },
+                            Err(_) => return problem(400, "invalid JSON"),
+                        }
                     };
                     match lockdown::transition_admin(
                         &factory, &proof, device, to, &reason, operation,
@@ -818,7 +793,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         ),
                         CommandOutcome::RolledBack(refusal) => {
                             let (status, detail) = lockdown::transition_refusal(&refusal);
-                            problem(status, &detail)
+                            problem(status, detail)
                         }
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)

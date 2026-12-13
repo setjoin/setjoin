@@ -1,23 +1,17 @@
 //! Slice `quarantine` (#320, #230): user self-service and admin quarantine routes.
 //!
-//! Both list handlers format `timestamptz` columns as RFC 3339 strings in SQL and
-//! handle nullable columns (`virus_name`, `released_at`, `released_by`, `rejected_at`,
-//! `rejected_by`) properly so rows serialize into `{"items":[...]}` instead of frozen
-//! Go's scan-failure `{"items":null}` (#230).
+//! Lists preserve nullable metadata and SQL-formatted RFC 3339 timestamps.
+//! Counts and previews distinguish absent data from a failed database read.
 //!
 //! User release and reject run via `MailboxTx` (`MutateCapability`); admin
 //! release and reject use the `QUARANTINE_ADMIN_RELEASE|REJECT` `WorkerBypass` contracts
 //! executed by the gateway composition root so cross-tenant FORCE RLS (`V287`) is satisfied
-//! without writing an extra `admin_audit_log` row beyond frozen Go's contract.
+//! without adding a separate admin audit row.
 use super::{command, deadline, done, invalid, mailbox_envelope, s, sql};
 use setjoin_authz::principals::{
     AdminPermissionProof, MutateCapability, ReadCapability, TxFactory, UserPrincipal,
 };
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
-
-fn unscoped_mutant() -> bool {
-    setjoin_contracts::mutants::on("quarantine-admin-unscoped")
-}
 
 /// `GET /quarantine`: paginated list of the authenticated user's quarantined messages (#230).
 pub async fn user_list(
@@ -69,20 +63,17 @@ pub async fn user_list(
     Ok(done(format!("{{\"items\":[{}]}}", items.join(","))))
 }
 
-/// `GET /quarantine/count`: Go ignores the scan error, so a failed read counts 0.
-pub async fn user_count(factory: &TxFactory, user: &UserPrincipal) -> String {
+/// A missing count or a failed read cannot establish an empty quarantine.
+pub async fn user_count(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<String, StatementFailure> {
     let uid = user.user().get();
-    let count = match factory
+    let rows = factory
         .run_user_read_contract(user, &sql::QUARANTINE_USER_COUNT, &[&uid])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, i64>(0).ok())
-            .unwrap_or(0),
-        Err(_) => 0,
-    };
-    done(format!("{{\"count\":{count}}}"))
+        .await?;
+    let count = super::first_i64(&rows)?;
+    Ok(done(format!("{{\"count\":{count}}}")))
 }
 
 /// Admin list filter: Go's `QuarantineStatus` switch and `ILIKE` over sender and subject (#230).
@@ -95,11 +86,7 @@ pub async fn admin_list(
     offset: i64,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let contract = if unscoped_mutant() {
-        &sql::QUARANTINE_ADMIN_LIST_MUTANT
-    } else {
-        &sql::QUARANTINE_ADMIN_LIST
-    };
+    let contract = &sql::QUARANTINE_ADMIN_LIST;
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&user, &status, &q, &limit, &offset])
         .await?;
@@ -159,53 +146,38 @@ pub async fn admin_list(
     Ok(done(format!("{{\"items\":[{}]}}", items.join(","))))
 }
 
-/// `GET /admin/quarantine/stats`: sorted-key map; Go ignores each scan error (0).
-pub async fn admin_stats(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
+/// Require all three bucket counts before returning a summary.
+pub async fn admin_stats(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let contract = if unscoped_mutant() {
-        &sql::QUARANTINE_ADMIN_STATS_MUTANT
-    } else {
-        &sql::QUARANTINE_ADMIN_STATS
-    };
+    let contract = &sql::QUARANTINE_ADMIN_STATS;
     let count = |bucket: &'static str| async move {
-        match factory
+        let rows = factory
             .run_admin_read_contract(admin, contract, &[&user, &bucket])
-            .await
-        {
-            Ok(rows) => rows
-                .first()
-                .and_then(|r| r.try_get::<_, i64>(0).ok())
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
+            .await?;
+        super::first_i64(&rows)
     };
-    let active = count("active").await;
-    let released = count("released").await;
-    let rejected = count("rejected").await;
-    done(format!(
+    let active = count("active").await?;
+    let released = count("released").await?;
+    let rejected = count("rejected").await?;
+    Ok(done(format!(
         "{{\"active\":{active},\"rejected\":{rejected},\"released\":{released}}}"
-    ))
+    )))
 }
 
-/// `GET /admin/quarantine/{id}/preview`: `None` is Go's 404 (no row or any read error).
+/// Only a completed query with no visible row yields an absent preview.
 pub async fn admin_preview(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
     let user = admin.actor().get();
-    let contract = if unscoped_mutant() {
-        &sql::QUARANTINE_ADMIN_PREVIEW_MUTANT
-    } else {
-        &sql::QUARANTINE_ADMIN_PREVIEW
-    };
-    let rows = match factory
+    let contract = &sql::QUARANTINE_ADMIN_PREVIEW;
+    let rows = factory
         .run_admin_read_contract(admin, contract, &[&id, &user])
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return Ok(None),
-    };
+        .await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };

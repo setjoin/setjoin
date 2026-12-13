@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 use serde_json::Value;
 
-use super::envelope::{go_i64_field, go_string_field, single_call, struct_arguments};
+use super::envelope::{i64_field, single_call, string_field, struct_arguments};
 use super::get::parse_id;
-use super::reply::{go_compact, marshal_sorted};
-use crate::problem::go_string;
+use super::reply::{compact_json, marshal_sorted};
 use crate::{BatchOp, Paged};
+use setjoin_http_wire::json_string;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchArgs {
@@ -46,7 +46,7 @@ pub fn classify_batch_call(method: &str, raw_args: &str, client_id: &str) -> Opt
     let fields = struct_arguments(raw_args, &["accountId", "ids"])?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => {
                 return Some(BatchRequest {
@@ -60,7 +60,7 @@ pub fn classify_batch_call(method: &str, raw_args: &str, client_id: &str) -> Opt
     };
     let raw_ids = match fields.get("ids") {
         None => Vec::new(),
-        Some(raw) => match super::envelope::go_string_array_field(raw.get()) {
+        Some(raw) => match super::envelope::string_array_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => {
                 return Some(BatchRequest {
@@ -157,7 +157,7 @@ pub fn classify_paged_call(method: &str, raw_args: &str, client_id: &str) -> Opt
     let fields = struct_arguments(raw_args, &["accountId", "limit", "position"])?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => {
                 return Some(PagedRequest {
@@ -171,7 +171,7 @@ pub fn classify_paged_call(method: &str, raw_args: &str, client_id: &str) -> Opt
     };
     let limit = match fields.get("limit") {
         None => 50,
-        Some(raw) => match go_i64_field(raw.get()) {
+        Some(raw) => match i64_field(raw.get()) {
             Ok(Some(n)) if (1..=cap).contains(&n) => n as i32,
             Ok(_) => 50,
             Err(msg) => {
@@ -186,7 +186,7 @@ pub fn classify_paged_call(method: &str, raw_args: &str, client_id: &str) -> Opt
     };
     let position = match fields.get("position") {
         None => 0,
-        Some(raw) => match go_i64_field(raw.get()) {
+        Some(raw) => match i64_field(raw.get()) {
             Ok(None) => 0,
             Ok(Some(n)) => i32::try_from(n).ok()?,
             Err(msg) => {
@@ -219,16 +219,16 @@ impl PagedRequest {
     /// Go's answer body for the reducer's `raw` result. `Email/bundles` and
     /// `Email/nudges` wrap it in the sorted map Go marshals.
     pub fn result(&self, raw: &str, position: i32) -> Option<String> {
-        let acct = go_string(&self.raw_account_id);
+        let acct = json_string(&self.raw_account_id);
         match self.which {
             Paged::DeletedQuery => Some(raw.to_owned()),
             Paged::Bundles => Some(format!(
                 r#"{{"accountId":{acct},"bundles":{},"position":{position}}}"#,
-                go_compact(raw)?,
+                compact_json(raw)?,
             )),
             Paged::Nudges => Some(format!(
                 r#"{{"accountId":{acct},"nudges":{},"position":{position}}}"#,
-                go_compact(raw)?,
+                compact_json(raw)?,
             )),
         }
     }
@@ -265,7 +265,7 @@ pub fn classify_dismiss_call(
     let fields = struct_arguments(raw_args, &["accountId", "threadId"])?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => {
                 return Some(DismissRequest {
@@ -278,7 +278,7 @@ pub fn classify_dismiss_call(
     };
     let thread_id = match fields.get("threadId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => {
                 return Some(DismissRequest {
@@ -301,7 +301,7 @@ impl DismissRequest {
     pub fn off(&self) -> String {
         format!(
             r#"{{"accountId":{},"dismissed":[]}}"#,
-            go_string(&self.raw_account_id)
+            json_string(&self.raw_account_id)
         )
     }
 
@@ -309,8 +309,8 @@ impl DismissRequest {
     pub fn result(&self, raw: &str) -> Option<String> {
         Some(format!(
             r#"{{"accountId":{},"dismissed":{}}}"#,
-            go_string(&self.raw_account_id),
-            go_compact(raw)?
+            json_string(&self.raw_account_id),
+            compact_json(raw)?
         ))
     }
 }

@@ -4,15 +4,13 @@ use super::contacts_vcard as vcard;
 use super::{random_operation, Body, RequestContext};
 use crate::contacts as db;
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{MutateCapability, TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
-use setjoin_http_wire::go_string;
-use setjoin_http_wire::input::fold;
+use setjoin_http_wire::json_string;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::{parse_query, segment_path};
 use setjoin_http_wire::response::{
-    accept_language, bare_problem, json_response, render_problem as problem_response, request_id,
+    accept_language, json_response, render_problem as problem_response, request_id, status_problem,
 };
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure, Type};
 use sha2::{Digest as _, Sha256};
@@ -33,7 +31,7 @@ fn first<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 struct Upload {
     values: Vec<(String, String)>,
-    file: Option<Vec<u8>>,
+    file: Option<String>,
 }
 
 async fn upload(r: &mut Request<Body>) -> Result<Upload, ()> {
@@ -54,13 +52,16 @@ async fn upload(r: &mut Request<Body>) -> Result<Upload, ()> {
         if name.is_empty() {
             continue;
         }
+        let text = std::str::from_utf8(&data).map_err(|_| ())?;
         if filename {
-            if name == "file" && out.file.is_none() {
-                out.file = Some(data.to_vec());
+            if name == "file" && out.file.replace(text.to_owned()).is_some() {
+                return Err(());
             }
         } else {
-            out.values
-                .push((name, String::from_utf8_lossy(&data).into_owned()));
+            if first(&out.values, &name).is_some() {
+                return Err(());
+            }
+            out.values.push((name, text.to_owned()));
         }
     }
     Ok(out)
@@ -74,9 +75,6 @@ struct Out<'a> {
 impl Out<'_> {
     fn ok(&self, body: String) -> Response<Body> {
         json_response(body, hyper::StatusCode::OK, self.c.scheme, &self.id)
-    }
-    fn bare(&self, status: u16, detail: &str) -> Response<Body> {
-        bare_problem(status, detail, self.c.scheme, &self.id)
     }
     fn download(&self, content_type: &'static str, filename: &str, body: String) -> Response<Body> {
         let mut r = self.ok(body);
@@ -99,91 +97,39 @@ fn strings_json(items: &[String]) -> String {
         "[{}]",
         items
             .iter()
-            .map(|s| go_string(s))
+            .map(|s| json_string(s))
             .collect::<Vec<_>>()
             .join(",")
     )
 }
 
-fn parse_mapping(raw: &str, base: Mapping) -> Option<Mapping> {
-    struct Fields(Mapping);
-    impl<'de> serde::Deserialize<'de> for Fields {
-        fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = Fields;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON object")
-                }
-                fn visit_unit<E: serde::de::Error>(self) -> Result<Fields, E> {
-                    Ok(Fields(Mapping::empty()))
-                }
-                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Fields, M::Error> {
-                    let mut seen: [Option<i64>; 8] = [None; 8];
-                    while let Some(key) = map.next_key::<String>()? {
-                        let slot = match fold(&key).as_str() {
-                            "fullname" => Some(0),
-                            "firstname" => Some(1),
-                            "lastname" => Some(2),
-                            "email" => Some(3),
-                            "company" => Some(4),
-                            "jobtitle" => Some(5),
-                            "phone" => Some(6),
-                            "notes" => Some(7),
-                            _ => None,
-                        };
-                        match slot {
-                            Some(i) => {
-                                if let Some(v) = map.next_value::<Option<i64>>()? {
-                                    seen[i] = Some(v);
-                                }
-                            }
-                            None => {
-                                let _: serde::de::IgnoredAny = map.next_value()?;
-                            }
-                        }
-                    }
-                    Ok(Fields(Mapping {
-                        full_name: seen[0].unwrap_or(i64::MIN),
-                        first_name: seen[1].unwrap_or(i64::MIN),
-                        last_name: seen[2].unwrap_or(i64::MIN),
-                        email: seen[3].unwrap_or(i64::MIN),
-                        company: seen[4].unwrap_or(i64::MIN),
-                        job_title: seen[5].unwrap_or(i64::MIN),
-                        phone: seen[6].unwrap_or(i64::MIN),
-                        notes: seen[7].unwrap_or(i64::MIN),
-                    }))
-                }
-            }
-            decoder.deserialize_any(V)
-        }
+fn parse_mapping(raw: &str, mut mapping: Mapping) -> Option<Mapping> {
+    let fields = setjoin_http_wire::input::parse_json::<std::collections::BTreeMap<String, i64>>(
+        raw.as_bytes(),
+    )
+    .ok()?;
+    for (key, value) in fields {
+        let field = match key.as_str() {
+            "fullName" => &mut mapping.full_name,
+            "firstName" => &mut mapping.first_name,
+            "lastName" => &mut mapping.last_name,
+            "email" => &mut mapping.email,
+            "company" => &mut mapping.company,
+            "jobTitle" => &mut mapping.job_title,
+            "phone" => &mut mapping.phone,
+            "notes" => &mut mapping.notes,
+            _ => return None,
+        };
+        *field = value;
     }
-    let Fields(set) = serde_json::from_str::<Fields>(raw).ok()?;
-    let pick = |new: i64, old: i64| if new == i64::MIN { old } else { new };
-    Some(Mapping {
-        full_name: pick(set.full_name, base.full_name),
-        first_name: pick(set.first_name, base.first_name),
-        last_name: pick(set.last_name, base.last_name),
-        email: pick(set.email, base.email),
-        company: pick(set.company, base.company),
-        job_title: pick(set.job_title, base.job_title),
-        phone: pick(set.phone, base.phone),
-        notes: pick(set.notes, base.notes),
-    })
-}
-
-fn pgx_text(f: &StatementFailure) -> String {
-    match &f.sqlstate {
-        Some(code) => format!("ERROR: {} (SQLSTATE {code})", f.message),
-        None => f.message.clone(),
-    }
+    Some(mapping)
 }
 
 fn written(outcome: Result<i64, StatementFailure>) -> Result<(), String> {
     match outcome {
         Ok(0) => Err(NOT_OWNED.into()),
         Ok(_) => Ok(()),
-        Err(f) => Err(pgx_text(&f)),
+        Err(_) => Err("database error".into()),
     }
 }
 
@@ -350,27 +296,32 @@ async fn preview(mut r: Request<Body>, out: &Out<'_>) -> Response<Body> {
     let (_, bad_query) = parse_query(r.uri().query());
     let form = upload(&mut r).await;
     let Ok(form) = form.and_then(|f| if bad_query { Err(()) } else { Ok(f) }) else {
-        return out.bare(400, "invalid upload");
+        return status_problem(400, "invalid upload", out.c.scheme, &out.id);
     };
     let Some(file) = form.file else {
-        return out.bare(400, "missing file");
+        return status_problem(400, "missing file", out.c.scheme, &out.id);
     };
-    if csv::text(&file).trim().is_empty() {
-        return out.bare(400, "empty csv");
+    if file.trim().is_empty() {
+        return status_problem(400, "empty csv", out.c.scheme, &out.id);
     }
-    let Ok(Some(header)) = csv::Reader::new(&file).read() else {
-        return out.bare(400, "could not parse csv header");
+    let Ok(Some(header)) = csv::Reader::new(file.as_bytes()).read() else {
+        return status_problem(400, "could not parse csv header", out.c.scheme, &out.id);
     };
-    let headers: Vec<String> = header.iter().map(|f| csv::text(f)).collect();
+    let Ok(headers) = csv::record_text(&header) else {
+        return status_problem(400, "invalid upload", out.c.scheme, &out.id);
+    };
     let mapping = csv::detect_mapping(&headers);
-    let sample = match csv::Reader::new(&file).read_all() {
+    let sample = match csv::Reader::new(file.as_bytes()).read_all() {
         Ok(records) => {
-            let rows: Vec<String> = records
+            let Ok(rows) = records
                 .iter()
                 .skip(1)
                 .take(3)
-                .map(|row| strings_json(&row.iter().map(|f| csv::text(f)).collect::<Vec<_>>()))
-                .collect();
+                .map(|row| csv::record_text(row).map(|fields| strings_json(&fields)))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return status_problem(400, "invalid upload", out.c.scheme, &out.id);
+            };
             format!("[{}]", rows.join(","))
         }
         Err(_) => "null".to_owned(),
@@ -468,28 +419,34 @@ async fn import_csv(
         strategy,
     } = match begin(&mut r).await {
         Ok(x) => x,
-        Err(ContactFailure(status, detail)) => return out.bare(status, detail),
+        Err(ContactFailure(status, detail)) => {
+            return status_problem(status, detail, out.c.scheme, &out.id)
+        }
     };
     let value = |name: &str| first(&all, name).unwrap_or("").to_owned();
     let dialect = value("dialect");
     if !dialect.is_empty() && dialect != "setjoin" {
-        return out.bare(400, "invalid dialect");
+        return status_problem(400, "invalid dialect", out.c.scheme, &out.id);
     }
     let mut mapping = Mapping::empty();
     let raw = value("mapping");
     if !raw.trim().is_empty() {
         match parse_mapping(&raw, mapping) {
             Some(m) => mapping = m,
-            None => return out.bare(400, "invalid mapping"),
+            None => return status_problem(400, "invalid mapping", out.c.scheme, &out.id),
         }
     }
     let owner = match gate(tx, user, book).await {
         Ok(owner) => owner,
-        Err(ContactFailure(status, detail)) => return out.bare(status, detail),
+        Err(ContactFailure(status, detail)) => {
+            return status_problem(status, detail, out.c.scheme, &out.id)
+        }
     };
     let mutate = match mint_mutate(tx, auth, owner, client_ip).await {
         Ok(m) => m,
-        Err(ContactFailure(status, detail)) => return out.bare(status, detail),
+        Err(ContactFailure(status, detail)) => {
+            return status_problem(status, detail, out.c.scheme, &out.id)
+        }
     };
     let data = form.file.unwrap_or_default();
     let ctx = Ctx {
@@ -499,8 +456,15 @@ async fn import_csv(
         owner,
         book,
     };
-    let (imported, skipped, errors) =
-        run_csv(&ctx, &data, mapping, &strategy, &dialect, canonical).await;
+    let (imported, skipped, errors) = run_csv(
+        &ctx,
+        data.as_bytes(),
+        mapping,
+        &strategy,
+        &dialect,
+        canonical,
+    )
+    .await;
     if imported > 0 {
         ctx.notify().await;
     }
@@ -522,14 +486,18 @@ async fn run_csv(
     if records.is_empty() {
         return (0, 0, vec!["empty csv".into()]);
     }
-    let headers: Vec<String> = records[0].iter().map(|f| csv::text(f)).collect();
+    let Ok(headers) = csv::record_text(&records[0]) else {
+        return (0, 0, vec!["invalid CSV text".into()]);
+    };
     let detected = csv::detect_mapping(&headers);
     if !mapping.has_any() {
         mapping = detected;
     }
     let (mut imported, mut skipped, mut errors) = (0, 0, Vec::new());
     for (i, record) in records.iter().skip(1).enumerate() {
-        let mut row: Vec<String> = record.iter().map(|f| csv::text(f)).collect();
+        let Ok(mut row) = csv::record_text(record) else {
+            return (imported, skipped, vec!["invalid CSV text".into()]);
+        };
         if dialect == "setjoin" {
             for cell in &mut row {
                 *cell = csv::unescape_cell(cell);
@@ -586,17 +554,23 @@ async fn import_vcf(
         ..
     } = match begin(&mut r).await {
         Ok(x) => x,
-        Err(ContactFailure(status, detail)) => return out.bare(status, detail),
+        Err(ContactFailure(status, detail)) => {
+            return status_problem(status, detail, out.c.scheme, &out.id)
+        }
     };
     let owner = match gate(tx, user, book).await {
         Ok(owner) => owner,
-        Err(ContactFailure(status, detail)) => return out.bare(status, detail),
+        Err(ContactFailure(status, detail)) => {
+            return status_problem(status, detail, out.c.scheme, &out.id)
+        }
     };
     let mutate = match mint_mutate(tx, auth, owner, client_ip).await {
         Ok(m) => m,
-        Err(ContactFailure(status, detail)) => return out.bare(status, detail),
+        Err(ContactFailure(status, detail)) => {
+            return status_problem(status, detail, out.c.scheme, &out.id)
+        }
     };
-    let data = csv::text(&form.file.unwrap_or_default());
+    let data = form.file.unwrap_or_default();
     let ctx = Ctx {
         tx,
         user,
@@ -649,26 +623,26 @@ async fn export_book(
     let (query, _) = parse_query(r.uri().query());
     let book = match first(&query, "addressBookId").unwrap_or("").parse::<i64>() {
         Ok(id) if id > 0 => id,
-        _ => return out.bare(400, "invalid addressBookId"),
+        _ => return status_problem(400, "invalid addressBookId", out.c.scheme, &out.id),
     };
     if let Err(ContactFailure(status, detail)) = gate(tx, user, book).await {
-        return out.bare(status, detail);
+        return status_problem(status, detail, out.c.scheme, &out.id);
     }
     if vcf {
         let Ok(rows) = db::export_vcard_rows(tx, user, book).await else {
-            return out.bare(500, "export failed");
+            return status_problem(500, "export failed", out.c.scheme, &out.id);
         };
         let mut body = String::new();
         for row in &rows {
             match vcard::render(row) {
                 Some(card) => body.push_str(&card),
-                None => return out.bare(500, "export failed"),
+                None => return status_problem(500, "export failed", out.c.scheme, &out.id),
             }
         }
         return out.download("text/vcard; charset=utf-8", "contacts.vcf", body);
     }
     let Ok(rows) = db::export_csv_rows(tx, user, book).await else {
-        return out.bare(500, "export failed");
+        return status_problem(500, "export failed", out.c.scheme, &out.id);
     };
     let mut body = String::new();
     csv::write_record(&mut body, &csv::EXPORT_HEADER.map(str::to_owned));
@@ -691,7 +665,7 @@ async fn export_book(
             first(&row[5], &["address", "value"]),
             first(&row[6], &["number", "value"]),
         ) else {
-            return out.bare(500, "export failed");
+            return status_problem(500, "export failed", out.c.scheme, &out.id);
         };
         let cells = [
             row[0].clone(),
@@ -718,20 +692,20 @@ async fn export_contact(
     let (query, _) = parse_query(r.uri().query());
     let contact = match first(&query, "contactId").unwrap_or("").parse::<i64>() {
         Ok(id) if id > 0 => id,
-        _ => return out.bare(400, "invalid contactId"),
+        _ => return status_problem(400, "invalid contactId", out.c.scheme, &out.id),
     };
     match db::owns_contact(tx, user, contact).await {
-        Err(_) => return out.bare(500, "database error"),
-        Ok(false) => return out.bare(403, "contact not found"),
+        Err(_) => return status_problem(500, "database error", out.c.scheme, &out.id),
+        Ok(false) => return status_problem(403, "contact not found", out.c.scheme, &out.id),
         Ok(true) => {}
     }
     let row = match db::export_vcard_row(tx, user, contact).await {
-        Err(_) => return out.bare(500, "export failed"),
-        Ok(None) => return out.bare(404, "contact not found"),
+        Err(_) => return status_problem(500, "export failed", out.c.scheme, &out.id),
+        Ok(None) => return status_problem(404, "contact not found", out.c.scheme, &out.id),
         Ok(Some(row)) => row,
     };
     let Some(card) = vcard::render(&row) else {
-        return out.bare(500, "export failed");
+        return status_problem(500, "export failed", out.c.scheme, &out.id);
     };
     out.download(
         "text/vcard; charset=utf-8",
@@ -754,7 +728,7 @@ pub async fn handle(
             random_operation().unwrap_or([0; 16]),
         );
         let out = Out { c: &c, id };
-        return out.bare(500, "database error");
+        return status_problem(500, "database error", out.c.scheme, &out.id);
     };
     let entitled = tokio::time::timeout(
         setjoin_authz::precheck_timeout(),
@@ -802,6 +776,6 @@ pub async fn handle(
             export_book(tx, &user, &r, &out, true).await
         }
     } else {
-        out.bare(404, "not found")
+        status_problem(404, "not found", out.c.scheme, &out.id)
     }
 }

@@ -25,5 +25,5 @@ mod production_tls;
 mod replay;
 #[path = "session_replay.rs"]
 mod session_replay;
-#[path = "threat_recorded.rs"]
-mod threat_recorded;
+#[path = "signin.rs"]
+mod signin;

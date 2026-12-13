@@ -9,9 +9,10 @@
 		type AdminMailbox, type AdminFolder, type AdminUser
 	} from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
+	import { isEmail, isNumber, maxLength, normalize, required, validate } from '$lib/validation';
 	import { formatBytes } from '$lib/utils/display';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { Card, Table, Badge, Button, Input, Switch, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
+	import { Card, Table, Badge, Button, Input, Checkbox, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { t } from '$lib/i18n';
@@ -26,16 +27,21 @@
 	let showCreate = $state(false);
 	let createUserId = $state<number | null>(null);
 	let createName = $state('');
-	let createRole = $state('');
-	let createQuota = $state(5368709120);
+	let createEmail = $state('');
+	let formErrors = $state<Record<string, string>>({});
+	let saving = $state(false);
+	const canWrite = $derived(hasPermission($adminPermissions, 'users.create') && !saving);
+	const maxPurgeDays = 2147483647; // PostgreSQL integer
+	const defaultQuota = '5368709120';
+	let createQuota = $state(defaultQuota);
 
 	let showEdit = $state(false);
 	let editingMb = $state<AdminMailbox | null>(null);
 	let editName = $state('');
-	let editQuota = $state(0);
+	let editQuota = $state('');
 	let editEnabled = $state(true);
-	let editDeletedPurgeDays = $state<number | null>(null);
-	let editSpamPurgeDays = $state<number | null>(null);
+	let editDeletedPurgeDays = $state('');
+	let editSpamPurgeDays = $state('');
 	let editLitigationHold = $state(false);
 
 	let showFolders = $state(false);
@@ -70,21 +76,80 @@
 		catch (e) { usersLoadError = parseError(e).message; console.error('Failed to load users', e); }
 	}
 
+	function wholeNumber(max: number) {
+		return (value: string) => {
+			const n = Number(value);
+			return Number.isSafeInteger(n) && n >= 0 && n <= max
+				? null : t('admin.mailboxes.form.invalid_number', { max: String(max) });
+		};
+	}
+
 	async function createMailbox() {
-		if (!createUserId || !createName.trim()) return;
+		if (!createUserId || !canWrite) return;
+		const displayName = normalize(createName);
+		const email = normalize(createEmail);
+		const result = validate({
+			displayName: [required(), maxLength(255)],
+			email: [required(), maxLength(254), isEmail()],
+			quota: [wholeNumber(Number.MAX_SAFE_INTEGER)]
+		}, { displayName, email, quota: createQuota });
+		if (!result.valid) { formErrors = result.errors; return; }
+		formErrors = {};
+		saving = true;
 		try {
-			await adminMailboxCreate({ userId: createUserId, name: createName.trim(), role: createRole || undefined, quotaBytes: createQuota > 0 ? createQuota : undefined });
-			showCreate = false; createUserId = null; createName = ''; createRole = ''; createQuota = 5368709120;
+			await adminMailboxCreate({
+				userId: createUserId, email, displayName, type: 'personal',
+				quotaBytes: Number(createQuota) || undefined
+			});
+			showCreate = false; createUserId = null; createName = ''; createEmail = ''; createQuota = defaultQuota;
 			await refreshMailboxes();
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) { formErrors.server = parseError(e).message; }
+		finally { saving = false; }
+	}
+
+	function openEdit(mb: AdminMailbox) {
+		// Both purge keys must be present. Only an explicit null inherits the default.
+		if (typeof mb.litigationHold !== 'boolean' ||
+			![mb.deletedPurgeDays, mb.spamPurgeDays].every(days => days === null || Number.isInteger(days))) {
+			error = t('admin.mailboxes.retention_unavailable');
+			return;
+		}
+		error = '';
+		formErrors = {};
+		editingMb = mb;
+		editName = mb.displayName;
+		editQuota = String(mb.quotaBytes);
+		editEnabled = mb.enabled;
+		editDeletedPurgeDays = String(mb.deletedPurgeDays ?? '');
+		editSpamPurgeDays = String(mb.spamPurgeDays ?? '');
+		editLitigationHold = mb.litigationHold;
+		showEdit = true;
 	}
 
 	async function saveEdit() {
-		if (!editingMb) return;
+		if (!editingMb || !canWrite) return;
+		const displayName = editName === editingMb.displayName ? editName : normalize(editName);
+		const result = validate({
+			displayName: displayName === editingMb.displayName ? [] : [required(), maxLength(255)],
+			quota: editQuota === String(editingMb.quotaBytes) ? [] : [isNumber(), wholeNumber(Number.MAX_SAFE_INTEGER)],
+			deleted: [wholeNumber(maxPurgeDays)],
+			spam: [wholeNumber(maxPurgeDays)]
+		}, { displayName, quota: editQuota, deleted: editDeletedPurgeDays, spam: editSpamPurgeDays });
+		if (!result.valid) { formErrors = result.errors; return; }
+		formErrors = {};
+		saving = true;
 		try {
-			await adminMailboxUpdate(editingMb.id, { name: editName, quotaBytes: editQuota, enabled: editEnabled, deletedPurgeDays: editDeletedPurgeDays, spamPurgeDays: editSpamPurgeDays, litigationHold: editLitigationHold });
+			await adminMailboxUpdate(editingMb.id, {
+				deletedPurgeDays: editDeletedPurgeDays === '' ? null : Number(editDeletedPurgeDays),
+				spamPurgeDays: editSpamPurgeDays === '' ? null : Number(editSpamPurgeDays),
+				...(displayName !== editingMb.displayName && { displayName }),
+				...(Number(editQuota) !== editingMb.quotaBytes && { quotaBytes: Number(editQuota) }),
+				...(editEnabled !== editingMb.enabled && { enabled: editEnabled }),
+				...(editLitigationHold !== editingMb.litigationHold && { litigationHold: editLitigationHold })
+			});
 			showEdit = false; editingMb = null; await refreshMailboxes();
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) { formErrors.server = parseError(e).message; }
+		finally { saving = false; }
 	}
 
 	async function deleteMailbox(mb: AdminMailbox) {
@@ -128,7 +193,7 @@
 		if (!exportMb) return;
 		try {
 			const blob = await adminMailboxExport(exportMb.id, exportFormat);
-			downloadBlob(blob, `export-${exportMb.name}.${exportFormat === 'eml' ? 'zip' : 'mbox'}`);
+			downloadBlob(blob, `export-${exportMb.displayName}.${exportFormat === 'eml' ? 'zip' : 'mbox'}`);
 			showExport = false; exportMb = null;
 		} catch (e) { error = parseError(e).message; }
 	}
@@ -150,7 +215,7 @@
 		</div>
 		<div class="sj-page-head-right">
 			<div class="sj-search"><Input placeholder="Search mailboxes…" value={search} oninput={(e) => search = (e.target as HTMLInputElement).value} onkeydown={(e) => { if (e.key === 'Enter') refreshMailboxes(); }} /></div>
-			<Button variant="primary" size="sm" onclick={() => showCreate = true} disabled={!hasPermission($adminPermissions, 'users.create')}>New mailbox</Button>
+			<Button variant="primary" size="sm" onclick={() => { formErrors = {}; showCreate = true; }} disabled={!hasPermission($adminPermissions, 'users.create')}>{t('admin.mailboxes.new')}</Button>
 			{#if mailboxes.length > 0}
 				<Button variant="secondary" size="sm" onclick={() => { importMb = mailboxes[0]; importFile = null; importResult = null; showImport = true; }} disabled={!hasPermission($adminPermissions, 'users.create')}>Import</Button>
 				<Button variant="secondary" size="sm" onclick={() => { exportMb = mailboxes[0]; showExport = true; }}>Export</Button>
@@ -158,7 +223,7 @@
 		</div>
 	</header>
 
-	{#if error}<div class="alert alert-danger">{error}</div>{/if}
+	{#if error}<div class="alert alert-danger" role="alert">{error}</div>{/if}
 	{#if usersLoadError}<div class="alert alert-danger">{usersLoadError}</div>{/if}
 
 	<Card flush={true}>
@@ -172,7 +237,7 @@
 				{#snippet cell(row, col)}
 					{@const mb = row as unknown as AdminMailbox}
 					{#if col.key === 'name'}
-						{mb.name}{#if mb.isPrimary} <Badge variant="info" label="Primary" />{/if}
+						{mb.displayName || mb.email}{#if mb.isPrimary} <Badge variant="info" label="Primary" />{/if}
 					{:else if col.key === 'user'}
 						{mb.userEmail}
 					{:else if col.key === 'quota'}
@@ -181,7 +246,7 @@
 						<Badge variant={mb.enabled ? 'success' : 'neutral'} dot={true} label={mb.enabled ? 'Active' : 'Disabled'} />
 					{:else if col.key === 'actions'}
 						<div class="sj-actions">
-							<Button variant="ghost" size="sm" onclick={() => { editingMb = mb; editName = mb.name; editQuota = mb.quotaBytes; editEnabled = mb.enabled; editDeletedPurgeDays = mb.deletedPurgeDays ?? null; editSpamPurgeDays = mb.spamPurgeDays ?? null; editLitigationHold = mb.litigationHold ?? false; showEdit = true; }} disabled={!hasPermission($adminPermissions, 'users.create')}>Edit</Button>
+							<Button variant="ghost" size="sm" onclick={() => openEdit(mb)} disabled={!hasPermission($adminPermissions, 'users.create')}>{t('admin.common.edit')}</Button>
 							<Button variant="ghost" size="sm" onclick={() => loadFolders(mb)}>Folders</Button>
 							<Button variant="ghost" size="sm" onclick={() => deleteMailbox(mb)} disabled={!hasPermission($adminPermissions, 'users.create')}>Delete</Button>
 						</div>
@@ -192,47 +257,61 @@
 	</Card>
 
 	{#if showCreate}
-	<Dialog open={showCreate} title="Create mailbox" onClose={() => showCreate = false}>
+	<Dialog open={showCreate} title={t('admin.mailboxes.create')} onClose={saving ? undefined : () => showCreate = false}>
 		{#snippet children()}
 			<div class="sj-form">
 				{#if usersLoadError}<p class="sj-field-error">{usersLoadError}</p>{/if}
-				<div class="form-group"><label for="create-user">User</label>
-					<select id="create-user" bind:value={createUserId}><option value={null}>Select user</option>{#each users as u (u.id)}<option value={u.id}>{u.email}</option>{/each}</select>
+				<div class="form-group"><label for="create-user">{t('admin.mailboxes.form.user')}</label>
+					<select id="create-user" bind:value={createUserId} required disabled={saving}>
+						<option value={null}>{t('admin.roles.pick_user_label')}</option>
+						{#each users as u (u.id)}<option value={u.id}>{u.email}</option>{/each}
+					</select>
 				</div>
-				<Input label="Name" value={createName} oninput={(e) => createName = (e.target as HTMLInputElement).value} placeholder="e.g. Project team" />
-				<Input label="Role" value={createRole} oninput={(e) => createRole = (e.target as HTMLInputElement).value} placeholder="e.g. custom" />
-				<Input label="Quota (bytes)" type="number" value={String(createQuota)} oninput={(e) => createQuota = parseInt((e.target as HTMLInputElement).value) || 0} />
+				<Input label={t('admin.mailboxes.form.email')} type="email" bind:value={createEmail}
+					error={formErrors.email} required maxlength={254} disabled={saving} />
+				<Input label={t('admin.mailboxes.form.name')} bind:value={createName}
+					error={formErrors.displayName} required maxlength={255} disabled={saving} />
+				<Input label={t('admin.mailboxes.form.quota_bytes')} type="number" bind:value={createQuota}
+					min="0" max={Number.MAX_SAFE_INTEGER} disabled={saving} error={formErrors.quota} />
+				{#if formErrors.server}<p role="alert" class="sj-field-error">{formErrors.server}</p>{/if}
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={createMailbox} disabled={!hasPermission($adminPermissions, 'users.create')}>Create</Button>
-			<Button variant="ghost" onclick={() => showCreate = false}>Cancel</Button>
+			<Button variant="primary" onclick={createMailbox} disabled={!createUserId || !canWrite}>{t('admin.common.create')}</Button>
+			<Button variant="ghost" disabled={saving} onclick={() => showCreate = false}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 	{/if}
 
 	{#if showEdit && editingMb}
-	<Dialog open={showEdit} title="Edit mailbox" onClose={() => { showEdit = false; editingMb = null; }}>
+	<Dialog open={showEdit} title={t('admin.mailboxes.edit')} onClose={saving ? undefined : () => { showEdit = false; editingMb = null; }}>
 		{#snippet children()}
 			<div class="sj-form">
 				<p class="sj-sub">{(editingMb as AdminMailbox).userEmail}</p>
-				<Input label="Name" value={editName} oninput={(e) => editName = (e.target as HTMLInputElement).value} />
-				<Input label="Quota (bytes)" type="number" value={String(editQuota)} oninput={(e) => editQuota = parseInt((e.target as HTMLInputElement).value) || 0} />
-				<Switch checked={editEnabled} label="Enabled" onchange={() => editEnabled = !editEnabled} />
-				<Input label="Deleted items purge (days)" type="number" min="0" value={editDeletedPurgeDays != null ? String(editDeletedPurgeDays) : ''} oninput={(e) => { const v = (e.target as HTMLInputElement).value; editDeletedPurgeDays = v ? parseInt(v) : null; }} placeholder="30 (global default)" />
-				<Input label="Spam purge (days)" type="number" min="0" value={editSpamPurgeDays != null ? String(editSpamPurgeDays) : ''} oninput={(e) => { const v = (e.target as HTMLInputElement).value; editSpamPurgeDays = v ? parseInt(v) : null; }} placeholder="30 (global default)" />
-				<Switch checked={editLitigationHold} label="Litigation hold" onchange={() => editLitigationHold = !editLitigationHold} />
+				<Input label={t('admin.mailboxes.form.name')} bind:value={editName} disabled={saving}
+					maxlength={255} error={formErrors.displayName} />
+				<Input label={t('admin.mailboxes.form.quota_bytes')} type="number" bind:value={editQuota}
+					min="0" max={Number.MAX_SAFE_INTEGER} required disabled={saving} error={formErrors.quota} />
+				<Checkbox bind:checked={editEnabled} label={t('admin.common.enabled')} disabled={saving} />
+				<Input label={t('admin.mailboxes.form.deleted_days')} type="number" min="0" max={maxPurgeDays} disabled={saving}
+					bind:value={editDeletedPurgeDays} error={formErrors.deleted}
+					placeholder={t('admin.mailboxes.form.inherit')} />
+				<Input label={t('admin.mailboxes.form.spam_days')} type="number" min="0" max={maxPurgeDays} disabled={saving}
+					bind:value={editSpamPurgeDays} error={formErrors.spam}
+					placeholder={t('admin.mailboxes.form.inherit')} />
+				<Checkbox bind:checked={editLitigationHold} label={t('admin.mailboxes.form.hold')} disabled={saving} />
+				{#if formErrors.server}<p role="alert" class="sj-field-error">{formErrors.server}</p>{/if}
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={saveEdit} disabled={!hasPermission($adminPermissions, 'users.create')}>Save</Button>
-			<Button variant="ghost" onclick={() => { showEdit = false; editingMb = null; }}>Cancel</Button>
+			<Button variant="primary" onclick={saveEdit} disabled={!canWrite}>{t('common.save')}</Button>
+			<Button variant="ghost" disabled={saving} onclick={() => { showEdit = false; editingMb = null; }}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 	{/if}
 
 	{#if showFolders && folderMb}
-	<Dialog open={showFolders} title={'Folders — ' + (folderMb as AdminMailbox).name} onClose={() => { showFolders = false; folderMb = null; }}>
+	<Dialog open={showFolders} title={'Folders — ' + folderMb.displayName} onClose={() => { showFolders = false; folderMb = null; }}>
 		{#snippet children()}
 			<p class="sj-sub">{(folderMb as AdminMailbox).userEmail}</p>
 			{#if folders.length === 0}
@@ -256,7 +335,7 @@
 	{/if}
 
 	{#if showImport && importMb}
-	<Dialog open={showImport} title={'Import messages — ' + (importMb as AdminMailbox).name} onClose={() => { showImport = false; importMb = null; importResult = null; }}>
+	<Dialog open={showImport} title={'Import messages — ' + importMb.displayName} onClose={() => { showImport = false; importMb = null; importResult = null; }}>
 		{#snippet children()}
 			<p class="sj-sub">{(importMb as AdminMailbox).userEmail}</p>
 			<p class="sj-hint">Supports .mbox, .eml, or .zip of .eml files</p>
@@ -275,7 +354,7 @@
 	{/if}
 
 	{#if showExport && exportMb}
-	<Dialog open={showExport} title={'Export messages — ' + (exportMb as AdminMailbox).name} onClose={() => { showExport = false; exportMb = null; }}>
+	<Dialog open={showExport} title={'Export messages — ' + exportMb.displayName} onClose={() => { showExport = false; exportMb = null; }}>
 		{#snippet children()}
 			<p class="sj-sub">{(exportMb as AdminMailbox).userEmail}</p>
 			<div class="form-group"><label for="export-fmt">Format</label><select id="export-fmt" bind:value={exportFormat}><option value="eml">ZIP of EML files</option><option value="mbox">MBOX file</option></select></div>
@@ -290,7 +369,7 @@
 	{#if showDeleteConfirm && deleteTarget}
 	<Dialog open={showDeleteConfirm} title="Delete mailbox" onClose={() => { showDeleteConfirm = false; deleteTarget = null; }}>
 		{#snippet children()}
-			<p>Delete mailbox "{(deleteTarget as AdminMailbox).name}" for {(deleteTarget as AdminMailbox).userEmail}? All messages will be lost.</p>
+			<p>Delete mailbox "{(deleteTarget as AdminMailbox).displayName}" for {(deleteTarget as AdminMailbox).userEmail}? All messages will be lost.</p>
 		{/snippet}
 		{#snippet footer()}
 			<Button variant="danger" onclick={doDeleteMailbox} disabled={!hasPermission($adminPermissions, 'users.create')}>Delete</Button>
@@ -321,7 +400,7 @@
 	.sj-folder-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 	.sj-folder-count { font-size: var(--text-xs); color: var(--text-tertiary); white-space: nowrap; }
 	.sj-folder-add { display: flex; gap: 8px; align-items: flex-end; }
-	.sj-field-error { color: var(--danger-fg); font-size: var(--text-xs); margin: 0 0 4px; }
+	.sj-field-error { color: var(--danger-fg); font-size: var(--text-sm); margin: 0 0 4px; }
 	.form-group select { width: 100%; height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
 	.form-group select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.form-group label { display: block; font-size: var(--text-sm); font-weight: 500; margin-bottom: 4px; color: var(--text-primary); }

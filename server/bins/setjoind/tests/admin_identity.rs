@@ -1,59 +1,31 @@
-//! F01 slice `users` frozen-Go oracle, replayed without a Go upstream.
+//! Admin user reads, role scoping and committed updates.
 use crate::admin_identity_oracle;
 use crate::common;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            admin_identity_oracle::run($action, $kind, None).await
+            admin_identity_oracle::run($action, $kind).await
         }
     };
 }
-macro_rules! mutant {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            admin_identity_oracle::run($action, $kind, Some($fault)).await
-        }
-    };
-}
-
 case!(users_success, "users", "success");
+case!(users_rejects_bad_row, "users", "bad-user-row");
+case!(users_requires_flags, "users", "flags-unavailable");
 case!(users_cross_tenant, "users", "foreign");
 case!(users_denied, "users", "denied");
 case!(users_invalid_input, "users", "invalid");
 case!(users_filtered, "users", "filtered");
 case!(users_paged, "users", "paged");
 case!(users_scoped, "users", "scoped");
-case!(users_status_mutant, "users", "success-status-mutant");
-mutant!(
-    users_no_tenant_filter_mutant,
-    "users",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(user_success, "user", "success");
 case!(user_cross_tenant, "user", "foreign");
 case!(user_invalid_input, "user", "invalid");
 case!(user_missing, "user", "missing");
-case!(user_status_mutant, "user", "success-status-mutant");
-mutant!(
-    user_no_tenant_filter_mutant,
-    "user",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(aliases_success, "aliases", "success");
 case!(aliases_cross_tenant, "aliases", "foreign");
 case!(aliases_invalid_input, "aliases", "invalid");
 case!(aliases_zero, "aliases", "zero");
-case!(aliases_status_mutant, "aliases", "success-status-mutant");
-mutant!(
-    aliases_no_tenant_filter_mutant,
-    "aliases",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(alias_add_success, "alias-add", "success");
 case!(alias_add_cross_tenant, "alias-add", "foreign");
 case!(alias_add_invalid_input, "alias-add", "invalid");
@@ -64,43 +36,14 @@ case!(alias_add_dup, "alias-add", "dup");
 case!(alias_add_repeat, "alias-add", "repeat");
 case!(alias_add_folded, "alias-add", "folded");
 case!(alias_add_denied, "alias-add", "denied");
-case!(
-    alias_add_status_mutant,
-    "alias-add",
-    "success-status-mutant"
-);
-mutant!(
-    alias_add_no_tenant_filter_mutant,
-    "alias-add",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(alias_remove_success, "alias-remove", "success");
 case!(alias_remove_cross_tenant, "alias-remove", "foreign");
 case!(alias_remove_invalid_input, "alias-remove", "invalid");
 case!(alias_remove_repeat, "alias-remove", "repeat");
-case!(
-    alias_remove_status_mutant,
-    "alias-remove",
-    "success-status-mutant"
-);
-mutant!(
-    alias_remove_no_tenant_filter_mutant,
-    "alias-remove",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(quota_success, "quota", "success");
 case!(quota_cross_tenant, "quota", "foreign");
 case!(quota_invalid_input, "quota", "invalid");
 case!(quota_missing, "quota", "missing");
-case!(quota_status_mutant, "quota", "success-status-mutant");
-mutant!(
-    quota_no_tenant_filter_mutant,
-    "quota",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(quota_set_success, "quota-set", "success");
 case!(quota_set_cross_tenant, "quota-set", "foreign");
 case!(quota_set_invalid_input, "quota-set", "invalid");
@@ -109,45 +52,12 @@ case!(quota_set_partial, "quota-set", "partial");
 case!(quota_set_nonpositive, "quota-set", "nonpositive");
 case!(quota_set_folded, "quota-set", "folded");
 case!(quota_set_repeat, "quota-set", "repeat");
-case!(
-    quota_set_status_mutant,
-    "quota-set",
-    "success-status-mutant"
-);
-mutant!(
-    quota_set_no_tenant_filter_mutant,
-    "quota-set",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(app_passwords_success, "app-passwords", "success");
 case!(app_passwords_cross_tenant, "app-passwords", "foreign");
 case!(app_passwords_invalid_input, "app-passwords", "invalid");
-case!(
-    app_passwords_status_mutant,
-    "app-passwords",
-    "success-status-mutant"
-);
-mutant!(
-    app_passwords_no_tenant_filter_mutant,
-    "app-passwords",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(app_access_success, "app-access", "success");
 case!(app_access_cross_tenant, "app-access", "foreign");
 case!(app_access_invalid_input, "app-access", "invalid");
-case!(
-    app_access_status_mutant,
-    "app-access",
-    "success-status-mutant"
-);
-mutant!(
-    app_access_no_tenant_filter_mutant,
-    "app-access",
-    "foreign",
-    "no-tenant-filter"
-);
 case!(app_access_set_success, "app-access-set", "success");
 case!(app_access_set_update, "app-access-set", "update");
 case!(app_access_set_invalid_input, "app-access-set", "invalid");
@@ -161,29 +71,11 @@ case!(
     "missing-user"
 );
 case!(app_access_set_repeat, "app-access-set", "repeat");
-case!(
-    app_access_set_status_mutant,
-    "app-access-set",
-    "success-status-mutant"
-);
 case!(sessions_success, "sessions", "success");
 case!(sessions_cross_tenant, "sessions", "foreign");
 case!(sessions_invalid_input, "sessions", "invalid");
 case!(sessions_missing, "sessions", "missing");
 case!(sessions_scoped, "sessions", "scoped");
-case!(sessions_status_mutant, "sessions", "success-status-mutant");
-mutant!(
-    app_access_set_no_audit_mutant,
-    "app-access-set",
-    "success",
-    "no-audit"
-);
-mutant!(
-    quota_set_double_bump_mutant,
-    "quota-set",
-    "success",
-    "double-bump"
-);
 
 fn signed_admin_token(user: i64, perms: &[&str]) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -344,14 +236,14 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
         };
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let hits = go_hits.clone();
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let hits = auth_hits.clone();
         let upstream = common::fake_upstream(move |_| {
             hits.fetch_add(1, Ordering::SeqCst);
             async {
                 Response::builder()
                     .status(500)
-                    .body(common::full("go-called"))
+                    .body(common::full("unexpected remote auth"))
                     .unwrap()
             }
         })
@@ -374,7 +266,11 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         );
         let v: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(v["detail"], "Forbidden");
-        assert_eq!(go_hits.load(Ordering::SeqCst), 0, "must not forward to Go");
+        assert_eq!(
+            auth_hits.load(Ordering::SeqCst),
+            0,
+            "unexpected remote auth request"
+        );
         let metrics = common::send(
             gw,
             Request::get("/_gateway/metrics").body(common::full(""))?,

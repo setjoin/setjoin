@@ -1,4 +1,4 @@
-//! Cases of the mailbox import/export oracle: one request each, over fixtures
+//! Cases of the mailbox import/export API: one request each, over fixtures
 //! built per case (admin `a` and target mailboxes in domain A, a foreign account
 //! `b`), with the message bytes the import posts and the messages the export
 //! finds already stored.
@@ -16,7 +16,6 @@ pub struct Fx {
     pub shared: i64,
     pub folder: i64,
     pub role: i64,
-    pub a_domain: String,
 }
 
 async fn user(c: &Client, domain: i64, email: &str) -> Result<i64, BoxError> {
@@ -60,7 +59,6 @@ impl Fx {
             shared,
             folder,
             role,
-            a_domain,
         })
     }
 
@@ -137,7 +135,6 @@ pub struct Plan {
     pub seeds: Vec<Seed>,
     pub repeat: bool,
     pub want: u16,
-    pub summary: serde_json::Value,
 }
 
 const B: &str = "----mbox5boundary";
@@ -162,16 +159,17 @@ pub fn multipart(parts: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
     (format!("multipart/form-data; boundary={B}"), body)
 }
 
-const PLAIN: &str = "From: Alice <alice@example.com>\r\nTo: bob@example.com, \"C, D\" <c@d.co>\r\nCc: e@f.co\r\nSubject: Hello\r\nMessage-ID: <plain-1@example.com>\r\nDate: Mon, 02 Jan 2006 15:04:05 GMT\r\n\r\nHello body\r\n\r\nsecond para\r\n";
-const NOID: &str = "From: carol@example.com\r\nSubject: No id, no date\r\n\r\nbody without ids\r\n";
-const MULTI: &str = "From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.de>\r\nTo: x@y.co\r\nSubject: =?UTF-8?B?SGVsbG8gV29ybGQ=?=\r\nMessage-ID: <multi-1@example.com>\r\nDate: Sunday, 06-Nov-94 08:49:37 GMT\r\nContent-Type: multipart/alternative; boundary=XYZ\r\n\r\npreamble\r\n--XYZ\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain part\r\n--XYZ\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>html part</p>\r\n--XYZ--\r\nepilogue\r\n";
+pub(super) const PLAIN: &str = "From: Alice <alice@example.com>\r\nTo: bob@example.com, \"C, D\" <c@d.co>\r\nCc: e@f.co\r\nSubject: Hello\r\nMessage-ID: <plain-1@example.com>\r\nDate: Mon, 02 Jan 2006 15:04:05 GMT\r\n\r\nHello body\r\n\r\nsecond para\r\n";
+pub(super) const NOID: &str =
+    "From: carol@example.com\r\nSubject: No id, no date\r\n\r\nbody without ids\r\n";
+pub(super) const MULTI: &str = "From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.de>\r\nTo: x@y.co\r\nSubject: =?UTF-8?B?SGVsbG8gV29ybGQ=?=\r\nMessage-ID: <multi-1@example.com>\r\nDate: Sunday, 06-Nov-94 08:49:37 GMT\r\nContent-Type: multipart/alternative; boundary=XYZ\r\n\r\npreamble\r\n--XYZ\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain part\r\n--XYZ\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>html part</p>\r\n--XYZ--\r\nepilogue\r\n";
 
-fn latin2() -> Vec<u8> {
+pub(super) fn latin2() -> Vec<u8> {
     let mut m = b"From: p@example.pl\r\nSubject: =?ISO-8859-1?Q?caf=E9?=\r\nMessage-ID: <latin2-1@example.pl>\r\nContent-Type: text/plain; charset=ISO-8859-2\r\n\r\n".to_vec();
     m.extend_from_slice(b"\xb1\xe6\xea body");
     m
 }
-fn sjis() -> Vec<u8> {
+pub(super) fn sjis() -> Vec<u8> {
     let mut m = b"From: j@example.jp\r\nMessage-ID: <sjis-1@example.jp>\r\nContent-Type: multipart/mixed; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain; charset=shift_jis\r\n\r\n".to_vec();
     m.extend_from_slice(b"\x93\xfa\x96\x7b");
     m.extend_from_slice(b"\r\n--S--\r\n");
@@ -238,14 +236,13 @@ fn lf(s: &str) -> Vec<u8> {
 }
 
 fn import(label: &str) -> Plan {
-    let (ct, body, summary): (String, Vec<u8>, &str) = match label {
+    let (ct, body) = match label {
         "success-eml" | "repeat" | "cross-tenant" | "invalid-id" | "zero-id" | "missing"
         | "denied" | "wrong-perm" | "shared" | "global" | "bad-query" | "folder-query" => {
-            let (c, b) = eml_upload("one.eml", PLAIN.as_bytes());
-            (c, b, "eml plain")
+            eml_upload("one.eml", PLAIN.as_bytes())
         }
         "success-mbox" => {
-            let (c, b) = eml_upload(
+            eml_upload(
                 "box.mbox",
                 &mbox(&[
                     PLAIN.as_bytes(),
@@ -255,8 +252,7 @@ fn import(label: &str) -> Plan {
                     &latin2(),
                     &sjis(),
                 ]),
-            );
-            (c, b, "mbox six")
+            )
         }
         "success-zip" => {
             let z = zip_of(&[
@@ -265,104 +261,98 @@ fn import(label: &str) -> Plan {
                 ("notes.txt", b"skipped"),
                 ("c.eml", MULTI.as_bytes()),
             ]);
-            let (c, b) = eml_upload("mail.ZIP", &z);
-            (c, b, "zip three eml")
+            eml_upload("mail.ZIP", &z)
+        }
+        "zip-invalid-name" => {
+            let mut z=zip_of(&[("old.eml",PLAIN.as_bytes()),("new.eml",NOID.as_bytes())]);
+            for i in 0..z.len()-7 {
+                if &z[i..i+7]==b"new.eml" { z[i]=0xff; }
+            }
+            eml_upload("invalid-name.zip",&z)
+        }
+        "invalid-folder-text" => {
+            multipart(&[("folder_id",None,b"1\xe2\x82"),("file",Some("ok.eml"),PLAIN.as_bytes())])
         }
         "zip-corrupt" => {
-            let (c, b) = eml_upload("bad.zip", b"PK\x03\x04 definitely not a zip");
-            (c, b, "zip corrupt")
+            eml_upload("bad.zip", b"PK\x03\x04 definitely not a zip")
         }
         "zip-bad-entry" => {
             let mut z = zip_of(&[("a.eml", PLAIN.as_bytes()), ("b.eml", NOID.as_bytes())]);
             // Flip a payload byte of the first entry: its CRC no longer matches.
             let at = z.windows(5).position(|w| w == b"Hello").unwrap();
             z[at] ^= 0x20;
-            let (c, b) = eml_upload("crc.zip", &z);
-            (c, b, "zip crc mismatch")
+            eml_upload("crc.zip", &z)
         }
         "zip-empty" => {
-            let (c, b) = eml_upload("empty.zip", &zip_of(&[]));
-            (c, b, "zip no entries")
+            eml_upload("empty.zip", &zip_of(&[]))
         }
         "zip-odd-name" => {
             let z = zip_of(&[("caf\u{e9}<&>.eml", PLAIN.as_bytes())]);
-            let (c, b) = eml_upload("odd.zip", &z);
-            (c, b, "zip utf8 name with markup")
+            eml_upload("odd.zip", &z)
         }
         "charsets" => {
-            let (c, b) = eml_upload("cs.mbox", &mbox(&[&latin2(), &sjis(), b"From: g@example.cn\r\nMessage-ID: <gbk-1@e.cn>\r\nContent-Type: text/plain; charset=gbk\r\n\r\n\xc4\xe3\xba\xc3\r\n", b"From: k@example.ru\r\nMessage-ID: <koi-1@e.ru>\r\nContent-Type: text/plain; charset=koi8-r\r\n\r\n\xf0\xd2\xc9\xd7\xc5\xd4\r\n", b"From: u@example.com\r\nMessage-ID: <bogus-1@e.com>\r\nContent-Type: text/plain; charset=bogus\r\n\r\ncaf\xe9\r\n"]));
-            (c, b, "mbox charsets")
+            eml_upload("cs.mbox", &mbox(&[&latin2(), &sjis(), b"From: g@example.cn\r\nMessage-ID: <gbk-1@e.cn>\r\nContent-Type: text/plain; charset=gbk\r\n\r\n\xc4\xe3\xba\xc3\r\n", b"From: k@example.ru\r\nMessage-ID: <koi-1@e.ru>\r\nContent-Type: text/plain; charset=koi8-r\r\n\r\n\xf0\xd2\xc9\xd7\xc5\xd4\r\n", b"From: u@example.com\r\nMessage-ID: <bogus-1@e.com>\r\nContent-Type: text/plain; charset=bogus\r\n\r\ncaf\xe9\r\n"]))
         }
-        "headers" => {
+        "headers" | "headers-valid-cc" => {
             let m = "From: \"Doe, John\" <john@example.com> (ignored)\r\nTo: undisclosed-recipients:;\r\nCc: a@b.co, ???, c@d.co\r\nBcc: Hidden <h@d.co>\r\nSubject: =?UTF-8?Q?caf=C3=A9_au_lait?=\r\nIn-Reply-To: <a@b>\r\nReferences: <a@b>\r\n <c@d>\r\nMessage-ID: <headers-1@e.com>\r\nDate: Sun Nov  6 08:49:37 1994\r\nList-Id: <list.example.com>\r\n\r\nbody\r\n";
-            let (c, b) = eml_upload("h.eml", m.as_bytes());
-            (c, b, "eml headers")
+            if label == "headers-valid-cc" {
+                eml_upload("h.eml", m.replace("???", "middle@example.org").as_bytes())
+            } else {
+                eml_upload("h.eml", m.as_bytes())
+            }
         }
         "headers-odd" => {
             let m = "From: a@[192.168.0.1]\r\nTo: Zo\u{eb} <z@ex\u{e4}mple.com>\r\nSubject: Re: =?bogus?Q?x?=\r\nMessage-ID: <odd-1@e.com>\r\nDate: Mon, 02 Jan 2006 15:04:05 -0700\r\n\r\nrfc2822 date is not an http date\r\n";
-            let (c, b) = eml_upload("odd.eml", m.as_bytes());
-            (c, b, "eml odd headers")
+            eml_upload("odd.eml", m.as_bytes())
         }
         "lf-eml" => {
-            let (c, b) = eml_upload("lf.eml", &lf(MULTI));
-            (c, b, "eml lf multipart")
+            eml_upload("lf.eml", &lf(MULTI))
         }
         "nul-body" => {
-            let (c, b) = eml_upload(
+            eml_upload(
                 "nul.eml",
                 b"From: n@e.com\r\nSubject: nul\r\nMessage-ID: <nul-1@e.com>\r\n\r\nab\x00cd",
-            );
-            (c, b, "eml nul byte")
+            )
         }
         "invalid-utf8" => {
-            let (c, b) = eml_upload(
+            eml_upload(
                 "bad.eml",
                 b"From: n@e.com\r\nSubject: caf\xe9\r\nMessage-ID: <u8-1@e.com>\r\n\r\nbody",
-            );
-            (c, b, "eml invalid utf-8 subject")
+            )
         }
         "empty-eml" => {
-            let (c, b) = eml_upload("empty.eml", b"");
-            (c, b, "eml empty")
+            eml_upload("empty.eml", b"")
         }
         "mbox-empty" => {
-            let (c, b) = eml_upload("empty.mbox", b"");
-            (c, b, "mbox empty")
+            eml_upload("empty.mbox", b"")
         }
         "mbox-no-separator" => {
-            let (c, b) = eml_upload("plain.mbox", PLAIN.as_bytes());
-            (c, b, "mbox without From_ line")
+            eml_upload("plain.mbox", PLAIN.as_bytes())
         }
         "mbox-short-from" => {
-            let (c, b) = eml_upload("short.mbox", b"From \nSubject: x\n\nbody\nFrom a b\nSubject: y\nMessage-ID: <y@e.com>\n\nbody y\n");
-            (c, b, "mbox short from lines")
+            eml_upload("short.mbox", b"From \nSubject: x\n\nbody\nFrom a b\nSubject: y\nMessage-ID: <y@e.com>\n\nbody y\n")
         }
         "unsupported" => {
-            let (c, b) = eml_upload("notes.txt", b"text");
-            (c, b, "unsupported type")
+            eml_upload("notes.txt", b"text")
         }
         "trailing-slash-name" => {
-            let (c, b) = eml_upload("dir/inside.eml/", PLAIN.as_bytes());
-            (c, b, "filename with slashes")
+            eml_upload("dir/inside.eml/", PLAIN.as_bytes())
         }
         "no-file" => {
-            let (c, b) = multipart(&[("other", None, b"x")]);
-            (c, b, "no file part")
+            multipart(&[("other", None, b"x")])
         }
         "file-without-name" => {
-            let (c, b) = multipart(&[("file", None, PLAIN.as_bytes())]);
-            (c, b, "file part without filename")
+            multipart(&[("file", None, PLAIN.as_bytes())])
         }
-        "bad-multipart" => ("application/json".into(), b"{}".to_vec(), "json body"),
-        "folder" | "folder-form" | "folder-missing" | "folder-zero" => {
-            let (c, b) = match label {
+        "bad-multipart" => ("application/json".into(), b"{}".to_vec()),
+        "folder" | "folder-form" | "folder-missing" | "folder-zero" | "folder-foreign" | "folder-unavailable" | "folder-malformed" => {
+            match label {
                 "folder-form" => multipart(&[
                     ("folder_id", None, b"__FOLDER__"),
                     ("file", Some("f.eml"), PLAIN.as_bytes()),
                 ]),
                 _ => eml_upload("f.eml", PLAIN.as_bytes()),
-            };
-            (c, b, "eml with folder")
+            }
         }
         other => panic!("unknown import case {other}"),
     };
@@ -382,14 +372,25 @@ fn import(label: &str) -> Plan {
     };
     let want = match label {
         "cross-tenant" | "denied" | "wrong-perm" => 403,
-        "invalid-id" | "zero-id" | "unsupported" | "no-file" | "file-without-name"
-        | "bad-multipart" | "bad-query" => 400,
-        "missing" => 404,
+        "invalid-id"
+        | "zero-id"
+        | "unsupported"
+        | "no-file"
+        | "file-without-name"
+        | "bad-multipart"
+        | "bad-query"
+        | "invalid-folder-text"
+        | "folder-zero"
+        | "folder-malformed" => 400,
+        "missing" | "folder-missing" | "folder-foreign" => 404,
+        "folder-unavailable" => 500,
         _ => 200,
     };
     let query = match label {
-        "folder" => "?folder_id=__FOLDER__".into(),
-        "folder-query" => "?folder_id=__FOLDER__".into(),
+        "folder" | "folder-query" | "folder-unavailable" | "folder-foreign" => {
+            "?folder_id=__FOLDER__".into()
+        }
+        "folder-malformed" => "?folder_id=oops".into(),
         "folder-missing" => "?folder_id=999999999".into(),
         "folder-zero" => "?folder_id=0".into(),
         "bad-query" => "?folder_id=%zz".into(),
@@ -407,7 +408,6 @@ fn import(label: &str) -> Plan {
         seeds: vec![],
         repeat: label == "repeat",
         want,
-        summary: serde_json::json!(summary),
     }
 }
 
@@ -458,7 +458,10 @@ fn export(label: &str) -> Plan {
         "success-mbox" => query = "?format=mbox".into(),
         "success-zip" => query = "?format=eml".into(),
         "unknown-format" => query = "?format=tar".into(),
-        "folder" => query = "?folder_id=__FOLDER__".into(),
+        "folder" | "folder-unavailable" | "folder-foreign" => query = "?folder_id=__FOLDER__".into(),
+        "folder-malformed" => query = "?folder_id=oops".into(),
+        "folder-zero" => query = "?folder_id=0".into(),
+        "bad-export-row" => {}
         "mbox-folder" => query = "?format=mbox&folder_id=__FOLDER__".into(),
         "folder-missing" => query = "?folder_id=999999999".into(),
         "empty-mbox" => {
@@ -511,8 +514,9 @@ fn export(label: &str) -> Plan {
     }
     let want = match label {
         "cross-tenant" | "denied" | "wrong-perm" => 403,
-        "invalid-id" | "zero-id" => 400,
-        "missing" => 404,
+        "invalid-id" | "zero-id" | "folder-malformed" | "folder-zero" => 400,
+        "missing" | "folder-missing" | "folder-foreign" => 404,
+        "folder-unavailable" | "bad-export-row" => 500,
         _ => 200,
     };
     Plan {
@@ -524,10 +528,13 @@ fn export(label: &str) -> Plan {
         body: vec![],
         perms,
         scoped,
-        seeds: if want == 200 { seeds } else { vec![] },
+        seeds: if want == 200 || label.starts_with("folder-") || label == "bad-export-row" {
+            seeds
+        } else {
+            vec![]
+        },
         repeat: false,
         want,
-        summary: serde_json::json!(label),
     }
 }
 

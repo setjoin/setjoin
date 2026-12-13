@@ -66,7 +66,6 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSeen};
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId};
@@ -77,9 +76,11 @@ use crate::{BoxFuture, RequestContext};
 
 use self::reply::Outcome;
 
-/// Focus bodies >64 KiB forward untouched; `POST /jmap` allows up to 10 MB (`maxSizeRequest`).
+/// The focus endpoint has a separate 64 KiB body limit.
 pub(super) const FOCUS_BODY_CAP: usize = 64 * 1024;
 const JMAP_BODY_CAP: usize = 10_000_000;
+const MAX_CALLS_IN_REQUEST: usize = 32;
+const MAX_SIZE_METHOD_ARGUMENTS: usize = 2_000_000;
 const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 /// Each pre-command database read (security gates, caller) gets at most this
 /// long. Timeout never grants access.
@@ -175,60 +176,139 @@ impl JmapRoute {
 
 pub(super) enum BatchOutcome {
     Response(Vec<ws_request::Call>),
-    Problem {
-        status: u16,
-        kind: &'static str,
-        detail: String,
-    },
+    ServerFail,
 }
 
-/// Strictly-typed `POST /jmap` request envelope matching Go's `encoding/json` decode.
-#[derive(Default)]
-struct HttpBatchRequest {
-    using: Vec<String>,
-    calls: Vec<ws_request::Call>,
+/// A request-level refusal has no method responses. Both transports use
+/// the same RFC 8620 §3.6.1 limit extension.
+enum RequestError {
+    Invalid(&'static str, String),
+    Limit(serde_json::Value),
 }
 
-impl<'de> serde::Deserialize<'de> for HttpBatchRequest {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = HttpBatchRequest;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JMAP HTTP batch request")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(HttpBatchRequest::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-                let mut req = HttpBatchRequest::default();
-                while let Some(key) = m.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
-                        "using" => {
-                            req.using = m
-                                .next_value::<Option<Vec<Option<String>>>>()?
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(Option::unwrap_or_default)
-                                .collect();
-                        }
-                        "methodcalls" => {
-                            req.calls = m
-                                .next_value::<Option<Vec<ws_request::Call>>>()?
-                                .unwrap_or_default();
-                        }
-                        "createdids" => {
-                            m.next_value::<Option<BTreeMap<String, Option<String>>>>()?;
-                        }
-                        _ => {
-                            m.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
+impl RequestError {
+    fn limit(name: &'static str, detail: impl AsRef<str>) -> Self {
+        Self::Limit(serde_json::json!({
+            "type":"urn:ietf:params:jmap:error:limit",
+            "status":400,
+            "limit":name,
+            "detail":detail.as_ref()
+        }))
+    }
+
+    fn too_large() -> Self {
+        Self::limit("maxSizeRequest", "request exceeds 10,000,000 bytes")
+    }
+
+    fn http(self, scheme: &str, id: String) -> Response<Body> {
+        match self {
+            Self::Invalid(kind, detail) => reply::problem_response(400, kind, &detail, scheme, id),
+            Self::Limit(problem) => setjoin_http_wire::response::problem_response(
+                problem.to_string() + "\n",
+                hyper::StatusCode::BAD_REQUEST,
+                None,
+                scheme,
+                &id,
+            ),
+        }
+    }
+
+    fn websocket(self, id: Option<&str>) -> String {
+        match self {
+            Self::Invalid(kind, detail) => ws_request::request_error(id, kind, &detail),
+            Self::Limit(mut problem) => {
+                problem["@type"] = "RequestError".into();
+                if let Some(id) = id {
+                    problem["requestId"] = id.into();
                 }
-                Ok(req)
+                problem.to_string()
             }
         }
-        d.deserialize_any(Fields)
+    }
+}
+
+/// RFC 8620 §3.6.1 distinguishes invalid I-JSON from a valid document
+/// with the wrong request shape. Keep raw method arguments intact.
+fn decode_request<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, RequestError> {
+    use setjoin_http_wire::input::{json_text, Object};
+    if data.len() > JMAP_BODY_CAP {
+        return Err(RequestError::too_large());
+    }
+    let text = json_text(data)
+        .map_err(|_| RequestError::Invalid("notJSON", "invalid JSON in request body".into()))?;
+    serde_json::from_str::<Object<T>>(text)
+        .map(|Object(request)| request)
+        .map_err(|_| RequestError::Invalid("notRequest", "invalid JMAP request".into()))
+}
+
+/// Unrecognized extension properties are allowed. A missing array is
+/// distinct from an empty one.
+#[derive(serde::Deserialize)]
+struct HttpBatchRequest {
+    using: Option<Vec<String>>,
+    #[serde(rename = "methodCalls")]
+    calls: Option<Vec<ws_request::Call>>,
+    #[serde(default, rename = "createdIds")]
+    _created_ids: BTreeMap<String, String>,
+}
+
+struct Batch<'a> {
+    calls: &'a [ws_request::Call],
+}
+
+impl<'a> Batch<'a> {
+    fn validate(
+        using: &[String],
+        calls: Option<&'a [ws_request::Call]>,
+    ) -> Result<Self, RequestError> {
+        if using.is_empty() {
+            return Err(RequestError::Invalid(
+                "notRequest",
+                "'using' array must not be empty".into(),
+            ));
+        }
+        let Some(calls) = calls else {
+            return Err(RequestError::Invalid(
+                "notRequest",
+                "'methodCalls' array is required".into(),
+            ));
+        };
+        if using.iter().any(|cap| !discovery::supports(cap)) {
+            return Err(RequestError::Invalid(
+                "unknownCapability",
+                "Unsupported capability in 'using'".into(),
+            ));
+        }
+        if calls.len() > MAX_CALLS_IN_REQUEST {
+            return Err(RequestError::limit(
+                "maxCallsInRequest",
+                format!(
+                    "maxCallsInRequest of {MAX_CALLS_IN_REQUEST} exceeded ({} calls)",
+                    calls.len()
+                ),
+            ));
+        }
+        // Validate every call before any method can commit, preserving
+        // the first error in wire order.
+        for call in calls {
+            if call.args.get().len() > MAX_SIZE_METHOD_ARGUMENTS {
+                return Err(RequestError::limit(
+                    "maxSizeMethodArguments",
+                    "method arguments exceed 2,000,000 bytes",
+                ));
+            }
+            // Unregistered names yield an ordered unknownMethod response.
+            let Some(cap) = ws_request::metadata(&call.name) else {
+                continue;
+            };
+            if !using.iter().any(|s| s == cap) {
+                return Err(RequestError::Invalid(
+                    "unknownCapability",
+                    format!("Capability not declared in 'using': {cap}"),
+                ));
+            }
+        }
+        Ok(Self { calls })
     }
 }
 
@@ -315,13 +395,6 @@ fn claim_call(
     }
 }
 
-/// Either the buffered body, an oversized 10 MB rejection, or an unreadable stream.
-enum Buffered {
-    Whole(Bytes),
-    TooLarge,
-    BadStream,
-}
-
 impl JmapCommands {
     async fn serve(&self, req: Request<Body>, ctx: RequestContext) -> Response<Body> {
         if discovery::matches(req.method(), req.uri().path()) {
@@ -334,7 +407,7 @@ impl JmapCommands {
             return self.serve_message(route, id, req, ctx).await;
         }
         // Auth-first: admit via shared deny policy before reading/buffering body.
-        let (req, authorized) = match self
+        let (mut req, authorized) = match self
             .admission
             .admit_http(req, &ctx, crate::ports::AdmissionScope::Member)
             .await
@@ -342,63 +415,45 @@ impl JmapCommands {
             Ok(ok) => ok,
             Err(response) => return response,
         };
-        let (parts, body) = req.into_parts();
-        match buffer_with_cap(body, JMAP_BODY_CAP).await {
-            Buffered::Whole(bytes) => self.execute_http(&parts, &bytes, &ctx, &authorized).await,
-            Buffered::TooLarge | Buffered::BadStream => {
-                let req_id = reply::request_id(
-                    parts.headers.get("x-request-id"),
-                    random_bytes().unwrap_or([0; 16]),
-                );
-                reply::problem_response(
-                    400,
-                    "notJSON",
-                    "invalid JSON in request body",
-                    ctx.identity.proto,
-                    req_id,
-                )
-            }
-        }
-    }
-
-    async fn execute_http(
-        &self,
-        parts: &hyper::http::request::Parts,
-        bytes: &Bytes,
-        ctx: &RequestContext,
-        authorized: &setjoin_authz::Authorized,
-    ) -> Response<Body> {
-        let cleaned = crate::guests_input::go_json_bytes(bytes);
-        let req: HttpBatchRequest = match serde_json::from_slice(&cleaned) {
-            Ok(req) => req,
+        let header = req.headers().get("x-request-id").cloned();
+        let problem = |error: RequestError| {
+            let id = reply::request_id(header.as_ref(), random_bytes().unwrap_or([0; 16]));
+            error.http(ctx.identity.proto, id)
+        };
+        let bytes = match setjoin_http_wire::input::read_body(&mut req, JMAP_BODY_CAP).await {
+            Ok(bytes) => bytes,
+            Err(413) => return problem(RequestError::too_large()),
             Err(_) => {
-                let req_id = reply::request_id(
-                    parts.headers.get("x-request-id"),
-                    random_bytes().unwrap_or([0; 16]),
-                );
-                return reply::problem_response(
-                    400,
+                return problem(RequestError::Invalid(
                     "notJSON",
-                    "invalid JSON in request body",
-                    ctx.identity.proto,
-                    req_id,
-                );
+                    "invalid JSON in request body".into(),
+                ))
             }
+        };
+        let req = match decode_request::<HttpBatchRequest>(&bytes) {
+            Ok(req) => req,
+            Err(error) => return problem(error),
+        };
+        let batch = match Batch::validate(
+            req.using.as_deref().unwrap_or_default(),
+            req.calls.as_deref(),
+        ) {
+            Ok(batch) => batch,
+            Err(error) => return problem(error),
         };
         let client_ip = ctx.identity.client_ip.to_string();
         let (request_random, outcome) = self
-            .execute_batch_verified(authorized, &client_ip, &req.using, &req.calls, true)
+            .execute_batch_verified(&authorized, &client_ip, batch, true)
             .await;
-        let request_id = reply::request_id(
-            parts.headers.get("x-request-id"),
-            request_random.unwrap_or([0; 16]),
-        );
+        let request_id = reply::request_id(header.as_ref(), request_random.unwrap_or([0; 16]));
         match outcome {
-            BatchOutcome::Problem {
-                status,
-                kind,
-                detail,
-            } => reply::problem_response(status, kind, &detail, ctx.identity.proto, request_id),
+            BatchOutcome::ServerFail => reply::problem_response(
+                500,
+                "serverFail",
+                "internal error",
+                ctx.identity.proto,
+                request_id,
+            ),
             BatchOutcome::Response(responses) => {
                 let body =
                     reply::http_batch_response(&authorized.session_state().encode(), &responses);
@@ -408,58 +463,17 @@ impl JmapCommands {
     }
 
     /// Shared RNG reservation + batch execution engine for HTTP & WS.
-    pub(super) async fn execute_batch_verified(
+    async fn execute_batch_verified(
         &self,
         authorized: &setjoin_authz::Authorized,
         client_ip: &str,
-        using: &[String],
-        calls: &[ws_request::Call],
+        batch: Batch<'_>,
         need_request_random: bool,
     ) -> (Option<[u8; 16]>, BatchOutcome) {
-        let server_fail = || BatchOutcome::Problem {
-            status: 500,
-            kind: "serverFail",
-            detail: "internal error".into(),
-        };
-        if using.is_empty() {
-            let req_rand = if need_request_random {
-                let Ok(r) = random_bytes() else {
-                    return (None, server_fail());
-                };
-                Some(r)
-            } else {
-                None
-            };
-            return (
-                req_rand,
-                BatchOutcome::Problem {
-                    status: 400,
-                    kind: "notRequest",
-                    detail: "'using' array must not be empty".into(),
-                },
-            );
-        }
-        if calls.len() > 32 {
-            let req_rand = if need_request_random {
-                let Ok(r) = random_bytes() else {
-                    return (None, server_fail());
-                };
-                Some(r)
-            } else {
-                None
-            };
-            return (
-                req_rand,
-                BatchOutcome::Problem {
-                    status: 400,
-                    kind: "requestTooLarge",
-                    detail: format!("maxCallsInRequest of 32 exceeded ({} calls)", calls.len()),
-                },
-            );
-        }
+        let Batch { calls } = batch;
         let request_random = if need_request_random {
             let Ok(r) = random_bytes() else {
-                return (None, server_fail());
+                return (None, BatchOutcome::ServerFail);
             };
             Some(r)
         } else {
@@ -468,12 +482,12 @@ impl JmapCommands {
         let mut operations = Vec::with_capacity(calls.len());
         for _ in 0..calls.len() {
             let Ok(op) = random_bytes() else {
-                return (request_random, server_fail());
+                return (request_random, BatchOutcome::ServerFail);
             };
             operations.push(op);
         }
         let outcome = self
-            .execute_batch(authorized, client_ip, using, calls, &operations)
+            .execute_batch(authorized, client_ip, calls, &operations)
             .await;
         (request_random, outcome)
     }
@@ -482,30 +496,9 @@ impl JmapCommands {
         &self,
         authorized: &setjoin_authz::Authorized,
         client_ip: &str,
-        using: &[String],
         calls: &[ws_request::Call],
         operations: &[[u8; 16]],
     ) -> BatchOutcome {
-        // A request error has no method responses. Validate the entire batch
-        // before any method can commit, preserving the first error in wire order.
-        for call in calls {
-            if call.args.get().len() > 2_000_000 {
-                return BatchOutcome::Problem {
-                    status: 400,
-                    kind: "requestTooLarge",
-                    detail: format!("method call '{}' exceeds 2 MB limit", call.name),
-                };
-            }
-            let cap = ws_request::capability(&call.name);
-            if !using.iter().any(|s| s == cap) {
-                return BatchOutcome::Problem {
-                    status: 400,
-                    kind: "unknownCapability",
-                    detail: format!("Capability not declared in 'using': {cap}"),
-                };
-            }
-        }
-
         // Method errors are individual results. References can depend on a
         // previous result and must still resolve in execution order.
         let mut responses: Vec<ws_request::Call> = Vec::with_capacity(calls.len());
@@ -539,7 +532,7 @@ impl JmapCommands {
                     } else if call.name == "Core/echo" {
                         (
                             "Core/echo".into(),
-                            reply::go_compact(&resolved_args).unwrap_or_else(|| "null".into()),
+                            reply::compact_json(&resolved_args).unwrap_or_else(|| "null".into()),
                         )
                     } else {
                         self.execute_call(
@@ -554,7 +547,7 @@ impl JmapCommands {
                     }
                 }
             };
-            let args = reply::go_compact(&args).unwrap_or(args);
+            let args = reply::compact_json(&args).unwrap_or(args);
             responses.push(ws_request::Call {
                 name,
                 args: RawValue::from_string(args).expect("response JSON"),
@@ -629,7 +622,7 @@ impl JmapCommands {
                 return (m.into(), json);
             }
             Claimed::Echo { raw_args } => {
-                let compact = reply::go_compact(&raw_args).unwrap_or(raw_args);
+                let compact = reply::compact_json(&raw_args).unwrap_or(raw_args);
                 return ("Core/echo".into(), compact);
             }
             Claimed::Family(request) => {
@@ -1521,26 +1514,6 @@ pub(super) async fn buffer_focus(mut body: Body) -> Result<Bytes, FocusBodyError
                     }
                 }
                 Err(_) => return Err(FocusBodyError::Invalid),
-            },
-        }
-    }
-}
-
-/// Reads at most `cap` bytes; past that returns `TooLarge`, and on stream errors returns `BadStream`.
-async fn buffer_with_cap(mut body: Body, cap: usize) -> Buffered {
-    let mut buf = BytesMut::new();
-    loop {
-        match body.frame().await {
-            None => return Buffered::Whole(buf.freeze()),
-            Some(Err(_)) => return Buffered::BadStream,
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(data) => {
-                    buf.extend_from_slice(&data);
-                    if buf.len() > cap {
-                        return Buffered::TooLarge;
-                    }
-                }
-                Err(_) => continue,
             },
         }
     }

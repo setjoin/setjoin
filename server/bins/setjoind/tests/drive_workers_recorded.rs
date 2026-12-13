@@ -1,21 +1,13 @@
-//! #409: seed-plus-one-tick oracle for `drive-maintenance` and `drive-preview`.
-//! Frozen Go's real `drive.Worker.tick` / `drive.PreviewWorker.tick` (recording
-//! overlays in `tests/conformance/drain/`, run in the CI image through
-//! `drain_oracle::GoTick`) run over a seeded database with a MinIO client and
-//! the real S3 retention driver pointed at an owned fake S3 (and, for previews,
-//! a fake `DRIVE_PREVIEW_CMD` shell command). The Rust workers must leave the
-//! same rows and make the same S3 requests. Nothing reaches a real store.
-//!
-//! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); delete a
-//! golden to re-record it. Replay needs no Go.
-use crate::drain_oracle;
-use crate::fake_s3;
-use drain_oracle::{settle, BoxError, GoTick};
-use fake_s3::DriveS3;
+//! Exercise Drive maintenance and preview workers with isolated PostgreSQL,
+//! a loopback S3 service and a deterministic local preview executable.
+use crate::{common::BoxError, fake_s3::DriveS3};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::{drive_workers::{DriveMaintenance, DrivePreview, PreviewBounds}, recovery_worker::S3Store};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::{
+    drive_workers::{DriveMaintenance, DrivePreview, PreviewBounds},
+    recovery_worker::S3Store,
+};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::Client;
@@ -42,7 +34,6 @@ struct Case {
     reject_delete: Vec<String>,
     reject_retention: Vec<String>,
     deny_list: bool,
-    env: Vec<(String, String)>,
     ticks: u32,
     no_retention: bool,
     /// Preview only: run the worker's `Run` loop (inert check) instead of one tick.
@@ -186,7 +177,6 @@ fn version(n: i64, space: i64, chunks: &[(&str, &str)]) -> Seeded {
 fn preview_case(name: &str, versions: Vec<Seeded>) -> Case {
     let mut case = Case {
         name: name.into(),
-        env: vec![("DRIVE_PREVIEW_CMD".into(), PREVIEW_CMD.into())],
         ..Default::default()
     };
     for (sql, objects) in versions {
@@ -247,7 +237,7 @@ fn preview_cases() -> Vec<Case> {
         states.objects.extend(objects);
     }
     cases.push(states);
-    // Input and output admission bounds (the Go package vars).
+    // Input and output admission bounds.
     let mut bounds = preview_case(
         "drive-preview-bounds",
         vec![
@@ -263,20 +253,12 @@ fn preview_cases() -> Vec<Case> {
         ],
     );
     bounds.bounds = Some((12, 100));
-    bounds.env.extend([
-        ("GOFREE_PREVIEW_SRC_MAX".into(), "12".into()),
-        ("GOFREE_PREVIEW_OUT_MAX".into(), "100".into()),
-    ]);
     cases.push(bounds);
     // No command: Run returns at once and nothing is claimed.
     let mut inert = preview_case(
         "drive-preview-inert",
         vec![version(1, REGULAR, &[("idle", "idle")])],
     );
-    inert.env = vec![
-        ("DRIVE_PREVIEW_CMD".into(), String::new()),
-        ("GOFREE_PREVIEW_RUN".into(), "1".into()),
-    ];
     inert.run_loop = true;
     cases.push(inert);
     cases
@@ -287,13 +269,12 @@ struct Fixture {
     domain: i64,
 }
 
-fn render(fixture: &Fixture, text: &str, labels: &mut BTreeMap<String, String>) -> String {
+fn render(fixture: &Fixture, text: &str) -> String {
     let mut out = text.replace("{u}", &fixture.user.to_string());
     while let Some(start) = out.find("{sha:") {
         let end = start + out[start..].find('}').expect("sha placeholder");
         let label = out[start + 5..end].to_owned();
         let hash = sha(&label);
-        labels.insert(hash.clone(), format!("<{label}>"));
         out.replace_range(start..=end, &hash);
     }
     out
@@ -371,7 +352,7 @@ fn db_text(e: tokio_postgres::Error) -> String {
 async fn cleanup_all(owner: &Client) {
     let user = "SELECT id FROM users WHERE username='gofree-drive5-a'";
     if let Err(e) = owner.batch_execute(&clean_sql(user, true)).await {
-        eprintln!("drive worker oracle cleanup failed: {}", db_text(e));
+        eprintln!("drive worker cleanup failed: {}", db_text(e));
     }
 }
 
@@ -394,117 +375,294 @@ async fn column(owner: &Client, sql: &str) -> Result<Vec<String>, BoxError> {
         .collect())
 }
 
-const MAINT_OBSERVE: &[(&str, &str)] = &[
-    ("chunks", "SELECT scope_key||'|'||sha256||'|rc='||ref_count||'|applied='||coalesce(to_char(worm_applied_until AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'-')||'|ref='||storage_ref FROM drive_chunks WHERE size_bytes=7777 ORDER BY 1"),
-    ("queue", "SELECT scope_key||'|'||sha256 FROM drive_chunk_gc_queue ORDER BY 1"),
-    ("claims", "SELECT scope_key||'|'||sha256 FROM drive_upload_claims WHERE user_id IN (SELECT id FROM users WHERE username='gofree-drive5-a') ORDER BY 1"),
-    ("journal", "SELECT space_id||'|'||seq FROM drive_changes WHERE space_id IN (9400001,9400002,9400003) ORDER BY 1"),
-];
-
-const PREVIEW_OBSERVE: &[(&str, &str)] = &[
-    ("versions", "SELECT (id-9600000)||':'||preview_status||':'||coalesce(preview_sha256,'-') FROM drive_file_versions WHERE id BETWEEN 9600000 AND 9699999 ORDER BY id"),
-    ("preview_chunks", "SELECT (version_id-9600000)||':'||ordinal||':'||scope_key||':'||chunk_sha256 FROM drive_version_chunks WHERE stream='preview' AND version_id BETWEEN 9600000 AND 9699999 ORDER BY 1"),
-    ("chunks", "SELECT scope_key||'|'||sha256||'|'||size_bytes||'|'||storage_ref||'|rc='||ref_count FROM drive_chunks WHERE sha256 IN (SELECT chunk_sha256 FROM drive_version_chunks WHERE version_id BETWEEN 9600000 AND 9699999) ORDER BY 1"),
-];
-
-/// Label every known digest, order requests as a multiset and fold long runs
-/// of deletes into a count plus digest, so the golden stays reviewable.
-fn normalize(value: Value, labels: &BTreeMap<String, String>) -> Value {
-    let mut text = value.to_string();
-    for (hash, label) in labels {
-        text = text.replace(hash, label);
-    }
-    let mut value: Value = serde_json::from_str(&text).unwrap();
-    // List-request knobs that never change what the store returns here
-    // (`delimiter=` empty, `encoding-type=url`, `fetch-owner`) differ by client
-    // library; the retention XML is compared by its mode and date, as the Drive
-    // route oracle does (minio omits the namespace attribute the S3 client sends).
-    if let Some(requests) = value["s3"]["requests"].as_array_mut() {
-        for request in requests {
-            if let Some(query) = request.get_mut("query").and_then(Value::as_object_mut) {
-                for key in ["delimiter", "encoding-type", "fetch-owner"] {
-                    query.remove(key);
-                }
-            }
-            if let Some(xml) = request["body"]
-                .as_str()
-                .filter(|_| request["query"]["retention"].is_string())
-            {
-                let part = |open: &str, close: &str| {
-                    xml.split(open)
-                        .nth(1)
-                        .and_then(|r| r.split(close).next())
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                let (mode, until) = (
-                    part("<Mode>", "</Mode>"),
-                    part("<RetainUntilDate>", "</RetainUntilDate>"),
-                );
-                request["body"] = json!({"mode": mode, "until": until});
-            }
-        }
-    }
-    if let Some(requests) = value["s3"]["requests"].as_array().cloned() {
-        let mut deletes: Vec<String> = Vec::new();
-        let mut others: Vec<String> = Vec::new();
-        for request in &requests {
-            let line = request.to_string();
-            if request["method"] == "DELETE" {
-                deletes.push(line);
-            } else {
-                others.push(line);
-            }
-        }
-        deletes.sort();
-        others.sort();
-        let mut merged: Vec<Value> = others
-            .iter()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        if deletes.len() > 20 {
-            let digest = format!("{:x}", Sha256::digest(deletes.join("\n").as_bytes()));
-            merged.push(json!({"deletes": deletes.len(), "digest": digest}));
-        } else {
-            merged.extend(
-                deletes
-                    .iter()
-                    .map(|l| serde_json::from_str::<Value>(l).unwrap()),
-            );
-        }
-        value["s3"]["requests"] = Value::Array(merged);
-    }
-    value
+#[derive(Clone, Debug, PartialEq)]
+struct Chunk {
+    scope: String,
+    sha: String,
+    bytes: i64,
+    refs: i64,
+    until: Option<String>,
+    applied: Option<String>,
 }
 
-fn go_env(
-    db: &Db,
+type Chunks = BTreeMap<String, Chunk>;
+
+async fn chunks(owner: &Client) -> Result<Chunks, BoxError> {
+    let mut chunks = Chunks::new();
+    for row in owner.query(
+        "SELECT storage_ref,scope_key,sha256,size_bytes::bigint,ref_count::bigint, \
+         to_char(retain_until AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),\
+         to_char(worm_applied_until AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US') \
+         FROM drive_chunks WHERE size_bytes=7777 OR sha256 IN \
+         (SELECT chunk_sha256 FROM drive_version_chunks WHERE version_id BETWEEN 9600000 AND 9699999)",&[]).await?{
+        let previous=chunks.insert(row.get(0),Chunk{scope:row.get(1),sha:row.get(2),bytes:row.get(3),refs:row.get(4),until:row.get(5),applied:row.get(6)});
+        assert!(previous.is_none(),"duplicate storage reference");
+    }
+    Ok(chunks)
+}
+
+fn check_inventory(s3: &DriveS3, expected: &BTreeMap<String, Vec<u8>>) {
+    assert_eq!(s3.keys(), expected.keys().cloned().collect::<Vec<_>>());
+    for (key, bytes) in expected {
+        assert!(
+            s3.bytes(key).as_ref() == Some(bytes),
+            "incorrect object bytes for {key}"
+        );
+    }
+}
+fn inventory_calls(page: Option<&str>) -> Vec<Value> {
+    let first = json!({"list-type":"2","max-keys":"200","prefix":"drive/"});
+    let tmp = json!({"list-type":"2","prefix":"tmp/upload/"});
+    if let Some(last) = page {
+        let mut continuation = first.clone();
+        continuation["continuation-token"] = json!(last);
+        let mut second = first.clone();
+        second["start-after"] = json!(last);
+        vec![first, continuation, tmp.clone(), second, tmp]
+    } else {
+        vec![first, tmp]
+    }
+}
+
+async fn check_maintenance(
+    owner: &Client,
+    fixture: &Fixture,
     s3: &DriveS3,
     case: &Case,
-    labels: &mut BTreeMap<String, String>,
-    fixture: &Fixture,
-) -> Vec<(String, String)> {
-    let mut env = vec![
-        ("GOFREE_DRAIN_DSN".to_owned(), db.dsn.clone()),
-        (
-            "GOFREE_DRAIN_S3".to_owned(),
-            format!("127.0.0.1:{}", s3.addr.port()),
-        ),
-        (
-            "GOFREE_DRIVE_TICKS".to_owned(),
-            case.ticks.max(1).to_string(),
-        ),
-    ];
-    if case.no_retention {
-        env.push(("GOFREE_DRIVE_NO_RETENTION".into(), "1".into()));
+    mut expected: Chunks,
+    mut objects: BTreeMap<String, Vec<u8>>,
+) -> Result<(), BoxError> {
+    let mut deletes = Vec::new();
+    let mut locks = BTreeMap::new();
+    let mut gc_queue = Vec::new();
+    let mut claims = Vec::new();
+    let mut journal = Vec::new();
+    let mut page = None;
+    let key = |s: &str| render(fixture, s);
+    match case.name.as_str() {
+        "drive-maint-gc" => {
+            for label in [
+                "gc-delete",
+                "gc-swept",
+                "gc-oldclaim",
+                "gc-s3fail",
+                "gc-legacy",
+                "gc-expired",
+            ] {
+                let dead = expected
+                    .iter()
+                    .find(|(_, chunk)| chunk.sha == sha(label))
+                    .unwrap()
+                    .0
+                    .clone();
+                expected.remove(&dead).unwrap();
+                deletes.push(dead);
+            }
+            // The refused canonical delete leaves an orphan for the inventory pass.
+            deletes.push(key("drive/g/{sha:gc-s3fail}"));
+            locks.insert(key("drive/s9400002/{sha:gc-retained}"), "COMPLIANCE");
+            gc_queue.push(format!("s9400002|{}", sha("gc-retained")));
+            claims.push(format!("g|{}", sha("gc-claimed")));
+            journal.push(format!("{REGULAR}|2"));
+        }
+        "drive-maint-reap" => {
+            deletes.extend(
+                [
+                    "tmp/upload/old1",
+                    "tmp/upload/nested/old2",
+                    "tmp/upload/old-fail",
+                    "drive/g/{sha:orphan}",
+                    "drive/s9400002/{sha:orphan2}",
+                    "drive/s9400002/{sha:locked}",
+                    "drive/s+9400002/{sha:signed}",
+                ]
+                .map(key),
+            );
+        }
+        "drive-maint-pages" => {
+            assert_eq!(objects.len(), 203);
+            page = objects.keys().nth(199).cloned();
+            deletes.extend(objects.keys().cloned());
+        }
+        "drive-maint-worm" => {
+            for label in ["w-null", "w-stale", "w-rejected"] {
+                locks.insert(format!("drive/s9400002/{}", sha(label)), "COMPLIANCE");
+            }
+            locks.insert(key("drive/s9400003/{sha:w-default}"), "GOVERNANCE");
+        }
+        "drive-maint-no-retention" => {}
+        "drive-maint-list-denied" => {
+            let unclaimed = key("drive/g/{sha:ld-gc}");
+            expected.remove(&unclaimed).unwrap();
+            deletes.push(unclaimed);
+        }
+        name => panic!("unhandled maintenance case {name}"),
     }
-    for (k, v) in &case.env {
-        env.push((k.clone(), render(fixture, v, labels)));
+    let failed: Vec<_> = case.reject_delete.iter().map(|s| key(s)).collect();
+    for object in &deletes {
+        if !failed.contains(object) {
+            objects.remove(object);
+        }
     }
-    env
+    let mut listed = Vec::new();
+    let mut deleted = Vec::new();
+    for request in s3.take_log() {
+        let object = request["path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("/mailblobs/")
+            .unwrap();
+        match request["method"].as_str().unwrap() {
+            "GET" => {
+                assert!(object.is_empty());
+                listed.push(request["query"].clone());
+            }
+            "DELETE" => {
+                assert!(request.get("query").is_none());
+                deleted.push(object.to_owned());
+            }
+            "PUT" => {
+                assert_eq!(request["query"], json!({"retention":""}));
+                let mode = locks.remove(object).expect("unexpected retention request");
+                let chunk = expected.get_mut(object).unwrap();
+                let until = chunk
+                    .until
+                    .as_ref()
+                    .unwrap()
+                    .trim_end_matches('0')
+                    .trim_end_matches('.');
+                let body = request["body"].as_str().unwrap();
+                assert!(
+                    body.contains(&format!(
+                        "<Mode>{mode}</Mode><RetainUntilDate>{until}Z</RetainUntilDate>"
+                    )),
+                    "{body}"
+                );
+                if !case.reject_retention.iter().any(|s| key(s) == object) {
+                    chunk.applied.clone_from(&chunk.until);
+                }
+            }
+            _ => panic!("unexpected S3 call {request}"),
+        }
+    }
+    assert!(locks.is_empty(), "missing retention calls {locks:?}");
+    assert_eq!(listed, inventory_calls(page.as_deref()));
+    deleted.sort();
+    deletes.sort();
+    assert_eq!(deleted, deletes);
+    check_inventory(s3, &objects);
+    assert_eq!(chunks(owner).await?, expected);
+    assert_eq!(
+        column(
+            owner,
+            "SELECT scope_key||'|'||sha256 FROM drive_chunk_gc_queue ORDER BY 1"
+        )
+        .await?,
+        gc_queue
+    );
+    assert_eq!(column(owner,&format!("SELECT scope_key||'|'||sha256 FROM drive_upload_claims WHERE user_id={} ORDER BY 1",fixture.user)).await?,claims);
+    assert_eq!(column(owner,"SELECT space_id||'|'||seq FROM drive_changes WHERE space_id IN (9400001,9400002,9400003) ORDER BY 1").await?,journal);
+    Ok(())
+}
+#[derive(Debug, PartialEq)]
+struct Version {
+    id: i64,
+    space: i64,
+    status: String,
+    digest: Option<String>,
+    content: Vec<String>,
+    preview: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn versions(owner: &Client) -> Result<Vec<Version>, BoxError> {
+    let mut versions = Vec::new();
+    for row in owner.query("SELECT id,space_id,preview_status,preview_sha256 FROM drive_file_versions WHERE id BETWEEN 9600000 AND 9699999 ORDER BY id",&[]).await?{
+        let mut version=Version{id:row.get(0),space:row.get(1),status:row.get(2),digest:row.get(3),content:Vec::new(),preview:Vec::new()};
+        for link in owner.query("SELECT stream,ordinal,scope_key,chunk_sha256 FROM drive_version_chunks WHERE version_id=$1 ORDER BY stream,ordinal",&[&version.id]).await?{
+            let stream=match link.get::<_,&str>(0){
+                "content"=>&mut version.content, "preview"=>&mut version.preview, other=>panic!("unknown version stream {other}"),
+            };
+            assert_eq!(link.get::<_,i32>(1),stream.len() as i32);
+            stream.push(format!("drive/{}/{}",link.get::<_,&str>(2),link.get::<_,&str>(3)));
+        }
+        versions.push(version);
+    }
+    Ok(versions)
+}
+
+/// Build the sidecar's deterministic output from its input bytes. Cases with
+/// rejected metadata must fail before a GET. A bad stream still requires a GET.
+async fn check_previews(
+    owner: &Client,
+    s3: &DriveS3,
+    case: &Case,
+    mut before: Vec<Version>,
+    mut expected: Chunks,
+    mut objects: BTreeMap<String, Vec<u8>>,
+) -> Result<(), BoxError> {
+    let mut calls = Vec::new();
+    let mut quota = 5;
+    for v in &mut before {
+        if case.run_loop || quota == 0 || v.status != "pending" {
+            continue;
+        }
+        quota -= 1;
+        let mut source = Vec::new();
+        let bad_declaration = case.name == "drive-preview-bounds" && v.id == 9_600_002;
+        if !bad_declaration {
+            for key in &v.content {
+                calls.push(json!({"method":"GET","path":format!("/mailblobs/{key}")}));
+                if let Some(part) = objects.get(key) {
+                    source.extend_from_slice(part);
+                }
+            }
+        }
+        if case.name == "drive-preview-failures"
+            || (case.name == "drive-preview-bounds" && v.id != 9_600_001)
+        {
+            v.status = "failed".into();
+            continue;
+        }
+        assert!(!source.is_empty());
+        let pdf = if source == b"BIGG" {
+            vec![0u8; 5_000_000]
+        } else {
+            [b"%PDF-1.4 ".as_slice(), &source].concat()
+        };
+        v.status = "ready".into();
+        v.digest = Some(format!("{:x}", Sha256::digest(&pdf)));
+        let scope = if v.space == REGULAR {
+            "g".to_owned()
+        } else {
+            format!("s{}", v.space)
+        };
+        for block in pdf.chunks(4 * 1024 * 1024) {
+            let digest = format!("{:x}", Sha256::digest(block));
+            let key = format!("drive/{scope}/{digest}");
+            calls.push(json!({"method":"PUT","path":format!("/mailblobs/{key}"),
+                "content_type":"application/pdf","body_sha256":digest,"body_len":block.len()}));
+            objects.insert(key.clone(), block.to_vec());
+            expected
+                .entry(key.clone())
+                .or_insert_with(|| Chunk {
+                    scope: scope.clone(),
+                    sha: digest,
+                    bytes: block.len() as i64,
+                    refs: 0,
+                    until: None,
+                    applied: None,
+                })
+                .refs += 1;
+            v.preview.push(key);
+        }
+    }
+    assert_eq!(calls, s3.take_log());
+    check_inventory(s3, &objects);
+    assert_eq!(before, versions(owner).await?);
+    assert_eq!(chunks(owner).await?, expected);
+    Ok(())
+}
+
 async fn run_case(
     db: &Db,
     owner: &Client,
@@ -512,114 +670,68 @@ async fn run_case(
     s3: &DriveS3,
     case: &Case,
     preview: bool,
-    recording: bool,
 ) -> Result<(), BoxError> {
     reset(owner, fixture).await?;
     s3.reset();
-    let mut labels = BTreeMap::new();
+    let mut objects = BTreeMap::new();
     for sql in &case.seed {
-        let sql = render(fixture, sql, &mut labels);
+        let sql = render(fixture, sql);
         owner
             .batch_execute(&sql)
             .await
             .map_err(|e| format!("seed `{sql}`: {}", db_text(e)))?;
     }
     for (key, body, age) in &case.objects {
-        s3.put(&render(fixture, key, &mut labels), body, *age);
+        let key = render(fixture, key);
+        s3.put(&key, body, *age);
+        objects.insert(key, body.clone());
     }
     for key in &case.reject_delete {
-        s3.reject_delete(&render(fixture, key, &mut labels));
+        s3.reject_delete(&render(fixture, key));
     }
     for key in &case.reject_retention {
-        s3.reject_retention(&render(fixture, key, &mut labels));
+        s3.reject_retention(&render(fixture, key));
     }
     if case.deny_list {
         s3.deny_list();
     }
-    let mut returned = None;
-    if recording {
-        let env = go_env(db, s3, case, &mut labels, fixture);
-        let (overlay, test, file) = if preview {
-            (
-                "drive_preview_tick_test.go.txt",
-                "TestGoFreeDrivePreviewTick",
-                "gofree_drive_preview_tick_test.go",
-            )
+    let initial = chunks(owner).await?;
+    let store = Arc::new(S3Store::new(
+        &format!("http://127.0.0.1:{}", s3.addr.port()),
+        "mailblobs",
+        "test-access",
+        "test-secret",
+    )?);
+    let worker_pool = WorkerPool::from_dsn(db.worker_dsn(), 2)?;
+    if preview {
+        let before = versions(owner).await?;
+        let command = if case.run_loop {
+            String::new()
         } else {
-            (
-                "drive_maintenance_tick_test.go.txt",
-                "TestGoFreeDriveMaintenanceTick",
-                "gofree_drive_maintenance_tick_test.go",
-            )
+            PREVIEW_CMD.into()
         };
-        GoTick {
-            package: "internal/drive",
-            overlay,
-            test,
-            file,
-            env,
-            docker: vec![],
+        let mut worker = DrivePreview::new(worker_pool, store, command);
+        if let Some((source, output)) = case.bounds {
+            worker = worker.with_bounds(PreviewBounds { source, output });
         }
-        .run()?;
         if case.run_loop {
-            returned = Some(true);
-        }
-    } else {
-        let store = Arc::new(S3Store::new(
-            &format!("http://127.0.0.1:{}", s3.addr.port()),
-            "mailblobs",
-            "test-access",
-            "test-secret",
-        )?);
-        let worker_pool = WorkerPool::from_dsn(&db.dsn, 2)?;
-        if preview {
-            let command = case
-                .env
-                .iter()
-                .find(|(k, _)| k == "DRIVE_PREVIEW_CMD")
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            let mut worker = DrivePreview::new(worker_pool, store, command);
-            if let Some((source, output)) = case.bounds {
-                worker = worker.with_bounds(PreviewBounds { source, output });
-            }
-            if case.run_loop {
-                let finished = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    worker.run_until(std::future::pending()),
-                )
-                .await;
-                returned = Some(finished.is_ok());
-            } else {
-                worker.tick().await;
-            }
+            let finished = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                worker.run_until(std::future::pending()),
+            )
+            .await;
+            finished.expect("disabled preview worker must stop immediately");
         } else {
-            let worker = DriveMaintenance::new(worker_pool, store, !case.no_retention);
-            for _ in 0..case.ticks.max(1) {
-                worker.tick().await;
-            }
+            worker.tick().await;
         }
-    }
-    let mut observation = serde_json::Map::new();
-    for (label, sql) in if preview {
-        PREVIEW_OBSERVE
+        check_previews(owner, s3, case, before, initial, objects).await
     } else {
-        MAINT_OBSERVE
-    } {
-        observation.insert((*label).into(), json!(column(owner, sql).await?));
+        let worker = DriveMaintenance::new(worker_pool, store, !case.no_retention);
+        for _ in 0..case.ticks.max(1) {
+            worker.tick().await;
+        }
+        check_maintenance(owner, fixture, s3, case, initial, objects).await
     }
-    observation.insert(
-        "s3".into(),
-        json!({"requests": s3.take_log(), "keys": s3.keys()}),
-    );
-    if let Some(returned) = returned {
-        observation.insert("run_returned".into(), json!(returned));
-    }
-    settle(
-        &case.name,
-        normalize(Value::Object(observation), &labels),
-        recording,
-    )
 }
 
 async fn run_all(prefix: &str, preview: bool, cases: Vec<Case>) -> Result<(), BoxError> {
@@ -628,39 +740,17 @@ async fn run_all(prefix: &str, preview: bool, cases: Vec<Case>) -> Result<(), Bo
         return Ok(());
     };
     let owner = db.connect().await?;
-    let record = std::env::var("GOFREE_RECORD_DRAIN").ok();
-    let only = std::env::var("GOFREE_DRAIN_ONLY").ok();
-    let listed = |filter: &Option<String>, name: &str| {
-        filter
-            .as_deref()
-            .is_none_or(|f| f == "all" || f.split(',').any(|t| t == name))
-    };
-    let selected: Vec<&Case> = cases
-        .iter()
-        .filter(|c| {
-            let recording = record.is_some() && listed(&record, &c.name);
-            !(record.is_some() && !recording || !listed(&only, &c.name))
-        })
-        .collect();
-    if selected.is_empty() {
-        return Ok(());
-    }
+    assert_eq!(cases.len(), 6);
     let s3 = DriveS3::start().await;
     let fixture = fixture(&owner).await?;
-    let mut failures = Vec::new();
-    for case in selected {
-        let recording = record.is_some() && listed(&record, &case.name);
-        if let Err(error) = run_case(&db, &owner, &fixture, &s3, case, preview, recording).await {
-            failures.push(format!("{}: {error}", case.name));
-        }
-        let _ = reset(&owner, &fixture).await;
+    for case in &cases {
+        eprintln!("checking {}", case.name);
+        run_case(&db, &owner, &fixture, &s3, case, preview).await?;
     }
     teardown(&owner, &fixture).await;
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
-// Multi-threaded: the blocking Go container run must not stall the fake S3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drive_maintenance_seed_plus_one_tick() -> Result<(), BoxError> {
     run_all("drive-maintenance-tick", false, maintenance_cases()).await

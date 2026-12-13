@@ -11,7 +11,7 @@ driver also evicts trust, independently of queued notifications.
 `BEGIN READ ONLY`, transaction-local `app.current_user_id` from a verified
 `ActorId`, one admitted SELECT, COMMIT. It never invents a mailbox, sets a role
 or pools a failed transaction. Family SQL retains its authenticated user WHERE.
-`audit_app_blocked` mirrors Go's independent best-effort app-denial audit through
+`audit_app_blocked` writes an independent best-effort app-denial audit through
 one `audit_write` statement; the actor comes only from verified authentication.
 
 The request executor's contract remains in `src/lib.rs`. `operator` (#354)
@@ -19,13 +19,13 @@ provides standalone local CLI connections whose authority is the configured
 operator credential. It never impersonates an HTTP user or changes role.
 Statements bind parameters over the unnamed protocol, including on DB_DSN.
 Schema/bootstrap choose direct-owner → owner → legacy direct → pooled DSN;
-SCIM/S/MIME/push/sources use only DB_DSN, following frozen Go.
+SCIM/S/MIME/push/sources use only `DB_DSN`.
 
 This operator adapter is for trusted local operators only; request handlers use
 authenticated scoped executors. The explicitly authorized compliance snapshot
 below uses the separate worker adapter. Push device resolution sets its encryption key transaction-locally, filters the
 selected user and revoked rows in the SELECT, and commits before outbound I/O.
-SCIM/bootstrap invoke existing reducers; S/MIME retains Go's separate one-statement
+SCIM/bootstrap invoke existing reducers; S/MIME uses separate one-statement
 autocommit writes (a later default failure does not roll back the upsert).
 No session GUC persists beyond
 an operator command. Driver tasks are aborted when a connection is dropped.
@@ -35,7 +35,7 @@ an operator command. Driver tasks are aborted when a connection is dropped.
   - `crates/pg` (`setjoin-pg`, #213, updated `#758`) — scoped PostgreSQL executor
     (`tokio-postgres` 0.7.18 + `SetjoinPool`/`deadpool`; `deadpool-postgres` retired in `#758`): one transaction
     per command; `set_config('app.current_mailbox_id', $1, true)` from
-    `MailboxAuthContext` only (mirrors Go `dbscope.RunScoped`); unnamed
+    `MailboxAuthContext` only; unnamed
     statements (`query_typed_raw`) and simple-protocol BEGIN/COMMIT/ROLLBACK;
     refuses `SET`/`set_config`/transaction control; outcome is the
     `setjoin-db` lifecycle observation, `Unknown` never success and its
@@ -44,9 +44,7 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     create, statement; `SET LOCAL statement_timeout` sent by the executor)
     bound every wait on a stalled database (`from_dsn`/`new` use
     `Timeouts::resolved()`: the defaults, widened only when
-    `SETJOIN_PG_DEADLINE_MS` 1..=120000 is set, as the DB-backed conformance
-    harness does with 30 s so a starved host cannot forward an oracle request
-    to Go, #421); a read dropped mid-flight is
+    `SETJOIN_PG_DEADLINE_MS` 1..=120000 is set). A read dropped mid-flight is
     discarded, never pooled. Crate docs (`src/lib.rs`) are the contract. The
     runtime database driver boundary. A capability-backed write commits its
     audit, notification and receipt together. Scoped receipt lookup waits
@@ -65,7 +63,7 @@ an operator command. Driver tasks are aborted when a connection is dropped.
 
 The operator restore connection accepts the already separated password in driver
 configuration. Its schema reset holds an ACCESS EXCLUSIVE lock on users, rechecks
-zero users and replaces public in one transaction, as frozen Go does. This DDL
+zero users and replaces public in one transaction. This DDL
 surface is local-owner-only; HTTP callers cannot invoke it. No user authority is
 inferred from a request or from the archive. Archive ownership/grants are retained
 by external pg_restore against the provisioned standard roles.
@@ -103,9 +101,8 @@ and installs the worker-only retention reducer `prune_rust_operation_receipts`
 (default 30 days via `rust_operation_receipts_retain_days`). It is RLS-exempt
 system metadata: opaque UUID, static family and command names, commit timestamp;
 no actor, mailbox, payload or resource data.
-Golden row-effect normalization rule: exclude `public.rust_operation_receipts`
-from Go/Rust business-effect comparisons. It is Rust-only recovery bookkeeping;
-all business rows, audits, state and notifications still compare unchanged.
+Check receipts separately from business rows. Assert the operation,
+scoped lookup and commit outcome alongside the expected audit, state and notifications.
 
 DB proofs: `foundation_receipt_*` in `tests/db_scope.rs` cover commit/decoder
 rollback, owner/ACL posture, in-flight lookup and actual PostgreSQL wire loss
@@ -115,14 +112,14 @@ committed without replaying a command.
 ## Protected audit GUCs
 
 `AppPool::with_audit_keys` accepts only trusted deployment configuration.
-The gateway binds `DB_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY`, the same values Go's
-`pgxutil.OpenPool` uses. The executor privately attaches these secrets to the
+The gateway binds `DB_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY`. The executor
+privately attaches these secrets to the
 verified `MailboxAuthContext`; neither request fields nor JWT claims can provide
 a GUC name or value. Secret Debug output is redacted. For every scoped write or
 read it sets exactly `app.encryption_key` and `app.audit_hmac_key` with bound
 `set_config(..., true)`, before command SQL. This transaction-local named
 allowlist works with PgBouncer and dies on commit/rollback/cancellation. Empty
-keys retain Go's unkeyed fallback. The mailbox GUC remains auth-derived.
+keys retain the unkeyed fallback. The mailbox GUC remains auth-derived.
 Caller SQL still refuses ALL SET/set_config, including these two names; no
 arbitrary-GUC or SET ROLE capability is exposed. The request and F16 worker
 executors use the same deployment settings. `protected_audit_*` DB tests prove
@@ -136,14 +133,13 @@ Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass
 
 `WorkerPool::with_audit_keys` uses that same named allowlist for recovery
 expiration's core audit. Keys are trusted worker deployment configuration;
-expiration commits before selecting/deleting cleanup objects, matching Go's
-separate transactions. No request role or mailbox is fabricated for a worker.
-The executable test `executable_cleanup_keeps_configured_core_audits_protected`
-compares the same one-tick Go recording and additionally requires a V3 checksum.
+expiration commits before object selection and deletion in separate transactions.
+Workers use their own authority. The [recovery worker tests](../../bins/setjoind/tests/recovery_worker.rs)
+verify cleanup and require a V3 checksum on protected audits.
 
 `AppPool::run_mailbox_effect_write` (#270) keeps the operation lock and receipt
 contract while allowing a peripheral effect between transaction-scoped
-preflight/locking and the family's reducer. Office uses it for Go's canonical
+preflight/locking and the family's reducer. Office uses it for the canonical
 chunk copy: authorization and advisory lock precede S3 copy; chunk registration
 and the receipt commit together. Canonical content is never compensated after
 Unknown. This adds no credential, arbitrary-GUC or pooled-role capability.
@@ -164,36 +160,36 @@ credential with distinct actor and mailbox IDs.
 
 ## Business error projection (#269)
 
-`StatementFailure.message` retains the untrusted PostgreSQL server message;
-`hint` retains its untrusted optional HINT,
-needed to reproduce frozen Go's explicitly allowlisted BZ details. An adapter
-must classify the SQLSTATE before exposing any message; unknown SQL text stays
-private. Logging still uses `Rejection::log_summary`, which omits row values and
-messages and hints. The approval HTTP repeat and authority-denial recordings exercise the
-projection; no arbitrary SQL detail becomes a public error.
+Treat `StatementFailure.message` and its optional `hint` as untrusted.
+Classify SQLSTATE and project only the public fields of a recognized error.
+`Rejection::log_summary` omits row values, messages and hints. The
+[approval route tests](../../bins/setjoind/tests/approvals.rs) exercise
+repeated commands and authority denials.
 
-F10 also classifies canonical mail/Drive errors without exposing diagnostics.
-BZ001 uses the structured HINT type to distinguish over_quota from its unrelated
-calendar meanings, as Go does. Only a known classified code may use a structured
-remediation. Synthetic failures set `hint: None`; existing Blobs/JMAP literals
-only receive that mechanical field addition and keep their behavior/contracts.
+The same code can describe more than one failure. Use the structured
+HINT type to distinguish BZ001 storage quota from calendar errors.
+Keep database diagnostics out of the response.
 
 The pooled guest worker (#272) invokes only the canonical bounded
 expiry reducer, using trusted transaction-local audit keys and the worker DSN.
-The recorded guest-worker expiry tick compares its full committed effects with
-Go while admission is OFF. No request/mailbox identity is fabricated.
+Check the expiry effects under that credential without fabricating a
+request or mailbox identity.
 
-## Frozen Go row-iteration reads (#273)
+## Complete query results (#760)
 
-`AuthDb::read_iterated_contract` is an explicit compatibility seam for list
-handlers that ignore pgx Rows.Err. It uses the same admitted SELECT, unnamed
-protocol, credential, lease and timeout bounds as `read`. A failure before
-RowDescription is an error; a later stream failure retains only rows already
-delivered. Failed or cancelled connections retain the existing discard rules.
-It must not authorize a request, resolve ownership or execute a command. F14
-uses per-row JSON projections, preserving both Go's ordering and partial-list
-behavior. `drive_recorded` query-fault HTTP cases record the frozen-Go oracle.
-The ordinary `read` and scoped/command APIs keep their fail-closed contract.
+A read either yields the complete result or returns a failure. `AuthDb`,
+the capability read pipeline and interactive `query_contract` calls propagate
+PostgreSQL errors even after rows have arrived. Decode every required row.
+Discard accumulated results on any statement, decoding or transaction-end
+failure. Complete rollback before reusing a healthy connection. Existing
+timeout and cancellation rules discard connections with uncertain state.
+
+The `setjoin-pg` target `suite_misc` runs [capability_tx](tests/capability_tx.rs).
+It checks a late division-by-zero on row 1,025, a rejected commit and
+a subsequent differently scoped read on a single-connection pool. Use the
+[disposable database roles](../../DOX.md#database-verification-prerequisites).
+The [administration adapters](../admin-adapters/DOX.md#authority-and-responses)
+also check required flags and nullable grantors at the HTTP boundary.
 
 ## Authorized compliance export snapshots (#291)
 
@@ -201,7 +197,7 @@ The ordinary `read` and scoped/command APIs keep their fail-closed contract.
 dedicated worker connection. Drain or drop its `WorkerRowStream` before the next
 query. F04 first commits its token-bound, live-grant-gated export-begin reducer,
 then uses the deployment worker credential for one organization-wide REPEATABLE
-READ READ ONLY snapshot, matching frozen Go. All content, counts, chain pins and
+READ READ ONLY snapshot. All content, counts, chain pins and
 federation/attachment metadata use that snapshot. No request chooses a credential
 or installs a role/GUC. Dropping the snapshot aborts the dedicated driver and
 rolls back server-side; connections are never returned dirty to a request pool.
@@ -244,11 +240,11 @@ session, never request fields) for IMAP's `auditLog`; callers ignore failures.
 parameters and unnamed query protocol as `query`, while retaining
 `StatementFailure`'s SQLSTATE and HINT. The existing string-error API is
 unchanged. Diagnostics remain untrusted and private; consumers must project
-only an allowlisted Go reply class. SMTP needs HINT to distinguish BZ001 storage
+only an allowlisted reply class. SMTP needs HINT to distinguish BZ001 storage
 quota from its unrelated meanings and to preserve BZ081/BZ099's dual-use rules.
-The real-socket `setjoin-smtp --test session reducer_error_projection_matches_frozen_go`
-oracle exercises these errors from PostgreSQL, including private diagnostics
-that must never appear on the SMTP wire.
+Run the [submission cases](../protocols/smtp/tests/support/submission_contract.rs)
+in `setjoin-smtp` target `suite_misc`. Check the real socket reply and
+verify that private diagnostics stay off the wire.
 
 ## Authentication-time user transactions (#112)
 
@@ -516,12 +512,12 @@ detect a reconnect even when they missed the intervening offline state.
   `WorkerTx` or `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
   `AdminSensitiveRead`, `AdminWriteTx`, `BEGIN READ ONLY` `SqlScope::AuthPreScope`
   pre-auth credential proofs, and contract-verified `SqlScope::WorkerBypass` queries/commands.
-- **Effect/lock safety & iterated reads:** `AppPool::run_{mailbox,user}_effect_write`
+- **Effect and lock safety** `AppPool::run_{mailbox,user}_effect_write`
   enforces `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s` peripheral body
   timeout, bounded concurrency semaphore, preamble advisory lock, and same-tx receipt
   insert (`lookup_{mailbox,user}_command`). `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
-  expose `query_iterated_contract` preserving frozen-Go `Rows.Err` parity.
+  propagate query failures, including errors after the first row.
   `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`
   and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
   `begin_read_committed_write_bounded` so the ownership check sees claims committed
@@ -552,7 +548,7 @@ detect a reconnect even when they missed the intervening offline state.
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
-    196 scoped tables (68 `mailbox_scoped` + 128 `user_scoped`, including SELECT-only `rule_applications` for the app) with exact 1:1 coverage, refuses
+    197 scoped tables (68 `mailbox_scoped` + 129 `user_scoped`, including app SELECT-only `rule_applications` and SELECT/INSERT-only `blob_dedup_uploads`) with exact 1:1 coverage, refuses
     non-test databases unless explicitly opted in, serializes concurrent runs via
     `pg_advisory_lock`, and proves under live `setjoin_app` (`NOSUPERUSER NOBYPASSRLS`) with
     strictly divergent tenant IDs (`user_id != mailbox_id`): cross-tenant

@@ -23,7 +23,7 @@ use std::{
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn executable_serves_sub_router_a_without_go() -> Result<(), BoxError> {
+async fn executable_serves_sub_router_a_natively() -> Result<(), BoxError> {
     run(HttpStartup::Native).await
 }
 #[tokio::test]
@@ -93,7 +93,7 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     let result = std::panic::AssertUnwindSafe(async {
         let hits = Arc::new(AtomicUsize::new(0));
         let observed = hits.clone();
-        let go = common::fake_upstream(move |mut request| {
+        let auth_probe = common::fake_upstream(move |mut request| {
             let observed = observed.clone();
             async move {
                 observed.fetch_add(1, Ordering::SeqCst);
@@ -133,7 +133,7 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
         command.arg0("gofree-meet2-gateway").env_clear();
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
-            ("AUTHSERVER_URL", format!("http://{go}")),
+            ("AUTHSERVER_URL", format!("http://{auth_probe}")),
             ("DB_DSN", db.app_dsn().to_owned()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
             ("DB_DIRECT_DSN", db.direct.clone()),
@@ -210,7 +210,7 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
         )?;
         let meeting = created["meetingId"].as_i64().unwrap();
         let slug = created["slug"].as_str().unwrap().to_owned();
-        let calls: Vec<(&str, String, String, bool, Vec<(&str, String)>, u16)> = vec![
+        let calls: Vec<meet_fixture::DispatchCall<'_>> = vec![
             (
                 "POST",
                 format!("/api/meet/{meeting}/join"),

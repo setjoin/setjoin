@@ -1,42 +1,13 @@
-//! F01 slice `org-policies` frozen-Go oracle: HTTP wire and committed rows of the
-//! departments, email-address-policy and distribution-group routes. Record mode runs
-//! the covered Go binary behind the front door; replay serves the same requests from
-//! Rust with no Go upstream. Go audits none of these writes, so the audit section only
-//! holds the `console.denied` rows of the denial cases.
+//! Exercise organization policy HTTP, scoped grants and commit effects.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::admin_org_policies::AdminOrgPoliciesRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-mod expected;
-
-struct Probe {
-    inner: AdminOrgPoliciesRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -79,8 +50,6 @@ fn route(action: &str) -> (&'static str, &'static str) {
     }
 }
 
-// Fixed ids keep the goldens free of run-specific numbers; generated rows (created
-// departments, policies, jobs) come from sequences far below these.
 const ROOT: i64 = 940001;
 const CHILD: i64 = 940002;
 const OPS: i64 = 940003;
@@ -97,71 +66,6 @@ const DYNAMIC: i64 = 970002;
 const PLAIN: i64 = 970003;
 const MISSING: i64 = 99999999;
 
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Mask run-specific identities by the key that names them.
-fn mask(v: &mut Value, users: &[(i64, &str)], domains: &[(i64, &str)]) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if let Some(n) = x.as_i64() {
-                    let user = matches!(
-                        k.as_str(),
-                        "user_id" | "actor_id" | "actor" | "userId" | "target_id"
-                    );
-                    let domain = matches!(k.as_str(), "domainId" | "domain_id");
-                    if user {
-                        if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    } else if domain {
-                        if let Some((_, name)) = domains.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    }
-                } else if k == "cond_domain_ids" {
-                    if let Value::Array(items) = x {
-                        for item in items {
-                            if let Some((_, name)) = item
-                                .as_i64()
-                                .and_then(|n| domains.iter().find(|(i, _)| *i == n))
-                            {
-                                *item = json!(name);
-                            }
-                        }
-                    }
-                } else {
-                    mask(x, users, domains);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users, domains)),
-        Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-01") {
-                *s = "<timestamp>".into();
-            }
-        }
-        _ => {}
-    }
-}
-fn masked(
-    mut v: Value,
-    users: &[(i64, &str)],
-    domains: &[(i64, &str)],
-    names: &dyn Fn(&str) -> String,
-) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&names(&v.to_string()))?;
-    mask(&mut v, users, domains);
-    Ok(v)
-}
-
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[])
         .await?
@@ -173,48 +77,37 @@ async fn snapshot(
     c: &tokio_postgres::Client,
     job_floor: i64,
     target: i64,
+    other: i64,
 ) -> Result<Value, BoxError> {
-    // Generated ids are replaced by "<new>" so recordings carry no sequence numbers.
-    let dept =
-        "CASE WHEN id BETWEEN 940001 AND 940009 THEN to_jsonb(id) ELSE '\"<new>\"'::jsonb END";
-    let dept_parent = "CASE WHEN parent_id IS NULL THEN 'null'::jsonb WHEN parent_id BETWEEN 940001 AND 940009 THEN to_jsonb(parent_id) ELSE '\"<new>\"'::jsonb END";
     Ok(json!({
-        "departments": rows(c, &format!("SELECT jsonb_build_object('id',{dept},'name',name,'parent_id',{dept_parent},'path',path,'ldap_ou',ldap_ou,'sort_order',sort_order,'created_at',created_at::text,'updated_at',updated_at::text)::text FROM departments WHERE name LIKE 'admin10-%' OR id BETWEEN 940001 AND 940009 ORDER BY path,id")).await?,
-        "assignments": rows(c, &format!("SELECT jsonb_build_object('user','target','department',(SELECT name FROM departments d WHERE d.id=u.department_id))::text FROM users u WHERE id={target}")).await?,
-        "policies": rows(c, "SELECT jsonb_build_object('id',CASE WHEN id BETWEEN 950001 AND 950009 THEN to_jsonb(id) ELSE '\"<new>\"'::jsonb END,'priority',priority,'name',name,'enabled',enabled,'overwrite_directory_address',overwrite_directory_address,'cond_department',cond_department,'cond_domain_ids',cond_domain_ids,'cond_mailbox_type',cond_mailbox_type,'cond_ad_ou',cond_ad_ou,'primary_template',primary_template,'additional_templates',additional_templates,'duplicate_resolution',duplicate_resolution,'created_at',created_at::text,'updated_at',updated_at::text)::text FROM email_address_policies WHERE name LIKE 'admin10-%' OR id BETWEEN 950001 AND 950009 ORDER BY name,id").await?,
-        "jobs": rows(c, &format!("SELECT jsonb_build_object('id',CASE WHEN id BETWEEN 960001 AND 960009 THEN to_jsonb(id) ELSE '\"<new>\"'::jsonb END,'policy_id',CASE WHEN policy_id BETWEEN 950001 AND 950009 THEN to_jsonb(policy_id) WHEN policy_id IS NULL THEN 'null'::jsonb ELSE '\"<new>\"'::jsonb END,'status',status,'total',total,'applied',applied,'error',error,'created_at',created_at::text,'updated_at',updated_at::text)::text FROM eap_apply_jobs WHERE id > {job_floor} OR id BETWEEN 960001 AND 960009 ORDER BY id")).await?,
+        "departments": rows(c, "SELECT jsonb_build_object('id',id,'name',name,'parent_id',parent_id,'path',path,'ldap_ou',ldap_ou,'sort_order',sort_order,'created_at',created_at::text,'updated_at',updated_at::text)::text FROM departments WHERE name LIKE 'admin10-%' OR id BETWEEN 940001 AND 940009 ORDER BY id").await?,
+        "assignments": rows(c, &format!("SELECT jsonb_build_object('user',id,'department',department_id)::text FROM users u WHERE id IN ({target},{other}) ORDER BY id")).await?,
+        "policies": rows(c, "SELECT jsonb_build_object('id',id,'priority',priority,'name',name,'enabled',enabled,'overwrite_directory_address',overwrite_directory_address,'cond_department',cond_department,'cond_domain_ids',cond_domain_ids,'cond_mailbox_type',cond_mailbox_type,'cond_ad_ou',cond_ad_ou,'primary_template',primary_template,'additional_templates',additional_templates,'duplicate_resolution',duplicate_resolution,'created_at',created_at::text,'updated_at',updated_at::text)::text FROM email_address_policies WHERE name LIKE 'admin10-%' OR id BETWEEN 950001 AND 950009 ORDER BY id").await?,
+        "jobs": rows(c, &format!("SELECT jsonb_build_object('id',id,'policy_id',policy_id,'status',status,'total',total,'applied',applied,'error',error,'created_at',created_at::text,'updated_at',updated_at::text)::text FROM eap_apply_jobs WHERE id > {job_floor} OR id BETWEEN 960001 AND 960009 ORDER BY id")).await?,
     }))
 }
-
-/// Replace the generated `createdAt`/`updatedAt` values of a policy body (fixtures use 2026-10-01).
-fn mask_times(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("At\":\"") {
-        let start = at + 5;
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest.find('"').unwrap_or(rest.len());
-        if rest[..end].starts_with("2026-10-01") {
-            out.push_str(&rest[..end]);
-        } else {
-            out.push_str("<timestamp>");
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Cases share fixed fixture keys and global windows (audit id, receipts), so they run one at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    run_inner(action, kind, fault).await
+#[tokio::test]
+async fn policies_rejects_bad_row() -> Result<(), BoxError> {
+    run("policy-list", "bad-policy-row").await
 }
 
-/// The permission the route's Go middleware wants.
+#[tokio::test]
+async fn departments_rejects_bad_row() -> Result<(), BoxError> {
+    run("dept-list", "bad-department-row").await
+}
+
+#[tokio::test]
+async fn department_tree_rejects_bad_row() -> Result<(), BoxError> {
+    run("dept-tree", "bad-department-row").await
+}
+
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    run_inner(action, label).await
+}
+
 fn needed(action: &str) -> &'static str {
     match action {
         "dept-create" | "dept-update" | "dept-delete" | "dept-assign" => "users.create",
@@ -238,10 +131,162 @@ fn lacking(action: &str) -> &'static str {
     }
 }
 
-async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let Some(mut db) = Db::for_case("admin10-http") else {
+fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> {
+    let loc = if action.starts_with("dept-") {
+        path
+    } else {
+        ""
+    };
+    let bad = |detail| check::problem(400, loc, detail);
+    let conflict = |detail| admin::typed(409, path, "conflict", "Conflict", detail);
+    let denied = || check::problem(403, "", "Forbidden");
+    let priority = || {
+        check::problem(
+            409,
+            "",
+            "a policy with this priority already exists (unique enabled-priority)",
+        )
+    };
+    Some(match (action, label) {
+        (_, "denied") => denied(),
+        (_, "bad-policy-row" | "bad-department-row") => check::problem(500, loc, "database error"),
+        ("dept-assign", "foreign" | "foreign-ou") => check::problem(
+            403,
+            path,
+            "target user not within your administrative scope",
+        ),
+        (
+            "dept-create" | "dept-update" | "dept-delete",
+            "foreign" | "foreign-parent" | "foreign-ou",
+        ) => check::problem(403, path, "department not within your administrative scope"),
+        (
+            "policy-create" | "policy-update" | "policy-delete" | "policy-apply" | "policy-reorder",
+            "foreign",
+        ) => denied(),
+        ("policy-apply-status", "invalid") => bad("invalid job ID"),
+        ("policy-apply-status", "missing") => check::problem(404, "", "job not found"),
+        ("policy-reorder", "invalid" | "null-body" | "null-entry") => {
+            bad("invalid JSON: expected {\"order\":[ids]}")
+        }
+        ("policy-reorder", "empty") => bad("at least one policy ID required"),
+        (
+            _,
+            "invalid" | "typed" | "folded" | "null-body" | "typed-array" | "float-priority"
+            | "nulls" | "null-entry" | "null-list",
+        ) => bad("invalid JSON"),
+        ("dept-create", "empty-name") => bad("name required"),
+        ("dept-create", "bad-name") => bad("resource name contains forbidden character"),
+        ("dept-create", "long-name") => bad("resource name exceeds 128 characters"),
+        (_, "parent-missing") => bad("parent not found"),
+        (_, "parent-negative" | "parent-zero") => bad("invalid parentId"),
+        ("dept-create", "dup") | ("dept-update", "name-dup") => {
+            check::problem(500, path, "database error")
+        }
+        ("dept-create", "repeat") if again => check::problem(500, path, "database error"),
+        ("dept-update", "missing") => check::problem(404, path, "department not found"),
+        ("dept-update", "empty") => bad("no fields to update"),
+        ("dept-update", "big-sort") => bad("invalid sortOrder"),
+        ("dept-delete", "children") => conflict("cannot delete department with sub-departments"),
+        ("dept-delete", "users") => conflict("cannot delete department with assigned users"),
+        ("dept-assign", "no-user" | "negative-user") => bad("userId required"),
+        ("dept-assign", "dept-missing") => bad("department not found"),
+        ("policy-create", "no-name") => bad("name is required"),
+        (_, "no-template" | "template-at" | "bad-template") => {
+            bad("primaryTemplate: template must contain @")
+        }
+        (_, "template-var") => bad("primaryTemplate: template must contain at least one {var}"),
+        (_, "template-unknown") => bad("primaryTemplate: unknown variable {nope}"),
+        ("policy-create", "dup") => priority(),
+        ("policy-create", "repeat") if again => priority(),
+        ("policy-create", "bad-dupres" | "big-priority") => {
+            check::problem(500, "", "failed to create policy")
+        }
+        ("policy-update" | "policy-delete", "invalid-id") => bad("invalid policy ID"),
+        (_, "invalid-id" | "zero-id") => bad("invalid id"),
+        ("policy-update" | "policy-delete", "missing") => {
+            check::problem(404, "", "policy not found")
+        }
+        ("policy-delete", "repeat") if again => check::problem(404, "", "policy not found"),
+        ("policy-update", "dup") => check::problem(409, "", "priority already in use"),
+        ("policy-update", "bad-dupres" | "empty-dupres") => {
+            check::problem(500, "", "update failed")
+        }
+        ("policy-preview", "empty-local") => {
+            check::problem(422, "", "email address policy rendered an empty local-part")
+        }
+        ("policy-preview", "no-user") => bad("policyId, userId, and mailboxId must be positive"),
+        _ => return None,
+    })
+}
+
+fn find(rows: &Value, id: i64) -> Result<&Value, BoxError> {
+    rows.as_array()
+        .ok_or("array")?
+        .iter()
+        .find(|r| r["id"] == id)
+        .ok_or_else(|| format!("missing {id}").into())
+}
+fn push(rows: &mut Value, item: Value) -> Result<(), BoxError> {
+    let entries = rows.as_array_mut().ok_or("array")?;
+    entries.push(item);
+    entries.sort_by_key(|r| r["id"].as_i64());
+    Ok(())
+}
+fn department(row: &Value, tree: bool) -> Value {
+    let mut out = json!({"id":row["id"],"name":row["name"],"path":row["path"],"ldapOu":row["ldap_ou"],"sortOrder":row["sort_order"],"userCount":i32::from(row["id"]==USED)});
+    if !row["parent_id"].is_null() {
+        out["parentId"] = row["parent_id"].clone();
+    }
+    if tree {
+        out["children"] = Value::Null;
+    }
+    out
+}
+
+const POLICY_FIELDS: &[(&str, &str)] = &[
+    ("id", "id"),
+    ("name", "name"),
+    ("priority", "priority"),
+    ("enabled", "enabled"),
+    ("overwriteDirectoryAddress", "overwrite_directory_address"),
+    ("condDepartment", "cond_department"),
+    ("condDomainIds", "cond_domain_ids"),
+    ("condMailboxType", "cond_mailbox_type"),
+    ("condAdOu", "cond_ad_ou"),
+    ("additionalTemplates", "additional_templates"),
+    ("primaryTemplate", "primary_template"),
+    ("duplicateResolution", "duplicate_resolution"),
+    ("createdAt", "created_at"),
+    ("updatedAt", "updated_at"),
+];
+fn policy(row: &Value) -> Value {
+    let mut value = json!({});
+    for &(key, col) in POLICY_FIELDS {
+        if !row[col].is_null() {
+            value[key] = row[col].clone();
+        }
+    }
+    value
+}
+fn edits(row: &mut Value, input: &Value) {
+    for &(key, col) in POLICY_FIELDS {
+        if let Some(value) = input.get(key) {
+            row[col] = if value.as_array().is_some_and(Vec::is_empty) {
+                Value::Null
+            } else {
+                value.clone()
+            };
+        }
+    }
+}
+fn fresh(row: &Value) -> Result<i64, BoxError> {
+    row["id"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| "expected positive id".into())
+}
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("admin10-http") else {
         return Ok(());
     };
     let owner = db.connect().await?;
@@ -261,21 +306,6 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                     .get(0),
             )
         }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-        (domain_of(t.domain).await?, "host-t.test"),
-        (domain_of(g1.domain).await?, "host-g1.test"),
-        (domain_of(g2.domain).await?, "host-g2.test"),
-        (domain_of(g3.domain).await?, "host-g3.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        out
     };
     // Grant shapes: global admin, scoped to the other domain, or lacking the permission.
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
@@ -395,6 +425,28 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             )
             .await?;
     }
+    // Start PUT cases with populated lists so an omitted key, [], and a
+    // replacement value are distinguishable in the reply and in PostgreSQL.
+    if action == "policy-update" {
+        owner
+            .execute(
+                "UPDATE email_address_policies SET cond_department=ARRAY['admin10-eng'],
+                 cond_domain_ids=ARRAY[$2::bigint], cond_mailbox_type=ARRAY['personal'],
+                 cond_ad_ou=ARRAY['ou=eng'], additional_templates=ARRAY['{user_name}@{domain}']
+                 WHERE id=$1 AND name='admin10-policy-two'",
+                &[&P2, &t.domain],
+            )
+            .await?;
+    }
+    if label == "bad-policy-row" {
+        // The first policy decodes correctly. A NULL element is distinct from a NULL filter.
+        owner
+            .execute(
+                "UPDATE email_address_policies SET cond_department=ARRAY[NULL]::text[] WHERE id=$1",
+                &[&P2],
+            )
+            .await?;
+    }
     let job_floor: i64 = owner
         .query_one(
             "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM eap_apply_jobs_id_seq",
@@ -434,51 +486,20 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    // Faults run a private admin_can_reach/admin_scope_within that always say yes.
-    let schema = format!("gofree_admin10_fault_{}", a.user);
-    let mut private = false;
-    if fault == Some("reach-bypass") {
-        owner.batch_execute(&format!("CREATE SCHEMA {schema};GRANT USAGE ON SCHEMA {schema} TO setjoin_app, setjoin_worker;CREATE FUNCTION {schema}.admin_can_reach(bigint,bigint) RETURNS boolean LANGUAGE sql AS 'SELECT true';CREATE FUNCTION {schema}.admin_can_reach_perm(bigint,bigint,text[]) RETURNS boolean LANGUAGE sql AS 'SELECT true';CREATE FUNCTION {schema}.admin_scope_within(bigint,text,bigint,bigint) RETURNS boolean LANGUAGE sql AS 'SELECT true';GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO setjoin_app, setjoin_worker;")).await?;
-        private = true;
-    }
-    let worker_dsn = if private {
-        let sep = if db.app.as_deref().unwrap_or(&db.dsn).contains('?') {
-            "&"
-        } else {
-            "?"
-        };
-        db.app = Some(format!(
-            "{}{sep}options=-csearch_path%3D{schema}%2Cpublic",
-            db.app.as_deref().unwrap_or(&db.dsn)
-        ));
-        let wsep = if db.dsn.contains('?') { "&" } else { "?" };
-        format!("{}{wsep}options=-csearch_path%3D{schema}%2Cpublic", db.dsn)
-    } else {
-        db.dsn.clone()
-    };
-    let users: Vec<(i64, &str)> = vec![
-        (t.user, "<target>"),
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-    ];
-    let domains: Vec<(i64, &str)> = vec![
-        (a.domain, "<admin-domain>"),
-        (b.domain, "<other-domain>"),
-        (t.domain, "<target-domain>"),
-    ];
+
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin10-http").await?;
-        let recording = go.is_some();
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 4)
+        let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: AdminOrgPoliciesRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
+        let adapter = AdminOrgPoliciesRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            exec,
+            worker: Some(worker),
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
 
         let gateway = Gateway::new(
@@ -516,143 +537,133 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             "queued" => JOB_QUEUED.to_string(),
             _ => JOB_DONE.to_string(),
         };
-        let path = pattern.replace("{id}", &id_part).replace("{jobId}", &job_part);
-        // `(sent, recorded)`: the recorded form never contains run-specific numbers.
-        let same = |text: &str| (text.to_string(), text.to_string());
+        let path = pattern
+            .replace("{id}", &id_part)
+            .replace("{jobId}", &job_part);
+
+        let same = |s: &str| s.to_owned();
         let long_name = "x".repeat(129);
-        let (sent, recorded) = match (action, label) {
-            ("dept-create", l) => match l {
-                "invalid" | "bad-json" => same("{\"name\":"),
-                "empty-name" => same("{\"name\":\"  \"}"),
-                "bad-name" => same("{\"name\":\"a/b\"}"),
-                "long-name" => same(&format!("{{\"name\":\"{long_name}\"}}")),
-                "parent-missing" => same("{\"name\":\"admin10-orphan\",\"parentId\":99999999}"),
-                "parent-zero" => same("{\"name\":\"admin10-zero\",\"parentId\":0}"),
-                "parent-negative" => same("{\"name\":\"admin10-negative\",\"parentId\":-5}"),
-                "dup" => same("{\"name\":\"admin10-eng\"}"),
-                "ldap-trim" => same("{\"name\":\"  admin10-trim  \",\"ldapOu\":\"  \"}"),
-                "folded" => same("{\"NAME\":\"admin10-folded\",\"LDAPOU\":null,\"ParentId\":null} trailing"),
-                "typed" => same("{\"name\":7}"),
-                "child" | "foreign-parent" => same(&format!("{{\"name\":\"admin10-kid\",\"parentId\":{ROOT},\"ldapOu\":\"ou=kid\"}}")),
-                _ => same("{\"name\":\"admin10-new\",\"ldapOu\":\"ou=new\"}"),
-            },
-            ("dept-update", l) => match l {
-                "invalid" | "bad-json" => same("{\"name\":"),
-                "typed" => same("{\"sortOrder\":\"x\"}"),
-                "empty" => same("{}"),
-                "move" => same(&format!("{{\"parentId\":{OPS}}}")),
-                "parent-zero" => same("{\"parentId\":0}"),
-                "parent-missing" => same("{\"parentId\":99999999}"),
-                "sort-only" => same("{\"sortOrder\":7}"),
-                "big-sort" => same("{\"sortOrder\":3000000000}"),
-                "ldap-only" => same("{\"ldapOu\":\"ou=renamed\"}"),
-                "name-dup" => same("{\"name\":\"admin10-ops\"}"),
-                "folded" => same("{\"NAME\":\"admin10-eng3\",\"SortOrder\":null} trailing"),
-                _ => same("{\"name\":\"admin10-eng2\",\"ldapOu\":\"ou=eng2\",\"sortOrder\":5}"),
-            },
-            ("dept-assign", l) => {
-                let user = |extra: &str| {
-                    (
-                        format!("{{\"userId\":{}{extra}}}", t.user),
-                        format!("{{\"userId\":\"<target>\"{extra}}}"),
-                    )
-                };
-                match l {
-                    "invalid" | "bad-json" => same("{\"userId\":"),
-                    "no-user" => same("{}"),
-                    "negative-user" => same("{\"userId\":-1,\"departmentId\":1}"),
-                    "missing-user" => same(&format!("{{\"userId\":{MISSING},\"departmentId\":{ROOT}}}")),
-                    "clear" => user(",\"departmentId\":null"),
-                    "zero-dept" => user(",\"departmentId\":0"),
-                    "dept-missing" => user(",\"departmentId\":99999999"),
-                    "folded" => (
-                        format!("{{\"USERID\":{},\"DepartmentID\":{ROOT}}} trailing", t.user),
-                        format!("{{\"USERID\":\"<target>\",\"DepartmentID\":{ROOT}}} trailing"),
-                    ),
-                    _ => user(&format!(",\"departmentId\":{ROOT}")),
+        let sent = match (action, label) {
+
+        ("policy-match-count","null-entry")=>same(r#"{"condDomainIds":[null]}"#),
+        ("policy-reorder","null-entry")=>same(r#"{"order":[null]}"#),
+                ("dept-create", l) => match l {
+                    "invalid" | "bad-json" => same("{\"name\":"),
+                    "empty-name" => same("{\"name\":\"  \"}"),
+                    "bad-name" => same("{\"name\":\"a/b\"}"),
+                    "long-name" => same(&format!("{{\"name\":\"{long_name}\"}}")),
+                    "parent-missing" => same("{\"name\":\"admin10-orphan\",\"parentId\":99999999}"),
+                    "parent-zero" => same("{\"name\":\"admin10-zero\",\"parentId\":0}"),
+                    "parent-negative" => same("{\"name\":\"admin10-negative\",\"parentId\":-5}"),
+                    "dup" => same("{\"name\":\"admin10-eng\"}"),
+                    "ldap-trim" => same("{\"name\":\"  admin10-trim  \",\"ldapOu\":\"  \"}"),
+                    "folded" => same("{\"NAME\":\"admin10-folded\",\"LDAPOU\":null,\"ParentId\":null} trailing"),
+                    "typed" => same("{\"name\":7}"),
+                    "child" | "foreign-parent" => same(&format!("{{\"name\":\"admin10-kid\",\"parentId\":{ROOT},\"ldapOu\":\"ou=kid\"}}")),
+                    _ => same("{\"name\":\"admin10-new\",\"ldapOu\":\"ou=new\"}"),
+                },
+                ("dept-update", l) => match l {
+                    "invalid" | "bad-json" => same("{\"name\":"),
+                    "typed" => same("{\"sortOrder\":\"x\"}"),
+                    "empty" => same("{}"),
+                    "move" => same(&format!("{{\"parentId\":{OPS}}}")),
+                    "parent-zero" => same("{\"parentId\":0}"),
+                    "parent-missing" => same("{\"parentId\":99999999}"),
+                    "sort-only" => same("{\"sortOrder\":7}"),
+                    "big-sort" => same("{\"sortOrder\":3000000000}"),
+                    "ldap-only" => same("{\"ldapOu\":\"ou=renamed\"}"),
+                    "name-dup" => same("{\"name\":\"admin10-ops\"}"),
+                    "folded" => same("{\"NAME\":\"admin10-eng3\",\"SortOrder\":null} trailing"),
+                    _ => same("{\"name\":\"admin10-eng2\",\"ldapOu\":\"ou=eng2\",\"sortOrder\":5}"),
+                },
+                ("dept-assign", l) => {
+                    let user = |extra: &str| {
+    format!("{{\"userId\":{}{extra}}}", t.user)
+                    };
+                    match l {
+                        "invalid" | "bad-json" => same("{\"userId\":"),
+                        "no-user" => same("{}"),
+                        "negative-user" => same("{\"userId\":-1,\"departmentId\":1}"),
+                        "missing-user" => same(&format!("{{\"userId\":{MISSING},\"departmentId\":{ROOT}}}")),
+                        "clear" => user(",\"departmentId\":null"),
+                        "zero-dept" => user(",\"departmentId\":0"),
+                        "dept-missing" => user(",\"departmentId\":99999999"),
+     "folded"=>format!("{{\"USERID\":{},\"DepartmentID\":{ROOT}}} trailing", t.user),
+                        _ => user(&format!(",\"departmentId\":{ROOT}")),
+                    }
                 }
-            }
-            ("policy-create", l) => match l {
-                "invalid" | "bad-json" => same("{\"name\":"),
-                "no-name" => same("{\"primaryTemplate\":\"{given_name}@{domain}\"}"),
-                "no-template" => same("{\"name\":\"admin10-bare\"}"),
-                "template-at" => same("{\"name\":\"admin10-bare\",\"primaryTemplate\":\"{given_name}\"}"),
-                "template-var" => same("{\"name\":\"admin10-bare\",\"primaryTemplate\":\"first@example.test\"}"),
-                "template-unknown" => same("{\"name\":\"admin10-bare\",\"primaryTemplate\":\"{nope}@{domain}\"}"),
-                "dup" => same("{\"name\":\"admin10-dup\",\"priority\":10,\"primaryTemplate\":\"{given_name}@{domain}\"}"),
-                "bad-dupres" => same("{\"name\":\"admin10-dupres\",\"primaryTemplate\":\"{given_name}@{domain}\",\"duplicateResolution\":\"random\"}"),
-                "nulls" => same("{\"name\":\"admin10-nulls\",\"primaryTemplate\":\"{given_name}@{domain}\",\"condDepartment\":[null,\"x\"],\"condDomainIds\":[null],\"enabled\":null,\"priority\":null}"),
-                "typed-array" => same("{\"name\":\"admin10-typed\",\"primaryTemplate\":\"{given_name}@{domain}\",\"condDepartment\":\"x\"}"),
-                "float-priority" => same("{\"name\":\"admin10-float\",\"primaryTemplate\":\"{given_name}@{domain}\",\"priority\":1.5}"),
-                "big-priority" => same("{\"name\":\"admin10-big\",\"primaryTemplate\":\"{given_name}@{domain}\",\"priority\":3000000000}"),
-                "empty-arrays" => same("{\"name\":\"admin10-empties\",\"primaryTemplate\":\"{given_name}@{domain}\",\"condDepartment\":[],\"additionalTemplates\":[]}"),
-                "folded" => same("{\"NAME\":\"admin10-folded\",\"PrimaryTemplate\":\"{surname}@{domain}\",\"Enabled\":false} trailing"),
-                "minimal" => same("{\"name\":\"admin10-minimal\",\"primaryTemplate\":\"{surname}@{domain}\"}"),
-                _ => (
-                    json!({"name":"admin10-full <p> & co","priority":50,"enabled":true,"overwriteDirectoryAddress":true,"condDepartment":["admin10-eng","dept <x>"],"condDomainIds":[t.domain],"condMailboxType":["personal"],"condAdOu":["ou=eng"],"primaryTemplate":"{given_name}.{surname}@{domain}","additionalTemplates":["{first_initial}{surname}@{domain}","{user_name}@{domain}"],"duplicateResolution":"numeric_suffix"}).to_string(),
-                    "{\"additionalTemplates\":[\"{first_initial}{surname}@{domain}\",\"{user_name}@{domain}\"],\"condAdOu\":[\"ou=eng\"],\"condDepartment\":[\"admin10-eng\",\"dept <x>\"],\"condDomainIds\":[\"<target-domain>\"],\"condMailboxType\":[\"personal\"],\"duplicateResolution\":\"numeric_suffix\",\"enabled\":true,\"name\":\"admin10-full <p> & co\",\"overwriteDirectoryAddress\":true,\"primaryTemplate\":\"{given_name}.{surname}@{domain}\",\"priority\":50}".to_string(),
-                ),
-            },
-            ("policy-update", l) => match l {
-                "invalid" | "bad-json" => same("{\"name\":"),
-                "dup" => same("{\"priority\":10}"),
-                "empty" => same("{}"),
-                "partial" => same("{\"enabled\":false}"),
-                "rename" => same("{\"name\":\"admin10-renamed\"}"),
-                "bad-template" => same("{\"primaryTemplate\":\"nothing\"}"),
-                "bad-dupres" => same("{\"duplicateResolution\":\"random\"}"),
-                "empty-dupres" => same("{\"duplicateResolution\":\"\"}"),
-                "arrays" => same("{\"condDepartment\":[\"admin10-used\"],\"additionalTemplates\":[\"{surname}@{domain}\"],\"condMailboxType\":[]}"),
-                "typed" => same("{\"enabled\":\"yes\"}"),
-                "folded" => same("{\"PRIORITY\":25,\"Name\":null} trailing"),
-                _ => same("{\"priority\":25,\"name\":\"admin10-policy-two-b\",\"enabled\":true,\"overwriteDirectoryAddress\":true,\"primaryTemplate\":\"{surname}.{given_name}@{domain}\"}"),
-            },
-            ("policy-reorder", l) => match l {
-                "invalid" | "bad-json" => same("{\"order\":"),
-                "empty" => same("{\"order\":[]}"),
-                "collision" => same(&format!("{{\"order\":[{P2},{P1}]}}")),
-                "unknown" => same(&format!("{{\"order\":[{P1},99999999,{P2}]}}")),
-                "dups" => same(&format!("{{\"order\":[{P1},{P1},{P2}]}}")),
-                "with-disabled" => same(&format!("{{\"order\":[{P1},{P3},{P2}]}}")),
-                "null-body" => same("null"),
-                _ => same(&format!("{{\"order\":[{P1},{P2}]}}")),
-            },
-            ("policy-preview", l) => match l {
-                "invalid" | "bad-json" => same("{\"policyId\":"),
-                "empty-local" => (
-                    format!("{{\"policyId\":{P3},\"userId\":{},\"mailboxId\":{}}}", a.user, a.mailbox),
-                    format!("{{\"policyId\":{P3},\"userId\":\"<admin>\",\"mailboxId\":\"<admin-mailbox>\"}}"),
-                ),
-                "no-user" => same(&format!("{{\"policyId\":{P1}}}")),
-                "missing" => same("{\"policyId\":99999999,\"userId\":1,\"mailboxId\":1}"),
-                _ => (
-                    format!("{{\"policyId\":{P1},\"userId\":{},\"mailboxId\":{}}}", t.user, t.mailbox),
-                    format!("{{\"policyId\":{P1},\"userId\":\"<target>\",\"mailboxId\":\"<target-mailbox>\"}}"),
-                ),
-            },
-            ("policy-match-count", l) => match l {
-                "invalid" | "bad-json" => same("{\"condDepartment\":"),
-                "none" => same("{\"condDepartment\":[\"admin10-nowhere\"]}"),
-                "domain" => (
-                    json!({"condDomainIds":[t.domain],"condMailboxType":["personal"]}).to_string(),
-                    "{\"condDomainIds\":[\"<target-domain>\"],\"condMailboxType\":[\"personal\"]}".to_string(),
-                ),
-                "ou" => same("{\"condAdOu\":[\"ou=used\"],\"condDepartment\":[]}"),
-                "typed" => same("{\"condDomainIds\":[\"x\"]}"),
-                _ => same("{\"condDepartment\":[\"admin10-used\"]}"),
-            },
-            ("policy-apply", l) => match l {
-                "invalid" | "bad-json" => same("{\"policyId\":"),
-                "all" => same("{}"),
-                "null-body" => same("null"),
-                "typed" => same("{\"policyId\":\"x\"}"),
-                "missing" => same("{\"policyId\":99999999}"),
-                _ => same(&format!("{{\"policyId\":{P1}}}")),
-            },
-            _ => (String::new(), String::new()),
-        };
+                ("policy-create", l) => match l {
+                    "null-list" => same(r#"{"name":"admin10-null","primaryTemplate":"{given_name}@{domain}","condDomainIds":null}"#),
+                    "invalid" | "bad-json" => same("{\"name\":"),
+                    "no-name" => same("{\"primaryTemplate\":\"{given_name}@{domain}\"}"),
+                    "no-template" => same("{\"name\":\"admin10-bare\"}"),
+                    "template-at" => same("{\"name\":\"admin10-bare\",\"primaryTemplate\":\"{given_name}\"}"),
+                    "template-var" => same("{\"name\":\"admin10-bare\",\"primaryTemplate\":\"first@example.test\"}"),
+                    "template-unknown" => same("{\"name\":\"admin10-bare\",\"primaryTemplate\":\"{nope}@{domain}\"}"),
+                    "dup" => same("{\"name\":\"admin10-dup\",\"priority\":10,\"primaryTemplate\":\"{given_name}@{domain}\"}"),
+                    "bad-dupres" => same("{\"name\":\"admin10-dupres\",\"primaryTemplate\":\"{given_name}@{domain}\",\"duplicateResolution\":\"random\"}"),
+                    "nulls" => same("{\"name\":\"admin10-nulls\",\"primaryTemplate\":\"{given_name}@{domain}\",\"condDepartment\":[null,\"x\"],\"condDomainIds\":[null],\"enabled\":null,\"priority\":null}"),
+                    "typed-array" => same("{\"name\":\"admin10-typed\",\"primaryTemplate\":\"{given_name}@{domain}\",\"condDepartment\":\"x\"}"),
+                    "float-priority" => same("{\"name\":\"admin10-float\",\"primaryTemplate\":\"{given_name}@{domain}\",\"priority\":1.5}"),
+                    "big-priority" => same("{\"name\":\"admin10-big\",\"primaryTemplate\":\"{given_name}@{domain}\",\"priority\":3000000000}"),
+                    "empty-arrays" => same("{\"name\":\"admin10-empties\",\"primaryTemplate\":\"{given_name}@{domain}\",\"condDepartment\":[],\"additionalTemplates\":[]}"),
+                    "folded" => same("{\"NAME\":\"admin10-folded\",\"PrimaryTemplate\":\"{surname}@{domain}\",\"Enabled\":false} trailing"),
+                    "minimal" => same("{\"name\":\"admin10-minimal\",\"primaryTemplate\":\"{surname}@{domain}\"}"),
+     _=>                    json!({"name":"admin10-full <p> & co","priority":50,"enabled":true,"overwriteDirectoryAddress":true,"condDepartment":["admin10-eng","dept <x>"],"condDomainIds":[t.domain],"condMailboxType":["personal"],"condAdOu":["ou=eng"],"primaryTemplate":"{given_name}.{surname}@{domain}","additionalTemplates":["{first_initial}{surname}@{domain}","{user_name}@{domain}"],"duplicateResolution":"numeric_suffix"}).to_string(),
+                },
+                ("policy-update", l) => match l {
+                    "empty-arrays" => same(r#"{"condDepartment":[],"condDomainIds":[],"condMailboxType":[],"condAdOu":[],"additionalTemplates":[]}"#),
+                    "null-list" => same(r#"{"additionalTemplates":null}"#),
+                    "invalid" | "bad-json" => same("{\"name\":"),
+                    "dup" => same("{\"priority\":10}"),
+                    "empty" => same("{}"),
+                    "partial" => same("{\"enabled\":false}"),
+                    "rename" => same("{\"name\":\"admin10-renamed\"}"),
+                    "bad-template" => same("{\"primaryTemplate\":\"nothing\"}"),
+                    "bad-dupres" => same("{\"duplicateResolution\":\"random\"}"),
+                    "empty-dupres" => same("{\"duplicateResolution\":\"\"}"),
+                    "arrays" => same("{\"condDepartment\":[\"admin10-used\"],\"additionalTemplates\":[\"{surname}@{domain}\"],\"condMailboxType\":[]}"),
+                    "typed" => same("{\"enabled\":\"yes\"}"),
+                    "folded" => same("{\"PRIORITY\":25,\"Name\":null} trailing"),
+                    _ => same("{\"priority\":25,\"name\":\"admin10-policy-two-b\",\"enabled\":true,\"overwriteDirectoryAddress\":true,\"primaryTemplate\":\"{surname}.{given_name}@{domain}\"}"),
+                },
+                ("policy-reorder", l) => match l {
+                    "invalid" | "bad-json" => same("{\"order\":"),
+                    "empty" => same("{\"order\":[]}"),
+                    "collision" => same(&format!("{{\"order\":[{P2},{P1}]}}")),
+                    "unknown" => same(&format!("{{\"order\":[{P1},99999999,{P2}]}}")),
+                    "dups" => same(&format!("{{\"order\":[{P1},{P1},{P2}]}}")),
+                    "with-disabled" => same(&format!("{{\"order\":[{P1},{P3},{P2}]}}")),
+                    "null-body" => same("null"),
+                    _ => same(&format!("{{\"order\":[{P1},{P2}]}}")),
+                },
+                ("policy-preview", l) => match l {
+                    "invalid" | "bad-json" => same("{\"policyId\":"),
+     "empty-local"=>                    format!("{{\"policyId\":{P3},\"userId\":{},\"mailboxId\":{}}}", a.user, a.mailbox),
+                    "no-user" => same(&format!("{{\"policyId\":{P1}}}")),
+                    "missing" => same("{\"policyId\":99999999,\"userId\":1,\"mailboxId\":1}"),
+     _=>                    format!("{{\"policyId\":{P1},\"userId\":{},\"mailboxId\":{}}}", t.user, t.mailbox),
+                },
+                ("policy-match-count", l) => match l {
+                    "null-list" => same(r#"{"condMailboxType":null}"#),
+                    "invalid" | "bad-json" => same("{\"condDepartment\":"),
+                    "none" => same("{\"condDepartment\":[\"admin10-nowhere\"]}"),
+     "domain"=>                    json!({"condDomainIds":[t.domain],"condMailboxType":["personal"]}).to_string(),
+                    "ou" => same("{\"condAdOu\":[\"ou=used\"],\"condDepartment\":[]}"),
+                    "typed" => same("{\"condDomainIds\":[\"x\"]}"),
+                    _ => same("{\"condDepartment\":[\"admin10-used\"]}"),
+                },
+                ("policy-apply", l) => match l {
+                    "invalid" | "bad-json" => same("{\"policyId\":"),
+                    "all" => same("{}"),
+                    "null-body" => same("null"),
+                    "typed" => same("{\"policyId\":\"x\"}"),
+                    "missing" => same("{\"policyId\":99999999}"),
+                    _ => same(&format!("{{\"policyId\":{P1}}}")),
+                },
+                _ => String::new(),
+            };
         let mut body = sent;
-        let recorded_body = recorded;
         if body.is_empty() && !matches!(method, "GET" | "DELETE") {
             body = "{}".into();
         }
@@ -660,132 +671,245 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             let uri = format!("/api{path}");
             let token = admin_token(a.user);
             async move {
-                let request = Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-admin10-oracle").header("authorization", format!("Bearer {token}"));
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {token}"));
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        if label == "repeat" {
-            let first = send(body.clone()).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && !matches!(status, 200..=204) {
-                return Err(format!("initial {action}: {status} {data:?}").into());
+
+        for attempt in 0..=usize::from(label == "repeat") {
+            let mut expected = snapshot(&owner, job_floor, t.user, b.user).await?;
+            let window = admin::Window::open(&db, &owner).await?;
+            let change = (label == "bad-department-row").then_some((
+                "ALTER TABLE departments RENAME COLUMN sort_order TO saved_sort; \
+                 ALTER TABLE departments ADD COLUMN sort_order text DEFAULT 'invalid'",
+                "ALTER TABLE departments DROP COLUMN sort_order; \
+                 ALTER TABLE departments RENAME COLUMN saved_sort TO sort_order",
+            ));
+            let response = common::with_read_fixture(&owner, change, send(body.clone())).await??;
+            let reply = admin::Reply::read(response).await?;
+            let window = window.collect().await?;
+            let after = snapshot(&owner, job_floor, t.user, b.user).await?;
+            let mut audits = Vec::new();
+            if let Some(error) = refusal(action, label, &path, attempt > 0) {
+                reply.problem(&error)?;
+                if error["detail"] == "Forbidden" {
+                    let perm = match needed(action) {
+                        "domains.read" => {
+                            "domains.read|queue.read|reports.read|mail.pipeline|mail.security"
+                        }
+                        "identity.write" if label == "foreign" => {
+                            "identity.write (organization-wide grant required)"
+                        }
+                        need => need,
+                    };
+                    audits.push(admin::denied(&path, perm));
+                }
+            } else {
+                let input = if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&body)?
+                };
+                match action {
+                    "dept-list" | "dept-tree" => {
+                        let tree = action == "dept-tree";
+                        let show = |id| {
+                            Ok::<_, BoxError>(department(find(&expected["departments"], id)?, tree))
+                        };
+                        let mut root = show(ROOT)?;
+                        let child = show(CHILD)?;
+                        let rows = if tree {
+                            root["children"] = json!([child]);
+                            json!([root, show(OPS)?, show(EMPTY)?, show(USED)?])
+                        } else {
+                            json!([show(EMPTY)?, root, child, show(OPS)?, show(USED)?])
+                        };
+                        reply.expect(200, &rows)?;
+                    }
+                    "dept-create" => {
+                        let name = input["name"].as_str().ok_or("name")?.trim();
+                        let ldap = input["ldapOu"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(name);
+                        let (new_path, sort) = if label == "child" {
+                            (format!("admin10-eng/{name}"), 2)
+                        } else {
+                            (name.to_owned(), 5)
+                        };
+                        let id = fresh(&reply.json()?)?;
+                        let now = window
+                            .timestamp(&find(&after["departments"], id)?["created_at"])
+                            .await?;
+                        reply.expect(200, &json!({"id":id}))?;
+                        push(
+                            &mut expected["departments"],
+                            json!({"id":id,"name":name,"ldap_ou":ldap,"sort_order":sort,"parent_id":input["parentId"],"path":new_path,"created_at":now,"updated_at":now}),
+                        )?;
+                    }
+                    "dept-update" => {
+                        reply.empty(204)?;
+                        let row = check::row_mut(
+                            &mut expected["departments"],
+                            "id",
+                            &json!(id_part.parse::<i64>()?),
+                        )?;
+                        if let Some(value) = input.get("ldapOu") {
+                            row["ldap_ou"] = value.clone();
+                        }
+                        if let Some(value) = input.get("sortOrder") {
+                            row["sort_order"] = value.clone();
+                        }
+                        if label == "move" {
+                            row["parent_id"] = json!(OPS);
+                            row["path"] = json!("admin10-ops/admin10-sub");
+                        } else if input.get("name").is_some() {
+                            row["name"] = json!("admin10-eng2");
+                            row["path"] = json!("admin10-eng2");
+                            check::row_mut(&mut expected["departments"], "id", &json!(CHILD))?
+                                ["path"] = json!("admin10-eng2/admin10-sub");
+                        }
+                    }
+                    "dept-delete" => {
+                        reply.empty(204)?;
+                        let id = id_part.parse::<i64>()?;
+                        expected["departments"]
+                            .as_array_mut()
+                            .ok_or("departments")?
+                            .retain(|r| r["id"] != id);
+                    }
+                    "dept-assign" => {
+                        reply.empty(204)?;
+                        if label != "missing-user" {
+                            check::row_mut(&mut expected["assignments"], "user", &json!(t.user))?
+                                ["department"] = if matches!(label, "clear" | "zero-dept") {
+                                Value::Null
+                            } else {
+                                json!(ROOT)
+                            };
+                        }
+                    }
+                    "policy-list" => {
+                        let saved = &expected["policies"];
+                        reply.expect(
+                            200,
+                            &json!([
+                                policy(find(saved, P1)?),
+                                policy(find(saved, P2)?),
+                                policy(find(saved, P3)?)
+                            ]),
+                        )?;
+                    }
+                    "policy-create" => {
+                        let id = fresh(&reply.json()?)?;
+                        let now = window
+                            .timestamp(&find(&after["policies"], id)?["created_at"])
+                            .await?;
+                        let mut row = json!({"id":id,"priority":30,"enabled":true,"overwrite_directory_address":false,
+                        "cond_department":null,"cond_domain_ids":null,"cond_mailbox_type":null,"cond_ad_ou":null,
+                        "additional_templates":null,"duplicate_resolution":"numeric_suffix","created_at":now,"updated_at":now});
+                        edits(&mut row, &input);
+                        reply.expect(201, &policy(&row))?;
+                        push(&mut expected["policies"], row)?;
+                    }
+                    "policy-update" => {
+                        let row = check::row_mut(&mut expected["policies"], "id", &json!(P2))?;
+                        edits(row, &input);
+                        row["updated_at"] = window
+                            .timestamp(&find(&after["policies"], P2)?["updated_at"])
+                            .await?;
+                        reply.expect(200, &policy(row))?;
+                    }
+                    "policy-delete" => {
+                        reply.empty(204)?;
+                        expected["policies"]
+                            .as_array_mut()
+                            .ok_or("policies")?
+                            .retain(|r| r["id"] != P3);
+                    }
+                    "policy-reorder" => {
+                        reply.empty(204)?;
+                        for (i, key) in input["order"].as_array().ok_or("order")?.iter().enumerate() {
+                            if key == MISSING {
+                                continue;
+                            }
+                            let row = check::row_mut(&mut expected["policies"], "id", key)?;
+                            row["priority"] = json!(10 * (i + 1));
+                            row["updated_at"] = window
+                                .timestamp(&find(&after["policies"], fresh(row)?)?["updated_at"])
+                                .await?;
+                        }
+                    }
+                    "policy-preview" => {
+                        let domain = domain_of(t.domain).await?;
+                        let preview = if label == "missing" {
+                            Value::Null
+                        } else {
+                            json!({"suffix":0,"collided":false,"primary":format!("ada.lovelace@{domain}"),"additionals":[format!("alovelace@{domain}")]})
+                        };
+                        reply.expect(200, &preview)?;
+                    }
+                    "policy-match-count" => {
+                        reply.expect(200, &json!({"count":i32::from(label!="none")}))?
+                    }
+                    "policy-apply" => {
+                        let id = reply.json()?["jobId"]
+                            .as_i64()
+                            .filter(|id| *id > job_floor)
+                            .ok_or("expected new job")?;
+                        let now = window
+                            .timestamp(&find(&after["jobs"], id)?["created_at"])
+                            .await?;
+                        reply.expect(202, &json!({"jobId":id}))?;
+                        push(
+                            &mut expected["jobs"],
+                            json!({"id":id,"policy_id":input["policyId"],"applied":0,"status":"queued","total":null,"error":null,"created_at":now,"updated_at":now}),
+                        )?;
+                    }
+                    "policy-apply-status" => {
+                        let row = find(&expected["jobs"], job_part.parse()?)?;
+                        reply.expect(200,&json!({"applied":row["applied"],"status":row["status"],"total":row["total"],"error":row["error"]}))?;
+                    }
+                    "groups" => {
+                        let group = |id, name: &str| json!({"id":id,"name":format!("admin10-{name}"),"isDynamic":id==DYNAMIC,"scimSynced":id==DYNAMIC,"usableAsAdminScope":id!=PLAIN,"memberCount":i32::from(id==GROUP)});
+                        reply.expect(
+                            200,
+                            &json!([
+                                group(DYNAMIC, "dynamic"),
+                                group(GROUP, "group"),
+                                group(PLAIN, "plain")
+                            ]),
+                        )?;
+                    }
+                    _ => return Err("unknown admin operation".into()),
+                }
             }
+            check::same("organization state", &expected, &after)?;
+            window.verify(&audits, &[])?;
         }
-        let before = snapshot(&owner, job_floor, t.user).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut alerts = db.listen("admin:alert").await?;
-        let response = send(body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if recording && std::env::var_os("GOFREE_ORACLE_LEARN").is_some() {
-            eprintln!("LEARN {action}/{label} {status} {}", raw.chars().take(160).collect::<String>().replace('\n', " "));
-        }
-        let after = snapshot(&owner, job_floor, t.user).await?;
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) { row[key] = json!("<checksum>"); }
-            }
-            *row = masked(row.clone(), &users, &domains, &names)?;
-        }
-        let mut notify = vec![];
-        for event in alerts.drain(&owner).await? {
-            let payload: Value = serde_json::from_str(&event)?;
-            notify.push(json!({"channel":"admin:alert","payload":masked(payload, &users, &domains, &names)?}));
-        }
-        let wanted = expected::status(action, label);
-        if recording && std::env::var_os("GOFREE_ORACLE_LEARN").is_none() && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        if recording && std::env::var_os("GOFREE_ORACLE_LEARN").is_some() {
-            return Ok(());
-        }
-        // Normalize identities that differ per run; fixtures are otherwise deterministic.
-        let mut text = mask_times(&names(&raw));
-        let new_id = |table: &str, filter: &str| {
-            let owner = &owner;
-            let sql = format!("SELECT id FROM {table} WHERE {filter} ORDER BY id DESC LIMIT 1");
-            async move {
-                owner.query_opt(&sql, &[]).await.map(|r| r.map(|r| r.get::<_, i64>(0)))
-            }
-        };
-        if let Some(n) = new_id("departments", "name LIKE 'admin10-%' AND id NOT BETWEEN 940001 AND 940009").await? {
-            text = text.replace(&format!("{{\"id\":{n}}}"), "{\"id\":\"<new>\"}");
-        }
-        if let Some(n) = new_id("email_address_policies", "name LIKE 'admin10-%' AND id NOT BETWEEN 950001 AND 950009").await? {
-            text = text.replace(&format!("{{\"id\":{n},"), "{\"id\":\"<new>\",");
-        }
-        if let Some(n) = new_id("eap_apply_jobs", &format!("id > {job_floor} AND id NOT BETWEEN 960001 AND 960009")).await? {
-            text = text.replace(&format!("{{\"jobId\":{n}}}"), "{\"jobId\":\"<new>\"}");
-        }
-        for (id, name) in &domains {
-            let name = name.trim_matches(['<', '>']);
-            text = text.replace(&format!("\"condDomainIds\":[{id}]"), &format!("\"condDomainIds\":[\"{name}\"]"));
-        }
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let (before, after) = (masked(before, &users, &domains, &names)?, masked(after, &users, &domains, &names)?);
-        let effects = json!([{"table":"org-policies","before":before,"after":after}]);
-        let mut request = json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}")});
-        if !recorded_body.is_empty() { request["body"] = json!(names(&recorded_body)); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/admin-identity/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("org-policies-{name}.json"));
-        let row_file = dir.join(format!("org-policies-{name}-row-effects.json"));
-        let route_name = format!("{method} {pattern}");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(fault) = fault {
-                eprintln!("FAULT-OBSERVED {fault}: {status} {}", observation["response"]["body"]);
-                compared.err().ok_or("planted family fault survived")?;
-                eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
-    if fault.is_some() {
-        owner
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-    }
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
@@ -828,15 +952,4 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

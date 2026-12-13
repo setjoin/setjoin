@@ -1,19 +1,16 @@
-//! #287: F13 sub-router-b routes (recording, captions, presentation, annotation)
-//! recorded from frozen Go through the front door. Recording runs Go behind an
-//! empty route table against a fake LiveKit/Egress/ASR; replay unsets Go and
-//! serves the routes natively against identical fakes. Peripheral calls are part
-//! of every observation.
+//! Recording, caption, presentation and annotation routes on the mounted gateway.
 use crate::common;
+use crate::meet_checks::*;
+use setjoin_conformance::check;
+use sha2::{Digest, Sha256};
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
 use crate::peripherals;
 use common::BoxError;
 use futures_util::FutureExt;
-use hyper::{Request, Response};
-use meet_fixture::{
-    audit_rows, cleanup, events, ledger, normalize_instance, observe, snapshot, token, Ids,
-};
-use peripherals::{decode_tokens, Asr, Fake, ASR_TOKEN, KEY, SECRET};
+use hyper::Request;
+use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
+use peripherals::{Asr, Fake, ASR_TOKEN, FAKE_EGRESS, KEY, SECRET};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
@@ -23,19 +20,10 @@ macro_rules! cases {
     ($($name:ident = $route:literal, $case:literal;)*) => {$(
         #[tokio::test]
         async fn $name() -> Result<(), BoxError> {
-            run($route, $case, Mutant::None).await
+            run($route, $case).await
         }
     )*};
 }
-macro_rules! rejects {
-    ($($name:ident = $route:literal, $kind:ident;)*) => {$(
-        #[tokio::test]
-        async fn $name() -> Result<(), BoxError> {
-            reject($route, Mutant::$kind).await
-        }
-    )*};
-}
-
 cases! {
     rec_start_success = "rec_start", "success";
     rec_start_member = "rec_start", "member";
@@ -239,49 +227,6 @@ cases! {
     ann_read_flag_off = "ann_read", "flag_off";
 }
 
-// Every route's planted mutants: a changed status, a silent peripheral (the
-// routes that talk to one) and a missing tenant filter.
-rejects! {
-    rec_start_rejects_status = "rec_start", Status;
-    rec_stop_rejects_status = "rec_stop", Status;
-    cap_start_rejects_status = "cap_start", Status;
-    cap_stop_rejects_status = "cap_stop", Status;
-    prepare_rejects_status = "prepare", Status;
-    ready_rejects_status = "ready", Status;
-    start_rejects_status = "start", Status;
-    page_rejects_status = "page", Status;
-    presenter_rejects_status = "presenter", Status;
-    source_rejects_status = "source", Status;
-    degrade_rejects_status = "degrade", Status;
-    recover_rejects_status = "recover", Status;
-    pres_end_rejects_status = "pres_end", Status;
-    revoke_rejects_status = "revoke", Status;
-    checkpoint_rejects_status = "checkpoint", Status;
-    ann_commit_rejects_status = "ann_commit", Status;
-    ann_read_rejects_status = "ann_read", Status;
-    rec_start_rejects_silent = "rec_start", Silent;
-    rec_stop_rejects_silent = "rec_stop", Silent;
-    cap_start_rejects_silent = "cap_start", Silent;
-    cap_stop_rejects_silent = "cap_stop", Silent;
-    rec_start_rejects_no_tenant_filter = "rec_start", Shadow;
-    rec_stop_rejects_no_tenant_filter = "rec_stop", Shadow;
-    cap_start_rejects_no_tenant_filter = "cap_start", Shadow;
-    cap_stop_rejects_no_tenant_filter = "cap_stop", Shadow;
-    prepare_rejects_no_tenant_filter = "prepare", Shadow;
-    ready_rejects_no_tenant_filter = "ready", Shadow;
-    start_rejects_no_tenant_filter = "start", Shadow;
-    page_rejects_no_tenant_filter = "page", Shadow;
-    presenter_rejects_no_tenant_filter = "presenter", Shadow;
-    source_rejects_no_tenant_filter = "source", Shadow;
-    degrade_rejects_no_tenant_filter = "degrade", Shadow;
-    recover_rejects_no_tenant_filter = "recover", Shadow;
-    pres_end_rejects_no_tenant_filter = "pres_end", Shadow;
-    revoke_rejects_no_tenant_filter = "revoke", Shadow;
-    checkpoint_rejects_no_tenant_filter = "checkpoint", Shadow;
-    ann_commit_rejects_no_tenant_filter = "ann_commit", Shadow;
-    ann_read_rejects_no_tenant_filter = "ann_read", Shadow;
-}
-
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn route_spec(route: &str) -> (&'static str, &'static str) {
@@ -352,8 +297,6 @@ fn stage(route: &str, case: &str) -> Stage {
     }
 }
 
-/// The status frozen Go answers for each case; a recording that disagrees is
-/// a broken fixture, never a golden.
 fn expected_status(route: &str, case: &str) -> u16 {
     let ok = match route {
         "rec_start" | "prepare" => 201,
@@ -406,76 +349,6 @@ fn expected_status(route: &str, case: &str) -> u16 {
         ("ann_commit", "empty" | "oversize") => 403,
         ("checkpoint", "throttled") => 429,
         _ => ok,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mutant {
-    None,
-    /// The adapter answers a status the recording does not.
-    Status,
-    /// The adapter performs its reducer call but never talks to a peripheral.
-    Silent,
-    /// A private schema makes every actor read as host and attendee.
-    Shadow,
-}
-
-async fn reject(route: &str, mutant: Mutant) -> Result<(), BoxError> {
-    let success = match route {
-        "presenter" => "grant",
-        "ann_commit" => "snapshot",
-        "ann_read" => "none",
-        _ => "success",
-    };
-    let (case, what, kind) = match (route, mutant) {
-        (_, Mutant::Status) => (success, "/response/status", "changed-status"),
-        (_, Mutant::Silent) => (success, "/peripherals", "silent-peripheral"),
-        ("checkpoint" | "ann_read", _) => ("stranger", "/response/status", "no-tenant-filter"),
-        // A caller who is only a participant must still be refused.
-        _ => ("member", "/response/status", "no-tenant-filter"),
-    };
-    let err = run(route, case, mutant)
-        .await
-        .expect_err("a planted mutant must fail the immutable recording");
-    let text = err.to_string();
-    assert!(
-        text.contains(what) || text.contains("/response/status"),
-        "{err}"
-    );
-    let (method, canonical) = route_spec(route);
-    println!("MUTANT-REJECTED: {method} {canonical} :: {kind}");
-    Ok(())
-}
-
-struct Wrapped<K: setjoin_authz::token::KeySource + 'static>(
-    setjoin_http_adapters::meet::MeetRoute<K>,
-    bool,
-);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for Wrapped<K> {
-    fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
-        self.0.matches(r)
-    }
-    fn admits_member(
-        &self,
-        h: hyper::HeaderMap,
-        s: &'static str,
-    ) -> setjoin_http_adapters::BoxFuture<bool> {
-        self.0.admits_member(h, s)
-    }
-    fn handle(
-        &self,
-        r: Request<setjoin_http_adapters::Body>,
-        c: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<Response<setjoin_http_adapters::Body>> {
-        let reply = self.0.handle(r, c);
-        let change = self.1;
-        Box::pin(async move {
-            let mut reply = reply.await;
-            if change {
-                *reply.status_mut() = hyper::StatusCode::from_u16(599).unwrap();
-            }
-            reply
-        })
     }
 }
 
@@ -618,12 +491,18 @@ async fn seed(
         .await?;
         out.version = number(
             c,
-            &format!("INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, author_user_id) VALUES ({},{space},repeat('ab',32),1,{}) RETURNING id", out.node, a.user),
+            &format!(
+                "INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, author_user_id) VALUES ({},{space},repeat('ab',32),1,{}) RETURNING id",
+                out.node, a.user
+            ),
         )
         .await?;
         out.other_version = number(
             c,
-            &format!("INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, author_user_id) VALUES ({},{space},repeat('cd',32),1,{}) RETURNING id", out.node, a.user),
+            &format!(
+                "INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, author_user_id) VALUES ({},{space},repeat('cd',32),1,{}) RETURNING id",
+                out.node, a.user
+            ),
         )
         .await?;
         c.execute(
@@ -652,7 +531,10 @@ async fn seed(
         .await?;
         out.member_version = number(
             c,
-            &format!("INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, author_user_id) VALUES ({},{mspace},repeat('12',32),1,{}) RETURNING id", out.member_node, b.user),
+            &format!(
+                "INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, author_user_id) VALUES ({},{mspace},repeat('12',32),1,{}) RETURNING id",
+                out.member_node, b.user
+            ),
         )
         .await?;
         let st = stage(route, case);
@@ -958,8 +840,14 @@ async fn snapshot_b(
     for (name, sql) in [
         ("meeting_recordings", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_recordings t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
         ("meeting_presentations", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_presentations t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
-        ("meeting_presentation_events", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY presentation_id,checkpoint_seq),'[]')::text FROM meeting_presentation_events t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
-        ("meeting_presentation_annotations", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY presentation_id,checkpoint_seq),'[]')::text FROM meeting_presentation_annotations t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
+        (
+            "meeting_presentation_events",
+            "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY presentation_id,checkpoint_seq),'[]')::text FROM meeting_presentation_events t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))",
+        ),
+        (
+            "meeting_presentation_annotations",
+            "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY presentation_id,checkpoint_seq),'[]')::text FROM meeting_presentation_annotations t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))",
+        ),
     ] {
         let raw: String = c.query_one(sql, &[&users]).await?.get(0);
         out[name] = serde_json::from_str(&raw)?;
@@ -1004,12 +892,8 @@ async fn clean(
     cleanup(c, &[a, b]).await
 }
 
-async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
+async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let recording_env = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    if (mutant != Mutant::None || case.starts_with("commit_")) && recording_env {
-        return Err("cannot record a planted mutant or COMMIT-loss case".into());
-    }
     let Some(db) = Db::for_case("meet3") else {
         return Ok(());
     };
@@ -1032,12 +916,11 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             .map(|r| r.get(0));
         saved.push((key, v));
     }
-    let mut mutant_schema = None;
     let mut commit_wire = None;
     let fake = Fake::start().await;
     let asr = Asr::start().await;
     let result = std::panic::AssertUnwindSafe(async {
-        let (method, canonical) = route_spec(route);
+        let (method, _) = route_spec(route);
         let gate = match route {
             "rec_start" | "rec_stop" => "feature.meet_recording",
             "cap_start" | "cap_stop" => "feature.meet_captions",
@@ -1063,53 +946,13 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         }
         let seeded = seed(&c, &a, &b, route, case).await?;
         let mut worker_app = db.app.clone();
-        if mutant == Mutant::Shadow {
-            let schema = format!("gofree_meet3_mutant_{}", a.user);
-            ledger(&format!("Plan private no-tenant-filter SQL mutant schema {schema}, assigned DB only"))?;
-            c.batch_execute(&format!(
-                "CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO setjoin_app; \
-                 CREATE FUNCTION {schema}.meeting_member_role(bigint,bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'host'::text $$; \
-                 CREATE FUNCTION {schema}.meeting_attendee_role(bigint,bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'host'::text $$; \
-                 CREATE FUNCTION {schema}._meeting_presentation_participant_of(bigint,bigint) RETURNS bigint LANGUAGE sql AS \
-                   $$ SELECT presenter_participant_id FROM public.meeting_presentations WHERE meeting_id=$1 ORDER BY id DESC LIMIT 1 $$;"
-            ))
-            .await?;
-            if matches!(route, "rec_start" | "prepare") {
-                // A plain member cannot lock the meeting row (row-level security),
-                // so the mutant also removes that filter with an unfiltered view.
-                c.batch_execute(&format!(
-                    "CREATE VIEW {schema}.meetings AS SELECT * FROM public.meetings; \
-                     GRANT SELECT, UPDATE ON {schema}.meetings TO setjoin_app;"
-                ))
-                .await?;
-            }
-            if matches!(route, "checkpoint" | "ann_read") {
-                // Row-level security stops a stranger's read at the table, so the
-                // mutant also removes that filter: views owned by the connecting
-                // superuser read the tables unfiltered.
-                c.batch_execute(&format!(
-                    "CREATE VIEW {schema}.meeting_presentations AS SELECT * FROM public.meeting_presentations; \
-                     CREATE VIEW {schema}.meeting_presentation_events AS SELECT * FROM public.meeting_presentation_events; \
-                     CREATE VIEW {schema}.meeting_presentation_annotations AS SELECT * FROM public.meeting_presentation_annotations; \
-                     GRANT SELECT ON {schema}.meeting_presentations, {schema}.meeting_presentation_events, {schema}.meeting_presentation_annotations TO setjoin_app;"
-                ))
-                .await?;
-            }
-            let app = db.app.as_deref().unwrap_or(&db.dsn);
-            worker_app = Some(format!(
-                "{app}{}options=-csearch_path%3D{schema}%2Cpublic",
-                if app.contains('?') { "&" } else { "?" }
-            ));
-            mutant_schema = Some(schema);
-        }
         if let Some(cut) = match case {
             "commit_before" => Some(common::commit::CommitCut::BeforeCommit),
             "commit_after" => Some(common::commit::CommitCut::AfterCommit),
             _ => None,
         } {
-            ledger("Plan gofree-meet3 COMMIT-loss proxy on the assigned application DB")?;
-            let (dsn, task) =
-                common::commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
+            ledger("Plan meet3 COMMIT-loss proxy on the assigned application DB")?;
+            let (dsn, task) = common::commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
             worker_app = Some(dsn);
             commit_wire = Some(task);
         }
@@ -1117,29 +960,6 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         let asr_on = case != "no_asr";
         let livekit_url = format!("ws://{}", fake.addr);
         let asr_url = format!("http://{}", asr.addr);
-        let mut go_env: Vec<(&str, String)> = vec![
-            ("LIVEKIT_API_KEY", KEY.into()),
-            ("LIVEKIT_API_SECRET", SECRET.into()),
-            ("LIVEKIT_URL", livekit_url.clone()),
-            ("MEET_EGRESS_ENABLED", egress.to_string()),
-            ("S3_ENDPOINT", "http://127.0.0.1:9".into()),
-        ];
-        if asr_on {
-            go_env.push(("ASR_URL", asr_url.clone()));
-            go_env.push(("ASR_TOKEN", ASR_TOKEN.into()));
-        }
-        let unused = common::fake_upstream(|_| async { Response::new(common::full("unused")) }).await;
-        let oracle_db = Db {
-            dsn: db.dsn.clone(),
-            direct: db.direct.clone(),
-            app: db.app.clone(),
-            worker: db.worker.clone(),
-        };
-        let oracle = common::go_oracle::start_named_with_env(&oracle_db, unused, "gofree-meet3", &go_env).await?;
-        let recording = oracle.is_some();
-        // Ignore the oracle's own startup probes.
-        let _ = fake.drain();
-        let _ = asr.drain();
         match (route, case) {
             ("rec_start", "busy") => fake.fail_with("StartRoomCompositeEgress", 429, "resource_exhausted"),
             ("rec_start", "egress_fail") => fake.fail_with("StartRoomCompositeEgress", 500, "internal"),
@@ -1151,10 +971,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             "asr_fail" => 500,
             _ => 200,
         });
-        let audit_start: i64 = c
-            .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
-            .await?
-            .get(0);
+        let audit_start: i64 = c.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
         let mut listeners = Vec::new();
         for channel in [
             format!("meet:{}", a.user),
@@ -1165,15 +982,11 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             listeners.push((channel.clone(), db.listen(&channel).await?));
         }
         let mut baseline = snapshot_b(&c, &a, &b).await?;
-        let silent = mutant == Mutant::Silent;
-        let sfu_url = if silent { "ws://127.0.0.1:1".to_owned() } else { livekit_url };
-        let asr_target = if silent { "http://127.0.0.1:1".to_owned() } else { asr_url };
-        let mut livekit = setjoin_http_adapters::meet_livekit::LiveKit::new(KEY, SECRET, &sfu_url, egress, asr_on)
-            .with_s3(setjoin_http_adapters::meet_livekit::EgressS3::from_values(
-                "http://127.0.0.1:9", false, "test-access", "test-secret", "mailblobs",
-            ));
+        let mut livekit = setjoin_http_adapters::meet_livekit::LiveKit::new(KEY, SECRET, &livekit_url, egress, asr_on).with_s3(
+            setjoin_http_adapters::meet_livekit::EgressS3::from_values("http://127.0.0.1:9", false, "test-access", "test-secret", "mailblobs"),
+        );
         if asr_on {
-            livekit = livekit.with_asr(&asr_target, ASR_TOKEN);
+            livekit = livekit.with_asr(&asr_url, ASR_TOKEN);
         }
         let adapter = setjoin_http_adapters::meet::MeetRoute::new(
             patient(worker_app.as_deref().unwrap_or(&db.dsn))?,
@@ -1183,11 +996,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         )
         // Three back-to-back checkpoints must exhaust the burst however slowly the host runs.
         .with_pinned_checkpoint_throttle();
-        let routes = if recording {
-            RouteTable::default()
-        } else {
-            RouteTable::default().with(Wrapped(adapter, mutant == Mutant::Status))
-        };
+        let routes = RouteTable::default().with(adapter);
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
@@ -1200,7 +1009,6 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
         let plan = build(route, case, &seeded);
-        let ids = Ids::load(&c, &a, &b).await?;
         let send = |plan: &Plan| {
             let user = if plan.actor_b { b.user } else { a.user };
             let request = Request::builder()
@@ -1209,182 +1017,80 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
                 .header("host", "mail.test")
                 .header("origin", "http://mail.test")
                 .header("content-type", "application/json")
-                .header("x-request-id", "meet3-oracle")
-                .header("authorization", format!("Bearer {}", token(user, "meet3-oracle")));
+                .header("x-request-id", "meet3-native")
+                .header("authorization", format!("Bearer {}", token(user, "meet3-native")));
             let body = plan.body.clone();
             async move { common::send(addr, request.body(common::full(body)).unwrap()).await }
         };
-        let first = if plan.times > 1 {
-            let mut first = observe(send(&plan).await).await?;
-            decode_tokens(&mut first["response"]["body"]);
-            first["effects"] = snapshot_b(&c, &a, &b).await?;
-            first["audit"] = audit_rows(&c, audit_start, &a, &b).await?;
-            first["notify"] = events(&mut listeners, &c).await?;
-            first["peripherals"] = json!(fake.drain());
-            first["asr"] = json!(asr.drain());
-            for _ in 2..plan.times {
-                let _ = observe(send(&plan).await).await?;
+        let path = api_path(&plan.path)?;
+        let mut cursor = audit_start;
+        for turn in 0..plan.times {
+            let attempt = if turn + 1 < plan.times { "success" } else { case };
+            let status = expected_status(route, attempt);
+            let lang = if status < 400 || status == 502 || matches!(case, "disabled" | "drive_off") {
+                None
+            } else {
+                Some("en")
+            };
+            let start = clock(&c).await?;
+            let reply = reply(send(&plan).await, status, "meet3-native", lang, case.starts_with("commit_")).await?;
+            let window = Window {
+                start,
+                end: clock(&c).await?,
+            };
+            if case.starts_with("commit_") {
+                let cut = tokio::time::timeout(std::time::Duration::from_secs(5), commit_wire.take().ok_or("COMMIT proxy")?).await???;
+                let changed = case == "commit_after";
+                assert_eq!(cut == common::commit::CommitCut::AfterCommit, changed);
+                let command = match route {
+                    "rec_start" => "meeting_recording_start",
+                    "rec_stop" => "meeting_recording_stop",
+                    "cap_start" | "cap_stop" => "meeting_captions_set",
+                    "prepare" => "meeting_presentation_prepare",
+                    _ => unreachable!(),
+                };
+                receipt(&c, &reply, command, changed).await?;
+                ledger("Reaped meet3 COMMIT-loss proxy")?;
             }
-            Some(first)
-        } else {
-            None
-        };
-        let mut observed = observe(send(&plan).await).await?;
-        decode_tokens(&mut observed["response"]["body"]);
-        let status = observed["response"]["status"].as_u64().unwrap() as u16;
-        if !recording && mutant == Mutant::None {
-            let metrics = common::send(
-                addr,
-                Request::builder().uri("/_gateway/metrics").body(common::full(""))?,
-            )
-            .await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !case.starts_with("commit_")
-                && (!setjoin_conformance::active_metrics(&metrics))
-            {
-                return Err(format!("invalid host metrics {metrics}").into());
+            let after = snapshot_b(&c, &a, &b).await?;
+            let pushes = events(&mut listeners, &c).await?;
+            let audit = audit_rows(&c, cursor, &a, &b).await?;
+            let action = Action {
+                route,
+                case: attempt,
+                status,
+                path,
+                window,
+                seed: &seeded,
+                host: a.user,
+                member: b.user,
+                actor: if plan.actor_b { b.user } else { a.user },
+            };
+            let mut expect = Expect {
+                state: baseline.clone(),
+                pushes: vec![],
+                calls: vec![],
+                asr: vec![],
+                body: Value::Null,
+            };
+            if status < 300 || status == 502 || matches!(attempt, "busy" | "commit_after") {
+                action.apply(&mut expect, &after, &reply.body)?;
             }
+            if status >= 400 {
+                expect.body = action.error();
+            }
+            check::same("meeting response", &expect.body, &reply.body)?;
+            check::same("meeting state", &expect.state, &after)?;
+            check::same("meeting audit", &json!([]), &audit)?;
+            check::same("meeting notifications", &json!(expect.pushes), &pushes)?;
+            check::same("egress calls", &json!(expect.calls), &json!(fake.drain()))?;
+            check::same("caption calls", &json!(expect.asr), &json!(asr.drain()))?;
+            baseline = after;
+            cursor = audit_cursor(&c).await?;
         }
+        active(addr).await?;
         server.abort();
         let _ = server.await;
-        if mutant == Mutant::None {
-            let want = expected_status(route, case);
-            if status != want {
-                return Err(format!("HTTP status expected {want}, got {status}: {observed}").into());
-            }
-        }
-        let ids = ids.with_new(&c, &a, &b).await?;
-        let mut effects = snapshot_b(&c, &a, &b).await?;
-        let mut audit = audit_rows(&c, audit_start, &a, &b).await?;
-        let mut notify = events(&mut listeners, &c).await?;
-        let mut peripherals = json!(fake.drain());
-        let mut asr_calls = json!(asr.drain());
-        let actual_path = plan.path.split('?').next().unwrap().strip_prefix("/api").unwrap().to_owned();
-        let canonical_path = canonical.to_owned();
-        for v in [
-            &mut observed["response"]["body"],
-            &mut effects,
-            &mut audit,
-            &mut notify,
-            &mut peripherals,
-            &mut asr_calls,
-        ] {
-            normalize_instance(v, &actual_path, &canonical_path);
-            ids.normalize(v, "", "");
-        }
-        let mut first = first;
-        if let Some(first) = first.as_mut() {
-            normalize_instance(&mut first["response"]["body"], &actual_path, &canonical_path);
-            ids.normalize(&mut first["response"]["body"], "", "");
-            for key in ["effects", "audit", "notify", "peripherals", "asr"] {
-                ids.normalize(&mut first[key], "", "");
-            }
-        }
-        baseline = {
-            let mut v = baseline;
-            ids.normalize(&mut v, "", "");
-            v
-        };
-        let mut observation = json!({
-            "request": {"method": method, "path": canonical},
-            "response": observed["response"],
-            "effects": effects, "audit": audit, "notify": notify,
-            "peripherals": peripherals, "asr": asr_calls,
-        });
-        if let Some(first) = first {
-            observation["first"] = first;
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../tests/conformance/meet/goldens/{route}-{case}.json"
-        ));
-        let rows = |o: &Value| json!([o["effects"], o["audit"], o["notify"]]);
-        let label = format!("{method} {canonical}");
-        if case.starts_with("commit_") {
-            let committed = case == "commit_after";
-            let cut = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                commit_wire.take().ok_or("COMMIT proxy")?,
-            )
-            .await???;
-            if (cut == common::commit::CommitCut::AfterCommit) != committed {
-                return Err("wrong wire cut".into());
-            }
-            let operation = observation["response"]["headers"]["x-operation-id"]
-                .as_str()
-                .ok_or("Unknown lost operation ID")?;
-            if operation.len() != 32 || !operation.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid operation ID".into());
-            }
-            let command = match route {
-                "rec_start" => "meeting_recording_start",
-                "rec_stop" => "meeting_recording_stop",
-                "cap_start" | "cap_stop" => "meeting_captions_set",
-                _ => "meeting_presentation_prepare",
-            };
-            let receipt: bool = c
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=$1::text::uuid AND family='F13' AND command=$2)",
-                    &[&operation, &command],
-                )
-                .await?
-                .get(0);
-            if receipt != committed {
-                return Err("receipt did not resolve the actual commit".into());
-            }
-            // Peripherals only follow a committed answer: an unknown outcome
-            // never reaches them.
-            if observation["peripherals"] != json!([]) || observation["asr"] != json!([]) {
-                return Err("an unknown outcome reached a peripheral".into());
-            }
-            if committed && route == "rec_start" {
-                // Only the reducer ran: the bind and the egress call never did.
-                if observation["effects"]["meeting_recordings"][0]["state"] != "requested" {
-                    return Err("a committed start must leave a requested recording".into());
-                }
-            } else if committed && route == "cap_start" {
-                if observation["effects"]["meetings"][0]["settings"]["captionsOn"] != json!(true) {
-                    return Err("a committed start must leave captions on".into());
-                }
-            } else if committed {
-                let success: Value = serde_json::from_slice(&std::fs::read(path.with_file_name(format!("{route}-success.json")))?)?;
-                for key in ["effects", "audit", "notify"] {
-                    setjoin_conformance::golden::compare(&success["observation"][key], &observation[key])?;
-                }
-            } else {
-                setjoin_conformance::golden::compare(&baseline, &observation["effects"])?;
-                if observation["audit"] != json!([]) || observation["notify"] != json!([]) {
-                    return Err("aborted commit left effects".into());
-                }
-            }
-            ledger("Reaped gofree-meet3 COMMIT-loss proxy; HTTP Unknown resolved from receipt without replay")?;
-            return Ok(());
-        }
-        if recording {
-            let want = expected_status(route, case);
-            if status != want {
-                return Err(format!("unexpected Go status {status}, expected {want}: {observation:#}").into());
-            }
-            setjoin_conformance::golden::record(
-                &path.with_file_name(format!("{route}-{case}-row-effects.json")),
-                &json!({"format":1,"route":label,"case":format!("{route}-{case}-row-effects"),
-                    "go_source":std::env::var("GOFREE_GO_SOURCE")?,"effects":rows(&observation)}),
-            )?;
-            setjoin_conformance::golden::record(
-                &path,
-                &json!({"format":1,"route":label,"case":format!("{route}-{case}"),
-                    "go_source":std::env::var("GOFREE_GO_SOURCE")?,
-                    "normalization":["fixture identities","generated ids, slugs, room names, secrets and timestamps; minted tokens replaced by verified claims; chat and core audit chains verified"],
-                    "observation":observation}),
-            )?;
-        } else {
-            let expected = common::golden_doc(&path, "observation", &observation);
-            setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
-            let row_path = path.with_file_name(format!("{route}-{case}-row-effects.json"));
-            let actual_rows = rows(&observation);
-            let recorded = common::golden_doc(&row_path, "effects", &actual_rows);
-            setjoin_conformance::golden::compare(&recorded["effects"], &actual_rows)?;
-            println!("GOLDEN-REPLAY: {label} :: {route}-{case}");
-        }
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -1392,12 +1098,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
     if let Some(task) = commit_wire {
         task.abort();
         let _ = task.await;
-        ledger("Reaped failed gofree-meet3 COMMIT proxy")?;
-    }
-    if let Some(schema) = mutant_schema {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        ledger(&format!("Removed private SQL mutant schema {schema}"))?;
+        ledger("Reaped failed meet3 COMMIT proxy")?;
     }
     clean(&c, &a, &b).await?;
     for (key, value) in saved {
@@ -1419,4 +1120,398 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         Ok(r) => r,
         Err(p) => std::panic::resume_unwind(p),
     }
+}
+
+struct Action<'a> {
+    route: &'a str,
+    case: &'a str,
+    status: u16,
+    path: &'a str,
+    window: Window,
+    seed: &'a Seed,
+    host: i64,
+    member: i64,
+    actor: i64,
+}
+struct Expect {
+    state: Value,
+    pushes: Vec<Value>,
+    calls: Vec<Value>,
+    asr: Vec<Value>,
+    body: Value,
+}
+
+impl Action<'_> {
+    fn error(&self) -> Value {
+        let path = self.path;
+        let plain = |detail| check::problem(self.status, "", detail);
+        let invalid = |detail| check::problem(400, path, detail);
+        let problem = |detail, slug, code| custom_problem(self.status, path, detail, slug, code);
+        let code = match (self.route, self.case) {
+            (_, "commit_before" | "commit_after") => return unknown(path),
+            (_, "disabled" | "drive_off") => return plain("not found"),
+            (_, "invalid_id") => return invalid("invalid meeting id"),
+            (_, "invalid_pid") => return invalid("invalid presentation id"),
+            (_, "bad_json" | "bad_type") => return invalid("invalid JSON"),
+            (_, "no_egress") => return unavailable(path, "recording is not configured (egress runtime missing)"),
+            (_, "no_asr") => return unavailable(path, "captions is not configured (ASR runtime missing)"),
+            ("rec_start", "busy") => return problem("recording capacity is in use; try again shortly", "egress-busy", "egressBusy"),
+            ("cap_start", "busy") => return problem("caption capacity is in use; try again shortly", "captions-busy", "captionsBusy"),
+            ("rec_start", "egress_fail") => return plain("could not start the recording"),
+            ("rec_stop", "egress_fail") => return plain("stopping, but the egress stop call failed; will be retried"),
+            ("cap_start", "asr_fail") => return plain("could not start captions"),
+            ("cap_stop", "asr_fail") => return plain("stopping, but the captions stop call failed; will be retried"),
+            ("checkpoint", "throttled") => {
+                return problem(
+                    "checkpoint refresh throttled; retry after the Retry-After window",
+                    "checkpoint-refresh-throttled",
+                    "checkpointRefreshThrottled",
+                )
+            }
+            ("ann_commit", "empty" | "oversize") => {
+                return problem(
+                    "annotation snapshot is not an admissible committed shape (empty, or over the stored-object bound)",
+                    "annotation-not-admitted",
+                    "annotation-not-admitted",
+                )
+            }
+            ("ann_commit", "both" | "neither") => return invalid("exactly one of clear or snapshot is required"),
+            ("ann_commit", "missing_field") => return invalid("presenterGeneration and checkpointSeq are required"),
+            ("page", "missing_field") => return invalid("presenterGeneration, checkpointSeq and pageIndex are required"),
+            ("prepare" | "rec_start", "member" | "stranger" | "missing") => "BZ185",
+            ("rec_stop" | "cap_start" | "cap_stop", "member" | "stranger" | "missing") | ("ready" | "revoke", "member") => "BZ186",
+            ("rec_start", "guest") => "BZ199",
+            ("rec_start" | "rec_stop", "repeat" | "none" | "not_live") => "BZ200",
+            ("prepare", "ended") => "BZ190",
+            (_, "stranger" | "missing_pres" | "gone" | "no_rights") => "BZ272",
+            (_, "member" | "bad_target") => "BZ273",
+            (_, "stale" | "stale_gen" | "stale_seq" | "stale_presenter") | ("page" | "source" | "ann_commit", "repeat") => "BZ274",
+            (_, "not_live" | "repeat" | "duplicate" | "wrong_state" | "already_ended" | "degraded") => "BZ275",
+            (_, "out_of_range" | "huge" | "bad_digest" | "same_version") => "BZ276",
+            _ => unreachable!("unaccounted meeting failure {} {}", self.route, self.case),
+        };
+        meet_error(path, code)
+    }
+
+    fn apply(&self, exp: &mut Expect, after: &Value, body: &Value) -> Result<(), BoxError> {
+        match self.route {
+            "rec_start" | "rec_stop" => self.recording(exp, after),
+            "cap_start" | "cap_stop" => self.captions(exp, after),
+            "checkpoint" | "ann_read" => self.read(exp),
+            "prepare" => self.prepare(exp, after),
+            _ => self.transition(exp, after, body),
+        }
+    }
+
+    fn recording(&self, exp: &mut Expect, after: &Value) -> Result<(), BoxError> {
+        let meeting = self.seed.own;
+        let push = |id: i64, state: &str| {
+            notice(
+                self.host,
+                meeting,
+                "recording_state",
+                json!({"recordingId":id,"state":state}),
+            )
+        };
+        if self.route == "rec_stop" {
+            let rec = &mut exp.state["meeting_recordings"][0];
+            exp.pushes.push(push(fresh_id(rec)?, "stopping"));
+            rec["state"] = json!("stopping");
+            if self.case != "commit_after" {
+                exp.calls.push(stop_egress("EG_meet3_seed"));
+            }
+            return Ok(());
+        }
+        let rec = one_added(&exp.state, after, "meeting_recordings")?;
+        let id = fresh_id(rec)?;
+        let start = self.window.time(rec, "started_at")?;
+        let mut r = json!({"id":id,"meeting_id":meeting,"egress_id":null,"state":"requested","started_by":self.host,"started_at":start,"stopped_at":null,"staging_key":null,"size_bytes":null,"duration_ms":null,"file_node_id":null,"version_id":null,"ingest_attempts":0,"error":null});
+        exp.pushes.push(push(id, "requested"));
+        if self.case != "commit_after" {
+            let room = row(&exp.state["meetings"], "id", meeting)?["room_name"]
+                .as_str()
+                .ok_or("room")?;
+            let key = format!("meet-egress/{id}-{room}.mp4");
+            exp.calls.push(
+                json!({"service":"livekit.Egress","method":"StartRoomCompositeEgress","grant":{"roomRecord":true},"body":{"roomName":room,"layout":"grid","fileOutputs":[{"fileType":"MP4","filepath":key,"s3":{"endpoint":"http://127.0.0.1:9","bucket":"mailblobs","accessKey":"test-access","secret":"test-secret","region":"us-east-1","forcePathStyle":true}}]}}),
+            );
+            if self.status == 201 {
+                r["state"] = json!("active");
+                r["egress_id"] = json!(FAKE_EGRESS);
+                r["staging_key"] = json!(key);
+                exp.pushes.push(push(id, "active"));
+                exp.body = json!({"recordingId":id});
+            } else {
+                let error = if self.case == "busy" {
+                    "egress_busy"
+                } else {
+                    "egress start failed"
+                };
+                r["state"] = json!("failed");
+                r["stopped_at"] = timestamp(
+                    rec,
+                    "stopped_at",
+                    start.as_str().unwrap().parse()?,
+                    self.window.end,
+                )?;
+                r["error"] = json!(error);
+                exp.pushes.push(notice(
+                    self.host,
+                    meeting,
+                    "recording_state",
+                    json!({"recordingId":id,"state":"failed","error":error}),
+                ));
+            }
+        }
+        append(&mut exp.state, "meeting_recordings", r)
+    }
+
+    fn captions(&self, exp: &mut Expect, after: &Value) -> Result<(), BoxError> {
+        let meeting = self.seed.own;
+        let m = expected_row(&mut exp.state, "meetings", meeting)?;
+        let start = self.route == "cap_start";
+        let changed = m["settings"]["captionsOn"].as_bool().unwrap_or(false) != start;
+        let bot = format!("cc:{meeting}");
+        let push = |on: bool| {
+            notice(
+                self.host,
+                meeting,
+                "captions_state",
+                json!({"on":on,"botIdentity":bot}),
+            )
+        };
+        if changed {
+            m["settings"]["captionsOn"] = json!(start);
+            if start {
+                m["settings"]["captionsSince"] = self.window.time(
+                    &row(&after["meetings"], "id", meeting)?["settings"],
+                    "captionsSince",
+                )?;
+            }
+            exp.pushes.push(push(start));
+        }
+        if (start && !changed) || matches!(self.case, "commit_after" | "no_asr") {
+            return Ok(());
+        }
+        let room = &m["room_name"];
+        let mut body = json!({"room":room});
+        if start {
+            body["token"] = json!({"header":{"alg":"HS256","typ":"JWT"},"claims":{"iss":KEY,"sub":bot,"identity":bot,"name":"Captions","video":{"room":room,"roomJoin":true,"canPublish":false,"canSubscribe":true,"canPublishData":true,"canUpdateOwnMetadata":false},"ttl":14400,"iat_equals_nbf":true}});
+        }
+        exp.asr
+            .push(json!({"method":"POST","path":if start{"/start"}else{"/stop"},"authorization":"Bearer <asr-token>","body":body}));
+        if start && self.status >= 400 {
+            m["settings"]["captionsOn"] = json!(false);
+            exp.pushes.push(push(false));
+        }
+        Ok(())
+    }
+
+    fn read(&self, exp: &mut Expect) -> Result<(), BoxError> {
+        let id = self.seed.pres;
+        if self.route == "ann_read" {
+            let snapshot = exp.state["meeting_presentation_annotations"].as_array().unwrap().last().map(|a| {
+                json!({
+                    "snapshotRef":a["snapshot_path"],"sha256":a["content_sha256"],"byteSize":a["byte_size"],
+                    "checkpointSeq":a["checkpoint_seq"],"presenterGeneration":a["presenter_generation"],"content":a["content"],"createdAt":a["created_at"]
+                })
+            });
+            exp.body = json!({"presentationId":id,"snapshot":snapshot});
+            return Ok(());
+        }
+        let p = row(&exp.state["meeting_presentations"], "id", id)?;
+        let actor = row(&exp.state["meeting_participants"], "user_id", self.actor)?;
+        let history: Vec<_> = exp.state["meeting_presentation_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                json!({
+                    "checkpointSeq":e["checkpoint_seq"],"presenterGeneration":e["presenter_generation"],"kind":e["kind"],"payload":e["payload"],"createdAt":e["created_at"]
+                })
+            })
+            .collect();
+        exp.body = fact(p);
+        exp.body.as_object_mut().unwrap().extend(
+            json!({
+                "meetingId":self.seed.own,"presenterParticipantId":p["presenter_participant_id"],"manifestDigest":p["manifest_digest"],"driveNodeId":p["drive_node_id"],
+                "driveVersionId":p["drive_version_id"],"sourceSha256":p["source_sha256"],"annotationSnapshotRef":p["annotation_snapshot_ref"],"startedAt":p["started_at"],
+                "endedAt":p["ended_at"],"myParticipantId":actor["id"],"amPresenter":actor["id"]==p["presenter_participant_id"],"events":history
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        Ok(())
+    }
+
+    fn prepare(&self, exp: &mut Expect, after: &Value) -> Result<(), BoxError> {
+        let p = one_added(&exp.state, after, "meeting_presentations")?;
+        let id = fresh_id(p)?;
+        let at = self.window.time(p, "created_at")?;
+        let presenter = fresh_id(row(
+            &exp.state["meeting_participants"],
+            "user_id",
+            self.host,
+        )?)?;
+        let state = json!({"id":id,"meeting_id":self.seed.own,"drive_node_id":self.seed.node,"drive_version_id":self.seed.version,
+            "source_sha256":"ab".repeat(32),"manifest_digest":DIGEST,"manifest_generation":1,"status":"PREPARING","presenter_participant_id":presenter,
+            "presenter_generation":1,"page_index":0,"checkpoint_seq":0,"annotation_snapshot_ref":null,"recording_capture_mode":null,"initiated_by":self.host,
+            "last_actor_user_id":self.host,"started_at":null,"ended_at":null,"created_at":at,"updated_at":at,"reducer_state_version":1});
+        let mut push = fact(&state);
+        push["driveNodeId"] = json!(self.seed.node);
+        push["driveVersionId"] = json!(self.seed.version);
+        for uid in [self.host, self.member] {
+            exp.pushes.push(notice(
+                uid,
+                self.seed.own,
+                "presentation_state",
+                push.clone(),
+            ));
+        }
+        append(&mut exp.state, "meeting_presentations", state)?;
+        exp.body = json!({"checkpointSeq":0,"presentationId":id,"status":"PREPARING"});
+        Ok(())
+    }
+
+    fn transition(&self, exp: &mut Expect, after: &Value, body: &Value) -> Result<(), BoxError> {
+        let meeting = self.seed.own;
+        let id = self.seed.pres;
+        let actor = fresh_id(row(
+            &exp.state["meeting_participants"],
+            "user_id",
+            self.actor,
+        )?)?;
+        let event = one_added(&exp.state, after, "meeting_presentation_events")?;
+        let at = self.window.time(event, "created_at")?;
+        let mut p = row(&exp.state["meeting_presentations"], "id", id)?.clone();
+        let seq = p["checkpoint_seq"].as_i64().unwrap() + 1;
+        p["checkpoint_seq"] = json!(seq);
+        p["updated_at"] = at.clone();
+        p["last_actor_user_id"] = json!(self.actor);
+        let mut frame_payload = None;
+        let (kind, payload) = match self.route {
+            "ready" => {
+                p["status"] = json!("READY");
+                ("ready", json!({"manifestDigest":DIGEST}))
+            }
+            "start" => {
+                p["status"] = json!("ACTIVE");
+                p["started_at"] = at.clone();
+                ("start", json!({"pageIndex":0}))
+            }
+            "page" => {
+                p["page_index"] = json!(3);
+                frame_payload = Some(json!({"pageIndex":3}));
+                ("page.changed", json!({"pageIndex":3}))
+            }
+            "presenter" => {
+                p["presenter_participant_id"] = json!(self.seed.member_participant);
+                p["presenter_generation"] = json!(p["presenter_generation"].as_i64().unwrap() + 1);
+                (
+                    if self.case == "takeover" {
+                        "presenter.takeover"
+                    } else {
+                        "presenter.granted"
+                    },
+                    json!({"targetParticipantId":self.seed.member_participant,"targetRole":"member"}),
+                )
+            }
+            "source" => {
+                p["drive_version_id"] = json!(self.seed.other_version);
+                p["source_sha256"] = json!("cd".repeat(32));
+                p["manifest_generation"] = json!(2);
+                p["page_index"] = json!(0);
+                frame_payload = Some(json!({"manifestGeneration":2,"pageIndex":0}));
+                (
+                    "source.switched",
+                    json!({"driveNodeId":self.seed.node,"driveVersionId":self.seed.other_version,"manifestDigest":DIGEST,"manifestGeneration":2}),
+                )
+            }
+            "degrade" => {
+                p["status"] = json!("DEGRADED");
+                (
+                    "fallback.changed",
+                    json!({"degraded":true,"reason":if self.case=="no_reason"{"renderer lost"}else{"renderer lost <b>"}}),
+                )
+            }
+            "recover" => {
+                p["status"] = json!("ACTIVE");
+                ("fallback.changed", json!({"degraded":false}))
+            }
+            "pres_end" => {
+                p["status"] = json!(if self.case == "cancel" {
+                    "CANCELLED"
+                } else {
+                    "ENDED"
+                });
+                p["ended_at"] = at.clone();
+                ("end", json!({"status":p["status"]}))
+            }
+            "revoke" => {
+                p["status"] = json!("REVOKED");
+                p["ended_at"] = at.clone();
+                (
+                    "end",
+                    json!({"status":"REVOKED","reason":if self.case=="no_reason"{"presentationAccessRevoked"}else{"policy"}}),
+                )
+            }
+            "ann_commit" if self.case == "clear" => {
+                p["annotation_snapshot_ref"] = Value::Null;
+                ("annotation.cleared", Value::Null)
+            }
+            "ann_commit" => {
+                let text = if self.case == "unicode" {
+                    r#"{"label":"中文 😀"}"#
+                } else {
+                    r#"{"strokes":[1,2,3]}"#
+                };
+                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                let path = format!("annotations/p{id}-s{seq}.json");
+                p["annotation_snapshot_ref"] = json!(path);
+                let aid = fresh_id(one_added(
+                    &exp.state,
+                    after,
+                    "meeting_presentation_annotations",
+                )?)?;
+                append(
+                    &mut exp.state,
+                    "meeting_presentation_annotations",
+                    json!({"id":aid,"presentation_id":id,"meeting_id":meeting,"checkpoint_seq":seq,"presenter_generation":p["presenter_generation"],
+                    "actor_user_id":self.actor,"actor_participant_id":actor,"snapshot_path":path,"content":text,"content_sha256":digest,"byte_size":text.len(),"created_at":at}),
+                )?;
+                let annotation = json!({"snapshotRef":path,"sha256":digest,"byteSize":text.len()});
+                frame_payload = Some(annotation.clone());
+                ("annotation.committed", annotation)
+            }
+            _ => unreachable!("unknown presentation verb"),
+        };
+        let state = fact(&p);
+        for uid in [self.host, self.member] {
+            exp.pushes
+                .push(notice(uid, meeting, "presentation_state", state.clone()));
+        }
+        append(
+            &mut exp.state,
+            "meeting_presentation_events",
+            json!({"id":fresh_id(event)?,"presentation_id":id,"meeting_id":meeting,"checkpoint_seq":seq,
+            "presenter_generation":p["presenter_generation"],"kind":kind,"actor_user_id":self.actor,"actor_participant_id":actor,"payload":payload,"created_at":at}),
+        )?;
+        let sent = self.window.second(&body["frame"], "sentAt")?;
+        let mut frame = json!({"t":"presentation","v":1,"presentationId":id.to_string(),"checkpointSeq":seq,"presenterGeneration":p["presenter_generation"],"kind":kind,"sentAt":sent});
+        if let Some(value) = frame_payload {
+            frame["payload"] = value;
+        }
+        *expected_row(&mut exp.state, "meeting_presentations", id)? = p;
+        exp.body = state;
+        exp.body["frame"] = frame;
+        if kind == "annotation.committed" {
+            exp.body["annotation"] = payload;
+        }
+        Ok(())
+    }
+}
+
+fn fact(p: &Value) -> Value {
+    json!({"presentationId":p["id"],"status":p["status"],"checkpointSeq":p["checkpoint_seq"],"presenterGeneration":p["presenter_generation"],"pageIndex":p["page_index"],"manifestGeneration":p["manifest_generation"]})
 }

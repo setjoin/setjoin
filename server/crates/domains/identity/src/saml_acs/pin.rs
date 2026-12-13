@@ -53,7 +53,7 @@ fn from_der(der: &[u8]) -> Option<PinnedKey> {
     match key.id() {
         Id::RSA => {
             let rsa = key.rsa().ok()?;
-            if rsa.n().num_bits() < 2048 && !crate::mutants::on("saml-weak-rsa") {
+            if rsa.n().num_bits() < 2048 {
                 return None;
             }
             Some(PinnedKey::Rsa(rsa.public_key_to_der_pkcs1().ok()?))

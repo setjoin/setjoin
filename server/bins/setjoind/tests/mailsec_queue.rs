@@ -1,4 +1,4 @@
-//! F06 slice `queue`: frozen-Go oracle replayed without a Go upstream.
+//! F06 slice `queue`: live HTTP and database behavior.
 use crate::common;
 use crate::mailsec_oracle;
 macro_rules! case {
@@ -15,7 +15,6 @@ case!(summary_empty, "summary", "empty");
 case!(summary_denied, "summary", "denied");
 case!(summary_scoped, "summary", "scoped");
 case!(summary_ignored_query, "summary", "ignored-query");
-case!(summary_status_mutant, "summary", "success-status-mutant");
 
 case!(list_success, "list", "success");
 case!(list_empty, "list", "empty");
@@ -39,7 +38,6 @@ case!(list_zero_limit, "list", "zero-limit");
 case!(list_max_limit, "list", "max-limit");
 case!(list_status_limit, "list", "status-limit");
 case!(list_ignored_query, "list", "ignored-query");
-case!(list_status_mutant, "list", "success-status-mutant");
 
 case!(retry_success, "retry", "success");
 case!(retry_pending, "retry", "pending");
@@ -51,7 +49,6 @@ case!(retry_bad_id, "retry", "bad-id");
 case!(retry_denied, "retry", "denied");
 case!(retry_scoped, "retry", "scoped");
 case!(retry_repeat, "retry", "repeat");
-case!(retry_status_mutant, "retry", "success-status-mutant");
 
 case!(bounce_success, "bounce", "success");
 case!(bounce_deferred, "bounce", "deferred");
@@ -62,4 +59,13 @@ case!(bounce_bad_id, "bounce", "bad-id");
 case!(bounce_denied, "bounce", "denied");
 case!(bounce_scoped, "bounce", "scoped");
 case!(bounce_repeat, "bounce", "repeat");
-case!(bounce_status_mutant, "bounce", "success-status-mutant");
+
+#[tokio::test]
+async fn list_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("queue", "list", "success", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn summary_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("queue", "summary", "success", Some("read-lock")).await
+}

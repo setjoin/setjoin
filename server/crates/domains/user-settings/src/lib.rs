@@ -9,7 +9,6 @@ pub mod sql;
 pub mod sync;
 pub use sql::SQL_CONTRACTS;
 
-use serde_json::Value;
 use setjoin_authz::principals::{MutateCapability, UserPrincipal};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -72,13 +71,8 @@ pub(crate) fn command(name: &'static str) -> ReceiptCommand {
     }
 }
 
-/// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
-/// A JSON string as `encoding/json` writes it (HTML-escaped).
-pub fn s(text: &str) -> String {
-    go_escape(&serde_json::to_string(text).expect("string"))
-}
-/// Go's `Encoder` output: the document plus its trailing newline.
+pub use setjoin_http_wire::json_string as s;
+
 pub fn done(text: String) -> String {
     text + "\n"
 }
@@ -88,48 +82,16 @@ pub(crate) fn first_i64(rows: &[Row]) -> Result<i64, StatementFailure> {
         .ok_or_else(invalid)
 }
 
-/// `strconv.FormatFloat(f, 'f', -1, 64)` inside 1e-6..1e21, `'e'` outside, as
-/// `encoding/json` writes a `float64`.
-pub fn go_f64(f: f64) -> String {
-    if f == 0.0 {
-        return if f.is_sign_negative() { "-0" } else { "0" }.into();
-    }
-    let abs = f.abs();
-    if !(1e-6..1e21).contains(&abs) {
-        let text = format!("{f:e}");
-        let (mantissa, exponent) = text.split_once('e').expect("exponent");
-        let exponent: i32 = exponent.parse().expect("exponent");
-        return if exponent < 0 {
-            format!("{mantissa}e-{}", -exponent)
-        } else {
-            format!("{mantissa}e+{exponent:02}")
-        };
-    }
-    format!("{f}")
-}
-
-/// `json.Marshal` of a decoded `interface{}` tree: sorted object keys, every number a
-/// `float64`, HTML-escaped strings, no whitespace.
-pub fn go_marshal(value: &Value) -> String {
-    match value {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => go_f64(n.as_f64().unwrap_or(0.0)),
-        Value::String(text) => s(text),
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(go_marshal).collect::<Vec<_>>().join(",")
-        ),
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            format!(
-                "{{{}}}",
-                keys.iter()
-                    .map(|k| format!("{}:{}", s(k), go_marshal(&map[*k])))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
+/// Every row belongs to the result. A decoding error in even the last one
+/// invalidates the response, including any already rendered prefix.
+fn render_rows(
+    rows: &[Row],
+    render: impl Fn(&Row) -> Option<String>,
+) -> Result<String, StatementFailure> {
+    let fields = rows
+        .iter()
+        .map(render)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    Ok(fields.join(","))
 }

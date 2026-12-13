@@ -186,12 +186,12 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                 None
             };
             let deny_console = || async {
-                let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(
+                let decoded = setjoin_http_wire::query::path_text(
                     r.uri()
                         .path()
                         .strip_prefix("/api")
                         .unwrap_or(r.uri().path()),
-                ));
+                );
                 let _ = setjoin_directory_sync::console_denied(
                     &factory,
                     &user_principal,
@@ -292,7 +292,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     };
                     // Owner-approved security fix 2026-11-05 (#376): the target must be
                     // within the caller's administrative scope, as for the write.
-                    if !setjoin_contracts::mutants::on("fieldpolicy-get-foreign") {
+                    {
                         match setjoin_directory_sync::reach_perm(
                             &factory,
                             &admin,
@@ -321,8 +321,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                 Action::Resolve | Action::ResolveAll => {
                     let target = if what == Action::Resolve {
                         let segment = r.uri().path().split('/').nth(5).unwrap_or("");
-                        let decoded =
-                            crate::guests_input::go_utf8(&crate::routes::unescape(segment));
+                        let decoded = setjoin_http_wire::query::path_text(segment);
                         match decoded.parse::<i64>() {
                             Ok(n) if n > 0 => Some(n),
                             _ => return fail(400, "invalid conflict id", &c, &id),
@@ -430,15 +429,11 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                         return fail(503, "service unavailable", &c, &id);
                     };
                     let Ok(body) =
-                        input::first::<Option<serde_json::Map<String, serde_json::Value>>>(
-                            &mut r,
-                            1 << 20,
-                        )
-                        .await
+                        input::first::<serde_json::Map<String, serde_json::Value>>(&mut r, 1 << 20)
+                            .await
                     else {
                         return fail(400, "invalid JSON", &c, &id);
                     };
-                    let body = body.unwrap_or_default();
                     if !ldap_admin::validate_config(&body) {
                         return fail(400, "invalid LDAP config", &c, &id);
                     }
@@ -490,7 +485,17 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     let loaded = rt.reload().await.unwrap_or(None);
                     let enabled = loaded.as_ref().is_some_and(|l| l.enabled);
                     if what == Action::LdapHealth {
-                        return reply(ldap_admin::health(&factory, &admin, loaded.is_some()).await);
+                        return match ldap_admin::health_for(
+                            &factory,
+                            &admin,
+                            loaded.is_some(),
+                            "ldap",
+                        )
+                        .await
+                        {
+                            Ok(body) => reply(body),
+                            Err(_) => db_error("database error"),
+                        };
                     }
                     if what == Action::LdapSync && !enabled {
                         return fail(503, "LDAP sync not enabled", &c, &id);
@@ -512,10 +517,13 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                             }
                         },
                         Action::LdapPreview => {
-                            let limit = input::query(r.uri(), "limit")
-                                .map(|v| input::atoi(&v))
-                                .filter(|n| *n > 0)
-                                .unwrap_or(25);
+                            let limit = match input::query(r.uri(), "limit") {
+                                None => 25,
+                                Some(value) => match value.parse::<i64>() {
+                                    Ok(n) if n > 0 => n,
+                                    _ => return fail(400, "invalid limit", &c, &id),
+                                },
+                            };
                             match loaded.worker.preview(limit).await {
                                 Ok((total, rows)) => reply(ldap_admin::preview_json(total, &rows)),
                                 Err(error) => {
@@ -549,15 +557,11 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                         return fail(503, "service unavailable", &c, &id);
                     };
                     let Ok(body) =
-                        input::first::<Option<serde_json::Map<String, serde_json::Value>>>(
-                            &mut r,
-                            1 << 20,
-                        )
-                        .await
+                        input::first::<serde_json::Map<String, serde_json::Value>>(&mut r, 1 << 20)
+                            .await
                     else {
                         return fail(400, "invalid JSON", &c, &id);
                     };
-                    let body = body.unwrap_or_default();
                     if !ldap_admin::validate_prefixed(&body, ldap_admin::Kind::Ad) {
                         return fail(400, "invalid AD config", &c, &id);
                     }
@@ -605,9 +609,17 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     };
                     let loaded = rt.reload().await.unwrap_or(None);
                     if what == Action::AdHealth {
-                        return reply(
-                            ldap_admin::health_for(&factory, &admin, loaded.is_some(), "ad").await,
-                        );
+                        return match ldap_admin::health_for(
+                            &factory,
+                            &admin,
+                            loaded.is_some(),
+                            "ad",
+                        )
+                        .await
+                        {
+                            Ok(body) => reply(body),
+                            Err(_) => db_error("database error"),
+                        };
                     }
                     let Some(loaded) = loaded else {
                         return fail(503, "AD sync not configured", &c, &id);

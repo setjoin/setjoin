@@ -2,13 +2,12 @@
 //! members. Every route is gated by `scope_sets.manage` (Go's
 //! `requireScopeSetsManage`), writes additionally by Go's `RequireReason`.
 //! Each write is one reducer call; see the crate DOX for the contract.
+use crate::problems::{conflict, problem};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::scope_sets as db;
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection};
-use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminScopeSetsRoute<K: KeySource + 'static> {
@@ -69,63 +68,33 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
-/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null keeps
-/// the zero value, unknown keys ignored.
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CreateBody {
+    name: String,
+    #[serde(rename = "domainId")]
+    domain_id: Option<i64>,
+    description: String,
 }
-body!(CreateBody {
-    name: String = "name",
-    domain_id: Option<i64> = "domainid",
-    description: String = "description"
-});
-body!(UpdateBody {
-    name: Option<String> = "name",
-    description: Option<String> = "description"
-});
-body!(MemberBody {
-    member_type: String = "membertype",
-    member_id: i64 = "memberid"
-});
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct UpdateBody {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MemberBody {
+    #[serde(rename = "memberType")]
+    member_type: String,
+    #[serde(rename = "memberId")]
+    member_id: i64,
+}
 
 async fn json_body<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
     crate::admin_identity_input::first(r, 1 << 20).await
@@ -155,7 +124,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -164,13 +133,13 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -192,16 +161,25 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             if !matches!(what, Action::List | Action::Get)
-                && db::reason_required(&factory, &admin_proof).await
                 && r.headers()
                     .get("x-audit-reason")
                     .is_none_or(|v| v.as_bytes().is_empty())
             {
-                db::missing_reason(&factory, &user_principal, &ip, operation).await;
-                return bare(400, "reason_required", &c, &id);
+                if let Err(failure) = setjoin_admin_identity::check_missing_reason(
+                    &factory,
+                    &admin_proof,
+                    &user_principal,
+                    &ip,
+                    "scope_sets.manage",
+                    operation,
+                )
+                .await
+                {
+                    return crate::admin_identity::reason_problem(failure, &c, &id);
+                }
             }
             let head = r.method() == Method::HEAD;
             let reply = |body: String| {
@@ -220,7 +198,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let database = || full(500, "database error");
             let unknown = |operation| {
-                let mut response = bare(503, "operation outcome unknown", &c, &id);
+                let mut response = c.problem(503, "operation outcome unknown", &id);
                 response.headers_mut().insert(
                     "x-operation-id",
                     setjoin_pg::operation_hex(operation)
@@ -290,7 +268,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                                 conflict(
                                     &format!(
                                         "a set named {} already exists in this domain",
-                                        db::go_quote(&body.name)
+                                        setjoin_http_wire::json_string(&body.name)
                                     ),
                                     &go_path,
                                     &c,
@@ -414,84 +392,5 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
 
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
-}
-
-fn render(
-    status: u16,
-    body: String,
-    language: bool,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = code;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    if language {
-        r.headers_mut().insert(
-            "content-language",
-            hyper::header::HeaderValue::from_static("en"),
-        );
-    }
-    r
-}
-fn title(status: u16) -> &'static str {
-    crate::problem::title(status)
-}
-fn quote(text: &str) -> String {
-    serde_json::to_string(text).expect("string")
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-            quote(title(status)),
-            quote(detail)
-        ),
-        false,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with a bare status and detail.
-fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}}}",
-            quote(title(status)),
-            quote(detail),
-            quote(path)
-        ),
-        true,
-        c,
-        id,
-    )
-}
-/// Go's `NewConflictProblem`.
-fn conflict(detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        409,
-        format!(
-            "{{\"type\":\"https://setjoin.com/errors/conflict\",\"title\":\"Conflict\",\"status\":409,\"detail\":{},\"instance\":{}}}",
-            quote(detail),
-            quote(path)
-        ),
-        true,
-        c,
-        id,
-    )
+    setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }

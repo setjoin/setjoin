@@ -1,9 +1,6 @@
-//! Platform oracle, group 1b (#443): health, features, sod-mode, welcome-email, jit-defaults
-//! and auth-methods. Everything action-specific lives here: the request a `(action, label)`
-//! pair sends, the persona it needs, the rows it seeds (and how they are restored) and the
-//! table state the observation records. `mod.rs` owns the Go/Rust harness.
-use super::rows;
-use crate::common::BoxError;
+//! Settings endpoints and deterministic database fixtures.
+//! Phase boundaries separate the initial toggle snapshot from the live health feed.
+use super::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
 
@@ -11,7 +8,7 @@ pub fn handles(action: &str) -> bool {
     route(action).is_some()
 }
 
-/// `(method, inventory pattern)` of a 1b action.
+/// `(method, path pattern)` of a 1b action.
 pub fn route(action: &str) -> Option<(&'static str, &'static str)> {
     Some(match action {
         "admin-health" => ("GET", "/admin/health"),
@@ -68,7 +65,6 @@ fn reason_area(action: &str, label: &str) -> Option<&'static str> {
 pub struct Wire {
     pub query: String,
     pub body: String,
-    pub recorded_body: String,
     pub key: String,
     pub headers: Vec<(String, String)>,
 }
@@ -96,8 +92,8 @@ fn welcome_body(locales: &str) -> String {
 }
 
 pub fn wire(action: &str, label: &str) -> Wire {
-    let same = |t: &str| (t.to_string(), t.to_string());
-    let (body, recorded_body) = match (action, label) {
+    let same = str::to_owned;
+    let body = match (action, label) {
         ("features-set", l) => match l {
             "bad-json" => same("{\"enabled\":"),
             "unknown-field" => same("{\"enabled\":true,\"x\":1}"),
@@ -108,10 +104,8 @@ pub fn wire(action: &str, label: &str) -> Wire {
             "typed" => same("{\"enabled\":\"yes\"}"),
             "folded" => same("{\"ENABLED\":false}"),
             "array" => same("[true]"),
-            "oversize" => (
+            "oversize" =>
                 format!("{{\"enabled\":true,{}}}", " ".repeat(9000)),
-                "{\"enabled\":true,<9000 spaces>}".to_string(),
-            ),
             "off" => same("{\"enabled\":false}"),
             _ => same("{\"enabled\":true}"),
         },
@@ -132,6 +126,7 @@ pub fn wire(action: &str, label: &str) -> Wire {
             _ => same("{\"enabled\":false}"),
         },
         ("welcome-put", l) => match l {
+  "localized"=>same(&welcome_body(r#"{"en":{"subject":"Hi {{DisplayName}} <&>","body_text":"Text\u2028 é","body_html":"<p>x</p>"},"zh":{"subject":"你好","body_text":"文本"}}"#)),
             "full" => same(&welcome_body(
                 "{\"en\":{\"subject\":\"Hi {{DisplayName}} <&>\",\"body_text\":\"Text\\u2028 é\",\"body_html\":\"<p>x</p>\"},\"zh\":{\"subject\":\"你好\",\"body_text\":\"文本\"},\"de\":null}",
             )),
@@ -145,10 +140,8 @@ pub fn wire(action: &str, label: &str) -> Wire {
             "bad-json" => same("{\"enabled\":"),
             "array" => same("[]"),
             "typed" => same("{\"enabled\":\"yes\"}"),
-            "oversize" => (
+            "oversize" =>
                 welcome_body(&format!("{{\"en\":{{\"subject\":\"s\",\"body_text\":\"{}\"}}}}", "x".repeat(1 << 20))),
-                welcome_body("{\"en\":{\"subject\":\"s\",\"body_text\":\"<1 MiB of x>\"}}"),
-            ),
             _ => same(&welcome_body("{\"en\":{\"subject\":\"Welcome\",\"body_text\":\"Hello\"}}")),
         },
         ("welcome-test", l) => match l {
@@ -158,10 +151,8 @@ pub fn wire(action: &str, label: &str) -> Wire {
             "typed" => same("{\"subject\":5}"),
             "folded" => same("{\"SUBJECT\":\"Hi {{DisplayName}}\",\"Body_Text\":\"b {{Email}}\",\"x\":1} trailing"),
             "placeholders" => same("{\"locale\":\"zh\",\"subject\":\"Hi {{DisplayName}} at {{OrgName}} {{Nope}}\",\"body_text\":\"{{Username}} {{Email}} {{WebmailURL}} {{displayname}}\",\"body_html\":\"<b>{{DisplayName}}</b> & co\"}"),
-            "oversize" => (
+            "oversize" =>
                 format!("{{\"subject\":\"s\",\"body_text\":\"{}\"}}", "x".repeat(1 << 20)),
-                "{\"subject\":\"s\",\"body_text\":\"<1 MiB of x>\"}".to_string(),
-            ),
             _ => same("{\"subject\":\"Test {{DisplayName}}\",\"body_text\":\"Body {{Email}}\"}"),
         },
         ("jit-put", l) => match l {
@@ -172,14 +163,13 @@ pub fn wire(action: &str, label: &str) -> Wire {
             "typed" => same("{\"defaultMaxDurationMinutes\":\"x\"}"),
             "float" => same("{\"defaultMaxDurationMinutes\":1.5}"),
             "folded" => same("{\"DEFAULTMAXDURATIONMINUTES\":60,\"x\":1} trailing"),
-            "oversize" => (
+            "oversize" =>
                 format!("{{\"defaultMaxDurationMinutes\":60,\"p\":\"{}\"}}", "x".repeat(5000)),
-                "{\"defaultMaxDurationMinutes\":60,\"p\":\"<5000 x>\"}".to_string(),
-            ),
             "no-justification" => same("{\"defaultMaxDurationMinutes\":45}"),
             _ => same("{\"defaultMaxDurationMinutes\":90,\"defaultRequireJustification\":true}"),
         },
         ("auth-update", l) => match l {
+  "duplicate-config"=>same(r#"{"config":{"k":1,"k":2}}"#),
             "priority" => same("{\"priority\":35}"),
             "config" => same("{\"config\":{\"b\":[1,2],\"a\":\"<&>\"}}"),
             "config-null" => same("{\"config\":null}"),
@@ -193,7 +183,7 @@ pub fn wire(action: &str, label: &str) -> Wire {
             "folded" => same("{\"ENABLED\":true,\"x\":1} trailing"),
             _ => same("{\"enabled\":true}"),
         },
-        _ => (String::new(), String::new()),
+        _ => String::new(),
     };
     let key = match (action, label) {
         ("features-set", "new-key" | "enforce-unknown") => FRESH,
@@ -219,14 +209,14 @@ pub fn wire(action: &str, label: &str) -> Wire {
         match (action, label) {
             (_, "no-reason" | "reason-area") => {}
             (_, "long-reason") => headers.push(("x-audit-reason".into(), "x".repeat(1025))),
-            _ => headers.push(("x-audit-reason".into(), "plat1b oracle reason".into())),
+            _ => headers.push(("x-audit-reason".into(), "operator request".into())),
         }
     }
     if matches!(
         action,
         "welcome-put" | "welcome-test" | "jit-put" | "auth-update"
     ) {
-        headers.push(("x-audit-reason".into(), "plat1b oracle reason".into()));
+        headers.push(("x-audit-reason".into(), "operator request".into()));
     }
     let query = if label == "ignored-query" {
         "?limit=-1&q=%00&x=%zz".to_string()
@@ -236,63 +226,8 @@ pub fn wire(action: &str, label: &str) -> Wire {
     Wire {
         query,
         body,
-        recorded_body,
         key: key.to_string(),
         headers,
-    }
-}
-
-/// The status frozen Go answers (Go's answer is recorded; a mismatch fails the recording).
-pub fn wanted(action: &str, label: &str) -> u16 {
-    if label == "denied" {
-        return 403;
-    }
-    let bad_input = matches!(
-        label,
-        "bad-json"
-            | "unknown-field"
-            | "no-enabled"
-            | "null-enabled"
-            | "trailing"
-            | "trailing-garbage"
-            | "typed"
-            | "array"
-            | "oversize"
-            | "invalid-key"
-            | "invalid-mode"
-            | "empty-mode"
-            | "no-reason"
-            | "long-reason"
-            | "reason-area"
-            | "bad-default"
-            | "no-en"
-            | "empty-subject"
-            | "empty-text"
-            | "unknown-locale"
-            | "null-locales"
-            | "no-subject"
-            | "no-text"
-            | "zero"
-            | "negative"
-            | "float"
-            | "null-fields"
-    ) || (action == "auth-update" && label == "empty");
-    match (action, label) {
-        ("features-set", "sod-key") => 403,
-        ("features-set", "enforce-unknown") => 409,
-        ("features-delete", "known") => 409,
-        ("features-mode", "enforce-unknown" | "enforce-skew") => 409,
-        ("sod-set", "enable-violations") => 409,
-        ("jit-put", "overflow") => 500,
-        ("auth-update", "overflow") => 500,
-        ("auth-update", "missing-slug") => 404,
-        ("admin-health", "error") => 503,
-        ("admin-health", "null-details") => 500,
-        (_, _) if bad_input => 400,
-        ("features-set" | "features-delete" | "welcome-put" | "auth-update", _) => 204,
-        // Frozen Go's deliver() runs without a mailbox scope and RLS refuses it.
-        ("welcome-test", _) => 500,
-        _ => 200,
     }
 }
 
@@ -319,8 +254,6 @@ async fn save(
     Ok(())
 }
 
-/// Seeds that must exist before Go starts (its toggle snapshot loads at boot) and the ones
-/// that must follow it (Go's own start-up writes would otherwise replace them).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Before,
@@ -333,7 +266,6 @@ pub async fn seed(
     action: &str,
     label: &str,
     phase: Phase,
-    recording: bool,
     undo: &mut Vec<String>,
 ) -> Result<(), BoxError> {
     let tag = a.user.to_string();
@@ -533,10 +465,6 @@ pub async fn seed(
                 sql += "INSERT INTO health_history(check_name,status,details,checked_at) VALUES('smtp','error','refused','2026-10-01T13:00:00Z');";
             }
             owner.batch_execute(&(sql + "COMMIT;")).await?;
-            if recording {
-                // Go's readiness probe cached its first verdict for 5 s.
-                tokio::time::sleep(std::time::Duration::from_millis(5500)).await;
-            }
         }
         (_, "admin-health") => {}
         _ => {}
@@ -564,101 +492,6 @@ pub async fn seed(
     Ok(())
 }
 
-/// The recorded table state: `(table, rows)` entries.
-pub async fn effects(
-    owner: &tokio_postgres::Client,
-    a: &Account,
-    action: &str,
-) -> Result<Vec<(&'static str, Value)>, BoxError> {
-    Ok(match action {
-        "features-list" | "features-set" | "features-delete" | "features-mode" => vec![
-            (
-                "feature_toggles",
-                json!(rows(owner, "SELECT jsonb_build_object('key',key,'enabled',enabled,'description',description)::text FROM feature_toggles WHERE key LIKE 'plat1b.%' OR key IN ('feature.token_binding','feature.imap','dengbao.sod_mode') ORDER BY key").await?),
-            ),
-            (
-                "feature_toggle_registry_state",
-                json!(rows(owner, "SELECT jsonb_build_object('mode',mode,'registry_digest',registry_digest)::text FROM feature_toggle_registry_state").await?),
-            ),
-        ],
-        "sod-get" | "sod-set" => vec![(
-            "feature_toggles",
-            json!(rows(owner, "SELECT jsonb_build_object('key',key,'enabled',enabled)::text FROM feature_toggles WHERE key='dengbao.sod_mode'").await?),
-        )],
-        "welcome-get" | "welcome-put" => vec![(
-            "system_config",
-            json!(rows(owner, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'updated_by',updated_by)::text FROM system_config WHERE key='welcome_email'").await?),
-        )],
-        "welcome-test" => vec![(
-            "messages",
-            json!(
-                owner
-                    .query(
-                        "SELECT jsonb_build_object('subject',subject,'body_text',body_text,'body_html',body_html,'from_addr',regexp_replace(from_addr,'@.*','@<domain>'),'from_name',from_name,'rcpt',regexp_replace(to_addrs::text,'@[^\"]*','@<domain>'),'raw_ref',regexp_replace(raw_ref,'[0-9]+$','<user>'),'message_id',regexp_replace(message_id,'-[0-9]+-[0-9]+@','-<user>-<nanos>@'),'size_bytes',size_bytes,'has_attachments',has_attachments)::text FROM messages WHERE mailbox_id=$1 AND raw_ref LIKE 'system:welcome:%' ORDER BY id",
-                        &[&a.mailbox],
-                    )
-                    .await?
-                    .iter()
-                    .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
-                    .collect::<Result<Vec<_>, _>>()?
-            ),
-        )],
-        "jit-get" | "jit-put" => vec![(
-            "system_config",
-            json!(rows(owner, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'updated_by',updated_by)::text FROM system_config WHERE key LIKE 'jit.default_%' ORDER BY key").await?),
-        )],
-        "auth-list" | "auth-update" => vec![(
-            "auth_methods",
-            json!(rows(owner, "SELECT jsonb_build_object('slug',slug,'name',name,'enabled',enabled,'priority',priority,'config_json',config_json)::text FROM auth_methods ORDER BY priority, slug").await?),
-        )],
-        "admin-health" => vec![(
-            "health_history",
-            json!(rows(owner, "SELECT jsonb_build_object('check_name',check_name,'status',status,'value',value,'details',details)::text FROM health_history ORDER BY check_name, checked_at").await?),
-        )],
-        _ => vec![],
-    })
-}
-
-/// Run-specific text in a response body.
-pub fn normalize(a: &Account, action: &str, text: &str) -> String {
-    let text = text.replace(&format!("plat1-role-{}", a.user), "<role>");
-    if !matches!(action, "sod-get" | "sod-set") {
-        return text;
-    }
-    sod_canonical(&text)
-}
-
-/// `admin_sod_precheck()` has no ORDER BY: its row order follows the heap, which differs
-/// between runs. The goldens were recorded with the violations split on `},{` and sorted, which
-/// moves the first item's `{` and the last item's `}` with the heap order. Both sides are put in
-/// one canonical form: braces dropped, items sorted by subject, the removed braces padded back
-/// at the end so the byte length (and `content-length`) is unchanged.
-pub fn sod_canonical(text: &str) -> String {
-    let (Some(start), Some(end)) = (text.find("\"violations\":["), text.rfind("]}")) else {
-        return text.to_owned();
-    };
-    let head = start + "\"violations\":[".len();
-    if head >= end {
-        return text.to_owned();
-    }
-    let body = &text[head..end];
-    let flat: String = body.chars().filter(|c| *c != '{' && *c != '}').collect();
-    let removed = body.len() - flat.len();
-    let marker = ",\"violationType\"";
-    let flat = format!(",{flat}");
-    let mut items: Vec<&str> = flat.split(marker).skip(1).collect();
-    items.sort_by_key(|item| item.split("\"subject\":").nth(1).unwrap_or("").to_owned());
-    let joined: String = items.iter().map(|item| format!("{marker}{item}")).collect();
-    format!(
-        "{}{}{}{}",
-        &text[..head],
-        &joined[1..],
-        "_".repeat(removed),
-        &text[end..]
-    )
-}
-
-/// Channels whose notifications the observation records.
 pub fn channels(action: &str) -> &'static [&'static str] {
     match action {
         "welcome-test" => &[

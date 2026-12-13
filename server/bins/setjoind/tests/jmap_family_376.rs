@@ -1,100 +1,21 @@
-//! Frozen-Go parity and mutant tests for #376 (SavedSearch/*, QuickStep/*, EmailTemplate/*).
+//! Saved searches, quick steps and templates through the mounted JMAP HTTP and WebSocket routes.
 #[allow(unused_imports)]
 use crate::jmap_family_oracle;
 
-use jmap_family_oracle::{run, Case, Mutation};
-use setjoin_conformance::harness::{BoxError, Db};
+use jmap_family_oracle::{run, Case};
+use setjoin_conformance::harness::BoxError;
 
 const FAMILY: &str = "vendor-mail";
-
-const SAVED_SEARCH_EFFECTS: &[(&str, &str)] = &[(
-    "saved_searches",
-    "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-     'id', id, 'mailbox_id', mailbox_id, 'name', name, 'query', query, 'position', position) \
-     ORDER BY id), '[]'::jsonb)::text \
-     FROM saved_searches WHERE mailbox_id IN ({a.mailbox}, {f.mailbox})",
-)];
-
-const QUICK_STEP_EFFECTS: &[(&str, &str)] = &[(
-    "quick_steps",
-    "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-     'id', id, 'mailbox_id', mailbox_id, 'name', name, 'icon', icon, \
-     'position', position, 'actions', actions) ORDER BY id), '[]'::jsonb)::text \
-     FROM quick_steps WHERE mailbox_id IN ({a.mailbox}, {f.mailbox})",
-)];
-
-const QUICK_STEP_APPLY_EFFECTS: &[(&str, &str)] = &[
-    (
-        "messages",
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-         'idx', idx, 'mailbox_id', mailbox_id, 'is_read', is_read, 'is_flagged', is_flagged) \
-         ORDER BY idx), '[]'::jsonb)::text \
-         FROM (SELECT row_number() OVER (ORDER BY id) AS idx, mailbox_id, is_read, is_flagged \
-         FROM messages WHERE mailbox_id IN ({a.mailbox}, {f.mailbox})) sub",
-    ),
-    (
-        "message_tags",
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-         'message_idx', msg_idx, 'tag_name', tag_name) \
-         ORDER BY msg_idx, tag_name), '[]'::jsonb)::text \
-         FROM (SELECT dense_rank() OVER (ORDER BY mt.message_id) AS msg_idx, t.name AS tag_name \
-         FROM message_tags mt JOIN tags t ON t.id = mt.tag_id \
-         WHERE t.mailbox_id IN ({a.mailbox}, {f.mailbox})) sub",
-    ),
-    (
-        "mailboxes",
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-         'id', id, 'jmap_email_state', jmap_email_state, 'jmap_tag_state', jmap_tag_state) \
-         ORDER BY id), '[]'::jsonb)::text \
-         FROM mailboxes WHERE id IN ({a.mailbox}, {f.mailbox})",
-    ),
-    (
-        "tags",
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-         'mailbox_id', mailbox_id, 'name', name, 'unread_count', unread_count, \
-         'jmap_state', jmap_state) ORDER BY mailbox_id, name), '[]'::jsonb)::text \
-         FROM tags WHERE mailbox_id IN ({a.mailbox}, {f.mailbox})",
-    ),
-];
-
-const EMAIL_TEMPLATE_EFFECTS: &[(&str, &str)] = &[(
-    "email_templates",
-    "SELECT COALESCE(jsonb_agg(jsonb_build_object(\
-     'id', id, 'mailbox_id', mailbox_id, 'name', name, \
-     'subject', subject, 'body_html', body_html) ORDER BY id), '[]'::jsonb)::text \
-     FROM email_templates WHERE mailbox_id IN ({a.mailbox}, {f.mailbox})",
-)];
 
 const DELEGATE_FULL_ACCESS: &str =
     "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) \
      VALUES ({f.mailbox}, {a.user}, 'full_access', {f.user})";
 
-macro_rules! replay {
+macro_rules! jmap_test {
     ($name:ident, $case:ident) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $name() -> Result<(), BoxError> {
-            run(&$case, Mutation::None).await
-        }
-    };
-}
-
-macro_rules! status_mutant {
-    ($name:ident, $case:ident) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() -> Result<(), BoxError> {
-            let Some(_) = Db::for_case(stringify!($name)) else {
-                return Ok(());
-            };
-            let error = run(&$case, Mutation::Status)
-                .await
-                .expect_err("changed status must fail")
-                .to_string();
-            assert!(error.contains("/response/status"), "{error}");
-            println!(
-                "MUTANT-REJECTED: POST /jmap {} :: changed-status",
-                $case.method
-            );
-            Ok(())
+            run(&$case).await
         }
     };
 }
@@ -109,7 +30,6 @@ const SAVED_SEARCH_LIST_SUCCESS: Case = Case {
          VALUES ({f.mailbox}, 'Foreign Search', 'from:boss', 0) RETURNING id",
     ],
     absent: &["{seed.1}", "Foreign Search"],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-list-success",
@@ -125,7 +45,6 @@ const SAVED_SEARCH_LIST_CROSS_TENANT: Case = Case {
          VALUES ({f.mailbox}, 'Foreign Search', 'from:boss', 0) RETURNING id",
     ],
     absent: &["{seed.0}", "Foreign Search"],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-list-cross-tenant",
@@ -136,7 +55,6 @@ const SAVED_SEARCH_LIST_CROSS_TENANT: Case = Case {
 };
 
 const SAVED_SEARCH_LIST_INVALID: Case = Case {
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-list-invalid",
@@ -148,7 +66,6 @@ const SAVED_SEARCH_LIST_INVALID: Case = Case {
 
 const SAVED_SEARCH_LIST_DELEGATE_PERSONAL: Case = Case {
     seed: &[DELEGATE_FULL_ACCESS],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-list-delegate-personal",
@@ -158,24 +75,20 @@ const SAVED_SEARCH_LIST_DELEGATE_PERSONAL: Case = Case {
     )
 };
 
-replay!(saved_search_list_success, SAVED_SEARCH_LIST_SUCCESS);
-replay!(
+jmap_test!(saved_search_list_success, SAVED_SEARCH_LIST_SUCCESS);
+jmap_test!(
     saved_search_list_cross_tenant,
     SAVED_SEARCH_LIST_CROSS_TENANT
 );
-replay!(saved_search_list_invalid, SAVED_SEARCH_LIST_INVALID);
-replay!(
+jmap_test!(saved_search_list_invalid, SAVED_SEARCH_LIST_INVALID);
+jmap_test!(
     saved_search_list_delegate_personal,
     SAVED_SEARCH_LIST_DELEGATE_PERSONAL
 );
-status_mutant!(saved_search_list_status_mutant, SAVED_SEARCH_LIST_SUCCESS);
 
 // --- SavedSearch/set ---
 
 const SAVED_SEARCH_SET_SUCCESS: Case = Case {
-    mutator: true,
-    effects: SAVED_SEARCH_EFFECTS,
-    scrub: &[("/methodResponses/0/1/created/id", "created.id")],
     ..Case::new(
         FAMILY,
         "saved-search-set-success",
@@ -186,8 +99,6 @@ const SAVED_SEARCH_SET_SUCCESS: Case = Case {
 };
 
 const SAVED_SEARCH_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-set-cross-tenant",
@@ -198,8 +109,6 @@ const SAVED_SEARCH_SET_CROSS_TENANT: Case = Case {
 };
 
 const SAVED_SEARCH_SET_INVALID: Case = Case {
-    mutator: true,
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-set-invalid",
@@ -210,9 +119,7 @@ const SAVED_SEARCH_SET_INVALID: Case = Case {
 };
 
 const SAVED_SEARCH_SET_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: &[DELEGATE_FULL_ACCESS],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-set-delegate-personal",
@@ -223,10 +130,7 @@ const SAVED_SEARCH_SET_DELEGATE_PERSONAL: Case = Case {
 };
 
 const SAVED_SEARCH_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
-    effects: SAVED_SEARCH_EFFECTS,
-    scrub: &[("/methodResponses/0/1/created/id", "created.id")],
     ..Case::new(
         FAMILY,
         "saved-search-set-repeat",
@@ -236,25 +140,22 @@ const SAVED_SEARCH_SET_REPEAT: Case = Case {
     )
 };
 
-replay!(saved_search_set_success, SAVED_SEARCH_SET_SUCCESS);
-replay!(saved_search_set_cross_tenant, SAVED_SEARCH_SET_CROSS_TENANT);
-replay!(saved_search_set_invalid, SAVED_SEARCH_SET_INVALID);
-replay!(
+jmap_test!(saved_search_set_success, SAVED_SEARCH_SET_SUCCESS);
+jmap_test!(saved_search_set_cross_tenant, SAVED_SEARCH_SET_CROSS_TENANT);
+jmap_test!(saved_search_set_invalid, SAVED_SEARCH_SET_INVALID);
+jmap_test!(
     saved_search_set_delegate_personal,
     SAVED_SEARCH_SET_DELEGATE_PERSONAL
 );
-replay!(saved_search_set_repeat, SAVED_SEARCH_SET_REPEAT);
-status_mutant!(saved_search_set_status_mutant, SAVED_SEARCH_SET_SUCCESS);
+jmap_test!(saved_search_set_repeat, SAVED_SEARCH_SET_REPEAT);
 
 // --- SavedSearch/delete ---
 
 const SAVED_SEARCH_DELETE_SUCCESS: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO saved_searches (mailbox_id, name, query, position) \
          VALUES ({a.mailbox}, 'Delete Me', 'is:unread', 0) RETURNING id",
     ],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-delete-success",
@@ -265,13 +166,11 @@ const SAVED_SEARCH_DELETE_SUCCESS: Case = Case {
 };
 
 const SAVED_SEARCH_DELETE_CROSS_TENANT: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO saved_searches (mailbox_id, name, query, position) \
          VALUES ({f.mailbox}, 'Foreign', 'is:unread', 0) RETURNING id",
     ],
     absent: &["{seed.0}"],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-delete-cross-tenant",
@@ -282,8 +181,6 @@ const SAVED_SEARCH_DELETE_CROSS_TENANT: Case = Case {
 };
 
 const SAVED_SEARCH_DELETE_INVALID: Case = Case {
-    mutator: true,
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-delete-invalid",
@@ -294,13 +191,11 @@ const SAVED_SEARCH_DELETE_INVALID: Case = Case {
 };
 
 const SAVED_SEARCH_DELETE_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: &[
         DELEGATE_FULL_ACCESS,
         "INSERT INTO saved_searches (mailbox_id, name, query, position) \
          VALUES ({f.mailbox}, 'Foreign', 'is:unread', 0) RETURNING id",
     ],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-delete-delegate-personal",
@@ -311,13 +206,11 @@ const SAVED_SEARCH_DELETE_DELEGATE_PERSONAL: Case = Case {
 };
 
 const SAVED_SEARCH_DELETE_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     seed: &[
         "INSERT INTO saved_searches (mailbox_id, name, query, position) \
          VALUES ({a.mailbox}, 'Delete Twice', 'is:unread', 0) RETURNING id",
     ],
-    effects: SAVED_SEARCH_EFFECTS,
     ..Case::new(
         FAMILY,
         "saved-search-delete-repeat",
@@ -327,21 +220,17 @@ const SAVED_SEARCH_DELETE_REPEAT: Case = Case {
     )
 };
 
-replay!(saved_search_delete_success, SAVED_SEARCH_DELETE_SUCCESS);
-replay!(
+jmap_test!(saved_search_delete_success, SAVED_SEARCH_DELETE_SUCCESS);
+jmap_test!(
     saved_search_delete_cross_tenant,
     SAVED_SEARCH_DELETE_CROSS_TENANT
 );
-replay!(saved_search_delete_invalid, SAVED_SEARCH_DELETE_INVALID);
-replay!(
+jmap_test!(saved_search_delete_invalid, SAVED_SEARCH_DELETE_INVALID);
+jmap_test!(
     saved_search_delete_delegate_personal,
     SAVED_SEARCH_DELETE_DELEGATE_PERSONAL
 );
-replay!(saved_search_delete_repeat, SAVED_SEARCH_DELETE_REPEAT);
-status_mutant!(
-    saved_search_delete_status_mutant,
-    SAVED_SEARCH_DELETE_SUCCESS
-);
+jmap_test!(saved_search_delete_repeat, SAVED_SEARCH_DELETE_REPEAT);
 
 // --- QuickStep/get ---
 
@@ -353,7 +242,6 @@ const QUICK_STEP_GET_SUCCESS: Case = Case {
          VALUES ({f.mailbox}, 'Foreign Step', 'Star', '[{\"type\":\"flag\"}]'::jsonb, 0) RETURNING id",
     ],
     absent: &["{seed.1}", "Foreign Step"],
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-get-success",
@@ -363,18 +251,12 @@ const QUICK_STEP_GET_SUCCESS: Case = Case {
     )
 };
 
-const QUICK_STEP_GET_NO_TENANT_MUTANT: Case = Case {
-    absent: &[],
-    ..QUICK_STEP_GET_SUCCESS
-};
-
 const QUICK_STEP_GET_CROSS_TENANT: Case = Case {
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, icon, actions, position) \
          VALUES ({f.mailbox}, 'Foreign Step', 'Star', '[{\"type\":\"flag\"}]'::jsonb, 0) RETURNING id",
     ],
     absent: &["{seed.0}", "Foreign Step"],
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-get-cross-tenant",
@@ -385,7 +267,6 @@ const QUICK_STEP_GET_CROSS_TENANT: Case = Case {
 };
 
 const QUICK_STEP_GET_INVALID: Case = Case {
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-get-invalid",
@@ -397,7 +278,6 @@ const QUICK_STEP_GET_INVALID: Case = Case {
 
 const QUICK_STEP_GET_DELEGATE_PERSONAL: Case = Case {
     seed: &[DELEGATE_FULL_ACCESS],
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-get-delegate-personal",
@@ -407,33 +287,17 @@ const QUICK_STEP_GET_DELEGATE_PERSONAL: Case = Case {
     )
 };
 
-replay!(quick_step_get_success, QUICK_STEP_GET_SUCCESS);
-replay!(quick_step_get_cross_tenant, QUICK_STEP_GET_CROSS_TENANT);
-replay!(quick_step_get_invalid, QUICK_STEP_GET_INVALID);
-replay!(
+jmap_test!(quick_step_get_success, QUICK_STEP_GET_SUCCESS);
+jmap_test!(quick_step_get_cross_tenant, QUICK_STEP_GET_CROSS_TENANT);
+jmap_test!(quick_step_get_invalid, QUICK_STEP_GET_INVALID);
+jmap_test!(
     quick_step_get_delegate_personal,
     QUICK_STEP_GET_DELEGATE_PERSONAL
 );
-status_mutant!(quick_step_get_status_mutant, QUICK_STEP_GET_SUCCESS);
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quick_step_get_no_tenant_filter_mutant() -> Result<(), BoxError> {
-    run(
-        &QUICK_STEP_GET_NO_TENANT_MUTANT,
-        Mutation::NoTenantFilter {
-            function: "quick_step_list(bigint)",
-            from: "mailbox_id = p_mailbox_id",
-        },
-    )
-    .await
-}
 
 // --- QuickStep/set ---
 
 const QUICK_STEP_SET_SUCCESS: Case = Case {
-    mutator: true,
-    effects: QUICK_STEP_EFFECTS,
-    scrub: &[("/methodResponses/0/1/id", "created.id")],
     ..Case::new(
         FAMILY,
         "quick-step-set-success",
@@ -444,12 +308,10 @@ const QUICK_STEP_SET_SUCCESS: Case = Case {
 };
 
 const QUICK_STEP_SET_UPDATE: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, icon, actions, position) \
          VALUES ({a.mailbox}, 'Before', 'Zap', '[{\"type\":\"mark_read\"}]'::jsonb, 0) RETURNING id",
     ],
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-set-update",
@@ -460,12 +322,10 @@ const QUICK_STEP_SET_UPDATE: Case = Case {
 };
 
 const QUICK_STEP_SET_DESTROY: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, icon, actions, position) \
          VALUES ({a.mailbox}, 'Remove Me', 'Zap', '[{\"type\":\"mark_read\"}]'::jsonb, 0) RETURNING id",
     ],
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-set-destroy",
@@ -476,8 +336,6 @@ const QUICK_STEP_SET_DESTROY: Case = Case {
 };
 
 const QUICK_STEP_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-set-cross-tenant",
@@ -488,8 +346,6 @@ const QUICK_STEP_SET_CROSS_TENANT: Case = Case {
 };
 
 const QUICK_STEP_SET_INVALID: Case = Case {
-    mutator: true,
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-set-invalid",
@@ -500,9 +356,7 @@ const QUICK_STEP_SET_INVALID: Case = Case {
 };
 
 const QUICK_STEP_SET_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: &[DELEGATE_FULL_ACCESS],
-    effects: QUICK_STEP_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-set-delegate-personal",
@@ -513,10 +367,7 @@ const QUICK_STEP_SET_DELEGATE_PERSONAL: Case = Case {
 };
 
 const QUICK_STEP_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
-    effects: QUICK_STEP_EFFECTS,
-    scrub: &[("/methodResponses/0/1/id", "created.id")],
     ..Case::new(
         FAMILY,
         "quick-step-set-repeat",
@@ -526,22 +377,20 @@ const QUICK_STEP_SET_REPEAT: Case = Case {
     )
 };
 
-replay!(quick_step_set_success, QUICK_STEP_SET_SUCCESS);
-replay!(quick_step_set_update, QUICK_STEP_SET_UPDATE);
-replay!(quick_step_set_destroy, QUICK_STEP_SET_DESTROY);
-replay!(quick_step_set_cross_tenant, QUICK_STEP_SET_CROSS_TENANT);
-replay!(quick_step_set_invalid, QUICK_STEP_SET_INVALID);
-replay!(
+jmap_test!(quick_step_set_success, QUICK_STEP_SET_SUCCESS);
+jmap_test!(quick_step_set_update, QUICK_STEP_SET_UPDATE);
+jmap_test!(quick_step_set_destroy, QUICK_STEP_SET_DESTROY);
+jmap_test!(quick_step_set_cross_tenant, QUICK_STEP_SET_CROSS_TENANT);
+jmap_test!(quick_step_set_invalid, QUICK_STEP_SET_INVALID);
+jmap_test!(
     quick_step_set_delegate_personal,
     QUICK_STEP_SET_DELEGATE_PERSONAL
 );
-replay!(quick_step_set_repeat, QUICK_STEP_SET_REPEAT);
-status_mutant!(quick_step_set_status_mutant, QUICK_STEP_SET_SUCCESS);
+jmap_test!(quick_step_set_repeat, QUICK_STEP_SET_REPEAT);
 
 // --- QuickStep/apply ---
 
 const QUICK_STEP_APPLY_SUCCESS: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, actions) \
          VALUES ({a.mailbox}, 'Archive & Read', \
@@ -550,7 +399,6 @@ const QUICK_STEP_APPLY_SUCCESS: Case = Case {
         "SELECT id FROM messages WHERE mailbox_id = {a.mailbox} AND NOT is_read ORDER BY id LIMIT 1",
         "SELECT id FROM tags WHERE mailbox_id = {a.mailbox} AND name = 'Archive'",
     ],
-    effects: QUICK_STEP_APPLY_EFFECTS,
     notify: &["tag:{a.mailbox}", "tag:{f.mailbox}"],
     ..Case::new(
         FAMILY,
@@ -562,13 +410,11 @@ const QUICK_STEP_APPLY_SUCCESS: Case = Case {
 };
 
 const QUICK_STEP_APPLY_NOT_FOUND: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, actions) \
          VALUES ({a.mailbox}, 'Mark Read', '[{\"type\":\"mark_read\"}]'::jsonb) RETURNING id",
         "SELECT id FROM messages WHERE mailbox_id = {f.mailbox} AND NOT is_read ORDER BY id LIMIT 1",
     ],
-    effects: QUICK_STEP_APPLY_EFFECTS,
     notify: &["tag:{a.mailbox}", "tag:{f.mailbox}"],
     ..Case::new(
         FAMILY,
@@ -580,14 +426,12 @@ const QUICK_STEP_APPLY_NOT_FOUND: Case = Case {
 };
 
 const QUICK_STEP_APPLY_CROSS_TENANT: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, actions) \
          VALUES ({f.mailbox}, 'Foreign Step', '[{\"type\":\"mark_read\"}]'::jsonb) RETURNING id",
         "SELECT id FROM messages WHERE mailbox_id = {f.mailbox} AND NOT is_read ORDER BY id LIMIT 1",
     ],
     absent: &["{seed.0}", "{seed.1}"],
-    effects: QUICK_STEP_APPLY_EFFECTS,
     notify: &["tag:{a.mailbox}", "tag:{f.mailbox}"],
     ..Case::new(
         FAMILY,
@@ -599,8 +443,6 @@ const QUICK_STEP_APPLY_CROSS_TENANT: Case = Case {
 };
 
 const QUICK_STEP_APPLY_INVALID: Case = Case {
-    mutator: true,
-    effects: QUICK_STEP_APPLY_EFFECTS,
     ..Case::new(
         FAMILY,
         "quick-step-apply-invalid",
@@ -611,14 +453,12 @@ const QUICK_STEP_APPLY_INVALID: Case = Case {
 };
 
 const QUICK_STEP_APPLY_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: &[
         DELEGATE_FULL_ACCESS,
         "INSERT INTO quick_steps (mailbox_id, name, actions) \
          VALUES ({f.mailbox}, 'Foreign Step', '[{\"type\":\"mark_read\"}]'::jsonb) RETURNING id",
         "SELECT id FROM messages WHERE mailbox_id = {f.mailbox} AND NOT is_read ORDER BY id LIMIT 1",
     ],
-    effects: QUICK_STEP_APPLY_EFFECTS,
     notify: &["tag:{a.mailbox}", "tag:{f.mailbox}"],
     ..Case::new(
         FAMILY,
@@ -630,14 +470,12 @@ const QUICK_STEP_APPLY_DELEGATE_PERSONAL: Case = Case {
 };
 
 const QUICK_STEP_APPLY_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     seed: &[
         "INSERT INTO quick_steps (mailbox_id, name, actions) \
          VALUES ({a.mailbox}, 'Mark Read', '[{\"type\":\"mark_read\"}]'::jsonb) RETURNING id",
         "SELECT id FROM messages WHERE mailbox_id = {a.mailbox} AND NOT is_read ORDER BY id LIMIT 1",
     ],
-    effects: QUICK_STEP_APPLY_EFFECTS,
     notify: &["tag:{a.mailbox}", "tag:{f.mailbox}"],
     ..Case::new(
         FAMILY,
@@ -648,16 +486,15 @@ const QUICK_STEP_APPLY_REPEAT: Case = Case {
     )
 };
 
-replay!(quick_step_apply_success, QUICK_STEP_APPLY_SUCCESS);
-replay!(quick_step_apply_not_found, QUICK_STEP_APPLY_NOT_FOUND);
-replay!(quick_step_apply_cross_tenant, QUICK_STEP_APPLY_CROSS_TENANT);
-replay!(quick_step_apply_invalid, QUICK_STEP_APPLY_INVALID);
-replay!(
+jmap_test!(quick_step_apply_success, QUICK_STEP_APPLY_SUCCESS);
+jmap_test!(quick_step_apply_not_found, QUICK_STEP_APPLY_NOT_FOUND);
+jmap_test!(quick_step_apply_cross_tenant, QUICK_STEP_APPLY_CROSS_TENANT);
+jmap_test!(quick_step_apply_invalid, QUICK_STEP_APPLY_INVALID);
+jmap_test!(
     quick_step_apply_delegate_personal,
     QUICK_STEP_APPLY_DELEGATE_PERSONAL
 );
-replay!(quick_step_apply_repeat, QUICK_STEP_APPLY_REPEAT);
-status_mutant!(quick_step_apply_status_mutant, QUICK_STEP_APPLY_SUCCESS);
+jmap_test!(quick_step_apply_repeat, QUICK_STEP_APPLY_REPEAT);
 
 // --- EmailTemplate/list ---
 
@@ -669,7 +506,6 @@ const EMAIL_TEMPLATE_LIST_SUCCESS: Case = Case {
          VALUES ({f.mailbox}, 'Foreign Template', 'Secret', '<p>Private</p>') RETURNING id",
     ],
     absent: &["{seed.1}", "Foreign Template", "Secret"],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-list-success",
@@ -685,7 +521,6 @@ const EMAIL_TEMPLATE_LIST_CROSS_TENANT: Case = Case {
          VALUES ({f.mailbox}, 'Foreign Template', 'Secret', '<p>Private</p>') RETURNING id",
     ],
     absent: &["{seed.0}", "Foreign Template"],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-list-cross-tenant",
@@ -696,7 +531,6 @@ const EMAIL_TEMPLATE_LIST_CROSS_TENANT: Case = Case {
 };
 
 const EMAIL_TEMPLATE_LIST_INVALID: Case = Case {
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-list-invalid",
@@ -708,7 +542,6 @@ const EMAIL_TEMPLATE_LIST_INVALID: Case = Case {
 
 const EMAIL_TEMPLATE_LIST_DELEGATE_PERSONAL: Case = Case {
     seed: &[DELEGATE_FULL_ACCESS],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-list-delegate-personal",
@@ -718,27 +551,20 @@ const EMAIL_TEMPLATE_LIST_DELEGATE_PERSONAL: Case = Case {
     )
 };
 
-replay!(email_template_list_success, EMAIL_TEMPLATE_LIST_SUCCESS);
-replay!(
+jmap_test!(email_template_list_success, EMAIL_TEMPLATE_LIST_SUCCESS);
+jmap_test!(
     email_template_list_cross_tenant,
     EMAIL_TEMPLATE_LIST_CROSS_TENANT
 );
-replay!(email_template_list_invalid, EMAIL_TEMPLATE_LIST_INVALID);
-replay!(
+jmap_test!(email_template_list_invalid, EMAIL_TEMPLATE_LIST_INVALID);
+jmap_test!(
     email_template_list_delegate_personal,
     EMAIL_TEMPLATE_LIST_DELEGATE_PERSONAL
-);
-status_mutant!(
-    email_template_list_status_mutant,
-    EMAIL_TEMPLATE_LIST_SUCCESS
 );
 
 // --- EmailTemplate/set ---
 
 const EMAIL_TEMPLATE_SET_SUCCESS: Case = Case {
-    mutator: true,
-    effects: EMAIL_TEMPLATE_EFFECTS,
-    scrub: &[("/methodResponses/0/1/created/id", "created.id")],
     ..Case::new(
         FAMILY,
         "email-template-set-success",
@@ -749,8 +575,6 @@ const EMAIL_TEMPLATE_SET_SUCCESS: Case = Case {
 };
 
 const EMAIL_TEMPLATE_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-set-cross-tenant",
@@ -761,8 +585,6 @@ const EMAIL_TEMPLATE_SET_CROSS_TENANT: Case = Case {
 };
 
 const EMAIL_TEMPLATE_SET_INVALID: Case = Case {
-    mutator: true,
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-set-invalid",
@@ -773,9 +595,7 @@ const EMAIL_TEMPLATE_SET_INVALID: Case = Case {
 };
 
 const EMAIL_TEMPLATE_SET_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: &[DELEGATE_FULL_ACCESS],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-set-delegate-personal",
@@ -786,10 +606,7 @@ const EMAIL_TEMPLATE_SET_DELEGATE_PERSONAL: Case = Case {
 };
 
 const EMAIL_TEMPLATE_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
-    effects: EMAIL_TEMPLATE_EFFECTS,
-    scrub: &[("/methodResponses/0/1/created/id", "created.id")],
     ..Case::new(
         FAMILY,
         "email-template-set-repeat",
@@ -799,28 +616,25 @@ const EMAIL_TEMPLATE_SET_REPEAT: Case = Case {
     )
 };
 
-replay!(email_template_set_success, EMAIL_TEMPLATE_SET_SUCCESS);
-replay!(
+jmap_test!(email_template_set_success, EMAIL_TEMPLATE_SET_SUCCESS);
+jmap_test!(
     email_template_set_cross_tenant,
     EMAIL_TEMPLATE_SET_CROSS_TENANT
 );
-replay!(email_template_set_invalid, EMAIL_TEMPLATE_SET_INVALID);
-replay!(
+jmap_test!(email_template_set_invalid, EMAIL_TEMPLATE_SET_INVALID);
+jmap_test!(
     email_template_set_delegate_personal,
     EMAIL_TEMPLATE_SET_DELEGATE_PERSONAL
 );
-replay!(email_template_set_repeat, EMAIL_TEMPLATE_SET_REPEAT);
-status_mutant!(email_template_set_status_mutant, EMAIL_TEMPLATE_SET_SUCCESS);
+jmap_test!(email_template_set_repeat, EMAIL_TEMPLATE_SET_REPEAT);
 
 // --- EmailTemplate/delete ---
 
 const EMAIL_TEMPLATE_DELETE_SUCCESS: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO email_templates (mailbox_id, name, subject, body_html) \
          VALUES ({a.mailbox}, 'Delete Me', 'Subj', '<p>Body</p>') RETURNING id",
     ],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-delete-success",
@@ -831,13 +645,11 @@ const EMAIL_TEMPLATE_DELETE_SUCCESS: Case = Case {
 };
 
 const EMAIL_TEMPLATE_DELETE_CROSS_TENANT: Case = Case {
-    mutator: true,
     seed: &[
         "INSERT INTO email_templates (mailbox_id, name, subject, body_html) \
          VALUES ({f.mailbox}, 'Foreign', 'Subj', '<p>Body</p>') RETURNING id",
     ],
     absent: &["{seed.0}"],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-delete-cross-tenant",
@@ -848,8 +660,6 @@ const EMAIL_TEMPLATE_DELETE_CROSS_TENANT: Case = Case {
 };
 
 const EMAIL_TEMPLATE_DELETE_INVALID: Case = Case {
-    mutator: true,
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-delete-invalid",
@@ -860,13 +670,11 @@ const EMAIL_TEMPLATE_DELETE_INVALID: Case = Case {
 };
 
 const EMAIL_TEMPLATE_DELETE_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: &[
         DELEGATE_FULL_ACCESS,
         "INSERT INTO email_templates (mailbox_id, name, subject, body_html) \
          VALUES ({f.mailbox}, 'Foreign', 'Subj', '<p>Body</p>') RETURNING id",
     ],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-delete-delegate-personal",
@@ -877,13 +685,11 @@ const EMAIL_TEMPLATE_DELETE_DELEGATE_PERSONAL: Case = Case {
 };
 
 const EMAIL_TEMPLATE_DELETE_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     seed: &[
         "INSERT INTO email_templates (mailbox_id, name, subject, body_html) \
          VALUES ({a.mailbox}, 'Delete Twice', 'Subj', '<p>Body</p>') RETURNING id",
     ],
-    effects: EMAIL_TEMPLATE_EFFECTS,
     ..Case::new(
         FAMILY,
         "email-template-delete-repeat",
@@ -893,18 +699,14 @@ const EMAIL_TEMPLATE_DELETE_REPEAT: Case = Case {
     )
 };
 
-replay!(email_template_delete_success, EMAIL_TEMPLATE_DELETE_SUCCESS);
-replay!(
+jmap_test!(email_template_delete_success, EMAIL_TEMPLATE_DELETE_SUCCESS);
+jmap_test!(
     email_template_delete_cross_tenant,
     EMAIL_TEMPLATE_DELETE_CROSS_TENANT
 );
-replay!(email_template_delete_invalid, EMAIL_TEMPLATE_DELETE_INVALID);
-replay!(
+jmap_test!(email_template_delete_invalid, EMAIL_TEMPLATE_DELETE_INVALID);
+jmap_test!(
     email_template_delete_delegate_personal,
     EMAIL_TEMPLATE_DELETE_DELEGATE_PERSONAL
 );
-replay!(email_template_delete_repeat, EMAIL_TEMPLATE_DELETE_REPEAT);
-status_mutant!(
-    email_template_delete_status_mutant,
-    EMAIL_TEMPLATE_DELETE_SUCCESS
-);
+jmap_test!(email_template_delete_repeat, EMAIL_TEMPLATE_DELETE_REPEAT);

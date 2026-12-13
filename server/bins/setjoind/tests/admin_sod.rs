@@ -1,19 +1,11 @@
-//! F01 slice `sod` frozen-Go oracle, replayed without a Go upstream.
+//! Just-in-time role windows and activation policies.
 use crate::admin_sod_oracle;
 use crate::common;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            admin_sod_oracle::run($action, $kind, None).await
-        }
-    };
-}
-macro_rules! fault {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            admin_sod_oracle::run($action, $kind, Some($fault)).await
+            admin_sod_oracle::run($action, $kind).await
         }
     };
 }
@@ -24,7 +16,6 @@ case!(my_roles_configured, "my-roles", "configured");
 case!(my_roles_configured_array, "my-roles", "configured-array");
 case!(my_roles_cold_start, "my-roles", "cold-start");
 case!(my_roles_ignored_query, "my-roles", "ignored-query");
-case!(my_roles_status_mutant, "my-roles", "success-status-mutant");
 
 case!(activate_success, "activate", "success");
 case!(activate_repeat, "activate", "repeat");
@@ -67,8 +58,6 @@ case!(activate_padded, "activate", "padded");
 case!(activate_oversize, "activate", "oversize");
 case!(activate_bad_id, "activate", "bad-id");
 case!(activate_approval, "activate", "approval");
-case!(activate_status_mutant, "activate", "success-status-mutant");
-fault!(activate_no_audit_fault, "activate", "success", "no-audit");
 
 case!(deactivate_success, "deactivate", "success");
 case!(deactivate_repeat, "deactivate", "repeat");
@@ -76,17 +65,6 @@ case!(deactivate_foreign, "deactivate", "foreign");
 case!(deactivate_direct, "deactivate", "direct");
 case!(deactivate_unknown_role, "deactivate", "unknown-role");
 case!(deactivate_bad_id, "deactivate", "bad-id");
-case!(
-    deactivate_status_mutant,
-    "deactivate",
-    "success-status-mutant"
-);
-fault!(
-    deactivate_no_audit_fault,
-    "deactivate",
-    "success",
-    "no-audit"
-);
 
 case!(policy_get_success, "policy-get", "success");
 case!(policy_get_fallback, "policy-get", "fallback");
@@ -100,11 +78,6 @@ case!(policy_get_missing, "policy-get", "missing");
 case!(policy_get_bad_id, "policy-get", "bad-id");
 case!(policy_get_denied, "policy-get", "denied");
 case!(policy_get_foreign, "policy-get", "foreign");
-case!(
-    policy_get_status_mutant,
-    "policy-get",
-    "success-status-mutant"
-);
 
 case!(policy_put_success, "policy-put", "success");
 case!(policy_put_update, "policy-put", "update");
@@ -121,11 +94,6 @@ case!(policy_put_denied, "policy-put", "denied");
 case!(policy_put_foreign, "policy-put", "foreign");
 case!(policy_put_folded, "policy-put", "folded");
 case!(policy_put_justified, "policy-put", "justified");
-case!(
-    policy_put_status_mutant,
-    "policy-put",
-    "success-status-mutant"
-);
 
 #[tokio::test]
 async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), common::BoxError> {

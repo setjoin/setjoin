@@ -1,154 +1,141 @@
-//! Go `encoding/json` request decoding for the F06 HTTP slices (#684).
+//! Mail security JSON request types. Field names are exact.
 
-use serde::de::{MapAccess, Visitor};
-use setjoin_http_wire::input::{fold, go_json_bytes, read_first_json as read_json_first};
+use setjoin_http_wire::input::read_json_object;
 
-/// One decoded field: `prev` is what the struct held before this key was read.
-pub trait GoField: Sized {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, prev: Self) -> Result<Self, M::Error>;
-}
-impl GoField for String {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, prev: Self) -> Result<Self, M::Error> {
-        Ok(map.next_value::<Option<String>>()?.unwrap_or(prev))
+fn pattern_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<i64>, D::Error> {
+    let id: i64 = serde::Deserialize::deserialize(decoder)?;
+    if id <= 0 {
+        return Err(serde::de::Error::custom("expected a positive pattern id"));
     }
-}
-impl GoField for bool {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, prev: Self) -> Result<Self, M::Error> {
-        Ok(map.next_value::<Option<bool>>()?.unwrap_or(prev))
-    }
-}
-impl GoField for Option<i64> {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, prev: Self) -> Result<Self, M::Error> {
-        Ok(map.next_value::<Option<i64>>()?.or(prev))
-    }
-}
-impl GoField for i64 {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, prev: Self) -> Result<Self, M::Error> {
-        Ok(map.next_value::<Option<i64>>()?.unwrap_or(prev))
-    }
-}
-impl GoField for Option<String> {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, _: Self) -> Result<Self, M::Error> {
-        map.next_value::<Option<String>>()
-    }
-}
-impl GoField for Option<bool> {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, _: Self) -> Result<Self, M::Error> {
-        map.next_value::<Option<bool>>()
-    }
-}
-impl GoField for Option<Vec<String>> {
-    fn read<'de, M: MapAccess<'de>>(map: &mut M, _: Self) -> Result<Self, M::Error> {
-        Ok(map
-            .next_value::<Option<Vec<Option<String>>>>()?
-            .map(|items| items.into_iter().map(Option::unwrap_or_default).collect()))
-    }
+    Ok(Some(id))
 }
 
-macro_rules! go_body {
-    ($name:ident, $strict:expr, { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        pub struct $name { $(pub $field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match fold(&key).as_str() {
-                                $($key => {
-                                    body.$field = GoField::read(&mut map, std::mem::take(&mut body.$field))?;
-                                })+
-                                _ => {
-                                    if $strict {
-                                        return Err(serde::de::Error::custom("unknown field"));
-                                    }
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SenderList {
+    pub safe: Option<Vec<String>>,
+    pub blocked: Option<Vec<String>>,
+    #[serde(rename = "expectedGeneration")]
+    pub expected_generation: String,
+    #[serde(rename = "operationId")]
+    pub operation_id: String,
 }
 
-go_body!(SenderList, false, {
-    safe: Option<Vec<String>> = "safe",
-    blocked: Option<Vec<String>> = "blocked",
-    expected_generation: String = "expectedgeneration",
-    operation_id: String = "operationid",
-});
-go_body!(Sender, false, { sender: String = "sender" });
-go_body!(External, false, { enabled: Option<bool> = "enabled" });
-go_body!(Report, false, {
-    email_id: String = "emailid",
-    kind: String = "type",
-    note: String = "note",
-});
-go_body!(TlsPolicy, false, {
-    enforce: Option<Vec<String>> = "enforce_domains",
-    skip: Option<Vec<String>> = "skip_domains",
-    pqc_enabled: Option<bool> = "pqc_enabled",
-    mode: String = "global_mode",
-});
-go_body!(DlpPattern, false, {
-    id: Option<i64> = "id",
-    name: String = "name",
-    regex: String = "regex",
-    severity: String = "severity",
-    enabled: bool = "enabled",
-});
-go_body!(AntiPhishBody, false, {
-    display_name: bool = "display_name_enabled",
-    lookalike: bool = "lookalike_enabled",
-    contact_graph: bool = "contact_graph_enabled",
-    strict_mode: bool = "strict_mode",
-    domains: Option<Vec<String>> = "exclusion_domains",
-    users: Option<Vec<String>> = "exclusion_users",
-});
-go_body!(LinkClaims, false, {
-    url: String = "u",
-    message_id: String = "m",
-    mailbox: i64 = "b",
-    expires: i64 = "e",
-});
-go_body!(IpRule, false, {
-    cidr: String = "cidr",
-    action: String = "action",
-    description: String = "description",
-    expires: Option<String> = "expiresat",
-});
-go_body!(ControlAction, true, {
-    mailbox_id: String = "mailboxid",
-    message_id: String = "messageid",
-    received_at: String = "receivedat",
-    operation_id: String = "operationid",
-    action: String = "action",
-    expected_generation: String = "expectedgeneration",
-    target_operation_id: String = "targetoperationid",
-});
-go_body!(SpamTrain, false, {
-    user_id: i64 = "user_id",
-    message_id: i64 = "message_id",
-    is_spam: bool = "is_spam",
-});
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sender {
+    pub sender: String,
+}
 
-pub(super) async fn lenient<T: serde::de::DeserializeOwned>(
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct External {
+    pub enabled: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Report {
+    #[serde(rename = "emailId")]
+    pub email_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub note: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TlsPolicy {
+    #[serde(rename = "enforce_domains")]
+    pub enforce: Option<Vec<String>>,
+    #[serde(rename = "skip_domains")]
+    pub skip: Option<Vec<String>>,
+    pub pqc_enabled: Option<bool>,
+    #[serde(rename = "global_mode")]
+    pub mode: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DlpPattern {
+    // The full replacement allocates fresh IDs. Validate a returned ID but never use it as authority.
+    #[serde(rename = "id", default, deserialize_with = "pattern_id")]
+    _id: Option<i64>,
+    pub name: String,
+    pub regex: String,
+    pub severity: String,
+    pub enabled: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AntiPhishBody {
+    #[serde(rename = "display_name_enabled")]
+    pub display_name: bool,
+    #[serde(rename = "lookalike_enabled")]
+    pub lookalike: bool,
+    #[serde(rename = "contact_graph_enabled")]
+    pub contact_graph: bool,
+    pub strict_mode: bool,
+    #[serde(rename = "exclusion_domains")]
+    pub domains: Option<Vec<String>>,
+    #[serde(rename = "exclusion_users")]
+    pub users: Option<Vec<String>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinkClaims {
+    #[serde(rename = "u")]
+    pub url: String,
+    #[serde(rename = "m")]
+    pub message_id: String,
+    #[serde(rename = "b")]
+    pub mailbox: i64,
+    #[serde(rename = "e")]
+    pub expires: i64,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IpRule {
+    pub cidr: String,
+    pub action: String,
+    pub description: String,
+    #[serde(rename = "expiresAt")]
+    pub expires: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlAction {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: String,
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "operationId")]
+    pub operation_id: String,
+    pub action: String,
+    #[serde(rename = "expectedGeneration")]
+    pub expected_generation: String,
+    #[serde(rename = "targetOperationId")]
+    pub target_operation_id: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpamTrain {
+    pub user_id: i64,
+    pub message_id: i64,
+    pub is_spam: bool,
+}
+
+pub(super) async fn request<T: serde::de::DeserializeOwned>(
     r: &mut hyper::Request<super::Body>,
 ) -> Result<T, ()> {
-    read_json_first(r, usize::MAX).await
+    read_json_object(r, 1 << 20).await
 }
 
 pub async fn strict_one<T: serde::de::DeserializeOwned>(
@@ -161,25 +148,10 @@ pub async fn one_capped<T: serde::de::DeserializeOwned>(
     r: &mut hyper::Request<super::Body>,
     cap: usize,
 ) -> Result<T, bool> {
-    let (bytes, over) = setjoin_http_wire::input::read_capped(r, cap)
+    setjoin_http_wire::input::read_bounded_json::<setjoin_http_wire::input::Object<T>>(r, cap)
         .await
-        .map_err(|_| true)?;
-    let fixed = go_json_bytes(&bytes);
-    let mut stream = serde_json::Deserializer::from_slice(&fixed).into_iter::<T>();
-    let value = match stream.next() {
-        Some(Ok(value)) => value,
-        _ => return Err(true),
-    };
-    let rest = &fixed[stream.byte_offset()..];
-    if !over
-        && rest
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        Ok(value)
-    } else {
-        Err(false)
-    }
+        .map(|v| v.0)
+        .map_err(|error| !matches!(error, setjoin_http_wire::input::JsonBodyError::Trailing))
 }
 
 pub fn normalize_sender(raw: &str) -> String {
@@ -231,19 +203,10 @@ fn valid_email(email: &str) -> bool {
         && !domain.contains('_')
 }
 
-pub use setjoin_http_wire::go_string;
+pub use setjoin_http_wire::json_string;
 
-pub fn go_strings(items: &Option<Vec<String>>) -> String {
-    match items {
-        None => "null".into(),
-        Some(list) => format!(
-            "[{}]",
-            list.iter()
-                .map(|s| go_string(s))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-    }
+pub fn string_list_json(items: &Option<Vec<String>>) -> String {
+    serde_json::json!(items).to_string()
 }
 
 /// Go's `time.Parse(time.RFC3339, raw)`.

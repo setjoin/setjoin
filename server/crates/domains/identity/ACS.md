@@ -1,10 +1,10 @@
 # SAML verified ACS (#546, owner-approved feature 2026-11-08, decision on #534)
 
-New feature, not parity: frozen Go's ACS returned 404 and verified nothing. Go stays
-frozen and keeps working; the Rust ACS is `POST /auth/saml/{idp}/acs`
-(`bins/auth/src/saml.rs`), the verification is `src/saml_acs/` (pure, no I/O), the
-registration side is `src/saml_flow.rs`. SP-initiated login and link; IdP-initiated SSO
-only for a registration with `allow_idp_initiated` (V281, default false).
+The Auth listener serves `POST /auth/saml/{idp}/acs`
+(`bins/auth/src/saml.rs`). Verification lives in `src/saml_acs/` (pure, no I/O).
+`src/saml_flow.rs` handles registration. Support SP-initiated login and
+linking. Allow IdP-initiated SSO only for a registration with
+`allow_idp_initiated` (V281, default false).
 
 ## Trust rule
 
@@ -58,7 +58,7 @@ element differ from the signed one.
 3. Verify, then `rust_identity_saml_consume`: one atomic call consumes the request ID and
    the assertion ID in `saml_assertion_replay` (V281) until NotOnOrAfter plus skew. The
    table is worker-only (FORCE RLS, policy for `setjoin_worker` alone: `setjoin_app` sees nothing and cannot insert);
-   the reducer is SECURITY DEFINER, worker-owned. Frozen Go cannot touch it.
+   the reducer is SECURITY DEFINER and worker-owned.
 4. Identity: the link is (registration IdP entity ID, NameID) through the normalized
    `identity_auth_resolve('saml',...)` or the legacy `users.saml_name_id/saml_idp_entity_id`
    pair; never an address. Unlinked: the OIDC RP policy unchanged (registration
@@ -99,15 +99,13 @@ Register at the IdP: SP entity ID = the AuthnRequest Issuer `{root}/saml/metadat
 `{root}/auth/saml/{percent-encoded IdP entity ID}/acs` (HTTP-POST), a stable NameID format
 (persistent, email or unspecified), SHA-256 signatures, assertion or response signed.
 
-## Tests and mutants
+## Verification
 
-`tests/saml_acs.rs` (library, one test per check), `tests/saml_acs_c14n.rs`, auth
-`tests/saml_acs.rs` (HTTP, database), auth `tests/saml_interop.rs` (SimpleSAMLphp in a
-`gofree-samlacs-` container). `scripts/dev/test-samlacs-mutants.py` restores each check's
-absence (`SETJOIN_SAMLACS_MUTANT`, feature `oracle-mutants`) and requires its test to fail.
-Divergence entries for the old ACS 404 goldens and the changed login goldens:
-`tests/conformance/identity-saml/divergences.json` (`feature/`, owner-approved feature
-2026-11-08 (#534), sha256-pinned).
+In `setjoin-identity` run the `saml_acs` target and `suite_misc` group
+`saml_acs_c14n`. In `setjoin-auth` run the `saml_acs` target for HTTP and
+database checks and `suite_misc` group `saml_interop` for the SimpleSAMLphp
+peer. The [SAML service provider cases](../../../tests/conformance/identity-saml/README.md)
+check request binding, metadata, redirects and committed link effects.
 
 ## Known limits
 

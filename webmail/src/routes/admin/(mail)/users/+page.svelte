@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { impersonateUser, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { impersonateUser, adminPermissions, authGeneration, authIdentity, hasPermission, user } from '$lib/stores/auth';
 	import { formatBytes } from '$lib/utils/display';
 	import {
 		adminFetch,
@@ -22,6 +22,7 @@
 		adminMailboxPurgeSchedule,
 		adminRetainedMailboxes,
 		adminDeptTree,
+		adminDeptAssignUser,
 		type AdminUser,
 		type MailboxLifecyclePreview,
 		type RetainedMailbox,
@@ -70,6 +71,22 @@
 	let editingUser = $state<AdminUser | null>(null);
 	let editDisplayName = $state('');
 	let editDeptId = $state<number | null>(null);
+	let nameSaved = $state(false);
+	let savingEdit = $state(false);
+	const canRename = $derived(hasPermission($adminPermissions, 'users.suspend'));
+	const canAssign = $derived(hasPermission($adminPermissions, 'users.create') && !deptsLoadError);
+	const nameChanged = $derived(editingUser !== null && editDisplayName !== editingUser.displayName);
+	const deptChanged = $derived(editDeptId !== (editingUser?.departmentId ?? null));
+	const canSaveEdit = $derived(!savingEdit && (nameChanged || deptChanged)
+		&& (!nameChanged || canRename) && (!deptChanged || canAssign));
+	const actor = $derived($user ? authIdentity($user) : null);
+
+	// A profile response may arrive after the editor or the admin session is gone.
+	$effect(() => {
+		void actor;
+		void $authGeneration;
+		return () => { editingUser = null; savingEdit = false; };
+	});
 
 	let pwdUser = $state<AdminUser | null>(null);
 	let newPassword = $state('');
@@ -248,16 +265,51 @@
 		catch (e) { error = parseError(e).message; }
 	}
 
-	async function saveEdit() {
-		if (!editingUser) return;
+	function openEdit(u: AdminUser) {
+		editingUser = u;
+		editDisplayName = u.displayName;
+		editDeptId = u.departmentId ?? null;
+		nameSaved = false;
 		editErrors = {};
-		const eResult = validate({ displayName: [maxLength(128)] }, { displayName: normalize(editDisplayName) });
-		if (!eResult.valid) { editErrors = eResult.errors; return; }
+	}
+
+	async function saveEdit() {
+		const target = editingUser;
+		if (!target || !canSaveEdit) return;
+		editErrors = {};
+		const displayName = normalize(editDisplayName);
+		const departmentId = editDeptId;
+		if (nameChanged) {
+			const eResult = validate({ displayName: [required(), maxLength(128)] }, { displayName });
+			if (!eResult.valid) { editErrors = eResult.errors; return; }
+		}
+		savingEdit = true;
 		try {
-			await adminUserUpdate(editingUser.id, { displayName: editDisplayName, departmentId: editDeptId ?? undefined });
+			if (nameChanged) {
+				nameSaved = false;
+				await adminUserUpdate(target.id, { displayName });
+				if (editingUser !== target) return;
+				// Keep the committed name visible and do not replay the update on retry.
+				target.displayName = displayName;
+				editDisplayName = displayName;
+				nameSaved = true;
+			}
+			if (deptChanged) {
+				if (!canAssign) throw new Error(t('admin.users.department_permission_changed'));
+				await adminDeptAssignUser(target.id, departmentId);
+				if (editingUser !== target) return;
+			}
 			editingUser = null;
+			savingEdit = false;
 			await refreshUsers();
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) {
+			if (editingUser !== target) return;
+			savingEdit = false;
+			const message = parseError(e).message;
+			editErrors.server = nameSaved
+				? t('admin.users.department_save_failed', { message })
+				: message;
+		}
 	}
 
 	async function savePassword() {
@@ -445,7 +497,7 @@
 						<Switch checked={u.isLocalAdmin} aria-label={t('admin.users.local_admin', { email: u.email })} disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={() => toggleAdmin(u)} />
 					{:else if col.key === 'actions'}
 						<div class="sj-actions">
-							<Button variant="ghost" size="sm" onclick={() => { editingUser = u; editDisplayName = u.displayName || ''; editDeptId = u.departmentId ?? null; }} disabled={!hasPermission($adminPermissions, 'users.suspend')}>Edit</Button>
+							<Button variant="ghost" size="sm" onclick={() => openEdit(u)} disabled={!canRename && !canAssign}>{t('admin.common.edit')}</Button>
 							<Button variant="ghost" size="sm" onclick={() => { pwdUser = u; newPassword = ''; }} disabled={!hasPermission($adminPermissions, 'users.password_reset') || !u.manageable}>Password</Button>
 							<Button variant="ghost" size="sm" onclick={() => loadAliases(u)}>Aliases</Button>
 							<Button variant="ghost" size="sm" onclick={() => loadQuota(u)}>Quota</Button>
@@ -535,28 +587,29 @@
 
 	{#if editingUser}
 	{@const showEditOpen = editingUser != null}
-	<Dialog open={showEditOpen} title="Edit user" onClose={() => editingUser = null}>
+	<Dialog open={showEditOpen} title={t('admin.users.edit')} onClose={savingEdit ? undefined : () => editingUser = null}>
 		{#snippet children()}
 			<p class="sj-dialog-sub">{(editingUser as AdminUser).email}</p>
-			<Input label="Display name" placeholder="Display name" value={editDisplayName}
+			<Input label={t('settings.display_name')} value={editDisplayName} disabled={savingEdit || !canRename}
 				oninput={(e) => editDisplayName = (e.target as HTMLInputElement).value}
-				error={editErrors.displayName} maxlength={128} />
+				error={editErrors.displayName} maxlength={128} required />
 			<div class="form-group" style="margin-top:8px">
-				<label for="edit-dept">Department</label>
+				<label for="edit-dept">{t('directory.department')}</label>
 				{#if deptsLoadError}
 					<p class="sj-field-error">{deptsLoadError}</p>
 				{/if}
-				<select id="edit-dept" bind:value={editDeptId}>
-					<option value={null}>No department</option>
+				<select id="edit-dept" bind:value={editDeptId} disabled={savingEdit || !canAssign}>
+					<option value={null}>{t('admin.users.no_department')}</option>
 					{#each flatDeptList as d (d.id)}
 						<option value={d.id}>{d.path}</option>
 					{/each}
 				</select>
 			</div>
+			{#if editErrors.server}<p class="sj-dialog-error" role="alert">{editErrors.server}</p>{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={saveEdit} disabled={!hasPermission($adminPermissions, 'users.suspend')}>Save</Button>
-			<Button variant="ghost" onclick={() => editingUser = null}>Cancel</Button>
+			<Button variant="primary" onclick={saveEdit} disabled={!canSaveEdit}>{t('common.save')}</Button>
+			<Button variant="ghost" onclick={() => editingUser = null} disabled={savingEdit}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 	{/if}

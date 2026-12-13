@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # check-server-rust.sh — the Rust server tests gate the build (#211).
 #
-# Checks workspace family isolation, licence exceptions, cargo-deny licence,
-# source, ban and advisory policy, the recorded-oracle floor, selected replay/mutant tests,
-# and per-route Rust coverage (Python 3.11+, cargo-deny 0.19.0, llvm-tools).
+# Checks workspace family isolation, licence exceptions, cargo-deny policy and
+# native test evidence (Python 3.11+, cargo-deny 0.19.0 and llvm-tools).
 # Runs every server-rust Cargo root with `cargo test --locked`:
 #   1. server/                        — workspace: bins/setjoind (front door,
 #                                            fake-upstream proxy tests), authz, contracts,
 #                                            db, domains/jmap, domains/recording, pg, push, schema,
-#                                            sql-catalog (#541), tests/conformance (DB-backed parity
-#                                            oracles), tests/sql-contracts (#541 verifier)
+#                                            sql-catalog (#541), tests/conformance (DB-backed native
+#                                            fixtures), tests/sql-contracts (#541 verifier)
 #      Includes shared HTTP Problem and escaping regressions in crates/http-wire (#681).
 #      Includes shared certificate/PEM/trust foundation in crates/certificates (#526).
 #      Includes shared spam model and inbound scoring in crates/spam (#526).
@@ -22,7 +21,7 @@
 # (the lane is still red; the full list of failing targets is reported once, #421).
 # A failing, ignored, or non-compiling test, a stale lockfile, or a root that
 # runs zero tests is red. bench-mark-read has no external
-# dependencies and always runs --offline. The workspace (setjoin-pg: tokio-postgres + deadpool-postgres;
+# dependencies and always runs --offline. The workspace (setjoin-pg: tokio-postgres + SetjoinPool;
 # setjoind: hyper + hyper-util + tokio) runs --offline when its locked dependencies are already in the
 # cargo cache; otherwise it fetches the exact locked versions once
 # (`cargo fetch --locked`) and then tests --offline. setjoin-pg's DB-backed
@@ -30,11 +29,6 @@
 # `SETJOIN-PG-DB-SKIP (reason=no-dsn)`; REQUIRE_DB=1 turns that into a failure.
 # Every `<NAME>-SKIP (reason=` marker a root prints is counted per marker in a
 # `DB-SKIP (marker=… count=… root=…)` line; under REQUIRE_DB=1 any skip is red.
-#
-# The conformance oracles need the same database: with TEST_DB_DSN/DB_DSN unset
-# each case prints `CONFORMANCE-SKIP (reason=no-db …)` (summarised per root
-# below); with REQUIRE_DB set and no DSN they fail (the Go
-# `testsupport.OpenTestPool` rule).
 #
 # SERVER_RUST_NEXTEST=1 (the parallel full lane, #550) runs the workspace root with
 # `cargo nextest run --profile lane` (one cloned database per test, serial groups for host
@@ -66,7 +60,7 @@ CARGO="${SERVER_RUST_CARGO:-cargo}"
 
 # leak_guard on|off: on the parallel lane every test owns a cloned database and the base
 # database is only for the serial stages (doc tests, bench-mark-read). While the
-# nextest run and the adequacy gate are going the base refuses connections, so a test whose
+# nextest run is in progress the base refuses connections, so a test whose
 # connection the wrapper did not re-point (a DSN assembled from parts, a scrubbed child env)
 # fails with "not currently accepting connections" instead of silently sharing the base.
 # LANE_LEAK_GUARD=0 turns it off. Always restored.
@@ -108,88 +102,77 @@ lane_disk_sampler() {
   fi
 }
 
-# lane_clones report|sweep LABEL: the parallel lane keeps its Postgres in a job-owned data directory and
-# every test or gate run owns a ~45 MB clone. `report` prints how many clones and how many bytes
-# the cluster holds; `sweep` first drops any clone a finished phase left behind (a killed test
-# cannot run its own cleanup), so one phase never starves the next (#472: the gate ran out of
-# space after the nextest phase).
-lane_clones() {
-  [[ -n "${LANE_ADMIN_DSN:-}" && -n "${LANE_DB_PREFIX:-}" ]] || return 0
-  local mode="$1" label="$2" name
-  if [[ "$mode" == sweep ]]; then
-    for name in $(psql "$LANE_ADMIN_DSN" -X -q -At -c "SELECT datname FROM pg_database WHERE datname ~ '^${LANE_DB_PREFIX}[0-9a-f]{24}\$'" 2>/dev/null); do
-      echo "LANE-DB-LEAK (swept before $label): $name"
-      psql "$LANE_ADMIN_DSN" -X -q -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE)" >/dev/null 2>&1 || true
-    done
+# run_workspace DIR WORK: use the build's unfiltered list for archived shards.
+# Local and PR runs list the same Cargo targets, profile and expressions they run.
+run_workspace() {
+  local dir="$1" work="$2" rc=0 path
+  local build=(--workspace --locked --offline)
+  local selection=(--profile lane --tool-config-file "lane:$work/groups.toml" --color never)
+  local verify=() candidates=("$dir/target/nextest/lane/junit.xml")
+  python3 "$ROOT/scripts/ci/server-rust-lane-groups.py" --root "$dir" >"$work/groups.toml" || return 1
+  if [[ -n "${SERVER_RUST_NEXTEST_ARCHIVE:-}" ]]; then
+    if [[ -n "${SERVER_RUST_NEXTEST_SELECT:-}${SERVER_RUST_NEXTEST_FILTER:-}${SERVER_RUST_NEXTEST_PARTITION:-}" ]]; then
+      echo "✗ server-rust: an archive requires the complete build selection" >&2
+      return 1
+    fi
+    build=(--archive-file "$SERVER_RUST_NEXTEST_ARCHIVE" --workspace-remap "$dir"
+           --extract-to "${SERVER_RUST_NEXTEST_EXTRACT_TO:?}" --extract-overwrite)
+    candidates+=("$SERVER_RUST_NEXTEST_EXTRACT_TO/target/nextest/lane/junit.xml")
+    verify+=(--list "${LANE_LIST:?}" --shard "${LANE_SHARD:?}" --filter "${SERVER_RUST_NEXTEST_FILTER_FILE:?}")
+    : "${LANE_SHARD_COVERAGE_PROF_DIR:?}"
+  elif [[ -n "${SERVER_RUST_NEXTEST_SELECT:-}" ]]; then
+    read -r -a build <<<"--locked --offline $SERVER_RUST_NEXTEST_SELECT"
   fi
-  psql "$LANE_ADMIN_DSN" -X -q -At -c "SELECT format('lane databases %s: %s databases, %s', '$label', count(*), pg_size_pretty(sum(pg_database_size(datname)))) FROM pg_database" 2>/dev/null || true
+  [[ -n "${SERVER_RUST_NEXTEST_PARTITION:-}" ]] && selection+=(--partition "$SERVER_RUST_NEXTEST_PARTITION")
+  [[ -n "${SERVER_RUST_NEXTEST_FILTER:-}" ]] && selection+=(-E "$SERVER_RUST_NEXTEST_FILTER")
+  [[ -n "${SERVER_RUST_NEXTEST_FILTER_FILE:-}" ]] && selection+=(--tool-config-file "shard:$SERVER_RUST_NEXTEST_FILTER_FILE")
+  if [[ -z "${SERVER_RUST_NEXTEST_ARCHIVE:-}" ]]; then
+    (cd "$dir" && "$CARGO" nextest list "${build[@]}" "${selection[@]}" --run-ignored all --message-format json) >"$work/list.json" || return 1
+    verify+=(--list "$work/list.json")
+    if [[ -n "${SERVER_RUST_NEXTEST_PARTITION:-}${SERVER_RUST_NEXTEST_FILTER:-}${SERVER_RUST_NEXTEST_FILTER_FILE:-}" ]]; then
+      verify+=(--filtered)
+    fi
+  fi
+  if [[ -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ]]; then
+    # A previously populated directory must never supply a missing profile.
+    mkdir "$LANE_SHARD_COVERAGE_PROF_DIR" || return 1
+    if [[ -z "${LANE_LLVM_PROFDATA:-}" ]]; then
+      local host
+      host="$(rustc -vV | sed -n 's/^host: //p')" || return 1
+      LANE_LLVM_PROFDATA="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata" || return 1
+      export LANE_LLVM_PROFDATA
+    fi
+  fi
+  [[ -n "${CARGO_TARGET_DIR:-}" ]] && candidates+=("$CARGO_TARGET_DIR/nextest/lane/junit.xml")
+  for path in "${candidates[@]}"; do
+    rm -f "$path" || return 1
+    verify+=(--junit "$path")
+  done
+  if [[ -n "${LANE_ARTIFACT_DIR:-}" ]]; then
+    rm -f "$LANE_ARTIFACT_DIR/junit.xml" || return 1
+    verify+=(--output "$LANE_ARTIFACT_DIR/junit.xml")
+  fi
+  leak_guard on || return 1
+  lane_disk_sampler start
+  (cd "$dir" && "$CARGO" nextest run "${build[@]}" "${selection[@]}" --no-fail-fast -j "${LANE_JOBS:-5}" \
+    --success-output immediate --failure-output immediate-final) 2>&1 | tee "$work/nextest.log" || rc=1
+  lane_disk_sampler stop
+  leak_guard off || rc=1
+  python3 "$ROOT/scripts/ci/lane_evidence.py" "${verify[@]}" --log "$work/nextest.log" || rc=1
+  return "$rc"
 }
 
-# nextest_tests DIR LABEL: the parallel lane's test run. Workspace: lane profile with a
-# cloned database per test and the generated serial groups; fixtures: plain nextest.
-# Doc tests are not run by nextest, so `cargo test --doc` covers them (serially, on the
-# base database).
 nextest_tests() {
-  local dir="$1" label="$2" groups rc=0
+  local dir="$1" label="$2" work rc=0
   if [[ "$label" == workspace ]]; then
-    groups="$(mktemp)"
-    python3 "$ROOT/scripts/ci/server-rust-lane-groups.py" --root "$dir" >"$groups" || return 1
-    leak_guard on || return 1
-    lane_disk_sampler start
-    # Hosted CI: run the build job's archive (extracted to the same absolute target dir) and
-    # only this shard's partition or route-aligned filter file; doc tests then run in the roots stage.
-    local build=(--workspace --locked --offline) partition=() filter=() filter_cfg=()
-    if [[ -n "${SERVER_RUST_NEXTEST_ARCHIVE:-}" ]]; then
-      build=(--archive-file "$SERVER_RUST_NEXTEST_ARCHIVE" --workspace-remap "$dir"
-             --extract-to "${SERVER_RUST_NEXTEST_EXTRACT_TO:?SERVER_RUST_NEXTEST_EXTRACT_TO is required with an archive}" --extract-overwrite)
-    fi
-    # PR pre-check: only the selected packages' test targets (names validated by the selector).
-    if [[ -n "${SERVER_RUST_NEXTEST_SELECT:-}" ]]; then
-      read -r -a build <<<"--locked --offline $SERVER_RUST_NEXTEST_SELECT"
-    fi
-    [[ -n "${SERVER_RUST_NEXTEST_PARTITION:-}" ]] && partition=(--partition "$SERVER_RUST_NEXTEST_PARTITION")
-    [[ -n "${SERVER_RUST_NEXTEST_FILTER:-}" ]] && filter=(-E "$SERVER_RUST_NEXTEST_FILTER")
-    [[ -n "${SERVER_RUST_NEXTEST_FILTER_FILE:-}" ]] && filter_cfg=(--tool-config-file "shard:$SERVER_RUST_NEXTEST_FILTER_FILE")
-    if [[ -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ]]; then
-      mkdir -p "$LANE_SHARD_COVERAGE_PROF_DIR"
-      rm -rf "${LANE_SHARD_COVERAGE_PROF_DIR:?}"/*
-    fi
-    if [[ ( -n "${LANE_COVERAGE_MAP:-}" && -n "${LANE_COVERAGE_PROF_DIR:-}" ) || -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ]]; then
-      if [[ -n "${LANE_COVERAGE_PROF_DIR:-}" ]]; then
-        mkdir -p "$LANE_COVERAGE_PROF_DIR"
-        rm -rf "${LANE_COVERAGE_PROF_DIR:?}"/*
-      fi
-      if [[ -z "${LANE_LLVM_PROFDATA:-}" ]]; then
-        local host_triple sysroot cand_profdata
-        host_triple="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
-        sysroot="$(rustc --print sysroot 2>/dev/null || true)"
-        cand_profdata="$sysroot/lib/rustlib/$host_triple/bin/llvm-profdata"
-        [[ -n "$sysroot" && -n "$host_triple" && -x "$cand_profdata" ]] && export LANE_LLVM_PROFDATA="$cand_profdata"
-      fi
-    fi
-    (cd "$dir" && "$CARGO" nextest run "${build[@]}" ${partition[@]+"${partition[@]}"} ${filter[@]+"${filter[@]}"} --no-fail-fast --profile lane \
-      --tool-config-file "lane:$groups" ${filter_cfg[@]+"${filter_cfg[@]}"} -j "${LANE_JOBS:-5}" --success-output immediate --failure-output immediate-final \
-      --color never 2>&1) || rc=1
-    if [[ "$rc" -eq 0 && -n "${SERVER_RUST_NEXTEST_FILTER:-}" ]]; then
-      local ign_out
-      if ! ign_out="$(cd "$dir" && "$CARGO" nextest list "${build[@]}" --run-ignored ignored-only -E "$SERVER_RUST_NEXTEST_FILTER" --color never 2>/dev/null)"; then
-        echo "✗ server-rust: $label nextest ignored-test check failed" >&2
-        rc=1
-      elif [[ -n "$ign_out" ]]; then
-        echo "✗ server-rust: $label has ignored test(s) matching filter:" >&2
-        echo "$ign_out" >&2
-        rc=1
-      fi
-    fi
-    lane_disk_sampler stop
-    leak_guard off || rc=1
-    lane_clones report "after nextest"
-    rm -f "$groups"
+    work="$(mktemp -d)" || return 1
+    run_workspace "$dir" "$work" || rc=1
+    rm -rf "$work"
   else
     (cd "$dir" && "$CARGO" nextest run --workspace --locked --offline --no-fail-fast --success-output immediate \
       --failure-output immediate-final --color never 2>&1) || rc=1
   fi
-  if [[ -z "${SERVER_RUST_NEXTEST_ARCHIVE:-}" && -z "${SERVER_RUST_NEXTEST_SELECT:-}" ]]; then
+  if [[ -z "${SERVER_RUST_NEXTEST_ARCHIVE:-}" && -z "${SERVER_RUST_NEXTEST_SELECT:-}" && "${LANE_QUICK:-}" != 1 ]]; then
     (cd "$dir" && "$CARGO" test --doc --locked --offline --workspace --no-fail-fast --color never 2>&1) || rc=1
   fi
   return "$rc"
@@ -271,7 +254,7 @@ run_root() {
   fi
   echo "✓ server-rust: $label $passed tests passed"
   if [[ "$skipped" -gt 0 ]]; then
-    echo "CONFORMANCE-SKIP (reason=no-db count=$skipped root=$label) — DB-backed oracle cases counted above did NOT run"
+    echo "CONFORMANCE-SKIP (reason=no-db count=$skipped root=$label) — DB-backed cases counted above did NOT run"
   fi
   if [[ -n "$db_skips" ]]; then
     local total=0 count marker
@@ -308,129 +291,44 @@ cargo_deny_retry() {
 
 check_tree() {
   local base="$ROOT/server" rc=0
+  local stages="${SERVER_RUST_STAGES-static,workspace,roots}"
+  if [[ "${LANE_JOB_TAG:-}" == roots && ( ",$stages," != *,static,* || ",$stages," != *,roots,* ) ]]; then
+    echo "✗ server-rust: roots job requires static and roots stages" >&2
+    return 1
+  fi
   if ! command -v "$CARGO" >/dev/null 2>&1; then
+    if [[ "${LANE_JOB_TAG:-}" == roots ]]; then
+      echo "✗ server-rust: roots job requires cargo" >&2
+      return 1
+    fi
     echo "SERVER-RUST-SKIP (reason=cargo-not-found cargo=$CARGO) — Rust server tests NOT run"
     return 0
   fi
-  # Static coverage-manifest checks first: seconds, and a stale handler source or selector fails
-  # here instead of hours into the lane.
-  if ! python3 "$ROOT/scripts/guards/check-gofree-oracle-adequacy.py" --preflight-only; then
-    echo "✗ server-rust: oracle coverage manifest preflight failed (nothing was built)" >&2
+  if [[ ! "$stages" =~ ^(static|workspace|roots)(,(static|workspace|roots))*$ ]]; then
+    echo "✗ server-rust: invalid SERVER_RUST_STAGES: $stages" >&2
     return 1
   fi
-  # LANE_ADEQUACY_ONLY (workflow_dispatch input): re-run only those adequacy stages, optionally
-  # only LANE_ADEQUACY_ENTRIES, and skip the workspace test run. Never a lane result.
-  local subset="${LANE_ADEQUACY_ONLY:-}"
-  # SERVER_RUST_STAGES (hosted CI spreads the lane over jobs): static (guards, cargo-deny, guard
-  # tests), workspace (nextest), roots (bench-mark-read, plus the doc
-  # tests when the workspace stage runs elsewhere), adequacy. Default: every stage.
-  local stages=",${SERVER_RUST_STAGES:-static,workspace,roots,adequacy},"
-  if [[ -z "$subset" ]]; then
-    if [[ "$stages" == *,static,* ]]; then
-      # The fast static checks abort the lane at once: a red one must not cost the hours of
-      # tests after it.
-      python3 "$ROOT/scripts/guards/check-rust-family-isolation.py" "$base" || return 1
-      python3 "$base/tests/family-isolation/test_guard.py" || return 1
-      python3 "$ROOT/scripts/guards/check-rust-license-exceptions.py" "$base" || return 1
-      # Every cargo-deny check: licences, sources, bans and RustSec advisories (#388).
-      cargo_deny_retry "$base" || return 1
-      python3 "$base/tests/license-policy/test_policy.py" || return 1
-    fi
-    if [[ "$stages" == *,workspace,* ]]; then
-      if [[ "${SERVER_RUST_NEXTEST:-}" == 1 ]]; then
-        rm -f "${SERVER_RUST_NEXTEST_EXTRACT_TO:-/nonexistent}/target/nextest/lane/junit.xml" \
-          "${CARGO_TARGET_DIR:-/nonexistent}/nextest/lane/junit.xml" \
-          "$base/target/nextest/lane/junit.xml"
-      fi
-      run_root "$base" "workspace" auto || rc=1
-    fi
-    if [[ "$stages" == *,roots,* ]]; then
-      if [[ "$stages" != *,workspace,* ]]; then
-        run_root "$base" "workspace-doc" auto || rc=1
-      fi
-      run_root "$base/tools/bench-mark-read" "bench-mark-read" offline || rc=1
-      if [[ "${REQUIRE_DB:-}" == 1 ]]; then
-        echo "== server-rust: SAML ACS mutant rejections (#328)"
-        (unset SETJOIN_SAMLACS_MUTANT; python3 "$ROOT/scripts/dev/test-samlacs-mutants.py") || rc=1
-      fi
-    fi
-  else
-    echo "ADEQUACY-SUBSET (stages=$subset entries=${LANE_ADEQUACY_ENTRIES:-all}) — workspace tests NOT run; not a lane result"
+  if [[ ",$stages," == *,static,* ]]; then
+    python3 "$ROOT/scripts/ci/test-lane-shard-plan.py" || return 1
+    python3 "$ROOT/scripts/ci/test-merge-lane-shards.py" || return 1
+    python3 "$ROOT/scripts/ci/test-lane-coverage.py" || return 1
+    python3 "$ROOT/scripts/guards/check-rust-family-isolation.py" "$base" || return 1
+    python3 "$base/tests/family-isolation/test_guard.py" || return 1
+    python3 "$ROOT/scripts/guards/check-rust-license-exceptions.py" "$base" || return 1
+    cargo_deny_retry "$base" || return 1
+    python3 "$base/tests/license-policy/test_policy.py" || return 1
   fi
-  if [[ "$stages" == *,static,* || -n "$subset" ]]; then
-    python3 "$base/tests/conformance/tests/adequacy_guard_test.py" || rc=1
-    python3 "$base/tests/conformance/tests/coverage_report_test.py" || rc=1
+  if [[ ",$stages," == *,workspace,* ]]; then
+    run_root "$base" "workspace" auto || rc=1
   fi
-  if [[ "$stages" != *,adequacy,* && -z "$subset" ]]; then
-    return "$rc"
-  fi
-  if [[ -n "${TEST_DB_DSN:-${DB_DSN:-}}" || "${REQUIRE_DB:-}" == 1 ]]; then
-    # The gate runs every replay and mutant in its own process. On the parallel lane each one gets its own
-    # cloned database, like the nextest run, instead of the shared base that the doc tests
-    # have already written to (a leftover audit row broke the
-    # chain check of `saml_oracle::unlink_floor_cross_tenant` there). `cargo test` hands the
-    # test binary to the runner, and the runner is the same wrapper nextest uses.
-    local keep_going=() coverage=(--coverage)
-    local shard_args=()
-    [[ -n "${LANE_ADEQUACY_SHARD:-}" ]] && shard_args+=(--shard "$LANE_ADEQUACY_SHARD")
-    [[ -n "${LANE_ADEQUACY_BINARIES:-}" ]] && shard_args+=(--binaries "$LANE_ADEQUACY_BINARIES")
-    # the item-level receipt merge-lane-shards.py checks against the manifest
-    [[ -n "${LANE_ARTIFACT_DIR:-}" ]] && shard_args+=(--receipt "$LANE_ARTIFACT_DIR/adequacy-receipt.json")
-    [[ -n "${LANE_ADMIN_DSN:-}" && "${LANE_ADEQUACY_KEEP_GOING:-1}" != 0 ]] && keep_going=(--keep-going)
-    if [[ "${LANE_COVERAGE:-1}" == 0 ]]; then
-      coverage=()
-      [[ -z "$subset" ]] && echo "ADEQUACY-COVERAGE-NOT-RUN (LANE_COVERAGE=0) — replays and mutants run; coverage runs in the coverage shards"
+  if [[ ",$stages," == *,roots,* ]]; then
+    if [[ "${LANE_JOB_TAG:-}" == roots ]]; then
+      python3 "$ROOT/scripts/ci/test-lane-nextest.py" || rc=1
     fi
-    local verify_junit=""
-    if [[ -z "$subset" && "${LANE_ADEQUACY_COVERAGE_ONLY:-}" != 1 && "${SERVER_RUST_NEXTEST:-}" == 1 && "$stages" == *,workspace,* && "${LANE_ADEQUACY_VERIFY_JUNIT:-1}" != 0 ]]; then
-      local cand
-      for cand in "${SERVER_RUST_NEXTEST_EXTRACT_TO:-/nonexistent}/target/nextest/lane/junit.xml" \
-        "${CARGO_TARGET_DIR:-/nonexistent}/nextest/lane/junit.xml" \
-        "$base/target/nextest/lane/junit.xml"; do
-        if [[ -f "$cand" ]]; then
-          verify_junit="$cand"
-          break
-        fi
-      done
-      if [[ -z "$verify_junit" ]]; then
-        echo "✗ server-rust: nextest JUnit XML missing after workspace stage (cannot verify adequacy receipts)" >&2
-        return 1
-      fi
+    if [[ ",$stages," != *,workspace,* ]]; then
+      run_root "$base" "workspace-doc" auto || rc=1
     fi
-    local profile_args=()
-    if [[ -n "${LANE_COVERAGE_PROF_DIR:-}" && -n "$verify_junit" && ${#coverage[@]} -gt 0 ]]; then
-      profile_args+=(--verify-coverage-profiles "$LANE_COVERAGE_PROF_DIR")
-      [[ -n "${LANE_COVERAGE_SHARD_ENTRIES:-}" ]] && profile_args+=(--shard-entries "$LANE_COVERAGE_SHARD_ENTRIES")
-    fi
-    if [[ -n "$verify_junit" && ( ${#coverage[@]} -eq 0 || ${#profile_args[@]} -gt 0 ) ]]; then
-      python3 "$ROOT/scripts/guards/check-gofree-oracle-adequacy.py" --verify-nextest-junit "$verify_junit" \
-        ${profile_args[@]+"${profile_args[@]}"} ${shard_args[@]+"${shard_args[@]}"} --cargo "$CARGO" ${keep_going[@]+"${keep_going[@]}"} || rc=1
-    else
-      if [[ -n "${LANE_ADMIN_DSN:-}" && -n "${LANE_TEMPLATE_DB:-}" && -n "${LANE_BASE_DB:-}" ]]; then
-        local host_triple runner_var
-        host_triple="$("$CARGO" -vV 2>/dev/null | sed -n 's/^host: //p')"
-        [[ -n "$host_triple" ]] || host_triple="$(rustc -vV | sed -n 's/^host: //p')"
-        runner_var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$host_triple")_RUNNER"
-        export "$runner_var=bash $ROOT/scripts/nextest-db-wrapper.sh"
-      fi
-      lane_clones sweep "the adequacy gate"
-      if [[ -n "${LANE_ADMIN_DSN:-}" && -n "${LANE_TEMPLATE_DB:-}" && -n "${LANE_BASE_DB:-}" ]]; then leak_guard on || rc=1; fi
-      lane_disk_sampler start
-      local stage_args=(--execute ${coverage[@]+"${coverage[@]}"})
-      [[ -n "$verify_junit" ]] && stage_args=(--verify-nextest-junit "$verify_junit" ${coverage[@]+"${coverage[@]}"})
-      [[ "${LANE_ADEQUACY_COVERAGE_ONLY:-}" == 1 ]] && stage_args=(--coverage)
-      if [[ -n "$subset" ]]; then
-        python3 "$ROOT/scripts/guards/check-gofree-oracle-adequacy.py" --only "$subset" ${LANE_ADEQUACY_ENTRIES:+--entries "$LANE_ADEQUACY_ENTRIES"} --cargo "$CARGO" ${keep_going[@]+"${keep_going[@]}"} || rc=1
-      else
-        python3 "$ROOT/scripts/guards/check-gofree-oracle-adequacy.py" "${stage_args[@]}" ${shard_args[@]+"${shard_args[@]}"} --cargo "$CARGO" ${keep_going[@]+"${keep_going[@]}"} || rc=1
-      fi
-      lane_disk_sampler stop
-      leak_guard off || rc=1
-      lane_clones report "after the adequacy gate"
-    fi
-  else
-    python3 "$ROOT/scripts/guards/check-gofree-oracle-adequacy.py" || rc=1
-    echo "ORACLE-ADEQUACY-SKIP (reason=no-db) — replay, mutant and coverage evidence NOT run"
+    run_root "$base/tools/bench-mark-read" "bench-mark-read" offline || rc=1
   fi
   return "$rc"
 }
@@ -538,6 +436,21 @@ self_test() {
     ok=0
   fi
 
+  if out="$(SERVER_RUST_STAGES=bogus bash "${BASH_SOURCE[0]}" 2>&1)" || [[ "$out" != *"invalid SERVER_RUST_STAGES"* ]]; then
+    echo "✗ self-test: an unknown test stage was not rejected" >&2
+    ok=0
+  fi
+  local incomplete
+  for incomplete in static roots workspace; do
+    if out="$(LANE_JOB_TAG=roots SERVER_RUST_CARGO="$tmp/no-such-cargo" SERVER_RUST_STAGES="$incomplete" bash "${BASH_SOURCE[0]}" 2>&1)" || [[ "$out" != *"roots job requires"* ]]; then
+      echo "✗ self-test: incomplete roots job ($incomplete) was not rejected" >&2
+      ok=0
+    fi
+  done
+  if out="$(LANE_JOB_TAG=roots SERVER_RUST_CARGO="$tmp/no-such-cargo" SERVER_RUST_STAGES=static,roots bash "${BASH_SOURCE[0]}" 2>&1)"; then
+    echo "✗ self-test: roots job certified a missing toolchain" >&2
+    ok=0
+  fi
   out="$(SERVER_RUST_CARGO="$tmp/no-such-cargo" bash "${BASH_SOURCE[0]}" 2>&1)" || {
     echo "✗ self-test: missing cargo exited non-zero" >&2
     ok=0

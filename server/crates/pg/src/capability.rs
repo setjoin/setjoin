@@ -618,30 +618,6 @@ async fn run_interactive_statement(
     Ok((rows, stream.rows_affected().unwrap_or(0)))
 }
 
-/// Frozen-Go row-iteration read compatibility seam inside an open `BEGIN READ ONLY`
-/// capability transaction: a failure before `RowDescription` returns `Err`; a
-/// stream error after `RowDescription` retains rows already delivered.
-async fn run_interactive_iterated(
-    lease: &ManagedLease,
-    sql: &str,
-    params: &[Param<'_>],
-) -> Result<Vec<Row>, StatementFailure> {
-    admit_select(sql).map_err(StatementFailure::refused)?;
-    let encoded = pre_encode_params(params)?;
-    let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
-    let stream = lease
-        .client()
-        .query_typed_raw(sql, typed)
-        .await
-        .map_err(|e| StatementFailure::from_db(&e))?;
-    futures_util::pin_mut!(stream);
-    let mut rows = Vec::new();
-    while let Ok(Some(row)) = stream.try_next().await {
-        rows.push(row);
-    }
-    Ok(rows)
-}
-
 async fn begin_read_only_with_retry(
     pool: &SetjoinPool,
     preamble: &Preamble,
@@ -856,22 +832,6 @@ impl MailboxTx<ReadOnly> {
         )?;
         let params = zip_contract_params(contract, values)?;
         self.query(contract.sql, &params).await
-    }
-
-    /// Execute a static [`SqlContract`] scoped to [`SqlScope::MailboxReadOnly`]
-    /// with frozen-Go `Rows.Err`-ignored row-iteration semantics.
-    pub async fn query_iterated_contract(
-        &mut self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::MailboxReadOnly],
-            "contract scope mismatch for MailboxTx<ReadOnly>::query_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        run_interactive_iterated(&self.lease, contract.sql, &params).await
     }
 
     /// Close the read-only transaction cleanly and return the connection to the pool.
@@ -1144,22 +1104,6 @@ impl UserTx<ReadOnly> {
         self.query(contract.sql, &params).await
     }
 
-    /// Execute a static [`SqlContract`] scoped to [`SqlScope::UserScoped`]
-    /// with frozen-Go `Rows.Err`-ignored row-iteration semantics.
-    pub async fn query_iterated_contract(
-        &mut self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::UserScoped],
-            "contract scope mismatch for UserTx<ReadOnly>::query_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        run_interactive_iterated(&self.lease, contract.sql, &params).await
-    }
-
     pub async fn finish(self) -> Result<(), StatementFailure> {
         match self.lease.client().batch_execute("COMMIT").await {
             Ok(()) => {
@@ -1402,22 +1346,6 @@ impl AdminReadTx<Standard> {
         self.query(contract.sql, &params).await
     }
 
-    /// Execute a static [`SqlContract`] scoped to [`SqlScope::AdminRead`]
-    /// with frozen-Go `Rows.Err`-ignored row-iteration semantics.
-    pub async fn query_iterated_contract(
-        &mut self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::AdminRead],
-            "contract scope mismatch for AdminReadTx<Standard>::query_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        run_interactive_iterated(&self.lease, contract.sql, &params).await
-    }
-
     pub async fn finish(self) -> Result<(), StatementFailure> {
         match self.lease.client().batch_execute("COMMIT").await {
             Ok(()) => {
@@ -1487,22 +1415,6 @@ impl AdminSensitiveRead {
         )?;
         let params = zip_contract_params(contract, values)?;
         self.query(contract.sql, &params).await
-    }
-
-    /// Execute a static [`SqlContract`] scoped to [`SqlScope::AdminRead`]
-    /// with frozen-Go `Rows.Err`-ignored row-iteration semantics.
-    pub async fn query_iterated_contract(
-        &mut self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::AdminRead],
-            "contract scope mismatch for AdminSensitiveRead::query_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        run_interactive_iterated(&self.lease, contract.sql, &params).await
     }
 }
 
@@ -2116,23 +2028,6 @@ impl WorkerTx {
         )?;
         let params = zip_contract_params(contract, values)?;
         self.execute(contract.sql, &params).await
-    }
-
-    /// Execute a static [`SqlContract`] scoped to [`SqlScope::WorkerBypass`]
-    /// while collecting rows one-by-one (preserving partial rows on mid-stream
-    /// errors for Go `rows.Next()` parity).
-    pub async fn query_iterated_contract(
-        &mut self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::WorkerBypass],
-            "contract scope mismatch for WorkerTx::query_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        run_interactive_iterated(&self.lease, contract.sql, &params).await
     }
 
     /// Insert a durable operation receipt into `public.rust_operation_receipts`
@@ -3547,15 +3442,6 @@ impl WorkerAuthInner {
         }
     }
 
-    pub(crate) async fn run_pre_auth_read_iterated(
-        &self,
-        sql: &'static str,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        let preamble = self.pre_auth_preamble();
-        run_pool_read_iterated(&self.pool, &preamble, sql, params).await
-    }
-
     pub(crate) async fn run_worker_read_pipelined(
         &self,
         sql: &'static str,
@@ -3580,23 +3466,6 @@ impl WorkerAuthInner {
             lock_key: None,
         };
         execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
-    }
-
-    pub(crate) async fn run_worker_user_scoped_read_iterated(
-        &self,
-        actor: ActorId,
-        sql: &'static str,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        let preamble = Preamble {
-            mailbox: String::new(),
-            actor: actor.decimal(),
-            agent_grant_id: String::new(),
-            operation_id: None,
-            audit_keys: self.audit_keys.clone(),
-            lock_key: None,
-        };
-        run_pool_read_iterated(&self.pool, &preamble, sql, params).await
     }
 
     pub(crate) async fn protocol_query(
@@ -3854,31 +3723,6 @@ impl WorkerAuthInner {
         .await?;
         Ok(rows.first().is_some_and(|r| r.get::<_, bool>(0)))
     }
-}
-
-pub(crate) async fn run_pool_read_iterated(
-    pool: &SetjoinPool,
-    preamble: &Preamble,
-    sql: &'static str,
-    params: &[Param<'_>],
-) -> Result<Vec<Row>, StatementFailure> {
-    let lease = begin_read_only_with_retry(pool, preamble).await?;
-    let rows = run_interactive_iterated(&lease, sql, params).await;
-    let end = if rows.is_ok() { "COMMIT" } else { "ROLLBACK" };
-    // Preserve rows already delivered by read-only iteration. Only a confirmed
-    // transaction end makes the connection safe to return to the pool.
-    if !lease.is_closed()
-        && matches!(
-            tokio::time::timeout(pool.timeouts.statement, lease.client().batch_execute(end)).await,
-            Ok(Ok(()))
-        )
-        && !lease.is_closed()
-    {
-        lease.keep();
-    } else {
-        lease.quarantine();
-    }
-    rows
 }
 
 pub(crate) enum PoolUserCmdErr {
@@ -4167,22 +4011,6 @@ impl PreAuthReadTx {
         )?;
         let params = zip_contract_params(contract, values)?;
         self.query(contract.sql, &params).await
-    }
-
-    /// Execute a static [`SqlContract`] scoped strictly to [`SqlScope::AuthPreScope`]
-    /// with frozen-Go `Rows.Err`-ignored row-iteration semantics.
-    pub async fn query_iterated_contract(
-        &mut self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::AuthPreScope],
-            "contract scope mismatch for PreAuthReadTx::query_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        run_interactive_iterated(&self.lease, contract.sql, &params).await
     }
 
     /// Close the read-only transaction cleanly and return the connection to the pool.
@@ -4560,24 +4388,6 @@ impl AdminWorkerPool {
         let params = zip_contract_params(contract, values)?;
         self.as_inner()
             .run_worker_read_pipelined(contract.sql, &params)
-            .await
-    }
-
-    /// Run a `BEGIN READ ONLY` [`SqlContract`] scoped strictly to
-    /// [`SqlScope::WorkerBypass`] with deferred row-iteration semantics.
-    pub async fn run_worker_read_iterated_contract(
-        &self,
-        contract: &'static SqlContract,
-        values: &[&(dyn ToSql + Sync)],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        check_contract_scope(
-            contract,
-            &[SqlScope::WorkerBypass],
-            "contract scope mismatch for AdminWorkerPool::run_worker_read_iterated_contract",
-        )?;
-        let params = zip_contract_params(contract, values)?;
-        self.as_inner()
-            .run_pre_auth_read_iterated(contract.sql, &params)
             .await
     }
 

@@ -23,7 +23,7 @@ Apply every matching precondition before coding and before reporting ready:
 - **When touching `sql/`:** run reducer, caller, schema, and xinchuang guards (`bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`, `bash scripts/guards/check-account-scope.sh`, `bash scripts/guards/check-xinchuang-matrix.sh`).
 - **When touching `contracts/edge/` or `server/crates/edge-contract/`:** run `bash scripts/guards/check-edge-contract-drift.sh`, `bash scripts/guards/check-edge-contract-ratchet.sh`, and `bash scripts/guards/check-openapi-proc-macro-ban.sh`; when `webmail/src/lib/edge/schema.d.ts` changes, also run `npm run check` in `webmail/`.
 - **When touching `**/AGENTS.md` or `docs/agents/*.md`:** run `bash scripts/guards/check-agent-context-budget.sh`, `bash scripts/guards/check-agent-docs.sh`, and `bash scripts/guards/check-dox-deleted-crates.sh`.
-- **When touching oracle/catalog files:** run `python3 scripts/guards/check-gofree-oracle-adequacy.py --preflight-only`.
+- **When touching the native Rust test lane**, run the [selector, JUnit and coverage checks](../guides/VERIFICATION_COMMANDS.md#build-and-verification) and `bash scripts/guards/check-test-gate-wiring.sh --self-test`.
 
 ## Risk areas & stop rule
 

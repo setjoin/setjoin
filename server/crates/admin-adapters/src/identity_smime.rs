@@ -1,6 +1,6 @@
 //! Mailserver-local user S/MIME metadata. Authority stays in the identity
 //! database boundary; the gateway composes the existing certificate parser.
-use crate::mailboxes::{bare, unknown_outcome};
+use crate::mailboxes::unknown_outcome;
 use crate::{Body, RequestContext};
 use hyper::{Method, Request, Response};
 use serde_json::json;
@@ -67,8 +67,8 @@ async fn parse_form(r: &mut Request<Body>, cap: usize) -> Result<Form, ()> {
     if crate::mail_security_smime::bad_query(query) {
         return Err(());
     }
-    // Go's FormValue gives the first query value precedence over multipart
-    // fields. Keep bytes so invalid UTF-8 gets Go's later store failure.
+    // Give the first query value precedence over multipart
+    // fields. Validate text before passing it to the store.
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let decode = |text: &str| {
@@ -97,7 +97,7 @@ pub(crate) async fn handle(
     if r.uri().path().contains("/recipient-certs") {
         if r.method() == Method::DELETE {
             let Ok(target) = crate::mailboxes::segment(r.uri().path(), 5).parse::<i64>() else {
-                return bare(400, "invalid cert id", c, &id);
+                return c.problem(400, "invalid cert id", &id);
             };
             return match db::recipient_certificate_delete(factory, principal, target, operation)
                 .await
@@ -109,33 +109,32 @@ pub(crate) async fn handle(
                 ),
                 CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
                 CommandOutcome::RolledBack(Rejection::Unavailable) => {
-                    bare(500, "tx failed", c, &id)
+                    c.problem(500, "tx failed", &id)
                 }
                 CommandOutcome::RolledBack(Rejection::CommitRefused(_)) => {
-                    bare(500, "commit failed", c, &id)
+                    c.problem(500, "commit failed", &id)
                 }
                 CommandOutcome::RolledBack(
                     Rejection::Statement(error) | Rejection::Body(error),
                 ) if error.sqlstate.is_none() && error.message == "not-found" => {
-                    bare(404, "certificate not found", c, &id)
+                    c.problem(404, "certificate not found", &id)
                 }
-                _ => bare(500, "failed to delete certificate", c, &id),
+                _ => c.problem(500, "failed to delete certificate", &id),
             };
         }
         if r.method() == Method::POST {
             let Ok(form) = parse_form(&mut r, 2 << 20).await else {
-                return bare(400, "failed to parse form", c, &id);
+                return c.problem(400, "failed to parse form", &id);
             };
             let Some(cert) = form.cert else {
-                return bare(400, "missing cert file", c, &id);
+                return c.problem(400, "missing cert file", &id);
             };
             let Some((before, after)) =
                 setjoin_mail_security::smime::first_certificate_dates(&cert)
             else {
-                return bare(
+                return c.problem(
                     400,
                     "Invalid certificate format. Ensure it is PEM-encoded.",
-                    c,
                     &id,
                 );
             };
@@ -143,36 +142,33 @@ pub(crate) async fn handle(
                 && jiff::Timestamp::from_second(after)
                     .is_ok_and(|expiry| expiry < jiff::Timestamp::now())
             {
-                return bare(400, "Certificate is expired.", c, &id);
+                return c.problem(400, "Certificate is expired.", &id);
             }
             let Some(email) = setjoin_mail_security::smime::first_certificate_email(&cert) else {
-                return bare(
+                return c.problem(
                     400,
                     "Certificate has no email address in subject-alternative-name.",
-                    c,
                     &id,
                 );
             };
             if !setjoin_mail_security::smime::first_certificate_encrypt_capable(&cert) {
-                return bare(
+                return c.problem(
                     400,
                     "Certificate is not encryption-capable (signing-only or EC key).",
-                    c,
                     &id,
                 );
             }
             let Some(pem_bytes) = setjoin_mail_security::smime::first_pem_bytes(&cert) else {
-                return bare(
+                return c.problem(
                     400,
                     "Invalid certificate format. Ensure it is PEM-encoded.",
-                    c,
                     &id,
                 );
             };
             let fingerprint = setjoin_mail_security::smime::fingerprint(&pem_bytes);
             let (Ok(cert), Ok(label)) = (String::from_utf8(cert), String::from_utf8(form.label))
             else {
-                return bare(500, "failed to store certificate", c, &id);
+                return c.problem(400, "failed to parse form", &id);
             };
             return match db::recipient_certificate_store(
                 factory,
@@ -193,11 +189,11 @@ pub(crate) async fn handle(
                     id,
                 ),
                 CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
-                _ => bare(500, "failed to store certificate", c, &id),
+                _ => c.problem(500, "failed to store certificate", &id),
             };
         }
         let Ok(certs) = db::recipient_certificates(factory, principal).await else {
-            return bare(500, "database error", c, &id);
+            return c.problem(500, "database error", &id);
         };
         let mut values = Vec::new();
         for cert in certs {
@@ -236,30 +232,30 @@ pub(crate) async fn handle(
     }
     if r.method() == Method::POST && r.uri().path().ends_with("/default") {
         let Ok(target) = crate::mailboxes::segment(r.uri().path(), 5).parse::<i64>() else {
-            return bare(400, "bad id", c, &id);
+            return c.problem(400, "bad id", &id);
         };
         return match db::user_certificate_default(factory, principal, target, operation).await {
             CommandOutcome::Committed(()) => {
                 crate::jmap::reply::response("{\"ok\":true}\n".into(), c.identity.proto, id)
             }
             CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
-            CommandOutcome::RolledBack(Rejection::Unavailable) => bare(500, "tx failed", c, &id),
+            CommandOutcome::RolledBack(Rejection::Unavailable) => c.problem(500, "tx failed", &id),
             CommandOutcome::RolledBack(Rejection::CommitRefused(_)) => {
-                bare(500, "commit failed", c, &id)
+                c.problem(500, "commit failed", &id)
             }
             CommandOutcome::RolledBack(Rejection::Statement(error) | Rejection::Body(error)) => {
                 match error.message.as_str() {
-                    "not-found" => bare(404, "certificate not found", c, &id),
-                    "lookup" => bare(500, "lookup failed", c, &id),
-                    _ => bare(500, "update failed", c, &id),
+                    "not-found" => c.problem(404, "certificate not found", &id),
+                    "lookup" => c.problem(500, "lookup failed", &id),
+                    _ => c.problem(500, "update failed", &id),
                 }
             }
-            _ => bare(500, "update failed", c, &id),
+            _ => c.problem(500, "update failed", &id),
         };
     }
     if r.method() == Method::DELETE {
         let Ok(target) = crate::mailboxes::segment(r.uri().path(), 5).parse::<i64>() else {
-            return bare(400, "invalid cert id", c, &id);
+            return c.problem(400, "invalid cert id", &id);
         };
         return match db::user_certificate_delete(factory, principal, target, operation).await {
             CommandOutcome::Committed(()) => crate::jmap::reply::response(
@@ -268,75 +264,71 @@ pub(crate) async fn handle(
                 id,
             ),
             CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
-            CommandOutcome::RolledBack(Rejection::Unavailable) => bare(500, "tx failed", c, &id),
+            CommandOutcome::RolledBack(Rejection::Unavailable) => c.problem(500, "tx failed", &id),
             CommandOutcome::RolledBack(Rejection::CommitRefused(_)) => {
-                bare(500, "commit failed", c, &id)
+                c.problem(500, "commit failed", &id)
             }
             CommandOutcome::RolledBack(Rejection::Statement(error) | Rejection::Body(error))
                 if error.sqlstate.is_none() && error.message == "not-found" =>
             {
-                bare(404, "certificate not found", c, &id)
+                c.problem(404, "certificate not found", &id)
             }
             CommandOutcome::RolledBack(Rejection::Statement(error) | Rejection::Body(error))
                 if error.message == "promote" =>
             {
-                bare(500, "failed to promote survivor cert", c, &id)
+                c.problem(500, "failed to promote survivor cert", &id)
             }
-            _ => bare(500, "failed to delete cert", c, &id),
+            _ => c.problem(500, "failed to delete cert", &id),
         };
     }
     if r.method() == Method::POST {
         let Ok(form) = parse_form(&mut r, 5 << 20).await else {
-            return bare(400, "failed to parse form", c, &id);
+            return c.problem(400, "failed to parse form", &id);
         };
         let Some(cert) = form.cert else {
-            return bare(400, "missing cert file", c, &id);
+            return c.problem(400, "missing cert file", &id);
         };
         let Some(key) = form.key else {
-            return bare(400, "missing key file", c, &id);
+            return c.problem(400, "missing key file", &id);
         };
         let Some((before, after)) = setjoin_mail_security::smime::first_certificate_dates(&cert)
         else {
-            return bare(
+            return c.problem(
                 400,
                 "Invalid certificate format. Ensure the certificate is PEM-encoded.",
-                c,
                 &id,
             );
         };
         let Some(cert_der) = setjoin_mail_security::smime::first_pem_bytes(&cert) else {
-            return bare(
+            return c.problem(
                 400,
                 "Invalid certificate format. Ensure the certificate is PEM-encoded.",
-                c,
                 &id,
             );
         };
         let Some(key_der) = setjoin_mail_security::smime::first_pem_bytes(&key) else {
-            return bare(
+            return c.problem(
                 400,
                 "Invalid private key format. Ensure the key is PEM-encoded and not encrypted.",
-                c,
                 &id,
             );
         };
         if !db::smime_private_key_parses(&key_der) {
-            return bare(
+            return c.problem(
                 400,
                 "Invalid private key format. Ensure the key is PEM-encoded and not encrypted.",
-                c,
                 &id,
             );
         }
         if !db::smime_cert_matches_key(&cert_der, &key_der) {
-            return bare(400, "Certificate and private key do not match.", c, &id);
+            return c.problem(400, "Certificate and private key do not match.", &id);
         }
         let (Ok(cert), Ok(key), Ok(label)) = (
             String::from_utf8(cert),
             String::from_utf8(key),
             String::from_utf8(form.label),
         ) else {
-            return bare(500, "failed to store certificate", c, &id);
+            return c.problem(400, "failed to parse form", &id);
         };
         let label = label.trim();
         let label = if label.is_empty() { "default" } else { label };
@@ -351,11 +343,11 @@ pub(crate) async fn handle(
                 id,
             ),
             CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
-            _ => bare(500, "failed to store certificate", c, &id),
+            _ => c.problem(500, "failed to store certificate", &id),
         };
     }
     let Ok(certs) = db::user_certificates(factory, principal).await else {
-        return bare(500, "database error", c, &id);
+        return c.problem(500, "database error", &id);
     };
     let mut values = Vec::new();
     for cert in certs {

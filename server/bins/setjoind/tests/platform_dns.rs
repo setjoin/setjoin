@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `dns`: record generation and DNS verification against a
-//! fake zone server, replayed without a Go upstream.
+//! Live platform dns contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -72,13 +71,6 @@ case!(verify_underscore_name, "dns-verify", "underscore-name");
 case!(verify_numeric_name, "dns-verify", "numeric-name");
 case!(verify_long_label, "dns-verify", "long-label");
 
-case!(
-    records_status_mutant,
-    "dns-records",
-    "success-status-mutant"
-);
-case!(verify_status_mutant, "dns-verify", "success-status-mutant");
-
 /// #243 / #303 item 3: `GET /admin/dns/records` and `GET /admin/dns/verify` must query
 /// `domain_signing_keys` via `domain_id` joined to `domains` (active keys only) so DKIM
 /// selectors are actually listed and verified against DNS instead of silently failing.
@@ -95,7 +87,7 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
 
     let _serial = platform_oracle::SERIAL.lock().await;
     let Some(db) = Db::for_case("dns-dkim-selectors-243") else {
-        return Ok(());
+        return Err("dedicated test database required".into());
     };
     let owner = db.connect().await?;
     let admin = fixture::account(&owner, "dns243-admin").await?;
@@ -303,10 +295,11 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
         assert_eq!(dkim_check["name"], "missing-sel._domainkey.dkim-243.test");
         assert_eq!(dkim_check["status"], "fail");
 
-        // 4. DB errors on selector lookup propagate as 500 (NUL byte rejected by PostgreSQL text).
+        // Selector failures on well-formed requests return a server problem.
+        owner.batch_execute("ALTER TABLE domain_signing_keys RENAME COLUMN selector TO unavailable_selector").await?;
         for path in [
-            "/api/admin/dns/records?domain=ok%00.test",
-            "/api/admin/dns/verify?domain=ok%00.test",
+            "/api/admin/dns/records?domain=dkim-243.test",
+            "/api/admin/dns/verify?domain=dkim-243.test",
         ] {
             let req = Request::builder()
                 .method("GET")
@@ -328,6 +321,11 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
 
     dns_task.abort();
     owner
+        .batch_execute(
+            "ALTER TABLE domain_signing_keys RENAME COLUMN unavailable_selector TO selector",
+        )
+        .await?;
+    owner
         .batch_execute("DELETE FROM domains WHERE name = 'dkim-243.test'")
         .await?;
     owner
@@ -342,3 +340,7 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
     common::remove_blob_account(&owner, &admin).await?;
     result
 }
+
+case!(records_zero_byte, "dns-records", "zero-byte");
+case!(verify_zero_byte, "dns-verify", "zero-byte");
+case!(verify_invalid_txt, "dns-verify", "invalid-txt");

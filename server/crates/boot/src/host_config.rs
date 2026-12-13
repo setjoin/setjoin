@@ -1,5 +1,5 @@
-//! Frozen Go's defaults → YAML → existing-key environment configuration (#414).
-//! EnvironmentFile processing belongs to systemd, as it does for Go.
+//! Host configuration applies compiled defaults, YAML, then environment overrides.
+//! The service manager loads the environment file.
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -187,7 +187,7 @@ impl HostConfig {
             _ => false,
         }
     }
-    /// The client-visible configuration projection recorded by the Go overlay.
+    /// The operator-visible settings used by the HTTP host.
     pub fn projection(&self) -> Value {
         let mut out = serde_json::Map::new();
         for key in [
@@ -515,14 +515,13 @@ fn normalize_yaml_underscore_numbers(yaml: &str) -> String {
                     edits.push((start, end, format!("\"{normalized}\"")));
                 }
             }
-            ScalarStyle::SingleQuoted => {
+            ScalarStyle::SingleQuoted
                 if end >= start + 2
                     && yaml.as_bytes().get(start) == Some(&b'\'')
                     && yaml.as_bytes().get(end - 1) == Some(&b'\'')
-                    && yaml.get(start + 1..end - 1) == Some(text.as_ref())
-                {
-                    edits.push((start, end, format!("'{normalized}'")));
-                }
+                    && yaml.get(start + 1..end - 1) == Some(text.as_ref()) =>
+            {
+                edits.push((start, end, format!("'{normalized}'")));
             }
             _ => {}
         }
@@ -586,7 +585,7 @@ fn transform(name: &str) -> String {
 fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
     if let Value::Object(map) = value {
         for (key, value) in map {
-            // koanf's nested lookup does not address a literal dotted YAML key.
+            // A literal dot in YAML cannot shadow a nested setting.
             if key.contains('.') {
                 continue;
             }
@@ -603,7 +602,7 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
 }
 
 impl HostConfig {
-    /// Validation at Go's reload boundary. Required deployment credentials are
+    /// Validate a fresh configuration on reload. Required deployment credentials are
     /// checked here even when the front door itself can boot without local routes.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_for(crate::Subsystems::ALL)

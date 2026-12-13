@@ -1,13 +1,43 @@
-// Authored external-behavior case registrations; frozen Go supplies expectations.
+// Rules, template and retroactive-apply HTTP cases.
+case!(strict_shape_update, "admin-update", "positional");
+case!(strict_shape_apply, "retro-apply", "positional");
+case!(
+    strict_shape_visibility,
+    "template-visibility-set",
+    "positional"
+);
+case!(strict_shape_replay, "admin-test", "positional");
+case!(strict_shape_delete, "personal-delete", "positional");
+case!(strict_shape_delete_control, "admin-delete", "control-byte");
+case!(strict_shape_actions, "personal-update", "positional-action");
+case!(strict_shape_leaf, "admin-update", "positional-leaf");
+case!(strict_shape_nested, "personal-update", "positional-child");
+case!(
+    strict_shape_parameters,
+    "template-update",
+    "positional-parameter"
+);
+case!(strict_delete_duplicate, "admin-delete", "duplicate-key");
+case!(strict_delete_object, "admin-delete", "empty-body");
+case!(strict_delete_utf8, "personal-delete", "invalid-utf8");
+case!(strict_delete_surrogate, "template-delete", "bad-escape");
+case!(strict_delete_suffix, "personal-delete", "second-value");
+case!(strict_delete_syntax, "admin-delete", "broken-array");
+case!(strict_apply_duplicate, "retro-apply", "duplicate-key");
+case!(
+    strict_update_duplicate_parameter,
+    "personal-update",
+    "duplicate-key"
+);
+case!(
+    strict_duplicate_binding,
+    "admin-create",
+    "from-template-duplicate-key"
+);
 case!(personal_list_foreign, "personal-list", "foreign");
 case!(personal_list_invalid, "personal-list", "invalid");
 case!(personal_list_program, "personal-list", "program");
 case!(personal_list_transport, "personal-list", "transport");
-mutant!(
-    personal_list_status_mutant,
-    "personal-list",
-    "changed-status"
-);
 case!(personal_create_foreign, "personal-create", "foreign");
 case!(personal_create_invalid, "personal-create", "invalid");
 case!(personal_create_repeat, "personal-create", "repeat");
@@ -117,11 +147,6 @@ case!(
     "personal-create",
     "block-add_header"
 );
-mutant!(
-    personal_create_status_mutant,
-    "personal-create",
-    "changed-status"
-);
 case!(personal_update_foreign, "personal-update", "foreign");
 case!(personal_update_invalid, "personal-update", "invalid");
 case!(personal_update_repeat, "personal-update", "repeat");
@@ -139,11 +164,6 @@ case!(
     "personal-update",
     "object-conditions"
 );
-mutant!(
-    personal_update_status_mutant,
-    "personal-update",
-    "changed-status"
-);
 case!(personal_delete_foreign, "personal-delete", "foreign");
 case!(personal_delete_invalid, "personal-delete", "invalid");
 case!(personal_delete_repeat, "personal-delete", "repeat");
@@ -151,11 +171,6 @@ case!(personal_delete_all_states, "personal-delete", "all-states");
 case!(personal_delete_transport, "personal-delete", "transport");
 case!(personal_delete_missing, "personal-delete", "missing");
 case!(personal_delete_encoded_id, "personal-delete", "encoded-id");
-mutant!(
-    personal_delete_status_mutant,
-    "personal-delete",
-    "changed-status"
-);
 case!(retro_apply_foreign, "retro-apply", "foreign");
 case!(retro_apply_invalid, "retro-apply", "invalid");
 case!(retro_apply_repeat, "retro-apply", "repeat");
@@ -170,12 +185,10 @@ case!(retro_apply_inflight_limit, "retro-apply", "inflight-limit");
 case!(retro_apply_missing, "retro-apply", "missing");
 case!(retro_apply_transport, "retro-apply", "transport");
 case!(retro_apply_encoded_suffix, "retro-apply", "encoded-suffix");
-mutant!(retro_apply_status_mutant, "retro-apply", "changed-status");
 case!(retro_status_foreign, "retro-status", "foreign");
 case!(retro_status_invalid, "retro-status", "invalid");
 case!(retro_status_pending, "retro-status", "pending");
 case!(retro_status_bad_payload, "retro-status", "bad-payload");
-mutant!(retro_status_status_mutant, "retro-status", "changed-status");
 case!(admin_list_foreign, "admin-list", "foreign");
 case!(admin_list_invalid, "admin-list", "invalid");
 case!(admin_list_denied, "admin-list", "denied");
@@ -183,7 +196,6 @@ case!(admin_list_mailbox_own, "admin-list", "mailbox-own");
 case!(admin_list_mailbox_other, "admin-list", "mailbox-other");
 case!(admin_list_program, "admin-list", "program");
 case!(admin_list_transport, "admin-list", "transport");
-mutant!(admin_list_status_mutant, "admin-list", "changed-status");
 case!(admin_get_foreign, "admin-get", "foreign");
 case!(admin_get_invalid, "admin-get", "invalid");
 case!(admin_get_denied, "admin-get", "denied");
@@ -191,7 +203,6 @@ case!(admin_get_missing, "admin-get", "missing");
 case!(admin_get_transport, "admin-get", "transport");
 case!(admin_get_program, "admin-get", "program");
 case!(admin_get_encoded_id, "admin-get", "encoded-id");
-mutant!(admin_get_status_mutant, "admin-get", "changed-status");
 case!(admin_create_foreign, "admin-create", "foreign");
 case!(admin_create_invalid, "admin-create", "invalid");
 case!(admin_create_repeat, "admin-create", "repeat");
@@ -228,7 +239,6 @@ case!(admin_create_raw_surrogate, "admin-create", "raw-surrogate");
 case!(admin_create_expired, "admin-create", "expired");
 case!(admin_create_eligible, "admin-create", "eligible");
 case!(admin_create_revoked, "admin-create", "revoked");
-mutant!(admin_create_status_mutant, "admin-create", "changed-status");
 case!(admin_update_foreign, "admin-update", "foreign");
 case!(admin_update_invalid, "admin-update", "invalid");
 case!(admin_update_repeat, "admin-update", "repeat");
@@ -241,7 +251,6 @@ case!(admin_update_transport, "admin-update", "transport");
 case!(admin_update_missing, "admin-update", "missing");
 case!(admin_update_encoded_id, "admin-update", "encoded-id");
 case!(admin_update_bad_run_on, "admin-update", "bad-run-on");
-mutant!(admin_update_status_mutant, "admin-update", "changed-status");
 case!(admin_delete_foreign, "admin-delete", "foreign");
 case!(admin_delete_invalid, "admin-delete", "invalid");
 case!(admin_delete_repeat, "admin-delete", "repeat");
@@ -251,7 +260,6 @@ case!(admin_delete_foreign_rule, "admin-delete", "foreign-rule");
 case!(admin_delete_transport, "admin-delete", "transport");
 case!(admin_delete_missing, "admin-delete", "missing");
 case!(admin_delete_encoded_id, "admin-delete", "encoded-id");
-mutant!(admin_delete_status_mutant, "admin-delete", "changed-status");
 case!(admin_test_foreign, "admin-test", "foreign");
 case!(admin_test_invalid, "admin-test", "invalid");
 case!(admin_test_denied, "admin-test", "denied");
@@ -259,7 +267,6 @@ case!(admin_test_missing, "admin-test", "missing");
 case!(admin_test_transport, "admin-test", "transport");
 case!(admin_test_encoded_suffix, "admin-test", "encoded-suffix");
 case!(admin_test_read_console, "admin-test", "read-console");
-mutant!(admin_test_status_mutant, "admin-test", "changed-status");
 case!(template_list_foreign, "template-list", "foreign");
 case!(template_list_invalid, "template-list", "invalid");
 case!(template_list_scoped, "template-list", "scoped");
@@ -273,11 +280,6 @@ case!(
     template_list_schema_missing,
     "template-list",
     "schema-missing"
-);
-mutant!(
-    template_list_status_mutant,
-    "template-list",
-    "changed-status"
 );
 case!(template_get_foreign, "template-get", "foreign");
 case!(template_get_invalid, "template-get", "invalid");
@@ -296,7 +298,6 @@ case!(
     "template-get",
     "schema-missing"
 );
-mutant!(template_get_status_mutant, "template-get", "changed-status");
 case!(template_resolve_foreign, "template-resolve", "foreign");
 case!(template_resolve_invalid, "template-resolve", "invalid");
 case!(template_resolve_scoped, "template-resolve", "scoped");
@@ -316,11 +317,6 @@ case!(
     template_resolve_schema_missing,
     "template-resolve",
     "schema-missing"
-);
-mutant!(
-    template_resolve_status_mutant,
-    "template-resolve",
-    "changed-status"
 );
 case!(template_create_foreign, "template-create", "foreign");
 case!(template_create_invalid, "template-create", "invalid");
@@ -352,11 +348,6 @@ case!(
     "template-create",
     "schema-missing"
 );
-mutant!(
-    template_create_status_mutant,
-    "template-create",
-    "changed-status"
-);
 case!(template_update_foreign, "template-update", "foreign");
 case!(template_update_invalid, "template-update", "invalid");
 case!(template_update_repeat, "template-update", "repeat");
@@ -382,11 +373,6 @@ case!(
     "template-update",
     "schema-missing"
 );
-mutant!(
-    template_update_status_mutant,
-    "template-update",
-    "changed-status"
-);
 case!(template_delete_foreign, "template-delete", "foreign");
 case!(template_delete_invalid, "template-delete", "invalid");
 case!(template_delete_repeat, "template-delete", "repeat");
@@ -400,11 +386,6 @@ case!(
     template_delete_schema_missing,
     "template-delete",
     "schema-missing"
-);
-mutant!(
-    template_delete_status_mutant,
-    "template-delete",
-    "changed-status"
 );
 case!(
     template_visibility_get_foreign,
@@ -440,11 +421,6 @@ case!(
     template_visibility_get_schema_missing,
     "template-visibility-get",
     "schema-missing"
-);
-mutant!(
-    template_visibility_get_status_mutant,
-    "template-visibility-get",
-    "changed-status"
 );
 case!(
     template_visibility_set_foreign,
@@ -516,11 +492,6 @@ case!(
     "template-visibility-set",
     "schema-missing"
 );
-mutant!(
-    template_visibility_set_status_mutant,
-    "template-visibility-set",
-    "changed-status"
-);
 case!(
     template_personal_list_foreign,
     "template-personal-list",
@@ -550,11 +521,6 @@ case!(
     template_personal_list_schema_missing,
     "template-personal-list",
     "schema-missing"
-);
-mutant!(
-    template_personal_list_status_mutant,
-    "template-personal-list",
-    "changed-status"
 );
 case!(
     admin_create_from_template_invalid,

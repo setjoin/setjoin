@@ -3,7 +3,7 @@
 //! writes live in `idv2_writes`. Wire shapes follow `encoding/json` (struct order or
 //! sorted maps, HTML-escaped by the caller).
 use super::idv2::Refusal;
-use super::{go_escape, s, sql};
+use super::{s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::StatementFailure;
@@ -54,139 +54,61 @@ pub const SENSITIVE: [&str; 34] = [
     "users.suspend",
 ];
 
-/// One decoded `groupMapping` element. `bad` records a type mismatch (Go's
-/// `json.Unmarshal` fills what it can and reports an error at the end).
-#[derive(Default)]
-struct Mapping {
-    group: String,
-    distribution: Option<i64>,
-    role: Option<String>,
-    department: Option<i64>,
-}
-
-/// The member for `name` as `encoding/json` finds it: an exact key first, then a
-/// case-folded one.
 fn member<'a>(object: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
-    object.get(name).or_else(|| {
-        object
-            .iter()
-            .find(|(k, _)| super::fold(k) == name)
-            .map(|(_, v)| v)
-    })
+    object.get(name)
 }
 
-fn decode_mappings(raw: &str) -> (Vec<Mapping>, bool) {
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
-        // `null` leaves the slice nil; any other type is a decode error.
-        return (Vec::new(), !raw.trim().eq("null"));
+/// A failed component invalidates the whole list. Returning part of it could
+/// turn a subsequent full replacement into an unintended deletion.
+pub async fn group_mappings(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, Refusal> {
+    use super::idv2_writes::{
+        decode_group_mappings, render_group_mappings, validate_group_mappings,
     };
-    let mut bad = false;
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
-        let mut m = Mapping::default();
-        match item {
-            Value::Null => {}
-            Value::Object(object) => {
-                match member(object, "idp_group") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(v)) => m.group = v.clone(),
-                    Some(_) => bad = true,
-                }
-                for (name, slot) in [
-                    ("distribution_group_id", &mut m.distribution),
-                    ("department_id", &mut m.department),
-                ] {
-                    match member(object, name) {
-                        None | Some(Value::Null) => {}
-                        Some(v) => match v.as_i64() {
-                            Some(n) if v.is_i64() || v.is_u64() => *slot = Some(n),
-                            _ => bad = true,
-                        },
-                    }
-                }
-                match member(object, "admin_role") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(v)) => m.role = Some(v.clone()),
-                    Some(_) => bad = true,
-                }
-            }
-            _ => bad = true,
-        }
-        out.push(m);
-    }
-    (out, bad)
-}
-
-fn render_mappings(list: &[Mapping]) -> String {
-    let items: Vec<String> = list
-        .iter()
-        .map(|m| {
-            let mut text = format!("{{\"idp_group\":{}", s(&m.group));
-            if let Some(n) = m.distribution {
-                text.push_str(&format!(",\"distribution_group_id\":{n}"));
-            }
-            if let Some(role) = &m.role {
-                text.push_str(&format!(",\"admin_role\":{}", s(role)));
-            }
-            if let Some(n) = m.department {
-                text.push_str(&format!(",\"department_id\":{n}"));
-            }
-            text.push('}');
-            text
-        })
-        .collect();
-    format!("[{}]", items.join(","))
-}
-
-/// `GET /admin/identity/group-mappings` (Go ignores query errors).
-pub async fn group_mappings(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
-    let mut saml: std::collections::BTreeMap<String, String> = Default::default();
-    let mut oidc: std::collections::BTreeMap<String, String> = Default::default();
-    if let Ok(rows) = factory
+    use std::collections::BTreeMap;
+    let unavailable = || failed("identity mappings unavailable");
+    let parse = |raw: &str| -> Result<String, Refusal> {
+        let list = decode_group_mappings(raw.as_bytes()).ok_or_else(unavailable)?;
+        validate_group_mappings(&list).map_err(|_| unavailable())?;
+        Ok(render_group_mappings(&list))
+    };
+    let mut saml = BTreeMap::new();
+    let mut oidc = BTreeMap::new();
+    for row in factory
         .run_admin_read_contract(admin, &sql::IDV2_GROUP_MAPPINGS_SAML, &[])
         .await
+        .map_err(|_| unavailable())?
     {
-        for row in rows {
-            if let (Ok(idp), Ok(raw)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1)) {
-                saml.insert(idp, render_mappings(&decode_mappings(&raw).0));
-            }
-        }
+        let idp: String = row.try_get(0).map_err(|_| unavailable())?;
+        let raw: String = row.try_get(1).map_err(|_| unavailable())?;
+        saml.insert(idp, parse(&raw)?);
     }
-    if let Ok(rows) = factory
+    for row in factory
         .run_admin_read_contract(admin, &sql::IDV2_GROUP_MAPPINGS_OIDC, &[])
         .await
+        .map_err(|_| unavailable())?
     {
-        for row in rows {
-            let (Ok(_key), Ok(raw)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1))
-            else {
-                continue;
-            };
-            let Ok(Value::Object(config)) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let name = match member(&config, "name") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(v)) => v.clone(),
-                Some(_) => continue,
-            };
-            let list = match member(&config, "group_mappings") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(v) => {
-                    let (list, bad) = decode_mappings(&v.to_string());
-                    if bad {
-                        continue;
-                    }
-                    list
-                }
-            };
-            oidc.insert(name, render_mappings(&list));
+        let raw: String = row.try_get(1).map_err(|_| unavailable())?;
+        let config: Value = serde_json::from_str(&raw).map_err(|_| unavailable())?;
+        let name = config["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(unavailable)?;
+        let items = match config.get("group_mappings") {
+            None | Some(Value::Null) => "[]".to_string(),
+            Some(value) => parse(&value.to_string())?,
+        };
+        if oidc.insert(name.to_owned(), items).is_some() {
+            return Err(unavailable());
         }
     }
     let object = |m: &std::collections::BTreeMap<String, String>| {
         let items: Vec<String> = m.iter().map(|(k, v)| format!("{}:{v}", s(k))).collect();
         format!("{{{}}}", items.join(","))
     };
-    go_escape(&format!(
+    Ok(format!(
         "{{\"oidc\":{},\"saml\":{}}}\n",
         object(&oidc),
         object(&saml)
@@ -197,7 +119,7 @@ fn inventory_failed() -> Refusal {
     failed("inventory unavailable")
 }
 
-/// `GET /admin/identity/inventory` on the admin pool; the body Go's `WriteJSON` sends.
+/// `GET /admin/identity/inventory` on the admin pool.
 pub async fn inventory(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -295,7 +217,7 @@ pub async fn inventory(
         s(&ldap),
         blockers.iter().map(|b| s(b)).collect::<Vec<_>>().join(",")
     );
-    Ok(go_escape(&body))
+    Ok(body)
 }
 
 /// `GET /admin/identity/v2/inventory/export`: the reducer's jsonb text.
@@ -307,10 +229,10 @@ pub async fn inventory_export(
         .run_admin_read_contract(admin, &sql::IDV2_INVENTORY_EXPORT, &[])
         .await
         .map_err(|e| classify(&e).unwrap_or_else(|| failed("identity inventory export failed")))?;
-    Ok(rows
-        .first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-        .unwrap_or_default())
+    rows.first()
+        .ok_or_else(|| failed("identity inventory export failed"))?
+        .try_get::<_, String>(0)
+        .map_err(|_| failed("identity inventory export failed"))
 }
 
 /// `identity_job_read`: the jsonb text, empty when no row is visible to the actor.
@@ -324,10 +246,12 @@ pub async fn job(
         .run_admin_read_contract(admin, &sql::IDV2_JOB_READ, &[&actor, &id])
         .await
         .map_err(|_| failed("identity job read failed"))?;
-    Ok(rows
+    let value = rows
         .first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-        .unwrap_or_default())
+        .ok_or_else(|| failed("identity job read failed"))?
+        .try_get::<_, Option<String>>(0)
+        .map_err(|_| failed("identity job read failed"))?;
+    Ok(value.unwrap_or_default())
 }
 
 /// `identity_job_results` after the permission re-check.
@@ -347,10 +271,12 @@ pub async fn job_results(
         )
         .await
         .map_err(|e| classify(&e).unwrap_or_else(|| failed("identity job results failed")))?;
-    Ok(rows
+    let value = rows
         .first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-        .unwrap_or_default())
+        .ok_or_else(|| failed("identity job results failed"))?
+        .try_get::<_, Option<String>>(0)
+        .map_err(|_| failed("identity job results failed"))?;
+    Ok(value.unwrap_or_default())
 }
 
 /// A known reducer refusal projected like `reducererr.WriteClassified`.
@@ -431,14 +357,14 @@ pub fn decode_stored(
         .ok()?;
     let text = std::str::from_utf8(&plain).ok()?;
     let members: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
-        serde_json::from_str(text).ok()?;
+        setjoin_http_wire::input::parse_json(text.as_bytes()).ok()?;
     let mut stored = Stored {
         document: "null".into(),
         raw: String::new(),
         secrets: Default::default(),
     };
     for (name, raw) in &members {
-        match super::fold(name).as_str() {
+        match name.as_str() {
             "document" => {
                 stored.document = super::idv2::compact(raw.get());
                 stored.raw = raw.get().to_owned();
@@ -521,7 +447,7 @@ pub fn source_detail_body(key: &str, row: &SourceRow, stored: &Stored) -> String
             .collect()
     };
     let opt = |v: &Option<String>| v.as_deref().map(s).unwrap_or_else(|| "null".into());
-    go_escape(&format!(
+    format!(
         "{{\"capabilities\":{},\"displayName\":{},\"document\":{},\"generation\":{},\"kind\":{},\"lastErrorCode\":{},\"lastFailureAt\":{},\"lastSuccessAt\":{},\"mappingVersion\":{},\"secretConfigured\":{{{}}},\"sourceKey\":{},\"state\":{}}}",
         super::idv2::compact(&row.capabilities),
         s(&row.display_name),
@@ -535,5 +461,5 @@ pub fn source_detail_body(key: &str, row: &SourceRow, stored: &Stored) -> String
         posture.join(","),
         s(key),
         s(&row.state)
-    ))
+    )
 }

@@ -1,20 +1,15 @@
-//! #407: seed-plus-one-tick oracle for the Go cron catalog. For every task,
-//! frozen Go's real cron `Worker` (overlay `tests/conformance/cron/`) runs one
-//! tick over a seeded database, once with `GO_WORKERS_OFF=cron:<task>` (no
-//! effect) and once on; the Rust callback, driven by the real scheduler, must
-//! leave the same rows, audit rows and NOTIFY events. Replay needs no Go.
-//!
-//! Record: `GOFREE_RECORD_CRON=all|task,task` (+ `GOFREE_GO_SOURCE`); goldens
-//! are never replaced, delete one to re-record it. Replay filter:
-//! `GOFREE_CRON_ONLY=task,task`.
+//! Real scheduler claims for the SQL maintenance catalog. Each case exercises
+//! a deferred poll, one due callback and its committed domain and audit effects.
+use setjoin_worker_adapters::supervisor::{
+    schedule::{next_due_utc, scheduled_task_for_cron, ScheduleRunner, ScheduleRunnerConfig},
+    SupervisorConfig, WorkerSupervisor,
+};
 mod common;
 use common::BoxError;
-use serde_json::{json, Map, Value};
 use setjoin_conformance::harness::{Db, Listener};
-use setjoin_worker_adapters::cron_catalog::statement;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-const HMAC: &str = "gofree-cron-catalog-oracle-hmac-key";
+const HMAC: &str = "gofree-cron-catalog-test-hmac-key";
 const CHANNELS: [&str; 6] = [
     "config_changed",
     "user_disabled",
@@ -25,7 +20,7 @@ const CHANNELS: [&str; 6] = [
 ];
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// `$MB`, `$USER` and `$DOM` in seeds and observations are the fixture ids.
+/// `$MB`, `$USER` in seeds and observations are the fixture ids.
 struct Case {
     task: &'static str,
     /// Local wall-clock time of the tick.
@@ -118,17 +113,9 @@ const CASES: &[Case] = &[
     Case {
         task: "health-check",
         at: EVERY,
-        // The partition rows come out in catalog scan order, which drifts as other suites
-        // churn pg_partitioned_table; the observation orders them by name (login_events last,
-        // as in the recording) so the recorded sequence stays the reference.
-        // The recorded run had this month's and next month's partitions; a fresh
-        // schema load carries only the migrations' fixed months, so create the
-        // rolling window first (the same reducer the create-monthly-partitions task runs).
+        // The health callback requires both rolling monthly partitions.
         seed: &["SELECT create_monthly_partitions()", "DELETE FROM health_history WHERE checked_at > now() - interval '5 minutes'"],
-        // Wave 2.1 (#548) post-Go divergence: exclude the 3 new durable WorkQueue /
-        // notify_intents health checks from frozen-Go golden comparison while leaving
-        // health-check.json immutable.
-        observe: &[("health", "SELECT regexp_replace(check_name,'[0-9]{4}_[0-9]{2}','YYYY_MM')||':'||status FROM health_history WHERE checked_at > now() - interval '5 minutes' AND check_name NOT IN ('work_queue_dead_letters','worm_arm_dead_letters','work_queue_due_age_minutes','notify_intents_backlog') ORDER BY (check_name LIKE 'partition:%'), (check_name LIKE 'partition:login_events%'), CASE WHEN check_name LIKE 'partition:%' THEN check_name COLLATE \"C\" END, id")],
+        observe: &[("health", "SELECT check_name||':'||status FROM health_history WHERE checked_at>now()-interval '5 minutes' ORDER BY (check_name LIKE 'partition:%'), CASE WHEN check_name LIKE 'partition:%' THEN check_name COLLATE \"C\" END, id")],
         cleanup: &["DELETE FROM health_history WHERE checked_at > now() - interval '5 minutes'"],
     },
     Case {
@@ -299,29 +286,16 @@ async fn cron_catalog_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let record = std::env::var("GOFREE_RECORD_CRON").ok();
-    let only = std::env::var("GOFREE_CRON_ONLY").ok();
-    let listed = |filter: &Option<String>, task: &str| {
-        filter
-            .as_deref()
-            .is_none_or(|f| f == "all" || f.split(',').any(|t| t == task))
-    };
-    let (user, mailbox) = fixture(&owner).await?;
-    let mut failures = Vec::new();
-    let mut ran = 0;
+    let ids = fixture(&owner).await?;
+    let (user, mailbox) = ids;
+    assert_eq!(CASES.len(), 29);
     for case in CASES {
-        let recording = record.is_some() && listed(&record, case.task);
-        if record.is_some() && !recording || !listed(&only, case.task) {
-            continue;
-        }
-        ran += 1;
-        let ids = (user, mailbox);
-        let result = run_case(&db, &owner, case, ids, recording).await;
+        run_case(&db, &owner, case, ids).await?;
         for sql in case.cleanup {
-            let _ = owner.simple_query(&substitute(sql, ids)).await;
-        }
-        if let Err(error) = result {
-            failures.push(format!("{}: {error}", case.task));
+            owner
+                .simple_query(&substitute(sql, ids))
+                .await
+                .map_err(|e| format!("cleanup {sql}: {}", db_text(&e)))?;
         }
     }
     owner
@@ -329,8 +303,6 @@ async fn cron_catalog_seed_plus_one_tick() -> Result<(), BoxError> {
             "DELETE FROM mailboxes WHERE id={mailbox}; DELETE FROM users WHERE id={user}; DELETE FROM domains WHERE name='gofree-cron.test'"
         ))
         .await?;
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(ran > 0, "no case selected");
     Ok(())
 }
 
@@ -353,21 +325,19 @@ fn substitute(sql: &str, (user, mailbox): (i64, i64)) -> String {
         .replace("$USER", &user.to_string())
 }
 
-async fn run_case(
-    db: &Db,
-    owner: &Client,
-    case: &Case,
-    ids: (i64, i64),
-    recording: bool,
-) -> Result<(), BoxError> {
+async fn run_case(db: &Db, owner: &Client, case: &Case, ids: (i64, i64)) -> Result<(), BoxError> {
+    eprintln!("running {}", case.task);
     for sql in case.cleanup {
-        let _ = owner.simple_query(&substitute(sql, ids)).await;
+        owner
+            .simple_query(&substitute(sql, ids))
+            .await
+            .map_err(|e| format!("reset {sql}: {}", db_text(&e)))?;
     }
     for sql in case.seed {
         owner
             .simple_query(&substitute(sql, ids))
             .await
-            .map_err(|e| format!("seed `{sql}`: {}", db_text(&e)))?;
+            .map_err(|e| format!("seed {sql}: {}", db_text(&e)))?;
     }
     let mut listeners = Vec::new();
     for channel in CHANNELS {
@@ -377,77 +347,386 @@ async fn run_case(
         .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let mut phases = Vec::new();
-    for phase in ["go-off-skips", "tick"] {
-        if recording {
-            let go_off = if phase == "go-off-skips" {
-                format!("cron:{}", case.task)
-            } else {
-                String::new()
-            };
-            record_go_tick(db, case, &go_off)?;
-        } else if phase == "tick" {
-            native_tick(db, case).await?;
-        }
-        phases.push(
-            json!({"phase":phase,"after":observe(owner,&mut listeners,case,ids,audit_base).await?}),
-        );
+    let mut config =
+        SupervisorConfig::new(db.worker_dsn()).with_audit_keys(String::new(), HMAC.into());
+    let ddl = case.task == "create-monthly-partitions";
+    if ddl {
+        config = config.with_owner_dsn(Some(db.dsn.clone()));
     }
-    let observation = json!({ "phases": phases });
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/cron/goldens")
-        .join(format!("{}.json", case.task));
-    if recording {
-        let _ = std::fs::remove_file(&path);
-        // Go's tick must have a visible effect, or the seed proves nothing.
-        if phases[0]["after"] == phases[1]["after"] && case.task != "health-check" {
-            return Err(format!("Go's tick changed nothing: {observation}").into());
-        }
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"format":1,"case":case.task,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
-        )?;
-    } else {
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Err(format!("no golden; native observation: {observation}").into());
-        };
-        let golden: Value = serde_json::from_slice(&bytes)?;
-        setjoin_conformance::golden::compare(&golden["observation"], &observation)?;
-        println!("GOLDEN-REPLAY: cron {} :: seed-plus-one-tick", case.task);
-    }
+    let supervisor = WorkerSupervisor::boot(config).await?;
+    let ctx = supervisor.ctx();
+    let task = scheduled_task_for_cron(case.task, "UTC")?;
+    let tick_time = format!("{}:00Z", case.at.replace(' ', "T")).parse::<jiff::Timestamp>()?;
+    let period = match case.task {
+        "drain-outbound-hot" => 2,
+        "approval-expire-due" => 3,
+        "prune-used-password-reset-tokens"
+        | "prune-auth-lockouts"
+        | "health-check"
+        | "refresh-antiphish-contact-graph" => 300,
+        "dispatch-scheduled-actions"
+        | "scan-due-reminders"
+        | "retry-outbound-queue"
+        | "drain-journal-queue"
+        | "retry-journal-queue"
+        | "prune-ws-subscriptions" => 60,
+        _ => 1,
+    };
+    assert_eq!(
+        next_due_utc(
+            &task.spec.schedule_spec,
+            tick_time - jiff::SignedDuration::from_secs(period)
+        )?,
+        tick_time,
+        "{}",
+        case.task
+    );
+    let runner = ScheduleRunner::new(vec![task], ScheduleRunnerConfig::default());
+    assert_eq!(runner.claimable_names(false).is_empty(), ddl);
+    owner
+        .execute(
+            "DELETE FROM worker_schedules WHERE task_name=$1",
+            &[&case.task],
+        )
+        .await?;
+    runner.register_all(&ctx.schedule_store).await?;
+    let before = rows(owner, case, ids).await?;
+    // Exercise a real poll while the task is not due. Neither the business
+    // state nor the audit and notification channels may be changed.
+    owner
+        .execute(
+            "UPDATE worker_schedules SET next_due_at=now()+interval '1 hour' WHERE task_name=$1",
+            &[&case.task],
+        )
+        .await?;
+    assert_eq!(runner.tick_once(ctx).await?, 0);
+    assert_eq!(rows(owner, case, ids).await?, before);
+    check_events(owner, &mut listeners, audit_base, false).await?;
+    owner
+        .execute(
+            "UPDATE worker_schedules SET next_due_at=now()-interval '1 minute' WHERE task_name=$1",
+            &[&case.task],
+        )
+        .await?;
+    assert_eq!(runner.tick_once(ctx).await?, 1);
+    let schedule=owner.query_one(
+        "SELECT last_outcome,last_error,lease_owner IS NULL,fencing_token,next_due_at>now()-interval '1 minute' FROM worker_schedules WHERE task_name=$1",
+        &[&case.task]).await?;
+    assert_eq!(
+        schedule.get::<_, Option<&str>>(0),
+        Some("ok"),
+        "{} {:?}",
+        case.task,
+        schedule.get::<_, Option<&str>>(1)
+    );
+    assert_eq!(schedule.get::<_, Option<&str>>(1), None);
+    assert!(schedule.get::<_, bool>(2) && schedule.get::<_, bool>(4));
+    assert_eq!(schedule.get::<_, i64>(3), 1);
+    let after = rows(owner, case, ids).await?;
+    check_effects(owner, case, &before, &after).await?;
+    check_events(
+        owner,
+        &mut listeners,
+        audit_base,
+        case.task == "approval-expire-due",
+    )
+    .await?;
+    owner
+        .execute(
+            "DELETE FROM worker_schedules WHERE task_name=$1",
+            &[&case.task],
+        )
+        .await?;
     Ok(())
 }
 
-/// Rows, audit rows and NOTIFY payloads visible after a phase.
-async fn observe(
-    owner: &Client,
-    listeners: &mut [Listener],
-    case: &Case,
-    ids: (i64, i64),
-    audit_base: i64,
-) -> Result<Value, BoxError> {
-    let mut rows = Map::new();
-    for (label, sql) in case.observe {
-        rows.insert(
-            (*label).into(),
-            json!(text_rows(owner, &substitute(sql, ids)).await?),
-        );
+type Rows = std::collections::BTreeMap<&'static str, Vec<String>>;
+
+async fn rows(owner: &Client, case: &Case, ids: (i64, i64)) -> Result<Rows, BoxError> {
+    let mut rows = Rows::new();
+    for &(label, sql) in case.observe {
+        assert!(rows
+            .insert(label, text_rows(owner, &substitute(sql, ids)).await?)
+            .is_none());
     }
-    let audit = text_rows(
-        owner,
-        &format!("SELECT action||':'||coalesce(target_type,'')||':'||coalesce(notes,'') FROM admin_audit_log WHERE id>{audit_base} AND action<>'chat.chain_notary' ORDER BY id"),
-    )
-    .await?;
-    let mut notifies = Vec::new();
-    for listener in listeners {
-        for payload in listener.drain(owner).await? {
-            notifies.push(payload);
-        }
-    }
-    notifies.sort();
-    Ok(json!({"rows":rows,"audit":audit,"notifies":notifies}))
+    Ok(rows)
 }
 
+async fn check_events(
+    owner: &Client,
+    listeners: &mut [Listener],
+    base: i64,
+    approval: bool,
+) -> Result<(), BoxError> {
+    for (channel, listener) in CHANNELS.iter().zip(listeners) {
+        let payloads = listener.drain(owner).await?;
+        assert!(payloads.is_empty(), "unexpected {channel} {payloads:?}");
+    }
+    let audit=owner.query("SELECT action,target_type,notes,target_id FROM admin_audit_log WHERE id>$1 ORDER BY id",&[&base]).await?;
+    assert_eq!(audit.len(), usize::from(approval));
+    if approval {
+        let request = owner
+            .query_one(
+                "SELECT id FROM approval_requests WHERE subject='gofree-cron-approval-1due'",
+                &[],
+            )
+            .await?;
+        assert_eq!(audit[0].get::<_, &str>(0), "approval_expired");
+        assert_eq!(audit[0].get::<_, &str>(1), "approval_request");
+        assert_eq!(audit[0].get::<_, &str>(2), "approval window expired");
+        assert_eq!(
+            audit[0].get::<_, Option<i64>>(3),
+            request.get::<_, Option<i64>>(0)
+        );
+    }
+    Ok(())
+}
+/// Keep each surviving fixture row byte-for-byte. Require the seed cardinality
+/// and the number removed so an empty fixture can never satisfy a pruning case.
+fn prune(
+    before: &[String],
+    after: &[String],
+    total: usize,
+    count: usize,
+    expired: impl Fn(&str) -> bool,
+) {
+    assert_eq!(before.len(), total);
+    let kept: Vec<_> = before
+        .iter()
+        .filter(|value| !expired(value))
+        .cloned()
+        .collect();
+    assert_eq!(kept.len(), total - count);
+    assert_eq!(after, kept);
+}
+
+fn check_dispatch(before: &Rows, after: &Rows) {
+    assert!(before["log"].is_empty());
+    assert_eq!(before["actions"].len(), 4);
+    assert_eq!(after["actions"].len(), 4);
+    let mut log = Vec::new();
+    for (i, (seed, updated)) in before["actions"].iter().zip(&after["actions"]).enumerate() {
+        let (marker, initial) = seed.split_once(':').unwrap();
+        if i == 3 {
+            assert_eq!(initial, "pending:0::true");
+            assert_eq!(updated, seed);
+            continue;
+        }
+        assert_eq!(initial, "pending:0::false");
+        let (state, outcome, reason, delayed) = match i {
+            0 => ("done", "done", "", false),
+            1 => ("pending", "retry", "test hook", true),
+            2 => ("failed", "failed", "test hook", false),
+            _ => unreachable!(),
+        };
+        assert_eq!(updated, &format!("{marker}:{state}:1:{reason}:{delayed}"));
+        log.push(format!("{marker}:pending>processing:cron:claimed:"));
+        log.push(format!(
+            "{marker}:processing>{state}:cron:{outcome}:test hook"
+        ));
+    }
+    assert_eq!(after["log"], log);
+}
+
+async fn check_health(owner: &Client, entries: &[String]) -> Result<(), BoxError> {
+    let checks = [
+        "replication_lag_seconds",
+        "outbound_queue_depth",
+        "outbound_queue_age_minutes",
+        "journal_queue_depth",
+        "journal_dead_letter",
+        "scheduled_actions_depth",
+        "scheduled_actions_failed",
+        "security_event_outbox_failed",
+        "security_event_outbox_pending_age_minutes",
+        "work_queue_dead_letters",
+        "worm_arm_dead_letters",
+        "work_queue_due_age_minutes",
+        "notify_intents_backlog",
+        "database_size_gb",
+        "auth_failure_rate",
+    ];
+    let mut expected: Vec<_> = checks.iter().map(|name| format!("{name}:ok")).collect();
+    // The current and following month must be monitored separately for every
+    // partitioned table. Never substitute a placeholder for the partition date.
+    let months=text_rows(owner,"SELECT to_char(current_date+n*interval '1 month','YYYY_MM') FROM generate_series(0,1) AS n ORDER BY n").await?;
+    for table in [
+        "agent_audit_log",
+        "audit_log",
+        "auth_attempts",
+        "login_events",
+        "mailbox_audit_log",
+        "message_tags",
+        "message_trace",
+        "messages",
+    ] {
+        for month in &months {
+            expected.push(format!("partition:{table}_{month}:ok"));
+        }
+    }
+    assert_eq!(entries, expected);
+    Ok(())
+}
+
+async fn check_effects(
+    owner: &Client,
+    case: &Case,
+    before: &Rows,
+    after: &Rows,
+) -> Result<(), BoxError> {
+    let task = case.task;
+    match task {
+        "drain-outbound-hot" => {
+            assert_eq!(before["hot"], ["gofree-cron-hot"]);
+            assert!(before["queue"].is_empty() && after["hot"].is_empty());
+            assert_eq!(after["queue"], [format!("{}:pending:0", before["hot"][0])]);
+        }
+        "dispatch-scheduled-actions" => check_dispatch(before, after),
+        "scan-due-reminders" => {
+            assert!(before["reminders"].is_empty());
+            let flag = owner
+                .query_one(
+                    "SELECT subject FROM messages WHERE message_id='gofree-cron-flag'",
+                    &[],
+                )
+                .await?;
+            assert_eq!(
+                after["reminders"],
+                [format!("flag:{}:pending:remind", flag.get::<_, &str>(0))]
+            );
+        }
+        "retry-outbound-queue" => {
+            let mut queue = before["queue"].clone();
+            assert_eq!(queue.len(), 3);
+            assert!(queue[0].ends_with(":deferred:1:false"));
+            assert!(queue[1].ends_with(":deferred:20:false"));
+            assert!(queue[2].ends_with(":deferred:1:false"));
+            queue[0] = queue[0].replace(":deferred:", ":pending:");
+            assert_eq!(after["queue"], queue);
+        }
+        "retry-journal-queue" | "drain-journal-queue" => {
+            let mut queue = before["journal"].clone();
+            let retry = task == "retry-journal-queue";
+            let i = usize::from(retry);
+            assert_eq!(queue.len(), 2 + i);
+            assert!(queue[0].ends_with(":pending:0::"));
+            if retry {
+                assert!(queue[1].ends_with(":deferred:1::false"));
+                assert!(queue[2].ends_with(":deferred:1::true"));
+            } else {
+                assert!(queue[1].ends_with(":deferred:0::"));
+            }
+            let id = queue[i].split(':').next().unwrap().to_string();
+            queue[i] = queue[i].replace(
+                if retry { ":deferred:" } else { ":pending:" },
+                ":delivered:",
+            );
+            assert_eq!(after["journal"], queue);
+            assert!(before["materialised"].is_empty());
+            assert_eq!(after["materialised"], [format!("{id}:true:false")]);
+        }
+        "approval-expire-due" => {
+            let mut approvals = before["approvals"].clone();
+            assert_eq!(approvals.len(), 2);
+            assert!(approvals.iter().all(|r| r.ends_with(":pending")));
+            approvals[0] = approvals[0].replace(":pending", ":expired");
+            assert_eq!(after["approvals"], approvals);
+        }
+        "health-check" => {
+            assert!(before["health"].is_empty());
+            check_health(owner, &after["health"]).await?;
+        }
+        "refresh-antiphish-contact-graph" => {
+            assert!(before["graph"].is_empty());
+            let sender = owner
+                .query_one(
+                    "SELECT from_addr,from_name FROM messages WHERE message_id='gofree-cron-mv'",
+                    &[],
+                )
+                .await?;
+            assert_eq!(
+                after["graph"],
+                [format!(
+                    "{}:{}:1",
+                    sender.get::<_, &str>(0),
+                    sender.get::<_, &str>(1)
+                )]
+            );
+        }
+        "reset-sending-quotas" => {
+            assert_eq!(before["mailbox"], ["7:false"]);
+            assert_eq!(after["mailbox"], ["0:true"]);
+        }
+        "prune-auth-lockouts" => {
+            let lockouts = &before["lockouts"];
+            assert_eq!(lockouts.len(), 5);
+            let mut active: Vec<_> = lockouts
+                .iter()
+                .filter(|s| s.contains("fresh-counter") || s.contains("active"))
+                .cloned()
+                .collect();
+            assert_eq!(active.len(), 2);
+            assert!(lockouts[4].ends_with(":5:true"));
+            active.push(lockouts[4].replace(":true", ":false"));
+            assert_eq!(after["lockouts"], active);
+        }
+        "enforce-retention" => {
+            prune(&before["messages"], &after["messages"], 2, 1, |s| {
+                s.ends_with("expired")
+            });
+            assert_eq!(before["tags"], ["2"]);
+            assert_eq!(after["tags"], ["1"]);
+            assert!(before["trace"].is_empty());
+            assert_eq!(
+                after["trace"],
+                [format!("expired:{}", before["messages"][0])]
+            );
+        }
+        "purge-deleted-messages" => {
+            prune(&before["messages"], &after["messages"], 2, 1, |s| {
+                s.ends_with("old")
+            });
+            assert!(before["orphans"].is_empty());
+            assert_eq!(after["orphans"], ["gofree-cron-ref-old"]);
+        }
+        "prune-login-events" | "create-monthly-partitions" => {
+            let creates = task == "create-monthly-partitions";
+            assert_eq!(before["partition"], [(!creates).to_string()]);
+            assert_eq!(after["partition"], [creates.to_string()]);
+        }
+        "prune-changes-journal" => prune(&before["journal"], &after["journal"], 2, 1, |s| {
+            s == "900001"
+        }),
+        "prune-bulk-role-jobs" => prune(&before["jobs"], &after["jobs"], 4, 2, |s| {
+            s.ends_with("-old:done") || s.ends_with("-old:error")
+        }),
+        "prune-greylist" => prune(&before["greylist"], &after["greylist"], 3, 1, |s| {
+            s.ends_with("old")
+        }),
+        "prune-spam" => {
+            assert_eq!(before["models"], ["model:false"]);
+            assert!(after["models"].is_empty());
+        }
+        "prune-ws-subscriptions"
+        | "prune-used-password-reset-tokens"
+        | "prune-dmarc-reports"
+        | "prune-log-tables"
+        | "prune-ca-signin-log"
+        | "prune-session-runtime"
+        | "prune-health-history"
+        | "prune-vacation-replies"
+        | "purge-expired-tokens"
+        | "purge-saml-assertions" => {
+            for (label, seed) in before {
+                prune(seed, &after[label], 2, 1, |s| {
+                    s.contains("-old") || s.ends_with("-stale") || s.ends_with("-expired")
+                });
+            }
+        }
+        _ => panic!("untested schedule {task}"),
+    }
+    Ok(())
+}
 async fn text_rows(owner: &Client, sql: &str) -> Result<Vec<String>, BoxError> {
     let mut out = Vec::new();
     for message in owner
@@ -467,103 +746,4 @@ fn db_text(error: &tokio_postgres::Error) -> String {
         || error.to_string(),
         |d| format!("{} ({})", d.message(), d.code().code()),
     )
-}
-
-/// One tick of the catalog statement via `WorkerPool` with audit keys attached.
-async fn native_tick(db: &Db, case: &Case) -> Result<(), BoxError> {
-    let pool = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
-        .map_err(|e| e.0)?
-        .with_audit_keys(String::new(), HMAC.into());
-    let sql =
-        statement(case.task).ok_or_else(|| format!("missing catalog SQL for {}", case.task))?;
-    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
-    if let Err(err) = tx.execute(sql, &[]).await {
-        let _ = tx.rollback().await;
-        return Err(err.message.into());
-    }
-    tx.commit().await.map_err(|e| e.message)?;
-    Ok(())
-}
-
-fn record_go_tick(db: &Db, case: &Case, go_off: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let folder = root.join("test-results/gofree-croncat");
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(
-        folder.join("overlay.json"),
-        serde_json::to_vec(
-            &json!({"Replace":{"/src/mailserver/internal/cron/gofree_cron_catalog_tick_test.go":"/src/server/tests/conformance/cron/cron_tick_test.go.txt"}}),
-        )?,
-    )?;
-    let name = format!("gofree-croncat-oracle-{}", std::process::id());
-    if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(ledger)?,
-            "Planned {name}, local Docker, go cache {}/go-cache; assigned DB only; --rm",
-            folder.display()
-        )?;
-    }
-    let output = std::process::Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
-        .arg(format!("{}:/src", root.display()))
-        .args(["-v", &gofree_go_mod_mount(), "-w", "/src/mailserver", "-e"])
-        .arg(format!("GOFREE_CRON_DSN={}", db.dsn))
-        .args(["-e", &format!("GOFREE_CRON_HMAC={HMAC}")])
-        .args(["-e", &format!("GOFREE_CRON_TASK={}", case.task)])
-        .args(["-e", &format!("GOFREE_CRON_AT={}", case.at)])
-        .args(["-e", &format!("GO_WORKERS_OFF={go_off}")])
-        .args([
-            "-e",
-            "GOMAXPROCS=1",
-            "-e",
-            "GOGC=50",
-            "-e",
-            "GOMEMLIMIT=768MiB",
-        ])
-        .args(["-e", "GOCACHE=/src/test-results/gofree-croncat/go-cache"])
-        .args([
-            "setjoin-ci-linux-tc:local-amd64",
-            "go",
-            "test",
-            "-p=1",
-            "-vet=off",
-            "-overlay=/src/test-results/gofree-croncat/overlay.json",
-            "./internal/cron",
-            "-run",
-            "^TestGoFreeCronCatalogTick$",
-            "-count=1",
-        ])
-        .output()?;
-    if !output.status.success() {
-        std::fs::write(
-            folder.join("go-record.log"),
-            [output.stdout.as_slice(), output.stderr.as_slice()].concat(),
-        )?;
-        return Err(format!(
-            "frozen Go cron tick failed: {}",
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .join(" | ")
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// Host Go module cache for the Go recorder container (GOFREE_GO_MOD_CACHE, default $HOME/go/pkg/mod).
-#[allow(dead_code)]
-fn gofree_go_mod_mount() -> String {
-    let host = std::env::var("GOFREE_GO_MOD_CACHE").unwrap_or_else(|_| {
-        format!(
-            "{}/go/pkg/mod",
-            std::env::var("HOME").unwrap_or_else(|_| "/root".into())
-        )
-    });
-    format!("{host}:/root/go/pkg/mod")
 }

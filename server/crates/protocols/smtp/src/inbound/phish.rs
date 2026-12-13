@@ -9,12 +9,6 @@ pub(crate) enum Verdict {
     Warn,
     Reject,
 }
-fn lower(s: &str) -> String {
-    mime::go_lossy(&mime::to_lower(s.as_bytes()))
-}
-fn trim(s: &str) -> String {
-    mime::go_lossy(mime::trim_space(s.as_bytes()))
-}
 impl Pipeline {
     /// Evaluate display-name, lookalike-domain, and contact-graph (#325)
     /// anti-phish detectors for the resolved recipient mailbox.
@@ -26,19 +20,18 @@ impl Pipeline {
         name: &str,
         from: &str,
     ) -> (Verdict, Vec<String>) {
-        if !self.config.anti_phish || crate::mutants::on("inbound-no-anti-phish") {
+        if !self.config.anti_phish {
             return (Verdict::None, Vec::new());
         }
         let on = |key: &str| flags.is_some_and(|f| f.enabled(key));
         let mut verdict = Verdict::None;
         let mut evidence = Vec::new();
         let domain = from.rsplit_once('@').map_or("", |(_, d)| d);
-        let name = trim(name);
-        let internal = self
-            .config
-            .internal_domains
-            .iter()
-            .any(|d| lower(&trim(d)) == lower(&trim(domain)).trim_end_matches('>'));
+        let name = name.trim();
+        let internal =
+            self.config.internal_domains.iter().any(|d| {
+                d.trim().to_lowercase() == domain.trim().to_lowercase().trim_end_matches('>')
+            });
         if self.detectors.get().is_some_and(|d| d[0])
             && on("feature.antiphish_display_name")
             && !name.is_empty()
@@ -58,7 +51,7 @@ impl Pipeline {
             if available {
                 if names
                     .as_ref()
-                    .is_some_and(|(_, names)| names.contains(&lower(&name)))
+                    .is_some_and(|(_, names)| names.contains(&name.to_lowercase()))
                 {
                     evidence.push(format!("display_name_exact_match:{name}"));
                     if on("feature.antiphish_strict_mode") {
@@ -71,10 +64,10 @@ impl Pipeline {
                 } else {
                     self.config.name_threshold
                 } as f32;
-                if let Ok(rows)=crate::worker_query(db, "SELECT display_name,similarity(display_name,$1) AS score FROM users WHERE enabled=TRUE AND display_name IS NOT NULL AND display_name<>'' AND similarity(display_name,$1)>=$2 ORDER BY score DESC LIMIT 1",&[(&lower(&name),Type::TEXT),(&threshold,Type::FLOAT4)]).await {
+                if let Ok(rows)=crate::worker_query(db, "SELECT display_name,similarity(display_name,$1) AS score FROM users WHERE enabled=TRUE AND display_name IS NOT NULL AND display_name<>'' AND similarity(display_name,$1)>=$2 ORDER BY score DESC LIMIT 1",&[(&name.to_lowercase(),Type::TEXT),(&threshold,Type::FLOAT4)]).await {
                     if let Some(row)=rows.first() {
                         let matched:String=row.get(0);let score:f32=row.get(1);
-                        evidence.push(format!("display_name_fuzzy_match:{}:{:.2}",lower(&matched),f64::from(score)));
+                        evidence.push(format!("display_name_fuzzy_match:{}:{:.2}",matched.to_lowercase(),f64::from(score)));
                         verdict=Verdict::Warn;
                     }
                 }
@@ -84,15 +77,15 @@ impl Pipeline {
             && on("feature.antiphish_lookalike")
             && !domain.is_empty()
         {
-            let normalized: String = lower(domain).chars().map(confusable).collect();
+            let normalized: String = domain.to_lowercase().chars().map(confusable).collect();
             let protected: Vec<String> = self
                 .config
                 .protected_domains
                 .iter()
-                .map(|d| lower(&trim(d)))
+                .map(|d| d.trim().to_lowercase())
                 .filter(|d| !d.is_empty())
                 .collect();
-            if protected.contains(&normalized) && normalized != lower(domain) {
+            if protected.contains(&normalized) && normalized != domain.to_lowercase() {
                 evidence.push(format!("homoglyph_domain:{normalized}:{domain}"));
                 if on("feature.antiphish_strict_mode") {
                     evidence.push("strict_mode:reject".into());
@@ -123,7 +116,7 @@ impl Pipeline {
             const CONTACT_NEG_MAX: usize = 4096;
             // Key includes normalized display name so probing with a benign name
             // cannot poison the negative cache for a subsequent impersonation.
-            let cache_key = (mailbox_id, lower(from), lower(&name));
+            let cache_key = (mailbox_id, from.to_lowercase(), name.to_lowercase());
             let now = std::time::Instant::now();
             let cached = {
                 let mut cache = self.contact_negative.lock().await;
@@ -252,7 +245,7 @@ pub(crate) fn inject(data: &[u8], evidence: &[String]) -> Vec<u8> {
         let ct = mime::extract_header(body, "Content-Type");
         if mime::parse_media_type(&ct).is_ok_and(|(_, p)| p.contains_key(b"boundary".as_slice())) {
             if let Ok(bytes) = mime::rewrite_parts(&ct, body, &mut |headers, part| {
-                let h = mime::to_lower(headers);
+                let h = headers.to_ascii_lowercase();
                 if h.windows(24).any(|w| w == b"content-type: text/plain")
                     || h.windows(23).any(|w| w == b"content-type: text/html")
                 {
@@ -272,11 +265,7 @@ pub(crate) fn inject(data: &[u8], evidence: &[String]) -> Vec<u8> {
         warned.extend_from_slice(body);
     }
     let mut out = data[..end].to_vec();
-    if sep_len == 4 {
-        out.extend_from_slice(format!("{eol}X-AntiPhish: {value}{eol}{eol}{eol}").as_bytes());
-    } else {
-        out.extend_from_slice(format!("{eol}X-AntiPhish: {value}{eol}{eol}").as_bytes());
-    }
+    out.extend_from_slice(format!("{eol}X-AntiPhish: {value}{eol}{eol}").as_bytes());
     out.extend_from_slice(&warned);
     out
 }

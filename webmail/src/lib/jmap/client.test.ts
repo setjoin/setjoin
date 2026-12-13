@@ -1001,20 +1001,17 @@ describe('jmap client', () => {
 	});
 });
 
-// The gateway's method registry golden artifact (c4): every registered method
-// with its required capability and app gate. Reading the SAME file the Go
-// golden test pins means the client capability table (client.ts usingFor)
-// cannot drift from the server registry — a method the server moves to a new
-// capability fails this suite until usingFor is updated.
+// Use the same method metadata as the Rust registry tests. A method
+// moving to another capability must update usingFor in the same change.
 // A helper whose `using` array omits the method's required capability is rejected
 // with 400 unknownCapability — this shipped TWICE (EmailSubmission/* and
 // Email/bundles both 400'd in production). This guard catches the whole class.
-// vitest cwd is webmail — the golden file lives in the setjoind data directory.
-const GOLDEN_PATH = resolve(process.cwd(), '../server/bins/setjoind/data/jmap_methods.golden');
+// vitest cwd is webmail — the registry lives in the setjoind data directory.
+const METHOD_METADATA_PATH = resolve(process.cwd(), '../server/bins/setjoind/data/jmap_methods.tsv');
 
-function goldenRegistry(): Map<string, string> {
+function methodRegistry(): Map<string, string> {
 	const rows = new Map<string, string>();
-	for (const line of readFileSync(GOLDEN_PATH, 'utf8').trim().split('\n')) {
+	for (const line of readFileSync(METHOD_METADATA_PATH, 'utf8').trim().split('\n')) {
 		const [method, capability] = line.split('\t');
 		rows.set(method, capability);
 	}
@@ -1022,14 +1019,14 @@ function goldenRegistry(): Map<string, string> {
 }
 
 function requiredCap(method: string): string {
-	const cap = goldenRegistry().get(method);
-	if (!cap) throw new Error(`${method} is not in the server registry golden file`);
+	const cap = methodRegistry().get(method);
+	if (!cap) throw new Error(`${method} is not in the server method registry`);
 	return cap;
 }
 
 describe('jmap client — usingFor mirrors the server method registry', () => {
-	it('declares every golden-file method with its server-required capability', () => {
-		const registry = goldenRegistry();
+	it('declares every registered method with its server-required capability', () => {
+		const registry = methodRegistry();
 		expect(registry.size).toBeGreaterThan(70);
 		for (const [method, capability] of registry) {
 			expect(usingFor([method]), `usingFor(${method})`).toContain(capability);

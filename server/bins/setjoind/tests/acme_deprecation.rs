@@ -14,6 +14,7 @@ fn setjoind_refuses_startup_on_retired_acme_env_without_leaking_secrets() {
     for subsystems in ["http", "auth", "all"] {
         let out = Command::new(exe)
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .arg(format!("--subsystems={subsystems}"))
             .env("CONFIG_PATH", &cfg)
             .env("TLS_AUTOCERT_DOMAINS", "mail.example.test")
@@ -74,6 +75,7 @@ fn setjoind_refuses_non_unicode_legacy_dns_secret_without_panicking() {
     raw.extend_from_slice(&[0xff, 0xfe, 0x80]);
     let out = Command::new(exe)
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .arg("--subsystems=all")
         .env("TLS_DNS_TSIG_SECRET", OsString::from_vec(raw))
         .output()
@@ -108,6 +110,7 @@ fn setjoind_refuses_startup_on_acme_prefixed_env_vars() {
     ] {
         let out = Command::new(exe)
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .arg("--subsystems=http")
             .env("CONFIG_PATH", &cfg)
             .env(key, value)
@@ -138,6 +141,7 @@ fn setjoind_is_silent_on_static_pem_configuration() {
     // proving the ACME retirement guard passes cleanly for static PEM envs.
     let out = Command::new(exe)
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .arg("--subsystems=http")
         .env("CONFIG_PATH", &cfg)
         .env("RUST_WORKERS_ON", "http-tls")

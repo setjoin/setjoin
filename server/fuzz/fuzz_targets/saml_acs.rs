@@ -2,7 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use setjoin_identity::{
-    oidc::{form_last, valid_origins},
+    issuance::form,
+    oidc::valid_origins,
     saml_acs::{parse_pins, process, time, xml, Expect},
 };
 
@@ -23,6 +24,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = parse_pins(&text);
     let _ = time(&text);
-    let _ = form_last(&text);
+    let _ = form(data);
     let _ = valid_origins(&text);
 });

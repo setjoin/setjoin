@@ -23,6 +23,9 @@ fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child
     ] {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -43,7 +46,6 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "notify-intent-drain must start");
-    println!("GOLDEN-REPLAY: worker notify-intent-drain :: starts-with-explicit-selection");
     Ok(())
 }
 

@@ -1,45 +1,19 @@
-//! F01 slice `sod` frozen-Go oracle: HTTP wire, committed rows and audit for the
-//! just-in-time activation and activation-policy routes. Record mode runs the
-//! covered Go binary behind the front door; replay serves the same requests from
-//! Rust with no Go upstream.
+//! Live role activation, scope and approval contracts.
 //!
 //! Parallel safety: every case shares the global `rbac.jit` toggle, the
 //! `jit.default_*` configuration rows, the admin audit window and the F01 receipts,
 //! so each case holds `SERIAL` for its whole run (taken in `run`, not re-entrant).
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::admin_sod::AdminSodRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct Probe {
-    inner: AdminSodRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -71,7 +45,6 @@ fn route(action: &str) -> (&'static str, &'static str) {
     }
 }
 
-// Fixed ids keep the goldens free of run-specific numbers.
 const ALPHA: i64 = 940001; // a: eligible, active window, policy 45/justified, approval flags set
 const BETA: i64 = 940002; // a: direct (not eligible)
 const GAMMA: i64 = 940003; // a: eligible, expired assignment
@@ -85,77 +58,6 @@ const PERM: i64 = 940010; // a: the governing role (roles.manage or other)
 const ROLES: [i64; 10] = [ALPHA, BETA, GAMMA, DELTA, JIT, JUST, CAP, BARE, NOPOL, PERM];
 const MISSING: i64 = 99999999;
 
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Mask run-specific identities by the key that names them.
-fn mask(v: &mut Value, users: &[(i64, &str)]) {
-    match v {
-        Value::Object(map) => {
-            let target_type = map
-                .get("target_type")
-                .and_then(|t| t.as_str())
-                .map(str::to_owned);
-            for (k, x) in map.iter_mut() {
-                if let Some(n) = x.as_i64() {
-                    if k == "target_id" && target_type.as_deref() == Some("approval_request") {
-                        *x = json!("<approval>");
-                        continue;
-                    }
-                    let user = matches!(
-                        k.as_str(),
-                        "user_id"
-                            | "actor_id"
-                            | "actor"
-                            | "granted_by"
-                            | "created_by"
-                            | "requester_user_id"
-                            | "approver_ref"
-                    );
-                    if user {
-                        if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    }
-                } else {
-                    mask(x, users);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users)),
-        Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-01") && !s.starts_with("2100-") {
-                *s = "<timestamp>".into();
-            }
-        }
-        _ => {}
-    }
-}
-fn masked(
-    mut v: Value,
-    users: &[(i64, &str)],
-    names: &dyn Fn(&str) -> String,
-) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&names(&v.to_string()))?;
-    mask(&mut v, users);
-    Ok(v)
-}
-
-/// A timestamp column as text: far-future and historic fixtures verbatim, a window
-/// relative to now in whole minutes (an elapsed second never changes the ceiling).
-fn when(column: &str) -> String {
-    format!(
-        "CASE WHEN {c} IS NULL THEN NULL WHEN {c} > '2099-01-01' OR {c} < '2026-10-02' THEN to_char({c} AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') ELSE 'in '||ceil(extract(epoch from {c}-now())/60)||' min' END",
-        c = column
-    )
-}
-
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[])
         .await?
@@ -166,20 +68,81 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     let ids = "(940001,940002,940003,940004,940005,940006,940007,940008,940009,940010)";
     Ok(json!({
-        "assignments": rows(c, &format!("SELECT jsonb_build_object('role',role_group_id,'user_id',user_id,'eligible',eligible,'activated_until',{},'expires_at',{},'granted_by',granted_by)::text FROM admin_role_assignments WHERE role_group_id IN {ids} ORDER BY role_group_id,user_id", when("activated_until"), when("expires_at"))).await?,
+
+        "assignments": rows(c, &format!("SELECT to_jsonb(a)::text FROM admin_role_assignments a WHERE role_group_id IN {ids} ORDER BY role_group_id,user_id")).await?,
         "policies": rows(c, &format!("SELECT to_jsonb(p)::text FROM admin_role_activation_policy p WHERE role_group_id IN {ids} ORDER BY role_group_id")).await?,
         "approval_requests": rows(c, "SELECT jsonb_build_object('type',consumer_type,'requester_user_id',requester_user_id,'status',status,'subject',subject,'payload',payload,'approver_kind',approver_kind,'approver_ref',approver_ref)::text FROM approval_requests WHERE consumer_type='rbac.jit_activation' ORDER BY id").await?,
     }))
 }
 
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    run_inner(action, kind, fault).await
+fn problem(action: &str, label: &str, path: &str) -> Option<Value> {
+    let invalid = |detail| check::problem(400, path, detail);
+    let denied = |code, detail| admin::reducer(400, path, code, detail);
+    Some(match (action, label) {
+        (_, "bad-id") => invalid("invalid role id"),
+        (_, "huge" | "missing-role") => check::problem(500, path, "database error"),
+        (_, "denied") => check::problem(403, "", "Forbidden"),
+        ("policy-get" | "policy-put", "foreign") => check::problem(404, path, "role not found"),
+        ("activate", "foreign" | "not-eligible" | "unknown-role") => {
+            denied("BZ104", "no eligible assignment for this role")
+        }
+        ("activate", "toggle-off") => denied("BZ104", "JIT activation is not enabled"),
+        ("activate", "justification-required" | "blank-justification" | "empty-justification") => {
+            denied("BZ105", "a justification is required to activate this role")
+        }
+        ("activate", "zero" | "negative" | "required") => {
+            invalid("durationMinutes must be positive")
+        }
+        ("policy-put", "zero" | "negative" | "required") => {
+            invalid("maxDurationMinutes must be positive")
+        }
+        (
+            _,
+            "bad-json" | "invalid" | "null-body" | "typed" | "fractional" | "oversize" | "padded"
+            | "folded",
+        ) => invalid("invalid JSON"),
+        _ => return None,
+    })
+}
+fn policy(role: i64, configured: bool) -> Value {
+    let (max, required) = match role {
+        ALPHA => (45, true),
+        JIT => (60, false),
+        JUST => (120, true),
+        _ if configured => (90, true),
+        _ => (480, false),
+    };
+    json!({"maxDurationMinutes":max,"requireJustification":required})
+}
+fn visible_roles(configured: bool) -> Value {
+    let mut roles = Vec::new();
+    for (id, slug) in [
+        (ALPHA, "alpha"),
+        (BARE, "bare"),
+        (BETA, "beta"),
+        (GAMMA, "gamma"),
+        (JIT, "jit"),
+        (JUST, "just"),
+        (PERM, "perm"),
+    ] {
+        let mut item = json!({"roleGroupId":id,"name":format!("admin5-{slug}"),"eligible":!matches!(id,BETA|PERM),"policy":policy(id,configured)});
+        if id == ALPHA {
+            item["activatedUntil"] = json!("2100-01-01T00:00:00.5Z");
+            item["expiresAt"] = json!("2100-06-01T00:00:00Z");
+        } else if id == GAMMA {
+            item["expiresAt"] = json!("2026-10-01T00:00:00Z");
+        }
+        roles.push(item);
+    }
+    json!(roles)
 }
 
-async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    run_inner(action, label).await
+}
+
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("admin5-http") else {
         return Ok(());
     };
@@ -187,29 +150,6 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     let a = fixture::account(&owner, "admin5-admin").await?;
     let b = fixture::account(&owner, "admin5-other").await?;
     let t = fixture::account(&owner, "admin5-third").await?;
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-        (domain_of(t.domain).await?, "host-t.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        out
-    };
     // The governing role: roles.manage, narrowed to the other domain, or something else.
     let (permissions, scope): (Vec<&str>, Option<i64>) = match (action, label) {
         (_, "denied") => (vec!["users.read"], None),
@@ -348,9 +288,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .get(0);
     let approval_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM approval_requests", &[])
-        .await
-        .map(|r| r.get(0))
-        .unwrap_or(0);
+        .await?
+        .get(0);
     let receipts = owner
         .query(
             "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
@@ -360,41 +299,36 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    // Faults run real mutated database objects against the unchanged expectation.
-    let schema = format!("gofree_admin5_fault_{}", a.user);
-    let mut trigger = None;
-    if fault == Some("no-audit") {
-        owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.user_id={} THEN RETURN NULL; END IF; RETURN NEW; END $fault$;CREATE TRIGGER {schema} BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION {schema}.fault();", a.user)).await?;
-        trigger = Some("admin_audit_log");
-    }
-    let users: Vec<(i64, &str)> = vec![
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-        (t.user, "<third>"),
-    ];
+
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin5-http").await?;
-        let recording = go.is_some();
-        // The adapter and Go must both be given time on a loaded shared host.
         let patient = std::time::Duration::from_secs(30);
         let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
-            setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+            setjoin_pg::Timeouts {
+                pool_wait: patient,
+                create: patient,
+                statement: patient,
+            },
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
         let worker = setjoin_pg::WorkerPool::from_dsn_with(
             &db.dsn,
             4,
-            setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+            setjoin_pg::Timeouts {
+                pool_wait: patient,
+                create: patient,
+                statement: patient,
+            },
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: AdminSodRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
+        let adapter = AdminSodRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            exec,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
 
         let gateway = Gateway::new(
@@ -413,7 +347,12 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             ("my-roles", _) => String::new(),
             (_, "bad-id") => "bad".to_string(),
             (_, "unknown-role" | "missing" | "missing-role") => MISSING.to_string(),
-            ("activate", "foreign" | "success" | "repeat" | "cold-start" | "clamp" | "bad-json" | "zero" | "negative" | "required" | "typed" | "fractional" | "null-body" | "huge" | "folded" | "padded" | "oversize" | "toggle-off" | "approval") => JIT.to_string(),
+            (
+                "activate",
+                "foreign" | "success" | "repeat" | "cold-start" | "clamp" | "bad-json" | "zero"
+                | "negative" | "required" | "typed" | "fractional" | "null-body" | "huge" | "folded"
+                | "padded" | "oversize" | "toggle-off" | "approval",
+            ) => JIT.to_string(),
             ("activate", "not-eligible") => BETA.to_string(),
             ("activate", "cap") => CAP.to_string(),
             ("activate", "fallback-clamp" | "configured" | "configured-array") => BARE.to_string(),
@@ -427,9 +366,9 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             _ => String::new(),
         };
         let path = pattern.replace("{id}", &role_part);
-        // `(sent, recorded)`: the recorded form never contains run-specific numbers.
-        let same = |text: &str| (text.to_string(), text.to_string());
-        let (body, recorded_body) = match (action, label) {
+
+        let same = |text: &str| text.to_string();
+        let body = match (action, label) {
             ("activate", l) => match l {
                 "bad-json" => same("{\"durationMinutes\":"),
                 "zero" => same("{\"durationMinutes\":0}"),
@@ -439,16 +378,24 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 "fractional" => same("{\"durationMinutes\":1.5}"),
                 "null-body" => same("null"),
                 "huge" => same("{\"durationMinutes\":3000000000}"),
-                "folded" => same("{\"DURATIONMINUTES\":15,\"Justification\":null,\"other\":[1]} trailing"),
-                "padded" => (format!("{{\"durationMinutes\":15}}{}", " ".repeat(5000)), "{\"durationMinutes\":15}<5000 spaces>".to_string()),
-                "oversize" => (format!("{{\"durationMinutes\":15,\"justification\":\"{}\"}}", "x".repeat(5000)), "{\"durationMinutes\":15,\"justification\":\"<5000 x>\"}".to_string()),
+                "folded" => {
+                    same("{\"DURATIONMINUTES\":15,\"Justification\":null,\"other\":[1]} trailing")
+                }
+
+                "padded" => format!("{{\"durationMinutes\":15}}{}", " ".repeat(5000)),
+                "oversize" => format!(
+                    "{{\"durationMinutes\":15,\"justification\":\"{}\"}}",
+                    "x".repeat(5000)
+                ),
                 "justification-required" => same("{\"durationMinutes\":30}"),
                 "blank-justification" => same("{\"durationMinutes\":30,\"justification\":\"   \"}"),
                 "empty-justification" => same("{\"durationMinutes\":30,\"justification\":\"\"}"),
                 "justified" => same("{\"durationMinutes\":30,\"justification\":\"ticket <42> & co\"}"),
                 "clamp" => same("{\"durationMinutes\":600,\"justification\":\"long\"}"),
                 "cap" => same("{\"durationMinutes\":60}"),
-                "fallback-clamp" | "configured" | "configured-array" => same("{\"durationMinutes\":100000,\"justification\":\"why\"}"),
+                "fallback-clamp" | "configured" | "configured-array" => {
+                    same("{\"durationMinutes\":100000,\"justification\":\"why\"}")
+                }
                 _ => same("{\"durationMinutes\":30,\"justification\":\"on call\"}"),
             },
             ("policy-put", l) => match l {
@@ -462,139 +409,174 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 "justified" => same("{\"maxDurationMinutes\":90,\"requireJustification\":true}"),
                 _ => same("{\"maxDurationMinutes\":90,\"requireJustification\":false}"),
             },
-            _ => (String::new(), String::new()),
+            _ => String::new(),
         };
         // Self-service callers: the third account has no assignments; a cold-start token is not admin.
-        let caller = if label == "foreign" && !action.starts_with("policy") { t.user } else { a.user };
+        let caller = if label == "foreign" && !action.starts_with("policy") {
+            t.user
+        } else {
+            a.user
+        };
         let non_admin = matches!(label, "cold-start");
-        let query = if action == "my-roles" && label == "ignored-query" { "?limit=-1&q=%00" } else { "" };
+        let query = if action == "my-roles" && label == "ignored-query" {
+            "?limit=-1&q=%00"
+        } else {
+            ""
+        };
         let send = |body: String| {
             let uri = format!("/api{path}{query}");
-            let token = if non_admin { common::recovery_token(caller) } else { admin_token(caller) };
+            let token = if non_admin {
+                common::recovery_token(caller)
+            } else {
+                admin_token(caller)
+            };
             async move {
-                let request = Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-admin5-oracle").header("authorization", format!("Bearer {token}"));
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {token}"));
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        if label == "repeat" {
-            let first = send(body.clone()).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && status != 200 {
-                return Err(format!("initial {action}: {status} {data:?}").into());
-            }
-        }
-        let before = snapshot(&owner).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut alerts = db.listen("admin:alert").await?;
-        let response = send(body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let after = snapshot(&owner).await?;
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) { row[key] = json!("<checksum>"); }
-            }
-            *row = masked(row.clone(), &users, &names)?;
-        }
-        let mut notify = vec![];
-        for event in alerts.drain(&owner).await? {
-            let payload: Value = serde_json::from_str(&event)?;
-            notify.push(json!({"channel":"admin:alert","payload":masked(payload, &users, &names)?}));
-        }
-        let wanted = match (action, label) {
-            (_, "denied") => 403,
-            ("activate", "huge") | ("policy-put", "huge" | "missing-role") => 500,
-            ("activate", "approval") => 500,
-            ("activate", "foreign" | "not-eligible" | "unknown-role" | "toggle-off" | "justification-required" | "blank-justification" | "empty-justification" | "bad-json" | "zero" | "negative" | "required" | "typed" | "fractional" | "null-body" | "oversize" | "bad-id") => 400,
-            ("policy-put", "invalid" | "zero" | "negative" | "required" | "typed" | "bad-id") => 400,
-            ("policy-get" | "deactivate", "bad-id") => 400,
-            _ => 200,
-        };
-        if recording && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        // The activation instant is "now plus the window"; the committed minutes are in the effects.
-        let mut text = names(&raw);
-        if action == "activate" {
-            if let Some(start) = text.find("\"activatedUntil\":\"") {
-                let from = start + "\"activatedUntil\":\"".len();
-                if let Some(len) = text[from..].find('"') {
-                    text.replace_range(from..from + len, "<timestamp>");
+
+        let configured = matches!(label, "configured" | "configured-array");
+        let role = role_part.parse::<i64>().unwrap_or(0);
+        for index in 0..if label == "repeat" { 2 } else { 1 } {
+            let mut expected = snapshot(&owner).await?;
+            let window = admin::Window::open(&db, &owner).await?;
+            let reply = admin::Reply::read(send(body.clone()).await?).await?;
+            let after = snapshot(&owner).await?;
+            let window = window.collect().await?;
+            let mut audits = vec![];
+            if let Some(error) = problem(action, label, &path) {
+                reply.problem(&error)?;
+                if label == "denied" {
+                    audits.push(admin::denied(&path, "roles.manage"));
+                }
+            } else {
+                match action {
+                    "my-roles" => {
+                        let roles = if label == "foreign" {
+                            json!([])
+                        } else {
+                            visible_roles(configured)
+                        };
+                        reply.expect(200, &roles)?;
+                    }
+                    "activate" if label == "approval" => {
+                        reply.expect(
+                            202,
+                            &json!({"status":"pending_approval","pendingApproval":true}),
+                        )?;
+                        let id:i64=owner.query_one("SELECT id FROM approval_requests WHERE id>$1 AND requester_user_id=$2 AND consumer_type='rbac.jit_activation'", &[&approval_start,&a.user]).await?.get(0);
+                        expected["approval_requests"].as_array_mut().ok_or("requests")?.push(json!({
+                            "type":"rbac.jit_activation","requester_user_id":a.user,"status":"pending",
+                            "subject":"Activate admin5-jit","payload":{"duration_minutes":30,"justification":"on call","role_group_id":JIT},
+                            "approver_kind":"user","approver_ref":b.user}));
+                        let mut record =
+                            admin::audit(a.user, "approval_created", "approval_request", id);
+                        record["after_state"] = json!({"consumer_type":"rbac.jit_activation","subject":"Activate admin5-jit"});
+                        audits.push(record);
+                    }
+                    "activate" => {
+                        let input: Value = serde_json::from_str(&body)?;
+                        let minutes = input["durationMinutes"].as_i64().ok_or("duration")?.min(
+                            policy(role, configured)["maxDurationMinutes"]
+                                .as_i64()
+                                .ok_or("maximum")?,
+                        ) as i32;
+                        let row = check::row_mut(
+                            &mut expected["assignments"],
+                            "role_group_id",
+                            &json!(role),
+                        )?;
+                        let actual = reply.json()?;
+                        let wire = actual["activatedUntil"]
+                            .as_str()
+                            .ok_or("missing deadline")?;
+                        if !setjoin_contracts::rfc3339::is_strict(wire) {
+                            return Err("invalid activation time".into());
+                        }
+                        let bound=owner.query_one("SELECT to_jsonb(activated_until)::text,
+                            activated_until=$1::text::timestamptz AND
+                            activated_until BETWEEN least($2::text::timestamptz + make_interval(mins=>$3),expires_at)
+                            AND least(clock_timestamp()+make_interval(mins=>$3),expires_at)
+                            FROM admin_role_assignments WHERE role_group_id=$4 AND user_id=$5",
+                            &[&wire,&window.started,&minutes,&role,&a.user]).await?;
+                        if !bound.get::<_, bool>(1) {
+                            return Err("activation exceeded policy or account lifetime".into());
+                        }
+                        row["activated_until"] = serde_json::from_str(bound.get(0))?;
+                        let mut wanted = json!({"activatedUntil":wire});
+                        if non_admin {
+                            wanted["tokenRefreshRequired"] = json!(true);
+                        }
+                        reply.expect(200, &wanted)?;
+                        let mut record =
+                            admin::audit(a.user, "role_activated", "role_assignment", role);
+                        record["notes"] = json!(input["justification"].as_str().unwrap_or(""));
+                        record["after_state"] = json!({"activatedUntil":row["activated_until"],"durationMinutes":minutes,"justification":input["justification"]});
+                        audits.push(record);
+                    }
+                    "deactivate" => {
+                        reply.expect(200, &json!({}))?;
+                        if matches!(label, "success" | "repeat") {
+                            let row = check::row_mut(
+                                &mut expected["assignments"],
+                                "role_group_id",
+                                &json!(ALPHA),
+                            )?;
+                            row["activated_until"] = Value::Null;
+                            audits.push(admin::audit(
+                                a.user,
+                                "role_deactivated",
+                                "role_assignment",
+                                ALPHA,
+                            ));
+                        }
+                    }
+                    "policy-get" => {
+                        let mut result = policy(role, configured);
+                        result["roleGroupId"] = json!(role);
+                        reply.expect(200, &result)?;
+                    }
+                    "policy-put" => {
+                        let required = label == "justified";
+                        let values = &mut expected["policies"];
+                        if role == NOPOL && index == 0 {
+                            values.as_array_mut().ok_or("policies")?.push(json!({"role_group_id":role,"max_duration_minutes":90,"require_justification":required,"require_approval":false,"approver_spec":null}));
+                        } else {
+                            let row = check::row_mut(values, "role_group_id", &json!(role))?;
+                            row["max_duration_minutes"] = json!(90);
+                            row["require_justification"] = json!(required);
+                        }
+                        reply.expect(200,&json!({"roleGroupId":role,"maxDurationMinutes":90,"requireJustification":required}))?;
+                    }
+                    _ => return Err("unexpected admin action".into()),
                 }
             }
+            check::same("role state", &expected, &after)?;
+            window.verify(&audits, &[])?;
         }
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let (before, after) = (masked(before, &users, &names)?, masked(after, &users, &names)?);
-        let effects = json!([{"table":"admin_role_assignments","before":before,"after":after}]);
-        let mut request = json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}")});
-        if !recorded_body.is_empty() { request["body"] = json!(names(&recorded_body)); }
-        if non_admin { request["token"] = json!("non-admin"); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        let _ = approval_start;
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/admin-identity/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("sod-{name}.json"));
-        let row_file = dir.join(format!("sod-{name}-row-effects.json"));
-        let route_name = format!("{method} {pattern}");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(fault) = fault {
-                eprintln!("FAULT-OBSERVED {fault}: {status} {}", observation["response"]["body"]);
-                compared.err().ok_or("planted family fault survived")?;
-                eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
-    if let Some(table) = trigger {
-        owner
-            .batch_execute(&format!("DROP TRIGGER {schema} ON {table}"))
-            .await?;
-    }
-    if fault.is_some() {
-        owner
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-    }
     owner
         .execute(
             "UPDATE feature_toggles SET enabled=$1 WHERE key='rbac.jit'",
@@ -645,15 +627,4 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

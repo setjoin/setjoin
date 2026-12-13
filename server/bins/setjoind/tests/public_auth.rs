@@ -61,13 +61,24 @@ async fn public_listener_keeps_private_auth_routes_off_both_transports() {
             "/auth/oidc/%2e%2e/agent/token",
             "//admin/%72eload/",
             "/admin/%72eload?x=1",
-            "/auth/oidc/%",
-            "/auth/oidc/%ff",
         ] {
             let response = post(path).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
             assert!(!response.headers().contains_key("location"), "{path}");
             body_bytes(response).await;
+        }
+        for path in ["/auth/oidc/%", "/auth/oidc/%ff"] {
+            let response = post(path).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert!(!response.headers().contains_key("location"), "{path}");
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/problem+json"
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body_bytes(response).await).unwrap(),
+                setjoin_conformance::check::problem(400, "", "invalid URL encoding")
+            );
         }
         let alias = post("/admin/reload?x=1").await;
         assert_eq!(alias.status(), StatusCode::PERMANENT_REDIRECT);

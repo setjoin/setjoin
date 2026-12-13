@@ -1,7 +1,6 @@
 //! Platform slice `jobs-storage`, group `storage`: the DR scan and migration read models
 //! (`/admin/storage/dr-scan*`, `/admin/storage/migrate*`).
 use super::{done, invalid, s, sql};
-use crate::config::go_any;
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -20,7 +19,7 @@ pub async fn dr_scan_list(
         .await?;
     let mut out = Vec::new();
     for r in &rows {
-        let Ok(item) = (|| -> Result<String, StatementFailure> {
+        let item = (|| -> Result<String, StatementFailure> {
             let bad = |_| invalid();
             let mut fields = Vec::new();
             if let Some(done_at) = text(r.try_get(8).map_err(bad)?) {
@@ -56,15 +55,13 @@ pub async fn dr_scan_list(
                 r.try_get::<_, i64>(2).map_err(bad)?
             ));
             Ok(format!("{{{}}}", fields.join(",")))
-        })() else {
-            continue;
-        };
+        })()?;
         out.push(item);
     }
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// `GET /admin/storage/dr-scan/{id}`; `Ok(None)` is Go's 404.
+/// `GET /admin/storage/dr-scan/{id}`.
 pub async fn dr_scan_get(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -77,23 +74,15 @@ pub async fn dr_scan_get(
         return Ok(None);
     };
     let bad = |_| invalid();
+    // NULL means no details were retained. Preserve stored number precision and
+    // reject malformed rows instead of replacing individual entries with nulls.
     let details = match r.try_get::<_, Option<String>>(7).map_err(bad)? {
-        Some(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Array(items)) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(|item| if item.is_object() {
-                        go_any(item)
-                    } else {
-                        "null".to_owned()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            _ => "null".to_owned(),
-        },
-        None => "null".to_owned(),
+        Some(raw) => {
+            let _: Vec<serde_json::Map<String, Value>> =
+                serde_json::from_str(&raw).map_err(|_| invalid())?;
+            raw
+        }
+        None => "null".into(),
     };
     let completed = text(r.try_get(9).map_err(bad)?).unwrap_or_else(|| "null".into());
     Ok(Some(done(format!(
@@ -110,7 +99,7 @@ pub async fn dr_scan_get(
 }
 
 fn progress(migrated: i64, total: i64) -> String {
-    go_any(&serde_json::json!(migrated as f64 * 100.0 / total as f64))
+    serde_json::json!(migrated as f64 * 100.0 / total as f64).to_string()
 }
 
 /// `GET /admin/storage/migrate`: the 20 newest migrations.
@@ -164,34 +153,39 @@ pub async fn migrate_status(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
-) -> Option<String> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::STORAGE_MIGRATE_STATUS, &[&id])
-        .await
-        .ok()?;
-    let r = rows.first()?;
-    let total: i64 = r.try_get(1).ok()?;
-    let migrated: i64 = r.try_get(2).ok()?;
+        .await?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let bad = |_| invalid();
+    let total: i64 = r.try_get(1).map_err(bad)?;
+    let migrated: i64 = r.try_get(2).map_err(bad)?;
     let mut fields = Vec::new();
-    if let Some(c) = text(r.try_get(5).ok()?) {
+    if let Some(c) = text(r.try_get(5).map_err(bad)?) {
         fields.push(format!("\"completed\":{c}"));
     }
     fields.push(format!("\"id\":{id}"));
-    if let Some(key) = text(r.try_get(3).ok()?) {
+    if let Some(key) = text(r.try_get(3).map_err(bad)?) {
         fields.push(format!("\"last_key\":{key}"));
     }
     fields.push(format!("\"migrated\":{migrated}"));
     if total > 0 {
         fields.push(format!("\"progress_pct\":{}", progress(migrated, total)));
     }
-    let started: Option<String> = r.try_get(4).ok()?;
-    fields.push(format!("\"started\":{}", s(&started?)));
+    let started: Option<String> = r.try_get(4).map_err(bad)?;
+    fields.push(format!(
+        "\"started\":{}",
+        text(started).unwrap_or_else(|| "null".into())
+    ));
     fields.push(format!(
         "\"status\":{}",
-        s(&r.try_get::<_, String>(0).ok()?)
+        s(&r.try_get::<_, String>(0).map_err(bad)?)
     ));
     fields.push(format!("\"total\":{total}"));
-    Some(done(format!("{{{}}}", fields.join(","))))
+    Ok(Some(done(format!("{{{}}}", fields.join(",")))))
 }
 
 pub async fn reactivate_blob_v2(
@@ -358,10 +352,11 @@ pub async fn migration_row_status(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
-) -> Option<String> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::STORAGE_MIGRATION_ROW_STATUS, &[&id])
-        .await
-        .ok()?;
-    rows.first()?.try_get(0).ok()
+        .await?;
+    rows.first()
+        .map(|row| row.try_get(0).map_err(|_| invalid()))
+        .transpose()
 }

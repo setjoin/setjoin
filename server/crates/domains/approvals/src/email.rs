@@ -6,8 +6,8 @@ use setjoin_contracts::ids::ActorId;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::Sha256;
 
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Claims {
     r: i64,
     a: i64,
@@ -22,11 +22,15 @@ pub struct Capability {
 impl Capability {
     pub fn verify(token: &str, secret: &[u8], now: i64) -> Option<Self> {
         let (payload, sig) = token.split_once('.')?;
-        let sig = decode_go_url(sig)?;
+        let sig = URL_SAFE.decode(sig).ok()?;
         let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
         mac.update(payload.as_bytes());
         mac.verify_slice(&sig).ok()?;
-        let claims: Claims = serde_json::from_slice(&decode_go_url(payload)?).ok()?;
+        let payload = URL_SAFE.decode(payload).ok()?;
+        let setjoin_contracts::json::Object(claims) = setjoin_contracts::json::parse_json::<
+            setjoin_contracts::json::Object<Claims>,
+        >(&payload)
+        .ok()?;
         if now > claims.e {
             return None;
         }
@@ -87,20 +91,4 @@ pub fn sign(request: i64, user: i64, decision: &str, expiry: i64, secret: &[u8])
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key");
     mac.update(payload.as_bytes());
     format!("{payload}.{}", URL_SAFE.encode(mac.finalize().into_bytes()))
-}
-
-// encoding/base64.URLEncoding ignores CR/LF and accepts nonzero trailing pad
-// bits. Those encodings still authenticate the same signature bytes in Go.
-fn decode_go_url(s: &str) -> Option<Vec<u8>> {
-    let clean = s
-        .bytes()
-        .filter(|b| !matches!(b, b'\r' | b'\n'))
-        .collect::<Vec<_>>();
-    base64::engine::general_purpose::GeneralPurpose::new(
-        &base64::alphabet::URL_SAFE,
-        base64::engine::general_purpose::GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true),
-    )
-    .decode(clean)
-    .ok()
 }

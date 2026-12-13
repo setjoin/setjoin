@@ -2,7 +2,6 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
-use serde::Deserialize;
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
@@ -76,7 +75,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
             let mut nonce = [0; 16];
             if getrandom::getrandom(&mut nonce).is_err() {
                 let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), [0; 16]);
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             }
             let request_id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), nonce);
             let encoded_mount = r
@@ -101,7 +100,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                 );
                 return response;
             }
-            let decoded_path = go_utf8(&crate::routes::unescape(r.uri().path()));
+            let decoded_path = setjoin_http_wire::query::path_text(r.uri().path());
             let path = decoded_path
                 .strip_prefix("/api")
                 .unwrap_or(&decoded_path)
@@ -457,11 +456,11 @@ fn channel(path: &str, action: &str) -> Option<String> {
     {
         return None;
     }
-    Some(String::from_utf8_lossy(&crate::routes::unescape(parts[3])).into_owned())
+    Some(setjoin_http_wire::query::path_text(parts[3]))
 }
 
 /// `httputil.Problem` as Go's `json.Encoder` writes it (see [`crate::problem`]).
-pub(crate) fn go_problem_json(
+pub(crate) fn problem_json(
     type_: &str,
     title: &str,
     status: u16,
@@ -487,7 +486,7 @@ pub(crate) fn problem(
     request_id: String,
 ) -> Response<Body> {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let raw = go_problem_json(
+    let raw = problem_json(
         "about:blank",
         crate::problem::title(status.as_u16()),
         status.as_u16(),
@@ -554,7 +553,7 @@ fn rejected(
 }
 
 pub(crate) fn query(r: &Request<Body>, key: &str) -> Option<String> {
-    query_bytes(r, key).map(|v| go_utf8(&v))
+    query_bytes(r, key).and_then(|v| String::from_utf8(v).ok())
 }
 pub(super) fn query_bytes(r: &Request<Body>, key: &str) -> Option<Vec<u8>> {
     r.uri()
@@ -667,46 +666,35 @@ struct MutationBody {
 }
 pub(crate) use setjoin_http_wire::input::Fields;
 fn decode_mutation(action: &str, bytes: &[u8]) -> Result<MutationBody, ()> {
-    let text = go_json_text(bytes);
-    let mut decoder = serde_json::Deserializer::from_str(&text);
-    let fields = Fields::deserialize(&mut decoder).map_err(|_| ())?;
-    decoder.end().map_err(|_| ())?;
+    let fields: Fields = setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())?;
     let mut out = MutationBody::default();
     for (key, raw) in fields.0 {
-        let key = key
-            .chars()
-            .map(|c| match c {
-                '\u{017f}' => 'S',
-                '\u{212a}' => 'K',
-                c => c.to_ascii_uppercase(),
-            })
-            .collect::<String>();
         if !matches!(
             (action, key.as_str()),
-            ("hold", "ON" | "REASON")
-                | ("retention", "RETENTIONDAYS")
+            ("hold", "on" | "reason")
+                | ("retention", "retentionDays")
                 | (
                     "classification",
-                    "CLASSIFICATION" | "RETENTIONDAYS" | "WORMMODE"
+                    "classification" | "retentionDays" | "wormMode"
                 )
         ) {
-            continue;
+            return Err(());
         }
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|_| ())?;
         match (action, key.as_str()) {
-            ("hold", "ON") => {
+            ("hold", "on") => {
                 if !value.is_null() {
                     out.on = value.as_bool().ok_or(())?
                 }
             }
-            ("hold", "REASON") => {
+            ("hold", "reason") => {
                 out.reason = if value.is_null() {
                     None
                 } else {
                     Some(value.as_str().ok_or(())?.into())
                 }
             }
-            ("retention" | "classification", "RETENTIONDAYS") => {
+            ("retention" | "classification", "retentionDays") => {
                 if value.is_null() {
                     if action == "retention" {
                         out.retention_days = None;
@@ -715,12 +703,12 @@ fn decode_mutation(action: &str, bytes: &[u8]) -> Result<MutationBody, ()> {
                     out.retention_days = Some(value.as_i64().ok_or(())?);
                 }
             }
-            ("classification", "CLASSIFICATION") => {
+            ("classification", "classification") => {
                 if !value.is_null() {
                     out.classification = value.as_str().ok_or(())?.into()
                 }
             }
-            ("classification", "WORMMODE") => {
+            ("classification", "wormMode") => {
                 if !value.is_null() {
                     out.worm_mode = value.as_str().ok_or(())?.into()
                 }
@@ -733,7 +721,6 @@ fn decode_mutation(action: &str, bytes: &[u8]) -> Result<MutationBody, ()> {
 
 // encoding/json replaces malformed UTF-8 and unpaired UTF-16 escapes inside
 // strings. Preserve paired escapes and escaped backslashes before Serde parses.
-pub(crate) use setjoin_http_wire::input::go_json_text;
 
 pub(super) fn unknown(
     operation: setjoin_contracts::ids::OperationId,
@@ -775,4 +762,3 @@ fn go_atoi(value: &str) -> i64 {
 
 // Go consumes one invalid UTF-8 byte per replacement rune; Rust's standard
 // lossy conversion can collapse a malformed multi-byte prefix into one rune.
-pub(crate) use setjoin_http_wire::go_utf8;

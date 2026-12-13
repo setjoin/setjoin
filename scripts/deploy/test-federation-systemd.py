@@ -46,7 +46,9 @@ def read_frame(connection):
             data += block
         return data
 
-    return read(struct.unpack("!I", read(4))[0]).decode()
+    length = struct.unpack("!I", read(4))[0]
+    assert 0 < length <= 16 << 20, length
+    return read(length).decode()
 
 
 def verify_unbindable_socket(binary):
@@ -164,16 +166,13 @@ def verify(binary):
             seeded = True
             with registered(units):
                 run("systemctl", "start", service)
-                recordings = json.loads((ORACLE / "v2-go-sessions.json").read_text())
                 requests = json.loads((ORACLE / "v2-requests.json").read_text())
                 case = next(
                     c
                     for c in requests["cases"]
                     if c["name"] == "unknown_content_type_redacted"
                 )
-                expected = next(
-                    c for c in recordings["cases"] if c["name"] == case["name"]
-                )
+                message = json.loads(case["steps"][2]["body"])
                 for generation in range(2):
                     with socket.create_connection(address, timeout=15) as connection:
                         connection.settimeout(15)
@@ -181,15 +180,21 @@ def verify(binary):
                             connection, server_hostname="zulu.test"
                         ) as stream:
                             frame(stream, case["steps"][0]["body"])
-                            hello = read_frame(stream)
-                            # Frozen Go's accept hello keeps resumeFromSeq=0 even after
-                            # delivery. Durable dedup, rather than this hint, protects replay.
-                            assert hello == expected["results"][0]["frames"][0]
+                            hello = json.loads(read_frame(stream))
+                            assert hello == {
+                                "kind": "hello",
+                                "payload": {
+                                    "fromDomain": "zulu.test",
+                                    "ver": 1,
+                                    "resumeFromSeq": 0,
+                                },
+                            }
                             frame(stream, case["steps"][2]["body"])
-                            assert (
-                                read_frame(stream)
-                                == expected["results"][1]["frames"][0]
-                            )
+                            assert json.loads(read_frame(stream)) == {
+                                "kind": "ack",
+                                "stanzaId": message["stanzaId"],
+                                "payload": {"peerSeq": message["payload"]["peerSeq"]},
+                            }
                             pid = int(
                                 run(
                                     "systemctl",

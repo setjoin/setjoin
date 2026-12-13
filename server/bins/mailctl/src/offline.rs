@@ -39,7 +39,7 @@ pub fn run(cmd: &str, action: &str, args: &[String]) -> Result<(), Failure> {
                 format!(
                     "read certificate file: open {}: {}",
                     f.get("cert"),
-                    crate::flags::go_io_error(&e)
+                    crate::flags::io_error(&e)
                 )
             })?;
             let (_, pem) = x509_parser::pem::parse_x509_pem(&data)
@@ -121,12 +121,11 @@ pub(super) fn digest(data: &[u8]) -> String {
 
 pub(super) fn bounded(path: &str, max: u64) -> Result<Vec<u8>, Failure> {
     let info = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("lstat {path}: {}", crate::flags::go_io_error(&e)))?;
+        .map_err(|e| format!("lstat {path}: {}", crate::flags::io_error(&e)))?;
     if !info.is_file() || info.len() > max {
         return Err(format!("input must be a regular file no larger than {max} bytes").into());
     }
-    std::fs::read(path)
-        .map_err(|e| format!("open {path}: {}", crate::flags::go_io_error(&e)).into())
+    std::fs::read(path).map_err(|e| format!("open {path}: {}", crate::flags::io_error(&e)).into())
 }
 pub(super) fn utc_second(s: &str) -> bool {
     s.parse::<jiff::Timestamp>().is_ok_and(|t| {
@@ -190,11 +189,11 @@ pub(super) fn strict<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, St
     let mut d = serde_json::Deserializer::from_slice(raw);
     Depth(0)
         .deserialize(&mut d)
-        .map_err(|e| json_diagnostic(raw, &e))?;
+        .map_err(|e| json_diagnostic(&e))?;
     d.end().map_err(|_| "multiple JSON values".to_owned())?;
-    serde_json::from_slice(raw).map_err(|e| json_diagnostic(raw, &e))
+    serde_json::from_slice(raw).map_err(|e| json_diagnostic(&e))
 }
-pub(super) fn json_diagnostic(raw: &[u8], e: &serde_json::Error) -> String {
+pub(super) fn json_diagnostic(e: &serde_json::Error) -> String {
     let msg = e.to_string();
     let msg = msg.split(" at line ").next().unwrap_or(&msg);
     if msg.starts_with("duplicate JSON key ") || msg.starts_with("JSON nesting ") {
@@ -206,7 +205,7 @@ pub(super) fn json_diagnostic(raw: &[u8], e: &serde_json::Error) -> String {
             rest.split('`').next().unwrap_or("")
         );
     }
-    crate::client::json_error(&String::from_utf8_lossy(raw), e, true)
+    e.to_string()
 }
 
 pub(super) fn private_replace(path: &str, data: &[u8]) -> Result<(), Failure> {

@@ -18,8 +18,6 @@ path = "src/main.rs"
 [features]
 # Narrow the compiled route set in listener tests without loading external routes.
 route-tests = []
-# Test-only: restores the frozen-Go S/MIME listener defects (SETJOIN_MAILSEC_MUTANT).
-oracle-mutants = ["setjoin-mail-security/oracle-mutants", "setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants", "setjoin-rules/oracle-mutants", "setjoin-devices/oracle-mutants", "setjoin-calendar/oracle-mutants", "setjoin-compliance/oracle-mutants", "setjoin-imap/oracle-mutants", "setjoin-platform/oracle-mutants"]
 
 [dependencies]
 base64 = "=0.22.1"
@@ -124,7 +122,7 @@ setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-meet = { path = "../../crates/domains/meet" }
 setjoin-mime = { path = "../../crates/mime" }
 setjoin-office = { path = "../../crates/domains/office" }
-setjoin-push = { path = "../../crates/push", features = ["oracle-loopback"] }
+setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 setjoin-user-settings = { path = "../../crates/domains/user-settings" }
 setjoind = { path = ".", features = ["route-tests"] }
 sha1 = "=0.10.7"

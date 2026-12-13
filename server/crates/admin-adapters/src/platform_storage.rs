@@ -18,21 +18,22 @@ impl StorageObjectStore for GatewayStorageObjectStore {
         self.0.bucket_name()
     }
 
-    fn bucket_count(&self) -> BoxFuture<'_, usize> {
+    fn bucket_count(&self) -> BoxFuture<'_, Result<usize, String>> {
         Box::pin(async move {
-            match self.0.bucket().await {
-                Ok(bucket) => match bucket.credentials().await {
-                    Ok(credentials) => {
-                        setjoin_tls::install_default_provider();
-                        s3::Bucket::list_buckets(bucket.region(), credentials)
-                            .await
-                            .map(|b| b.buckets.bucket.len())
-                            .unwrap_or(0)
-                    }
-                    Err(_) => 0,
-                },
-                Err(_) => 0,
-            }
+            let bucket = self
+                .0
+                .bucket()
+                .await
+                .map_err(|_| "storage bucket unavailable")?;
+            let credentials = bucket
+                .credentials()
+                .await
+                .map_err(|_| "storage bucket unavailable")?;
+            setjoin_tls::install_default_provider();
+            s3::Bucket::list_buckets(bucket.region(), credentials)
+                .await
+                .map(|b| b.buckets.bucket.len())
+                .map_err(|_| "storage bucket listing failed".to_owned())
         })
     }
 
@@ -343,9 +344,8 @@ async fn scan_keys(
     let mut keys = std::collections::BTreeSet::new();
     // #321: propagate cursor errors rather than completing a partial scan.
     while let Some(row) = rows.try_next().await.map_err(|e| e.message)? {
-        if let Ok(key) = row.try_get::<_, String>(0) {
-            keys.insert(key);
-        }
+        let key: String = row.try_get(0).map_err(|_| "invalid catalog key")?;
+        keys.insert(key);
     }
     drop(rows);
     tx.commit().await.map_err(|e| e.message)?;
@@ -374,15 +374,11 @@ async fn scan_drift(pool: &setjoin_pg::WorkerPool) -> Result<Vec<RefcountDrift>,
     let mut drift = vec![];
     // #321: propagate cursor errors rather than completing a partial drift check.
     while let Some(row) = rows.try_next().await.map_err(|e| e.message)? {
-        if let (Ok(key), Ok(expected), Ok(actual)) =
-            (row.try_get(0), row.try_get(1), row.try_get(2))
-        {
-            drift.push(RefcountDrift {
-                sha: key,
-                expected,
-                actual,
-            });
-        }
+        drift.push(RefcountDrift {
+            sha: row.try_get(0).map_err(|_| "invalid blob drift key")?,
+            expected: row.try_get(1).map_err(|_| "invalid expected blob state")?,
+            actual: row.try_get(2).map_err(|_| "invalid actual blob state")?,
+        });
     }
     drop(rows);
     tx.commit().await.map_err(|e| e.message)?;
@@ -536,10 +532,14 @@ async fn migration_orphans(pool: &setjoin_pg::WorkerPool) -> Result<Vec<(i64, St
         }
     };
     tx.commit().await.map_err(|e| e.message)?;
-    Ok(rows
-        .iter()
-        .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
-        .collect())
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.try_get(0).map_err(|_| "invalid migration id")?,
+                r.try_get(1).map_err(|_| "invalid migration status")?,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]

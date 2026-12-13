@@ -1,13 +1,47 @@
-//! Frozen-Go admin approval HTTP seam, with live governed grants.
-use super::{body_bytes, full, send, BoxError};
+//! Admin policy state and audit checks.
+use super::{admin_cases as admin, full, send, BoxError};
 use serde_json::{json, Value};
 use setjoin_admin_adapters::approvals::ApprovalsRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::check;
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::{AppPool, WorkerPool};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
+pub async fn serve(
+    db: &Db,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
+    let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker_exec = WorkerPool::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let tx_factory = super::tx_factory(&exec, Some(&worker_exec));
+    let route = ApprovalsRoute {
+        exec,
+        worker_exec,
+        keys: Arc::new(super::recovery_keys()),
+        issuer: "mailserver".into(),
+        secret: b"approval-example-domain".to_vec(),
+        tx_factory,
+    };
+
+    let gateway = Gateway::new(
+        Config {
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::default().with(route),
+    )?;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    let server = tokio::spawn(gateway.serve(socket));
+
+    Ok((address, server))
+}
 pub async fn policies_list() -> Result<(), BoxError> {
     policies_case("list", "success").await
 }
@@ -16,10 +50,6 @@ pub async fn policies_list_case(kind: &str) -> Result<(), BoxError> {
 }
 
 pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
-    policies_probe(action, kind, false).await
-}
-pub async fn policies_probe(action: &str, kind: &str, mutant: bool) -> Result<(), BoxError> {
-    let label = kind;
     let kind = kind.strip_suffix("-qualified").unwrap_or(kind);
     let Some(db) = Db::for_case("approval-admin") else {
         return Ok(());
@@ -89,7 +119,7 @@ pub async fn policies_probe(action: &str, kind: &str, mutant: bool) -> Result<()
             policy.to_string()
         },
     );
-    let created_name = format!("Created <two> gofree-appr1-{}", a.user);
+    let created_name = format!("Created <two> fixture-appr1-{}", a.user);
     let request_body = if action == "create" {
         json!({"consumerType":"hr.leave","name":created_name,"enabled":true,"conditions":{"leave_type":"annual"},"requiresApproval":true,"approverSpec":{"kind":"named","user_id":b.user}}).to_string()
     } else if action == "update" {
@@ -106,87 +136,172 @@ pub async fn policies_probe(action: &str, kind: &str, mutant: bool) -> Result<()
     } else {
         request_body
     };
+
+    let request_body = match kind {
+        "trailing" => format!("{request_body} []"),
+        "duplicate" | "unknown" | "other-operation" => {
+            let mut value: Value = serde_json::from_str(&request_body)?;
+            let extra = match kind {
+                "duplicate" => {
+                    if action == "reorder" {
+                        "consumerType"
+                    } else {
+                        "name"
+                    }
+                }
+                "other-operation" => {
+                    if action == "reorder" {
+                        "enabled"
+                    } else {
+                        "orderedIds"
+                    }
+                }
+                _ => "notAField",
+            };
+            if kind == "duplicate" {
+                format!("{{\"{extra}\":\"extra\",{}", &request_body[1..])
+            } else {
+                value[extra] = if extra == "enabled" {
+                    json!(true)
+                } else {
+                    json!([policy])
+                };
+                value.to_string()
+            }
+        }
+        _ => request_body,
+    };
     let fault_schema = if action == "create" && kind == "priority-conflict" {
-        let schema = format!("gofree_appr1_policy_fault_{}", a.user);
+        let schema = format!("fixture_appr1_policy_fault_{}", a.user);
         owner.batch_execute(&format!("CREATE SCHEMA {schema}; CREATE FUNCTION {schema}.fail_insert() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.name=TG_ARGV[0] THEN RAISE EXCEPTION 'deterministic concurrent priority collision' USING ERRCODE='23505'; END IF; RETURN NEW; END; $fault$; CREATE TRIGGER {schema} BEFORE INSERT ON approval_policies FOR EACH ROW EXECUTE FUNCTION {schema}.fail_insert('{created_name}');")).await?;
         Some(schema)
     } else {
         None
     };
     let receipts_before = receipt_ids(&owner).await?;
-    let mut audit_ids = vec![];
+    let mut audit_ids: Vec<i64> = vec![];
     let result = async {
-        let endpoint = super::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let oracle = super::go_oracle::start_named(&db, endpoint, None, "gofree-appr1-http").await?;
-        let recording = oracle.is_some();
-        let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32), String::new());
-        let worker_exec = WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
-        let tx_factory = super::tx_factory(&exec, Some(&worker_exec));
-        let route = ApprovalsRoute { exec, worker_exec, keys: Arc::new(super::recovery_keys()), issuer:"mailserver".into(), secret:b"blobs1-test-jwt-secret-for-recording".to_vec(), tx_factory };
 
-        let gateway = Gateway::new(Config { trusted_proxies:TrustedProxies::parse("")?, upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT, edge_limit:None }, RouteTable::default().with(super::approval_probe::Probe{inner:route,changed_status:mutant}))?;
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = socket.local_addr()?;
-        let server = tokio::spawn(gateway.serve(socket));
-        let audit_start:i64=owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
-        if kind=="repeat" {
-            let first=send(address,hyper::Request::builder().method(method).uri(format!("/api{external_pattern}")).header("host","mail.test").header("origin","http://mail.test").header("x-request-id","gofree-appr1-oracle").header("authorization",format!("Bearer {}",admin_token(caller.user))).body(full(request_body.clone()))?).await;
-            let status=first.status();let data=body_bytes(first).await;if status!=(if action=="create"{201}else{204}){return Err(format!("initial policy create failed: {status}: {data:?}").into())}
+        let (address, server) = serve(&db).await?;
+        for step in 0..=usize::from(kind == "repeat") {
+            let mut expected = policy_rows(&owner, policy, &created_name).await?;
+            let window = admin::Window::open(&db, &owner).await?;
+            let mut created = db.listen("approval_created").await?;
+            let mut decided = db.listen("approval_decided").await?;
+            let uri = format!(
+                "/api{external_pattern}{}{}",
+                if query.is_empty() { "" } else { "?" },
+                query
+            );
+            let mut builder = hyper::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "mail.test")
+                .header("x-request-id", admin::REQUEST)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", admin_token(caller.user)),
+                );
+            if method != "GET" {
+                builder = builder
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json");
+            }
+            let response = send(address, builder.body(full(request_body.clone()))?).await;
+
+            let reply = admin::Reply::read(response).await?;
+            let window = window.collect().await?;
+            let after = policy_rows(&owner, policy, &created_name).await?;
+            audit_ids.extend(window.audits.iter().filter_map(|r| r["id"].as_i64()));
+            let mut audits = vec![];
+            let mut audit = admin::audit(
+                a.user,
+                &format!("approval_policy_{action}"),
+                "approval_policy",
+                policy,
+            );
+            audit["ip"] = json!("127.0.0.1");
+            audit["notes"] = json!("");
+            let path = &external_pattern;
+            if kind == "foreign" {
+                reply.problem(&check::problem(403, "", "Forbidden"))?;
+                let perm = if method == "GET" {
+                    "approvals.view|approvals.manage"
+                } else {
+                    "approvals.manage"
+                };
+                audits.push(admin::denied(path, perm));
+            } else if matches!(
+                kind,
+                "trailing" | "duplicate" | "unknown" | "other-operation"
+            ) {
+                reply.problem(&check::problem(400, path, "invalid JSON"))?;
+            } else if kind == "invalid" && action != "audit" {
+                reply.problem(&check::problem(
+                    400,
+                    path,
+                    match action {
+                        "list" => "invalid consumer_type",
+                        "create" => "conditions must be a JSON object",
+                        "reorder" => "invalid consumerType",
+                        _ => "invalid policy id",
+                    },
+                ))?;
+            } else if kind == "priority-conflict" {
+                reply.problem(&admin::typed(
+                    409,
+                    path,
+                    "conflict",
+                    "Conflict",
+                    "priority conflict — try again",
+                ))?;
+            } else {
+                match action{
+                "audit"=>reply.expect(200,&json!([{"id":audit_request,"consumerType":"hr.leave","requesterUserId":a.user,"subject":"Leave <audit>",
+                    "status":"pending","approverKind":"user","approverRef":b.user,"createdAt":"2026-10-01 12:00:00+00","expiresAt":"2099-11-01 12:00:00+00"}]))?,
+                "list"=>reply.expect(200,&json!([{"id":policy,"consumerType":"hr.leave","name":"Policy <one>","enabled":true,"priority":1,"conditions":{},
+                    "requiresApproval":true,"approverSpec":{"kind":"named","user_id":b.user},"createdAt":"2026-10-01 12:00:00+00","updatedAt":"2026-10-01 12:00:00+00"}]))?,
+                "create"=>{
+                    let id=reply.json()?["id"].as_i64().filter(|id|*id>policy).ok_or("missing policy id")?;
+                    reply.expect(201,&json!({"id":id}))?;
+                    let now=window.timestamp(&after.last().ok_or("new policy")?["created_at"]).await?;
+                    expected.push(json!({"approver_spec":{"kind":"named","user_id":b.user},"conditions":{"leave_type":"annual"},"consumer_type":"hr.leave",
+                        "created_at":now,"enabled":true,"id":id,"name":created_name,"priority":2+step,"requires_approval":true,"updated_at":now}));
+                    audit["target_id"]=json!(id);
+                    audit["after_state"]=json!({"consumerType":"hr.leave","id":id,"name":created_name});
+                    audits.push(audit);
+                }
+                "update"|"reorder"=>{
+                    reply.empty(204)?;
+                    let row=expected.first_mut().ok_or("seeded policy")?;
+                    row["updated_at"]=window.timestamp(&after.first().ok_or("updated policy")?["updated_at"]).await?;
+                    if action=="update"{
+                        row["enabled"]=json!(false);
+                        row["name"]=json!("Policy <updated>");
+                        audit["after_state"]=json!({"id":policy,"name":row["name"]});
+                    }else{
+                        audit["target_id"]=Value::Null;
+                        audit["after_state"]=json!({"consumerType":"hr.leave","orderedIds":[policy]});
+                    }
+                    audits.push(audit);
+                }
+                "delete" if step>0=>reply.problem(&check::problem(404,path,"policy not found"))?,
+                "delete"=>{
+                    reply.empty(204)?;
+                    expected.clear();
+                    audits.push(audit);
+                }
+                _=>return Err("unknown approval admin action".into())
+            }
+            }
+            check::same("policy rows", &json!(expected), &json!(after))?;
+            window.verify(&audits, &[])?;
+            if !created.drain(&owner).await?.is_empty() || !decided.drain(&owner).await?.is_empty() {
+                return Err("policy changed an approval request".into());
+            }
         }
-        let before = policy_rows(&owner,policy,&created_name).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
-        let mut created = db.listen("approval_created").await?;
-        let mut decided = db.listen("approval_decided").await?;
-        let uri = format!("/api{external_pattern}{}{}",if query.is_empty(){""}else{"?"},query);
-        let mut builder = hyper::Request::builder().method(method).uri(uri).header("host","mail.test").header("x-request-id","gofree-appr1-oracle").header("authorization",format!("Bearer {}",admin_token(caller.user)));
-        if method != "GET" { builder=builder.header("origin","http://mail.test").header("content-type","application/json"); }
-        let response = send(address,builder.body(full(request_body.clone()))?).await;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() { headers.insert(name.to_string(),json!(response.headers().get_all(name).iter().map(|v|v.to_str().map(str::to_string)).collect::<Result<Vec<_>,_>>()?)); }
-        let raw = String::from_utf8(body_bytes(response).await.to_vec())?;
-        let after = policy_rows(&owner,policy,&created_name).await?;
-        let new_ids = after.iter().filter_map(|r|r["id"].as_i64()).filter(|id|*id!=policy).collect::<Vec<_>>();
-        if status==200 && action=="list" { let parsed:Value=serde_json::from_str(&raw)?; if parsed.as_array().is_none_or(|x|x.len()!=1)||parsed[0]["id"]!=policy||parsed[0]["approverSpec"]["user_id"]!=b.user { return Err(format!("unexpected policy projection: {parsed}").into()) } }
-        if status==201 { let parsed:Value=serde_json::from_str(&raw)?; if parsed["id"].as_i64()!=new_ids.last().copied(){return Err("policy create returned an unrelated ID".into())} }
-        let mut body=raw.replace(&format!("/api{external_pattern}"),&format!("/api{pattern}")).replace(&external_pattern,pattern).replace(&format!("\"user_id\":{}",b.user),"\"user_id\":\"<approver>\"");
-        // Audit rows carry request IDs. Independent policy/request sequences
-        // may coincide; never replace an audit request with a policy marker.
-        if action != "audit" {
-            body=body.replace(&format!("\"id\":{policy}"),"\"id\":\"<policy>\"");
-        }
-        for (index,id) in new_ids.iter().enumerate() { body=body.replace(&format!("\"id\":{id}"),&format!("\"id\":\"<created-policy-{}>\"",index+1)); }
-        if let Some(id)=audit_request {body=body.replace(&format!("\"id\":{id}"),"\"id\":\"<request>\"").replace(&format!("\"requesterUserId\":{}",a.user),"\"requesterUserId\":\"<admin>\"").replace(&format!("\"approverRef\":{}",b.user),"\"approverRef\":\"<approver>\"");}
-        normalize_headers(&mut headers,&raw,&body)?;
-        let mut audit = vec![];
-        for row in owner.query("SELECT id,to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id",&[&last]).await? { audit_ids.push(row.get::<_,i64>(0)); audit.push(serde_json::from_str::<Value>(&row.get::<_,String>(1))?); }
-        let effects = if before==after { vec![] } else { vec![json!({"table":"approval_policies","before":before,"after":after})] };
-        let mut notify = vec![];
-        for (channel,listener) in [("approval_created",&mut created),("approval_decided",&mut decided)] { for payload in listener.drain(&owner).await? { notify.push(json!({"channel":channel,"payload":serde_json::from_str::<Value>(&payload)?})); } }
-        let mut request=json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}"),"query":query});
-        if !matches!(action,"list"|"audit") { request["body"]=json!(request_body.replace(&format!("\"orderedIds\":[{policy}]"),"\"orderedIds\":[\"<policy>\"]").replace(&created_name,"Created <two>").replace(&format!("\"user_id\":{}",b.user),"\"user_id\":\"<approver>\"")); }
-        let mut observation=json!({"request":request,"response":{"status":status,"headers":headers,"body":body},"effects":effects,"audit":audit,"notify":notify});
-        for row in owner.query("SELECT id FROM admin_audit_log WHERE id>$1 AND user_id=ANY($2)",&[&audit_start,&vec![a.user,b.user]]).await?{audit_ids.push(row.get(0));}
-        audit_ids.sort();audit_ids.dedup();
-        normalize(&mut observation,policy,&new_ids,&a,&b,&created_name,"")?;
-        if !recording{super::approval_probe::no_go(address).await?;}
         server.abort();
-        let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/approvals/goldens");
-        let route=format!("{method} {pattern}");
-        let file=dir.join(format!("policies-{action}-{label}.json"));
-        let row_file=dir.join(format!("policies-{action}-{label}-row-effects.json"));
-        if recording {
-            let expected=if kind=="priority-conflict"{409}else if kind=="foreign"{403}else if kind=="invalid"&&action!="audit"{400}else if kind=="repeat"&&action=="delete"{404}else if action=="create"{201}else if matches!(action,"update"|"delete"|"reorder"){204}else{200};
-            if status!=expected{return Err(format!("Go policy {action} {status}: {raw}").into())}
-            let source=std::env::var("GOFREE_GO_SOURCE")?;
-            golden::record(&file,&json!({"format":1,"route":route,"case":kind,"go_source":source,"observation":observation}))?;
-            if !matches!(action,"list"|"audit") {golden::record(&row_file,&json!({"format":1,"route":route,"case":format!("{kind}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;}
-        } else {
-            let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;golden::compare(&expected["observation"],&observation)?;
-            if !matches!(action,"list"|"audit") {let rows:Value=serde_json::from_slice(&std::fs::read(row_file)?)?;golden::compare(&rows["effects"],&observation["effects"])?;}
-            eprintln!("GOLDEN-REPLAY: {route} :: {}",expected["case"].as_str().ok_or("golden case")?);
-        }
-        Ok::<_,BoxError>(())
+        Ok::<_, BoxError>(())
     }.await;
     if let Some(schema) = fault_schema {
         owner
@@ -269,104 +384,6 @@ async fn policy_rows(
         .iter()
         .map(|r| serde_json::from_str(&r.get::<_, String>(0)).map_err(Into::into))
         .collect()
-}
-pub(super) fn normalize_headers(
-    headers: &mut serde_json::Map<String, Value>,
-    raw: &str,
-    body: &str,
-) -> Result<(), BoxError> {
-    if let Some(date) = headers.get_mut("date") {
-        if date[0]
-            .as_str()
-            .is_none_or(|s| jiff::fmt::rfc2822::parse(s).is_err())
-        {
-            return Err("invalid HTTP date".into());
-        }
-        *date = json!(["<timestamp>"]);
-    }
-    if let Some(length) = headers.get_mut("content-length") {
-        if length[0] != raw.len().to_string() {
-            return Err("invalid HTTP length".into());
-        }
-        *length = json!([body.len().to_string()]);
-    }
-    Ok(())
-}
-fn normalize(
-    v: &mut Value,
-    policy: i64,
-    created: &[i64],
-    a: &fixture::Account,
-    b: &fixture::Account,
-    name: &str,
-    key: &str,
-) -> Result<(), BoxError> {
-    match v {
-        Value::Object(map) => {
-            let audit = map.contains_key("checksum");
-            for (k, x) in map {
-                if k == "id" && audit {
-                    if x.as_i64().is_none_or(|n| n <= 0) {
-                        return Err("invalid audit ID".into());
-                    }
-                    *x = json!("<audit-id>");
-                } else {
-                    normalize(x, policy, created, a, b, name, k)?;
-                }
-            }
-        }
-        Value::Array(xs) => {
-            for x in xs {
-                normalize(x, policy, created, a, b, name, key)?;
-            }
-        }
-        Value::Number(_) => {
-            if matches!(key, "id" | "target_id") {
-                let id = v.as_i64().ok_or("invalid policy ID")?;
-                *v = if id == policy {
-                    json!("<policy>")
-                } else if let Some(index) = created.iter().position(|i| *i == id) {
-                    json!(format!("<created-policy-{}>", index + 1))
-                } else {
-                    return Err("unexpected policy identity".into());
-                };
-            } else if key == "orderedIds" {
-                if *v != policy {
-                    return Err("unexpected reorder ID".into());
-                }
-                *v = json!("<policy>");
-            } else if key == "user_id" {
-                *v = if *v == a.user {
-                    json!("<admin>")
-                } else if *v == b.user {
-                    json!("<approver>")
-                } else {
-                    return Err("unexpected audit actor".into());
-                };
-            }
-        }
-        Value::String(s) => {
-            if matches!(key, "occurred_at" | "created_at" | "updated_at") {
-                if s.parse::<jiff::Timestamp>().is_err() {
-                    return Err("invalid DB timestamp".into());
-                }
-                *s = "<timestamp>".into();
-            } else if key == "checksum" {
-                if s.is_empty() {
-                    return Err("empty core checksum".into());
-                }
-                *s = "<checksum>".into();
-            } else if matches!(key, "target" | "notes")
-                && s == &format!("/admin/approval-policies/{policy}")
-            {
-                *s = "/admin/approval-policies/{id}".into();
-            } else if s == name {
-                *s = "Created <two>".into();
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

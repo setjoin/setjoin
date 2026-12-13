@@ -26,7 +26,7 @@ async fn check(cut: commit::CommitCut) {
     let actor = fixture::account(&c, "idlogin3-commit").await.unwrap();
     let token = "idlogin3-fault-token";
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    c.execute("INSERT INTO oauth_tokens(user_id,token_hash,token_type,issued_at,expires_at) VALUES($1,$2,'access','2026-01-02T03:04:05Z','2036-01-02T03:04:05Z')",&[&actor.user,&hash]).await.unwrap();
+    c.execute("INSERT INTO oauth_tokens(user_id,token_hash,token_type,issued_at,expires_at) VALUES($1,$2,'access','2026-01-02T03:04:05Z','2100-01-02T03:04:05Z')",&[&actor.user,&hash]).await.unwrap();
     let (dsn, task) = commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
     let mut wire = Wire(task);
     let f: Value = serde_json::from_str(include_str!(

@@ -8,7 +8,7 @@ use super::seam::{
     not_found, parse_id_list, read, read_sql, resolve, set_batch, set_sql, since_state, write,
     write_sql, Cx, Type,
 };
-use super::{always, go_compact, parse_arg, Answer, Gate, Method, MethodError, Reply};
+use super::{always, compact_json, parse_arg, Answer, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:contacts";
 const APP: &str = "contacts";
@@ -46,7 +46,6 @@ fn address_book_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ids", Kind::Strings),
@@ -76,7 +75,6 @@ fn address_book_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("sinceState", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -100,7 +98,6 @@ fn address_book_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "SetRequest",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -130,7 +127,6 @@ fn contact_group_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("ids", Kind::Strings)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -156,7 +152,6 @@ fn contact_group_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("filter", Kind::Raw)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -195,7 +190,6 @@ fn raw_list_to_json(raw: Option<&str>) -> Option<String> {
 fn parse_members_patch(raw: &str) -> Option<MembersPatch> {
     let args = args::decode(
         raw,
-        "",
         &[
             ("groupId", Kind::Str),
             ("add", Kind::Raw),
@@ -224,14 +218,13 @@ fn merge_members_result(set_result: &str, members_result: String) -> Result<Stri
         RawValue::from_string(members_result).map_err(|_| MethodError::server_fail())?,
     );
     let encoded = serde_json::to_string(&merged).map_err(|_| MethodError::server_fail())?;
-    go_compact(&encoded).ok_or_else(MethodError::server_fail)
+    compact_json(&encoded).ok_or_else(MethodError::server_fail)
 }
 
 fn contact_group_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -280,7 +273,6 @@ fn contact_group_expand<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("groupId", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -295,7 +287,7 @@ fn contact_group_expand<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let mut out: BTreeMap<&str, Box<RawValue>> = BTreeMap::new();
         out.insert(
             "accountId",
-            RawValue::from_string(crate::problem::go_string(args.str("accountId")))
+            RawValue::from_string(super::seam::json_string(args.str("accountId")))
                 .map_err(|_| MethodError::server_fail())?,
         );
         out.insert(
@@ -303,7 +295,7 @@ fn contact_group_expand<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             RawValue::from_string(list).map_err(|_| MethodError::server_fail())?,
         );
         let encoded = serde_json::to_string(&out).map_err(|_| MethodError::server_fail())?;
-        let raw = go_compact(&encoded).ok_or_else(MethodError::server_fail)?;
+        let raw = compact_json(&encoded).ok_or_else(MethodError::server_fail)?;
         Ok(Answer {
             name: "ContactGroup/expand",
             args: raw,

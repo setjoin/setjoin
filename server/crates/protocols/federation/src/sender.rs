@@ -11,7 +11,6 @@ use crate::{
     db::{FedDb, JsonbText, RawJsonb},
     error::FedError,
     flags::Flags,
-    gojson,
     log::Logger,
     receiver::Receiver,
     stream::PeerStream,
@@ -539,40 +538,30 @@ impl Sender {
     }
 }
 
-/// `{"op":..,"roomId":..,"fromAddr":..,"toAddr":..}` (Go: `ephemeralPayload`).
-fn decode_ephemeral(payload: &[u8]) -> Result<(String, String), gojson::JsonError> {
-    let (mut op, mut room) = (String::new(), String::new());
-    let mut first_err = None;
-    if let Some(members) = gojson::object_members(payload)? {
-        for m in members {
-            let target = if gojson::key_matches(&m.key, "op") {
-                Some(&mut op)
-            } else if gojson::key_matches(&m.key, "roomId") {
-                Some(&mut room)
-            } else {
-                None
-            };
-            if let Some(t) = target {
-                match gojson::field_string(m.value) {
-                    Ok(Some(s)) => *t = s,
-                    Ok(None) => {}
-                    Err(e) => first_err = first_err.or(Some(e)),
-                }
-            }
-        }
+fn decode_ephemeral(payload: &[u8]) -> serde_json::Result<(String, String)> {
+    use setjoin_contracts::json::{parse_json, Object};
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Ephemeral {
+        op: String,
+        #[serde(default)]
+        room_id: String,
+        #[serde(default, rename = "fromAddr")]
+        _from: String,
+        #[serde(default, rename = "toAddr")]
+        _to: String,
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok((op, room)),
-    }
+    let frame = parse_json::<Object<Ephemeral>>(payload)?.0;
+    Ok((frame.op, frame.room_id))
 }
 
 pub fn encode_ephemeral(op: &str, room_id: &str) -> Vec<u8> {
     let mut o = b"{\"op\":".to_vec();
-    gojson::push_string(&mut o, op);
+    wire::push_string(&mut o, op);
     if !room_id.is_empty() {
         o.extend_from_slice(b",\"roomId\":");
-        gojson::push_string(&mut o, room_id);
+        wire::push_string(&mut o, room_id);
     }
     o.push(b'}');
     o
@@ -583,27 +572,26 @@ pub fn encode_ephemeral_dm(from_addr: &str, to_addr: &str) -> Vec<u8> {
     let mut o = b"{\"op\":\"typing\"".to_vec();
     if !from_addr.is_empty() {
         o.extend_from_slice(b",\"fromAddr\":");
-        gojson::push_string(&mut o, from_addr);
+        wire::push_string(&mut o, from_addr);
     }
     if !to_addr.is_empty() {
         o.extend_from_slice(b",\"toAddr\":");
-        gojson::push_string(&mut o, to_addr);
+        wire::push_string(&mut o, to_addr);
     }
     o.push(b'}');
     o
 }
 
 fn decode_verdict(raw: &[u8]) -> Option<(bool, bool)> {
-    let members = gojson::object_members(raw).ok()??;
-    let (mut ok, mut relay) = (false, false);
-    for m in members {
-        if gojson::key_matches(&m.key, "ok") {
-            ok = gojson::field_bool(m.value).ok()?.unwrap_or(ok);
-        } else if gojson::key_matches(&m.key, "relay") {
-            relay = gojson::field_bool(m.value).ok()?.unwrap_or(relay);
-        }
+    #[derive(serde::Deserialize)]
+    struct Verdict {
+        ok: bool,
+        #[serde(default)]
+        relay: bool,
     }
-    Some((ok, relay))
+
+    let verdict: Verdict = serde_json::from_slice(raw).ok()?;
+    Some((verdict.ok, verdict.relay))
 }
 
 #[cfg(test)]

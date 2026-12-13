@@ -32,38 +32,12 @@ impl JmapCommands {
         if segments.len() < 3 {
             return fail();
         }
-        let account =
-            String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(segments[0]))
-                .into_owned();
-        let hash =
-            String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(segments[1]))
-                .into_owned();
+        let account = setjoin_http_wire::query::path_text(segments[0]);
+        let hash = setjoin_http_wire::query::path_text(segments[1]);
         // Owner-approved security fix 2026-11-05 (#478): ownership is decided before the blob
         // metadata is read, so a foreign hash and an unknown hash both answer 404 (frozen Go
         // answered 403 for a known foreign hash, an existence oracle).
-        if setjoin_contracts::mutants::on("download-existence-oracle") {
-            let known = crate::http_blob::metadata(tx, &user, &hash)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            let allowed = super::download_allowed(
-                &services.worker,
-                tx,
-                &user,
-                primary_mailbox,
-                &account,
-                &hash,
-            )
-            .await
-            .unwrap_or(false);
-            if !known {
-                return fail();
-            }
-            if !allowed {
-                return problem(403, "forbidden", "access denied", ctx, id);
-            }
-        }
+
         if !super::download_allowed(
             &services.worker,
             tx,

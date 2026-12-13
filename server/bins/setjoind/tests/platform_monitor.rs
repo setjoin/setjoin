@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `monitor`: the live counters and the mail-flow summary,
-//! replayed without a Go upstream.
+//! Live platform monitor contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -58,13 +57,6 @@ case!(summary_days_space, "reports-summary", "days-space");
 case!(summary_days_repeated, "reports-summary", "days-repeated");
 case!(summary_ignored_query, "reports-summary", "ignored-query");
 
-case!(live_status_mutant, "monitor-live", "success-status-mutant");
-case!(
-    summary_status_mutant,
-    "reports-summary",
-    "success-status-mutant"
-);
-
 /// #243: `GET /admin/monitor/live?sections=threats` must report real 24h `authFailures`
 /// (from `auth_event_log` `login_failed`) and `rblBlocks` (from `message_trace` `spam_filtered`
 /// and `messages.spam_headers` `RBL_*` entries) instead of always returning 0.
@@ -79,7 +71,7 @@ async fn threats_live_reports_nonzero_auth_failures_and_rbl_blocks() -> Result<(
 
     let _serial = platform_oracle::SERIAL.lock().await;
     let Some(db) = Db::for_case("monitor-threats-nonzero-243") else {
-        return Ok(());
+        return Err("dedicated monitor database required".into());
     };
     let owner = db.connect().await?;
     let admin = fixture::account(&owner, "mon243-admin").await?;
@@ -178,3 +170,15 @@ async fn threats_live_reports_nonzero_auth_failures_and_rbl_blocks() -> Result<(
     common::remove_blob_account(&owner, &admin).await?;
     result
 }
+
+case!(
+    live_failed_domain_policy,
+    "monitor-live",
+    "failed-domain-policy"
+);
+case!(live_failed_queue, "monitor-live", "failed-queue");
+case!(
+    reports_failed_rule_names,
+    "reports-summary",
+    "failed-rule-names"
+);

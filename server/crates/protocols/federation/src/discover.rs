@@ -33,7 +33,7 @@ fn rand_u64() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
-/// Go's `net.LookupSRV` order: by priority, weighted-random within one.
+/// Order SRV targets by priority with weighted randomness among ties.
 pub fn order_srv(mut records: Vec<Srv>) -> Vec<Srv> {
     records.sort_by_key(|r| r.priority);
     let mut out = Vec::with_capacity(records.len());
@@ -89,7 +89,7 @@ async fn srv_lookup(
         .collect())
 }
 
-/// The system resolver (`/etc/resolv.conf`), as Go's default resolver.
+/// The system resolver (`/etc/resolv.conf`).
 pub struct SystemResolver;
 
 impl Resolver for SystemResolver {

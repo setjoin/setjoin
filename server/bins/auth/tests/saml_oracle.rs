@@ -1,79 +1,64 @@
-//! SAML SP public HTTP seam. The frozen middleware's path mismatch is parity.
-#[allow(unused_imports)]
-use crate::common;
-include!("saml_oracle/harness.rs");
-#[path = "saml_oracle/flows.rs"]
-mod flows;
+//! SAML SP login, assertion handling and active-session link management.
+use crate::saml::*;
+#[path="saml_oracle/public.rs"]
+mod public;
 #[path = "saml_oracle/link_begin.rs"]
 mod link_begin;
-#[path = "saml_oracle/links.rs"]
-mod links;
 #[path = "saml_oracle/unlink.rs"]
 mod unlink;
 #[tokio::test]
 async fn disabled_saml_routes_are_native_not_found() {
     let db = Db::for_case("IDFED3-saml").expect("assigned disposable DB required");
-    let auth = AuthServer::new_with_worker(
-        setjoin_pg::AppPool::from_dsn(&db.dsn, 2).unwrap(),
-        setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn, 2).unwrap(),
-    );
+    let auth = auth_server(Arc::new(AuthServer::new_with_worker(
+        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap(),
+        setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
+    ))).await;
     for (method, path) in [
         ("GET", "/auth/saml/missing/login"),
         ("GET", "/auth/saml/missing/metadata"),
         ("POST", "/auth/saml/missing/acs"),
     ] {
-        let response = auth
-            .handle(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .body(body(""))
-                    .unwrap(),
-            )
-            .await;
-        assert_eq!(response.status(), 404, "{method} {path}");
-        assert_eq!(
-            response.into_body().collect().await.unwrap().to_bytes(),
-            "404 page not found\n"
-        );
+        let response = request(auth.addr,method,path,String::new(),&[]).await.unwrap();
+        verify(path,response,not_found()).unwrap();
     }
+    auth.close().await;
 }
 
 #[tokio::test]
 async fn login_redirect_success() {
-    flows::login("success", false).await.unwrap();
+    public::login("success").await.unwrap();
 }
 
 #[tokio::test]
 async fn login_post_success() {
-    flows::login("post", false).await.unwrap();
+    public::login("post").await.unwrap();
 }
 
 #[tokio::test]
 async fn login_encoded_idp() {
-    flows::login("encoded", false).await.unwrap();
+    public::login("encoded").await.unwrap();
 }
 
 #[tokio::test]
 async fn login_existing_sp_session() {
-    flows::login("session", false).await.unwrap();
+    public::login("session").await.unwrap();
 }
 
 #[tokio::test]
 async fn acs_success() {
-    flows::public("acs", "success", false).await.unwrap();
+    public::route("acs", "success").await.unwrap();
 }
 
 #[tokio::test]
 async fn mux_success() {
-    flows::public("mux", "success", false).await.unwrap();
+    public::route("mux", "success").await.unwrap();
 }
 
 macro_rules! floor_public {
     ($name:ident,$group:literal,$kind:literal) => {
         #[tokio::test]
         async fn $name() {
-            flows::public($group, $kind, false).await.unwrap();
+            public::route($group, $kind).await.unwrap();
         }
     };
 }
@@ -81,7 +66,7 @@ macro_rules! floor_login {
     ($name:ident,$kind:literal) => {
         #[tokio::test]
         async fn $name() {
-            flows::login($kind, false).await.unwrap();
+            public::login($kind).await.unwrap();
         }
     };
 }
@@ -103,46 +88,21 @@ floor_public!(floor_mux_cross_tenant, "mux", "cross-tenant");
 floor_public!(floor_mux_invalid_input, "mux", "invalid-input");
 
 #[tokio::test]
-async fn login_status_mutant() {
-    flows::login("success", true).await.unwrap();
-}
-#[tokio::test]
-async fn metadata_status_mutant() {
-    flows::public("metadata", "success", true).await.unwrap();
-}
-#[tokio::test]
-async fn acs_status_mutant() {
-    flows::public("acs", "success", true).await.unwrap();
-}
-#[tokio::test]
-async fn alias_status_mutant() {
-    flows::public("alias", "success", true).await.unwrap();
-}
-#[tokio::test]
-async fn mux_status_mutant() {
-    flows::public("mux", "success", true).await.unwrap();
-}
-
-#[tokio::test]
 async fn list_success() {
-    links::list("success", false).await.unwrap();
+    links::list("success").await.unwrap();
 }
 
 #[tokio::test]
 async fn list_infinite_timestamp_fails_closed() {
-    links::list("infinity", false).await.unwrap();
+    links::list("infinity").await.unwrap();
 }
 #[tokio::test]
 async fn list_floor_cross_tenant() {
-    links::list("cross-tenant", false).await.unwrap();
+    links::list("cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn list_floor_invalid_input() {
-    links::list("invalid-input", false).await.unwrap();
-}
-#[tokio::test]
-async fn list_status_mutant() {
-    links::list("success", true).await.unwrap();
+    links::list("invalid-input").await.unwrap();
 }
 
 #[tokio::test]
@@ -169,21 +129,17 @@ link_floor!(link_floor_inactive_session, "inactive-session");
 link_floor!(link_floor_cross_session, "cross-session");
 link_floor!(link_floor_csrf, "csrf");
 link_floor!(link_floor_sp_session, "sp-session");
-#[tokio::test]
-async fn link_status_mutant() {
-    link_begin::variant("success", true).await.unwrap();
-}
 
 #[tokio::test]
 async fn unlink_success() {
-    unlink::run("success", false).await.unwrap();
+    unlink::run("success").await.unwrap();
 }
 
 macro_rules! unlink_floor {
     ($name:ident,$kind:literal) => {
         #[tokio::test]
         async fn $name() {
-            unlink::run($kind, false).await.unwrap();
+            unlink::run($kind).await.unwrap();
         }
     };
 }
@@ -197,10 +153,11 @@ unlink_floor!(unlink_floor_malformed, "malformed");
 unlink_floor!(unlink_floor_empty_reason, "empty-reason");
 unlink_floor!(unlink_floor_oversized, "oversized");
 unlink_floor!(unlink_floor_trailing_large, "trailing-large");
-#[tokio::test]
-async fn unlink_status_mutant() {
-    unlink::run("success", true).await.unwrap();
-}
+unlink_floor!(unlink_rejects_unknown_fields, "extra-field");
+unlink_floor!(unlink_rejects_duplicate_reason, "duplicate-reason");
+unlink_floor!(unlink_rejects_trailing_document, "trailing-value");
+unlink_floor!(unlink_accepts_exactly_16_kib, "at-limit");
+unlink_floor!(unlink_rejects_valid_prefix_past_16_kib, "past-limit");
 
 #[path = "saml_oracle/ssrf.rs"]
 mod ssrf;
@@ -210,3 +167,5 @@ async fn metadata_ssrf_private_literal_and_dns() {
 }
 
 unlink_floor!(unlink_floor_invalid_owner, "invalid-owner");
+
+unlink_floor!(unlink_releases_owned_realtime_connections,"realtime");

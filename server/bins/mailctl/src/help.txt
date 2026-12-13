@@ -5,13 +5,14 @@ Commands:
   logout             Clear stored credentials
 
   user create|list|delete|password|quota|bulk-create
-    user create --email <e> [--display <d>] [--password <p>]
+    user create --email <e> [--display <d>] (--password-file <f> | --password-stdin)
     user list
     user delete <email>
-    user password <email> --new-password <pw>
+    user password <email> (--new-password-file <f> | --new-password-stdin)
     user quota get <email>
     user quota set <email> <bytes>
     user bulk-create <file.csv>
+      UTF-8 header  email,password[,display_name][,is_local_admin][,quota_bytes]
   domain add|list|delete
   health check
   version

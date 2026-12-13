@@ -24,6 +24,9 @@ fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child
     ] {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -44,12 +47,10 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "tls-rpt-report must start");
-    println!("GOLDEN-REPLAY: worker tls-rpt-report :: starts-with-explicit-selection");
     Ok(())
 }
 
-/// With Go off and Rust on the worker is accepted and the process stays up (its first report
-/// is ten minutes away, so a seeded yesterday row is untouched).
+/// A padded selection keeps the scheduler running before the first report.
 #[tokio::test]
 async fn starts_with_padded_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("tls-rpt-startup") else {
@@ -61,6 +62,5 @@ async fn starts_with_padded_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "the gateway exited with the worker enabled");
-    println!("GOLDEN-REPLAY: worker tls-rpt-report :: starts-when-go-is-off");
     Ok(())
 }

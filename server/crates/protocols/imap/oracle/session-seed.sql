@@ -1,4 +1,4 @@
--- Disposable gofree_e2e_imap3 only (#345). Divergent IDs 9345xxx. Alice owns the
+-- Disposable IMAP fixture 3 only (#345). Divergent IDs 9345xxx. Alice owns the
 -- messages and folders under test; Bob owns one message so a cross-mailbox leak is
 -- visible; Dave and Erin carry user_imap_settings rows for LIST; Erin has a tiny quota.
 INSERT INTO domains(id,name,is_local) VALUES (9345001,'imap3.test',true);

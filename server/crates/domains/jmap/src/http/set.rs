@@ -1,7 +1,7 @@
 //! General `Email/set` served by Rust (#315, #356 Wave 2a): Go's `emailSet`.
 //!
 //! [`classify_call`] accepts `Email/set` with Go struct arguments
-//! (`accountId`, `ifInState`, `create`, `update`, `destroy`, ASCII case-folded,
+//! (`accountId`, `ifInState`, `create`, `update`, `destroy`, exact keys,
 //! extra keys ignored) for any combination of phases:
 //! - `create`: JSON object (non-objects skipped like Go `jsonIsObject`);
 //!   attachments undergo an R1-scoped `owned_blob_set` ownership gate before
@@ -20,7 +20,7 @@ use crate::ports::Worker;
 use serde_json::value::RawValue;
 use serde_json::Value;
 
-use super::envelope::{go_string_array_field, go_string_field, struct_arguments};
+use super::envelope::{string_array_field, string_field, struct_arguments};
 use super::get::parse_id;
 use super::reply::marshal_sorted;
 
@@ -65,7 +65,7 @@ fn parse_snooze_until(patch_raw: &str) -> Option<String> {
     };
     let mut found: Option<&Value> = None;
     for (k, v) in &map {
-        if crate::guests_input::fold(k) == "snoozeuntil" {
+        if k == "snoozeUntil" {
             found = Some(v);
         }
     }
@@ -86,7 +86,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
     )?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(detail) => {
                 return Some(SetRequest {
@@ -98,7 +98,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
     };
     let destroy = match fields.get("destroy") {
         None => None,
-        Some(raw) => match go_string_array_field(raw.get()) {
+        Some(raw) => match string_array_field(raw.get()) {
             Ok(None) => None,
             Ok(Some(items)) if items.is_empty() => None,
             Ok(Some(items)) => {
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn widened_set_handles_empty_update_empty_destroy_if_in_state_and_over_256() {
         let r = classify_call(
-            r#"{"ACCOUNTID":"0012","ifInState":"1","create":null,"update":{"+20":{"keywords":{"$seen":true}},"003":{"mailboxIds":{"9":true}}},"destroy":[],"extra":1}"#,
+            r#"{"accountId":"0012","ifInState":"1","create":null,"update":{"+20":{"keywords":{"$seen":true}},"003":{"mailboxIds":{"9":true}}},"destroy":[],"extra":1}"#,
             "c1",
         )
         .unwrap();
@@ -536,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn go_merges_and_folds_bad_ids() {
+    fn merges_and_reports_bad_ids() {
         let raw = r#"{"newState": "2", "updated": [], "oldState": "1", "accountId": "12", "destroyed": [5], "notDestroyed": {"7": {"type": "notFound"}}}"#;
         let m = merged(raw).unwrap();
         assert_eq!(
@@ -545,7 +545,7 @@ mod tests {
         );
         assert_eq!(
             add_not_destroyed(&m, &["a>".into(), "7".into()]).unwrap(),
-            r#"{"accountId":"12","destroyed":[5],"newState":"2","notDestroyed":{"7":{"type":"notFound"},"a\u003e":{"type":"notFound"}},"oldState":"1","updated":[]}"#
+            r#"{"accountId":"12","destroyed":[5],"newState":"2","notDestroyed":{"7":{"type":"notFound"},"a>":{"type":"notFound"}},"oldState":"1","updated":[]}"#
         );
     }
 }

@@ -1,11 +1,11 @@
 //! Wave 1 (#356) integration tests:
-//! 1. HTTP transport errors (`400` `notJSON`/`notRequest`/`requestTooLarge`/`unknownCapability`),
-//!    10 MB `JMAP_BODY_CAP`, and auth-first untouched forwarding (`299`).
+//! 1. HTTP transport errors (`400` `notJSON`/`notRequest`/`limit`/`unknownCapability`),
+//!    10 MB `JMAP_BODY_CAP`, and authentication before body validation.
 //! 2. Multi-call HTTP batches, `#resultReference`, `createdIds`, 0-call envelope parity,
 //!    and distinct per-call `OperationId`s.
 //! 3. Ordered preflight before Call 0 (zero partial writes / zero Rust audits).
 //! 4. Non-Family delegated accounts permission matrix under V090 FORCE-RLS (`setjoin_app`).
-use crate::common;
+use crate::{common, jmap_checks as wire};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -63,9 +63,7 @@ fn sign(key: &SigningKey, header: &Value, claims: &Value) -> String {
 struct Env {
     owner: Client,
     exec: AppPool,
-    dsn: String,
-    app_dsn: Option<String>,
-    worker_dsn: String,
+    db: Db,
     gateway: std::net::SocketAddr,
     upstream_hits: Arc<AtomicUsize>,
     key: SigningKey,
@@ -74,7 +72,7 @@ struct Env {
     saved: Vec<(String, Option<bool>)>,
 }
 
-async fn env(db: &Db) -> Env {
+async fn env(db: Db) -> Env {
     let owner = db.connect().await.expect("owner connection");
     let mut saved = Vec::new();
     for key in TOGGLES {
@@ -127,7 +125,7 @@ async fn env(db: &Db) -> Env {
         "mail.test".into(),
         52_428_800,
     ));
-    let denylist = common::loaded_denylist(db).await.unwrap();
+    let denylist = common::loaded_denylist(&db).await.unwrap();
     let commands = Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
@@ -173,9 +171,7 @@ async fn env(db: &Db) -> Env {
     Env {
         owner,
         exec,
-        dsn: db.dsn.clone(),
-        app_dsn: db.app.clone(),
-        worker_dsn: db.worker_dsn().to_owned(),
+        db,
         gateway,
         upstream_hits: hits,
         key,
@@ -223,7 +219,7 @@ impl Env {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let bytes = common::body_bytes(resp).await;
         let hit = self.upstream_hits.load(Ordering::SeqCst) > before;
         (
             status,
@@ -386,7 +382,7 @@ macro_rules! wave1_case {
                 return Ok(());
             };
             let _serial = SERIAL.lock().await;
-            let $e = env(&db).await;
+            let $e = env(db).await;
             let result = std::panic::AssertUnwindSafe(async { $body })
                 .catch_unwind_compat()
                 .await;
@@ -403,7 +399,7 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
     // 1. Auth-first: unauthenticated or unsupported JWTs answer native 401 before body parsing,
     // while Basic credentials still forward untouched (#355).
     let vectors: Value =
-        serde_json::from_str(include_str!("golden/go-unsupported-tokens.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/unsupported-tokens.json")).unwrap();
     let hs256 = vectors["hs256"].as_str().unwrap();
     for (label, auth, body) in [
         ("missing auth + bad json", None, "{"),
@@ -434,13 +430,12 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
 
     let token = e.token(e.a.user);
 
-    // 2. Verified caller: malformed / non-object / trailing / bad-typed -> 400 notJSON.
+    // RFC 8620 §3.6.1 distinguishes invalid I-JSON from a bad Request shape.
     for bad in [
         "{",
-        "[1]",
         r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[]} extra"#,
-        r#"{"using":"core","methodCalls":[]}"#,
-        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{}]]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[],"method\u0043alls":[]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[],"extra":"\ud800"}"#,
     ] {
         let (status, ct, text, hit) = e.post_raw(Some(&token), bad).await;
         assert_eq!(
@@ -450,11 +445,39 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
         );
         assert!(text.ends_with('\n'));
         let doc: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(doc["type"], "urn:ietf:params:jmap:error:notJSON");
-        assert_eq!(doc["detail"], "invalid JSON in request body");
+        assert_eq!(
+            doc,
+            crate::jmap_checks::problem("notJSON", 400, "invalid JSON in request body")
+        );
     }
 
-    // 3. > 10 MB body -> 400 notJSON (maxSizeRequest).
+    for bad in [
+        "[1]",
+        "null",
+        r#"{"using":"core","methodCalls":[]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":{}}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{}]]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[[null,{},"id"]]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{},null]]}"#,
+        r#"{"using":[null],"methodCalls":[]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[],"createdIds":null}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[],"createdIds":{"a":null}}"#,
+    ] {
+        let (status, ct, text, hit) = e.post_raw(Some(&token), bad).await;
+        assert_eq!(
+            (status, ct.as_str(), hit),
+            (400, "application/problem+json", false),
+            "{bad}"
+        );
+        assert!(text.ends_with('\n'));
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            doc,
+            crate::jmap_checks::problem("notRequest", 400, "invalid JMAP request")
+        );
+    }
+
+    // The byte cap is enforced before JSON decoding.
     let huge = " ".repeat(10_000_001);
     let (status, ct, text, hit) = e.post_raw(Some(&token), &huge).await;
     assert_eq!(
@@ -462,10 +485,13 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
         (400, "application/problem+json", false)
     );
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["type"], "urn:ietf:params:jmap:error:notJSON");
+    assert_eq!(
+        doc,
+        wire::limit("maxSizeRequest", "request exceeds 10,000,000 bytes")
+    );
 
     // 4. null / empty using -> 400 notRequest.
-    for req in ["null", "{}", r#"{"using":[],"methodCalls":[]}"#] {
+    for req in ["{}", r#"{"using":[],"methodCalls":[]}"#] {
         let (status, ct, text, hit) = e.post_raw(Some(&token), req).await;
         assert_eq!(
             (status, ct.as_str(), hit),
@@ -477,7 +503,24 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
         assert_eq!(doc["detail"], "'using' array must not be empty");
     }
 
-    // 5. > 32 calls -> 400 requestTooLarge.
+    // An explicitly empty batch is valid. An absent array is not.
+    for req in [
+        r#"{"using":["urn:ietf:params:jmap:core"]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":null}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"MethodCalls":[]}"#,
+    ] {
+        let (status, ct, text, hit) = e.post_raw(Some(&token), req).await;
+        assert_eq!(
+            (status, ct.as_str(), hit),
+            (400, "application/problem+json", false),
+            "{req}"
+        );
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["type"], "urn:ietf:params:jmap:error:notRequest");
+        assert_eq!(doc["detail"], "'methodCalls' array is required");
+    }
+
+    // The entire request fails on the 33rd call.
     let calls: Vec<_> = (0..33)
         .map(|i| json!(["Core/echo", {}, format!("c{i}")]))
         .collect();
@@ -488,8 +531,13 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
         (400, "application/problem+json", false)
     );
     let doc: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(doc["type"], "urn:ietf:params:jmap:error:requestTooLarge");
-    assert_eq!(doc["detail"], "maxCallsInRequest of 32 exceeded (33 calls)");
+    assert_eq!(
+        doc,
+        wire::limit(
+            "maxCallsInRequest",
+            "maxCallsInRequest of 32 exceeded (33 calls)"
+        )
+    );
 
     // 6. Undeclared capability -> 400 unknownCapability.
     let missing_cap = json!({
@@ -549,8 +597,8 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
     let (status, body, hit) = e.post(&token, &batch).await;
     assert_eq!((status, hit), (200, false));
     assert!(
-        body.contains(r#"\u003ca\u003e"#),
-        "Go HTML-escaped client_id"
+        body.contains(r#""<a>""#),
+        "the call ID is ordinary JSON text"
     );
     let doc: Value = serde_json::from_str(&body).unwrap();
     let resps = doc["methodResponses"].as_array().unwrap();
@@ -608,89 +656,287 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
     );
 });
 
+enum Rejection {
+    OversizedCall,
+    OversizedRequest,
+    TooManyCalls,
+    Undeclared,
+    Unsupported,
+    UnsupportedEmpty,
+}
+
+/// RFC 8620 §§3.3, 3.6.1. Even unused capabilities must be supported.
 /// A request-wide error must leave preceding mutators entirely untouched.
 /// Method-level errors are covered separately below and retain their effects.
-async fn assert_rejected_batch(e: &Env, websocket: bool, oversize: bool) {
-    let token = e.token(e.a.user);
+async fn assert_rejected_batch(e: &Env, websocket: bool, rejection: Rejection) {
+    use crate::jmap_mail as mail;
     let mailbox = e.a.mailbox.to_string();
     let message = e.a.inbox_only;
-    let audits = e.audit_rows(e.a.mailbox).await;
     assert!(!e.is_read(message).await);
-    let (tail, kind) = if oversize {
-        (
-            json!(["Email/get",{"accountId":mailbox,"padding":"x".repeat(2_000_000)},"second"]),
-            "requestTooLarge",
-        )
-    } else {
-        (
-            json!(["Core/echo",{"input":"undeclared"},"second"]),
-            "unknownCapability",
-        )
+    let scope = mail::push_scope(&[&e.a, &e.b]);
+    let watch = scope
+        .watch(&e.db, &e.owner, &mail::channels(&e.a, &e.b))
+        .await
+        .unwrap();
+    let mut using = vec!["urn:ietf:params:jmap:mail"];
+    let mut calls = vec![
+        json!(["Email/set",{"accountId":mailbox,"update":{message.to_string():{"keywords":{"$seen":true}}}},"first"]),
+    ];
+    let mut expected = match rejection {
+        Rejection::OversizedCall => {
+            let mut args = json!({"accountId":mailbox,"padding":""});
+            args["padding"] = json!("x".repeat(2_000_001 - args.to_string().len()));
+            calls.push(json!(["Email/get", args, "second"]));
+            wire::limit(
+                "maxSizeMethodArguments",
+                "method arguments exceed 2,000,000 bytes",
+            )
+        }
+        Rejection::OversizedRequest => {
+            wire::limit("maxSizeRequest", "request exceeds 10,000,000 bytes")
+        }
+        Rejection::TooManyCalls => {
+            calls.extend(
+                (1..=32).map(|i| json!(["Email/get",{"accountId":mailbox,"ids":[]},i.to_string()])),
+            );
+            wire::limit(
+                "maxCallsInRequest",
+                "maxCallsInRequest of 32 exceeded (33 calls)",
+            )
+        }
+        Rejection::Undeclared => {
+            calls.push(json!(["Core/echo",{"input":"undeclared"},"second"]));
+            wire::problem(
+                "unknownCapability",
+                400,
+                "Capability not declared in 'using': urn:ietf:params:jmap:core",
+            )
+        }
+        Rejection::Unsupported => {
+            using.push("urn:example:unsupported");
+            wire::problem(
+                "unknownCapability",
+                400,
+                "Unsupported capability in 'using'",
+            )
+        }
+        Rejection::UnsupportedEmpty => {
+            using = vec!["urn:example:unsupported"];
+            calls.clear();
+            wire::problem(
+                "unknownCapability",
+                400,
+                "Unsupported capability in 'using'",
+            )
+        }
     };
-    let mut batch = json!({
-        "using":["urn:ietf:params:jmap:mail"],
-        "methodCalls":[
-            ["Email/set",{"accountId":mailbox,"update":{message.to_string():{"keywords":{"$seen":true}}}},"first"],
-            tail
-        ]
-    });
-    let doc: Value = if websocket {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let mut batch = json!({"using":using, "methodCalls":calls});
+    if websocket {
         batch["@type"] = json!("Request");
         batch["id"] = json!("reject-whole-batch");
+        expected["@type"] = json!("RequestError");
+        expected["requestId"] = json!("reject-whole-batch");
+    }
+    let mut body = batch.to_string();
+    if matches!(rejection, Rejection::OversizedRequest) {
+        body.push_str(&" ".repeat(10_000_001 - body.len()));
+    }
+    assert_batch(e, websocket, body, expected).await;
+    watch
+        .finish(&scope, &e.owner)
+        .await
+        .unwrap()
+        .verify()
+        .unwrap();
+}
+
+async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
+    let token = e.token(e.a.user);
+    let actual: Value = if websocket {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
         let mut request = format!("ws://{}/jmap/ws", e.gateway)
             .into_client_request()
             .unwrap();
         request
             .headers_mut()
             .insert("cookie", format!("access_token={token}").parse().unwrap());
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        socket
-            .send(Message::Text(batch.to_string().into()))
-            .await
-            .unwrap();
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                match socket.next().await.unwrap().unwrap() {
-                    Message::Text(value) => break serde_json::from_str::<Value>(&value).unwrap(),
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    other => panic!("unexpected WebSocket frame {other:?}"),
-                }
-            }
-        })
-        .await
-        .expect("batch response");
+        let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        wire::push::upgrade(&response).unwrap();
+        socket.send(Message::Text(body.into())).await.unwrap();
+        let reply = serde_json::from_str(&wire::push::text(&mut socket).await.unwrap()).unwrap();
         socket.close(None).await.unwrap();
-        assert_eq!(reply["@type"], "RequestError");
-        assert_eq!(reply["requestId"], "reject-whole-batch");
         reply
     } else {
-        let (status, body, hit) = e.post(&token, &batch.to_string()).await;
-        assert_eq!((status, hit), (400, false));
+        let (status, ct, body, hit) = e.post_raw(Some(&token), &body).await;
+        let (wanted_status, wanted_type) = if expected.get("type").is_some() {
+            (400, "application/problem+json")
+        } else {
+            (200, "application/json")
+        };
+        assert_eq!(
+            (status, ct.as_str(), hit),
+            (wanted_status, wanted_type, false)
+        );
         serde_json::from_str(&body).unwrap()
     };
-    assert_eq!(doc["type"], format!("urn:ietf:params:jmap:error:{kind}"));
-    assert!(doc.get("methodResponses").is_none());
-    assert_eq!(
-        (e.is_read(message).await, e.audit_rows(e.a.mailbox).await),
-        (false, audits),
-        "rejected request executed Email/set"
-    );
+    assert_eq!(actual, expected);
 }
 
+wave1_case!(
+    preflight_accepts_advertised_limits_on_both_transports,
+    |e| {
+        // Exact boundaries in octets. Internal whitespace counts toward the raw
+        // arguments, and trailing whitespace counts toward the entire request.
+        let calls = (0..32)
+            .map(|i| json!(["Core/echo", {}, i.to_string()]))
+            .collect::<Vec<_>>();
+        let mut batch = json!({
+            "using":[
+                "urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail","urn:ietf:params:jmap:calendars",
+                "urn:ietf:params:jmap:contacts","urn:ietf:params:jmap:tasks","urn:ietf:params:jmap:submission",
+                "urn:setjoin:params:jmap:reminders","urn:ietf:params:jmap:blob","urn:setjoin:params:jmap:mail"
+            ],
+            "methodCalls":calls
+        });
+        let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+            .await
+            .unwrap();
+        for websocket in [false, true] {
+            if websocket {
+                batch["@type"] = json!("Request");
+                batch["id"] = json!("boundary");
+            }
+            let args = format!("{{{}}}", " ".repeat(1_999_998));
+            let mut body = batch.to_string().replacen("{}", &args, 1);
+            body.push_str(&" ".repeat(10_000_000 - body.len()));
+            let expected = wire::answer(
+                &session,
+                websocket.then_some("boundary"),
+                json!(calls),
+                None,
+            );
+            assert_batch(&e, websocket, body, expected).await;
+        }
+    }
+);
+wave1_case!(preflight_http_too_many_calls, |e| {
+    assert_rejected_batch(&e, false, Rejection::TooManyCalls).await;
+});
+wave1_case!(preflight_websocket_too_many_calls, |e| {
+    assert_rejected_batch(&e, true, Rejection::TooManyCalls).await;
+});
+wave1_case!(preflight_http_oversized_request, |e| {
+    assert_rejected_batch(&e, false, Rejection::OversizedRequest).await;
+});
+wave1_case!(preflight_websocket_oversized_request, |e| {
+    assert_rejected_batch(&e, true, Rejection::OversizedRequest).await;
+});
+
+// RFC 8620 §3.6.2. An unknown method has no capability to declare.
+// Its own failure must leave subsequent method results in order.
+async fn assert_unknown_method(e: &Env, websocket: bool) {
+    let mut request = json!({
+        "using":["urn:ietf:params:jmap:mail"],
+        "methodCalls":[["Unknown/get",{},"unknown"],["Email/get",[1],"args"]]
+    });
+    if websocket {
+        request["@type"] = json!("Request");
+        request["id"] = json!("methods");
+    }
+    let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+        .await
+        .unwrap();
+    let calls = json!([
+        ["error", wire::problem("unknownMethod", 400, ""), "unknown"],
+        [
+            "error",
+            wire::problem("invalidArguments", 400, "args must be a JSON object"),
+            "args"
+        ]
+    ]);
+    let expected = wire::answer(&session, websocket.then_some("methods"), calls, None);
+    assert_batch(e, websocket, request.to_string(), expected).await;
+}
+
+wave1_case!(preflight_unknown_method_http, |e| {
+    assert_unknown_method(&e, false).await;
+});
+wave1_case!(preflight_unknown_method_websocket, |e| {
+    assert_unknown_method(&e, true).await;
+});
+
+// RFC 8887 §§4.3.3–4.3.4. An empty string is still a supplied id.
+async fn assert_ws_correlation(e: &Env, id: Option<&str>) {
+    let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+        .await
+        .unwrap();
+    for (calls, mut expected) in [
+        (
+            json!([["Core/echo", {}, false]]),
+            wire::problem("notRequest", 400, "invalid JMAP request"),
+        ),
+        (
+            json!(vec![json!(["Core/echo", {}, "c"]); 33]),
+            wire::limit(
+                "maxCallsInRequest",
+                "maxCallsInRequest of 32 exceeded (33 calls)",
+            ),
+        ),
+        (
+            json!([]),
+            json!({"@type":"Response","sessionState":session}),
+        ),
+    ] {
+        let mut request =
+            json!({"@type":"Request","using":["urn:ietf:params:jmap:core"],"methodCalls":calls});
+        if expected.get("type").is_some() {
+            expected["@type"] = json!("RequestError");
+        }
+        if let Some(id) = id {
+            request["id"] = json!(id);
+            expected["requestId"] = json!(id);
+        }
+        assert_batch(e, true, request.to_string(), expected).await;
+    }
+}
+wave1_case!(preflight_websocket_empty_request_id, |e| {
+    assert_ws_correlation(&e, Some("")).await;
+});
+wave1_case!(preflight_websocket_absent_request_id, |e| {
+    assert_ws_correlation(&e, None).await;
+});
+
 wave1_case!(preflight_http_undeclared_capability, |e| {
-    assert_rejected_batch(&e, false, false).await;
+    assert_rejected_batch(&e, false, Rejection::Undeclared).await;
 });
 wave1_case!(preflight_http_oversized_call, |e| {
-    assert_rejected_batch(&e, false, true).await;
+    assert_rejected_batch(&e, false, Rejection::OversizedCall).await;
 });
 wave1_case!(preflight_websocket_undeclared_capability, |e| {
-    assert_rejected_batch(&e, true, false).await;
+    assert_rejected_batch(&e, true, Rejection::Undeclared).await;
 });
 wave1_case!(preflight_websocket_oversized_call, |e| {
-    assert_rejected_batch(&e, true, true).await;
+    assert_rejected_batch(&e, true, Rejection::OversizedCall).await;
 });
+wave1_case!(preflight_http_unsupported_capability_before_write, |e| {
+    assert_rejected_batch(&e, false, Rejection::Unsupported).await;
+});
+wave1_case!(
+    preflight_websocket_unsupported_capability_before_write,
+    |e| {
+        assert_rejected_batch(&e, true, Rejection::Unsupported).await;
+    }
+);
+wave1_case!(preflight_http_unsupported_capability_empty_batch, |e| {
+    assert_rejected_batch(&e, false, Rejection::UnsupportedEmpty).await;
+});
+wave1_case!(
+    preflight_websocket_unsupported_capability_empty_batch,
+    |e| {
+        assert_rejected_batch(&e, true, Rejection::UnsupportedEmpty).await;
+    }
+);
 
 wave1_case!(
     preflight_prevents_partial_writes_when_later_call_defers,
@@ -699,7 +945,7 @@ wave1_case!(
         let mb = e.a.mailbox.to_string();
 
         // Case A (#356 Wave 3): Email/set (seen) followed by Email/set with #create ref
-        // runs NATIVELY without deferring to Go: Call 0 marks read, Call 1 gets invalidResultReference.
+        // commits the read flag and returns invalidResultReference for the second call.
         let req_create = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [
@@ -727,7 +973,7 @@ wave1_case!(
             .unwrap();
 
         // Case A2 (#356 Wave 3): Email/set followed by EmailSubmission/set with #create ref
-        // runs NATIVELY without deferring to Go: Call 0 marks read, Call 1 gets invalidResultReference.
+        // commits the read flag and returns invalidResultReference for the second call.
         let req_sub_ref = json!({
             "using": ["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": [
@@ -755,7 +1001,7 @@ wave1_case!(
             .unwrap();
 
         // Case B (#328 Wave 2b): Email/set followed by EmailSubmission/set targeting message with
-        // has_attachments=true runs NATIVELY without deferring to Go.
+        // has_attachments=true runs through the same batch executor.
         e.owner
             .execute(
                 "UPDATE messages SET has_attachments = TRUE WHERE id = $1 AND mailbox_id = $2",
@@ -807,9 +1053,10 @@ wave1_case!(
         assert!(e.audit_rows(e.a.mailbox).await > audit_before_c);
         let doc_c: Value = serde_json::from_str(&body_c).unwrap();
         let list_c = doc_c["methodResponses"][2][1]["list"].as_array().unwrap();
+        let encrypted_id = e.a.two_labels.to_string();
         let enc_entry = list_c
             .iter()
-            .find(|item| item["id"] == e.a.two_labels.to_string())
+            .find(|item| item["id"] == encrypted_id)
             .expect("encrypted email present in Email/get");
         assert_eq!(enc_entry["decryptState"], "no_key");
     }
@@ -1510,8 +1757,8 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = setjoin_pg::AppPool::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
-    let worker = setjoin_pg::WorkerPool::from_dsn(&e.worker_dsn, 2).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(e.db.app.as_deref().unwrap_or(&e.db.dsn), 4).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(e.db.worker_dsn(), 2).unwrap();
     let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 64);
     services.continuity_boot = Some(boot.to_owned());
     services.continuity_signer = Some(signer.clone());
@@ -1735,7 +1982,7 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         issued_at: claims["issuedAt"].as_str().unwrap(),
         key_id: claims["keyId"].as_str().unwrap(),
     };
-    let canonical = setjoin_http_adapters::jmap::reply::go_compact(
+    let canonical = setjoin_http_adapters::jmap::reply::compact_json(
         &serde_json::to_string(&wire_claims).unwrap(),
     )
     .unwrap();
@@ -1793,7 +2040,7 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         issued_at: empty_claims["issuedAt"].as_str().unwrap(),
         key_id: empty_claims["keyId"].as_str().unwrap(),
     };
-    let empty_canonical = setjoin_http_adapters::jmap::reply::go_compact(
+    let empty_canonical = setjoin_http_adapters::jmap::reply::compact_json(
         &serde_json::to_string(&empty_wire_claims).unwrap(),
     )
     .unwrap();
@@ -1898,10 +2145,10 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = setjoin_pg::AppPool::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(e.db.app.as_deref().unwrap_or(&e.db.dsn), 4).unwrap();
     // Pool size 1 forces connection reuse across actor transitions, verifying
     // transaction-local AUDIT_SCOPE and actor-scoped key isolation.
-    let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.dsn.clone());
+    let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.db.dsn.clone());
     let worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 1)
         .unwrap()
         .with_audit_keys(ENC_KEY.into(), String::new());
@@ -2324,3 +2571,41 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         )
         .await;
 });
+
+wave1_case!(
+    submission_errors_describe_public_arguments_in_call_order,
+    |e| {
+        let token = e.token(e.a.user);
+        let account = e.a.mailbox.to_string();
+        let request = json!({
+            "using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:submission"],
+            "methodCalls":[
+                ["EmailSubmission/get",{"accountId":account,"ids":["1",2]},"items"],
+                ["EmailSubmission/query",{"accountId":account,"limit":2.5},"limit"],
+                ["EmailSubmission/set",{"accountId":account,"create":[]},"create"],
+                ["EmailSubmission/cancel",{"accountId":account,"emailId":true},"id"],
+                ["Core/echo",{"text":"<&>"},"echo"],
+            ]
+        });
+        let fail = |detail: &str, id: &str| {
+            json!(["error",{
+        "type":"urn:ietf:params:jmap:error:invalidArguments","status":400,"detail":detail
+    },id])
+        };
+        let before = e.audit_rows(e.a.mailbox).await;
+        let (status, text, hit) = e.post(&token, &request.to_string()).await;
+        assert_eq!((status, hit), (200, false));
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reply["methodResponses"],
+            json!([
+                fail("ids[1] must be a string","items"),
+                fail("limit must be an integer","limit"),
+                fail("create must be a JSON object","create"),
+                fail("emailId must be a string","id"),
+                ["Core/echo",{"text":"<&>"},"echo"]
+            ])
+        );
+        assert_eq!(e.audit_rows(e.a.mailbox).await, before);
+    }
+);

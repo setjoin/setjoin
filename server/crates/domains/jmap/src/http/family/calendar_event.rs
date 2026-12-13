@@ -10,7 +10,9 @@ use super::seam::{
     self, ics, not_found, parse_id_list, query, read, read_rows, read_sql, rsvp_on_behalf,
     send_imip, since_state, write, write_sql, ScopedQuery, Type,
 };
-use super::{always, go_compact, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply};
+use super::{
+    always, compact_json, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply,
+};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:calendars";
 const MAX_IMPORT_ICS_BYTES: usize = 1 << 20;
@@ -180,7 +182,6 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ids", Kind::Strings),
@@ -215,7 +216,6 @@ fn query_events<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("filter", Kind::Raw),
@@ -258,7 +258,6 @@ fn changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("sinceState", Kind::Str)],
         )?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
@@ -287,7 +286,6 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -485,14 +483,13 @@ fn merge_set_results(create: Option<&str>, update: Option<&str>, destroy: Option
         out.push_str(v.get());
     }
     out.push('}');
-    go_compact(&out).unwrap_or(out)
+    compact_json(&out).unwrap_or(out)
 }
 
 fn import_ics<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("calendarId", Kind::Str),
@@ -594,7 +591,6 @@ fn free_busy<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("userIds", Kind::Strings),
@@ -631,7 +627,6 @@ fn query_free_slots<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("userIds", Kind::Strings),
@@ -702,7 +697,6 @@ fn rsvp<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("eventId", Kind::Str),
@@ -747,7 +741,6 @@ fn counter<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("eventId", Kind::Str),
@@ -791,7 +784,6 @@ fn get_shared<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ownerEmail", Kind::Str),
@@ -834,7 +826,6 @@ fn set_occurrence<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("masterId", Kind::Str),
@@ -879,7 +870,7 @@ fn set_occurrence<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn resource_list<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let out = read(
             cx,
@@ -899,7 +890,6 @@ fn send_update<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("eventId", Kind::Str)],
         )?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;

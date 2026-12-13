@@ -1,6 +1,4 @@
-//! Behaviour the frozen-Go corpus cannot hold: random UID validity, staged
-//! commands, hostile transports and admission. Each is derived from the Go
-//! source named beside it.
+//! Transport, parser, admission and live mailbox integration scenarios.
 use crate::common;
 use common::*;
 use std::{sync::Arc, time::Duration};
@@ -58,14 +56,14 @@ async fn say(socket: &mut TcpStream, request: &str, until: &str) -> String {
     }
 }
 
-async fn fixture(case: &str) -> Option<(setjoin_conformance::harness::Db, tokio_postgres::Client)> {
-    let db = setjoin_conformance::harness::Db::for_case(case)?;
+async fn fixture(case: &str) -> (setjoin_conformance::harness::Db, tokio_postgres::Client) {
+    let db = setjoin_conformance::harness::Db::for_case(case).expect("disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     seed(&owner).await;
     let hashes: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/password-hashes.json")).unwrap();
     reset_fixture(&owner, &hashes).await;
-    Some((db, owner))
+    (db, owner)
 }
 async fn cleanup(owner: &tokio_postgres::Client) {
     owner
@@ -78,13 +76,11 @@ const LOGIN: &str = "l1 LOGIN \"alice@imap1.test\" \"IMAP1-correct-password!\"\r
 
 #[tokio::test]
 async fn no_command_answers_a_serverbug_and_unknown_stays_bad() {
-    let Some((db, owner)) = fixture("imap-staged").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-staged").await;
     let running = start(server(&db, "plain")).await;
     let mut socket = TcpStream::connect(running.addr).await.unwrap();
     say(&mut socket, LOGIN, "l1 ").await;
-    // IDLE and APPEND wait for the client and are covered by the recorded corpus.
+    // IDLE and APPEND continuations have dedicated socket tests.
     for command in [
         "LIST \"\" \"*\"",
         "STATUS Inbox (MESSAGES)",
@@ -111,10 +107,8 @@ async fn no_command_answers_a_serverbug_and_unknown_stays_bad() {
 
 #[tokio::test]
 async fn zero_uid_validity_is_a_fresh_clock_seeded_value() {
-    // Go: uidValidity == 0 becomes UnixMicro()+rand(1e6); next UID comes from the tag.
-    let Some((db, owner)) = fixture("imap-zero-validity").await else {
-        return;
-    };
+    // Missing UID validity gets a fresh fallback, UIDNEXT comes from the tag.
+    let (db, owner) = fixture("imap-zero-validity").await;
     let running = start(server(&db, "plain")).await;
     let mut socket = TcpStream::connect(running.addr).await.unwrap();
     say(&mut socket, LOGIN, "l1 ").await;
@@ -143,9 +137,7 @@ async fn zero_uid_validity_is_a_fresh_clock_seeded_value() {
 
 #[tokio::test]
 async fn plaintext_peer_on_the_implicit_tls_listener_is_dropped_silently() {
-    let Some((db, owner)) = fixture("imap-tls-plaintext").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-tls-plaintext").await;
     let running = start(server(&db, "tls")).await;
     let mut socket = TcpStream::connect(running.addr).await.unwrap();
     socket.write_all(b"a1 NOOP\r\n").await.unwrap();
@@ -166,9 +158,7 @@ async fn plaintext_peer_on_the_implicit_tls_listener_is_dropped_silently() {
 
 #[tokio::test]
 async fn failed_starttls_handshake_ends_the_connection() {
-    let Some((db, owner)) = fixture("imap-starttls-garbage").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-starttls-garbage").await;
     let running = start(server(&db, "starttls")).await;
     let mut socket = TcpStream::connect(running.addr).await.unwrap();
     say(&mut socket, "a1 STARTTLS\r\n", "a1 ").await;
@@ -194,10 +184,8 @@ async fn failed_starttls_handshake_ends_the_connection() {
 
 #[tokio::test]
 async fn connection_cap_queues_the_second_client_until_a_slot_frees() {
-    // Go: tlsutil.LimitListener — accept blocks, the client waits for its greeting.
-    let Some((db, owner)) = fixture("imap-conn-cap").await else {
-        return;
-    };
+    // At the cap, acceptance waits and no greeting is sent.
+    let (db, owner) = fixture("imap-conn-cap").await;
     let running = start(server(&db, "plain").with_max_connections(1)).await;
     let mut first = TcpStream::connect(running.addr).await.unwrap();
     say(&mut first, "", "* ").await;
@@ -215,9 +203,7 @@ async fn connection_cap_queues_the_second_client_until_a_slot_frees() {
 
 #[tokio::test]
 async fn invalid_utf8_and_binary_lines_never_crash_a_session() {
-    let Some((db, owner)) = fixture("imap-binary").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-binary").await;
     let running = start(server(&db, "plain")).await;
     let mut socket = TcpStream::connect(running.addr).await.unwrap();
     say(&mut socket, "", "* ").await;
@@ -226,7 +212,7 @@ async fn invalid_utf8_and_binary_lines_never_crash_a_session() {
         .await
         .unwrap();
     let reply = say(&mut socket, "", "").await;
-    assert!(reply.contains("BAD Command not implemented"), "{reply}");
+    assert_eq!(reply, "* BAD Invalid command\r\n");
     assert_eq!(
         say(&mut socket, "z NOOP\r\n", "z ").await,
         "z OK NOOP completed\r\n"
@@ -236,14 +222,10 @@ async fn invalid_utf8_and_binary_lines_never_crash_a_session() {
     cleanup(&owner).await;
 }
 
-/// Owner-approved security fix 2026-11-05 (#449, mutant `imap-idle-spins-on-close`): a client
-/// that disconnects during IDLE ends its session, so the connection slot is released. Frozen
-/// Go swallowed the read error in a 100 ms loop and the slot leaked for good.
+/// A disconnect in IDLE releases the listener's connection permit (#449).
 #[tokio::test]
 async fn disconnect_during_idle_frees_the_connection_slot() {
-    let Some((db, owner)) = fixture("imap-idle-disconnect-slot").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-idle-disconnect-slot").await;
     let running = start(server(&db, "plain").with_max_connections(1)).await;
     let addr = running.addr;
     // The client steps run in a task so a failing assertion still reaches the cleanup below.
@@ -251,8 +233,8 @@ async fn disconnect_during_idle_frees_the_connection_slot() {
         let mut first = TcpStream::connect(addr).await.unwrap();
         say(&mut first, "", "* ").await;
         say(&mut first, LOGIN, "l1 ").await;
-        let idling = say(&mut first, "i1 IDLE\r\n", "i1 +").await;
-        assert!(idling.contains("idling"), "{idling}");
+        let idling = say(&mut first, "i1 IDLE\r\n", "+").await;
+        assert_eq!(idling, "+ idling\r\n");
         drop(first);
         let mut second = TcpStream::connect(addr).await.unwrap();
         let greeting = tokio::time::timeout(Duration::from_secs(3), say(&mut second, "", "* "))
@@ -271,9 +253,7 @@ async fn disconnect_during_idle_frees_the_connection_slot() {
 /// and rebind the session's `MailboxPrincipal` to that secondary mailbox for subsequent reads.
 #[tokio::test]
 async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
-    let Some((db, owner)) = fixture("imap-secondary-mailbox-rls").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-secondary-mailbox-rls").await;
     // Seed a secondary personal mailbox owned by the primary test user (`alice@imap1.test`)
     // plus an exposed tag (`SecondaryBox`) on that secondary mailbox.
     let row = owner
@@ -395,9 +375,7 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
 /// with zero spurious `login_failed/app_password` rows.
 #[tokio::test]
 async fn wave5_imap_listener_fixes_audit_caps_auth_spaces_and_empty_select() {
-    let Some((db, owner)) = fixture("imap-wave5-224").await else {
-        return;
-    };
+    let (db, owner) = fixture("imap-wave5-224").await;
     // Give alice's Inbox an empty imap_name to verify SELECT "" cannot match it.
     owner
         .execute(
@@ -512,9 +490,8 @@ async fn wave5_imap_listener_fixes_audit_caps_auth_spaces_and_empty_select() {
 /// resilience.
 #[tokio::test]
 async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-wave5-227") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("imap-wave5-227")
+        .expect("disposable PostgreSQL");
     serial().await;
     let owner = db.connect().await.unwrap();
     for sql in [
@@ -685,6 +662,35 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
         let bad_store = say(&mut s, "t1 STORE 1 BOGUSOP (\\Seen)\r\n", "t1 ").await;
         assert!(bad_store.starts_with("t1 BAD "), "{bad_store}");
 
+        // A malformed set must fail as a unit. Acting on only the valid
+        // elements would mark an unintended subset of messages deleted.
+        for (tag, command, reason) in [
+            (
+                "v1",
+                r"STORE 1,x,2 +FLAGS (\Deleted)",
+                "Invalid sequence number",
+            ),
+            ("v2", "FETCH +2 (UID)", "Invalid sequence number"),
+            ("v3", "UID FETCH 3(UID)", "Invalid sequence number"),
+            ("v4", r"STORE 2 +FLAGS (\Seen", "Invalid flag list"),
+            ("v4b", r"STORE 2 +FLAGS \Deleted)", "Invalid flag list"),
+            ("v4c", r"STORE 2 +FLAGS ((\Deleted))", "Invalid flag list"),
+            (
+                "v5",
+                r"STORE 2 FLAGS (\Unknown $custom)",
+                "Unsupported flag",
+            ),
+        ] {
+            assert_eq!(
+                say(&mut s, &format!("{tag} {command}\r\n"), &format!("{tag} ")).await,
+                format!("{tag} BAD {reason}\r\n")
+            );
+        }
+        assert_eq!(
+            say(&mut s, "v6 FETCH 2 (FLAGS)\r\n", "v6 ").await,
+            "* 2 FETCH (FLAGS (\\Seen \\Flagged))\r\nv6 OK FETCH completed\r\n"
+        );
+
         // 8. STORE still succeeds even with a NULL imap_uid row in the mailbox.
         let ok_store = say(&mut s, "t2 STORE 1 +FLAGS (\\Flagged)\r\n", "t2 ").await;
         assert!(
@@ -710,9 +716,8 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
 /// collisions, and malformed APPEND shapes reply BAD without dropping the socket.
 #[tokio::test]
 async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-wave5-231") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("imap-wave5-231")
+        .expect("disposable PostgreSQL");
     serial().await;
     let owner = db.connect().await.unwrap();
     for sql in [
@@ -742,6 +747,16 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
                 && list.contains("* LIST (\\HasNoChildren) \"/\" \"Project/Sub\"\r\n")
                 && list.contains("* LIST (\\HasNoChildren) \"/\" \"Label/Orphan\"\r\n"),
             "LIST output mismatch: {list}"
+        );
+
+        // STATUS is a projection. Unknown items cannot silently widen it.
+        assert_eq!(
+            say(&mut s,"c1a STATUS Inbox (UIDNEXT UIDVALIDITY MESSAGES UNSEEN)\r\n","c1a ").await,
+            "* STATUS \"Inbox\" (UIDNEXT 21 UIDVALIDITY 1111 MESSAGES 6 UNSEEN 4)\r\nc1a OK STATUS completed\r\n"
+        );
+        assert_eq!(
+            say(&mut s, "c1b STATUS Inbox (MESSAGES UNKNOWN)\r\n", "c1b ").await,
+            "c1b BAD Unknown STATUS item\r\n"
         );
 
         // 2. EXAMINE + CLOSE must NOT expunge \Deleted message (UID 12).
@@ -779,7 +794,8 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
         let cont = say(&mut s, "a4 APPEND Dup (\\Seen) {5}\r\n", "+ ").await;
         assert!(cont.contains("+ Ready"), "{cont}");
         let app_a = say(&mut s, "hello\r\n", "a4 ").await;
-        assert!(app_a.contains("a4 OK [APPENDUID 7777 2]"), "{app_a}");
+        // Appending outside the selection must not reset its count.
+        assert_eq!(app_a, "a4 OK [APPENDUID 7777 2] APPEND completed\r\n");
         let _ = say(&mut s, "a5 LOGOUT\r\n", "a5 ").await;
         drop(s);
 
@@ -792,10 +808,15 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
             "b1 ",
         )
         .await;
+        let selected = say(&mut sb, "b1s SELECT Inbox\r\n", "b1s ").await;
+        assert!(selected.contains("* 1 EXISTS\r\n"));
         let cont_b = say(&mut sb, "b2 APPEND Inbox {5}\r\n", "+ ").await;
         assert!(cont_b.contains("+ Ready"), "{cont_b}");
         let app_b = say(&mut sb, "world\r\n", "b2 ").await;
-        assert!(app_b.contains("b2 OK [APPENDUID"), "{app_b}");
+        assert_eq!(
+            app_b,
+            "* 2 EXISTS\r\nb2 OK [APPENDUID 8888 3] APPEND completed\r\n"
+        );
         let _ = say(&mut sb, "b3 LOGOUT\r\n", "b3 ").await;
     });
     let outcome = client.await;
@@ -836,4 +857,54 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
         close_audits, 1,
         "read-write CLOSE must write imap_close audit row"
     );
+}
+
+#[tokio::test]
+async fn command_text_requires_utf8_and_a_valid_tag() {
+    let (db, owner) = fixture("imap-strict-text").await;
+    let running = start(server(&db, "plain")).await;
+    let mut peer = peer::Peer::connect(running.addr, "plain").await;
+    for request in [
+        &b"x1 NOOP \xff\r\n"[..],
+        b"* NOOP\r\n",
+        b"+ NOOP\r\n",
+        b"\x01 NOOP\r\n",
+        b"t\x01\x7f NOOP\r\n",
+        "\u{e9}\u{200b} NOOP\r\n".as_bytes(),
+    ] {
+        peer.send(request).await;
+        peer.expect("malformed text", "* BAD Invalid command").await;
+    }
+    peer.send(b"x2 NOOP\r\n").await;
+    peer.expect("recovery", "x2 OK NOOP completed").await;
+    drop(peer);
+    running.finish().await;
+    cleanup(&owner).await;
+}
+
+#[tokio::test]
+async fn sasl_rejects_invalid_utf8_and_noncanonical_padding_before_authentication() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (db, owner) = fixture("imap-sasl-text").await;
+    let running = start(server(&db, "tls")).await;
+    let mut peer = peer::Peer::connect(running.addr, "tls").await;
+    for (payload, err) in [
+        (
+            STANDARD.encode(b"\0alice@imap1.test\0\xff"),
+            "BAD Invalid PLAIN credentials",
+        ),
+        ("AB==".into(), "BAD Invalid base64"),
+    ] {
+        peer.send("x AUTHENTICATE PLAIN\r\n").await;
+        peer.expect("challenge", "+ ").await;
+        peer.send(format!("{payload}\r\n")).await;
+        peer.expect("invalid PLAIN", &format!("x {err}")).await;
+    }
+    peer.send("y SELECT Inbox\r\n").await;
+    peer.expect("still anonymous", "y NO Authentication required")
+        .await;
+    drop(peer);
+    running.finish().await;
+    assert!(events(&owner).await.is_empty());
+    cleanup(&owner).await;
 }

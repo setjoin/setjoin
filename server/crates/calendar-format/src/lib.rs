@@ -1,10 +1,6 @@
-//! The slice of frozen Go's `caldav.ParseICalObjects` and `migration.SplitAndParseICS`
-//! the calendar-subscription-sync worker uses: split a feed into components, parse
-//! each the way Go does and render `migration.EventsToJSON`. Only the fields that
-//! reach that JSON are rendered; migration-only fields are kept separately for
-//! legacy file imports. Matching order, case rules and parse failures follow Go
-//! (a prefix compares upper-cased while the strip is case-sensitive, a value that
-//! fails its layout leaves the field unset).
+//! Parse iCalendar feeds for subscriptions, CalDAV and file imports.
+//! Feed JSON contains only the subscription fields. Keep migration details
+//! separately. Components with invalid layouts leave the affected field unset.
 #![forbid(unsafe_code)]
 use jiff::{civil::Date, tz::Offset, Timestamp};
 
@@ -28,31 +24,6 @@ pub struct Event {
     pub attendees: Vec<serde_json::Value>,
     pub exdates: Vec<i64>,
     pub recurrence_id: Option<i64>,
-}
-
-/// `strings.ToUpper`: Go maps each rune through the simple case table.
-fn go_upper(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut up = c.to_uppercase();
-            match (up.next(), up.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
-        })
-        .collect()
-}
-
-fn go_lower(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut low = c.to_lowercase();
-            match (low.next(), low.next()) {
-                (Some(l), None) => l,
-                _ => c,
-            }
-        })
-        .collect()
 }
 
 fn trim_space(text: &str) -> &str {
@@ -141,7 +112,7 @@ fn unescape(s: &str) -> String {
         .replace("\\\\", "\\")
 }
 
-/// `caldav.ParseICal`: the first object of `ParseICalObjects`, or Go's error text.
+/// Parse the first calendar object or return its validation error.
 pub fn parse_component(data: &str) -> Result<Event, &'static str> {
     Ok(parse_objects(data)?.remove(0))
 }
@@ -226,7 +197,7 @@ fn strip<'a>(line: &'a str, prefix: &str) -> &'a str {
 }
 
 fn component_line(ev: &mut Event, line: &str) {
-    let upper = go_upper(line);
+    let upper = line.to_ascii_uppercase();
     let is = |p: &str| upper.starts_with(p);
     if is("UID:") {
         ev.uid = unescape(strip(line, "UID:"));
@@ -237,7 +208,7 @@ fn component_line(ev: &mut Event, line: &str) {
     } else if is("LOCATION:") {
         ev.location = unescape(strip(line, "LOCATION:"));
     } else if is("STATUS:") {
-        ev.status = go_lower(strip(line, "STATUS:"));
+        ev.status = strip(line, "STATUS:").to_ascii_lowercase();
     } else if is("RRULE:") {
         ev.rrule = strip(line, "RRULE:").to_owned();
     } else if is("SEQUENCE:") {
@@ -267,17 +238,17 @@ fn component_line(ev: &mut Event, line: &str) {
             );
             for param in name.split(';') {
                 if let Some((key, value)) = param.split_once('=') {
-                    match go_upper(key).as_str() {
+                    match key.to_ascii_uppercase().as_str() {
                         "CN" => cn = value.to_owned(),
                         "ROLE" => {
-                            role = match go_lower(value).as_str() {
+                            role = match value.to_ascii_lowercase().as_str() {
                                 "req-participant" => "required".into(),
                                 "opt-participant" => "optional".into(),
-                                _ => go_lower(value),
+                                _ => value.to_ascii_lowercase(),
                             }
                         }
-                        "PARTSTAT" => status = go_lower(value),
-                        "RSVP" => rsvp = go_upper(value) == "TRUE",
+                        "PARTSTAT" => status = value.to_ascii_lowercase(),
+                        "RSVP" => rsvp = value.eq_ignore_ascii_case("TRUE"),
                         _ => {}
                     }
                 }
@@ -366,10 +337,10 @@ fn component_line(ev: &mut Event, line: &str) {
         ev.all_day = true;
     }
     // SEQUENCE, ORGANIZER, ATTENDEE, PRIORITY, PERCENT-COMPLETE, COMPLETED and the
-    // other DUE forms are parsed by Go but never reach the JSON.
+    // other DUE forms stay out of subscription JSON.
 }
 
-// ---- Go `time.Parse` layouts ----
+// ---- iCalendar date and time layouts ----
 
 struct Cursor<'a> {
     s: &'a [u8],
@@ -391,7 +362,7 @@ impl Cursor<'_> {
     fn done(&self) -> bool {
         self.at == self.s.len()
     }
-    /// Go accepts a fraction after the seconds even when the layout has none.
+    /// A feed timestamp may have fractional seconds with either separator.
     fn fraction(&mut self) -> Option<()> {
         if matches!(self.s.get(self.at), Some(b'.' | b','))
             && self.s.get(self.at + 1)?.is_ascii_digit()
@@ -581,12 +552,15 @@ pub fn load_location(name: &str) -> Zone {
 
 // ---- split + JSON ----
 
-/// `migration.SplitAndParseICS`: the events and Go's count of unparsable components.
+/// Parse one UTF-8 feed. Invalid encoding is a document failure, so a
+/// subscription update cannot replace its calendar with a partial feed.
 pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
-    let data = setjoin_mime::go_lossy(data);
+    let Ok(data) = std::str::from_utf8(data) else {
+        return (Vec::new(), 1);
+    };
     let mut events = Vec::new();
     let mut errors = 0;
-    for component in split_components(&data) {
+    for component in split_components(data) {
         match parse_component(&component) {
             Ok(event) => events.push(event),
             Err(_) => errors += 1,
@@ -609,9 +583,9 @@ fn rfc3339(unix: i64) -> String {
     )
 }
 
-/// `migration.EventsToJSON` (`json.Marshal` of maps: sorted keys, HTML escapes).
+/// The subscription and migration JSON representation of calendar events.
 pub fn events_to_json(events: &[Event]) -> String {
-    use go_string as s;
+    use json_string as s;
     let items: Vec<String> = events
         .iter()
         .map(|e| {
@@ -628,7 +602,7 @@ pub fn events_to_json(events: &[Event]) -> String {
             if let Some(start) = e.start.filter(|t| *t != ZERO_UNIX) {
                 m.push_str(&format!(",\"start\":{}", s(&rfc3339(start))));
             }
-            let status = go_lower(trim_space(&e.status));
+            let status = trim_space(&e.status).to_ascii_lowercase();
             if matches!(
                 status.as_str(),
                 "confirmed"
@@ -652,7 +626,7 @@ pub fn events_to_json(events: &[Event]) -> String {
     format!("[{}]", items.join(","))
 }
 
-// Go's parseDateTimeIn for RECURRENCE-ID and EXDATE. Kept out of the feed JSON.
+// RECURRENCE-ID and EXDATE stay out of the feed JSON.
 fn recurrence_dates(line: &str) -> Vec<i64> {
     let Some((name, value)) = line.split_once(':') else {
         return vec![];
@@ -694,18 +668,21 @@ fn recurrence_dates(line: &str) -> Vec<i64> {
         .collect()
 }
 
-use setjoin_http_wire::go_string;
-/// Frozen Go ParseITIP: duplicate METHOD rejects; the first VEVENT is used.
+use setjoin_http_wire::json_string;
+/// Reject duplicate METHOD and use the first VEVENT for iTIP.
 pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     let (mut method, mut seen, mut inside, mut lines) = (String::new(), false, false, Vec::new());
     for line in unfold(data) {
         let line = trim_space(&line);
-        if go_upper(line).starts_with("METHOD:") {
+        if line.to_ascii_uppercase().starts_with("METHOD:") {
             if seen {
                 return Err("duplicate METHOD");
             }
             seen = true;
-            method = go_upper(line.strip_prefix("METHOD:").unwrap_or(line));
+            method = line
+                .strip_prefix("METHOD:")
+                .unwrap_or(line)
+                .to_ascii_uppercase();
             if !matches!(method.as_str(), "REQUEST" | "REPLY" | "CANCEL" | "COUNTER") {
                 return Err("unsupported METHOD");
             }

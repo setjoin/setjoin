@@ -9,6 +9,8 @@ pub mod revoke;
 #[path = "common/webauthn_commit.rs"]
 pub mod wire;
 
+#[path = "rp_oracle/harness.rs"]
+mod rp;
 #[path = "rp_faults.rs"]
 mod rp_faults;
 #[path = "rp_oidclax.rs"]

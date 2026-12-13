@@ -2,9 +2,9 @@
 use crate::support;
 
 #[tokio::test]
-async fn dane_lookup_failure_defers_before_opening_a_remote_session_like_go() {
+async fn dane_lookup_failure_defers_before_opening_a_remote_session() {
     support::replay_with(
-        include_str!("../oracle/transport-dane-failure-go.json"),
+        include_str!("../oracle/transport-dane-failure-requests.json"),
         "dane-lookup-failure",
         None,
         &|worker, _| {
@@ -32,66 +32,39 @@ impl setjoin_smtp::outbound::transport::TlsaLookup for FailedLookup {
 }
 
 #[tokio::test]
-async fn dane_certificate_starttls_and_pool_decisions_match_recorded_go() {
-    let corpus = include_str!("../oracle/transport-dane-go.json");
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-    for recorded in cases.as_array().unwrap() {
-        if diverged(
-            "transport-dane-go.json",
-            recorded["case"]["name"].as_str().unwrap(),
-        ) {
-            continue;
-        }
-        support::replay_with(
-            corpus,
-            recorded["case"]["name"].as_str().unwrap(),
-            None,
-            &|worker, case| {
-                worker.with_transport_security(std::sync::Arc::new(
-                    setjoin_smtp::outbound::transport::TransportSecurity::new(std::sync::Arc::new(
-                        Answers {
-                            values: case["tlsa"].as_array().unwrap().clone(),
-                            next: Default::default(),
-                        },
-                    )),
-                ))
-            },
-        )
-        .await;
-    }
-}
-/// Recorded Go verdicts that were security bugs (`oracle/divergences.json`, #500).
-fn diverged(corpus: &str, name: &str) -> bool {
-    let records: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
-    records.as_array().unwrap().iter().any(|r| {
-        r["case"] == name
-            && r["go_replay"] == "skipped"
-            && r["corpus"].as_array().unwrap().iter().any(|c| c == corpus)
-    })
+async fn dane_certificate_starttls_and_pool_decisions() {
+    run_dane(include_str!("../oracle/transport-dane-requests.json"), 30).await
 }
 
 #[tokio::test]
 async fn dane_certificate_decisions_require_chain_linkage_and_never_label_unmatched_sessions() {
-    let corpus = include_str!("../oracle/secfix-transport.json");
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-    for recorded in cases.as_array().unwrap() {
-        support::replay_with(
-            corpus,
-            recorded["case"]["name"].as_str().unwrap(),
-            None,
-            &|worker, case| {
-                worker.with_transport_security(std::sync::Arc::new(
-                    setjoin_smtp::outbound::transport::TransportSecurity::new(std::sync::Arc::new(
-                        Answers {
-                            values: case["tlsa"].as_array().unwrap().clone(),
-                            next: Default::default(),
-                        },
-                    )),
-                ))
-            },
-        )
+    run_dane(include_str!("../oracle/transport-chain-requests.json"), 6).await
+}
+
+async fn run_dane(corpus: &str, count: usize) {
+    for case in support::cases(corpus, count) {
+        let name = case["name"].as_str().unwrap();
+        let answers = std::sync::Arc::new(Answers {
+            values: case["tlsa"].as_array().unwrap().clone(),
+            next: Default::default(),
+        });
+        support::replay_with(corpus, name, None, &|worker, _| {
+            let transport =
+                setjoin_smtp::outbound::transport::TransportSecurity::new(answers.clone());
+            worker.with_transport_security(std::sync::Arc::new(transport))
+        })
         .await;
+        let recipients = match name {
+            "pool-two-unsigned-before-dane" => 3,
+            "pool-plaintext-cannot-serve-new-dane"
+            | "pool-session-without-a-matching-record-is-not-reused" => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            answers.next.load(std::sync::atomic::Ordering::SeqCst),
+            recipients,
+            "{name}: one TLSA decision per recipient, shared by pool and handshake"
+        );
     }
 }
 struct Answers {
@@ -151,13 +124,12 @@ impl setjoin_smtp::outbound::transport::TlsaLookup for Answers {
 }
 
 #[tokio::test]
-async fn persisted_mta_sts_mx_and_tls_requirements_match_recorded_go() {
-    let corpus = include_str!("../oracle/transport-mta-cache-go.json");
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-    for recorded in cases.as_array().unwrap() {
+async fn persisted_mta_sts_mx_and_tls_requirements() {
+    let corpus = include_str!("../oracle/transport-mta-cache-requests.json");
+    for case in support::cases(corpus, 12) {
         support::replay_with(
             corpus,
-            recorded["case"]["name"].as_str().unwrap(),
+            case["name"].as_str().unwrap(),
             None,
             &|worker, case| {
                 let mut security = setjoin_smtp::outbound::transport::TransportSecurity::new(
@@ -166,8 +138,11 @@ async fn persisted_mta_sts_mx_and_tls_requirements_match_recorded_go() {
                 .with_dane(false);
                 if case["transport"]["feature.mta_sts"] == true {
                     security = security.with_mta_sts(
-                        setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
-                            .unwrap(),
+                        setjoin_pg::WorkerPool::from_dsn(
+                            &std::env::var("DB_WORKER_DSN").unwrap(),
+                            8,
+                        )
+                        .unwrap(),
                     );
                 }
                 worker.with_transport_security(std::sync::Arc::new(security))
@@ -206,22 +181,30 @@ impl setjoin_smtp::outbound::PolicyFetch for PolicyResponse {
     }
 }
 #[tokio::test]
-async fn fetched_mta_sts_persists_and_reuses_the_policy_like_go() {
-    for corpus in [
-        include_str!("../oracle/transport-mta-fetch-go.json"),
-        include_str!("../oracle/transport-mta-errors-go.json"),
-        include_str!("../oracle/transport-mta-gzip-go.json"),
+async fn fetched_mta_sts_persists_and_reuses_the_policy() {
+    for (corpus, count) in [
+        (
+            include_str!("../oracle/transport-mta-fetch-requests.json"),
+            1,
+        ),
+        (
+            include_str!("../oracle/transport-mta-errors-requests.json"),
+            21,
+        ),
+        (
+            include_str!("../oracle/transport-mta-gzip-requests.json"),
+            1,
+        ),
     ] {
-        let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-        for recorded in cases.as_array().unwrap() {
+        for case in support::cases(corpus, count) {
             let peer = std::sync::Arc::new(PolicyResponse {
-                body: recorded["case"]["policy_body"].as_str().unwrap().into(),
-                status: recorded["case"]["policy_status"].as_u64().unwrap_or(0),
+                body: case["policy_body"].as_str().unwrap().into(),
+                status: case["policy_status"].as_u64().unwrap_or(0),
                 seen: Default::default(),
             });
             support::replay_with(
                 corpus,
-                recorded["case"]["name"].as_str().unwrap(),
+                case["name"].as_str().unwrap(),
                 None,
                 &|worker, case| {
                     worker.with_transport_security(std::sync::Arc::new(
@@ -231,7 +214,7 @@ async fn fetched_mta_sts_persists_and_reuses_the_policy_like_go() {
                         .with_dane(false)
                         .with_policy_fetch(
                             setjoin_pg::WorkerPool::from_dsn(
-                                &std::env::var("TEST_DB_DSN").unwrap(),
+                                &std::env::var("DB_WORKER_DSN").unwrap(),
                                 8,
                             )
                             .unwrap(),
@@ -243,46 +226,21 @@ async fn fetched_mta_sts_persists_and_reuses_the_policy_like_go() {
             )
             .await;
             let seen = peer.seen.lock().unwrap().clone();
-            match recorded["case"]["name"].as_str().unwrap() {
-                "id-without-version-fetches" => {
-                    assert!(
-                        seen.is_empty(),
-                        "id-without-version-fetches: TXT without v=STSv1 must not fetch (#282): {seen:?}"
-                    );
-                }
-                "duration-overflow-disables-cache" => {
-                    assert_eq!(
-                        seen,
-                        vec!["GET mta-sts.dest.test /.well-known/mta-sts.txt"],
-                        "duration-overflow-disables-cache: i128 max_age avoids int64 wrap and reuses cache (#282)"
-                    );
-                }
-                "unknown-mode-is-cached" | "empty-mx-is-still-a-field" => {
-                    assert_eq!(
-                        seen,
-                        vec![
-                            "GET mta-sts.dest.test /.well-known/mta-sts.txt",
-                            "GET mta-sts.dest.test /.well-known/mta-sts.txt",
-                        ],
-                        "{}: rejected policy must not be cached (#282)",
-                        recorded["case"]["name"]
-                    );
-                }
-                _ => assert_eq!(
-                    serde_json::json!(seen),
-                    recorded["policy_requests"],
-                    "{}: HTTPS policy I/O",
-                    recorded["case"]["name"]
-                ),
-            }
+            let name = case["name"].as_str().unwrap();
+            let count = support::fetch_count(name);
+            assert_eq!(
+                seen,
+                vec!["GET mta-sts.dest.test /.well-known/mta-sts.txt"; count],
+                "{name}: policy requests"
+            );
         }
     }
 }
 
 #[tokio::test]
-async fn tls_rpt_aggregates_dane_failures_like_recorded_go() {
+async fn tls_rpt_aggregates_dane_failures() {
     support::replay_with(
-        include_str!("../oracle/transport-report-go.json"),
+        include_str!("../oracle/transport-report-requests.json"),
         "tls-rpt-dane-failure-aggregates",
         None,
         &|worker, case| {
@@ -291,7 +249,7 @@ async fn tls_rpt_aggregates_dane_failures_like_recorded_go() {
                     FailedLookup,
                 ))
                 .with_reporting(
-                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("DB_WORKER_DSN").unwrap(), 8)
                         .unwrap(),
                     std::sync::Arc::new(auth_dns::FixtureDns(case["dns"].clone())),
                 ),
@@ -302,13 +260,12 @@ async fn tls_rpt_aggregates_dane_failures_like_recorded_go() {
 }
 
 #[tokio::test]
-async fn tls_rpt_outcomes_and_uri_discovery_match_recorded_go() {
-    let corpus = include_str!("../oracle/transport-report-matrix-go.json");
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-    for recorded in cases.as_array().unwrap() {
+async fn tls_rpt_outcomes_and_uri_discovery() {
+    let corpus = include_str!("../oracle/transport-report-matrix-requests.json");
+    for case in support::cases(corpus, 13) {
         support::replay_with(
             corpus,
-            recorded["case"]["name"].as_str().unwrap(),
+            case["name"].as_str().unwrap(),
             None,
             &|worker, case| {
                 let lookup: std::sync::Arc<dyn setjoin_smtp::outbound::transport::TlsaLookup> =
@@ -321,7 +278,7 @@ async fn tls_rpt_outcomes_and_uri_discovery_match_recorded_go() {
                         std::sync::Arc::new(FailedLookup)
                     };
                 let db =
-                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("DB_WORKER_DSN").unwrap(), 8)
                         .unwrap();
                 let dns = std::sync::Arc::new(auth_dns::FixtureDns(case["dns"].clone()));
                 let mut security =
@@ -343,9 +300,9 @@ async fn tls_rpt_outcomes_and_uri_discovery_match_recorded_go() {
 }
 
 #[tokio::test]
-async fn live_dane_enable_rechecks_the_idle_pool_before_the_next_tick_like_go() {
+async fn live_dane_enable_rechecks_the_idle_pool_before_the_next_tick() {
     support::replay_with(
-        include_str!("../oracle/transport-live-go.json"),
+        include_str!("../oracle/transport-live-requests.json"),
         "dane-live-enable-closes-idle-plaintext",
         None,
         &|worker, _| {
@@ -355,7 +312,7 @@ async fn live_dane_enable_rechecks_the_idle_pool_before_the_next_tick_like_go() 
                 ))
                 .with_dane(false)
                 .with_live_features(
-                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("DB_WORKER_DSN").unwrap(), 8)
                         .unwrap(),
                 ),
             ))
@@ -365,13 +322,12 @@ async fn live_dane_enable_rechecks_the_idle_pool_before_the_next_tick_like_go() 
 }
 
 #[tokio::test]
-async fn cached_mta_sts_json_aliases_nulls_and_type_errors_match_recorded_go() {
-    let corpus = include_str!("../oracle/transport-mta-cache-edge-go.json");
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-    for recorded in cases.as_array().unwrap() {
+async fn cached_mta_sts_uses_exact_properties_and_typed_values() {
+    let corpus = include_str!("../oracle/transport-mta-cache-edge-requests.json");
+    for case in support::cases(corpus, 4) {
         support::replay_with(
             corpus,
-            recorded["case"]["name"].as_str().unwrap(),
+            case["name"].as_str().unwrap(),
             None,
             &|worker, _| {
                 worker.with_transport_security(std::sync::Arc::new(
@@ -380,8 +336,11 @@ async fn cached_mta_sts_json_aliases_nulls_and_type_errors_match_recorded_go() {
                     ))
                     .with_dane(false)
                     .with_mta_sts(
-                        setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
-                            .unwrap(),
+                        setjoin_pg::WorkerPool::from_dsn(
+                            &std::env::var("DB_WORKER_DSN").unwrap(),
+                            8,
+                        )
+                        .unwrap(),
                     ),
                 ))
             },
@@ -538,13 +497,13 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
         TransportSecurity::new(Arc::new(FailedLookup))
             .with_dane(false)
             .with_policy_fetch(
-                WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+                WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
                 dns.clone(),
                 fetch.clone(),
             ),
     );
     let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),
@@ -738,13 +697,13 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
         TransportSecurity::new(Arc::new(FailedLookup))
             .with_dane(false)
             .with_policy_fetch(
-                WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+                WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
                 dns.clone(),
                 fetch.clone(),
             ),
     );
     let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(NeverConnectNet),
         "fixture.local".into(),
@@ -957,10 +916,10 @@ async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
     let security = Arc::new(
         TransportSecurity::new(Arc::new(FailedLookup))
             .with_dane(false)
-            .with_reporting(WorkerPool::from_dsn(&db.dsn, 8).unwrap(), dns),
+            .with_reporting(WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(), dns),
     );
     let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),

@@ -1,5 +1,4 @@
-//! APPEND and IDLE (#345): a port of frozen Go's `handleAppend` and the simple
-//! idle loop. See DOX.md for the mirrored quirks and the one IDLE gap.
+//! APPEND and IDLE over the selected IMAP session (#345).
 use crate::{
     conn::LineError,
     session::{canonical_mailbox, Session},
@@ -30,15 +29,6 @@ impl From<StatementFailure> for Abort {
     fn from(_: StatementFailure) -> Self {
         Abort::Failed
     }
-}
-
-/// `strconv.Atoi` (base 10): optional sign, digits only, no spaces, no overflow.
-fn go_atoi(text: &str) -> Option<i64> {
-    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<i64>().ok()
 }
 
 struct Dest {
@@ -91,8 +81,7 @@ impl Session {
             .and_then(|rows| rows.first().and_then(dest_row))
     }
 
-    /// Returns false when the connection must end: Go panics on two malformed
-    /// argument shapes and its recover closes the socket without a reply.
+    /// Returns false when the connection must end before the literal is read.
     pub(crate) async fn append(&mut self, tag: &str, args: &str) -> bool {
         if !self.authed {
             self.reply(tag, "NO Authentication required");
@@ -111,7 +100,7 @@ impl Session {
             Some(i) => &args[i + 1..args.len() - 1],
             None => &args[..args.len() - 1],
         };
-        let size = match go_atoi(size_text) {
+        let size = match size_text.parse::<i64>().ok() {
             Some(n) if n > 0 && n <= MAX_LITERAL => n,
             _ => {
                 self.reply(tag, "BAD Invalid literal size");
@@ -170,9 +159,12 @@ impl Session {
             .append_in_tx(&dest, size, [seen, flagged, answered, draft], args, body)
             .await;
         match uid {
-            Ok(uid) => {
-                // Go sends this through reply(line, ""): trailing space.
-                self.out.extend_from_slice(b"* 0 EXISTS \r\n");
+            Ok((uid, count)) => {
+                // EXISTS describes only the selected mailbox. The committed
+                // destination count includes the newly allocated membership.
+                if self.tag_id == dest.tag_id && self.mailbox_id == dest.mailbox {
+                    self.reply("*", &format!("{count} EXISTS"));
+                }
                 self.reply(
                     tag,
                     &format!("OK [APPENDUID {} {uid}] APPEND completed", dest.validity),
@@ -191,7 +183,7 @@ impl Session {
         flags: [bool; 4],
         args: &str,
         body: Option<String>,
-    ) -> Result<i64, Abort> {
+    ) -> Result<(i64, i64), Abort> {
         let tx_factory = self.tx_factory().ok_or(Abort::Failed)?;
         let (mutate_cap, envelope) = self
             .mutate_cap_for(dest.mailbox, args.as_bytes())
@@ -202,7 +194,7 @@ impl Session {
                 &mutate_cap,
                 &envelope,
                 Instant::now() + APPEND_DEADLINE,
-                async |tx: &mut MailboxTx<ReadWrite>| -> Result<i64, Abort> {
+                async |tx: &mut MailboxTx<ReadWrite>| -> Result<(i64, i64), Abort> {
                     // Canonical lock order: mailboxes FOR UPDATE before check_quota()/tags/messages/quota updates.
                     tx.execute(
                         "SELECT 1 FROM mailboxes WHERE id = $1 FOR UPDATE",
@@ -274,23 +266,24 @@ impl Session {
                         ],
                     )
                     .await?;
-                    let uid = if dest.membership {
-                        tx.query(
-                            "SELECT imap_uid FROM message_tags \
-                             WHERE message_id = $1 AND received_at = $2::text::timestamptz AND tag_id = $3",
-                            &[
-                                (&msg_id, Type::INT8),
-                                (&recv, Type::TEXT),
-                                (&dest.tag_id, Type::INT8),
-                            ],
-                        )
-                        .await?
-                        .first()
-                        .and_then(|r| r.try_get::<_, Option<i64>>(0).ok().flatten())
-                        .ok_or(Abort::Failed)?
-                    } else {
-                        next
-                    };
+                    let membership = tx.query(
+                        "SELECT mt.imap_uid, t.total_count::bigint FROM message_tags mt \
+                         JOIN tags t ON t.id = mt.tag_id \
+                         WHERE mt.message_id = $1 AND mt.received_at = $2::text::timestamptz \
+                           AND mt.tag_id = $3 AND t.mailbox_id = $4",
+                        &[
+                            (&msg_id, Type::INT8),
+                            (&recv, Type::TEXT),
+                            (&dest.tag_id, Type::INT8),
+                            (&dest.mailbox, Type::INT8),
+                        ],
+                    )
+                    .await?;
+                    let membership=membership.first().ok_or(Abort::Failed)?;
+                    let uid=if dest.membership {
+                        membership.try_get::<_,i64>(0).map_err(|_|Abort::Failed)?
+                    } else {next};
+                    let count=membership.try_get::<_,i64>(1).map_err(|_|Abort::Failed)?;
                     tx.execute(
                         "UPDATE mailboxes SET used_bytes = used_bytes + $1 WHERE id = $2",
                         &[(&size, Type::INT8), (&dest.mailbox, Type::INT8)],
@@ -305,7 +298,7 @@ impl Session {
                         ],
                     )
                     .await?;
-                    Ok(uid)
+                    Ok((uid,count))
                 },
             )
             .await;
@@ -318,7 +311,7 @@ impl Session {
         }
     }
 
-    /// IDLE (`idleSimple`): the continuation carries the tag, then lines are read
+    /// IDLE (`idleSimple`): send an untagged continuation, then lines are read
     /// with no deadline until a trimmed `DONE`. A read error just leaves IDLE and
     /// the command loop meets the same error. Returns false when the session ends.
     pub(crate) async fn idle(&mut self, tag: &str) -> bool {
@@ -326,7 +319,7 @@ impl Session {
             self.reply(tag, "NO [AUTHENTICATIONREQUIRED] Authenticate before IDLE");
             return true;
         }
-        self.reply(tag, "+ idling");
+        self.reply("+", "idling");
         if !self.flush().await {
             return false;
         }
@@ -338,20 +331,20 @@ impl Session {
             };
             match line {
                 Ok(line) => {
-                    if String::from_utf8_lossy(&line).trim() == "DONE" {
+                    if line.trim_ascii() == b"DONE" {
                         self.reply(tag, "OK IDLE completed");
                         return true;
                     }
                 }
-                // Owner-approved security fix 2026-11-05 (#449): a client that disconnects during
-                // IDLE ends the session and frees its connection slots (frozen Go swallowed the
-                // error in a 100 ms loop and leaked the slot).
-                Err(LineError::Closed)
-                    if setjoin_contracts::mutants::on("imap-idle-spins-on-close") =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // A disconnected client must release the session slot.
+                Err(LineError::Closed) => return false,
+                Err(LineError::TooLong) => {
+                    // read_line consumed the first 64 KiB only. Complete the
+                    // failed command and discard its tail before accepting
+                    // another tag. Close on a second overflow or read failure.
+                    self.reply(tag, "BAD IDLE line too long");
+                    return self.continuation().await.is_ok();
                 }
-                Err(LineError::TooLong | LineError::Closed) => return true,
             }
         }
     }

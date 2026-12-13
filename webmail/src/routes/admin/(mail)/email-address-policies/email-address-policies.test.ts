@@ -114,6 +114,23 @@ describe('email address policy workflows', () => {
 		})));
 	});
 
+	it('offers the mailbox types supported by match count, including room and equipment', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'New Policy' }));
+		const editor = within(screen.getByRole('dialog', { name: 'New Policy' }));
+		await fireEvent.click(editor.getByLabelText('room'));
+		await fireEvent.click(editor.getByLabelText('equipment'));
+		expect(editor.queryByLabelText('resource')).not.toBeInTheDocument();
+		await waitFor(() => expect(api.match).toHaveBeenLastCalledWith(expect.objectContaining({
+			condMailboxType: ['room', 'equipment'],
+		})));
+		await fireEvent.input(editor.getByLabelText('Name'), { target: { value: 'Meeting spaces' } });
+		await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.create).toHaveBeenCalledWith(expect.objectContaining({
+			condMailboxType: ['room', 'equipment'],
+		})));
+	});
+
 	it('edits, previews, confirms overwrite, and applies a saved policy', async () => {
 		await renderPage();
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
@@ -147,6 +164,21 @@ describe('email address policy workflows', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent('policy list unavailable');
 		await fireEvent.click(screen.getAllByRole('button', { name: 'New Policy' })[0]);
 		expect(screen.getByRole('dialog')).toHaveTextContent("Couldn't load domains");
+	});
+
+	it('uses the saved domain ids for match count and save across a failed domain load and retry', async () => {
+		api.domains.mockRejectedValueOnce(new Error('domains unavailable'));
+		await renderPage();
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		const editor = within(screen.getByRole('dialog', { name: 'Edit Policy' }));
+		expect(await editor.findByText('Matches 2 recipients')).toBeInTheDocument();
+		expect(api.match).toHaveBeenLastCalledWith(expect.objectContaining({ condDomainIds: [3] }));
+		await fireEvent.click(editor.getByRole('button', { name: 'Retry' }));
+		expect(await editor.findByLabelText('example.test')).toBeChecked();
+		await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.update).toHaveBeenCalledWith(11, expect.objectContaining({
+			condDomainIds: [3],
+		})));
 	});
 
 	it('preserves saved domain ids and surfaces reorder, delete, and update failures', async () => {

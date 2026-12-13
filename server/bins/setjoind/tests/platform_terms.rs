@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `terms`: the admin terms-of-use editor, replayed
-//! without a Go upstream.
+//! Live platform terms contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -24,7 +23,6 @@ case!(list_limit_negative, "terms-list", "limit-negative");
 case!(list_limit_padded, "terms-list", "limit-padded");
 case!(list_ignored_query, "terms-list", "ignored-query");
 case!(list_escaping, "terms-list", "escaping");
-case!(list_status_mutant, "terms-list", "success-status-mutant");
 
 case!(create_success, "terms-create", "success");
 case!(create_repeat, "terms-create", "repeat");
@@ -44,7 +42,11 @@ case!(create_version_zero, "terms-create", "version-zero");
 case!(create_version_missing, "terms-create", "version-missing");
 case!(create_version_negative, "terms-create", "version-negative");
 case!(create_version_float, "terms-create", "version-float");
-case!(create_version_whole_float, "terms-create", "version-whole-float");
+case!(
+    create_version_whole_float,
+    "terms-create",
+    "version-whole-float"
+);
 case!(create_version_exponent, "terms-create", "version-exponent");
 case!(create_version_string, "terms-create", "version-string");
 case!(create_version_null, "terms-create", "version-null");
@@ -62,9 +64,12 @@ case!(create_escaped, "terms-create", "escaped");
 case!(create_trailing_data, "terms-create", "trailing-data");
 case!(create_trailing_junk, "terms-create", "trailing-junk");
 case!(create_duplicate, "terms-create", "duplicate");
-case!(create_same_name_other_lang, "terms-create", "same-name-other-lang");
+case!(
+    create_same_name_other_lang,
+    "terms-create",
+    "same-name-other-lang"
+);
 case!(create_oversize, "terms-create", "oversize");
-case!(create_status_mutant, "terms-create", "success-status-mutant");
 
 case!(update_success, "terms-update", "success");
 case!(update_repeat, "terms-update", "repeat");
@@ -80,7 +85,11 @@ case!(update_float_id, "terms-update", "float-id");
 case!(update_huge_id, "terms-update", "huge-id");
 case!(update_bad_id_bad_json, "terms-update", "bad-id-bad-json");
 case!(update_missing_bad_body, "terms-update", "missing-bad-body");
-case!(update_missing_version_overflow, "terms-update", "missing-version-overflow");
+case!(
+    update_missing_version_overflow,
+    "terms-update",
+    "missing-version-overflow"
+);
 case!(update_bad_json, "terms-update", "bad-json");
 case!(update_null_body, "terms-update", "null-body");
 case!(update_array_body, "terms-update", "array-body");
@@ -96,7 +105,6 @@ case!(update_null_field_keeps, "terms-update", "null-field-keeps");
 case!(update_duplicate, "terms-update", "duplicate");
 case!(update_same_values, "terms-update", "same-values");
 case!(update_others_untouched, "terms-update", "others-untouched");
-case!(update_status_mutant, "terms-update", "success-status-mutant");
 
 case!(delete_success, "terms-delete", "success");
 case!(delete_repeat, "terms-delete", "repeat");
@@ -111,4 +119,3 @@ case!(delete_bad_id, "terms-delete", "bad-id");
 case!(delete_float_id, "terms-delete", "float-id");
 case!(delete_huge_id, "terms-delete", "huge-id");
 case!(delete_others_untouched, "terms-delete", "others-untouched");
-case!(delete_status_mutant, "terms-delete", "success-status-mutant");

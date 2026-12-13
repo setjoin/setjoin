@@ -1,10 +1,30 @@
 //! JMAP HTTP peripherals (#316), sharing the verified request admission chain.
-use super::{reply, JmapCommands};
+use super::{
+    reply,
+    submission::CAPABILITY as SUBMISSION,
+    ws_request::{CORE, MAIL},
+    JmapCommands,
+};
 use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
 use hyper::{Method, Request, Response};
 use serde_json::{json, Value};
 use setjoin_contracts::ids::ActorId;
+
+const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
+const TASKS: &str = "urn:ietf:params:jmap:tasks";
+const REMINDERS: &str = "urn:setjoin:params:jmap:reminders";
+const BLOB: &str = "urn:ietf:params:jmap:blob";
+const VENDOR: &str = "urn:setjoin:params:jmap:mail";
+
+/// RFC 8620 §3.3 permits any advertised capability, including unused ones.
+pub(super) fn supports(capability: &str) -> bool {
+    matches!(
+        capability,
+        CORE | MAIL | CALENDARS | CONTACTS | TASKS | SUBMISSION | REMINDERS | BLOB | VENDOR
+    )
+}
 
 pub fn matches(method: &Method, path: &str) -> bool {
     (*method == Method::POST
@@ -123,7 +143,6 @@ impl JmapCommands {
         let enabled = |key: &str| s.flags.get(key).copied().unwrap_or(false);
         let tasks = json!({"sharedLists":true});
         let submission = json!({"maxDelayedSend":31536000,"submissionExtensions":{}});
-        let vendor = "urn:setjoin:params:jmap:mail";
         let mailbox = actor.mailbox_id().to_string();
         let base = format!("https://{}", services.hostname);
         let platform = req
@@ -209,9 +228,7 @@ impl JmapCommands {
                 .await
                 .unwrap_or_else(|_| {
                     // Owner-approved security fix 2026-11-05 (#484): fail closed.
-                    if setjoin_contracts::mutants::on("authority-lookup-keeps-signed-grants") {
-                        actor.signed_permissions().to_vec()
-                    } else {
+                    {
                         Vec::new()
                     }
                 })
@@ -219,14 +236,20 @@ impl JmapCommands {
             actor.signed_permissions().to_vec()
         };
         let mut capabilities = json!({
-            "urn:ietf:params:jmap:core":{"maxSizeUpload":services.max_upload,"maxConcurrentUpload":4,"maxSizeRequest":10000000,"maxConcurrentRequests":4,"maxCallsInRequest":32,"maxObjectsInGet":256,"maxObjectsInSet":128,"collationAlgorithms":["i;unicode-casemap"]},
-            "urn:ietf:params:jmap:mail":{},"urn:ietf:params:jmap:calendars":{},"urn:ietf:params:jmap:contacts":{},
-            "urn:ietf:params:jmap:tasks":tasks,"urn:ietf:params:jmap:submission":submission,
-            "urn:setjoin:params:jmap:reminders":{},"urn:ietf:params:jmap:blob":{"maxSizeBlobSet":services.max_upload,"supportedTypeNames":["application/octet-stream"]},
-            (vendor):{"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,"emailSubmissionGetAndQuery":true,"effectiveAccess":true,"newsletterBundles":true,"admin":{"consoles":consoles(&permissions),"permissions":permissions}},
+            (CORE):{
+                "maxSizeUpload":services.max_upload,"maxConcurrentUpload":4,
+                "maxSizeRequest":super::JMAP_BODY_CAP,"maxConcurrentRequests":4,
+                "maxCallsInRequest":super::MAX_CALLS_IN_REQUEST,
+                "maxSizeMethodArguments":super::MAX_SIZE_METHOD_ARGUMENTS,
+                "maxObjectsInGet":256,"maxObjectsInSet":128,"collationAlgorithms":["i;unicode-casemap"]
+            },
+            (MAIL):{},(CALENDARS):{},(CONTACTS):{},
+            (TASKS):tasks,(SUBMISSION):submission,
+            (REMINDERS):{},(BLOB):{"maxSizeBlobSet":services.max_upload,"supportedTypeNames":["application/octet-stream"]},
+            (VENDOR):{"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,"emailSubmissionGetAndQuery":true,"effectiveAccess":true,"newsletterBundles":true,"admin":{"consoles":consoles(&permissions),"permissions":permissions}},
         });
-        capabilities[vendor]["appsStrictEntitlements"] = json!(true);
-        let account_caps = json!({"urn:ietf:params:jmap:mail":{},"urn:ietf:params:jmap:calendars":{},"urn:ietf:params:jmap:contacts":{},"urn:ietf:params:jmap:tasks":tasks,"urn:ietf:params:jmap:submission":submission,"urn:ietf:params:jmap:blob":{},(vendor):{}});
+        capabilities[VENDOR]["appsStrictEntitlements"] = json!(true);
+        let account_caps = json!({(MAIL):{},(CALENDARS):{},(CONTACTS):{},(TASKS):tasks,(SUBMISSION):submission,(BLOB):{},(VENDOR):{}});
         let mut body = json!({
             "capabilities":capabilities,"accounts":{(mailbox.clone()):{"name":actor.email(),"isPersonal":true,"isReadOnly":false,"accountCapabilities":account_caps}},
             "primaryAccounts":{"urn:ietf:params:jmap:mail":mailbox,"urn:ietf:params:jmap:calendars":mailbox,"urn:ietf:params:jmap:contacts":mailbox,"urn:ietf:params:jmap:tasks":mailbox},
@@ -235,26 +258,29 @@ impl JmapCommands {
             "state":authorized.session_state().encode(),"purgeConfig":{"deletedPurgeDays":s.deleted_days,"spamPurgeDays":s.spam_days},
             "branding":{"name":s.brand_name,"logoUrl":s.brand_logo},"effectiveCapabilities":effective,
         });
-        if let Ok(delegated) = crate::session::delegated(tx, &read_cap).await {
-            for d in delegated {
-                let has = |grant: &str| d.grants.iter().any(|g| g == grant);
-                let mut caps = json!({"urn:ietf:params:jmap:mail":{},(vendor):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
-                if has("send_as") || has("send_on_behalf") || has("full_access") {
-                    caps["urn:ietf:params:jmap:submission"] = submission.clone();
-                }
-                body["accounts"][d.id.to_string()] = json!({"name":d.email,"isPersonal":false,"isReadOnly":!has("full_access"),"accountCapabilities":caps});
+        let Ok(delegated) = crate::session::delegated(tx, &read_cap).await else {
+            return problem(500, "serverFail", "internal error", ctx, &id);
+        };
+        for d in delegated {
+            let has = |grant: &str| d.grants.iter().any(|g| g == grant);
+            let mut caps =
+                json!({(MAIL):{},(VENDOR):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
+            if has("send_as") || has("send_on_behalf") || has("full_access") {
+                caps["urn:ietf:params:jmap:submission"] = submission.clone();
             }
+            body["accounts"][d.id.to_string()] = json!({"name":d.email,"isPersonal":false,"isReadOnly":!has("full_access"),"accountCapabilities":caps});
         }
         if enabled("dengbao.sod_mode") {
-            if let Ok(class) = crate::session::sod_class(tx, &user).await {
-                body["dengbao"] = json!({"sodMode":true,"sodClass":class});
-            }
+            let Ok(class) = crate::session::sod_class(tx, &user).await else {
+                return problem(500, "serverFail", "internal error", ctx, &id);
+            };
+            body["dengbao"] = json!({"sodMode":true,"sodClass":class});
         }
         if !s.help_email.is_empty() {
             body["helpEmail"] = json!(s.help_email);
         }
         let serialized = body.to_string();
-        let body = reply::go_compact(&serialized).unwrap_or(serialized) + "\n";
+        let body = reply::compact_json(&serialized).unwrap_or(serialized) + "\n";
         let mut response = reply::response(body, ctx.identity.proto, id);
         response.headers_mut().insert(
             hyper::header::HeaderName::from_static("x-setjoin-sync-wakeup"),

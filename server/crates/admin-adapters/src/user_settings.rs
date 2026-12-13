@@ -1,14 +1,12 @@
-//! F19 User mail settings and profile HTTP adapter. The four-slice map and each slice's
-//! contract live in the `setjoin-user-settings` DOX. Every route here is gated by Go's
-//! `requireAuth` only: the verified token's user is the one principal, and path ids, query
-//! strings and bodies name targets but never grant authority. A missing or failed token
-//! check forwards the untouched request to Go, as every family adapter does, so Go keeps
-//! answering 401 and any state it alone can judge.
-use crate::mailboxes::{bare, unknown_outcome};
+//! HTTP adapter for mail preferences, account settings and profile (F19).
+//! Member admission supplies the principal for every user-scoped operation.
+//! Path, query and body values can only specify targets.
+use crate::mailboxes::unknown_outcome;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
+use serde::de::Visitor;
 use setjoin_authz::token::KeySource;
+use setjoin_http_wire::input::{read_json_body, read_json_object};
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_user_settings::{prefs, profile, security, settings as db, sync};
 use std::fmt;
@@ -163,91 +161,30 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
         .map(|(_, _, action)| *action)
 }
 
-/// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
+/// Decode one segment of the full request path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
-// ---- Go's `json.NewDecoder(r.Body).Decode(&v)` ----
-
-/// A decoded struct: `null` leaves the zero value, keys match case-insensitively, a `null`
-/// field keeps its zero value and unknown keys are skipped.
-macro_rules! fields {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        #[allow(dead_code)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ImapBody {
+    expose_all: Option<bool>,
+    show_subscribed_only: Option<bool>,
+    exposed_tag_ids: Option<Vec<i64>>,
+    folder_separator: Option<String>,
 }
-
-/// `[]int64`: a `null` element is 0 (Go's zero value).
-struct Ids(Vec<i64>);
-impl<'de> serde::Deserialize<'de> for Ids {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let list = <Vec<Option<i64>>>::deserialize(decoder)?;
-        Ok(Ids(list
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect()))
-    }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DelayBody {
+    undo_send_delay: i64,
 }
-/// `[]string`: a `null` element is "".
-struct Texts(Vec<String>);
-impl<'de> serde::Deserialize<'de> for Texts {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let list = <Vec<Option<String>>>::deserialize(decoder)?;
-        Ok(Texts(
-            list.into_iter().map(Option::unwrap_or_default).collect(),
-        ))
-    }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct NewsletterBody {
+    bundle_newsletters: Option<bool>,
+    opted_out_lists: Option<Vec<String>>,
 }
-
-fields!(ImapBody {
-    expose_all: Option<bool> = "exposeall",
-    show_subscribed_only: Option<bool> = "showsubscribedonly",
-    exposed_tag_ids: Option<Ids> = "exposedtagids",
-    folder_separator: Option<String> = "folderseparator",
-});
-fields!(DelayBody {
-    delay: i64 = "undosenddelay",
-});
-fields!(NewsletterBody {
-    bundle: Option<bool> = "bundlenewsletters",
-    lists: Option<Texts> = "optedoutlists",
-});
 /// `is_default`: accepts both JSON booleans (`true`/`false`) and legacy JSON strings
 /// (`"true"`/`"false"`) (Issue #232).
 #[derive(Default)]
@@ -264,155 +201,108 @@ impl<'de> serde::Deserialize<'de> for BoolOrString {
                 Ok(BoolOrString(v))
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<BoolOrString, E> {
-                Ok(BoolOrString(v == "true"))
+                match v {
+                    "true" => Ok(BoolOrString(true)),
+                    "false" => Ok(BoolOrString(false)),
+                    _ => Err(E::custom("expected true or false")),
+                }
             }
         }
         decoder.deserialize_any(V)
     }
 }
 
-fields!(SignatureBody {
-    alias: String = "alias_email",
-    html: String = "signature_html",
-    text: String = "signature_text",
-    is_default: BoolOrString = "is_default",
-    default_for: String = "default_for",
-});
-
-fields!(ProfileBody {
-    display_name: String = "display_name",
-});
-fields!(PrefsBody {
-    push_enabled: bool = "push_enabled",
-    push_sound: String = "push_sound",
-    stop_push: bool = "stop_push_when_desktop_online",
-    dnd_start: Option<String> = "dnd_start",
-    dnd_end: Option<String> = "dnd_end",
-    dnd_days: i64 = "dnd_days",
-    mail: String = "mail_notifications",
-    calendar: bool = "calendar_reminders",
-    task: bool = "task_reminders",
-    policy: String = "read_receipt_policy",
-    chat: String = "chat_notifications",
-});
-fields!(NotificationBody {
-    fingerprint: Option<String> = "device_fingerprint",
-    prefs: PrefsBody = "preferences",
-});
-fields!(VipBody {
-    email: String = "email",
-    vip: bool = "vip",
-});
-fields!(VacationBody {
-    enabled: bool = "enabled",
-    subject: String = "subject",
-    body_internal: String = "body_internal",
-    body_internal_html: String = "body_internal_html",
-    body_external: String = "body_external",
-    body_external_html: String = "body_external_html",
-    start_date: Option<String> = "start_date",
-    end_date: Option<String> = "end_date",
-    external_audience: String = "external_audience",
-});
-fields!(DelegationBody {
-    enabled: bool = "enabled",
-    delegate: i64 = "delegate_user_id",
-    name: String = "delegate_name",
-    email: String = "delegate_email",
-    starts_at: Option<String> = "starts_at",
-    ends_at: Option<String> = "ends_at",
-});
-
-/// The first JSON value of the body, bounded by `cap` bytes (Go's `MaxBytesReader` or, when
-/// Go reads without one, a generous bound); whatever follows the value is ignored. `None` is
-/// Go's decode error.
-async fn first_value(r: &mut Request<Body>, cap: usize) -> Option<Vec<u8>> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while bytes.len() <= cap {
-        match r.body_mut().frame().await {
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    bytes.extend_from_slice(&data);
-                }
-            }
-            Some(Err(_)) => return None,
-            None => break,
-        }
-    }
-    bytes.truncate(cap);
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let mut stream =
-        serde_json::Deserializer::from_slice(&fixed).into_iter::<serde::de::IgnoredAny>();
-    match stream.next() {
-        Some(Ok(_)) => {
-            let end = stream.byte_offset();
-            let start = fixed
-                .iter()
-                .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-                .unwrap_or(0);
-            Some(fixed[start..end].to_vec())
-        }
-        _ => None,
-    }
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SignatureBody {
+    alias_email: String,
+    signature_html: String,
+    signature_text: String,
+    is_default: BoolOrString,
+    default_for: String,
 }
 
-async fn decode_body<T: serde::de::DeserializeOwned>(
-    r: &mut Request<Body>,
-    cap: usize,
-) -> Option<T> {
-    serde_json::from_slice(&first_value(r, cap).await?).ok()
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileBody {
+    display_name: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrefsBody {
+    push_enabled: bool,
+    push_sound: String,
+    #[serde(default)]
+    stop_push_when_desktop_online: bool,
+    dnd_start: Option<String>,
+    dnd_end: Option<String>,
+    dnd_days: i64,
+    mail_notifications: String,
+    calendar_reminders: bool,
+    task_reminders: bool,
+    #[serde(default)]
+    read_receipt_policy: String,
+    #[serde(default)]
+    chat_notifications: String,
 }
 
-/// Go's `decodeSyncPreferences`: a 4 KiB body of exactly one object whose keys are all known
-/// (case-insensitively), then the value checks. `None` is any decode or validation error.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationBody {
+    device_fingerprint: Option<String>,
+    preferences: setjoin_http_wire::input::Object<PrefsBody>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VipBody {
+    email: String,
+    #[serde(default)]
+    vip: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct VacationBody {
+    enabled: Option<bool>,
+    subject: String,
+    body_internal: String,
+    body_internal_html: String,
+    body_external: String,
+    body_external_html: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    external_audience: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegationBody {
+    enabled: bool,
+    delegate_user_id: i64,
+    // The settings form echoes display metadata. Only the ID selects the delegate.
+    #[serde(default, rename = "delegate_name")]
+    _name: String,
+    #[serde(default, rename = "delegate_email")]
+    _email: String,
+    starts_at: Option<String>,
+    ends_at: Option<String>,
+}
+
+/// Sync preferences require one bounded object with documented fields.
 async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        if let Ok(data) = frame.ok()?.into_data() {
-            bytes.extend_from_slice(&data);
-        }
-        if bytes.len() > 4 << 10 {
-            return None;
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let mut stream = serde_json::Deserializer::from_slice(&fixed).into_iter::<serde_json::Value>();
-    let value = stream.next()?.ok()?;
-    if stream.next().is_some() {
-        return None;
-    }
+    let map = read_json_object::<serde_json::Map<String, serde_json::Value>>(r, 4096)
+        .await
+        .ok()?;
     let mut out = sync::SyncPut::default();
-    match value {
-        serde_json::Value::Null => {}
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                if value.is_null() {
-                    // Known or not: unknown keys fail below, null leaves the zero value.
-                    if !matches!(
-                        crate::guests_input::fold(&key).as_str(),
-                        "optin"
-                            | "windowdays"
-                            | "backgroundsyncenabled"
-                            | "automaticnetwork"
-                            | "attachmentprefetch"
-                    ) {
-                        return None;
-                    }
-                    continue;
-                }
-                match crate::guests_input::fold(&key).as_str() {
-                    "optin" => out.opt_in = Some(value.as_bool()?),
-                    "windowdays" => out.window_days = Some(value.as_i64()?),
-                    "backgroundsyncenabled" => out.background = Some(value.as_bool()?),
-                    "automaticnetwork" => out.network = Some(value.as_str()?.to_owned()),
-                    "attachmentprefetch" => out.prefetch = Some(value.as_str()?.to_owned()),
-                    _ => return None,
-                }
-            }
+    for (key, value) in map {
+        match key.as_str() {
+            "optIn" => out.opt_in = Some(value.as_bool()?),
+            "windowDays" => out.window_days = Some(value.as_i64()?),
+            "backgroundSyncEnabled" => out.background = Some(value.as_bool()?),
+            "automaticNetwork" => out.network = Some(value.as_str()?.to_owned()),
+            "attachmentPrefetch" => out.prefetch = Some(value.as_str()?.to_owned()),
+            _ => return None,
         }
-        _ => return None,
     }
     if out.opt_in.is_some() && out.window_days.is_some() {
         // The original full form defaults an omitted boolean to false.
@@ -421,7 +311,21 @@ async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
     out.valid().then_some(out)
 }
 
-/// Go's `WriteJSON(map[string]string{"status": ...})`.
+/// The directory join uses the read-only worker contract. The verified
+/// delegator is its only parameter and the transaction must close cleanly.
+async fn delegation_get(
+    worker: &WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+) -> Result<String, setjoin_pg::StatementFailure> {
+    let uid = user.user().get();
+    let mut tx = worker.begin_repeatable_read_only().await?;
+    let rows = tx
+        .query_contract(&setjoin_user_settings::sql::DELEGATION_GET, &[&uid])
+        .await;
+    tx.rollback().await?;
+    prefs::parse_delegation_get(&rows?)
+}
+
 fn status_body(status: &str) -> String {
     setjoin_user_settings::done(format!(
         "{{\"status\":{}}}",
@@ -429,9 +333,8 @@ fn status_body(status: &str) -> String {
     ))
 }
 
-/// Go reads these bodies without a cap; the front door bounds them at 16 MiB like its peers.
-const UNCAPPED: usize = 16 << 20;
-/// `maxSignatureBodyBytes`.
+/// Request size is bounded by the front door.
+const SETTINGS_BODY: usize = 16 << 20;
 const SIGNATURE_BODY: usize = 128 << 10;
 
 impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
@@ -466,21 +369,22 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
-            let json = |body: String, status: u16| {
-                let mut response = crate::jmap::reply::response(body, c.identity.proto, id.clone());
-                *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-                response
+            let json =
+                |body: String| crate::jmap::reply::response(body, c.identity.proto, id.clone());
+            let loaded = |result: Result<String, setjoin_pg::StatementFailure>| match result {
+                Ok(body) => json(body),
+                Err(_) => c.problem(500, "database error", &id),
             };
-            // `WriteHeader(200)` then `Encode`: no Content-Type is set, so Go sniffs text.
+            // The four settings acknowledgements use a text/plain media type.
             let raw_ok = || {
-                let mut response = json(db::ok_body(), 200);
+                let mut response = json(db::ok_body());
                 response.headers_mut().insert(
                     "content-type",
                     hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -489,114 +393,115 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
             };
             let failed = |e: CommandOutcome<(), setjoin_pg::StatementFailure>| match e {
                 CommandOutcome::Committed(()) => raw_ok(),
-                CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                 CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
             };
             let path = r.uri().path().to_owned();
-            // Go's `{"status":"saved"}` after a reducer or upsert; `business` lists the
-            // reducer SQLSTATEs Go answers with a fixed 400 (every other failure is its 500).
+            // Known reducer validation failures carry a route-specific detail.
             let saved = |outcome: CommandOutcome<(), setjoin_pg::StatementFailure>,
                          business: Option<(&[&str], &str)>| match outcome {
-                CommandOutcome::Committed(()) => json(prefs::saved_body(), 200),
+                CommandOutcome::Committed(()) => json(prefs::saved_body()),
                 CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
                     if business.is_some_and(|(codes, _)| {
                         e.sqlstate.as_deref().is_some_and(|c| codes.contains(&c))
                     }) =>
                 {
-                    bare(400, business.map_or("", |b| b.1), &c, &id)
+                    c.problem(400, business.map_or("", |b| b.1), &id)
                 }
-                CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                 CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
             };
             match what {
-                Action::ImapGet => json(db::imap_get(&factory, &user).await, 200),
+                Action::ImapGet => loaded(db::imap_get(&factory, &user).await),
                 Action::ImapPut => {
-                    let Some(body) = decode_body::<ImapBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid json", &c, &id);
+                    let Ok(body) = read_json_object::<ImapBody>(&mut r, SETTINGS_BODY).await else {
+                        return c.problem(400, "invalid json", &id);
                     };
                     let body = db::ImapPut {
                         expose_all: body.expose_all,
                         show_subscribed_only: body.show_subscribed_only,
-                        exposed_tag_ids: body.exposed_tag_ids.map(|ids| ids.0),
+                        exposed_tag_ids: body.exposed_tag_ids,
                         folder_separator: body.folder_separator,
                     };
                     failed(db::imap_put(&factory, &user, &body, operation).await)
                 }
-                Action::ViewGet => json(db::view_get(&factory, &user).await, 200),
+                Action::ViewGet => loaded(db::view_get(&factory, &user).await),
                 Action::ViewPut => {
-                    let Some(raw) = first_value(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid json", &c, &id);
+                    let Ok(raw) =
+                        read_json_body::<Box<serde_json::value::RawValue>>(&mut r, SETTINGS_BODY)
+                            .await
+                    else {
+                        return c.problem(400, "invalid json", &id);
                     };
-                    // `map[string]interface{}`: an object or `null`, nothing else.
-                    let value = match serde_json::from_slice::<serde_json::Value>(&raw) {
+                    // The view document is an extensible object or a null reset.
+                    let value = match serde_json::from_str::<serde_json::Value>(raw.get()) {
                         Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Null)) => v,
-                        _ => return bare(400, "invalid json", &c, &id),
+                        _ => return c.problem(400, "invalid json", &id),
                     };
                     if let Some(window) = value.get("offlineWindow") {
                         if !window.as_str().is_some_and(db::valid_offline_window) {
-                            return bare(400, "invalid offlineWindow", &c, &id);
+                            return c.problem(400, "invalid offlineWindow", &id);
                         }
                     }
-                    let prefs = setjoin_user_settings::go_marshal(&value);
-                    failed(db::view_put(&factory, &user, &prefs, operation).await)
+                    // This document is open to extensions. Preserve their exact numeric
+                    // literals when passing the validated document to jsonb.
+                    failed(db::view_put(&factory, &user, raw.get(), operation).await)
                 }
-                Action::UndoGet => json(db::undo_get(&factory, &user).await, 200),
+                Action::UndoGet => loaded(db::undo_get(&factory, &user).await),
                 Action::UndoPut => {
-                    let Some(body) = decode_body::<DelayBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid json", &c, &id);
+                    let Ok(body) = read_json_object::<DelayBody>(&mut r, SETTINGS_BODY).await
+                    else {
+                        return c.problem(400, "invalid json", &id);
                     };
-                    let delay = db::clamp_delay(body.delay);
+                    let delay = db::clamp_delay(body.undo_send_delay);
                     match db::undo_put(&factory, &user, delay, operation).await {
-                        CommandOutcome::Committed(()) => json(db::undo_body(delay), 200),
-                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                        CommandOutcome::Committed(()) => json(db::undo_body(delay)),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }
                     }
                 }
-                Action::NewsletterGet => json(db::newsletter_get(&factory, &user).await, 200),
+                Action::NewsletterGet => loaded(db::newsletter_get(&factory, &user).await),
                 Action::NewsletterPut => {
-                    let Some(body) = decode_body::<NewsletterBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid json", &c, &id);
+                    let Ok(body) = read_json_object::<NewsletterBody>(&mut r, SETTINGS_BODY).await
+                    else {
+                        return c.problem(400, "invalid json", &id);
                     };
                     let mut patch = serde_json::Map::new();
-                    if let Some(bundle) = body.bundle {
+                    if let Some(bundle) = body.bundle_newsletters {
                         patch.insert("bundleNewsletters".into(), bundle.into());
                     }
-                    if let Some(lists) = body.lists {
-                        patch.insert("newsletterOptouts".into(), lists.0.into());
+                    if let Some(lists) = body.opted_out_lists {
+                        patch.insert("newsletterOptouts".into(), lists.into());
                     }
-                    let patch =
-                        setjoin_user_settings::go_marshal(&serde_json::Value::Object(patch));
+                    let patch = serde_json::Value::Object(patch).to_string();
                     failed(db::newsletter_put(&factory, &user, &patch, operation).await)
                 }
-                Action::SignatureList => match db::signature_list(&factory, &user).await {
-                    Ok(body) => json(body, 200),
-                    Err(_) => bare(500, "database error", &c, &id),
-                },
+                Action::SignatureList => loaded(db::signature_list(&factory, &user).await),
                 Action::SignaturePut => {
-                    let Some(body) = decode_body::<SignatureBody>(&mut r, SIGNATURE_BODY).await
+                    let Ok(body) = read_json_object::<SignatureBody>(&mut r, SIGNATURE_BODY).await
                     else {
-                        return bare(400, "invalid json", &c, &id);
+                        return c.problem(400, "invalid json", &id);
                     };
-                    if body.alias.is_empty() {
-                        return bare(400, "alias_email is required", &c, &id);
+                    if body.alias_email.is_empty() {
+                        return c.problem(400, "alias_email is required", &id);
                     }
-                    if body.alias.len() > 320 {
-                        return bare(400, "alias_email is too long", &c, &id);
+                    if body.alias_email.len() > 320 {
+                        return c.problem(400, "alias_email is too long", &id);
                     }
-                    if body.html.len() > 64 << 10 {
-                        return bare(400, "signature_html is too long", &c, &id);
+                    if body.signature_html.len() > 64 << 10 {
+                        return c.problem(400, "signature_html is too long", &id);
                     }
-                    if body.text.len() > 8 << 10 {
-                        return bare(400, "signature_text is too long", &c, &id);
+                    if body.signature_text.len() > 8 << 10 {
+                        return c.problem(400, "signature_text is too long", &id);
                     }
-                    match db::signature_others(&factory, &user, &body.alias).await {
+                    match db::signature_others(&factory, &user, &body.alias_email).await {
                         Ok(others) if others >= db::MAX_SIGNATURES => {
-                            return bare(400, "signature limit reached", &c, &id);
+                            return c.problem(400, "signature limit reached", &id);
                         }
                         Ok(_) => {}
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     let default_for = if body.default_for.is_empty() {
                         "none"
@@ -604,14 +509,14 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                         body.default_for.as_str()
                     };
                     if !matches!(default_for, "new" | "reply" | "both" | "none") {
-                        return bare(400, "invalid default_for", &c, &id);
+                        return c.problem(400, "invalid default_for", &id);
                     }
                     match db::signature_put(
                         &factory,
                         &user,
-                        &body.alias,
-                        &body.html,
-                        &body.text,
+                        &body.alias_email,
+                        &body.signature_html,
+                        &body.signature_text,
                         body.is_default.0,
                         default_for,
                         operation,
@@ -620,65 +525,67 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     {
                         CommandOutcome::Committed(true) => raw_ok(),
                         CommandOutcome::Committed(false) => {
-                            bare(400, "signature limit reached", &c, &id)
+                            c.problem(400, "signature limit reached", &id)
                         }
-                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }
                     }
                 }
-                Action::NotificationGet => match prefs::notification_get(&factory, &user).await {
-                    Ok(body) => json(body, 200),
-                    Err(_) => bare(500, "database error", &c, &id),
-                },
+                Action::NotificationGet => loaded(prefs::notification_get(&factory, &user).await),
                 Action::NotificationPut => {
-                    let Some(body) = decode_body::<NotificationBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid JSON", &c, &id);
+                    let Ok(body) =
+                        read_json_object::<NotificationBody>(&mut r, SETTINGS_BODY).await
+                    else {
+                        return c.problem(400, "invalid JSON", &id);
                     };
-                    let fingerprint = match body.fingerprint.as_deref() {
-                        Some(raw) if !raw.is_empty() => match prefs::go_uuid(raw) {
-                            Some(parsed) => Some(parsed),
-                            None => return bare(400, "invalid device_fingerprint", &c, &id),
-                        },
+                    let fingerprint = match body.device_fingerprint.as_deref() {
+                        Some(raw) if !raw.is_empty() => {
+                            match setjoin_contracts::ids::parse_uuid(raw) {
+                                Some(parsed) => Some(parsed),
+                                None => return c.problem(400, "invalid device_fingerprint", &id),
+                            }
+                        }
                         _ => None,
                     };
-                    let p = body.prefs;
-                    if !p.policy.is_empty() && !prefs::valid_read_receipt_policy(&p.policy) {
-                        return bare(400, "invalid read_receipt_policy", &c, &id);
+                    let p = body.preferences.0;
+                    if !p.read_receipt_policy.is_empty()
+                        && !prefs::valid_read_receipt_policy(&p.read_receipt_policy)
+                    {
+                        return c.problem(400, "invalid read_receipt_policy", &id);
                     }
-                    if !p.chat.is_empty() && !prefs::valid_chat_notifications(&p.chat) {
-                        return bare(400, "invalid chat_notifications", &c, &id);
+                    if !p.chat_notifications.is_empty()
+                        && !prefs::valid_chat_notifications(&p.chat_notifications)
+                    {
+                        return c.problem(400, "invalid chat_notifications", &id);
                     }
                     let put = prefs::NotificationPut {
                         fingerprint,
                         push_enabled: p.push_enabled,
                         push_sound: p.push_sound,
-                        stop_push_when_desktop_online: p.stop_push,
+                        stop_push_when_desktop_online: p.stop_push_when_desktop_online,
                         dnd_start: p.dnd_start,
                         dnd_end: p.dnd_end,
                         dnd_days: p.dnd_days,
-                        mail_notifications: p.mail,
-                        calendar_reminders: p.calendar,
-                        task_reminders: p.task,
-                        read_receipt_policy: p.policy,
-                        chat_notifications: p.chat,
+                        mail_notifications: p.mail_notifications,
+                        calendar_reminders: p.calendar_reminders,
+                        task_reminders: p.task_reminders,
+                        read_receipt_policy: p.read_receipt_policy,
+                        chat_notifications: p.chat_notifications,
                     };
                     saved(
                         prefs::notification_put(&factory, &user, &put, operation).await,
                         None,
                     )
                 }
-                Action::VipGet => match prefs::vip_get(&factory, &user).await {
-                    Ok(body) => json(body, 200),
-                    Err(_) => bare(500, "database error", &c, &id),
-                },
+                Action::VipGet => loaded(prefs::vip_get(&factory, &user).await),
                 Action::VipPut => {
-                    let Some(body) = decode_body::<VipBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid JSON", &c, &id);
+                    let Ok(body) = read_json_object::<VipBody>(&mut r, SETTINGS_BODY).await else {
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     if body.email.trim().is_empty() {
-                        return bare(400, "email required", &c, &id);
+                        return c.problem(400, "email required", &id);
                     }
                     saved(
                         prefs::vip_put(&factory, &user, &body.email, body.vip, operation).await,
@@ -686,53 +593,59 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     )
                 }
                 Action::VacationGet => {
-                    let Some(mb_id) = prefs::primary_mailbox(&factory, &user)
-                        .await
-                        .and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
+                    let Ok(primary) = prefs::primary_mailbox(&factory, &user).await else {
+                        return c.problem(500, "database error", &id);
+                    };
+                    let Some(mb_id) =
+                        primary.and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
                     else {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     };
                     let Ok(mb_p) = factory
                         .mint_mailbox_from_authorized(&auth, mb_id, &client_ip)
                         .await
                     else {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     };
                     let Ok(read_cap) = mb_p.require_read() else {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     };
-                    match prefs::vacation_get(&factory, &read_cap).await {
-                        Ok(body) => json(body, 200),
-                        Err(_) => bare(500, "database error", &c, &id),
-                    }
+                    loaded(prefs::vacation_get(&factory, &read_cap).await)
                 }
                 Action::VacationPut => {
-                    let Some(mut body) = decode_body::<VacationBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid JSON", &c, &id);
+                    let Ok(mut body) =
+                        read_json_object::<VacationBody>(&mut r, SETTINGS_BODY).await
+                    else {
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     if body.external_audience.is_empty() {
                         body.external_audience = "all".into();
                     }
                     if !prefs::valid_external_audience(&body.external_audience) {
-                        return bare(400, "invalid external_audience", &c, &id);
+                        return c.problem(400, "invalid external_audience", &id);
                     }
-                    let Some(mb_id) = prefs::primary_mailbox(&factory, &user)
-                        .await
-                        .and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
+                    let Some(enabled) = body.enabled else {
+                        return c.problem(400, "invalid JSON", &id);
+                    };
+                    let Ok(primary) = prefs::primary_mailbox(&factory, &user).await else {
+                        return c.problem(500, "database error", &id);
+                    };
+                    let Some(mb_id) =
+                        primary.and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
                     else {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     };
                     let Ok(mb_p) = factory
                         .mint_mailbox_from_authorized(&auth, mb_id, &client_ip)
                         .await
                     else {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     };
                     let Ok(mutate_cap) = mb_p.require_mutate() else {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     };
                     let put = prefs::VacationPut {
-                        enabled: body.enabled,
+                        enabled,
                         subject: body.subject,
                         body_internal: body.body_internal,
                         body_internal_html: body.body_internal_html,
@@ -751,39 +664,19 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     )
                 }
                 Action::DelegationGet => {
-                    let uid = user.user().get();
-                    let result = match worker.as_ref() {
-                        Some(wp) => match wp.begin_repeatable_read_only().await {
-                            Ok(mut tx) => {
-                                let rows = tx
-                                    .query_contract(
-                                        &setjoin_user_settings::sql::DELEGATION_GET,
-                                        &[&uid],
-                                    )
-                                    .await;
-                                let _ = tx.rollback().await;
-                                rows.and_then(|rows| prefs::parse_delegation_get(&rows))
-                            }
-                            Err(e) => Err(e),
-                        },
-                        None => Err(setjoin_pg::StatementFailure {
-                            sqlstate: None,
-                            hint: None,
-                            message: "worker pool unavailable".into(),
-                        }),
+                    let Some(pool) = worker.as_ref() else {
+                        return c.problem(500, "database error", &id);
                     };
-                    match result {
-                        Ok(body) => json(body, 200),
-                        Err(_) => bare(500, "database error", &c, &id),
-                    }
+                    loaded(delegation_get(pool, &user).await)
                 }
                 Action::DelegationPut => {
-                    let Some(body) = decode_body::<DelegationBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid JSON", &c, &id);
+                    let Ok(body) = read_json_object::<DelegationBody>(&mut r, SETTINGS_BODY).await
+                    else {
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     let (mut delegate, mut starts, mut ends) = (None, None, None);
-                    if body.enabled && body.delegate != 0 {
-                        delegate = Some(body.delegate);
+                    if body.enabled && body.delegate_user_id != 0 {
+                        delegate = Some(body.delegate_user_id);
                         starts = body.starts_at;
                         ends = body.ends_at;
                     }
@@ -797,22 +690,12 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     )
                 }
                 Action::SyncPut => {
-                    // Go's `http.NotFound`: the route is deliberately absent while a gate is closed.
-                    let absent = || {
-                        let mut response = json("404 page not found\n".into(), 404);
-                        response.headers_mut().insert(
-                            "content-type",
-                            hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-                        );
-                        response.headers_mut().insert(
-                            "x-content-type-options",
-                            hyper::header::HeaderValue::from_static("nosniff"),
-                        );
-                        response
+                    let absent = || c.problem(404, "not found", &id);
+                    let Ok(primary) = prefs::primary_mailbox(&factory, &user).await else {
+                        return c.problem(500, "database error", &id);
                     };
-                    let Some(mb_id) = sync::primary_mailbox(&factory, &user)
-                        .await
-                        .and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
+                    let Some(mb_id) =
+                        primary.and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
                     else {
                         return absent();
                     };
@@ -827,38 +710,38 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     else {
                         return absent();
                     };
-                    let Some(device) = sync::device(&factory, &user, auth.device_id()).await else {
-                        return absent();
+                    let device = match sync::device(&factory, &user, auth.device_id()).await {
+                        Ok(Some(device)) => device,
+                        Ok(None) => return absent(),
+                        Err(_) => return c.problem(500, "database error", &id),
                     };
                     let Ok(unlock) = sync::unlock_methods(&factory).await else {
-                        return absent();
+                        return c.problem(500, "database error", &id);
                     };
                     let Some(request) = sync_body(&mut r).await else {
-                        return bare(400, "invalid sync preferences", &c, &id);
+                        return c.problem(400, "invalid sync preferences", &id);
                     };
                     if request
                         .window_days
                         .is_some_and(|days| days > i64::from(i32::MAX))
                     {
-                        return bare(500, "sync preferences update failed", &c, &id);
+                        return c.problem(500, "sync preferences update failed", &id);
                     }
                     match sync::put(&factory, &mutate_cap, device, &request, operation).await {
                         CommandOutcome::Committed(()) => {
-                            let refreshed =
-                                sync::capabilities(&factory, &read_cap, device, unlock).await;
+                            let Ok(refreshed) =
+                                sync::capabilities(&factory, &read_cap, device, unlock).await
+                            else {
+                                return c.problem(500, "database error", &id);
+                            };
                             let wrapped = serde_json::json!({ "effectiveCapabilities": refreshed });
-                            json(
-                                setjoin_user_settings::done(setjoin_user_settings::go_marshal(
-                                    &wrapped,
-                                )),
-                                200,
-                            )
+                            json(setjoin_http_wire::json_line(&wrapped))
                         }
                         CommandOutcome::RolledBack(rejection) => {
                             let instance = path.strip_prefix("/api").unwrap_or(&path).to_owned();
                             crate::offline::classified(&rejection, &c, &id, &instance)
                                 .unwrap_or_else(|| {
-                                    bare(500, "sync preferences update failed", &c, &id)
+                                    c.problem(500, "sync preferences update failed", &id)
                                 })
                         }
                         CommandOutcome::Unknown { operation } => {
@@ -867,14 +750,11 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     }
                 }
                 Action::SessionsList => {
-                    match security::sessions_list(&factory, &user, auth.token_id()).await {
-                        Ok(body) => json(body, 200),
-                        Err(_) => bare(500, "database error", &c, &id),
-                    }
+                    loaded(security::sessions_list(&factory, &user, auth.token_id()).await)
                 }
-                Action::DevicesList => json(security::devices_list(&factory, &user).await, 200),
+                Action::DevicesList => loaded(security::devices_list(&factory, &user).await),
                 Action::LoginHistory => {
-                    // Go's `ParseLimitOffset(r, 50, 200)`: Atoi errors are ignored, the ceiling applies.
+                    // Invalid limits use the default page size. Bound offsets separately.
                     let uri = r.uri();
                     let number = |name: &str| {
                         crate::admin_identity_input::query(uri, name)
@@ -887,35 +767,34 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     let offset = number("offset").clamp(0, 1_000_000);
                     let outcome =
                         crate::admin_identity_input::query(uri, "outcome").unwrap_or_default();
-                    match security::login_history(
-                        &factory,
-                        &user,
-                        auth.token_id(),
-                        &outcome,
-                        limit,
-                        offset,
+                    loaded(
+                        security::login_history(
+                            &factory,
+                            &user,
+                            auth.token_id(),
+                            &outcome,
+                            limit,
+                            offset,
+                        )
+                        .await,
                     )
-                    .await
-                    {
-                        Ok(body) => json(body, 200),
-                        Err(_) => bare(500, "database error", &c, &id),
-                    }
                 }
                 Action::ProfileUpdate => {
-                    let Some(body) = decode_body::<ProfileBody>(&mut r, UNCAPPED).await else {
-                        return bare(400, "invalid JSON", &c, &id);
+                    let Ok(body) = read_json_object::<ProfileBody>(&mut r, SETTINGS_BODY).await
+                    else {
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     let name = profile::trim(&body.display_name);
                     if name.is_empty() {
-                        return bare(400, "display name is required", &c, &id);
+                        return c.problem(400, "display name is required", &id);
                     }
                     if name.chars().count() > profile::MAX_NAME_RUNES {
-                        return bare(400, "display name is too long", &c, &id);
+                        return c.problem(400, "display name is too long", &id);
                     }
                     match profile::profile_update(&factory, &user, name, operation).await {
-                        CommandOutcome::Committed(()) => json(profile::updated_body(name), 200),
+                        CommandOutcome::Committed(()) => json(profile::updated_body(name)),
                         CommandOutcome::RolledBack(_) => {
-                            bare(500, "failed to update profile", &c, &id)
+                            c.problem(500, "failed to update profile", &id)
                         }
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
@@ -923,23 +802,23 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     }
                 }
                 Action::QuotaGet => match profile::quota_get(&factory, &user).await {
-                    Some(body) => json(body, 200),
-                    None => bare(500, "database error", &c, &id),
+                    Some(body) => json(body),
+                    None => c.problem(500, "database error", &id),
                 },
-                Action::SecurityScore => json(security::security_score(&factory, &user).await, 200),
+                Action::SecurityScore => loaded(security::security_score(&factory, &user).await),
                 Action::SessionRevoke => {
                     let target = segment(&path, 4);
                     if target.is_empty() {
-                        return bare(400, "session id required", &c, &id);
+                        return c.problem(400, "session id required", &id);
                     }
                     match security::session_revoke(&factory, &user, &target, operation).await {
                         CommandOutcome::Committed(security::Revoked::Revoked) => {
-                            json(status_body("revoked"), 200)
+                            json(status_body("revoked"))
                         }
                         CommandOutcome::Committed(security::Revoked::NotFound) => {
-                            bare(404, "not found", &c, &id)
+                            c.problem(404, "not found", &id)
                         }
-                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }
@@ -947,8 +826,8 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                 }
                 Action::SessionsRevokeAll => {
                     match security::sessions_revoke_all(&factory, &user, operation).await {
-                        CommandOutcome::Committed(()) => json(status_body("revoked-all"), 200),
-                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                        CommandOutcome::Committed(()) => json(status_body("revoked-all")),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }
@@ -956,8 +835,8 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                 }
                 Action::SecureAccount => {
                     match security::secure_account(&factory, &user, &client_ip, operation).await {
-                        CommandOutcome::Committed(()) => json(status_body("secured"), 200),
-                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                        CommandOutcome::Committed(()) => json(status_body("secured")),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }
@@ -965,16 +844,16 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                 }
                 Action::SignatureDelete => {
                     let Ok(target) = segment(&path, 4).parse::<i64>() else {
-                        return bare(400, "invalid signature id", &c, &id);
+                        return c.problem(400, "invalid signature id", &id);
                     };
                     match db::signature_delete(&factory, &user, target, operation).await {
                         CommandOutcome::Committed(true) => {
                             setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::Committed(false) => {
-                            bare(404, "signature not found", &c, &id)
+                            c.problem(404, "signature not found", &id)
                         }
-                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }

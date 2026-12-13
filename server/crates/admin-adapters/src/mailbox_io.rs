@@ -1,14 +1,13 @@
-//! F05 slice `mailboxes`: admin mailbox import and export (#425).
+//! Admin mailbox import and export (F05, #425).
 //!
 //! `POST /admin/mailboxes/{id}/import` reads an MBOX, EML or ZIP-of-EML upload,
 //! writes each message's raw bytes to the content-addressed object store (key =
-//! SHA-256 hex) and calls the `import_message` reducer; `GET .../export` streams
+//! SHA-256 hex) and calls the `import_message` reducer. `GET .../export` streams
 //! a mailbox back as MBOX or a ZIP of EML. Both run on the worker credential
 //! with the actor and the live domain scope inside the reducer/SELECT predicate
-//! (`admin_can_reach_mailbox`), as Go's `ImportExportHandler`. The MIME work is
-//! `setjoin_mailboxes::mimeutil`, a port of Go's `mimeutil`; the export ZIP is
-//! `setjoin_mailboxes::ziparchive::ZipStream`. See the crate DOX.
-use crate::mailboxes::{bare, segment, segment_path, worker_write_contract};
+//! (`admin_can_reach_mailbox`). Imports use `setjoin_mailboxes::mimeutil`.
+//! Exports use `setjoin_mailboxes::ziparchive::ZipStream`. See the crate DOX.
+use crate::mailboxes::{segment, segment_path, worker_write_contract};
 use crate::recovery_worker::ObjectStore;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use bytes::Bytes;
@@ -55,17 +54,39 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Io> {
         .map(|(_, _, io)| *io)
 }
 
-/// Go's `http.MaxBytesReader` / `ParseMultipartForm` bound.
+/// Limit the multipart request body.
 const CAP: usize = 50 << 20;
-/// Go's `bufferBeforeChunkingSize`: output beyond it is sent chunked.
+/// Larger responses stream with chunked transfer encoding.
 const CHUNKING: usize = 2048;
-/// `mailboxExportRecheckEvery`.
+/// Recheck the administrator's reach after each batch.
 const RECHECK_EVERY: usize = 50;
 
-/// Go's `url.ParseQuery`: pairs in order, bad pairs dropped, and whether any was.
+/// Parse query pairs in order and report malformed encoding.
 pub(crate) use setjoin_http_wire::query::parse_query;
 
-/// What Go's `ParseMultipartForm` + `FormFile("file")` + `FormValue` see.
+/// Only an omitted folder permits the default import or a whole-mailbox export.
+async fn resolve_folder(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    mailbox: i64,
+    folder: Option<&str>,
+) -> Result<Option<i64>, (u16, &'static str)> {
+    let Some(raw) = folder else {
+        return Ok(None);
+    };
+    let id = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or((400, "invalid folder id"))?;
+    db::folder_to_tag(factory, proof, mailbox, id)
+        .await
+        .map_err(|_| (500, "database error"))?
+        .map(Some)
+        .ok_or((404, "folder not found"))
+}
+
+/// UTF-8 form values and the uploaded message bytes.
 struct Upload {
     values: Vec<(String, String)>,
     file: Option<(String, Vec<u8>)>,
@@ -120,14 +141,14 @@ async fn upload(r: &mut Request<Body>) -> Result<Upload, ()> {
             }
             None => out
                 .values
-                .push((name, String::from_utf8_lossy(&data).into_owned())),
+                .push((name, std::str::from_utf8(&data).map_err(|_| ())?.to_owned())),
         }
     }
     Ok(out)
 }
 
-/// `filepath.Base` on Linux.
-fn go_base(path: &str) -> String {
+/// Take the final nonempty component of a slash-separated path.
+fn base_name(path: &str) -> String {
     if path.is_empty() {
         return ".".into();
     }
@@ -142,21 +163,19 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// One entry of Go's `failed` list; keys render in `encoding/json` map order.
+/// One per-message import failure, including a file name or archive index.
 struct Failure {
     index: Option<usize>,
-    file: Option<Vec<u8>>,
+    file: Option<String>,
     error: &'static str,
 }
 
 impl Failure {
     fn json(&self) -> String {
-        let q = |text: &str| {
-            setjoin_mailboxes::go_escape(&serde_json::to_string(text).expect("string"))
-        };
+        let q = |text: &str| serde_json::to_string(text).expect("string");
         let mut out = format!("{{\"error\":{}", q(self.error));
         if let Some(file) = &self.file {
-            out.push_str(&format!(",\"file\":{}", q(&mimeutil::go_lossy(file))));
+            out.push_str(&format!(",\"file\":{}", q(file)));
         }
         if let Some(i) = self.index {
             out.push_str(&format!(",\"index\":{i}"));
@@ -195,7 +214,7 @@ struct Importer<'a, S: ObjectStore> {
 }
 
 impl<S: ObjectStore> Importer<'_, S> {
-    /// Go's `importRawMessage`: parse, upload the raw bytes, then the reducer.
+    /// Parse the message, store its raw bytes, then call the reducer.
     async fn raw(&self, raw: &[u8]) -> Result<(), Fail> {
         let fields = ImportFields::parse(raw);
         let message_id = if fields.message_id.is_empty() {
@@ -268,8 +287,7 @@ impl<S: ObjectStore> Importer<'_, S> {
                 .delete_blob_checked(&staging_key, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
                 .await;
         }
-        // Postgres refuses invalid UTF-8 and NUL in a text parameter: that is the
-        // reducer call failing in Go, after the upload.
+        // Validate PostgreSQL text fields after preserving the uploaded bytes.
         // `import_message()` acquires `pg_advisory_xact_lock(blob_gc_lock_key(p_raw_ref))`
         // and calls `blob_gc_register_and_reactivate` in the SAME transaction that inserts
         // into `public.messages` (#551).
@@ -421,6 +439,16 @@ impl<S: ObjectStore> Importer<'_, S> {
             if !mimeutil::to_lower(&name).ends_with(b".eml") {
                 continue;
             }
+            // A member name can be arbitrary bytes. Keep the archive index for
+            // failures that cannot name the member in a JSON response.
+            let Ok(name) = String::from_utf8(name) else {
+                failed.push(Failure {
+                    index: Some(i),
+                    file: None,
+                    error: "Invalid UTF-8 ZIP entry name.",
+                });
+                continue;
+            };
             let limit = ziparchive::MAX_ENTRY_BYTES.min(ziparchive::MAX_EXPANDED_BYTES - expanded);
             let raw = match archive.read(i, limit) {
                 Ok(raw) => raw,
@@ -516,7 +544,7 @@ impl<S: ObjectStore + 'static> Export<S> {
         )
     }
 
-    /// An object's bytes; a failed read leaves nothing, as Go's ignored `io.Copy`.
+    /// A failed object read produces an empty entry.
     async fn object(&self, reference: &str) -> Vec<u8> {
         self.store
             .read(reference, usize::MAX)
@@ -601,16 +629,16 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let actor = auth.context();
             let path = r.uri().path().to_owned();
-            let go_path = segment_path(&path);
+            let decoded_path = segment_path(&path);
             let required: &[&str] = match what {
                 Io::Import => &setjoin_mailboxes::USERS_CREATE,
                 Io::Export => &setjoin_mailboxes::MAIL_EXPORT,
@@ -631,12 +659,12 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 let _ = setjoin_mailboxes::console_denied(
                     &factory,
                     &user,
-                    &go_path,
+                    &decoded_path,
                     &required.join("|"),
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = admin.enforced_domain_scope().unwrap_or(0);
             let actor_id = proof.actor().get();
@@ -655,7 +683,7 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 response
             };
             // `httputil.WriteError`: a minimal problem, empty instance, no language.
-            let full = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let full = |status: u16, detail: &str| c.problem(status, detail, &id);
             let Ok(mailbox) = segment(&path, 4).parse::<i64>() else {
                 return full(400, "invalid mailbox id");
             };
@@ -671,11 +699,14 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 Err(_) => return full(500, "database error"),
             }
             let (query, bad_query) = parse_query(r.uri().query());
+            if bad_query {
+                return full(400, "invalid URL encoding");
+            }
             let query_value = |name: &str| {
                 query
                     .iter()
                     .find(|(k, _)| k == name)
-                    .map(|(_, v)| v.clone())
+                    .map(|(_, v)| v.as_str())
             };
             match what {
                 Io::Import => {
@@ -683,9 +714,6 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                     let Ok(form) = form else {
                         return full(400, "invalid multipart form");
                     };
-                    if bad_query {
-                        return full(400, "invalid multipart form");
-                    }
                     let Some((filename, data)) = form.file else {
                         return full(400, "file required");
                     };
@@ -693,15 +721,13 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                         form.values
                             .iter()
                             .find(|(k, _)| k == "folder_id")
-                            .map(|(_, v)| v.clone())
+                            .map(|(_, v)| v.as_str())
                     });
-                    let mut tag = None;
-                    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
-                        if let Some(fid) = folder.parse::<i64>().ok().filter(|f| *f > 0) {
-                            tag = db::folder_to_tag(&factory, &proof, mailbox, fid).await;
-                        }
-                    }
-                    let filename = go_base(&filename);
+                    let tag = match resolve_folder(&factory, &proof, mailbox, folder).await {
+                        Ok(tag) => tag,
+                        Err((status, detail)) => return full(status, detail),
+                    };
+                    let filename = base_name(&filename);
                     let name = filename.to_lowercase();
                     let importer = Importer {
                         worker: &worker,
@@ -755,13 +781,14 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                     ))
                 }
                 Io::Export => {
-                    let mbox = query_value("format").as_deref() == Some("mbox");
-                    let mut tag = None;
-                    if let Some(folder) = query_value("folder_id") {
-                        if let Some(fid) = folder.parse::<i64>().ok().filter(|f| *f > 0) {
-                            tag = db::folder_to_tag(&factory, &proof, mailbox, fid).await;
-                        }
-                    }
+                    let mbox = query_value("format") == Some("mbox");
+                    let tag =
+                        match resolve_folder(&factory, &proof, mailbox, query_value("folder_id"))
+                            .await
+                        {
+                            Ok(tag) => tag,
+                            Err((status, detail)) => return full(status, detail),
+                        };
                     let rows = match db::export_rows(&factory, &proof, scope, mailbox, tag).await {
                         Ok(rows) => rows,
                         Err(_) => return full(500, "database error"),
@@ -811,7 +838,7 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                         );
                     }
                     if ended || head {
-                        // HEAD sends no body; the whole output was produced as Go does.
+                        // Drain the producer even when HEAD suppresses the body.
                         if head && !ended {
                             while rx.recv().await.is_some() {}
                         }

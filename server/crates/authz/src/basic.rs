@@ -121,19 +121,6 @@ pub async fn verify(
     secret: &str,
     policy: Policy,
 ) -> Verdict {
-    verify_with_dummy(tx, cache, email, secret, policy, true).await
-}
-
-/// Same as [`verify`] with an explicit switch for test-only security-mutant
-/// harnesses (`smtp-no-dummy-hash`). Production callers always use [`verify`].
-pub async fn verify_with_dummy(
-    tx: &TxFactory,
-    cache: &PasswordCache,
-    email: &str,
-    secret: &str,
-    policy: Policy,
-    run_dummy_hash: bool,
-) -> Verdict {
     verify_with_pools(
         tx.admin_worker_pool(),
         tx.app_pool(),
@@ -141,12 +128,11 @@ pub async fn verify_with_dummy(
         email,
         secret,
         policy,
-        run_dummy_hash,
     )
     .await
 }
 
-/// Same as [`verify_with_dummy`], routing pre-auth credential lookups through
+/// Same as [`verify`], routing pre-auth credential lookups through
 /// the private `AdminWorkerPool` (`setjoin_worker`) seam when configured (#546d).
 pub(crate) async fn verify_with_pools(
     pre_auth: Option<&AdminWorkerPool>,
@@ -155,7 +141,6 @@ pub(crate) async fn verify_with_pools(
     email: &str,
     secret: &str,
     policy: Policy,
-    run_dummy_hash: bool,
 ) -> Verdict {
     if matches!(
         policy.accept,
@@ -189,7 +174,6 @@ pub(crate) async fn verify_with_pools(
         email,
         secret,
         policy.totp_account_password,
-        run_dummy_hash,
     )
     .await
     {
@@ -386,7 +370,6 @@ async fn account_password(
     email: &str,
     password: &str,
     totp: TotpAccountPassword,
-    run_dummy_hash: bool,
 ) -> Option<Verified> {
     const ACCOUNT_SQL: &str = "SELECT u.id, u.email, u.password_hash, u.totp_enabled FROM users u \
          JOIN domains d ON d.id = u.domain_id WHERE u.email = $1 AND u.enabled = TRUE";
@@ -410,9 +393,7 @@ async fn account_password(
         Some((id, stored_email, hash, totp_enabled))
     });
     let Some((id, stored_email, hash, totp_enabled)) = known else {
-        if run_dummy_hash {
-            cache.spend_dummy_hash(password).await;
-        }
+        cache.spend_dummy_hash(password).await;
         return None;
     };
     // Owner ruling (#355-0 F1, #393 F7/N3): checked on every call, before the
@@ -421,9 +402,7 @@ async fn account_password(
     // hash verify so a TOTP user is not distinguishable by timing from an
     // unknown account or wrong-password non-TOTP account.
     if totp_enabled && totp == TotpAccountPassword::Refuse {
-        if run_dummy_hash {
-            cache.spend_dummy_hash(password).await;
-        }
+        cache.spend_dummy_hash(password).await;
         return None;
     }
     let tag = cache.tag(id, email, &hash, password);

@@ -4,7 +4,9 @@ use std::process::{Command, Stdio};
 fn base() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_setjoind"));
     c.arg("--subsystems=http");
-    c.env_clear().env("GATEWAY_LISTEN", "127.0.0.1:0");
+    c.env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
+        .env("GATEWAY_LISTEN", "127.0.0.1:0");
     c
 }
 #[test]
@@ -103,20 +105,11 @@ async fn check_https(rust_workers_on: &str, expect_ticket_deprecation: bool) {
         }));
     std::fs::create_dir_all(&root).unwrap();
     let files = Files(root);
-    let recorded: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/tlsfront/tls13-resumed.json"
-    ))
-    .unwrap();
-    std::fs::write(
-        files.0.join("cert.pem"),
-        recorded["certificate_pem"].as_str().unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        files.0.join("key.pem"),
-        recorded["public_test_key_pem"].as_str().unwrap(),
-    )
-    .unwrap();
+    let pem =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/tlsfront");
+    for name in ["cert.pem", "key.pem"] {
+        std::fs::copy(pem.join(name), files.0.join(name)).unwrap();
+    }
     let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let https = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = https.local_addr().unwrap();
@@ -124,6 +117,7 @@ async fn check_https(rust_workers_on: &str, expect_ticket_deprecation: bool) {
     let mut command = Command::new("bash");
     command
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("AUTHSERVER_URL", "http://127.0.0.1:1")
         .env("RUST_WORKERS_ON", rust_workers_on)
         .env("TLS_CERT_FILE", files.0.join("cert.pem"))
@@ -246,6 +240,7 @@ async fn invalid_connection_capacity_refuses_startup() {
         command.arg("--subsystems=http");
         command
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
             .env("AUTHSERVER_URL", "http://127.0.0.1:1")
             .env("GATEWAY_MAX_CONNECTIONS", value)

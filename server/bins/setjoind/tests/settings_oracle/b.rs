@@ -5,8 +5,7 @@ use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
 
-/// `(method, inventory pattern)` for an action.
-pub fn route(action: &str) -> (&'static str, &'static str) {
+fn route(action: &str) -> (&'static str, &'static str) {
     match action {
         "notif-get" => ("GET", "/user/notification-preferences"),
         "notif-put" => ("PUT", "/user/notification-preferences"),
@@ -21,41 +20,6 @@ pub fn route(action: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// The status Go answers; `None` leaves the recorded status unchecked.
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    match (action, label) {
-        (_, "bad-json" | "wrong-type" | "array-body" | "float-id") => Some(400),
-        ("notif-put", "bad-fp" | "bad-policy" | "bad-chat" | "fp-short" | "fp-int") => Some(400),
-        ("vip-put", "empty" | "blank" | "nbsp") => Some(400),
-        // Go calls the reducer without the user GUC: FORCE-RLS refuses every add (Go bug, mirrored).
-        ("vip-put", "off" | "off-missing" | "missing-vip" | "shared" | "repeat") => Some(200),
-        ("vip-put", _) => Some(500),
-        ("vacation-put", "bad-audience" | "bad-order") => Some(400),
-        (
-            "delegation-put",
-            "self" | "cross-domain" | "missing-user" | "bad-range" | "equal-range" | "no-times",
-        ) => Some(400),
-        (
-            "sync-put",
-            "toggle-off" | "connectivity-off" | "no-device-claim" | "unregistered" | "foreign"
-            | "mode-off" | "no-policy",
-        ) => Some(404),
-        (
-            "sync-put",
-            "unknown-field" | "trailing" | "negative-window" | "bad-network" | "bad-prefetch"
-            | "empty-body" | "too-big" | "float-window" | "missing" | "null-body",
-        ) => Some(400),
-        // Go: the reducer runs without the user GUC, so the UPDATE finds no row (BZ100, Go bug).
-        ("sync-put", "success" | "clamp" | "opt-out" | "fold" | "repeat") => Some(409),
-        ("sync-put", "int-overflow") => Some(500),
-        ("notif-put", "bad-dnd" | "dnd-days-overflow" | "bad-mail" | "null-body") => Some(500),
-        ("vacation-put", "bad-date" | "empty-date" | "nul") => Some(500),
-        ("delegation-put", "bad-time") => Some(500),
-        (_, _) if action.ends_with("-get") => None,
-        _ => Some(200),
-    }
-}
-
 const G1: &str = "11111111-1111-4111-8111-111111111111";
 const G2: &str = "22222222-2222-4222-8222-222222222222";
 
@@ -66,7 +30,6 @@ pub async fn seed(
     action: &str,
     label: &str,
 ) -> Result<Seed, BoxError> {
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
     let mut extra_users = vec![];
     let foreign = label == "foreign";
@@ -106,6 +69,9 @@ pub async fn seed(
                 ],
             )
             .await?;
+    }
+    if label == "policy-preserve" {
+        owner.execute("UPDATE user_notification_prefs SET read_receipt_policy='always',chat_notifications='mentions' WHERE user_id=$1 AND device_fingerprint IS NULL",&[&a.user]).await?;
     }
     if label == "null-cols" {
         owner
@@ -192,8 +158,6 @@ pub async fn seed(
     vars.insert("delegate", delegate);
     vars.insert("actor", a.user);
     vars.insert("other", b.user);
-    names.push(("delegate_user_id", delegate, "<delegate>".into()));
-    names.push(("delegate_user_id", b.user, "<other>".into()));
     if !foreign {
         owner
             .execute(
@@ -208,20 +172,14 @@ pub async fn seed(
             &[&b.user, &delegate],
         )
         .await?;
-    let mut undo = vec![];
-    let mut text_masks = vec![];
     if action == "sync-put" {
-        vars.insert("sync", 1);
         for (user, fp, mine) in [(a.user, ACTOR_DEVICE, true), (b.user, OTHER_DEVICE, false)] {
             if mine && matches!(label, "foreign" | "unregistered") {
                 continue;
             }
             let device: i64 = owner.query_one("INSERT INTO user_devices(user_id,device_name,platform,fingerprint_hash,offline_approval,offline_opt_in,offline_window_days,background_sync_enabled,automatic_network_pref,attachment_prefetch_pref) VALUES($1,$2,'desktop',sha256(convert_to($3,'UTF8')),'approved',TRUE,7,TRUE,'unmetered','never') RETURNING id", &[&user, &"settings2 device", &fp]).await?.get(0);
             if mine {
-                text_masks.push((
-                    format!("device {device} not found"),
-                    "device <device> not found".into(),
-                ));
+                vars.insert("device", device);
             }
         }
         if label != "no-policy" {
@@ -232,29 +190,16 @@ pub async fn seed(
                 )
                 .await?
                 .get(0);
-            text_masks.push((
-                format!("\"policyId\":\"{policy_id}\""),
-                "\"policyId\":\"<policy>\"".into(),
-            ));
-            undo.push(format!(
-                "DELETE FROM offline_policies WHERE name='settings2-user' AND scope_id={}",
-                a.user
-            ));
+            vars.insert("policy", policy_id);
         }
     }
-    Ok(Seed {
-        names,
-        vars,
-        extra_users,
-        undo,
-        text_masks,
-    })
+    Ok(Seed { vars, extra_users })
 }
 
 const ACTOR_DEVICE: &str = "gofree-settings2-actor-device";
 const OTHER_DEVICE: &str = "gofree-settings2-other-device";
 
-/// The actor's access token; sync cases carry the device claim Go reads.
+/// Sync writes bind to the device selected by the test fixture.
 pub fn token(action: &str, label: &str, user: i64) -> String {
     if action != "sync-put" || label == "no-device-claim" {
         return crate::common::recovery_token(user);
@@ -275,15 +220,15 @@ fn long(n: usize) -> String {
 }
 
 pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
-    let (_, pattern) = route(action);
-    let var = |k: &str| seed.vars.get(k).copied().unwrap_or(0);
+    let (method, pattern) = route(action);
+    let var = |k: &str| seed.vars[k];
     let query = if label == "ignored-query" {
         "?limit=-1&x=%zz"
+    } else if label == "extra-query" {
+        "?limit=-1&x=ignored"
     } else {
         ""
     };
-    // The recorded body names ids symbolically so goldens stay run independent.
-    let mut recorded = None;
     let prefs = |extra: &str| {
         format!(
             r#"{{"push_enabled":false,"push_sound":"ping","stop_push_when_desktop_online":true,"dnd_start":"21:30","dnd_end":"06:45","dnd_days":31,"mail_notifications":"off","calendar_reminders":false,"task_reminders":false,"read_receipt_policy":"never","chat_notifications":"off"{extra}}}"#
@@ -294,6 +239,15 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     let body = match (action, label) {
         (_, "bad-json") => "{".to_owned(),
         (_, "array-body") => "[1]".to_owned(),
+        ("notif-put", "bad-wrapper")=>notif(&format!("\"({G2})\""),&global),
+        ("notif-put", "invalid-close")=>notif(&format!("\"{{{G2})\""),&global),
+        ("notif-put", "bad-policy-value")=>notif("null",&global.replace("never","sometimes")),
+        ("notif-put", "bad-chat-value")=>notif("null",&global.replace(r#""chat_notifications":"off""#,r#""chat_notifications":"loud""#)),
+        ("notif-put", "bad-dnd-value")=>notif("null",&global.replace("21:30","25:99")),
+        ("notif-put", "overflow-value")=>notif("null",&global.replace(":31",":70000")),
+        ("notif-put", "bad-mail-value")=>notif("null",&global.replace(r#""mail_notifications":"off""#,r#""mail_notifications":"sometimes""#)),
+        ("notif-put", "unknown")=>notif("null",&prefs(r#","unknown":true"#)),
+        ("notif-put", "nested-array")=>notif("null",r#"[false,"ping",true,"21:30","06:45",31,"off",false,false,"never","off"]"#),
         ("notif-put", "wrong-type") => notif("null", r#"{"push_enabled":"yes"}"#),
         ("notif-put", "bad-fp") => notif(r#""not-a-uuid""#, &global),
         ("notif-put", "fp-short") => notif(r#""1111""#, &global),
@@ -307,7 +261,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("notif-put", "fp-plain") => notif(&format!("\"{}\"", G2.replace('-', "")), &global),
         ("notif-put", "bad-policy") => notif("null", &prefs(r#","read_receipt_policy":"sometimes""#)),
         ("notif-put", "bad-chat") => notif("null", &prefs(r#","chat_notifications":"loud""#)),
-        ("notif-put", "policy-keep") => notif("null", r#"{"push_enabled":true,"push_sound":"default","dnd_days":127,"mail_notifications":"all","calendar_reminders":true,"task_reminders":true}"#),
+        ("notif-put", "policy-keep" | "policy-preserve") => notif("null", r#"{"push_enabled":true,"push_sound":"default","dnd_days":127,"mail_notifications":"all","calendar_reminders":true,"task_reminders":true}"#),
         ("notif-put", "bad-dnd") => notif("null", &prefs(r#","dnd_start":"25:99""#)),
         ("notif-put", "dnd-days-overflow") => notif("null", &prefs(r#","dnd_days":70000"#)),
         ("notif-put", "bad-mail") => notif("null", &prefs(r#","mail_notifications":"sometimes""#)),
@@ -316,6 +270,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("notif-put", "fold") => notif("null", r#"{"PUSH_ENABLED":true,"Push_Sound":"<b>","DND_DAYS":9,"MAIL_NOTIFICATIONS":"important","unknown":[1,2],"calendar_reminders":null}"#),
         ("notif-put", "trailing") => format!("{} trailing", notif("null", &global)),
         ("notif-put", _) => notif("null", &global),
+        ("vip-put", "extra-field") => r#"{"email":"new@vip.test","vip":true,"unknown":false}"#.to_owned(),
         ("vip-put", "empty") => r#"{"email":"","vip":true}"#.to_owned(),
         ("vip-put", "blank") => "{\"email\":\"  \\t \",\"vip\":true}".to_owned(),
         ("vip-put", "nbsp") => "{\"email\":\"\\u00a0\\u3000\",\"vip\":true}".to_owned(),
@@ -329,6 +284,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("vip-put", "existing") => r#"{"email":"AMY@vip.test","vip":true}"#.to_owned(),
         ("vip-put", "fold") => r#"{"EMAIL":"fold@vip.test","VIP":true}"#.to_owned(),
         ("vip-put", _) => r#"{"email":"new@vip.test","vip":true}"#.to_owned(),
+        ("vacation-put", "missing-enabled")=>r#"{"subject":"Still away"}"#.to_owned(),
         ("vacation-put", "bad-audience") => r#"{"external_audience":"everyone"}"#.to_owned(),
         ("vacation-put", "empty-audience") => r#"{"enabled":true,"subject":"S","external_audience":""}"#.to_owned(),
         ("vacation-put", "bad-order") => r#"{"enabled":true,"subject":"S","start_date":"2026-10-12","end_date":"2026-10-05"}"#.to_owned(),
@@ -350,6 +306,13 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
                 "bad-json" => "{".into(),
                 "array-body" => "[1]".into(),
                 "empty-body" => String::new(),
+                "scheduling-only" => r#"{"backgroundSyncEnabled":false,"automaticNetwork":"any","attachmentPrefetch":"always"}"#.into(),
+                "switch-only" => r#"{"optIn":false}"#.into(),
+                "null-window" => r#"{"optIn":true,"windowDays":null}"#.into(),
+                "null-background" => ok.replace("false","null"),
+                "no-background" => ok.replace(r#""backgroundSyncEnabled":false,"#,""),
+                "at-limit" => format!("{ok:4096}"),
+                "over-limit" => format!("{ok:4097}"),
                 "unknown-field" => r#"{"optIn":true,"windowDays":1,"backgroundSyncEnabled":true,"automaticNetwork":"any","attachmentPrefetch":"always","extra":1}"#.into(),
                 "trailing" => format!("{ok} {{}}"),
                 "negative-window" => r#"{"optIn":true,"windowDays":-1,"backgroundSyncEnabled":true,"automaticNetwork":"any","attachmentPrefetch":"always"}"#.into(),
@@ -367,100 +330,411 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
                 _ => ok.to_owned(),
             }
         }
+        ("delegation-put", "webmail") => format!(r#"{{"enabled":true,"delegate_user_id":{},"delegate_name":"","delegate_email":"","starts_at":"2026-11-02T09:00","ends_at":"2026-11-09T17:30"}}"#,var("delegate")),
+        ("delegation-put", "missing-enabled") => r#"{"delegate_user_id":0}"#.to_owned(),
         ("delegation-put", label) => {
             let times = r#""starts_at":"2026-11-02T09:00","ends_at":"2026-11-09T17:30""#;
             let d = |id: String| format!(r#"{{"enabled":true,"delegate_user_id":{id},{times}}}"#);
-            let shown = |text: &str| text.to_owned();
-            let (body, shown_body) = match label {
-                "self" => (d(var("actor").to_string()), shown(&d("\"<actor>\"".into()))),
-                "cross-domain" => (d(var("other").to_string()), shown(&d("\"<other>\"".into()))),
-                "missing-user" => (d("999999999".into()), shown(&d("999999999".into()))),
+            match label {
+                "self" => d(var("actor").to_string()),
+                "cross-domain" => d(var("other").to_string()),
+                "missing-user" => d("999999999".into()),
                 "bad-range" => {
-                    let b = format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"2026-11-09T09:00","ends_at":"2026-11-02T09:00"}}"#, var("delegate"));
-                    (b, r#"{"enabled":true,"delegate_user_id":"<delegate>","starts_at":"2026-11-09T09:00","ends_at":"2026-11-02T09:00"}"#.into())
+                    format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"2026-11-09T09:00","ends_at":"2026-11-02T09:00"}}"#, var("delegate"))
                 }
                 "equal-range" => {
-                    let b = format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"2026-11-09T09:00","ends_at":"2026-11-09T09:00"}}"#, var("delegate"));
-                    (b, r#"{"enabled":true,"delegate_user_id":"<delegate>","starts_at":"2026-11-09T09:00","ends_at":"2026-11-09T09:00"}"#.into())
+                    format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"2026-11-09T09:00","ends_at":"2026-11-09T09:00"}}"#, var("delegate"))
                 }
                 "no-times" => {
-                    let b = format!(r#"{{"enabled":true,"delegate_user_id":{}}}"#, var("delegate"));
-                    (b, r#"{"enabled":true,"delegate_user_id":"<delegate>"}"#.into())
+                    format!(r#"{{"enabled":true,"delegate_user_id":{}}}"#, var("delegate"))
                 }
                 "bad-time" => {
-                    let b = format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"soon","ends_at":"2026-11-09T09:00"}}"#, var("delegate"));
-                    (b, r#"{"enabled":true,"delegate_user_id":"<delegate>","starts_at":"soon","ends_at":"2026-11-09T09:00"}"#.into())
+                    format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"soon","ends_at":"2026-11-09T09:00"}}"#, var("delegate"))
                 }
                 "offset" => {
-                    let b = format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"2026-11-02T09:00:00+02:00","ends_at":"2026-11-09 17:30:00Z"}}"#, var("delegate"));
-                    (b, r#"{"enabled":true,"delegate_user_id":"<delegate>","starts_at":"2026-11-02T09:00:00+02:00","ends_at":"2026-11-09 17:30:00Z"}"#.into())
+                    format!(r#"{{"enabled":true,"delegate_user_id":{},"starts_at":"2026-11-02T09:00:00+02:00","ends_at":"2026-11-09 17:30:00Z"}}"#, var("delegate"))
                 }
-                "clear" => (r#"{"enabled":false,"delegate_user_id":0}"#.into(), r#"{"enabled":false,"delegate_user_id":0}"#.into()),
+                "clear" => r#"{"enabled":false,"delegate_user_id":0}"#.into(),
                 "disabled-with-delegate" => {
-                    let b = format!(r#"{{"enabled":false,"delegate_user_id":{},{times}}}"#, var("delegate"));
-                    (b, format!(r#"{{"enabled":false,"delegate_user_id":"<delegate>",{times}}}"#))
+                    format!(r#"{{"enabled":false,"delegate_user_id":{},{times}}}"#, var("delegate"))
                 }
-                "zero-delegate" => (format!(r#"{{"enabled":true,"delegate_user_id":0,{times}}}"#), format!(r#"{{"enabled":true,"delegate_user_id":0,{times}}}"#)),
-                "wrong-type" => (r#"{"enabled":true,"delegate_user_id":"7"}"#.into(), r#"{"enabled":true,"delegate_user_id":"7"}"#.into()),
-                "float-id" => (r#"{"enabled":true,"delegate_user_id":1.5}"#.into(), r#"{"enabled":true,"delegate_user_id":1.5}"#.into()),
+                "zero-delegate" => format!(r#"{{"enabled":true,"delegate_user_id":0,{times}}}"#),
+                "wrong-type" => r#"{"enabled":true,"delegate_user_id":"7"}"#.into(),
+                "float-id" => r#"{"enabled":true,"delegate_user_id":1.5}"#.into(),
                 "fold" => {
-                    let b = format!(r#"{{"ENABLED":true,"Delegate_User_ID":{},"STARTS_AT":"2026-11-02T09:00","ends_at":"2026-11-09T17:30","delegate_name":"ignored","unknown":1}}"#, var("delegate"));
-                    (b, r#"{"ENABLED":true,"Delegate_User_ID":"<delegate>","STARTS_AT":"2026-11-02T09:00","ends_at":"2026-11-09T17:30","delegate_name":"ignored","unknown":1}"#.into())
+                    format!(r#"{{"ENABLED":true,"Delegate_User_ID":{},"STARTS_AT":"2026-11-02T09:00","ends_at":"2026-11-09T17:30","delegate_name":"ignored","unknown":1}}"#, var("delegate"))
                 }
-                "null-body" => ("null".into(), "null".into()),
-                "bad-json" | "array-body" => (String::new(), String::new()),
-                _ => (d(var("delegate").to_string()), shown(&d("\"<delegate>\"".into()))),
-            };
-            if !body.is_empty() || label == "null-body" {
-                recorded = Some(shown_body);
-                body
-            } else if label == "array-body" {
-                "[1]".into()
-            } else {
-                "{".into()
+                "null-body" => "null".into(),
+                _ => d(var("delegate").to_string()),
             }
         }
         _ => String::new(),
     };
-    let recorded_body = match (&recorded, action, label) {
-        (_, "vacation-put", "long") => "<body_internal of 200000 bytes>".to_owned(),
-        (Some(shown), _, _) => shown.clone(),
-        _ => body.clone(),
-    };
     Req {
+        method,
         path: pattern.to_owned(),
         query: query.into(),
-        recorded_body,
-        body,
+        body: body.into_bytes(),
     }
 }
 
-pub async fn snapshot(
-    owner: &tokio_postgres::Client,
-    a: &Account,
-    b: &Account,
-    seed: &Seed,
-) -> Result<Value, BoxError> {
-    let devices = super::rows(owner, &format!("SELECT jsonb_build_object('who',CASE user_id WHEN {} THEN 'actor' ELSE 'other' END,'opt_in',offline_opt_in,'window_days',offline_window_days,'background',background_sync_enabled,'network',automatic_network_pref,'prefetch',attachment_prefetch_pref,'approval',offline_approval)::text FROM user_devices WHERE user_id IN ({},{}) ORDER BY user_id=0, id", a.user, a.user, b.user)).await?;
-    let delegate = seed.vars.get("delegate").copied().unwrap_or(0);
-    let mut out = serde_json::Map::new();
-    let (mut notif, mut vip, mut vac, mut del) = (vec![], vec![], vec![], vec![]);
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        let rows = super::rows(owner, &format!("SELECT jsonb_build_object('fp',device_fingerprint,'push_enabled',push_enabled,'push_sound',push_sound,'stop',stop_push_when_desktop_online,'dnd_start',dnd_start::text,'dnd_end',dnd_end::text,'dnd_days',dnd_days,'mail',mail_notifications,'calendar',calendar_reminders,'task',task_reminders,'policy',read_receipt_policy,'chat',chat_notifications,'updated_at',updated_at)::text FROM user_notification_prefs WHERE user_id={} ORDER BY device_fingerprint NULLS FIRST", account.user)).await?;
-        notif.push(json!({"who":who,"rows":rows}));
-        let rows = super::rows(owner, &format!("SELECT to_jsonb(sender_email)::text FROM vip_senders WHERE user_id={} ORDER BY created_at, sender_email", account.user)).await?;
-        vip.push(json!({"who":who,"rows":rows}));
-        let rows = super::rows(owner, &format!("SELECT jsonb_build_object('enabled',enabled,'subject',subject,'body_text',body_text,'body_html',body_html,'body_external',body_external,'body_external_html',body_external_html,'start_date',start_date,'end_date',end_date,'audience',external_audience,'only_contacts',only_contacts,'updated_at',updated_at)::text FROM vacation_settings WHERE mailbox_id={}", account.mailbox)).await?;
-        vac.push(json!({"who":who,"rows":rows}));
-        let rows = super::rows(owner, &format!("SELECT jsonb_build_object('delegate',CASE WHEN delegate_user_id={delegate} THEN '<delegate>' WHEN delegate_user_id={} THEN '<other>' ELSE delegate_user_id::text END,'starts_at',starts_at,'ends_at',ends_at,'created_at',created_at)::text FROM approval_delegations WHERE delegator_user_id={} ORDER BY id", b.user, account.user)).await?;
-        del.push(json!({"who":who,"rows":rows}));
+use super::live::{inserted_id, unique, Case, Changes, Reply};
+use setjoin_conformance::check;
+
+fn saved(changes: &mut Changes, command: &'static str) -> Reply {
+    changes.committed(command, Reply::Json(json!({"status":"saved"})))
+}
+
+pub(super) fn notifications(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let label = case.label;
+    if case.action == "notif-get" {
+        return Ok(match label {
+            "foreign" => Reply::Json(json!({"preferences":[]})),
+            // A late incomplete device must fail the entire response. Returning
+            // only the first two valid rows makes the client drop preferences.
+            "null-cols" => Reply::Problem(500, "database error"),
+            "success" | "dnd" | "extra-query" => Reply::Json(json!({"preferences":[
+                {"push_enabled":true,"push_sound":"default","stop_push_when_desktop_online":false,
+                "dnd_days":127,"mail_notifications":"all","calendar_reminders":true,
+                "task_reminders":true,"read_receipt_policy":"ask","chat_notifications":"all"},
+                {"device_fingerprint":G1,"push_enabled":true,"push_sound":"chime",
+                "stop_push_when_desktop_online":true,"dnd_start":"22:00:00.000000",
+                "dnd_end":"07:30:15.000000","dnd_days":62,"mail_notifications":"important",
+                "calendar_reminders":false,"task_reminders":true,"read_receipt_policy":"always",
+                "chat_notifications":"mentions"}
+            ]})),
+            _ => return Err("unknown notification read".into()),
+        });
     }
-    out.insert("notification_prefs".into(), json!(notif));
-    out.insert("vip_senders".into(), json!(vip));
-    out.insert("vacation".into(), json!(vac));
-    out.insert("delegation".into(), json!(del));
-    if seed.vars.contains_key("sync") {
-        out.insert("devices".into(), json!(devices));
+    let fp = match label {
+        // The five original malformed-value inputs contain a repeated property.
+        // Also exercise each business rejection with a single occurrence below.
+        "bad-json" | "wrong-type" | "fp-int" | "null-body" | "trailing" | "fold" | "bad-policy"
+        | "bad-chat" | "bad-dnd" | "dnd-days-overflow" | "bad-mail" | "unknown"
+        | "nested-array" => return Ok(Reply::Problem(400, "invalid JSON")),
+        "bad-fp" | "fp-short" | "bad-wrapper" | "invalid-close" => {
+            return Ok(Reply::Problem(400, "invalid device_fingerprint"))
+        }
+        "bad-policy-value" => return Ok(Reply::Problem(400, "invalid read_receipt_policy")),
+        "bad-chat-value" => return Ok(Reply::Problem(400, "invalid chat_notifications")),
+        "bad-dnd-value" | "overflow-value" | "bad-mail-value" => {
+            return Ok(Reply::Problem(500, "database error"))
+        }
+        "device-update" => Some(G1),
+        "device" | "fp-urn" | "fp-braces" | "fp-plain" => Some(G2),
+        "fp-upper" => Some("aaaaaaaa-aaaa-baaa-8aaa-aaaaaaaaaaaa"),
+        "success" | "foreign" | "fp-empty" | "policy-keep" | "policy-preserve" | "no-dnd"
+        | "repeat" => None,
+        _ => return Err("unknown notification write".into()),
+    };
+    let user = case.actor.user;
+    let matched = |r: &Value| r["user_id"] == user && r["device_fingerprint"] == json!(fp);
+    let written = unique(&case.after["notifications"], matched)?;
+    let updated = case.generated(&written["updated_at"])?;
+    let rows = &mut changes.rows["notifications"];
+    let insert = label == "foreign" || fp.is_some_and(|key| key != G1);
+    let (id, created) = if insert {
+        (inserted_id(rows, written)?, updated.clone())
+    } else {
+        let old = unique(rows, matched)?;
+        (
+            old["id"].as_i64().ok_or("notification id")?,
+            old["created_at"].clone(),
+        )
+    };
+    let mut row = match label {
+        "policy-keep" | "policy-preserve" | "no-dnd" => json!({
+            "push_enabled":true,"push_sound":if label=="no-dnd"{"s"}else{"default"},
+            "stop_push_when_desktop_online":false,"dnd_start":null,"dnd_end":null,
+            "dnd_days":if label=="no-dnd"{3}else{127},"mail_notifications":"all",
+            "calendar_reminders":true,"task_reminders":true,
+            "read_receipt_policy":if label=="policy-preserve"{"always"}else{"ask"},
+            "chat_notifications":if label=="policy-preserve"{"mentions"}else{"all"}
+        }),
+        _ => json!({"push_enabled":false,"push_sound":"ping","stop_push_when_desktop_online":true,
+            "dnd_start":"21:30:00","dnd_end":"06:45:00","dnd_days":31,"mail_notifications":"off",
+            "calendar_reminders":false,"task_reminders":false,"read_receipt_policy":"never",
+            "chat_notifications":"off"}),
+    };
+    row["user_id"] = json!(user);
+    row["id"] = json!(id);
+    row["device_fingerprint"] = json!(fp);
+    row["created_at"] = created;
+    row["updated_at"] = updated;
+    if insert {
+        rows.as_array_mut().ok_or("notification rows")?.push(row);
+    } else {
+        *check::row_mut(rows, "id", &json!(id))? = row;
     }
-    Ok(Value::Object(out))
+    Ok(saved(changes, "notification.put"))
+}
+
+pub(super) fn vip(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let label = case.label;
+    if case.action == "vip-get" {
+        return Ok(Reply::Json(match label {
+            "success" | "extra-query" => json!({"senders":["zed@vip.test","amy@vip.test"]}),
+            "foreign" => json!({"senders":[]}),
+            _ => return Err("unknown VIP read".into()),
+        }));
+    }
+    let user = case.actor.user;
+    let rows = changes.rows["vip"].as_array_mut().ok_or("VIP rows")?;
+    match label {
+        "bad-json" | "wrong-type" | "fold" | "extra-field" => {
+            return Ok(Reply::Problem(400, "invalid JSON"))
+        }
+        "empty" | "blank" | "nbsp" => return Ok(Reply::Problem(400, "email required")),
+        "off-missing" | "existing" => {}
+        "repeat" if case.second => {}
+        "off" | "repeat" | "missing-vip" | "shared" => {
+            let sender = if label == "shared" {
+                "amy@vip.test"
+            } else {
+                "zed@vip.test"
+            };
+            let i = rows
+                .iter()
+                .position(|r| r["user_id"] == user && r["sender_email"] == sender)
+                .ok_or("expected VIP sender")?;
+            rows.remove(i);
+        }
+        "success" | "foreign" | "case" | "unicode" => {
+            let sender = match label {
+                // SQL trim removes spaces. A trailing nonbreaking space is data.
+                "case" => "new.user@vip.test \u{a0}",
+                "unicode" => "äö@vip.test",
+                _ => "new@vip.test",
+            };
+            let row = unique(&case.after["vip"], |r| {
+                r["user_id"] == user && r["sender_email"] == sender
+            })?;
+            rows.push(json!({"user_id":user,"sender_email":sender,"created_at":case.generated(&row["created_at"])?}));
+            rows.sort_by(|a, b| {
+                (a["user_id"].as_i64(), a["sender_email"].as_str())
+                    .cmp(&(b["user_id"].as_i64(), b["sender_email"].as_str()))
+            });
+        }
+        _ => return Err("unknown VIP update".into()),
+    }
+    Ok(saved(changes, "vip.put"))
+}
+
+pub(super) fn vacation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let label = case.label;
+    if case.action == "vacation-get" {
+        let mut doc = json!({"enabled":true,"subject":"Away <now>","body_internal":"Back soon",
+            "body_internal_html":"<p>Back & soon</p>","body_external":"External text",
+            "body_external_html":"<i>ext</i>","start_date":"2026-10-05","end_date":"2026-10-12",
+            "external_audience":"contacts"});
+        match label {
+            "success" | "extra-query" => {}
+            "null-html" => {
+                doc["body_internal_html"] = json!("");
+                doc["body_external"] = json!("");
+                doc["body_external_html"] = json!("");
+            }
+            "no-dates" => {
+                doc["start_date"] = Value::Null;
+                doc["end_date"] = Value::Null;
+            }
+            "foreign" => {
+                doc = json!({"enabled":false,"subject":"","body_internal":"","body_internal_html":"",
+                "body_external":"","body_external_html":"","start_date":null,"end_date":null,"external_audience":"all"})
+            }
+            _ => return Err("unknown vacation read".into()),
+        }
+        return Ok(Reply::Json(doc));
+    }
+    let mut row = json!({"mailbox_id":case.actor.mailbox,"enabled":true,"subject":"S","body_text":"",
+        "body_html":"","body_external":"","body_external_html":"","start_date":null,"end_date":null,
+        "external_audience":"all","only_contacts":false});
+    match label {
+        "bad-json" | "wrong-type" | "null-body" | "fold" | "missing-enabled" => {
+            return Ok(Reply::Problem(400, "invalid JSON"))
+        }
+        "bad-audience" => return Ok(Reply::Problem(400, "invalid external_audience")),
+        "bad-date" | "empty-date" | "bad-order" => {
+            return Ok(Reply::Problem(400, "invalid automatic-reply settings"))
+        }
+        "nul" => return Ok(Reply::Problem(500, "database error")),
+        "disable" => {
+            row["enabled"] = json!(false);
+            row["subject"] = json!("Back");
+            row["body_text"] = json!("in");
+            row["external_audience"] = json!("none");
+        }
+        "clear-dates" | "empty-audience" => {}
+        "loose-date" => {
+            row["start_date"] = json!("2026-10-07");
+            row["end_date"] = json!("2026-10-09");
+        }
+        "html" => {
+            row["subject"] = json!("<S> & é");
+            row["body_text"] = json!("in <b>");
+            row["body_html"] = json!("<p>in</p>");
+            row["body_external"] = json!("ex");
+            row["body_external_html"] = json!("<p>ex</p>");
+        }
+        "long" => row["body_text"] = json!("x".repeat(200_000)),
+        "success" | "foreign" | "repeat" => {
+            row["subject"] = json!("Out until Monday");
+            row["body_text"] = json!("Inside text");
+            row["body_html"] = json!("<p>Inside</p>");
+            row["body_external"] = json!("Outside text");
+            row["body_external_html"] = json!("<p>Outside</p>");
+            row["start_date"] = json!("2026-11-02");
+            row["end_date"] = json!("2026-11-09");
+            row["external_audience"] = json!("contacts");
+        }
+        _ => return Err("unknown vacation update".into()),
+    }
+    let id = case.actor.mailbox;
+    let written = unique(&case.after["vacation"], |r| r["mailbox_id"] == id)?;
+    row["updated_at"] = case.generated(&written["updated_at"])?;
+    let before = &mut changes.rows["vacation"];
+    if label == "foreign" {
+        row["created_at"] = row["updated_at"].clone();
+        before.as_array_mut().ok_or("vacation rows")?.insert(0, row);
+    } else {
+        let old = check::row_mut(before, "mailbox_id", &json!(id))?;
+        row["created_at"] = old["created_at"].clone();
+        *old = row;
+    }
+    Ok(saved(changes, "vacation.put"))
+}
+
+pub(super) fn delegation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let label = case.label;
+    let delegate = case.seed.vars["delegate"];
+    if case.action == "delegation-get" {
+        if label == "worker-unavailable" {
+            return Ok(Reply::Problem(500, "database error"));
+        }
+        let person = unique(&changes.rows["users"], |u| u["id"] == delegate)?;
+        return Ok(Reply::Json(match label {
+            "foreign" => json!({"enabled":false,"delegate_user_id":0,"delegate_name":"",
+            "delegate_email":"","starts_at":null,"ends_at":null}),
+            "success" | "extra-query" => {
+                json!({"enabled":true,"delegate_user_id":delegate,"delegate_name":"Delegate <C>",
+                "delegate_email":person["email"],"starts_at":"2026-10-05T09:00","ends_at":"2026-10-12T17:30"})
+            }
+            _ => return Err("unknown delegation read".into()),
+        }));
+    }
+    let new_start = match label {
+        "bad-json" | "array-body" | "wrong-type" | "float-id" | "fold" | "null-body"
+        | "missing-enabled" => return Ok(Reply::Problem(400, "invalid JSON")),
+        "self" | "cross-domain" | "missing-user" | "bad-range" | "equal-range" | "no-times"
+        | "bad-time" => return Ok(Reply::Problem(400, "invalid approval-delegation settings")),
+        "clear" | "disabled-with-delegate" | "zero-delegate" => None,
+        "success" | "repeat" | "foreign" | "webmail" => Some("2026-11-02T09:00:00+00:00"),
+        "offset" => Some("2026-11-02T07:00:00+00:00"),
+        _ => return Err("unknown delegation write".into()),
+    };
+    let actor = case.actor.user;
+    let before = &mut changes.rows["delegation"];
+    let replacement = if let Some(start) = new_start {
+        let added = unique(&case.after["delegation"], |d| {
+            d["delegator_user_id"] == actor && d["delegate_user_id"] == delegate
+        })?;
+        Some(
+            json!({"id":inserted_id(before,added)?,"delegator_user_id":actor,
+            "delegate_user_id":delegate,"starts_at":start,"ends_at":"2026-11-09T17:30:00+00:00",
+            "created_at":case.generated(&added["created_at"])?}),
+        )
+    } else {
+        None
+    };
+    let rows = before.as_array_mut().ok_or("delegation rows")?;
+    if label != "foreign" {
+        let old = rows
+            .iter()
+            .position(|d| d["delegator_user_id"] == actor)
+            .ok_or("missing prior delegation")?;
+        rows.remove(old);
+    }
+    rows.extend(replacement);
+    Ok(saved(changes, "delegation.put"))
+}
+
+pub(super) fn sync(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let label = case.label;
+    let (opt_in, mut days, background, network, prefetch) = match label {
+        "unregistered" | "foreign" | "no-device-claim" => {
+            return Ok(Reply::Problem(404, "not found"))
+        }
+        "bad-json" | "array-body" | "empty-body" | "unknown-field" | "trailing"
+        | "negative-window" | "bad-network" | "bad-prefetch" | "wrong-type" | "float-window"
+        | "too-big" | "fold" | "null-body" | "null-window" | "null-background" | "over-limit" => {
+            return Ok(Reply::Problem(400, "invalid sync preferences"))
+        }
+        "int-overflow" => return Ok(Reply::Problem(500, "sync preferences update failed")),
+        "success" | "mode-off" | "repeat" | "no-policy" | "no-background" | "at-limit"
+        | "refresh-error" => (true, 10, false, "unmetered", "never"),
+        "clamp" => (true, 14, true, "any", "always"),
+        "opt-out" => (false, 0, false, "never", "never"),
+        "missing" => (true, 7, true, "unmetered", "never"),
+        "switch-only" => (false, 7, true, "unmetered", "never"),
+        "scheduling-only" => (true, 7, false, "any", "always"),
+        _ => return Err("unknown sync update".into()),
+    };
+    // Bind the independently created policy to its public source ID. A device
+    // without a user policy is still writable, under the global ceiling.
+    let policy = if label == "no-policy" {
+        unique(&changes.rows["policies"], |p| p["scope_type"] == "global")?
+    } else {
+        unique(&changes.rows["policies"], |p| {
+            p["id"] == case.seed.vars["policy"] && p["scope_id"] == case.actor.user
+        })?
+    };
+    let source = json!({"policyId":policy["id"].as_i64().ok_or("expected policy ID")?.to_string(),
+        "scope":policy["scope_type"]});
+    let (allowed, approval) = if label == "no-policy" {
+        days = days.min(
+            policy["max_offline_days"]
+                .as_i64()
+                .ok_or("expected global ceiling")?,
+        );
+        (false, true)
+    } else {
+        (opt_in, false)
+    };
+    let offline = json!({
+        "allowed":allowed,"approvalState":"approved","maxOfflineDays":days,
+        "wipeOnLogout":"admin_default","requireApproval":approval,
+        "biometricUnlock":false,"windowsSsoUnlock":false,
+        "syncQoS":{"schemaVersion":1,"backgroundAllowed":allowed && background,
+          "requested":{"optIn":opt_in,"backgroundSyncEnabled":background,
+              "automaticNetwork":network,"attachmentPrefetch":prefetch},
+          "effective":{"automaticNetwork":if allowed {network} else {"never"},
+             "attachmentPrefetch":if allowed {prefetch} else {"never"}},
+          "sources":{"automaticNetwork":source,"attachmentPrefetch":source}}
+    });
+    let row = check::row_mut(
+        &mut changes.rows["offline"],
+        "id",
+        &json!(case.seed.vars["device"]),
+    )?;
+    row["offline_opt_in"] = json!(opt_in);
+    row["offline_window_days"] = json!(days);
+    row["background_sync_enabled"] = json!(background);
+    row["automatic_network_pref"] = json!(network);
+    row["attachment_prefetch_pref"] = json!(prefetch);
+    changes.event = Some((
+        format!("tag:{}", case.actor.mailbox),
+        json!({"type":"capsChanged"}),
+    ));
+    if label == "refresh-error" {
+        // The write and notification are already committed before the refresh.
+        return Ok(changes.committed("sync.put", Reply::Problem(500, "database error")));
+    }
+    let caps = json!({"apps":{"mail":true,"calendar":true,"contacts":true,"tasks":true,
+        "drive":true,"chat":true,"meet":false,"approvals":false},
+        "features":{"device_lockdown":false,"external_labels":true,"guest_accounts":false,"guest_invite":false},
+        "offline":offline});
+    Ok(changes.committed(
+        "sync.put",
+        Reply::Json(json!({"effectiveCapabilities":caps})),
+    ))
 }

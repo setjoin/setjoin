@@ -32,6 +32,7 @@ async fn activated_gateway_refuses_retired_acme_socket_fail_closed() {
     let mut command = Command::new("bash");
     command
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("AUTHSERVER_URL", "http://127.0.0.1:9")
         .env("NOTIFY_SOCKET", &notify_path)
         .env("LISTEN_FDNAMES", "http:acme")
@@ -159,7 +160,7 @@ fn launch_configured(
     let fds: Vec<_> = sockets.iter().map(|s| s.as_raw_fd()).collect();
     let mut command = Command::new("bash");
     command
-        .env_clear()
+        .env_clear().envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("AUTHSERVER_URL", "http://127.0.0.1:9")
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", worker_dsn)
@@ -205,7 +206,7 @@ fn launch_configured(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn executable_uses_inherited_socket_for_recorded_delivery_and_graceful_shutdown() {
+async fn executable_uses_inherited_socket_for_delivery_and_graceful_shutdown() {
     let _serial = SERIAL.lock().await;
     let Some(db) = setjoin_conformance::harness::Db::for_case("federation-activated") else {
         return;
@@ -254,24 +255,18 @@ async fn executable_uses_inherited_socket_for_recorded_delivery_and_graceful_shu
         .await
         .unwrap()
         .unwrap();
-        // Reuse immutable frozen-Go transcript inputs and expected wire frames.
+        assert_eq!(peer.hello.from_domain, "zulu.test");
+        assert_eq!(peer.hello.ver, 1);
+        assert_eq!(peer.hello.resume_from_seq, 0);
+        assert!(peer.hello.caps.is_empty());
         let requests: serde_json::Value =
             serde_json::from_slice(&std::fs::read(oracle().join("v2-requests.json")).unwrap())
-                .unwrap();
-        let recordings: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(oracle().join("v2-go-sessions.json")).unwrap())
                 .unwrap();
         let case = requests["cases"]
             .as_array()
             .unwrap()
             .iter()
             .find(|c| c["name"] == "unknown_content_type_redacted")
-            .unwrap();
-        let golden = recordings["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == case["name"])
             .unwrap();
         peer.write_frame(
             &Frame::decode(case["steps"][2]["body"].as_str().unwrap().as_bytes()).unwrap(),
@@ -282,9 +277,24 @@ async fn executable_uses_inherited_socket_for_recorded_delivery_and_graceful_shu
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(ack.kind, "ack");
+        assert_eq!(ack.stanza_id, "u1");
+        let payload: serde_json::Value = serde_json::from_slice(&ack.payload.unwrap()).unwrap();
+        assert_eq!(payload, serde_json::json!({"peerSeq":1}));
+        let row = owner.query_one(
+            "SELECT peer_seq, stanza_id, content_type, payload::text FROM federation_inbox WHERE peer_domain='alpha.test'",
+            &[],
+        ).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+        assert_eq!(row.get::<_, String>(1), "u1");
+        assert_eq!(row.get::<_, String>(2), "text/plain");
+        let redacted: serde_json::Value = serde_json::from_str(row.get(3)).unwrap();
         assert_eq!(
-            String::from_utf8(ack.encode()).unwrap(),
-            golden["results"][1]["frames"][0].as_str().unwrap()
+            redacted,
+            serde_json::json!({
+                "contentType":"text/plain", "redacted":true,
+                "bytes":br#"{"secret":"do not store"}"#.len(),
+            })
         );
         unsafe {
             libc::kill(process.0.id() as i32, libc::SIGTERM);
@@ -466,16 +476,19 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
                 .await
                 .is_err()
         );
-        // Go stamps even a refused signal before the reducer, so let that stamp expire.
+        // Let the one-second typing debounce expire after the refused signal.
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let response = common::send(http_addr, request(account.user)?).await;
         assert_eq!(response.status(), 204);
         let frame = tokio::time::timeout(Duration::from_secs(5), peer.read_frame()).await??;
-        let golden: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(oracle().join("typing-go.json"))?)?;
+        assert_eq!(frame.kind, "ephemeral");
+        assert_eq!(frame.stanza_id, "");
+        let payload: serde_json::Value = serde_json::from_slice(&frame.payload.unwrap())?;
         assert_eq!(
-            String::from_utf8(frame.encode())?,
-            golden["frames"]["dm"].as_str().unwrap()
+            payload,
+            serde_json::json!({
+                "op":"typing", "fromAddr":"alice@zulu.test", "toAddr":"bob@alpha.test",
+            })
         );
         let response = common::send(http_addr, request(account.user)?).await;
         assert_eq!(response.status(), 204);
@@ -527,7 +540,7 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
 }
 
 #[tokio::test]
-async fn residue_worker_runs_without_peering_configuration_and_matches_go_effects() {
+async fn residue_worker_prunes_aged_rows_without_peering_configuration() {
     let _serial = SERIAL.lock().await;
     let Some(db) = setjoin_conformance::harness::Db::for_case("fed2-independent-reaper") else {
         return;
@@ -540,6 +553,7 @@ async fn residue_worker_runs_without_peering_configuration_and_matches_go_effect
     let mut command = Command::new("bash");
     command
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("AUTHSERVER_URL", "http://127.0.0.1:9")
         .env("GATEWAY_LISTEN", "127.0.0.1:0")
         .env("DB_DIRECT_DSN", &db.direct)
@@ -563,12 +577,11 @@ async fn residue_worker_runs_without_peering_configuration_and_matches_go_effect
                 .trim()
                 .trim_end_matches(';')
         );
-        let golden: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(oracle().join("reap-go.json")).unwrap()).unwrap();
+        let kept = serde_json::json!({"inbox":[2], "outbox":[2,3]});
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let raw: String = owner.query_one(&sql, &[]).await.unwrap().get(0);
-                if serde_json::from_str::<serde_json::Value>(&raw).unwrap() == golden["after"] {
+                if serde_json::from_str::<serde_json::Value>(&raw).unwrap() == kept {
                     break;
                 }
                 assert_running(
@@ -831,7 +844,7 @@ async fn activated_db_gateway_refuses_unrefreshed_worm_environment() {
         let fd = listener.as_raw_fd();
         let mut command = Command::new("bash");
         command
-            .env_clear()
+            .env_clear().envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
             .env("AUTHSERVER_URL", "http://127.0.0.1:9")
             .env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn())

@@ -1,17 +1,7 @@
-//! Calendar subscription sync worker (#298): seed plus one tick against frozen Go's
-//! real `calendarsync.Worker` (overlay `tests/conformance/calendar/sync_test.go.txt`),
-//! compared on the committed rows and on the requests the feed fixture saw. Record
-//! with `GOFREE_RECORD_SYNC=1` and `GOFREE_GO_SOURCE=<sha>` (needs the CI image);
-//! replay runs the Rust worker.
-//!
-//! Three cases: `tick` (the due-poll over many feeds, loopback fixture through the
-//! unguarded client as Go's own tests do), `guarded` (the production client must
-//! refuse every loopback spelling) and `kick` (the subscribe route's detached first
-//! fetch). The fixture serves `localhost` URLs so redirects pass the literal-address
-//! check; `127.0.0.1` redirect targets are refused, as in Go.
+//! Poll due calendar feeds and exercise the immediate refresh path.
+//! A local iCalendar server captures requests, validators and redirects.
 mod common;
 use common::BoxError;
-use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::subscription_sync::SubscriptionSync;
 use setjoin_pg::WorkerPool;
@@ -20,13 +10,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn port() -> u16 {
-    std::env::var("GOFREE_FEED_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(19298)
-}
 
 const CAL: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//gofree//EN\r\n";
 
@@ -59,8 +42,8 @@ fn ok_feed() -> Vec<u8> {
         "BEGIN:VEVENT\r\nUID:ok-cancelled\r\nSTATUS:cancelled\r\nEND:VEVENT\r\n",
         "BEGIN:VEVENT\r\nUID:ok-untitled\r\nEND:VEVENT\r\n",
     ));
-    // A raw Latin-1 byte and a line feed without a carriage return.
-    let tail = b"BEGIN:VEVENT\nUID:ok-latin1\nSUMMARY:caf\xe9 \xe2\x82\nLOCATION:\xf0\x9f\x98\x80 ok\nEND:VEVENT\n";
+    // Non-ASCII UTF-8 and a line feed without a carriage return.
+    let tail = b"BEGIN:VEVENT\nUID:ok-unicode\nSUMMARY:caf\xc3\xa9 \xe2\x82\xac\nLOCATION:\xf0\x9f\x98\x80 ok\nEND:VEVENT\n";
     feed.truncate(feed.len() - "END:VCALENDAR\r\n".len());
     feed.extend_from_slice(tail);
     feed.extend_from_slice(b"END:VCALENDAR\r\n");
@@ -104,7 +87,7 @@ fn exact_size() -> Vec<u8> {
     for n in 0..lines {
         let size = if n + 1 == lines { 1000 + rest } else { 1000 };
         feed.extend_from_slice(b"X-P:");
-        feed.extend(std::iter::repeat(b'p').take(size - 6));
+        feed.extend(std::iter::repeat_n(b'p', size - 6));
         feed.extend_from_slice(b"\r\n");
     }
     feed.extend_from_slice(b"END:VCALENDAR\r\n");
@@ -112,7 +95,7 @@ fn exact_size() -> Vec<u8> {
     feed
 }
 
-fn route(path: &str) -> Reply {
+fn route(path: &str, port: u16) -> Reply {
     let validators = |mut r: Reply| {
         r.headers.push(("ETag", b"\"v-ok\"".to_vec()));
         r.headers
@@ -123,7 +106,7 @@ fn route(path: &str) -> Reply {
         "/ok" => validators(reply(200, ok_feed())),
         "/update" => validators(reply(
             200,
-            wrap("BEGIN:VEVENT\r\nUID:u-keep\r\nSUMMARY:New title\r\nDTSTART:20400501T090000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u-new\r\nSUMMARY:Brand new\r\nEND:VEVENT\r\n").into_iter().collect(),
+            wrap("BEGIN:VEVENT\r\nUID:u-keep\r\nSUMMARY:New title\r\nDTSTART:20400501T090000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:u-new\r\nSUMMARY:Brand new\r\nEND:VEVENT\r\n"),
         )),
         "/partial" => reply(
             200,
@@ -134,12 +117,19 @@ fn route(path: &str) -> Reply {
             wrap("BEGIN:VEVENT\r\nSUMMARY:a\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:b\r\nEND:VEVENT\r\n"),
         ),
         "/empty" => reply(200, wrap("")),
+        "/invalid-utf8" => {
+            let mut feed = ok_feed();
+            feed.splice(CAL.len()..CAL.len(), b"X-NAME:caf\xe9 \xe2\x82\r\n".iter().copied());
+            reply(200,feed)
+        }
+        "/incomplete-event" => reply(200,wrap("BEGIN:VEVENT\r\nUID:lost\r\n")),
+        "/truncated" => reply(200, format!("{CAL}BEGIN:VEVENT\r\nUID:lost\r\n").into_bytes()),
         "/garbage" => reply(200, b"<html>not a calendar</html>".to_vec()),
         "/nm" => redirect(304, None),
         "/gone" => reply(404, b"gone".to_vec()),
         "/error500" => reply(500, b"boom".to_vec()),
         "/redir" => redirect(302, Some("/ok2")),
-        "/redir301" => redirect(301, Some(&format!("http://localhost:{}/ok2", port()))),
+        "/redir301" => redirect(301, Some(&format!("http://localhost:{}/ok2", port))),
         "/ok2" => reply(200, small("redir-ok", "Followed")),
         "/redir-loop" => redirect(302, Some("/redir-loop")),
         "/redir-chain5" => redirect(302, Some("/chain4")),
@@ -147,14 +137,14 @@ fn route(path: &str) -> Reply {
         "/chain3" => redirect(302, Some("/chain2")),
         "/chain2" => redirect(302, Some("/chain1")),
         "/chain1" => redirect(302, Some("/ok2")),
-        "/redir-loopback" => redirect(302, Some(&format!("http://127.0.0.1:{}/ok2", port()))),
+        "/redir-loopback" => redirect(302, Some(&format!("http://127.0.0.1:{}/ok2", port))),
         "/redir-private" => redirect(302, Some("http://169.254.169.254/latest/meta-data")),
         "/redir-noloc" => redirect(302, None),
         "/redir-scheme" => redirect(302, Some("ftp://localhost/x")),
         "/redir-webcal" => redirect(302, Some("webcal://example.org/x.ics")),
         "/big" => reply(200, {
             let mut b = small("big", "Too big");
-            b.extend(std::iter::repeat(b'z').take(5 << 20));
+            b.extend(std::iter::repeat_n(b'z',5 << 20));
             b
         }),
         "/exact" => reply(200, exact_size()),
@@ -180,6 +170,7 @@ fn route(path: &str) -> Reply {
 type Log = Arc<Mutex<Vec<String>>>;
 
 async fn serve(listener: TcpListener, log: Log) {
+    let port = listener.local_addr().unwrap().port();
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
@@ -211,10 +202,12 @@ async fn serve(listener: TcpListener, log: Log) {
                 }
             }
             seen.sort();
-            log.lock()
-                .unwrap()
-                .push(format!("{} :: {}", request.split(' ').next().unwrap_or(""), path) + " :: " + &seen.join(" | "));
-            let r = route(path.split('?').next().unwrap_or("/"));
+            log.lock().unwrap().push(
+                format!("{} :: {}", request.split(' ').next().unwrap_or(""), path)
+                    + " :: "
+                    + &seen.join(" | "),
+            );
+            let r = route(path.split('?').next().unwrap_or("/"), port);
             let mut out = format!(
                 "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
                 r.status,
@@ -239,6 +232,11 @@ struct Seed {
     sub: i64,
     cal: i64,
     url: String,
+    name: String,
+    validators: bool,
+    fetched: Option<String>,
+    interval: i32,
+    existing: Vec<String>,
 }
 
 struct World {
@@ -246,73 +244,100 @@ struct World {
     subs: Vec<Seed>,
 }
 
+struct Poll {
+    last_fetch_age_minutes: Option<i32>,
+    interval: i32,
+}
+
+impl Poll {
+    fn every_fifteen(age: Option<i32>) -> Self {
+        Self {
+            last_fetch_age_minutes: age,
+            interval: 15,
+        }
+    }
+}
+
+type SeedEvents<'a> = &'a [(&'a str, &'a str)];
+
 async fn seed_sub(
     owner: &tokio_postgres::Client,
     account: &fixture::Account,
     name: &str,
     url: &str,
-    fetched: &str,
-    interval: i32,
+    poll: Poll,
     validators: bool,
-    events: &[(&str, &str)],
+    events: SeedEvents<'_>,
 ) -> Result<Seed, BoxError> {
     let cal: i64 = owner
         .query_one(
-            &format!("INSERT INTO calendars(mailbox_id,name,color) VALUES({},'{name}','#6366f1') RETURNING id", account.mailbox),
-            &[],
+            "INSERT INTO calendars(mailbox_id,name,color) VALUES($1,$2,'#6366f1') RETURNING id",
+            &[&account.mailbox, &name],
         )
         .await?
         .get(0);
-    let (etag, modified) = if validators {
-        ("'\"v-old\"'", "'Tue, 31 Dec 2039 00:00:00 GMT'")
-    } else {
-        ("NULL", "NULL")
-    };
+    let etag = validators.then_some("\"v-old\"");
+    let modified = validators.then_some("Tue, 31 Dec 2039 00:00:00 GMT");
     let sub: i64 = owner
         .query_one(
-            &format!(
-                "INSERT INTO calendar_subscriptions(user_id,calendar_id,url,etag,last_modified,refresh_interval_minutes,last_fetch_at) \
-                 VALUES({},{cal},'{url}',{etag},{modified},{interval},{fetched}) RETURNING id",
-                account.user
-            ),
-            &[],
+            "INSERT INTO calendar_subscriptions(user_id,calendar_id,url,etag,last_modified,
+                                             refresh_interval_minutes,last_fetch_at)
+         VALUES($1,$2,$3,$4,$5,$6,now() - $7::int * interval '1 minute') RETURNING id",
+            &[
+                &account.user,
+                &cal,
+                &url,
+                &etag,
+                &modified,
+                &poll.interval,
+                &poll.last_fetch_age_minutes,
+            ],
         )
         .await?
         .get(0);
     for (uid, title) in events {
-        owner
-            .batch_execute(&format!(
-                "INSERT INTO calendar_events(calendar_id,uid,title,description,start_at,end_at,status) \
-                 VALUES({cal},'{uid}','{title}','old description','2030-01-01T09:00:00Z','2030-01-01T10:00:00Z','tentative')"
-            ))
-            .await?;
+        owner.execute(
+            "INSERT INTO calendar_events(calendar_id,uid,title,description,start_at,end_at,status)
+             VALUES($1,$2,$3,'old description','2030-01-01T09:00:00Z','2030-01-01T10:00:00Z','tentative')",
+            &[&cal,&uid,&title],
+        ).await?;
     }
     Ok(Seed {
         sub,
         cal,
         url: url.to_owned(),
+        name: name.to_owned(),
+        validators,
+        interval: poll.interval,
+        fetched: owner
+            .query_one(
+                "SELECT last_fetch_at::text FROM calendar_subscriptions WHERE id=$1",
+                &[&sub],
+            )
+            .await?
+            .get(0),
+        existing: original_events(owner, cal).await?,
     })
 }
 
 async fn clean(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
     // The due-poll sees every subscription: leave only this test's rows.
     owner
-        .batch_execute("DELETE FROM calendars WHERE id IN (SELECT calendar_id FROM calendar_subscriptions)")
+        .batch_execute(
+            "DELETE FROM calendars WHERE id IN (SELECT calendar_id FROM calendar_subscriptions)",
+        )
         .await?;
     Ok(())
 }
 
-const NULL: &str = "NULL";
-
-async fn seed_tick(owner: &tokio_postgres::Client) -> Result<World, BoxError> {
+async fn seed_tick(owner: &tokio_postgres::Client, p: u16) -> Result<World, BoxError> {
     clean(owner).await?;
     let account = fixture::account(owner, "gofree-sync").await?;
-    let p = port();
     let u = |path: &str| format!("http://localhost:{p}{path}");
     let mut subs = Vec::new();
     // (path, stale validators, pre-existing events). Each row gets its own age so the
     // due-poll order does not depend on heap order; the first is never fetched (NULL).
-    let scenarios: &[(&str, bool, &[(&str, &str)])] = &[
+    let scenarios: &[(&str, bool, SeedEvents<'_>)] = &[
         ("/ok", false, &[]),
         ("/partial", false, &[]),
         ("/allbad", false, &[("ab-1", "Untouched")]),
@@ -327,150 +352,399 @@ async fn seed_tick(owner: &tokio_postgres::Client) -> Result<World, BoxError> {
         ("/redir-scheme", false, &[]),
         ("/big", false, &[]),
         ("/exact", false, &[]),
-        ("/update", true, &[("u-keep", "Old title"), ("u-gone", "Going away")]),
+        (
+            "/update",
+            true,
+            &[("u-keep", "Old title"), ("u-gone", "Going away")],
+        ),
         ("/nm", true, &[("nm-1", "Kept")]),
         ("/nul", false, &[("nul-old", "Survives")]),
         ("/bad-etag", false, &[("be-old", "Survives")]),
         ("/no-validators", true, &[]),
     ];
     for (n, (path, validators, events)) in scenarios.iter().enumerate() {
-        let fetched = if n == 0 { NULL.to_owned() } else { format!("now() - interval '{} days'", 100 + n) };
-        subs.push(seed_sub(owner, &account, &format!("c{path}"), &u(path), &fetched, 15, *validators, events).await?);
+        let age = (n != 0).then_some((100 + n as i32) * 1440);
+        subs.push(
+            seed_sub(
+                owner,
+                &account,
+                &format!("c{path}"),
+                &u(path),
+                Poll::every_fifteen(age),
+                *validators,
+                events,
+            )
+            .await?,
+        );
     }
     // Due by age only (twenty minutes against a fifteen-minute interval); two that are not due.
-    subs.push(seed_sub(owner, &account, "c/due-age", &u("/no-validators?due"), "now() - interval '20 minutes'", 15, false, &[]).await?);
-    subs.push(seed_sub(owner, &account, "c/not-due-recent", &u("/ok"), "now() - interval '1 minute'", 15, false, &[]).await?);
-    subs.push(seed_sub(owner, &account, "c/not-due-long", &u("/ok"), "now() - interval '2 hours'", 1440, false, &[]).await?);
+    subs.push(
+        seed_sub(
+            owner,
+            &account,
+            "c/due-age",
+            &u("/no-validators?due"),
+            Poll::every_fifteen(Some(20)),
+            false,
+            &[],
+        )
+        .await?,
+    );
+    subs.push(
+        seed_sub(
+            owner,
+            &account,
+            "c/not-due-recent",
+            &u("/ok"),
+            Poll::every_fifteen(Some(1)),
+            false,
+            &[],
+        )
+        .await?,
+    );
+    subs.push(
+        seed_sub(
+            owner,
+            &account,
+            "c/not-due-long",
+            &u("/ok"),
+            Poll {
+                last_fetch_age_minutes: Some(120),
+                interval: 1440,
+            },
+            false,
+            &[],
+        )
+        .await?,
+    );
     Ok(World { account, subs })
 }
 
-async fn observe(owner: &tokio_postgres::Client, world: &World, log: &Log, seeded_at: &str) -> Result<Value, BoxError> {
-    let mut subs = Vec::new();
-    for s in &world.subs {
-        let row = owner
-            .query_one(
-                &format!(
-                    "SELECT last_status, last_error, etag, last_modified, \
-                     last_fetch_at IS NOT NULL AND last_fetch_at >= '{seeded_at}'::timestamptz FROM calendar_subscriptions WHERE id={}",
-                    s.sub
-                ),
-                &[],
-            )
-            .await?;
-        let events = owner
-            .query(
-                &format!(
-                    "SELECT jsonb_build_object('uid',uid,'title',title,'description',description,'location',location,'all_day',all_day,'timezone',timezone,'rrule',rrule,'status',status,\
-                     'start',to_char(start_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'end',to_char(end_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))::text \
-                     FROM calendar_events WHERE calendar_id={} ORDER BY uid",
-                    s.cal
-                ),
-                &[],
-            )
-            .await?;
-        let url = s.url.replace(&format!(":{}", port()), ":<port>");
-        subs.push(json!({
-            "url": url,
-            "status": row.get::<_, String>(0),
-            "error": row.get::<_, Option<String>>(1),
-            "etag": row.get::<_, Option<String>>(2),
-            "last_modified": row.get::<_, Option<String>>(3),
-            "claimed": row.get::<_, bool>(4),
-            "events": events.iter().map(|e| serde_json::from_str::<Value>(&e.get::<_, String>(0)).unwrap()).collect::<Vec<_>>(),
-        }));
-    }
-    let mut requests = log.lock().unwrap().clone();
-    requests.sort();
-    Ok(json!({"subscriptions": subs, "requests": requests}))
+#[derive(Debug)]
+struct Event {
+    title: String,
+    description: String,
+    location: Option<String>,
+    day: bool,
+    zone: Option<String>,
+    rule: Option<String>,
+    status: String,
+    start: Option<String>,
+    end: Option<String>,
 }
 
-async fn go_run(db: &Db, mode: &str, extra: &[(&str, String)]) -> Result<(), BoxError> {
-    use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize()?;
-    let folder = root.join("test-results/gofree-cal3");
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(
-        folder.join("overlay.json"),
-        serde_json::to_vec(&json!({"Replace":{
-            "/src/mailserver/internal/calendarsync/gofree_sync_test.go":"/src/server/tests/conformance/calendar/sync_test.go.txt"
-        }}))?,
-    )?;
-    let name = format!("gofree-cal3-sync-{}", std::process::id());
-    if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(ledger)?,
-            "Planned {name}, local Docker, go cache {}/go-cache; assigned DB only; --rm",
-            folder.display()
-        )?;
-    }
-    let mut command = std::process::Command::new("docker");
-    command
-        .args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
-        .arg(format!("{}:/src", root.display()))
-        .args(["-v", &gofree_go_mod_mount(), "-w", "/src/mailserver", "-e"])
-        .arg(format!("GOFREE_SYNC_DSN={}", db.dsn))
-        .args(["-e", &format!("GOFREE_SYNC_MODE={mode}")]);
-    for (k, v) in extra {
-        command.args(["-e", &format!("{k}={v}")]);
-    }
-    let output = command
-        .args(["-e", "GOMAXPROCS=1", "-e", "GOGC=50", "-e", "GOMEMLIMIT=768MiB"])
-        .args(["-e", "GOCACHE=/src/test-results/gofree-cal3/go-cache"])
-        .args([
-            "setjoin-ci-linux-tc:local-amd64",
-            "go",
-            "test",
-            "-p=1",
-            "-vet=off",
-            "-overlay=/src/test-results/gofree-cal3/overlay.json",
-            "./internal/calendarsync",
-            "-run",
-            "^TestGoFreeSubscriptionSync$",
-            "-count=1",
-        ])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "frozen Go sync failed: {}",
-            String::from_utf8_lossy(&output.stdout).lines().rev().take(8).collect::<Vec<_>>().join(" | ")
+type Events = std::collections::BTreeMap<String, Event>;
+async fn events(owner: &tokio_postgres::Client, cal: i64) -> Result<Events, BoxError> {
+    let mut events = Events::new();
+    let rows = owner
+        .query(
+            "SELECT uid,title,description,location,all_day,timezone,rrule,status,
+         to_char(start_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+         to_char(end_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM calendar_events WHERE calendar_id=$1",
+            &[&cal],
         )
-        .into());
+        .await?;
+    for row in rows {
+        let old = events.insert(
+            row.get(0),
+            Event {
+                title: row.get(1),
+                description: row.get(2),
+                location: row.get(3),
+                day: row.get(4),
+                zone: row.get(5),
+                rule: row.get(6),
+                status: row.get(7),
+                start: row.get(8),
+                end: row.get(9),
+            },
+        );
+        assert!(old.is_none(), "UID must be unique");
     }
-    Ok(())
+    Ok(events)
 }
 
-fn golden_path(case: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../tests/conformance/calendar/goldens/worker-subscription-sync-{case}.json"))
+fn fields(event: &Event, title: &str, status: &str, all_day: bool, zone: &str, location: &str) {
+    assert_eq!(event.title, title);
+    assert_eq!(event.status, status);
+    assert_eq!(event.day, all_day);
+    assert_eq!(event.zone.as_deref(), Some(zone));
+    assert_eq!(event.location.as_deref(), Some(location));
 }
 
-fn finish(case: &str, observation: Value, recording: bool) -> Result<(), BoxError> {
-    let path = golden_path(case);
-    if recording {
-        let path_text = path.display().to_string();
-        let _ = std::fs::remove_file(&path);
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"format":1,"case":format!("subscription-sync-{case}"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
-        )?;
-        println!("recorded {path_text}");
+fn times(event: &Event, start: Option<&str>, end: Option<&str>) {
+    assert_eq!(event.start.as_deref(), start, "{} start", event.title);
+    assert_eq!(event.end.as_deref(), end, "{} end", event.title);
+}
+
+fn check_calendar(events: &Events) {
+    // Require every distinct UID from the fixture exactly once.
+    let feed = ok_feed();
+    let text = std::str::from_utf8(&feed).unwrap();
+    let ids = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("UID:"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(events.len(), ids.len());
+    for uid in ids {
+        let e = &events[uid];
+        let name = uid.strip_prefix("ok-").unwrap();
+        let title = match name {
+            "utc" => "Stand, up <b>&amp; \"q\"",
+            "tz" => "NY",
+            "allday" => "Holiday",
+            "bad-dates" => "Bad dates",
+            "lower" => "summary:Lower summary",
+            "alarm" => "With alarm",
+            "todo" => "Todo",
+            "journal" => "Journal",
+            "dup" => "second",
+            "unicode" => "café €",
+            _ => "Untitled",
+        };
+        let status = match name {
+            "utc" => "tentative",
+            "todo" => "needs-action",
+            "cancelled" => "cancelled",
+            _ => "confirmed",
+        };
+        let location = match name {
+            "utc" => "Room 1",
+            "lower" => "location:Lower place",
+            "unicode" => "😀 ok",
+            _ => "",
+        };
+        let zone = match name {
+            "tz" | "gap" | "overlap" => "America/New_York",
+            "london" => "Europe/London",
+            "kolkata" => "Asia/Kolkata",
+            "unknown-tz" => "Mars/Phobos",
+            _ => "",
+        };
+        fields(
+            e,
+            title,
+            status,
+            matches!(name, "todo" | "allday"),
+            zone,
+            location,
+        );
+        if name == "utc" {
+            assert_eq!(e.description, "line one\nline two; witha folded part\\");
+            assert_eq!(e.rule.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
+        } else {
+            assert!(e.description.is_empty());
+            assert_eq!(e.rule.as_deref(), Some(""));
+        }
+        // Explicit offset instants keep the DST gap, overlap and unknown-zone
+        // cases independent of the worker's calendar parser and timezone choice.
+        let (start, end) = match name {
+            "utc" => ("2040-01-01T09:00Z", "2040-01-01T09:30Z"),
+            "tz" => ("2040-03-01T09:00-05:00", "2040-03-01T10:00-05:00"),
+            "gap" => ("2024-03-10T02:30-04:00", "2024-03-10T03:30-04:00"),
+            "overlap" => ("2024-11-03T01:30-04:00", "2024-11-03T02:30-05:00"),
+            "london" => ("2024-07-01T12:00+01:00", "2024-07-01T13:00+01:00"),
+            "kolkata" => ("2024-07-01T12:00+05:30", "2024-07-01T13:00+05:30"),
+            "unknown-tz" => ("2024-07-01T12:00Z", "2024-07-01T13:00Z"),
+            "allday" => ("2040-07-04T00:00Z", "2040-07-05T00:00Z"),
+            "offset" => ("2040-01-01T09:00-05:00", "2040-01-01T10:00+05:30"),
+            "frac" => ("2040-01-01T09:00Z", "2040-01-01T10:00+01:00"),
+            "bare" => ("2040-01-01T09:00Z", "2040-01-02T00:00Z"),
+            _ => {
+                times(e, None, None);
+                continue;
+            }
+        };
+        let utc = |text: &str| text.parse::<jiff::Timestamp>().unwrap().to_string();
+        times(e, Some(&utc(start)), Some(&utc(end)));
+    }
+}
+fn imported(event: &Event, title: &str) {
+    fields(event, title, "confirmed", false, "", "");
+    assert!(event.description.is_empty());
+    assert_eq!(event.rule.as_deref(), Some(""));
+}
+
+fn check_imports(path: &str, events: &Events) {
+    match path {
+        "/ok" => check_calendar(events),
+        "/empty" => assert!(events.is_empty(), "empty import removes obsolete events"),
+        "/partial" => {
+            assert_eq!(events.len(), 1);
+            imported(&events["p-good"], "Good");
+            times(&events["p-good"], None, None);
+        }
+        "/update" => {
+            assert_eq!(events.len(), 2);
+            imported(&events["u-new"], "Brand new");
+            times(&events["u-new"], None, None);
+            imported(&events["u-keep"], "New title");
+            // An existing event keeps its original end if the feed omits DTEND.
+            times(
+                &events["u-keep"],
+                Some("2040-05-01T09:00:00Z"),
+                Some("2030-01-01T10:00:00Z"),
+            );
+        }
+        _ => {
+            let (uid, title) = match path {
+                "/redir" | "/redir-chain5" => ("redir-ok", "Followed"),
+                "/exact" => ("exact", "At the limit"),
+                "/no-validators" => ("plain", "No validators"),
+                _ => panic!("unexpected import {path}"),
+            };
+            assert_eq!(events.len(), 1);
+            imported(&events[uid], title);
+            times(
+                &events[uid],
+                Some("2040-01-01T09:00:00Z"),
+                Some("2040-01-01T10:00:00Z"),
+            );
+        }
+    }
+}
+
+async fn original_events(
+    owner: &tokio_postgres::Client,
+    cal: i64,
+) -> Result<Vec<String>, BoxError> {
+    Ok(owner
+        .query(
+            "SELECT to_jsonb(e)::text FROM calendar_events e WHERE calendar_id=$1 ORDER BY uid",
+            &[&cal],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
+fn expect_get(path: &str, validators: bool) -> String {
+    let conditional = if validators {
+        "if-modified-since=Tue, 31 Dec 2039 00:00:00 GMT | if-none-match=\"v-old\" | "
     } else {
-        let golden: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        setjoin_conformance::golden::compare(&golden["observation"], &observation)?;
-        println!("GOLDEN-REPLAY: worker calendar-subscription-sync :: {case}");
-    }
-    Ok(())
+        ""
+    };
+    format!("GET :: {path} :: accept=text/calendar, */* | {conditional}user-agent=setjoin-calendarsync/1")
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Tick,
+    Guarded,
+    Kick,
+    Cap,
+}
+
+async fn check_sync(
+    owner: &tokio_postgres::Client,
+    world: &World,
+    log: &Log,
+    started: &str,
+    scenario: Scenario,
+) -> Result<(), BoxError> {
+    let mut calls = Vec::new();
+    let unreachable = Some("couldn't reach that URL");
+    for (index, seed) in world.subs.iter().enumerate() {
+        let subscription=owner.query_one(
+            "SELECT last_status,last_error,etag,last_modified,last_fetch_at IS NOT NULL AND last_fetch_at>=$2::text::timestamptz,calendar_id,user_id,url,
+             last_fetch_at IS NOT DISTINCT FROM $3::text::timestamptz,refresh_interval_minutes
+             FROM calendar_subscriptions WHERE id=$1",
+            &[&seed.sub,&started,&seed.fetched]).await?;
+        assert_eq!(subscription.get::<_, i64>(5), seed.cal);
+        assert_eq!(subscription.get::<_, i64>(6), world.account.user);
+        assert_eq!(subscription.get::<_, &str>(7), seed.url);
+        assert_eq!(subscription.get::<_, i32>(9), seed.interval);
+        let suffix = seed.url.splitn(4, '/').nth(3).unwrap();
+        let route = format!("/{suffix}");
+        let path = route.split('?').next().unwrap();
+        let selected = match scenario {
+            Scenario::Tick => !seed.name.starts_with("c/not-due-"),
+            Scenario::Guarded => true,
+            Scenario::Kick => seed.name == "kick",
+            Scenario::Cap => index >= 4,
+        };
+        let claimed = selected && scenario != Scenario::Kick;
+        assert_eq!(subscription.get::<_, bool>(4), claimed, "{}", seed.name);
+        assert_eq!(subscription.get::<_, bool>(8), !claimed);
+        let (status, error) = if !selected {
+            ("pending", None)
+        } else if scenario == Scenario::Guarded {
+            ("error", unreachable)
+        } else {
+            calls.push(expect_get(
+                &route,
+                seed.validators && scenario != Scenario::Kick,
+            ));
+            match path {
+                "/invalid-utf8" | "/garbage" | "/truncated" | "/incomplete-event" => {
+                    ("error", Some("no events could be parsed (1 errors)"))
+                }
+                "/allbad" => ("error", Some("no events could be parsed (2 errors)")),
+                "/partial" => ("partial", Some("1 of 2 events synced")),
+                "/nul" | "/bad-etag" => ("error", Some("sync failed — will retry next cycle")),
+                "/redir-loop" => {
+                    calls.extend((0..5).map(|_| expect_get(path, false)));
+                    ("error", unreachable)
+                }
+                "/redir" | "/redir-chain5" => {
+                    if path == "/redir-chain5" {
+                        calls.extend(
+                            (1..=4)
+                                .rev()
+                                .map(|i| expect_get(&format!("/chain{i}"), false)),
+                        );
+                    }
+                    calls.push(expect_get("/ok2", false));
+                    ("ok", None)
+                }
+                "/gone" | "/redir-loopback" | "/redir-private" | "/redir-noloc"
+                | "/redir-scheme" | "/big" => ("error", unreachable),
+                "/ok" | "/update" | "/nm" | "/empty" | "/no-validators" | "/exact" => ("ok", None),
+                _ => panic!("unexpected due feed {path}"),
+            }
+        };
+        assert_eq!(subscription.get::<_, &str>(0), status, "{}", seed.name);
+        assert_eq!(
+            subscription.get::<_, Option<&str>>(1),
+            error,
+            "{}",
+            seed.name
+        );
+        let (etag, modified) = match (status, path) {
+            ("ok", "/ok" | "/update") => (Some("\"v-ok\""), Some("Wed, 01 Jan 2040 00:00:00 GMT")),
+            ("ok", "/nm") => (Some("\"v-old\""), Some("Tue, 31 Dec 2039 00:00:00 GMT")),
+            _ => (None, None),
+        };
+        assert_eq!(subscription.get::<_, Option<&str>>(2), etag);
+        assert_eq!(subscription.get::<_, Option<&str>>(3), modified);
+        if !selected || status == "error" || path == "/nm" {
+            assert_eq!(
+                original_events(owner, seed.cal).await?,
+                seed.existing,
+                "failed, skipped and unchanged feeds must leave the calendar intact"
+            );
+        } else {
+            check_imports(path, &events(owner, seed.cal).await?);
+        }
+    }
+    let mut received = log.lock().unwrap().clone();
+    calls.sort();
+    received.sort();
+    assert_eq!(received, calls);
+    Ok(())
+}
 async fn start(owner: &tokio_postgres::Client) -> Result<String, BoxError> {
     Ok(owner.query_one("SELECT now()::text", &[]).await?.get(0))
 }
 
-async fn fixture_server() -> Result<(Log, tokio::task::JoinHandle<()>), BoxError> {
-    let listener = TcpListener::bind(("127.0.0.1", port())).await?;
+async fn fixture_server() -> Result<(u16, Log, tokio::task::JoinHandle<()>), BoxError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
     let log: Log = Arc::default();
     let task = tokio::spawn(serve(listener, log.clone()));
-    Ok((log, task))
+    Ok((port, log, task))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -480,20 +754,53 @@ async fn subscription_sync_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let world = seed_tick(&owner).await?;
-    let (log, server) = fixture_server().await?;
+    let (p, log, server) = fixture_server().await?;
+    let world = seed_tick(&owner, p).await?;
     let seeded_at = start(&owner).await?;
-    let recording = std::env::var_os("GOFREE_RECORD_SYNC").is_some();
-    let result = async {
-        if recording {
-            go_run(&db, "tick", &[]).await?;
-        } else {
-            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await;
-        }
-        let observation = observe(&owner, &world, &log, &seeded_at).await?;
-        finish("tick", observation, recording)
+    SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
+        .tick()
+        .await;
+    let result = check_sync(&owner, &world, &log, &seeded_at, Scenario::Tick).await;
+    server.abort();
+    clean(&owner).await?;
+    common::remove_blob_account(&owner, &world.account).await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_empty_calendar_clears_only_with_a_complete_valid_feed() -> Result<(), BoxError>
+{
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("subscription-sync") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let (p, log, server) = fixture_server().await?;
+    clean(&owner).await?;
+    let account = fixture::account(&owner, "gofree-sync").await?;
+    let mut subs = Vec::new();
+    for (index, path) in ["empty", "invalid-utf8", "truncated", "incomplete-event"]
+        .into_iter()
+        .enumerate()
+    {
+        let sub = seed_sub(
+            &owner,
+            &account,
+            path,
+            &format!("http://localhost:{p}/{path}"),
+            Poll::every_fifteen(Some(100 + index as i32)),
+            false,
+            &[("prior", "Existing")],
+        )
+        .await?;
+        subs.push(sub);
     }
-    .await;
+    let world = World { account, subs };
+    let seeded_at = start(&owner).await?;
+    SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
+        .tick()
+        .await;
+    let result = check_sync(&owner, &world, &log, &seeded_at, Scenario::Tick).await;
     server.abort();
     clean(&owner).await?;
     common::remove_blob_account(&owner, &world.account).await?;
@@ -509,7 +816,7 @@ async fn subscription_sync_guarded_client_refuses_loopback() -> Result<(), BoxEr
     let owner = db.connect().await?;
     clean(&owner).await?;
     let account = fixture::account(&owner, "gofree-sync").await?;
-    let p = port();
+    let (p, log, server) = fixture_server().await?;
     let mut subs = Vec::new();
     for (n, url) in [
         format!("http://127.0.0.1:{p}/ok"),
@@ -524,25 +831,25 @@ async fn subscription_sync_guarded_client_refuses_loopback() -> Result<(), BoxEr
     .into_iter()
     .enumerate()
     {
-        subs.push(seed_sub(&owner, &account, &format!("g{n}"), &url, NULL, 15, false, &[]).await?);
+        subs.push(
+            seed_sub(
+                &owner,
+                &account,
+                &format!("g{n}"),
+                &url,
+                Poll::every_fifteen(None),
+                false,
+                &[],
+            )
+            .await?,
+        );
     }
     let world = World { account, subs };
-    let (log, server) = fixture_server().await?;
     let seeded_at = start(&owner).await?;
-    let recording = std::env::var_os("GOFREE_RECORD_SYNC").is_some();
-    let result = async {
-        if recording {
-            go_run(&db, "guarded", &[]).await?;
-        } else {
-            SubscriptionSync::new(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await;
-        }
-        let observation = observe(&owner, &world, &log, &seeded_at).await?;
-        if observation["requests"].as_array().is_some_and(|r| !r.is_empty()) {
-            return Err("the guarded client reached the loopback fixture".into());
-        }
-        finish("guarded", observation, recording)
-    }
-    .await;
+    SubscriptionSync::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
+        .tick()
+        .await;
+    let result = check_sync(&owner, &world, &log, &seeded_at, Scenario::Guarded).await;
     server.abort();
     clean(&owner).await?;
     common::remove_blob_account(&owner, &world.account).await?;
@@ -558,38 +865,40 @@ async fn subscription_sync_kick_fetches_one_subscription_now() -> Result<(), Box
     let owner = db.connect().await?;
     clean(&owner).await?;
     let account = fixture::account(&owner, "gofree-sync").await?;
-    let p = port();
+    let (p, log, server) = fixture_server().await?;
     // The route stamps last_fetch_at on insert; the kicked row carries stale
     // validators that RefreshSubscriptionNow must ignore, and a second due row must
     // be left alone (it is not part of the kick).
-    let kicked = seed_sub(&owner, &account, "kick", &format!("http://localhost:{p}/ok"), "now()", 15, true, &[("stale", "Stale")]).await?;
-    let other = seed_sub(&owner, &account, "other", &format!("http://localhost:{p}/ok2"), NULL, 15, false, &[]).await?;
+    let kicked = seed_sub(
+        &owner,
+        &account,
+        "kick",
+        &format!("http://localhost:{p}/ok"),
+        Poll::every_fifteen(Some(0)),
+        true,
+        &[("stale", "Stale")],
+    )
+    .await?;
+    let other = seed_sub(
+        &owner,
+        &account,
+        "other",
+        &format!("http://localhost:{p}/ok2"),
+        Poll::every_fifteen(None),
+        false,
+        &[],
+    )
+    .await?;
     let (kick_sub, kick_cal, kick_url) = (kicked.sub, kicked.cal, kicked.url.clone());
-    let world = World { account, subs: vec![kicked, other] };
-    let (log, server) = fixture_server().await?;
+    let world = World {
+        account,
+        subs: vec![kicked, other],
+    };
     let seeded_at = start(&owner).await?;
-    let recording = std::env::var_os("GOFREE_RECORD_SYNC").is_some();
-    let result = async {
-        if recording {
-            go_run(
-                &db,
-                "kick",
-                &[
-                    ("GOFREE_SYNC_SUB", kick_sub.to_string()),
-                    ("GOFREE_SYNC_CAL", kick_cal.to_string()),
-                    ("GOFREE_SYNC_URL", kick_url.clone()),
-                ],
-            )
-            .await?;
-        } else {
-            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?)
-                .refresh_now(kick_sub, kick_cal, kick_url.clone())
-                .await;
-        }
-        let observation = observe(&owner, &world, &log, &seeded_at).await?;
-        finish("kick", observation, recording)
-    }
-    .await;
+    SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
+        .refresh_now(kick_sub, kick_cal, kick_url)
+        .await;
+    let result = check_sync(&owner, &world, &log, &seeded_at, Scenario::Kick).await;
     server.abort();
     clean(&owner).await?;
     common::remove_blob_account(&owner, &world.account).await?;
@@ -605,42 +914,31 @@ async fn subscription_sync_batch_cap() -> Result<(), BoxError> {
     let owner = db.connect().await?;
     clean(&owner).await?;
     let account = fixture::account(&owner, "gofree-sync").await?;
-    let p = port();
+    let (p, log, server) = fixture_server().await?;
     let mut subs = Vec::new();
     // Twenty-four due feeds, one age each: one tick claims the twenty oldest.
     for n in 1..=24 {
         subs.push(
-            seed_sub(&owner, &account, &format!("cap{n}"), &format!("http://localhost:{p}/no-validators?cap{n}"), &format!("now() - interval '{n} days'"), 15, false, &[]).await?,
+            seed_sub(
+                &owner,
+                &account,
+                &format!("cap{n}"),
+                &format!("http://localhost:{p}/no-validators?cap{n}"),
+                Poll::every_fifteen(Some(n * 1440)),
+                false,
+                &[],
+            )
+            .await?,
         );
     }
     let world = World { account, subs };
-    let (log, server) = fixture_server().await?;
     let seeded_at = start(&owner).await?;
-    let recording = std::env::var_os("GOFREE_RECORD_SYNC").is_some();
-    let result = async {
-        if recording {
-            go_run(&db, "tick", &[]).await?;
-        } else {
-            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await;
-        }
-        let observation = observe(&owner, &world, &log, &seeded_at).await?;
-        finish("cap", observation, recording)
-    }
-    .await;
+    SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
+        .tick()
+        .await;
+    let result = check_sync(&owner, &world, &log, &seeded_at, Scenario::Cap).await;
     server.abort();
     clean(&owner).await?;
     common::remove_blob_account(&owner, &world.account).await?;
     result
-}
-
-/// Host Go module cache for the Go recorder container (GOFREE_GO_MOD_CACHE, default $HOME/go/pkg/mod).
-#[allow(dead_code)]
-fn gofree_go_mod_mount() -> String {
-    let host = std::env::var("GOFREE_GO_MOD_CACHE").unwrap_or_else(|_| {
-        format!(
-            "{}/go/pkg/mod",
-            std::env::var("HOME").unwrap_or_else(|_| "/root".into())
-        )
-    });
-    format!("{host}:/root/go/pkg/mod")
 }

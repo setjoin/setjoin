@@ -1,6 +1,4 @@
-//! Slice `dlp` (#325): Go's `admin.DLPHandler` (pattern list and replace),
-//! `admin.AntiPhishHandler` (anti-phishing configuration) and
-//! `admin.LinkProtectAuditHandler` (the click audit list).
+//! DLP pattern administration, anti-phishing configuration and click audits.
 //!
 //! The gateway adapter checks the console gate (`requireMailPerm`, `requireMailSecurity`,
 //! `requireSecurityWrite`, `requireLogsPerm`) first. `dlp_policies`, `system_config` and
@@ -12,7 +10,7 @@ use super::{command, deadline, done, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
-/// `actionToSeverity`.
+/// Project a stored action into the public severity.
 pub fn action_to_severity(action: &str) -> &'static str {
     match action {
         "block" => "critical",
@@ -22,7 +20,7 @@ pub fn action_to_severity(action: &str) -> &'static str {
     }
 }
 
-/// `severityToAction`.
+/// Store the action corresponding to a validated severity.
 pub fn severity_to_action(severity: &str) -> &'static str {
     match severity {
         "critical" => "block",
@@ -32,7 +30,7 @@ pub fn severity_to_action(severity: &str) -> &'static str {
     }
 }
 
-/// One submitted pattern row (`id` is read by Go and ignored on write).
+/// One submitted pattern. The database assigns IDs on replacement.
 #[derive(Default, Clone)]
 pub struct Pattern {
     pub name: String,
@@ -79,9 +77,9 @@ fn s(text: &str) -> String {
 
 /// Why the replace did not commit.
 pub enum ReplaceError {
-    /// Go's `failed to clear patterns` (500).
+    /// Removing the old list failed (500).
     Clear,
-    /// Go's `failed to save patterns` (500).
+    /// Saving the replacement failed (500).
     Save,
     /// The commit outcome is unknown (503).
     Unknown([u8; 16]),
@@ -95,17 +93,13 @@ pub async fn patterns_put(
     patterns: &[Pattern],
     operation: [u8; 16],
 ) -> Result<(), ReplaceError> {
-    // pgx caps a statement at 65535 bind parameters; Go sends five per row.
-    if patterns.len() * 5 > 65535 {
-        return Err(ReplaceError::Save);
-    }
-    let names: Vec<String> = patterns.iter().map(|p| p.name.clone()).collect();
+    let names: Vec<_> = patterns.iter().map(|p| p.name.as_str()).collect();
     let enabled: Vec<bool> = patterns.iter().map(|p| p.enabled).collect();
-    let actions: Vec<String> = patterns
+    let actions: Vec<_> = patterns
         .iter()
-        .map(|p| severity_to_action(&p.severity).to_owned())
+        .map(|p| severity_to_action(&p.severity))
         .collect();
-    let regexes: Vec<String> = patterns.iter().map(|p| p.regex.clone()).collect();
+    let regexes: Vec<_> = patterns.iter().map(|p| p.regex.as_str()).collect();
     let digest = format!(
         "dlp.patterns.put:{}",
         patterns
@@ -264,7 +258,7 @@ pub async fn audit_list(
     let since_text: Option<String> = since.map(str::to_owned);
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::LINK_PROTECT_AUDIT_LIST,
             &[&since_text, &url_hash, &limit],
         )

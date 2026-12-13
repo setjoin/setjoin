@@ -1,19 +1,11 @@
-//! F03 slice `policies` frozen-Go oracle, replayed without a Go upstream.
+//! Conditional access policy decisions and durable state through the console.
 use crate::ca_policies_oracle;
 use crate::common;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            ca_policies_oracle::run($action, $kind, None).await
-        }
-    };
-}
-macro_rules! fault {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            ca_policies_oracle::run($action, $kind, Some($fault)).await
+            ca_policies_oracle::run($action, $kind).await
         }
     };
 }
@@ -24,7 +16,6 @@ case!(list_invalid, "list", "invalid");
 case!(list_denied, "list", "denied");
 case!(list_deleted, "list", "deleted");
 case!(list_zero, "list", "zero");
-case!(list_status_mutant, "list", "success-status-mutant");
 
 case!(create_success, "create", "success");
 case!(create_foreign, "create", "foreign");
@@ -51,7 +42,6 @@ case!(create_null_docs, "create", "null-docs");
 case!(create_folded, "create", "folded");
 case!(create_default_state, "create", "default-state");
 case!(create_priority, "create", "priority");
-case!(create_status_mutant, "create", "success-status-mutant");
 
 case!(update_success, "update", "success");
 case!(update_foreign, "update", "foreign");
@@ -69,7 +59,6 @@ case!(update_lockout, "update", "lockout");
 case!(update_session, "update", "session");
 case!(update_bad_session, "update", "bad-session");
 case!(update_folded, "update", "folded");
-case!(update_status_mutant, "update", "success-status-mutant");
 
 case!(delete_success, "delete", "success");
 case!(delete_foreign, "delete", "foreign");
@@ -77,7 +66,6 @@ case!(delete_invalid, "delete", "invalid");
 case!(delete_repeat, "delete", "repeat");
 case!(delete_denied, "delete", "denied");
 case!(delete_missing, "delete", "missing");
-case!(delete_status_mutant, "delete", "success-status-mutant");
 
 case!(restore_success, "restore", "success");
 case!(restore_foreign, "restore", "foreign");
@@ -86,7 +74,6 @@ case!(restore_repeat, "restore", "repeat");
 case!(restore_denied, "restore", "denied");
 case!(restore_missing, "restore", "missing");
 case!(restore_conflict, "restore", "conflict");
-case!(restore_status_mutant, "restore", "success-status-mutant");
 
 case!(promote_preview_blocked, "promote", "preview-blocked");
 case!(promote_preview_clean, "promote", "preview-clean");
@@ -102,7 +89,6 @@ case!(promote_already_on, "promote", "already-on");
 case!(promote_missing, "promote", "missing");
 case!(promote_missing_confirm, "promote", "missing-confirm");
 case!(promote_folded, "promote", "folded");
-case!(promote_status_mutant, "promote", "success-status-mutant");
 
 case!(restore_from_audit_success, "restore-from-audit", "success");
 case!(restore_from_audit_foreign, "restore-from-audit", "foreign");
@@ -125,11 +111,6 @@ case!(
     "missing-audit"
 );
 case!(restore_from_audit_folded, "restore-from-audit", "folded");
-case!(
-    restore_from_audit_status_mutant,
-    "restore-from-audit",
-    "success-status-mutant"
-);
 
 case!(reorder_success, "reorder", "success");
 case!(reorder_foreign, "reorder", "foreign");
@@ -141,14 +122,16 @@ case!(reorder_null, "reorder", "null");
 case!(reorder_bad_element, "reorder", "bad-element");
 case!(reorder_missing_ids, "reorder", "missing-ids");
 case!(reorder_null_element, "reorder", "null-element");
-case!(reorder_status_mutant, "reorder", "success-status-mutant");
 
-fault!(create_no_audit_fault, "create", "success", "no-audit");
-fault!(create_no_notify_fault, "create", "success", "no-notify");
-fault!(create_double_bump_fault, "create", "success", "double-bump");
-fault!(
-    list_no_tenant_filter_fault,
-    "list",
-    "success",
-    "no-tenant-filter"
-);
+case!(create_webmail_grant_summary, "create", "webmail");
+case!(create_contradictory_action, "create", "mismatch");
+case!(create_explicitly_off, "create", "explicit-off");
+case!(create_unknown_field, "create", "unknown");
+case!(create_null_name, "create", "null-name");
+case!(create_unknown_wrapper, "create", "wrapper");
+case!(create_duplicate_key, "create", "duplicate");
+case!(create_bad_exclusion, "create", "bad-exclusion");
+case!(create_bad_group, "create", "bad-group");
+case!(promote_wrong_field, "promote", "unknown");
+case!(audit_restore_unknown_field, "restore-from-audit", "unknown");
+case!(promote_null_confirmation, "promote", "null-confirm");

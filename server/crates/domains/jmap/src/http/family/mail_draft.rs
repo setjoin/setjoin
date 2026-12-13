@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use serde_json::{value::RawValue, Value};
+#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 
 use super::args::{decode, Kind};
@@ -88,52 +89,7 @@ pub(super) const METHODS: &[Method] = &[
     },
 ];
 
-fn parse_uuid(raw: &str) -> Option<String> {
-    if !raw.is_ascii() {
-        return None;
-    }
-    let hex: String = match raw.len() {
-        32 => raw.to_ascii_lowercase(),
-        36 => {
-            let bytes = raw.as_bytes();
-            if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
-                return None;
-            }
-            let mut out = String::with_capacity(32);
-            out.push_str(&raw[..8]);
-            out.push_str(&raw[9..13]);
-            out.push_str(&raw[14..18]);
-            out.push_str(&raw[19..23]);
-            out.push_str(&raw[24..]);
-            out.to_ascii_lowercase()
-        }
-        38 if raw.starts_with('{') && raw.ends_with('}') => return parse_uuid(&raw[1..37]),
-        45 if raw
-            .get(..9)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:")) =>
-        {
-            return parse_uuid(&raw[9..]);
-        }
-        _ => return None,
-    };
-    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    if hex.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let mut canonical = String::with_capacity(36);
-    canonical.push_str(&hex[..8]);
-    canonical.push('-');
-    canonical.push_str(&hex[8..12]);
-    canonical.push('-');
-    canonical.push_str(&hex[12..16]);
-    canonical.push('-');
-    canonical.push_str(&hex[16..20]);
-    canonical.push('-');
-    canonical.push_str(&hex[20..]);
-    Some(canonical)
-}
+use super::seam::parse_nonzero_uuid as parse_uuid;
 
 fn parse_positive_i64(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|&value| value > 0)
@@ -147,6 +103,7 @@ fn parse_rfc3339(raw: &str) -> Option<String> {
     super::seam::parse_rfc3339(raw)
 }
 
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let sum = Sha256::digest(bytes);
@@ -160,8 +117,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn request_digest<T: Serialize>(value: &T) -> Result<String, MethodError> {
     let raw = serde_json::to_string(value).map_err(|_| MethodError::server_fail())?;
-    let compacted = super::go_compact(&raw).ok_or_else(MethodError::server_fail)?;
-    Ok(sha256_hex(compacted.as_bytes()))
+    let compacted = super::compact_json(&raw).ok_or_else(MethodError::server_fail)?;
+    Ok(super::seam::request_digest_v1(&compacted))
 }
 
 #[derive(Serialize)]
@@ -251,7 +208,6 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("ids", Kind::Strings)],
         )
         .map_err(|_| MethodError::new("invalidArguments", "invalid shared draft query"))?;
@@ -296,7 +252,6 @@ fn open<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -350,7 +305,6 @@ fn lease<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -424,7 +378,6 @@ fn save<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -500,7 +453,6 @@ fn replace<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -552,7 +504,7 @@ fn replace<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             base_revision: args.str("baseRevision"),
             draft: draft_raw_value,
         })?;
-        let draft_json = super::go_compact(draft_raw).ok_or_else(MethodError::server_fail)?;
+        let draft_json = super::compact_json(draft_raw).ok_or_else(MethodError::server_fail)?;
         let raw = write(
             cx,
             &scope,
@@ -579,7 +531,6 @@ fn comment_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("threadId", Kind::Str),
@@ -630,7 +581,6 @@ fn comment_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("threadId", Kind::Str),
@@ -803,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn request_digest_mirrors_go_struct_marshaling() {
+    fn persisted_v1_draft_digests_are_stable() {
         let open = request_digest(&OpenDigest {
             account_id: "100",
             operation_id: "11111111-1111-4111-8111-111111111111",

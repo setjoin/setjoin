@@ -403,12 +403,12 @@ fn validate_cohort(root: &Path, id: &str) -> Result<()> {
     let managed = entry_exists(&dir.join("manifest.json"))?;
     // #507: a stray adoption.json must never divert a managed release onto the
     // weaker self-hashed path.
-    #[cfg(not(feature = "oracle-mutants"))]
+
     ensure!(
         !(adopted && managed),
         "release carries both adoption.json and manifest.json"
     );
-    if adopted && !(managed && cfg!(not(feature = "oracle-mutants"))) {
+    if adopted && !(managed) {
         let e: serde_json::Value =
             serde_json::from_slice(&read(&dir.join("adoption.json"), 1 << 20, false)?)?;
         ensure!(
@@ -451,7 +451,7 @@ fn validate_cohort(root: &Path, id: &str) -> Result<()> {
 /// clock is the manifest's own published_at), and every installed core file must
 /// match its signed artifact size and SHA-256. Local `manifest.digest` and
 /// `installed.evidence.json` are only self-consistency and prove nothing alone.
-#[cfg_attr(feature = "oracle-mutants", allow(dead_code))]
+
 pub fn verify_authentic(dir: &Path, id: &str, roots: &Path) -> Result<()> {
     use setjoin_release_format::{Purpose, TrustStore, VerifyOptions, MIN_VERIFICATION_THRESHOLD};
     let raw = read(&dir.join("manifest.json"), 1 << 20, false)?;

@@ -1,6 +1,6 @@
 //! Calendar booking, free/busy, and subscription HTTP handlers (#684).
 use super::{
-    bare, language, ok_json, problem_reply, random_operation, reducer, rolled_back, status_json,
+    language, ok_json, problem_reply, random_operation, reducer, rolled_back, status_json,
     unknown_outcome, Body, BoxFuture, RequestContext,
 };
 use crate::booking_mail::{self, BookingMailObjectStore, BookingMailQueue};
@@ -10,12 +10,11 @@ use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::Authorized;
 use setjoin_edge_contract::routes::path_score;
-use setjoin_http_wire::input::time::timestamp;
-use setjoin_http_wire::input::{fold, go_json_bytes};
+use setjoin_http_wire::input::time::{parse_time, timestamptz};
+use setjoin_http_wire::json_string;
 use setjoin_http_wire::problem::Problem;
-use setjoin_http_wire::query::{segment, segment_path, unescape_percent};
-use setjoin_http_wire::response::plain_line;
-use setjoin_http_wire::{go_string, go_utf8};
+use setjoin_http_wire::query::{segment, segment_path};
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -128,14 +127,14 @@ pub fn is_public(what: Action) -> bool {
 }
 
 fn decode(segment: &str) -> String {
-    go_utf8(&unescape_percent(segment))
+    setjoin_http_wire::query::path_text(segment)
 }
 
 fn query_get(raw: Option<&str>, name: &str) -> String {
     setjoin_http_wire::query::query_param(raw, name).unwrap_or_default()
 }
 
-// ---- Go's `json.NewDecoder(...).Decode(&struct)` ----
+// Booking and free/busy DTOs use exact wire names.
 
 macro_rules! fields {
     ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
@@ -155,7 +154,7 @@ macro_rules! fields {
                     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
                         let mut body = $name::default();
                         while let Some(key) = map.next_key::<String>()? {
-                            match fold(&key).as_str() {
+                            match key.as_str() {
                                 $($key => {
                                     if let Some(value) = map.next_value::<Option<$ty>>()? {
                                         body.$field = value;
@@ -225,43 +224,32 @@ enum BodyError {
     Invalid,
 }
 
-async fn first_value(r: &mut Request<Body>, cap: usize) -> Result<Vec<u8>, BodyError> {
-    let (bytes, capped) = setjoin_http_wire::input::read_capped(r, cap)
+async fn document(r: &mut Request<Body>, cap: usize) -> Result<Vec<u8>, BodyError> {
+    let bytes = setjoin_http_wire::input::read_body(r, cap)
         .await
-        .map_err(|_| BodyError::Invalid)?;
-    let fixed = go_json_bytes(&bytes);
-    let mut stream =
-        serde_json::Deserializer::from_slice(&fixed).into_iter::<serde::de::IgnoredAny>();
-    match stream.next() {
-        Some(Ok(_)) => {
-            let end = stream.byte_offset();
-            let start = fixed
-                .iter()
-                .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-                .unwrap_or(0);
-            Ok(fixed[start..end].to_vec())
-        }
-        Some(Err(e)) if e.is_eof() && capped => Err(BodyError::TooLarge),
-        _ => Err(BodyError::Invalid),
-    }
+        .map_err(|status| {
+            if status == 413 {
+                BodyError::TooLarge
+            } else {
+                BodyError::Invalid
+            }
+        })?;
+    setjoin_http_wire::input::json_text(&bytes).map_err(|_| BodyError::Invalid)?;
+    Ok(bytes)
 }
 
 async fn decode_body<T: serde::de::DeserializeOwned>(
     r: &mut Request<Body>,
     cap: usize,
 ) -> Result<T, BodyError> {
-    let raw = first_value(r, cap).await?;
+    let raw = document(r, cap).await?;
     serde_json::from_slice(&raw).map_err(|_| BodyError::Invalid)
-}
-
-fn go_space(c: char) -> bool {
-    c.is_whitespace()
 }
 
 pub use crate::worker::subscription_sync::normalize_webcal;
 
 fn render_subscriptions(rows: &[crate::Subscription]) -> String {
-    use setjoin_http_wire::go_string as s;
+    use setjoin_http_wire::json_string as s;
     let optional = |value: &Option<String>| value.as_deref().map_or("null".to_owned(), s);
     let items: Vec<String> = rows
         .iter()
@@ -295,9 +283,6 @@ impl Out<'_> {
     }
     fn status(&self, status: u16, body: String) -> Response<Body> {
         status_json(status, body, self.c, &self.id)
-    }
-    fn bare(&self, status: u16, detail: &str) -> Response<Body> {
-        bare(status, detail, self.c.scheme, &self.id)
     }
     fn problem(&self, status: u16, detail: &str) -> Response<Body> {
         problem_reply(
@@ -354,33 +339,35 @@ pub async fn handle(
     match what {
         Action::PageList | Action::PagePut | Action::PageDelete => {
             let Some(auth) = auth else {
-                return out.bare(401, "Unauthorized");
+                return status_problem(401, "Unauthorized", out.c.scheme, &out.id);
             };
             match crate::booking_enabled(tx).await {
                 Ok(true) => {}
-                Ok(false) | Err(_) => return out.bare(404, "not found"),
+                Ok(false) | Err(_) => {
+                    return status_problem(404, "not found", out.c.scheme, &out.id)
+                }
             }
             let actor = auth.context();
             if actor.mailbox_id() == 0 {
-                return out.bare(404, "mailbox not found");
+                return status_problem(404, "mailbox not found", out.c.scheme, &out.id);
             }
             let Ok(mb) = tx
                 .mint_primary_mailbox_from_authorized(&auth, &client_ip)
                 .await
             else {
-                return out.bare(500, "database error");
+                return status_problem(500, "database error", out.c.scheme, &out.id);
             };
             let Ok(cal) = mb.require_manage_calendar() else {
-                return out.bare(403, "Forbidden");
+                return status_problem(403, "Forbidden", out.c.scheme, &out.id);
             };
             match what {
                 Action::PageList => match crate::page_list(tx, &cal).await {
                     Ok(text) => out.ok(text),
-                    Err(_) => out.bare(500, "database error"),
+                    Err(_) => status_problem(500, "database error", out.c.scheme, &out.id),
                 },
                 Action::PagePut => {
-                    let Ok(raw) = first_value(&mut r, 16 << 10).await else {
-                        return out.bare(400, "invalid JSON");
+                    let Ok(raw) = document(&mut r, 16 << 10).await else {
+                        return status_problem(400, "invalid JSON", out.c.scheme, &out.id);
                     };
                     let Ok(page) = String::from_utf8(raw) else {
                         return out.problem(500, "request failed");
@@ -398,7 +385,7 @@ pub async fn handle(
                 }
                 _ => {
                     let Ok(page) = query_get(r.uri().query(), "id").parse::<i64>() else {
-                        return out.bare(400, "id is required");
+                        return status_problem(400, "id is required", out.c.scheme, &out.id);
                     };
                     match crate::page_delete(tx, &cal, page, operation).await {
                         CommandOutcome::Committed(text) => out.ok(text),
@@ -413,42 +400,46 @@ pub async fn handle(
         }
         Action::FreeBusy => match auth {
             Some(auth) => free_busy(tx, r, &c, &out, auth).await,
-            None => out.bare(401, "Unauthorized"),
+            None => status_problem(401, "Unauthorized", out.c.scheme, &out.id),
         },
         Action::SubscriptionList => {
             let Some(auth) = auth else {
-                return out.bare(401, "Unauthorized");
+                return status_problem(401, "Unauthorized", out.c.scheme, &out.id);
             };
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                return out.bare(500, "database error");
+                return status_problem(500, "database error", out.c.scheme, &out.id);
             };
             match crate::subscriptions(tx, &user).await {
                 Ok(rows) => out.json(200, render_subscriptions(&rows)),
-                Err(_) => out.bare(500, "database error"),
+                Err(_) => status_problem(500, "database error", out.c.scheme, &out.id),
             }
         }
         Action::SubscriptionDelete => {
             let Some(auth) = auth else {
-                return out.bare(401, "Unauthorized");
+                return status_problem(401, "Unauthorized", out.c.scheme, &out.id);
             };
             let Ok(subscription) = segment(&path, 4).parse::<i64>() else {
-                return out.bare(400, "invalid id");
+                return status_problem(400, "invalid id", out.c.scheme, &out.id);
             };
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                return out.bare(500, "database error");
+                return status_problem(500, "database error", out.c.scheme, &out.id);
             };
             match crate::unsubscribe(tx, &user, subscription, operation).await {
                 CommandOutcome::Committed(true) => {
                     setjoin_http_wire::response::no_content(c.scheme, &out.id)
                 }
-                CommandOutcome::Committed(false) => out.bare(404, "subscription not found"),
-                CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
+                CommandOutcome::Committed(false) => {
+                    status_problem(404, "subscription not found", out.c.scheme, &out.id)
+                }
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", out.c.scheme, &out.id)
+                }
                 CommandOutcome::Unknown { operation } => out.unknown(operation),
             }
         }
         Action::SubscriptionCreate => {
             let Some(auth) = auth else {
-                return out.bare(401, "Unauthorized");
+                return status_problem(401, "Unauthorized", out.c.scheme, &out.id);
             };
             subscribe(&deps, r, &c, &out, &auth, operation).await
         }
@@ -465,7 +456,7 @@ async fn public(
 ) -> Response<Body> {
     match crate::booking_enabled(deps.tx).await {
         Ok(true) => {}
-        Ok(false) | Err(_) => return out.bare(404, "not found"),
+        Ok(false) | Err(_) => return status_problem(404, "not found", out.c.scheme, &out.id),
     }
     let decoded = decode(path);
     let slug = segment(path, 4);
@@ -476,7 +467,7 @@ async fn public(
     match what {
         Action::Meta => match deps.booking.public_get(&slug).await {
             Ok(Some(text)) => out.ok(text),
-            Ok(None) => out.bare(404, "not found"),
+            Ok(None) => status_problem(404, "not found", out.c.scheme, &out.id),
             Err(f) => out.reducer(&f, true),
         },
         Action::Slots => {
@@ -493,18 +484,22 @@ async fn public(
         Action::Book => {
             let body = match decode_body::<BookBody>(&mut r, 16 << 10).await {
                 Ok(body) => body,
-                Err(BodyError::TooLarge) => return out.bare(413, "request body too large"),
-                Err(BodyError::Invalid) => return out.bare(400, "invalid JSON"),
+                Err(BodyError::TooLarge) => {
+                    return status_problem(413, "request body too large", out.c.scheme, &out.id)
+                }
+                Err(BodyError::Invalid) => {
+                    return status_problem(400, "invalid JSON", out.c.scheme, &out.id)
+                }
             };
             const SUCCESS: &str = "{\"ok\":true,\"verificationSent\":true}";
             if !body.website.is_empty() {
                 return out.ok(SUCCESS.into());
             }
-            if setjoin_contracts::go_time::parse_rfc3339(&body.start).is_err() {
-                return out.bare(400, "invalid start");
+            if parse_time(&body.start).is_err() {
+                return status_problem(400, "invalid start", out.c.scheme, &out.id);
             }
             if !booking_mail::valid_address(&body.email) {
-                return out.bare(400, "invalid email");
+                return status_problem(400, "invalid email", out.c.scheme, &out.id);
             }
             let Some((token, hash)) = booking_mail::token() else {
                 return out.problem(500, "request failed");
@@ -514,7 +509,7 @@ async fn public(
                 Some(Texts(map)) => {
                     let items: Vec<String> = map
                         .iter()
-                        .map(|(k, v)| format!("{}:{}", go_string(k), go_string(v)))
+                        .map(|(k, v)| format!("{}:{}", json_string(k), json_string(v)))
                         .collect();
                     format!("{{{}}}", items.join(","))
                 }
@@ -557,8 +552,12 @@ async fn public(
         Action::Confirm => {
             let body = match decode_body::<TokenBody>(&mut r, 16 << 10).await {
                 Ok(body) => body,
-                Err(BodyError::TooLarge) => return out.bare(413, "request body too large"),
-                Err(BodyError::Invalid) => return out.bare(400, "invalid JSON"),
+                Err(BodyError::TooLarge) => {
+                    return status_problem(413, "request body too large", out.c.scheme, &out.id)
+                }
+                Err(BodyError::Invalid) => {
+                    return status_problem(400, "invalid JSON", out.c.scheme, &out.id)
+                }
             };
             let Some((cancel_token, cancel_hash)) = booking_mail::token() else {
                 return out.problem(500, "request failed");
@@ -595,8 +594,12 @@ async fn public(
         _ => {
             let body = match decode_body::<TokenBody>(&mut r, 16 << 10).await {
                 Ok(body) => body,
-                Err(BodyError::TooLarge) => return out.bare(413, "request body too large"),
-                Err(BodyError::Invalid) => return out.bare(400, "invalid JSON"),
+                Err(BodyError::TooLarge) => {
+                    return status_problem(413, "request body too large", out.c.scheme, &out.id)
+                }
+                Err(BodyError::Invalid) => {
+                    return status_problem(400, "invalid JSON", out.c.scheme, &out.id)
+                }
             };
             let cancel_hash = booking_mail::sha256_hex(&body.token);
             match deps.booking.cancel(&cancel_hash).await {
@@ -616,11 +619,11 @@ async fn free_busy(
 ) -> Response<Body> {
     match crate::caldav_enabled(tx).await {
         Ok(true) => {}
-        _ => return plain_line(404, "404 page not found", c.scheme, &out.id),
+        _ => return status_problem(404, "not found", c.scheme, &out.id),
     }
     let client_ip = c.client_ip.to_string();
     let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-        return out.bare(500, "database error");
+        return status_problem(500, "database error", out.c.scheme, &out.id);
     };
     let entitled = tokio::time::timeout(
         setjoin_authz::precheck_timeout(),
@@ -639,8 +642,7 @@ async fn free_busy(
             .instance(&out.path);
         return super::render_problem(&p, Some(&out.language), c.scheme, &out.id);
     }
-    let error =
-        |status: u16, text: &str| out.json(status, format!("{{\"error\":{}}}\n", go_string(text)));
+    let error = |status: u16, text: &str| status_problem(status, text, c.scheme, &out.id);
     let body = match decode_body::<FreeBusyBody>(&mut r, 64 << 10).await {
         Ok(body) => body,
         Err(_) => return error(400, "invalid request body"),
@@ -658,18 +660,16 @@ async fn free_busy(
     if body.end.is_empty() {
         return error(400, "end is required");
     }
-    let start = match setjoin_contracts::go_time::parse_rfc3339(&body.start) {
-        Ok(t) => t,
-        Err(e) => return error(400, &format!("invalid start: {e}")),
+    let Ok(start) = parse_time(&body.start) else {
+        return error(400, "invalid start");
     };
-    let end = match setjoin_contracts::go_time::parse_rfc3339(&body.end) {
-        Ok(t) => t,
-        Err(e) => return error(400, &format!("invalid end: {e}")),
+    let Ok(end) = parse_time(&body.end) else {
+        return error(400, "invalid end");
     };
     if start >= end {
         return error(400, "start must be before end");
     }
-    if end.signed_duration_since(start) > jiff::SignedDuration::from_hours(366 * 24) {
+    if end.duration_since(start) > jiff::SignedDuration::from_hours(366 * 24) {
         return error(400, "free/busy window is limited to 366 days per request");
     }
     if auth.context().mailbox_id() == 0 {
@@ -684,9 +684,7 @@ async fn free_busy(
     let Ok(cal) = mb.require_manage_calendar() else {
         return error(403, "no primary mailbox for caller");
     };
-    let (Ok(from), Ok(to)) = (timestamp(&body.start), timestamp(&body.end)) else {
-        return error(500, "free/busy query failed");
-    };
+    let (from, to) = (timestamptz(start), timestamptz(end));
     let mut ids = users;
     ids.extend(rooms.iter().copied());
     let text = match crate::free_busy(tx, &cal, &ids, &from, &to).await {
@@ -722,11 +720,7 @@ async fn free_busy(
                     };
                     let time = |name: &str| -> Result<String, ()> {
                         match item.get(name) {
-                            Some(serde_json::Value::String(s)) => {
-                                let parsed =
-                                    setjoin_contracts::go_time::parse_rfc3339(s).map_err(|_| ())?;
-                                Ok(setjoin_contracts::go_time::format_rfc3339_nano(&parsed))
-                            }
+                            Some(serde_json::Value::String(s)) => Ok(parse_time(s)?.to_string()),
                             None | Some(serde_json::Value::Null) => {
                                 Ok("0001-01-01T00:00:00Z".to_owned())
                             }
@@ -744,7 +738,7 @@ async fn free_busy(
                     };
                     items.push(format!(
                         "{{\"start\":\"{start}\",\"end\":\"{end}\",\"status\":{}}}",
-                        go_string(&status)
+                        json_string(&status)
                     ));
                 }
                 format!("[{}]", items.join(","))
@@ -759,9 +753,9 @@ async fn free_busy(
         }
         rendered.push(format!(
             "{{\"entity_id\":{},\"email\":{},\"type\":{},\"intervals\":{intervals}}}",
-            go_string(&entity),
-            go_string(&email),
-            go_string(&kind),
+            json_string(&entity),
+            json_string(&email),
+            json_string(&kind),
         ));
     }
     out.json(200, format!("{{\"results\":[{}]}}\n", rendered.join(",")))
@@ -778,38 +772,51 @@ async fn subscribe(
     let tx = deps.tx;
     let client_ip = c.client_ip.to_string();
     let Ok(user) = tx.mint_user_from_authorized(auth, &client_ip).await else {
-        return out.bare(503, "unable to verify calendar subscription budget");
+        return status_problem(
+            503,
+            "unable to verify calendar subscription budget",
+            out.c.scheme,
+            &out.id,
+        );
     };
     match crate::subscription_count(tx, &user).await {
-        Err(_) => return out.bare(503, "unable to verify calendar subscription budget"),
+        Err(_) => {
+            return status_problem(
+                503,
+                "unable to verify calendar subscription budget",
+                out.c.scheme,
+                &out.id,
+            )
+        }
         Ok(n) if n >= crate::MAX_SUBSCRIPTIONS_PER_USER => {
-            return out.bare(
+            return status_problem(
                 409,
                 &format!(
                     "calendar subscription limit reached ({}); remove one before creating another",
                     crate::MAX_SUBSCRIPTIONS_PER_USER
                 ),
+                out.c.scheme,
+                &out.id,
             )
         }
         Ok(_) => {}
     }
     // The subscription endpoint decodes one value from the original
     // request body. Booking and free/busy enforce separate byte limits.
-    let body = match setjoin_http_wire::input::read_first_json::<SubscribeBody>(&mut r, usize::MAX)
-        .await
-    {
-        Ok(body) => body,
-        Err(()) => return out.bare(400, "invalid request body"),
-    };
-    let trimmed = body.url.trim_matches(go_space);
+    let body =
+        match setjoin_http_wire::input::read_json_object::<SubscribeBody>(&mut r, 1 << 20).await {
+            Ok(body) => body,
+            Err(()) => return status_problem(400, "invalid request body", out.c.scheme, &out.id),
+        };
+    let trimmed = body.url.trim();
     let feed = normalize_webcal(trimmed);
     if feed.is_empty() {
-        return out.bare(400, "url is required");
+        return status_problem(400, "url is required", out.c.scheme, &out.id);
     }
     if !setjoin_authz::ssrf::valid_url(&feed) {
-        return out.bare(400, "couldn't reach that URL");
+        return status_problem(400, "couldn't reach that URL", out.c.scheme, &out.id);
     }
-    let mut name = body.name.trim_matches(go_space).to_owned();
+    let mut name = body.name.trim().to_owned();
     if name.is_empty() {
         name = "Subscribed calendar".into();
     }
@@ -817,22 +824,22 @@ async fn subscribe(
     let name = if name_bytes.len() > 200 {
         match std::str::from_utf8(&name_bytes[..200]) {
             Ok(text) => text.to_owned(),
-            Err(_) => return out.bare(500, "database error"),
+            Err(_) => return status_problem(500, "database error", out.c.scheme, &out.id),
         }
     } else {
         name
     };
     if auth.context().mailbox_id() == 0 {
-        return out.bare(404, "mailbox not found");
+        return status_problem(404, "mailbox not found", out.c.scheme, &out.id);
     }
     let Ok(mb) = tx
         .mint_primary_mailbox_from_authorized(auth, &client_ip)
         .await
     else {
-        return out.bare(500, "database error");
+        return status_problem(500, "database error", out.c.scheme, &out.id);
     };
     let Ok(cal) = mb.require_manage_calendar() else {
-        return out.bare(403, "Forbidden");
+        return status_problem(403, "Forbidden", out.c.scheme, &out.id);
     };
     match crate::subscribe(tx, &cal, &name, &feed, operation).await {
         CommandOutcome::Committed((subscription, calendar)) => {
@@ -843,11 +850,13 @@ async fn subscribe(
                 201,
                 format!(
                     "{{\"calendarId\":\"{calendar}\",\"id\":{subscription},\"status\":\"pending\",\"url\":{}}}\n",
-                    go_string(&feed)
+                    json_string(&feed)
                 ),
             )
         }
-        CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
+        CommandOutcome::RolledBack(_) => {
+            status_problem(500, "database error", out.c.scheme, &out.id)
+        }
         CommandOutcome::Unknown { operation } => out.unknown(operation),
     }
 }

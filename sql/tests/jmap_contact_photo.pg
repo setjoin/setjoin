@@ -1,6 +1,12 @@
 -- Signed-in ContactCard writes bind the photo to a verified personal upload.
 BEGIN;
-SELECT plan(21);
+SELECT plan(24);
+SELECT ok(has_table_privilege('setjoin_app','public.blob_dedup_uploads','SELECT'),
+          'the application can read its own upload receipts');
+SELECT ok(has_table_privilege('setjoin_app','public.blob_dedup_uploads','INSERT'),
+          'the application can register its own upload receipts');
+SELECT ok(NOT has_table_privilege('setjoin_app','public.blob_dedup_uploads','UPDATE,DELETE,TRUNCATE'),
+          'application grants exclude rewriting, deleting or truncating upload receipts');
 SELECT mk_account('card-avatar') AS m, mk_account('card-dedup') AS n,
        repeat('be',32) AS photo, repeat('4d',32) AS other \gset
 SELECT user_id AS u FROM mailboxes WHERE id = :m \gset

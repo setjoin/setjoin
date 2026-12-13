@@ -293,9 +293,37 @@ async fn listener_ownership_precedes_generic_adapters_and_method_errors() {
                     None,
                     "404 page not found\n",
                 ),
-                ("GET", "/api/chat/channels/%FF/changes", 200, None, "rust"),
+                (
+                    "GET",
+                    "/api/chat/channels/%EF%BF%BD/changes",
+                    200,
+                    None,
+                    "rust",
+                ),
             ]
         };
+        // Reject malformed UTF-8 before either listener can dispatch it
+        // as the literal replacement character in the valid case above.
+        let invalid = common::send(
+            address,
+            Request::get("/api/chat/channels/%FF/changes")
+                .header("x-request-id", "bad-path")
+                .body(common::full(""))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(invalid.status(), 400);
+        assert!(!invalid.headers().contains_key("allow"));
+        assert_eq!(
+            invalid.headers()["content-type"],
+            "application/problem+json"
+        );
+        assert_eq!(invalid.headers()["x-request-id"], "bad-path");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&common::body_bytes(invalid).await)
+                .unwrap(),
+            setjoin_conformance::check::problem(400, "", "invalid URL encoding")
+        );
         for &(method, path, status, allow, body) in cases {
             let response = common::send(
                 address,

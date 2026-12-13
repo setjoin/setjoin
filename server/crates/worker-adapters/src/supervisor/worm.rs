@@ -219,7 +219,7 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
         let effective_dt = payload_dt
             .map(|dt| dt.max(now_plus_days))
             .unwrap_or(now_plus_days);
-        let effective_until = crate::admin_job_workers::go_rfc3339_nano(effective_dt);
+        let effective_until = effective_dt.to_string();
 
         match self
             .store
@@ -278,7 +278,7 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
                                 let recorded_dt = existing_dt
                                     .map(|dt| dt.max(required_dt))
                                     .unwrap_or(required_dt);
-                                Some(crate::admin_job_workers::go_rfc3339_nano(recorded_dt))
+                                Some(recorded_dt.to_string())
                             } else {
                                 None
                             }
@@ -868,4 +868,5 @@ async fn staging_key_still_needed(
 }
 
 /// Count of un-replayed `blob.worm_arm` items in `work_dead_letters` (Wave 2.2, #549).
-pub static WORM_ARM_DEAD_LETTERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WORM_ARM_DEAD_LETTERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);

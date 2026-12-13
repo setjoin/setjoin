@@ -1,4 +1,4 @@
-//! #455 individually selectable recorded route floors.
+//! Individually selectable HTTP cases for the platform routes in #455.
 use crate::common;
 use crate::platform_oracle;
 #[tokio::test]
@@ -183,5 +183,5 @@ async fn deploy_cancel_invalid_input() -> Result<(), common::BoxError> {
 }
 #[tokio::test]
 async fn deploy_cancel_repeat() -> Result<(), common::BoxError> {
-    platform_oracle::updates::run("deploy-cancel", "empty", None).await
+    platform_oracle::updates::run("deploy-cancel", "repeat", None).await
 }

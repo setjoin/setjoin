@@ -14,6 +14,7 @@ CREATE POLICY blob_dedup_uploads_app ON public.blob_dedup_uploads
     FOR ALL TO setjoin_app
     USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint)
     WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint);
+REVOKE ALL ON TABLE public.blob_dedup_uploads FROM PUBLIC, setjoin_app;
 GRANT SELECT, INSERT ON public.blob_dedup_uploads TO setjoin_app, setjoin_worker;
 
 -- Source: sql/reducers/blob_upload_account.sql

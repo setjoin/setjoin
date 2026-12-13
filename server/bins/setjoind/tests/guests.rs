@@ -1,4 +1,4 @@
-//! F11 frozen-Go HTTP oracle, replayed without a Go upstream.
+//! Guest accounts, profiles, invitation workflows and expiry.
 use crate::common;
 use crate::guests_oracle;
 
@@ -11,47 +11,47 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[tokio::test]
 async fn profiles_list_success() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profiles-list", "success", false).await
+    guests_oracle::run("profiles-list", "success").await
 }
 #[tokio::test]
 async fn profiles_list_cross_tenant() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profiles-list", "foreign", false).await
+    guests_oracle::run("profiles-list", "foreign").await
 }
 #[tokio::test]
 async fn profiles_list_invalid_input() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profiles-list", "invalid", false).await
+    guests_oracle::run("profiles-list", "invalid").await
 }
 #[tokio::test]
 async fn profile_get_success() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-get", "success", false).await
+    guests_oracle::run("profile-get", "success").await
 }
 #[tokio::test]
 async fn profile_get_cross_tenant() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-get", "foreign", false).await
+    guests_oracle::run("profile-get", "foreign").await
 }
 #[tokio::test]
 async fn profile_get_invalid_input() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-get", "invalid", false).await
+    guests_oracle::run("profile-get", "invalid").await
 }
 #[tokio::test]
 async fn profile_domains_success() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-domains", "success", false).await
+    guests_oracle::run("profile-domains", "success").await
 }
 #[tokio::test]
 async fn profile_domains_cross_tenant() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-domains", "foreign", false).await
+    guests_oracle::run("profile-domains", "foreign").await
 }
 #[tokio::test]
 async fn profile_domains_invalid_input() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-domains", "invalid", false).await
+    guests_oracle::run("profile-domains", "invalid").await
 }
 #[tokio::test]
 async fn profile_create_success() -> Result<(), common::BoxError> {
@@ -116,47 +116,47 @@ async fn profile_delete_repeat() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn guests_list_success() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("guests-list", "success", false).await
+    guests_oracle::run("guests-list", "success").await
 }
 #[tokio::test]
 async fn guests_list_cross_tenant() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("guests-list", "foreign", false).await
+    guests_oracle::run("guests-list", "foreign").await
 }
 #[tokio::test]
 async fn guests_list_invalid_input() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("guests-list", "invalid", false).await
+    guests_oracle::run("guests-list", "invalid").await
 }
 #[tokio::test]
 async fn guest_get_success() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("guest-get", "success", false).await
+    guests_oracle::run("guest-get", "success").await
 }
 #[tokio::test]
 async fn guest_get_cross_tenant() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("guest-get", "foreign", false).await
+    guests_oracle::run("guest-get", "foreign").await
 }
 #[tokio::test]
 async fn guest_get_invalid_input() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("guest-get", "invalid", false).await
+    guests_oracle::run("guest-get", "invalid").await
 }
 #[tokio::test]
 async fn sponsor_options_success() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("sponsors", "success", false).await
+    guests_oracle::run("sponsors", "success").await
 }
 #[tokio::test]
 async fn sponsor_options_cross_tenant() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("sponsors", "foreign", false).await
+    guests_oracle::run("sponsors", "foreign").await
 }
 #[tokio::test]
 async fn sponsor_options_invalid_input() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("sponsors", "invalid", false).await
+    guests_oracle::run("sponsors", "invalid").await
 }
 #[tokio::test]
 async fn guest_disable_success() -> Result<(), common::BoxError> {
@@ -398,125 +398,6 @@ async fn guest_reinvite_delivery_fails() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn profiles_list_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("profiles-list", "success", true).await
-}
-
-#[tokio::test]
-async fn profile_get_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-get", "success", true).await
-}
-
-#[tokio::test]
-async fn profile_domains_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("profile-domains", "success", true).await
-}
-
-#[tokio::test]
-async fn guests_list_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("guests-list", "success", true).await
-}
-
-#[tokio::test]
-async fn guest_get_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("guest-get", "success", true).await
-}
-
-#[tokio::test]
-async fn sponsor_options_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("sponsors", "success", true).await
-}
-
-#[tokio::test]
-async fn profile_create_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::writes::run("profile-create", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn profile_update_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::writes::run("profile-update", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn profile_delete_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::writes::run("profile-delete", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_disable_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("disable", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_enable_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("enable", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_extend_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("extend", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_assign_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("assign", "success-qualified-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_transfer_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("transfer", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_revoke_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("revoke", "success-qualified-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_invite_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("invite", "success-qualified-status-mutant").await
-}
-
-#[tokio::test]
-async fn guest_reinvite_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::mutations::run("reinvite", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn invite_domain_add_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::domains::run("add", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn invite_domain_remove_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::domains::run("remove", "success-status-mutant").await
-}
-
-#[tokio::test]
-async fn member_invite_status_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::submit::run("success-status-mutant").await
-}
-#[tokio::test]
 async fn guest_worker_expiry() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     guests_oracle::worker::run("expiry").await
@@ -546,60 +427,6 @@ async fn guest_worker_deadletter() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     guests_oracle::worker::run("deadletter").await
 }
-#[tokio::test]
-async fn profile_create_no_audit_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    let error = guests_oracle::writes::run_fault("profile-create", "success", Some("no-audit"))
-        .await
-        .expect_err("missing audit survived")
-        .to_string();
-    if !error.contains("/audit/") {
-        return Err(error.into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /admin/guest-profiles :: no-audit");
-    Ok(())
-}
-#[tokio::test]
-async fn profile_create_double_bump_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    let error = guests_oracle::writes::run_fault("profile-create", "success", Some("double-bump"))
-        .await
-        .expect_err("extra bump survived")
-        .to_string();
-    if !error.contains("/effects/") {
-        return Err(error.into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /admin/guest-profiles :: double-bump");
-    Ok(())
-}
-#[tokio::test]
-async fn guest_disable_no_notify_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    let error = guests_oracle::mutations::run_fault("disable", "success", Some("no-notify"))
-        .await
-        .expect_err("missing publish survived")
-        .to_string();
-    if !error.contains("/notify/") {
-        return Err(error.into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /admin/guests/{{id}}/disable :: no-notify");
-    Ok(())
-}
-#[tokio::test]
-async fn guests_list_no_tenant_filter_mutant() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    guests_oracle::run("guests-list", "foreign", false).await?;
-    let error = guests_oracle::run("guests-list", "foreign-unfiltered", false)
-        .await
-        .expect_err("missing scope survived")
-        .to_string();
-    if !error.contains("/response/body") {
-        return Err(error.into());
-    }
-    eprintln!("MUTANT-REJECTED: GET /admin/guests :: no-tenant-filter");
-    Ok(())
-}
-
 #[tokio::test]
 async fn invite_domain_add_repeat() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
@@ -923,7 +750,7 @@ async fn profile_create_bad_apps() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn sponsors_long_query() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    guests_oracle::run("sponsors", "long-query-qualified", false).await
+    guests_oracle::run("sponsors", "long-query-qualified").await
 }
 
 #[tokio::test]
@@ -954,4 +781,15 @@ async fn guest_assign_null_profile() -> Result<(), common::BoxError> {
 async fn guest_extend_missing_expiry() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     guests_oracle::mutations::run("extend", "missing-expiry").await
+}
+
+#[tokio::test]
+async fn profile_create_null_application() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    guests_oracle::writes::run("profile-create", "null-item").await
+}
+#[tokio::test]
+async fn profile_create_null_body() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    guests_oracle::writes::run("profile-create", "null-body").await
 }

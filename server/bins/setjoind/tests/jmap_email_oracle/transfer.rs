@@ -1,24 +1,23 @@
-//! Validate minted credentials with a fixed KDF result recorded from frozen Go,
-//! then normalize only generated identity/time/signature and policy digest.
-use super::{scrub::scrub, BoxError, Fx};
+//! Independent checks for transfer responses issued to the existing native fixture.
+use super::{BoxError, Fx};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-pub fn normalize(
+pub fn check(
     raw: &str,
     parent: &str,
     fx: &Fx,
     generation: &str,
     seen: &mut Vec<String>,
-) -> Result<String, BoxError> {
+) -> Result<(), BoxError> {
     if !raw.trim_start().starts_with('{') {
-        return Ok(raw.into());
+        return Ok(());
     }
     let response: Value = serde_json::from_str(raw)?;
     let Some(token) = response["token"].as_str() else {
-        return Ok(raw.into());
+        return Ok(());
     };
     let parts: Vec<_> = token.split('.').collect();
     if parts.len() != 3 {
@@ -28,8 +27,7 @@ pub fn normalize(
     if header != r#"{"alg":"HS256","kid":"mailserver-mail-attachment-1","typ":"JWT"}"# {
         return Err("wrong attachment JWT header/order".into());
     }
-    // Go cryptokey.DeriveMailAttachmentTokenKey(public fixture master), source
-    // 1d9d2b58; command recorded in the JMAP2 oracle notes. Independent of Rust HKDF.
+    // Fixed public test vector from 1d9d2b58. Keep it independent of the live key derivation.
     let key = "8dd5bbff6530bfc2898d719fe4c95e5301e66a93f1d5c0191848284ff6ada926";
     let key: Vec<u8> = (0..key.len())
         .step_by(2)
@@ -82,7 +80,7 @@ pub fn normalize(
     }
     let expected = json!({"sha256":super::cases::OWN_BLOB,"account_id":fx.a.mailbox,"mailbox_id":fx.a.mailbox,"device_id":fx.extra["native-device"],"device_fingerprint":"gofree-jmap2-device","policy_generation":generation,"origin_jti":parent["jti"],"origin_iat":parent["iat"]});
     if p["attachment"] != expected {
-        return Err(format!("incorrect attachment binding: {}", p["attachment"]).into());
+        return Err("incorrect attachment binding".into());
     }
     for key in [
         "admin",
@@ -100,25 +98,5 @@ pub fn normalize(
             return Err(format!("minted token leaked parent {key}").into());
         }
     }
-    let mut normalized = payload
-        .replace(&format!("\"jti\":{}", p["jti"]), "\"jti\":\"<fresh-jti>\"")
-        .replace(&format!("\"iat\":{iat}"), "\"iat\":\"<issued-at>\"")
-        .replace(&format!("\"exp\":{exp}"), "\"exp\":\"<expires-at>\"")
-        .replace(
-            &format!("\"origin_iat\":{}", parent["iat"]),
-            "\"origin_iat\":\"<origin-issued-at>\"",
-        )
-        .replace(parent["jti"].as_str().ok_or("parent jti")?, "<origin-jti>")
-        .replace(
-            parent["fam"].as_str().ok_or("parent family")?,
-            "<origin-family>",
-        )
-        .replace(generation, "<verified-policy-generation>");
-    normalized = scrub(&normalized, &fx.names);
-    let token_normalized = format!(
-        "{}.{}.<verified-signature>",
-        parts[0],
-        URL_SAFE_NO_PAD.encode(normalized)
-    );
-    Ok(raw.replace(token, &token_normalized))
+    Ok(())
 }

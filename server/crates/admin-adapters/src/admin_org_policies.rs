@@ -1,15 +1,12 @@
-//! F01 slice `org-policies` HTTP adapter: departments, email-address policies and the
-//! distribution-group picker. Gates are Go's per-route middleware: `requireMailPerm`
-//! (reads), `requireUsersCreate` (department writes), `requireIdentityWrite` (policy
-//! writes) and `requireScopeSetsManage` (picker). Go audits none of the writes and
-//! applies no required-reason policy here. See the crate DOX for the contract.
+//! Departments, email address policies and distribution group lookup.
+//! Every request uses the current permission and scope for its operation.
+//! This surface audits denied permissions and has no required-reason policy.
+use crate::problems::{conflict, problem};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::org_policies::{self as db, DepartmentPatch, PolicyInput};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
-use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminOrgPoliciesRoute<K: KeySource + 'static> {
@@ -110,7 +107,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         .map(|(_, _, action)| *action)
 }
 
-/// The permissions of Go's per-route middleware (any-of).
+/// Required route permissions (any of the listed grants).
 fn required(what: Action) -> &'static [&'static str] {
     match what {
         Action::DeptList
@@ -131,113 +128,116 @@ fn required(what: Action) -> &'static [&'static str] {
     }
 }
 
-/// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
+/// Percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
-/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null keeps
-/// the zero value, unknown keys ignored.
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeptCreate {
+    name: String,
+    #[serde(rename = "parentId")]
+    parent_id: Option<i64>,
+    #[serde(rename = "ldapOu")]
+    ldap_ou: String,
 }
-body!(DeptCreate {
-    name: String = "name",
-    parent_id: Option<i64> = "parentid",
-    ldap_ou: String = "ldapou"
-});
-body!(DeptUpdate {
-    name: String = "name",
-    parent_id: Option<i64> = "parentid",
-    ldap_ou: String = "ldapou",
-    sort_order: Option<i64> = "sortorder"
-});
-body!(Assign {
-    user_id: i64 = "userid",
-    department_id: Option<i64> = "departmentid"
-});
-// Go decodes a JSON null array element as the zero value.
-body!(Policy {
-    priority: Option<i64> = "priority",
-    name: String = "name",
-    enabled: Option<bool> = "enabled",
-    overwrite: Option<bool> = "overwritedirectoryaddress",
-    departments: Vec<Option<String>> = "conddepartment",
-    domains: Vec<Option<i64>> = "conddomainids",
-    mailbox_types: Vec<Option<String>> = "condmailboxtype",
-    ad_ous: Vec<Option<String>> = "condadou",
-    primary: String = "primarytemplate",
-    additional: Vec<Option<String>> = "additionaltemplates",
-    duplicate: Option<String> = "duplicateresolution"
-});
-body!(Reorder {
-    order: Vec<Option<i64>> = "order"
-});
-body!(Preview {
-    policy: i64 = "policyid",
-    user: i64 = "userid",
-    mailbox: i64 = "mailboxid"
-});
-body!(Conditions {
-    departments: Vec<Option<String>> = "conddepartment",
-    domains: Vec<Option<i64>> = "conddomainids",
-    mailbox_types: Vec<Option<String>> = "condmailboxtype",
-    ad_ous: Vec<Option<String>> = "condadou"
-});
-body!(Apply {
-    policy: Option<i64> = "policyid"
-});
 
-/// Go's `nullableStrings`: an empty slice is SQL NULL.
-fn texts(values: &[Option<String>]) -> Option<Vec<String>> {
-    (!values.is_empty()).then(|| {
-        values
-            .iter()
-            .map(|v| v.clone().unwrap_or_default())
-            .collect()
-    })
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeptUpdate {
+    name: String,
+    #[serde(rename = "parentId")]
+    parent_id: Option<i64>,
+    #[serde(rename = "ldapOu")]
+    ldap_ou: String,
+    #[serde(rename = "sortOrder")]
+    sort_order: Option<i64>,
 }
-/// Go's `nullableInt64s`.
-fn numbers(values: &[Option<i64>]) -> Option<Vec<i64>> {
-    (!values.is_empty()).then(|| values.iter().map(|v| v.unwrap_or_default()).collect())
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Assign {
+    #[serde(rename = "userId")]
+    user_id: i64,
+    #[serde(rename = "departmentId")]
+    department_id: Option<i64>,
 }
-/// Go's `nilIfEmpty`.
+
+// An absent key keeps the saved value on PUT. A supplied key must be an
+// array, including [] to clear the value. Reject JSON null as before.
+fn policy_list<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    decoder: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    serde::Deserialize::deserialize(decoder).map(Some)
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Policy {
+    priority: Option<i64>,
+    name: String,
+    enabled: Option<bool>,
+    #[serde(rename = "overwriteDirectoryAddress")]
+    overwrite: Option<bool>,
+    #[serde(rename = "condDepartment", deserialize_with = "policy_list")]
+    departments: Option<Vec<String>>,
+    #[serde(rename = "condDomainIds", deserialize_with = "policy_list")]
+    domains: Option<Vec<i64>>,
+    #[serde(rename = "condMailboxType", deserialize_with = "policy_list")]
+    mailbox_types: Option<Vec<String>>,
+    #[serde(rename = "condAdOu", deserialize_with = "policy_list")]
+    ad_ous: Option<Vec<String>>,
+    #[serde(rename = "primaryTemplate")]
+    primary: String,
+    #[serde(rename = "additionalTemplates", deserialize_with = "policy_list")]
+    additional: Option<Vec<String>>,
+    #[serde(rename = "duplicateResolution")]
+    duplicate: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Reorder {
+    order: Vec<i64>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Preview {
+    #[serde(rename = "policyId")]
+    policy: i64,
+    #[serde(rename = "userId")]
+    user: i64,
+    #[serde(rename = "mailboxId")]
+    mailbox: i64,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Conditions {
+    #[serde(rename = "condDepartment")]
+    departments: Vec<String>,
+    #[serde(rename = "condDomainIds")]
+    domains: Vec<i64>,
+    #[serde(rename = "condMailboxType")]
+    mailbox_types: Vec<String>,
+    #[serde(rename = "condAdOu")]
+    ad_ous: Vec<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Apply {
+    #[serde(rename = "policyId")]
+    policy: Option<i64>,
+}
+
+/// For create and match count, both absent and empty filters mean unrestricted.
+fn filter_values<T>(values: Vec<T>) -> Option<Vec<T>> {
+    (!values.is_empty()).then_some(values)
+}
+
 fn present(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
@@ -274,7 +274,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -283,13 +283,13 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -308,7 +308,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let Ok(admin_proof) = admin_principal.require_any_permission(wanted) else {
                 let _ = setjoin_admin_identity::console_denied(
@@ -319,7 +319,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             // Owner-approved security fix 2026-11-05 (#510): email-address policy writes are
             // organization-wide; a domain-scoped identity.write holder is refused.
@@ -340,9 +340,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
-            // Go's `DomainScopeFromContext`: the actor's own domain scope, nil when global.
+            // Global actors have no domain restriction.
             let grant_domain = admin_principal.enforced_domain_scope().filter(|d| *d > 0);
             let actor_id = actor.user_id();
             let head = r.method() == Method::HEAD;
@@ -365,10 +365,10 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                 response
             };
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
-            let plain = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let plain = |status: u16, detail: &str| c.problem(status, detail, &id);
             let database = || full(500, "database error");
             let unknown = |operation| {
-                let mut response = bare(503, "operation outcome unknown", &c, &id);
+                let mut response = c.problem(503, "operation outcome unknown", &id);
                 response.headers_mut().insert(
                     "x-operation-id",
                     setjoin_pg::operation_hex(operation)
@@ -556,12 +556,12 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         name: Some(&body.name),
                         enabled: body.enabled,
                         overwrite: body.overwrite,
-                        departments: texts(&body.departments),
-                        domains: numbers(&body.domains),
-                        mailbox_types: texts(&body.mailbox_types),
-                        ad_ous: texts(&body.ad_ous),
+                        departments: body.departments.and_then(filter_values),
+                        domains: body.domains.and_then(filter_values),
+                        mailbox_types: body.mailbox_types.and_then(filter_values),
+                        ad_ous: body.ad_ous.and_then(filter_values),
                         primary: Some(&body.primary),
-                        additional: texts(&body.additional),
+                        additional: body.additional.and_then(filter_values),
                         duplicate: body.duplicate.as_deref(),
                     };
                     match db::policy_create(
@@ -604,12 +604,12 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         name: present(&body.name),
                         enabled: body.enabled,
                         overwrite: body.overwrite,
-                        departments: texts(&body.departments),
-                        domains: numbers(&body.domains),
-                        mailbox_types: texts(&body.mailbox_types),
-                        ad_ous: texts(&body.ad_ous),
+                        departments: body.departments,
+                        domains: body.domains,
+                        mailbox_types: body.mailbox_types,
+                        ad_ous: body.ad_ous,
                         primary: present(&body.primary),
-                        additional: texts(&body.additional),
+                        additional: body.additional,
                         duplicate: body.duplicate.as_deref(),
                     };
                     match db::policy_update(
@@ -657,8 +657,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     if body.order.is_empty() {
                         return plain(400, "at least one policy ID required");
                     }
-                    let order: Vec<i64> =
-                        body.order.iter().map(|v| v.unwrap_or_default()).collect();
+                    let order = body.order;
                     match db::policy_reorder(
                         &factory,
                         &user_principal,
@@ -705,14 +704,14 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Ok(body) = json_body::<Conditions>(&mut r, 1 << 20).await else {
                         return plain(400, "invalid JSON");
                     };
-                    let domains = numbers(&body.domains);
+                    let domains = filter_values(body.domains);
                     if domains
                         .as_ref()
                         .is_some_and(|ids| ids.iter().any(|id| *id <= 0))
                     {
                         return plain(400, "condDomainIds must contain positive domain IDs");
                     }
-                    let mailbox_types = texts(&body.mailbox_types);
+                    let mailbox_types = filter_values(body.mailbox_types);
                     if mailbox_types.as_ref().is_some_and(|types| {
                         types.iter().any(|t| {
                             !matches!(
@@ -726,10 +725,10 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     match db::match_count(
                         &factory,
                         &admin_proof,
-                        &texts(&body.departments),
+                        &filter_values(body.departments),
                         &domains,
                         &mailbox_types,
-                        &texts(&body.ad_ous),
+                        &filter_values(body.ad_ous),
                     )
                     .await
                     {
@@ -776,52 +775,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
     }
 }
 
-/// Go sees the `/api`-stripped request path, decoded.
+/// Decode the request path after stripping `/api`.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
-}
-
-fn render(
-    status: u16,
-    body: String,
-    language: bool,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    setjoin_http_wire::response::problem_response(
-        body,
-        code,
-        language.then_some("en"),
-        c.identity.proto,
-        id,
-    )
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        crate::problem::Problem::new(status, detail).body(),
-        false,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with a bare status and detail.
-fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let body = crate::problem::Problem::new(status, detail)
-        .instance(path)
-        .body();
-    render(status, body, true, c, id)
-}
-/// Go's `NewConflictProblem`.
-fn conflict(detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let body = crate::problem::Problem::new(409, detail)
-        .kind("https://setjoin.com/errors/conflict")
-        .instance(path)
-        .body();
-    render(409, body, true, c, id)
+    setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }

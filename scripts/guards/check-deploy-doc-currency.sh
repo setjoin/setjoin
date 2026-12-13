@@ -152,12 +152,8 @@ declare -A DOCUMENTED_SYMBOL_SOURCE=(
   # alive. Test-harness-only variable, never daemon config; accepted only
   # while its canonical implementation source still contains it.
   [E2E_GATEWAY_FLIP_DIR]="$ROOT/webmail/e2e/scripts/start-test-stack.sh"
-  # LANE_ADEQUACY_JOBS / LANE_JOBS / LANE_REPLAY_TIMEOUT (VERIFICATION_COMMANDS.md):
-  # test-lane concurrency and replay-timeout environment overrides consumed by the
-  # server-rust oracle adequacy gate and parallel lane runner, never daemon config.
-  [LANE_ADEQUACY_JOBS]="$ROOT/scripts/guards/check-gofree-oracle-adequacy.py"
-  [LANE_JOBS]="$ROOT/scripts/guards/check-gofree-oracle-adequacy.py"
-  [LANE_REPLAY_TIMEOUT]="$ROOT/scripts/guards/check-gofree-oracle-adequacy.py"
+  # Native test concurrency belongs to the runner, outside daemon configuration.
+  [LANE_JOBS]="$ROOT/scripts/ci/server-rust-parallel-lane.sh"
   # Edge TLS/ACME PEM exporter and certbot deploy hook variables (#559,
   # EDGE_TLS_ACME_MIGRATION.md / DNSSEC_DANE_SETUP.md).
   [DANE_ENFORCE_KEY_PIN]="$ROOT/deploy/scripts/export-edge-pem.sh"

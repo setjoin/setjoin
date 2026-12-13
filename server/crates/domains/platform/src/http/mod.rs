@@ -13,13 +13,12 @@ pub mod webhooks;
 
 use crate::{config, features, health, system as db, welcome};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::query_param;
 use setjoin_http_wire::response::{
-    accept_language as language, bare_problem as bare, render_problem as render, unknown_outcome,
+    accept_language as language, render_problem as render, status_problem, unknown_outcome,
 };
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -48,7 +47,7 @@ pub(crate) use setjoin_http_wire::response::random_operation;
 
 pub use setjoin_http_wire::query::{segment, segment_path};
 
-use setjoin_http_wire::input::read_prefix_json as json_body;
+use setjoin_http_wire::input::read_json_object as json_body;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -206,47 +205,25 @@ fn is_group_b(what: Action) -> bool {
     )
 }
 
-#[derive(Default)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetBody {
-    value: Option<String>,
+    value: Box<serde_json::value::RawValue>,
+    #[serde(default)]
     encrypted: bool,
 }
 
-impl<'de> serde::Deserialize<'de> for SetBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = SetBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<SetBody, E> {
-                Ok(SetBody::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<SetBody, M::Error> {
-                let mut body = SetBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
-                        "value" => {
-                            let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
-                            body.value = Some(raw.get().to_owned());
-                        }
-                        "encrypted" => {
-                            if let Some(flag) = map.next_value::<Option<bool>>()? {
-                                body.encrypted = flag;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportItem {
+    key: String,
+    value: Box<serde_json::value::RawValue>,
+    description: Option<String>,
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupRequest {}
 
 const IMPORT_BYTES: usize = 4 << 20;
 const IMPORT_ITEMS: usize = 512;
@@ -258,16 +235,6 @@ enum Import {
 
 use setjoin_http_wire::input::read_capped;
 
-fn skip_space(data: &[u8], mut at: usize) -> usize {
-    while data
-        .get(at)
-        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-    {
-        at += 1;
-    }
-    at
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_import(
     factory: &TxFactory,
@@ -276,125 +243,83 @@ async fn run_import(
     operation: [u8; 16],
     raw: &[u8],
     over: bool,
+    exported: bool,
     c: &RequestContext<'_>,
     id: &str,
 ) -> Import {
-    let ended = |over: bool| {
-        if over {
-            bare(413, "config payload too large", c.scheme, id)
-        } else {
-            bare(400, "invalid JSON", c.scheme, id)
-        }
+    use setjoin_http_wire::input::{parse_json, Object};
+    let invalid = || Import::Refused(status_problem(400, "invalid JSON", c.scheme, id));
+    let refuse =
+        |status, detail: &str| Import::Refused(status_problem(status, detail, c.scheme, id));
+    if over {
+        return refuse(413, "config payload too large");
+    }
+    let Ok(items) = parse_json::<Vec<Object<ImportItem>>>(raw) else {
+        return invalid();
     };
-    let data = setjoin_http_wire::input::go_json_bytes(raw);
-    let mut at = skip_space(&data, 0);
-    if at >= data.len() {
-        return Import::Refused(ended(over));
+    if items.len() > IMPORT_ITEMS {
+        return refuse(413, "too many config items");
     }
-    if data[at] != b'[' {
-        return Import::Refused(bare(400, "invalid JSON", c.scheme, id));
-    }
-    at += 1;
-    let (mut imported, mut skipped, mut first) = (0i64, 0i64, true);
-    loop {
-        at = skip_space(&data, at);
-        match data.get(at) {
-            None => return Import::Refused(ended(over)),
-            Some(b']') => break,
-            Some(_) => {}
+    // Reject an invalid document before applying even its first item.
+    // Each accepted item retains its own transaction and operation ID.
+    let mut accepted = Vec::with_capacity(items.len());
+    let mut skipped = 0;
+    for (index, Object(item)) in items.into_iter().enumerate() {
+        if item.key.is_empty() {
+            return invalid();
         }
-        if imported + skipped + 1 > IMPORT_ITEMS as i64 {
-            return Import::Refused(bare(413, "too many config items", c.scheme, id));
-        }
-        if !first {
-            if data[at] != b',' {
-                return Import::Refused(bare(400, "invalid JSON", c.scheme, id));
-            }
-            at = skip_space(&data, at + 1);
-        }
-        first = false;
-        let mut stream =
-            serde_json::Deserializer::from_slice(&data[at..]).into_iter::<serde_json::Value>();
-        let item = match stream.next() {
-            Some(Ok(item)) => item,
-            None => return Import::Refused(ended(over)),
-            Some(Err(e)) if e.is_eof() => return Import::Refused(ended(over)),
-            Some(Err(_)) => return Import::Refused(bare(400, "invalid JSON", c.scheme, id)),
-        };
-        at += stream.byte_offset();
-        let object = match &item {
-            serde_json::Value::Object(map) => map,
-            serde_json::Value::Null => continue,
-            _ => return Import::Refused(bare(400, "invalid JSON", c.scheme, id)),
-        };
-        let key = object.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        if key.is_empty() {
-            continue;
-        }
-        if !config::WRITABLE.contains(&key) {
-            let body = crate::done(format!(
-                "{{\"error\":{}}}",
-                serde_json::Value::String(format!(
-                    "config key {} cannot be imported",
-                    setjoin_contracts::go_quote::quote(key.as_bytes())
-                ))
-            ));
-            return Import::Refused(setjoin_http_wire::response::json_response(
-                body,
-                hyper::StatusCode::FORBIDDEN,
-                c.scheme,
-                id,
-            ));
-        }
-        let Some(raw_value) = object.get("value") else {
-            eprintln!("setjoin-gateway: config import skipped key={key:?} reason=missing_value");
-            skipped += 1;
-            continue;
-        };
-        let Some(value) = raw_value.as_str() else {
-            eprintln!("setjoin-gateway: config import skipped key={key:?} reason=non_string_value");
-            skipped += 1;
-            continue;
-        };
-        if value == config::REDACTED {
-            eprintln!(
-                "setjoin-gateway: config import skipped key={key:?} reason=redacted_placeholder"
-            );
-            skipped += 1;
-            continue;
-        }
-        let description = match object.get("description") {
-            None | Some(serde_json::Value::Null) => Some(None),
-            Some(serde_json::Value::String(text)) => Some(Some(text.as_str())),
-            Some(_) => None,
-        };
-        let Some(description) = description else {
-            eprintln!(
-                "setjoin-gateway: config import skipped key={key:?} reason=non_string_description"
-            );
-            skipped += 1;
-            continue;
-        };
-        let mut op = operation;
-        op[14..16].copy_from_slice(&((imported + skipped) as u16).to_be_bytes());
-        match config::import_item(factory, user, admin, key, value, description, op).await {
-            CommandOutcome::Committed(()) => imported += 1,
-            CommandOutcome::RolledBack(rejection) => {
-                let reason = match &rejection {
-                    setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => {
-                        format!(
-                            "sqlstate={} message={}",
-                            e.sqlstate.as_deref().unwrap_or("none"),
-                            e.message
-                        )
-                    }
-                    other => format!("{other:?}"),
-                };
-                eprintln!(
-                    "setjoin-gateway: config import skipped key={key:?} reason=db_rejected ({reason})"
-                );
+        if !config::WRITABLE.contains(&item.key.as_str()) {
+            // An export also contains read-only settings. No write is permitted for these.
+            if exported {
                 skipped += 1;
+                continue;
             }
+            return refuse(403, "config key is not writable via API");
+        }
+        let raw = item.value.get();
+        let value = if raw.starts_with('"') {
+            let Ok(encoded) = serde_json::from_str::<String>(raw) else {
+                return invalid();
+            };
+            if encoded == config::REDACTED {
+                skipped += 1;
+                continue;
+            }
+            // Existing callers send a JSON document inside the value string.
+            // An export contains typed JSON, including strings that look numeric.
+            if exported {
+                raw.to_owned()
+            } else {
+                if setjoin_http_wire::input::json_text(encoded.as_bytes()).is_err() {
+                    return invalid();
+                }
+                encoded
+            }
+        } else {
+            raw.to_owned()
+        };
+        if !config::valid_value(&item.key, &value) {
+            return refuse(400, "config value must be a boolean: 1, true, 0 or false");
+        }
+        accepted.push((index, item.key, value, item.description));
+    }
+    let mut imported = 0;
+    for (index, key, value, description) in accepted {
+        let mut op = operation;
+        op[14..16].copy_from_slice(&(index as u16).to_be_bytes());
+        match config::import_item(
+            factory,
+            user,
+            admin,
+            &key,
+            &value,
+            description.as_deref(),
+            op,
+        )
+        .await
+        {
+            CommandOutcome::Committed(()) => imported += 1,
+            CommandOutcome::RolledBack(_) => return refuse(500, "database error"),
             CommandOutcome::Unknown { operation } => {
                 return Import::Refused(unknown_outcome(
                     &setjoin_pg::operation_hex(operation),
@@ -491,9 +416,9 @@ impl Call<'_> {
         )
     }
     fn error(&self, status: u16, detail: &str) -> Response<Body> {
-        bare(status, detail, self.c.scheme, self.id)
+        status_problem(status, detail, self.c.scheme, self.id)
     }
-    fn problem(&self, problem: Problem<'_>) -> Response<Body> {
+    fn problem(&self, problem: Problem) -> Response<Body> {
         render(
             &problem.instance(self.path),
             Some(self.lang),
@@ -538,7 +463,9 @@ fn feature_reason(r: &Request<Body>) -> Result<String, (&'static str, &'static s
     let raw = r
         .headers()
         .get("x-audit-reason")
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .map(|value| std::str::from_utf8(value.as_bytes()))
+        .transpose()
+        .map_err(|_| ("invalid_audit_reason", "audit reason must be valid UTF-8"))?
         .unwrap_or_default();
     let reason = raw.trim().to_owned();
     if reason.is_empty() {
@@ -724,7 +651,7 @@ async fn serve_b(
         },
         Action::SodSet => {
             let Ok(body) =
-                setjoin_http_wire::input::read_first_json::<input::Sod>(&mut r, 64 << 20).await
+                setjoin_http_wire::input::read_json_object::<input::Sod>(&mut r, 64 << 20).await
             else {
                 return call.detail(400, "request body must be JSON with an 'enabled' boolean");
             };
@@ -754,7 +681,7 @@ async fn serve_b(
                 locales: body.locales.map(|locales| {
                     locales
                         .into_iter()
-                        .map(|(k, l)| {
+                        .map(|(k, setjoin_http_wire::input::Object(l))| {
                             (
                                 k,
                                 welcome::Locale {
@@ -832,7 +759,7 @@ async fn serve_b(
                 factory,
                 user,
                 admin,
-                body.minutes,
+                i64::from(body.minutes),
                 body.required,
                 call.operation,
             )
@@ -857,7 +784,7 @@ async fn serve_b(
             }
             let patch = crate::auth_methods::Patch {
                 enabled: body.enabled,
-                priority: body.priority,
+                priority: body.priority.map(i64::from),
                 config: body.config,
             };
             match crate::auth_methods::update(factory, user, admin, &slug, &patch, call.operation)
@@ -904,7 +831,7 @@ pub async fn handle_authorized(
                 500,
                 format!(
                     "{{\"error\":{}}}\n",
-                    setjoin_http_wire::go_string(&format!("config reload failed: {error}"))
+                    setjoin_http_wire::json_string(&format!("config reload failed: {error}"))
                 ),
             ),
         };
@@ -922,7 +849,7 @@ pub async fn handle_authorized(
                 .is_none_or(|v| v.as_bytes().is_empty())
         {
             crate::missing_reason(factory, user_principal, &ip, perm, operation).await;
-            return bare(400, "reason_required", c.scheme, id);
+            return status_problem(400, "reason_required", c.scheme, id);
         }
     }
     if is_group_b(what) {
@@ -962,26 +889,26 @@ pub async fn handle_authorized(
         Action::Status | Action::Health => reply(db::status(&process()), 200),
         Action::SchemaVersion => match db::schema_version(factory, admin_proof).await {
             Ok(body) => reply(body, 200),
-            Err(e) => reply(
-                crate::done(format!(
-                    "{{\"error\":{}}}",
-                    serde_json::Value::String(format!(
-                        "schema-version query failed: {}",
-                        e.message
-                    ))
-                )),
-                500,
-            ),
+            Err(_) => status_problem(500, "schema-version query failed", c.scheme, id),
         },
         Action::BackupList => match db::backup_list(factory, admin_proof).await {
             Ok(body) => reply(body, 200),
-            Err(_) => bare(500, "failed to list backups", c.scheme, id),
+            Err(_) => status_problem(500, "failed to list backups", c.scheme, id),
         },
         Action::BackupEnqueue => {
+            use setjoin_http_wire::input::{parse_json, read_body, Object};
+            let bytes = match read_body(&mut r, 4096).await {
+                Ok(bytes) => bytes,
+                Err(413) => return status_problem(413, "backup request too large", c.scheme, id),
+                Err(_) => return status_problem(400, "invalid JSON", c.scheme, id),
+            };
+            if !bytes.is_empty() && parse_json::<Object<BackupRequest>>(&bytes).is_err() {
+                return status_problem(400, "invalid JSON", c.scheme, id);
+            }
             match db::backup_enqueue(factory, user_principal, admin_proof, operation).await {
                 CommandOutcome::Committed(body) => reply(body, 202),
                 CommandOutcome::RolledBack(_) => {
-                    bare(500, "failed to enqueue backup", c.scheme, id)
+                    status_problem(500, "failed to enqueue backup", c.scheme, id)
                 }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
@@ -992,15 +919,15 @@ pub async fn handle_authorized(
             let prefix = query_param(r.uri().query(), "prefix").unwrap_or_default();
             match config::list(factory, admin_proof, &prefix).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::ConfigGet => {
             let key = segment(r.uri().path(), 5);
             match config::get(factory, admin_proof, &key).await {
                 Ok(Some(body)) => reply(body, 200),
-                Ok(None) => bare(404, "config key not found", c.scheme, id),
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Ok(None) => status_problem(404, "config key not found", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::ConfigExport => match config::export(factory, admin_proof).await {
@@ -1014,18 +941,23 @@ pub async fn handle_authorized(
                 );
                 response
             }
-            Err(_) => bare(500, "query failed", c.scheme, id),
+            Err(_) => status_problem(500, "query failed", c.scheme, id),
         },
         Action::ConfigSet => {
             let key = segment(r.uri().path(), 5);
             if !config::WRITABLE.contains(&key.as_str()) {
-                return bare(403, "config key is not writable via API", c.scheme, id);
+                return status_problem(403, "config key is not writable via API", c.scheme, id);
             }
-            let Ok(body) = json_body::<SetBody>(&mut r, 1 << 20).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+            use setjoin_http_wire::input::{read_bounded_json, JsonBodyError, Object};
+            let body = match read_bounded_json::<Object<SetBody>>(&mut r, 1 << 20).await {
+                Ok(Object(body)) => body,
+                Err(JsonBodyError::TooLarge) => {
+                    return status_problem(413, "config payload too large", c.scheme, id)
+                }
+                Err(_) => return status_problem(400, "invalid JSON", c.scheme, id),
             };
-            if !config::valid_value(&key, body.value.as_deref().unwrap_or("")) {
-                return bare(
+            if !config::valid_value(&key, body.value.get()) {
+                return status_problem(
                     400,
                     "config value must be a boolean: 1, true, 0 or false",
                     c.scheme,
@@ -1037,7 +969,7 @@ pub async fn handle_authorized(
                 user_principal,
                 admin_proof,
                 &key,
-                body.value.as_deref(),
+                body.value.get(),
                 body.encrypted,
                 operation,
             )
@@ -1046,15 +978,22 @@ pub async fn handle_authorized(
                 CommandOutcome::Committed(()) => {
                     setjoin_http_wire::response::no_content(c.scheme, id)
                 }
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
             }
         }
         Action::ConfigImport => {
+            let exported = match r.uri().query() {
+                None | Some("") => false,
+                Some("format=export") => true,
+                _ => return status_problem(400, "unknown config import format", c.scheme, id),
+            };
             let Ok((raw, over)) = read_capped(&mut r, IMPORT_BYTES).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+                return status_problem(400, "invalid JSON", c.scheme, id);
             };
             match run_import(
                 factory,
@@ -1063,6 +1002,7 @@ pub async fn handle_authorized(
                 operation,
                 &raw,
                 over,
+                exported,
                 &c,
                 id,
             )
@@ -1075,8 +1015,8 @@ pub async fn handle_authorized(
                 Import::Refused(response) => response,
             }
         }
-        Action::BackupDownload => bare(501, "download not yet implemented", c.scheme, id),
-        Action::BackupDelete => bare(501, "delete not yet implemented", c.scheme, id),
-        _ => bare(500, "database error", c.scheme, id),
+        Action::BackupDownload => status_problem(501, "download not yet implemented", c.scheme, id),
+        Action::BackupDelete => status_problem(501, "delete not yet implemented", c.scheme, id),
+        _ => status_problem(500, "database error", c.scheme, id),
     }
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
-import { fireEvent } from '@testing-library/svelte';
+import { fireEvent, screen, within } from '@testing-library/svelte';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
@@ -81,6 +81,95 @@ describe('approvals admin page', () => {
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it('creates a policy with the selected approver and lets the server assign its priority', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([POLICIES[0]]))
+			.mockResolvedValueOnce(Response.json({ id: 3 }, { status: 201 }))
+			.mockResolvedValueOnce(Response.json([POLICIES[0], {
+				...POLICIES[0], id: 3, priority: 2, name: 'Manager review',
+				approverSpec: { kind: 'manager', fallback: [{ kind: 'default_admin' }] }
+			}]));
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		await screen.findByText('Block all JIT');
+		await fireEvent.click(screen.getByRole('button', { name: 'Add policy' }));
+		const editor = within(screen.getByRole('dialog', { name: 'New policy' }));
+		await fireEvent.input(editor.getByLabelText('Name'), { target: { value: 'Manager review' } });
+		await fireEvent.click(editor.getByRole('radio', { name: 'Manager' }));
+		await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+		expect(await screen.findByText('Manager review')).toBeTruthy();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/approval-policies');
+		expect(init?.method).toBe('POST');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			consumerType: 'rbac.jit_activation', name: 'Manager review', enabled: true,
+			conditions: {}, requiresApproval: true,
+			approverSpec: { kind: 'manager', fallback: [{ kind: 'default_admin' }] }
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Add policy' }));
+		const next = within(screen.getByRole('dialog', { name: 'New policy' }));
+		expect(next.getByLabelText('Name')).toHaveValue('');
+		expect(next.getByRole('radio', { name: 'Manager' })).not.toBeChecked();
+	});
+
+	it('edits a policy without changing consumer or priority and keeps explicit false values', async () => {
+		const current = { ...POLICIES[1], enabled: false };
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([current]))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(Response.json([{ ...current, name: 'Finance exception' }]));
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const editor = within(screen.getByRole('dialog', { name: 'Edit policy' }));
+		await fireEvent.input(editor.getByLabelText('Name'), { target: { value: 'Finance exception' } });
+		await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+		expect(await screen.findByText('Finance exception')).toBeTruthy();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/approval-policies/2');
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			name: 'Finance exception', enabled: false, conditions: { department: 'finance' },
+			requiresApproval: false, approverSpec: { kind: 'skip' }
+		});
+	});
+
+	it('loads the stored approver, submits a changed role group once and keeps failed edits visible', async () => {
+		let reply!: (response: Response) => void;
+		const pending = new Promise<Response>((resolve) => { reply = resolve; });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([{
+				...POLICIES[0], approverSpec: { kind: 'named', user_id: 12 }
+			}]))
+			.mockReturnValueOnce(pending);
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const editor = within(screen.getByRole('dialog', { name: 'Edit policy' }));
+		expect(editor.getByRole('spinbutton', { name: 'Specific user' })).toHaveValue(12);
+		await fireEvent.click(editor.getByRole('radio', { name: 'Role group' }));
+		const group = editor.getByRole('spinbutton', { name: 'Role group' });
+		await fireEvent.input(group, { target: { value: '8' } });
+		const save = editor.getByRole('button', { name: 'Save' });
+		await fireEvent.click(save);
+		expect(save).toBeDisabled();
+		expect(editor.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+		await fireEvent.click(save);
+		reply(Response.json({ detail: 'policy not found' }, { status: 404 }));
+		expect(await editor.findByRole('alert')).toHaveTextContent('policy not found');
+		expect(group).toHaveValue(8);
+		expect(save).toBeEnabled();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body)).approverSpec).toEqual({
+			kind: 'role_group', role_group_id: 8
+		});
 	});
 
 	it('renders six tabs: rbac, external_send, group_mod, hr_leave, hr_expense, audit', async () => {

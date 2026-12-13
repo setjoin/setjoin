@@ -29,6 +29,7 @@ describe('admin system operations', () => {
 		vi.stubGlobal('alert', vi.fn(() => { throw new Error('alert() must not be called'); }));
 		vi.stubGlobal('prompt', vi.fn(() => { throw new Error('prompt() must not be called'); }));
 		mocks.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/system/config/import?format=export') return response({ imported: 2, skipped: 1 });
 			if (path === '/admin/system/health') return response({ database: 'ok', database_detail: 'ready', storage: 'error', storage_detail: 'offline', queue: { pending: 3 }, quarantine: 2 });
 			if (path === '/admin/system/backup/list') return response({ items: [{ id: 5, createdAt: '2026-07-03T12:00:00Z', sizeBytes: 1048576, status: 'complete', resultPath: '/backups/db.sql' }] });
 			if (path === '/admin/system/version') return response({ version: '1.2.3', gitHash: 'abc', go: 'go1.25', platform: 'linux', uptime: 172800 });
@@ -60,12 +61,13 @@ describe('admin system operations', () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
 		await fireEvent.click(screen.getByRole('button', { name: 'Export Config' }));
 		await waitFor(() => expect(mocks.download).toHaveBeenCalledWith(expect.any(Blob), 'mailserver-config.json'));
+		const exported = '[{"key":"spam_purge_days", "value":9007199254740993, "description":"count"},{"key":"vacation_default_subject","value":"007","description":"literal"},{"key":"smtp_retry_max","value":"[ENCRYPTED]","description":"hidden"}]';
 		const fileInput = document.querySelector('input[type="file"][accept=".json"]') as HTMLInputElement;
 		await fireEvent.change(fileInput, { target: { files: [new File(['{bad'], 'bad.json', { type: 'application/json' })] } });
 		await waitFor(() => expect(screen.getByText('Invalid JSON file')).toBeInTheDocument());
-		await fireEvent.change(fileInput, { target: { files: [new File(['{"safe":true}'], 'good.json', { type: 'application/json' })] } });
-		await waitFor(() => expect(screen.getByText('Configuration imported successfully')).toBeInTheDocument());
-		expect(mocks.fetch).toHaveBeenCalledWith('/admin/system/config/import', expect.objectContaining({ method: 'POST', body: '{"safe":true}' }));
+		await fireEvent.change(fileInput, { target: { files: [new File([exported], 'good.json', { type: 'application/json' })] } });
+		await waitFor(() => expect(screen.getByText('Imported 2 settings, skipped 1.')).toBeInTheDocument());
+		expect(mocks.fetch).toHaveBeenCalledWith('/admin/system/config/import?format=export', expect.objectContaining({ method: 'POST', body: exported }));
 	});
 
 	it('displays exact network keys read-only without offering unsupported writes or reloads', async () => {
@@ -237,6 +239,7 @@ describe('admin system operations', () => {
 
 	it('shows defaults for unset network settings and renders Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
 		mocks.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/system/config/import?format=export') return response({ imported: 2, skipped: 1 });
 			if (path === '/admin/system/health') throw Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-sys-503' });
 			if (path === '/admin/system/backup/list') return response({ items: [] });
 			if (path === '/admin/system/version') return response({ version: '1.0', gitHash: 'abc', go: 'rust', platform: 'linux', uptime: 86400 });
@@ -256,6 +259,7 @@ describe('admin system operations', () => {
 
 		setLocale('zh');
 		mocks.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/system/config/import?format=export') return response({ imported: 2, skipped: 1 });
 			if (path === '/admin/system/health') throw Object.assign(new Error('Request failed (404)'), { status: 404 });
 			if (path === '/admin/system/backup/list') return response({ items: [] });
 			if (path === '/admin/system/version') return response({});

@@ -10,7 +10,6 @@ autobins = false
 [features]
 default = ["in-process-authority"]
 in-process-authority = ["setjoin-identity/in-process-authority"]
-oracle-mutants = ["setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants", "setjoin-identity/oracle-mutants"]
 
 [dependencies]
 setjoin-boot = { path = "../../crates/boot" }
@@ -45,6 +44,7 @@ form_urlencoded = "=1.2.3"
 ring = "=0.17.14"
 
 [dev-dependencies]
+tempfile = "=3.27.0"
 proptest.workspace = true
 openssl = { version = "=0.10.82", features = ["vendored"] }
 bergshamra-c14n = "=0.11.1"

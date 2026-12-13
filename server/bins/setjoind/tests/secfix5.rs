@@ -1,11 +1,6 @@
-//! Owner-approved security fixes of 2026-11-05 (#511): Exchange replacement group domain
-//! scope (#434), device lockdown (#435), offline devices (#440), quarantine (#448). Each
-//! test drives the real Rust command or read with three actors: a domain-scoped admin on a
-//! foreign object (refused exactly like a missing one), on its own domain's object
-//! (allowed) and an organization-wide admin (allowed). The mutants (feature
-//! `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT`, scripts/dev/test-secfix5-mutants.py) restore
-//! frozen Go's behaviour and must make these tests fail. The device-credential re-seal
-//! test (#513 item 1) lives in crates/authz/tests/device_credential.rs.
+//! Exercise scoped, out-of-scope and organization-wide access for groups, devices
+//! and quarantine (#511). Device credential changes have separate coverage
+//! in crates/authz/tests/device_credential.rs (#513).
 use crate::common;
 use common::BoxError;
 use serde_json::json;
@@ -593,10 +588,10 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
             "org-wide admin refused"
         );
         let stats =
-            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &scoped_read).await)?;
+            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &scoped_read).await.map_err(|e| e.message)?)?;
         assert_eq!(stats["active"], 1, "scoped stats count a foreign domain: {stats}");
         let wide =
-            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &global_read).await)?;
+            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &global_read).await.map_err(|e| e.message)?)?;
         assert!(wide["active"].as_i64().unwrap() >= 2, "org-wide stats lost a row: {wide}");
         // Wave 3C (#230): quarantine list endpoints return populated items (not {"items":null})
         // and honor scoped-admin reach even with nullable columns (virus_name = NULL).

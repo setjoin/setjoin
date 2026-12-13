@@ -70,20 +70,11 @@ impl TlsFixture {
             .join("../../../test-results/gofree-tlsfront")
             .join(format!("gateway-{case}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
-        let recorded: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/conformance/tlsfront/tls13-resumed.json"
-        ))
-        .unwrap();
-        std::fs::write(
-            path.join("cert.pem"),
-            recorded["certificate_pem"].as_str().unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            path.join("key.pem"),
-            recorded["public_test_key_pem"].as_str().unwrap(),
-        )
-        .unwrap();
+        let pem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/tlsfront");
+        for name in ["cert.pem", "key.pem"] {
+            std::fs::copy(pem.join(name), path.join(name)).unwrap();
+        }
         Self(path)
     }
     fn frontend(&self) -> std::sync::Arc<setjoin_tls::Frontend> {
@@ -297,7 +288,8 @@ async fn cert_monitor_reads_the_served_chain_and_session_resumes() {
     params.is_ca = rcgen::IsCa::ExplicitNoCa;
     let now = std::time::SystemTime::now();
     params.not_before = (now - Duration::from_secs(60)).into();
-    params.not_after = (now + Duration::from_secs(7 * 86400 + 12 * 3600)).into();
+    let expires = now + Duration::from_secs(7 * 86400 + 12 * 3600);
+    params.not_after = expires.into();
     let cert = params.self_signed(&key).unwrap();
     std::fs::write(files.0.join("cert.pem"), cert.pem()).unwrap();
     std::fs::write(files.0.join("key.pem"), key.serialize_pem()).unwrap();
@@ -305,7 +297,8 @@ async fn cert_monitor_reads_the_served_chain_and_session_resumes() {
     let frontend = files.frontend();
     let workers = setjoind::tls_runtime::start(frontend.clone(), &|name| match name {
         "RUST_WORKERS_ON" => Some("cert-monitor".into()),
-        "DB_DSN" | "DB_WORKER_DSN" => Some(db.dsn.clone()),
+        "DB_DSN" => db.app.clone(),
+        "DB_WORKER_DSN" => Some(db.worker_dsn().to_owned()),
         _ => None,
     })
     .await
@@ -368,21 +361,22 @@ async fn cert_monitor_reads_the_served_chain_and_session_resumes() {
         )
         .await
         .unwrap();
-    let observed: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            let details: String = row.get(4);
-            let mut normalized = details.replace(&subject, "SUBJECT");
-            if let Some(date) = details
-                .split('(')
-                .nth(1)
-                .and_then(|s| s.split(')').next())
-            {
-                normalized = normalized.replace(date, "DATE");
-            }
-            serde_json::json!({"case":"seven","check_name":"tls_cert","status":row.get::<_,String>(1),"value":row.get::<_,i32>(2),"threshold":row.get::<_,i32>(3),"details":normalized})
-        })
-        .collect();
+    assert_eq!(rows.len(), 1, "one immediate health check");
+    let observed = &rows[0];
+    assert_eq!(observed.get::<_, String>(1), "error");
+    assert_eq!(observed.get::<_, i32>(2), 7);
+    assert_eq!(observed.get::<_, i32>(3), 30);
+    let date = jiff::Timestamp::try_from(expires)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%d")
+        .to_string();
+    assert_eq!(
+        observed.get::<_, String>(4),
+        format!(
+            "TLS certificate for {subject} expires in 7 days ({date}). Immediate action required."
+        )
+    );
     for row in rows {
         client
             .execute(
@@ -398,15 +392,6 @@ async fn cert_monitor_reads_the_served_chain_and_session_resumes() {
         kinds,
         [Some(HandshakeKind::Full), Some(HandshakeKind::Resumed)]
     );
-    let golden: serde_json::Value =
-        serde_json::from_str(include_str!("golden/go-cert-monitor.json")).unwrap();
-    let expected = golden
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["case"] == "seven")
-        .unwrap();
-    assert_eq!(observed, vec![expected.clone()]);
 }
 
 fn short_limits() -> setjoind::http_limits::HttpLimits {

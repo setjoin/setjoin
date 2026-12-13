@@ -586,11 +586,8 @@ pub(super) struct MfaTokens {
     pub(super) factors: Vec<String>,
     pub(super) persist: String,
 }
-/// Whether a completion mint may proceed for a guest principal. MFA completions
-/// mint `acct: guest` (Go issueTokensWithFactors). SSO refuses at mint time: this is an
-/// intentional Rust divergence from Go (which issues the token), recorded in
-/// server-rust/tests/conformance/identity-rp/divergences.json, and is the mint-time belt
-/// behind identity/src/rp/account.rs:215-244.
+/// MFA completion can mint a guest token. SSO checks guest status again
+/// at mint time because it can change after account resolution.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GuestMint {
     Allow,
@@ -733,11 +730,6 @@ impl AuthServer {
         let guest = match user.admission(&self.auth_db).await {
             Ok((true, false)) => false,
             Ok((true, true)) if guest_mint == GuestMint::Allow => true,
-            // Intentional Rust divergence from Go (Go's P17, auth.go:1576-1589,
-            // refuses guests only at resolution; its later mint lookup can still
-            // derive acct: guest): Rust also refuses at mint time, belt behind
-            // identity/src/rp/account.rs:215-244. Recorded in
-            // server-rust/tests/conformance/identity-rp/divergences.json.
             Ok((true, true)) => {
                 return Err(Self::failure(503, "conditional access context unavailable", path))
             }

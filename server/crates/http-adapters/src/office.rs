@@ -287,7 +287,7 @@ impl Intercept for OfficeRoute {
             }
             let value = serde_json::json!({"BaseFileName":p["name"],"OwnerId":p["spaceId"].to_string(),"Size":p["size"],"UserId":p["actorUserId"].to_string(),"UserFriendlyName":"Setjoin user","Version":p["versionId"].to_string(),"SupportsLocks":true,"SupportsUpdate":true,"UserCanWrite":p["canWrite"],"ReadOnly":p["canWrite"]==false});
             crate::jmap::reply::response(
-                crate::recovery::go_json(&value),
+                crate::recovery::json_line(&value),
                 c.identity.proto,
                 request_id.clone(),
             )
@@ -297,7 +297,7 @@ impl Intercept for OfficeRoute {
 
 fn problem(status: u16, detail: &str, c: &RequestContext, request_id: String) -> Response<Body> {
     setjoin_http_wire::response::problem_response(
-        setjoin_http_wire::problem::Problem::new(status, detail).json_body(),
+        setjoin_http_wire::problem::Problem::new(status, detail).body(),
         hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
         None,
         c.identity.proto,
@@ -456,7 +456,7 @@ async fn put_file(
     match command_result(result, &path, c.identity.proto, &request_id) {
         Ok(value) => {
             let mut reply = crate::jmap::reply::response(
-                crate::recovery::go_json(&value),
+                crate::recovery::json_line(&value),
                 c.identity.proto,
                 request_id.clone(),
             );
@@ -667,10 +667,10 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 let body = match admin_body(
                     r,
                     &[
-                        "expectedgeneration",
-                        "syntheticreceiptid",
-                        "builddigest",
-                        "routerevision",
+                        "expectedGeneration",
+                        "syntheticReceiptId",
+                        "buildDigest",
+                        "routeRevision",
                     ],
                     &c,
                     &request_id,
@@ -681,7 +681,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     Err(reply) => return reply,
                 };
                 let receipt = body
-                    .get("syntheticreceiptid")
+                    .get("syntheticReceiptId")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 if receipt <= 0 {
@@ -693,7 +693,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     );
                 }
                 let generation = body
-                    .get("expectedgeneration")
+                    .get("expectedGeneration")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 let target = match setjoin_office::qualification_target(
@@ -734,12 +734,12 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     }
                 };
                 let revision = body
-                    .get("routerevision")
+                    .get("routeRevision")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0)
                     .max(1);
                 let build = body
-                    .get("builddigest")
+                    .get("buildDigest")
                     .and_then(|v| v.as_str())
                     .filter(|v| !v.is_empty());
                 let checks = checks.to_string();
@@ -786,7 +786,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 let provider = provider_id(r.uri().path());
                 let body = match admin_body(
                     r,
-                    &["expectedgeneration", "qualificationid", "scope"],
+                    &["expectedGeneration", "qualificationId", "scope"],
                     &c,
                     &request_id,
                 )
@@ -796,7 +796,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     Err(reply) => return reply,
                 };
                 let Some(qualification) = body
-                    .get("qualificationid")
+                    .get("qualificationId")
                     .and_then(|v| v.as_str())
                     .and_then(setjoin_office::uuid)
                 else {
@@ -813,7 +813,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     return problem(400, "invalid scope", &c, request_id.clone());
                 };
                 let generation = body
-                    .get("expectedgeneration")
+                    .get("expectedGeneration")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 let Some(operation) = crate::jmap::random() else {
@@ -846,10 +846,10 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 let body = match admin_body(
                     r,
                     &[
-                        "expectedgeneration",
+                        "expectedGeneration",
                         "profile",
-                        "entitlementstate",
-                        "buildid",
+                        "entitlementState",
+                        "buildId",
                         "config",
                     ],
                     &c,
@@ -875,15 +875,15 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     setjoin_office::Configure {
                         provider: &provider,
                         generation: body
-                            .get("expectedgeneration")
+                            .get("expectedGeneration")
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0),
                         profile: body.get("profile").and_then(|v| v.as_str()).unwrap_or(""),
                         entitlement: body
-                            .get("entitlementstate")
+                            .get("entitlementState")
                             .and_then(|v| v.as_str())
                             .unwrap_or(""),
-                        build: body.get("buildid").and_then(|v| v.as_str()),
+                        build: body.get("buildId").and_then(|v| v.as_str()),
                         config: &config,
                         reason: &reason,
                     },
@@ -892,7 +892,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 .await;
                 return match command_result(out, &path, c.identity.proto, &request_id) {
                     Ok(value) => crate::jmap::reply::response(
-                        crate::jmap::reply::go_compact(&value.to_string())
+                        crate::jmap::reply::compact_json(&value.to_string())
                             .unwrap_or_else(|| value.to_string()),
                         c.identity.proto,
                         request_id.clone(),
@@ -923,109 +923,29 @@ async fn admin_body(
     c: &RequestContext,
     request_id: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, Response<Body>> {
-    use serde::Deserialize;
-    struct Fields(serde_json::Map<String, serde_json::Value>);
-    impl<'de> Deserialize<'de> for Fields {
-        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = Fields;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("an object")
-                }
-                fn visit_unit<E: serde::de::Error>(self) -> Result<Fields, E> {
-                    Ok(Fields(serde_json::Map::new()))
-                }
-                fn visit_map<M: serde::de::MapAccess<'de>>(
-                    self,
-                    mut m: M,
-                ) -> Result<Fields, M::Error> {
-                    let mut out = serde_json::Map::new();
-                    while let Some((k, v)) = m.next_entry::<String, serde_json::Value>()? {
-                        let k: String = k
-                            .chars()
-                            .map(|c| match c {
-                                'K' => 'k',
-                                'ſ' => 's',
-                                _ => c.to_ascii_lowercase(),
-                            })
-                            .collect();
-                        if !v.is_null()
-                            && match k.as_str() {
-                                "expectedgeneration" | "syntheticreceiptid" | "routerevision" => {
-                                    v.as_i64().is_none()
-                                }
-                                "profile" | "entitlementstate" | "buildid" | "qualificationid"
-                                | "builddigest" => !v.is_string(),
-                                _ => false,
-                            }
-                        {
-                            return Err(serde::de::Error::custom("invalid field type"));
-                        }
-                        if v.is_null()
-                            && out.contains_key(&k)
-                            && matches!(
-                                k.as_str(),
-                                "expectedgeneration"
-                                    | "syntheticreceiptid"
-                                    | "routerevision"
-                                    | "profile"
-                                    | "entitlementstate"
-                                    | "qualificationid"
-                                    | "builddigest"
-                            )
-                        {
-                            continue;
-                        }
-                        out.insert(k, v);
-                    }
-                    Ok(Fields(out))
-                }
-            }
-            d.deserialize_any(Visitor)
-        }
-    }
-    let mut bytes = Vec::new();
-    let mut limited = false;
-    while let Some(frame) = r.body_mut().frame().await {
-        let Ok(frame) = frame else {
-            limited = true;
-            break;
-        };
-        if let Some(data) = frame.data_ref() {
-            let available = (64 << 10) - bytes.len();
-            bytes.extend_from_slice(&data[..data.len().min(available)]);
-            if data.len() > available {
-                limited = true;
-                break;
-            }
-        }
-    }
-    let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-    let Ok(Fields(fields)) = Fields::deserialize(&mut decoder) else {
-        return Err(problem(400, "invalid JSON body", c, request_id.to_owned()));
-    };
+    use setjoin_http_wire::input::{read_bounded_json, JsonBodyError};
+    let fields = read_bounded_json::<serde_json::Map<String, serde_json::Value>>(&mut r, 64 << 10)
+        .await
+        .map_err(|error| {
+            let detail = match error {
+                JsonBodyError::Trailing => "exactly one JSON value is required",
+                _ => "invalid JSON body",
+            };
+            problem(400, detail, c, request_id.to_owned())
+        })?;
     if fields.iter().any(|(k, v)| {
         !allowed.contains(&k.as_str())
             || (!v.is_null()
                 && match k.as_str() {
-                    "expectedgeneration" | "syntheticreceiptid" | "routerevision" => {
+                    "expectedGeneration" | "syntheticReceiptId" | "routeRevision" => {
                         v.as_i64().is_none()
                     }
-                    "profile" | "entitlementstate" | "buildid" | "qualificationid"
-                    | "builddigest" => !v.is_string(),
+                    "profile" | "entitlementState" | "buildId" | "qualificationId"
+                    | "buildDigest" => !v.is_string(),
                     _ => false,
                 })
     }) {
         return Err(problem(400, "invalid JSON body", c, request_id.to_owned()));
-    }
-    if limited || decoder.end().is_err() {
-        return Err(problem(
-            400,
-            "exactly one JSON value is required",
-            c,
-            request_id.to_owned(),
-        ));
     }
     Ok(fields)
 }
@@ -1088,7 +1008,7 @@ fn request_id(r: &Request<Body>) -> String {
 }
 
 fn decoded_path(raw: &str) -> String {
-    String::from_utf8_lossy(&crate::routes::unescape(raw)).into_owned()
+    setjoin_http_wire::query::path_text(raw)
 }
 fn provider_id(raw: &str) -> String {
     raw.split('/').nth(5).map(decoded_path).unwrap_or_default()

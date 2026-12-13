@@ -1,4 +1,4 @@
-//! Identity API client and its frozen-Go bounded response and exit contracts.
+//! Identity API client and its bounded response and exit contracts.
 use crate::{
     client::{Api, Failure},
     part_b::*,
@@ -549,7 +549,7 @@ fn list(api: &Api, o: &Options, group: &str, args: &[String]) -> Result<(), Fail
                     if r[*f].is_null() {
                         "-".into()
                     } else {
-                        crate::client::go_value(&r[*f])
+                        crate::client::display_value(&r[*f])
                     }
                 })
                 .collect()
@@ -779,7 +779,7 @@ fn source_file(path: &str) -> Result<String, Failure> {
     let m = std::fs::metadata(path).map_err(|e| {
         format!(
             "read identity source file: stat {path}: {}",
-            crate::flags::go_io_error(&e)
+            crate::flags::io_error(&e)
         )
     })?;
     if !m.is_file() || m.len() > 65536 {
@@ -790,7 +790,7 @@ fn source_file(path: &str) -> Result<String, Failure> {
     std::fs::read_to_string(path).map_err(|e| {
         format!(
             "read identity source file: open {path}: {}",
-            crate::flags::go_io_error(&e)
+            crate::flags::io_error(&e)
         )
         .into()
     })
@@ -932,7 +932,7 @@ fn source_secret(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         let m = std::fs::symlink_metadata(path).map_err(|e| {
             format!(
                 "read identity source secret file: lstat {path}: {}",
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
         if !m.is_file() || m.permissions().mode() & 0o777 != 0o600 || m.len() > 65536 {
@@ -941,7 +941,7 @@ fn source_secret(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         secret = std::fs::read(path).map_err(|e| {
             format!(
                 "read identity source secret: open {path}: {}",
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
     }
@@ -1278,7 +1278,7 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             None,
             &[],
         )?;
-        let raw = format!("{}\n", escape_json_text(&ordered));
+        let raw = format!("{ordered}\n");
         let checksum = sha256(raw.as_bytes());
         export_write(&o, f.get("output"), raw.as_bytes())?;
         if !o.quiet {
@@ -1753,11 +1753,7 @@ fn upgrade(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             &[],
         )?;
         if !f.get("output").is_empty() {
-            export_write(
-                &o,
-                f.get("output"),
-                format!("{}\n", escape_json_text(&ordered)).as_bytes(),
-            )?;
+            export_write(&o, f.get("output"), format!("{ordered}\n").as_bytes())?;
         }
         print_preflight(&o, &v, &ordered, f.get("output"));
         if !boolean(&v, "safeToBackfill") {
@@ -1886,7 +1882,7 @@ fn export_write(o: &Options, path: &str, data: &[u8]) -> Result<(), Failure> {
         Err(e) => {
             return Err(format!(
                 "inspect output {path}: lstat {path}: {}",
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
             .into())
         }
@@ -1906,7 +1902,7 @@ fn export_write(o: &Options, path: &str, data: &[u8]) -> Result<(), Failure> {
             format!(
                 "install identity export: create temporary private artifact: open {}: {}",
                 tmp.display(),
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
     struct Cleanup(std::path::PathBuf);

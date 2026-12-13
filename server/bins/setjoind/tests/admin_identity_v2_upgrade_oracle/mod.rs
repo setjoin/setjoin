@@ -1,46 +1,18 @@
-//! F01 slice `idv2-upgrade`: frozen-Go oracle for the identity v2 upgrade, doctor and
-//! diagnostics routes. Record mode runs the covered Go binary behind the front door;
-//! replay serves the same requests from Rust with no Go upstream. An observation is the
-//! wire, the identity rows the route may change (before and after), the audit rows and
-//! the notifications.
+//! Exercise identity upgrades and bounded diagnostic jobs via HTTP.
 //!
 //! Parallel safety: cases share the fixed `admin9-*` sources, the F01 receipts, the
 //! identity feature toggles and the admin audit window, so each holds `SERIAL`.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::admin_identity_v2_upgrade::AdminIdentityV2UpgradeRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct Probe {
-    inner: AdminIdentityV2UpgradeRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
-
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use p256::ecdsa::{signature::Signer, SigningKey};
@@ -78,14 +50,6 @@ const IDEM: &str = "96300000-0000-4000-8000-000000000001";
 const IDEM_OTHER: &str = "96300000-0000-4000-8000-000000000002";
 const REASON: &str = "admin9 reason <&>";
 const MISSING_TRANSITION: &str = "96400000-0000-4000-8000-000000000001";
-
-/// Actions whose routes can change rows (they carry row-effect goldens and a repeat case).
-pub fn mutator(action: &str) -> bool {
-    matches!(
-        action,
-        "backfill" | "canary" | "rollback" | "diag-create" | "diag-download" | "diag-delete"
-    )
-}
 
 pub fn route(action: &str) -> (&'static str, &'static str) {
     match action {
@@ -133,167 +97,7 @@ pub struct Plan {
     pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
-    pub shown_body: String,
     pub repeat: bool,
-    pub wanted: u16,
-}
-
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Every uuid that is not a fixture id (those are `96xxxxxx-0000-4000-8000-...`) is
-/// issued per run.
-fn mask_uuids(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < b.len() {
-        let window = text.get(i..i + 36);
-        let uuid = window.is_some_and(|w| {
-            w.bytes().enumerate().all(|(k, c)| {
-                if [8, 13, 18, 23].contains(&k) {
-                    c == b'-'
-                } else {
-                    c.is_ascii_hexdigit()
-                }
-            })
-        });
-        if uuid {
-            let w = window.unwrap();
-            let fixture = w.starts_with("96") && w[8..].starts_with("-0000-4000-8000-");
-            out.push_str(if fixture { w } else { "<uuid>" });
-            i += 36;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// Bare JSON numbers (reducer counts over the whole database) become `"<n>"`; strings
-/// are left alone.
-fn mask_numbers(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let (mut in_string, mut escaped) = (false, false);
-    let mut previous = ' ';
-    while let Some(ch) = chars.next() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            previous = ch;
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-        } else if (ch.is_ascii_digit() || ch == '-')
-            && matches!(previous, ':' | '[' | ',' | ' ')
-            && (ch != '-' || chars.peek().is_some_and(char::is_ascii_digit))
-        {
-            while chars
-                .peek()
-                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
-            {
-                chars.next();
-            }
-            out.push_str("\"<n>\"");
-        } else {
-            out.push(ch);
-        }
-        previous = ch;
-    }
-    out
-}
-
-/// Instants taken from `now()` differ per run; the fixtures use 2026-10-0x and 2100.
-fn scrub_instants(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < b.len() {
-        let looks = i + 19 <= b.len()
-            && b[i..i + 4].iter().all(u8::is_ascii_digit)
-            && b[i + 4] == b'-'
-            && b[i + 7] == b'-'
-            && b[i + 10] == b'T'
-            && b[i + 13] == b':'
-            && b[i + 16] == b':'
-            && text.is_char_boundary(i);
-        if looks {
-            let mut end = i + 19;
-            while end < b.len()
-                && (b[end].is_ascii_digit() || matches!(b[end], b'.' | b'Z' | b'+' | b'-' | b':'))
-            {
-                end += 1;
-            }
-            let stamp = &text[i..end];
-            if stamp.starts_with("2026-10-0") || stamp.starts_with("2100-") {
-                out.push_str(stamp);
-            } else {
-                out.push_str("<timestamp>");
-            }
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn mask(v: &mut Value, users: &[(i64, &str)]) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if let Some(n) = x.as_i64() {
-                    let user = matches!(
-                        k.as_str(),
-                        "user_id" | "actor_id" | "actor" | "actor_user_id" | "updated_by"
-                    );
-                    if user {
-                        if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    }
-                } else {
-                    mask(x, users);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users)),
-        Value::String(s) => {
-            if timestamp_like(s) {
-                *s = "<timestamp>".into();
-            }
-        }
-        _ => {}
-    }
-}
-
-fn masked(
-    mut v: Value,
-    users: &[(i64, &str)],
-    names: &dyn Fn(&str) -> String,
-) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&mask_uuids(&names(&v.to_string())))?;
-    mask(&mut v, users);
-    Ok(v)
 }
 
 async fn clean(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
@@ -324,7 +128,6 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 /// Every row a route of the slice can change.
 async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     Ok(json!({
-        "toggles": [],
         "sources": rows(c, "SELECT jsonb_build_object('key',source_key,'state',state,'read_mode',read_mode,'generation',generation,'updated_by',updated_by)::text FROM identity_sources WHERE source_key LIKE 'admin9-%' ORDER BY source_key").await?,
         "cohort": rows(c, "SELECT jsonb_build_object('source',s.source_key,'users',count(*))::text FROM identity_read_cohort r JOIN identity_sources s ON s.id=r.source_id WHERE s.source_key LIKE 'admin9-%' GROUP BY s.source_key ORDER BY s.source_key").await?,
         "events": rows(c, "SELECT jsonb_build_object('action',e.action,'reason',e.reason,'actor_user_id',e.actor_user_id,'source',(SELECT source_key FROM identity_sources s WHERE s.id=e.source_id),'metadata',e.metadata)::text FROM identity_link_events e WHERE e.actor_user_id IN (SELECT id FROM users WHERE email LIKE 'admin9-%') ORDER BY e.id").await?,
@@ -336,11 +139,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     run_inner(action, kind).await
 }
-
-/// The fixtures shared by every case: three accounts, the governing role, two sources
-/// and the job rows.
-/// Users in the database when the Go responses were recorded (see the padding in `run_inner`).
-const RECORDED_PEOPLE: i64 = 6;
 
 struct World {
     a: fixture::Account,
@@ -476,11 +274,6 @@ fn plan(action: &str, label: &str, checksum: &str) -> Plan {
         json_headers()
     };
     let mut query = String::new();
-    let mut wanted: u16 = match action {
-        "backfill" | "diag-create" if label != "plan" => 202,
-        "diag-delete" => 204,
-        _ => 200,
-    };
     let mut repeat = false;
     let mut target = String::new();
     // Request body by action.
@@ -513,7 +306,6 @@ fn plan(action: &str, label: &str, checksum: &str) -> Plan {
         }
     };
     let mut raw_body: Option<String> = None;
-    let mut status = |w: u16| wanted = w;
     // Path / query targets.
     match action {
         "shadow" => {
@@ -562,7 +354,6 @@ fn plan(action: &str, label: &str, checksum: &str) -> Plan {
         ("canary", "if-match-list") => headers.push(("if-match".into(), "\"7\", \"2\"".into())),
         ("canary", "if-match-bad") => {
             headers.push(("if-match".into(), "\"7\"".into()));
-            status(412)
         }
         ("canary", "enable-ldap") => {
             set(&mut body, "sourceKey", json!(ALPHA));
@@ -628,10 +419,10 @@ fn plan(action: &str, label: &str, checksum: &str) -> Plan {
         _ => {}
     }
     // Generic label effects.
-    let (mut shown, mut text) = (None::<String>, None::<String>);
+
+    let mut text = None::<String>;
     match label {
         "repeat" => repeat = true,
-        "denied" | "only-upgrade" | "only-identity" | "scoped" => status(403),
         "etag-match" => headers.push(("if-none-match".into(), "*".into())),
         "bad-json" => text = Some("{\"reason\":".into()),
         "unknown-field" => {
@@ -644,8 +435,6 @@ fn plan(action: &str, label: &str, checksum: &str) -> Plan {
         "null-body" => text = Some("null".into()),
         "oversize" => {
             text = Some(format!("{{\"reason\":\"{}\"}}", "x".repeat(70000)));
-            shown = Some("{\"reason\":\"<70000 x>\"}".into());
-            status(413)
         }
         "reason-mismatch" => {
             headers.retain(|(k, _)| k != "x-audit-reason");
@@ -664,81 +453,384 @@ fn plan(action: &str, label: &str, checksum: &str) -> Plan {
         }
         _ => {}
     }
-    let _ = &mut status;
-    let wire = text.clone().or(raw_body).unwrap_or_else(|| {
+    let wire = text.or(raw_body).unwrap_or_else(|| {
         if body.is_null() {
             String::new()
         } else {
             body.to_string()
         }
     });
-    let shown_body = shown.unwrap_or_else(|| {
-        let mut s = wire.clone();
-        s = s.replace(checksum, "<checksum>");
-        s
-    });
     let path = pattern.replace("{id}", &target);
-    // Expected statuses where a label is a refusal.
-    let expect: Option<u16> = match (action, label) {
-        (
-            _,
-            "bad-json" | "unknown-field" | "typed" | "trailing" | "reason-mismatch" | "bad-key",
-        ) => Some(400),
-        (_, "reason-required" | "no-reason-header" | "null-body") => Some(400),
-        ("backfill", "bad-action" | "bad-checksum" | "no-checksum" | "key-mismatch" | "no-key") => {
-            Some(400)
-        }
-        ("backfill", "stale" | "blocked") => Some(409),
-        ("canary", "stale" | "missing-source" | "enable-unready" | "enable-ldap" | "repeat") => {
-            Some(409)
-        }
-        (
-            "canary",
-            "bad-generation" | "text-generation" | "bad-source-key" | "enable-no-users"
-            | "too-many-users" | "bad-user-id" | "text-user-id" | "null-user-id" | "typed-user-id"
-            | "duplicate-users" | "typed-enabled" | "key-mismatch",
-        ) => Some(400),
-        ("rollback", "bad-read-path" | "no-read-path") => Some(400),
-        ("shadow", "missing-source" | "no-key") => Some(400),
-        ("doctor", "missing-source" | "bad-source") => Some(400),
-        ("diag-create", "transition") => Some(409),
-        ("diag-create", "idem-reuse") => Some(409),
-        (
-            "diag-create",
-            "missing-source" | "bad-transition-id" | "nil-transition-id" | "both-scopes"
-            | "no-scope" | "bad-source-key" | "zero-since" | "long-since" | "float-since"
-            | "string-since" | "no-key" | "key-mismatch",
-        ) => Some(400),
-        ("diag-status" | "diag-download" | "diag-delete", "bad-id" | "nil-id") => Some(400),
-        ("diag-status", "missing" | "other-actor") => Some(404),
-        ("diag-download", "missing" | "other-actor") => Some(404),
-        ("diag-status", "kind-denied") => Some(403),
-        ("diag-download", "not-ready") => Some(409),
-        ("diag-download", "expired" | "past-expiry") => Some(410),
-        (_, "etag-match") => Some(304),
-        _ => None,
-    };
-    let wanted = match (action, label, expect) {
-        (_, "oversize", _) => 413,
-        (_, "denied" | "only-upgrade" | "only-identity" | "scoped", _) => 403,
-        (_, _, Some(w)) => w,
-        _ => wanted,
-    };
     Plan {
         method,
         path,
         query,
         headers,
         body: wire,
-        shown_body,
         repeat,
-        wanted,
     }
 }
 
-async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
+fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> {
+    let bad = |detail| check::problem(400, "", detail);
+    let conflict = |code| admin::reducer(409, path, code, "conflict");
+    let invalid = || {
+        bad(match action {
+            "backfill" => "invalid identity backfill request",
+            "canary" => "invalid identity canary request",
+            "rollback" => "invalid identity rollback request",
+            "diag-create" => "invalid identity diagnostic request",
+            "diag-delete" => "invalid diagnostic deletion request",
+            _ => panic!("unexpected request body"),
+        })
+    };
+    Some(match (action, label) {
+        (_, "denied" | "only-upgrade" | "only-identity") => check::problem(403, "", "Forbidden"),
+        (_, "scoped") if is_diag(action) => check::problem(403, "", "Forbidden"),
+        (_, "scoped") => check::problem(
+            403,
+            "",
+            "source-wide identity operations require a live unscoped permission grant",
+        ),
+        (_, "oversize") => check::problem(413, "", "identity request body exceeds 65536 bytes"),
+        (_, "bad-json" | "unknown-field" | "typed" | "trailing" | "null-body") => invalid(),
+        (_, "key-mismatch") => bad("Idempotency-Key must match body idempotencyKey"),
+        (_, "reason-mismatch") | ("backfill", "reason-required") => {
+            bad("body reason must exactly match X-Audit-Reason")
+        }
+        (_, "reason-required") => bad("reason_required"),
+        ("backfill", "blocked" | "stale") => {
+            let mut value = conflict(if label == "blocked" { "BZ234" } else { "BZ235" });
+            value["remediation"] = json!(if label == "blocked" {
+                "resolve every preflight blocker"
+            } else {
+                "run upgrade preflight again"
+            });
+            value
+        }
+        ("canary", "enable-ldap") => conflict("BZ234"),
+        ("canary", "enable-unready") => conflict("BZ235"),
+        ("backfill", "no-key" | "bad-key" | "no-checksum" | "bad-checksum") => {
+            bad("identity backfill start requires checksum and idempotency UUID")
+        }
+        ("backfill", "bad-action") => bad("identity backfill action must be plan or start"),
+        ("canary", "missing-source" | "stale") => conflict("BZ229"),
+        ("canary", "repeat") if again => conflict("BZ229"),
+        (_, "missing-source") => admin::reducer(400, path, "BZ228", "invalidArguments"),
+        ("shadow", "no-key" | "bad-key") => bad("identity shadow check requires a valid sourceKey"),
+        (
+            "canary",
+            "bad-generation" | "text-generation" | "bad-source-key" | "enable-no-users"
+            | "typed-user-id" | "typed-enabled",
+        ) => invalid(),
+        (_, "if-match-bad") => {
+            check::problem(412, "", "identity resource version does not match If-Match")
+        }
+        (_, "too-many-users") => bad("identity canary cohort exceeds 500 users"),
+        (_, "bad-user-id" | "text-user-id" | "null-user-id") => {
+            bad("invalid identity canary user id")
+        }
+        (_, "duplicate-users") => bad("identity canary user ids must be unique"),
+        (_, "bad-read-path" | "no-read-path") => bad("identity rollback readPath must be legacy"),
+        (_, "bad-source") => bad("invalid identity source key"),
+        (_, "transition") => conflict("BZ238"),
+        (_, "idem-reuse") => conflict("BZ240"),
+        (_, "bad-transition-id" | "nil-transition-id") => bad("invalid identity transition id"),
+        (
+            "diag-create",
+            "no-scope" | "both-scopes" | "bad-source-key" | "zero-since" | "long-since" | "no-key"
+            | "bad-key",
+        ) => bad("diagnostics requires one source or transition and a 1..86400 second range"),
+        (_, "float-since" | "string-since") => invalid(),
+        (_, "kind-denied") => check::problem(403, "", "identity job permission is no longer held"),
+        ("diag-status", "other-actor" | "missing") => {
+            check::problem(404, "", "identity job not found")
+        }
+        (_, "bad-id" | "nil-id") => bad("invalid identity job id"),
+        (_, "not-ready") => check::problem(409, "", "identity diagnostic bundle is not ready"),
+        (_, "expired" | "past-expiry") => {
+            check::problem(410, "", "identity diagnostic bundle has expired")
+        }
+        ("diag-download", "other-actor" | "missing") => {
+            check::problem(404, "", "identity diagnostic bundle not found")
+        }
+        _ => return None,
+    })
+}
+
+fn etag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("\"{:x}\"", Sha256::digest(bytes))
+}
+
+fn resource(
+    reply: &admin::Reply,
+    value: &Value,
+    tag: Option<&str>,
+    running: bool,
+) -> Result<(), BoxError> {
+    let hash = etag(&reply.bytes);
+    let mut headers = vec![("etag", tag.unwrap_or(&hash))];
+    if running {
+        headers.push(("retry-after", "2"));
+    }
+    reply.with_headers(200, value, &headers)
+}
+
+fn shadow(oidc: bool) -> Value {
+    json!({"eligible":false,"sourceKey":if oidc{OIDC}else{ALPHA},
+        "nextAction":if oidc{"complete seven real authentication shadow comparisons"}else{"complete seven consecutive full syncs"},
+        "windowHours":0,"requiredSyncs":7,"completedSyncs":0,"observationKind":if oidc{"authentication"}else{"directory"},
+        "windowStartedAt":null,"missingProjections":0,"criticalDivergences":0,"requiredWindowHours":24,"completedObservations":0,"undispositionedAmbiguities":0})
+}
+fn retirement() -> Value {
+    let checks = [
+        (
+            "legacy_columns_absent",
+            false,
+            "retain rollback columns until a later retirement release",
+        ),
+        (
+            "legacy_sources_absent",
+            false,
+            "retire legacy source configurations after inventory export",
+        ),
+        (
+            "normalized_readers_only",
+            false,
+            "complete shadow and canary promotion for every source",
+        ),
+        ("no_open_divergence", true, "none"),
+        ("no_pending_effects", true, "none"),
+        (
+            "no_pending_jobs",
+            false,
+            "wait for or cancel bounded identity jobs",
+        ),
+        (
+            "code_graph_restore_proof",
+            false,
+            "run release-time code, restore, and downgrade evidence checks",
+        ),
+    ]
+    .map(|(name, passed, next)| json!({"name":name,"passed":passed,"nextAction":next}));
+    json!({"ready":false,"checks":checks,"nextAction":"retirement remains a separate release after one rollback window","destructiveMigrationIncluded":false})
+}
+fn status(rollback: bool, base: i64) -> Value {
+    let mut value = json!({"schemaVersion":setjoin_schema::MIGRATIONS.last().unwrap().0,
+        "sources":{"total":base+2,"shadow":base+if rollback{2}else{1},"canary":if rollback{0}else{1},"normalized":0,"cohortMembers":0},
+        "blockers":{"pendingEffects":0,"pendingCandidates":0,"criticalDivergences":0},
+        "masterEnabled":true,"transitionsEnabled":true,"normalizedReadsEnabled":true});
+    if rollback {
+        value["rolledBack"] = json!(true);
+        value["pendingEffects"] = json!(0);
+        value["schemaPreserved"] = json!(true);
+        value["effectsStillDraining"] = json!(true);
+    }
+    value
+}
+
+async fn report(
+    window: &admin::Window<'_>,
+    reply: &admin::Reply,
+    doctor: bool,
+    label: &str,
+) -> Result<(), BoxError> {
+    let owner = window.db;
+    let version = setjoin_schema::MIGRATIONS.last().unwrap().0;
+    let value = reply.json()?;
+    let generated = window.timestamp(&value["generatedAt"]).await?;
+    let flags = json!({"transitions":true,"identityModelV2":true,"normalizedReads":true});
+    let excluded:i64=owner.query_one("SELECT count(*) FROM users u WHERE is_guest_account(u.id) OR NOT EXISTS(SELECT 1 FROM mailboxes m WHERE m.user_id=u.id AND m.is_primary)",&[]).await?.get(0);
+    let check = |name: &str, severity: &str, passed: bool, facts: Value, next: &str| json!({"name":name,"severity":severity,"passed":passed,"facts":facts,"nextAction":next});
+    let pass = |name, facts| check(name, "blocker", true, facts, "none");
+    let mut checks = vec![
+        pass(
+            "schema_binary_compatible",
+            json!({"databaseSchemaVersion":version,"binaryExpectedSchemaVersion":version}),
+        ),
+        pass(
+            "database_role_dsns",
+            json!({"owner":true,"worker":true,"direct":true}),
+        ),
+        pass("authserver_identity_capability", json!({"configured":true})),
+        pass(
+            "identity_secrets_decryptable",
+            json!({"startupValidation":true}),
+        ),
+        check(
+            "recent_backup",
+            "blocker",
+            false,
+            json!({"lastCompletedAt":null}),
+            "complete and verify a backup less than 24 hours old",
+        ),
+        pass("source_capabilities_valid", json!({"invalidSources":0})),
+        pass(
+            "hard_anchor_collisions_dispositioned",
+            json!({"openHardCollisions":0}),
+        ),
+        check(
+            "excluded_accounts_inventoried",
+            "info",
+            true,
+            json!({"excludedAccounts":excluded}),
+            "none",
+        ),
+        pass(
+            "legacy_partial_pairs_inventoried",
+            json!({"partialPairs":0}),
+        ),
+    ];
+    if doctor {
+        let source = matches!(label, "with-source" | "padded").then_some(ALPHA);
+        let stale = if source.is_some() {
+            1
+        } else {
+            2+owner.query_one("SELECT count(*) FROM identity_sources WHERE source_key NOT LIKE 'admin9-%' AND state='active' AND (last_success_at IS NULL OR last_success_at<now()-interval '30 minutes')",&[]).await?.get::<_,i64>(0)
+        };
+        checks.extend([
+            pass("source_lease_health", json!({"staleLeases":0})),
+            check(
+                "source_cursor_age",
+                "warning",
+                false,
+                json!({"staleActiveSources":stale}),
+                "run source dry-run and inspect cursor/inbox health",
+            ),
+            check(
+                "inbox_quarantine_backlog",
+                "blocker",
+                true,
+                json!({"pending":0,"quarantined":0}),
+                "inspect quarantined entries and decide their conflicts",
+            ),
+            check(
+                "shadow_gate",
+                "blocker",
+                true,
+                json!({"criticalOpen":0}),
+                "pause the source canary and resolve critical divergence",
+            ),
+            check(
+                "approval_consumer",
+                "blocker",
+                false,
+                json!({"enabledPolicies":0}),
+                "enable the identity.transition approval policy",
+            ),
+            check(
+                "independent_break_glass_continuity",
+                "blocker",
+                false,
+                json!({"activeEligibleAdmins":0,"required":2}),
+                "configure two distinct enabled break-glass administrators",
+            ),
+            check(
+                "transition_effect_worker",
+                "blocker",
+                true,
+                json!({"pending":0,"oldestSeconds":0}),
+                "inspect and retry the exact failed transition effect",
+            ),
+            check("feature_flags_safe", "info", true, flags, "none"),
+        ]);
+        resource(
+            reply,
+            &json!({"checks":checks,"passed":false,"blockingCount":3,"sourceKey":source,"generatedAt":generated}),
+            None,
+            false,
+        )
+    } else {
+        let raw = std::str::from_utf8(&reply.bytes)?;
+        digest_is_current(owner, raw).await?;
+        facts_match_database(owner, raw).await?;
+        let people = owner
+            .query_one("SELECT count(*) FROM users", &[])
+            .await?
+            .get::<_, i64>(0);
+        resource(
+            reply,
+            &json!({"phase":"preflight","checks":checks,"sha256":value["sha256"],"blockers":["recent_backup"],
+            "estimates":{"people":people,"maximumBatchSize":500,"maximumDurationSeconds":900},
+            "generatedAt":generated,"featureFlags":flags,"safeToBackfill":false,"manifestVersion":"1"}),
+            None,
+            false,
+        )
+    }
+}
+
+fn seeded_job(label: &str) -> Value {
+    let (id, running) = match label {
+        "running" => (J_QUEUED, true),
+        "backfill-job" => (J_BACKFILL, false),
+        _ => (J_DONE, false),
+    };
+    let kind = if id == J_BACKFILL {
+        "upgrade_backfill"
+    } else {
+        "diagnostics"
+    };
+    let mut value = json!({"kind":kind,"jobId":id,"snapshotId":id,"state":if running{"queued"}else{"completed"},
+        "progress":{"failed":0,"processed":7},"terminal":!running,"createdAt":"2100-01-01T00:00:00+00:00",
+        "expiresAt":"2100-01-05T00:00:00+00:00","nextAction":"wait","cancelRequested":false});
+    if kind == "diagnostics" {
+        value["sourceKey"] = json!(ALPHA);
+    }
+    if id == J_DONE {
+        value["sha256"] = json!("0e".repeat(32));
+        value["byteCount"] = json!(16);
+        value["manifestVersion"] = json!("7");
+    }
+    value
+}
+
+fn diagnostic(user: i64, operation: &str, change: Value, notes: &str) -> Value {
+    let mut entry = admin::audit(
+        user,
+        &format!("identity.diagnostics.{operation}"),
+        "identity_job",
+        0,
+    );
+    entry["target_id"] = Value::Null;
+    entry["after_state"] = change;
+    entry["notes"] = json!(notes);
+    entry
+}
+fn download(reply: &admin::Reply, large: bool) -> Result<usize, BoxError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let bytes = if large {
+        "admin9-bundle-".repeat(300)
+    } else {
+        "PK-admin9-bundle".to_string()
+    };
+    if reply.status != 200 || reply.bytes != bytes.as_bytes() {
+        return Err("diagnostic download bytes".into());
+    }
+    let disposition = format!("attachment; filename=\"setjoin-identity-diagnostic-{J_DONE}.zip\"");
+    let digest = format!("sha-256={}", STANDARD.encode([14u8; 32]));
+    let mut fields = vec![
+        ("content-disposition", disposition.as_str()),
+        ("digest", digest.as_str()),
+        ("x-setjoin-manifest-version", "7"),
+    ];
+    if large {
+        check::header(&reply.headers, "content-length", None)?;
+        check::header(&reply.headers, "content-type", Some("application/zip"))?;
+        fields.push(("transfer-encoding", "chunked"));
+    } else {
+        check::reply(
+            reply.status,
+            &reply.headers,
+            &reply.bytes,
+            200,
+            Some("application/zip"),
+        )?;
+    }
+    check::api_headers(&reply.headers, admin::REQUEST, &fields)?;
+    Ok(bytes.len())
+}
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("admin9-http") else {
         return Ok(());
     };
@@ -750,49 +842,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         t: fixture::account(&owner, "admin9-third").await?,
     };
     let (a, b, t) = (&w.a, &w.b, &w.t);
-    // The preflight report's sha256 digests whole-database facts, `people` among them, and
-    // the recorded Go responses were taken with six users in the database (these three plus
-    // three others). Pad to that population so the digest is a function of the fixture, not
-    // of whatever an earlier suite left behind or cleaned up (#421). The pads have primary
-    // mailboxes, so no other preflight fact moves; the case removes them on every path.
-    let mut pads = Vec::new();
-    if matches!(action, "preflight" | "backfill") {
-        let present: i64 = owner
-            .query_one("SELECT count(*) FROM users", &[])
-            .await?
-            .get(0);
-        for n in present..RECORDED_PEOPLE {
-            pads.push(fixture::account(&owner, &format!("pad9-{n}")).await?);
-        }
-    }
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-        (domain_of(t.domain).await?, "host-t.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        out
-    };
-    let users: Vec<(i64, &str)> = vec![
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-        (t.user, "<third>"),
-    ];
     fixtures(&owner, action, label, &w).await?;
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
@@ -807,6 +856,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
+
     let result = async {
         // Per-case database setup.
         match (action, label) {
@@ -814,7 +864,10 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                 let area = if is_diag(action) { "audit" } else { "identity" };
                 owner.batch_execute(&format!("UPDATE audit_policy SET reason_required_areas = reason_required_areas || ARRAY['{area}']::text[] WHERE id=1 AND NOT ('{area}'=ANY(reason_required_areas))")).await?;
             }
-            ("backfill", "success" | "repeat" | "header-key-only" | "body-key-only" | "key-mismatch-ok") => {
+            (
+                "backfill",
+                "success" | "repeat" | "header-key-only" | "body-key-only" | "key-mismatch-ok",
+            ) => {
                 owner.batch_execute("INSERT INTO backup_runs(status,error_log,started_at,completed_at) VALUES('completed','[\"admin9\"]'::jsonb,now()-interval '2 minutes',now()-interval '1 minute')").await?;
             }
             ("diag-create", "idem-reuse") => {
@@ -822,33 +875,33 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             }
             _ => {}
         }
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin9-http").await?;
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let timeouts = || setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let exec = setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts())
-            .map_err(|e| e.0)?
-            .with_audit_keys("22".repeat(32), String::new());
+        let timeouts = || setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        };
+        let exec =
+            setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts())
+                .map_err(|e| e.0)?
+                .with_audit_keys("22".repeat(32), String::new());
         let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: AdminIdentityV2UpgradeRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
-                exec,
-                worker,
-                keys: Arc::new(common::recovery_keys()),
-                issuer: "mailserver".into(),
-                secrets: setjoin_admin_adapters::admin_identity_v2::SourceSecrets::new(secret_env),
-                runtime: setjoin_admin_identity::idv2_upgrade::Runtime {
-                    expected_schema: setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0),
-                    worker_dsn: true,
-                    owner_dsn: true,
-                    direct_dsn: true,
-                    authserver: true,
-                },
+        let adapter = AdminIdentityV2UpgradeRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
+            exec,
+            worker,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            secrets: setjoin_admin_adapters::admin_identity_v2::SourceSecrets::new(secret_env),
+            runtime: setjoin_admin_identity::idv2_upgrade::Runtime {
+                expected_schema: setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0),
+                worker_dsn: true,
+                owner_dsn: true,
+                direct_dsn: true,
+                authserver: true,
             },
-            changed_status: mutant,
         };
 
         let gateway = Gateway::new(
@@ -862,238 +915,261 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
-        let send_raw = |method: &'static str, uri: String, headers: Vec<(String, String)>, body: String| {
-            let token = admin_token(a.user);
-            async move {
-                let mut request = Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("x-request-id", "gofree-admin9-oracle").header("authorization", format!("Bearer {token}"));
-                for (k, v) in headers { request = request.header(k, v); }
-                Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
-            }
-        };
-        // A backfill start carries the checksum of the preflight report that is current.
-        let mut checksum = "<checksum>".to_owned();
-        if action == "backfill" && !matches!(label, "plan" | "stale") {
-            let report = send_raw("POST", "/api/admin/identity/v2/upgrade/preflight".into(), vec![], String::new()).await?;
-            let text = String::from_utf8(common::body_bytes(report).await.to_vec())?;
-            let value: Value = serde_json::from_str(&text)?;
-            // A refused preflight (denied, scoped) leaves nothing to echo.
-            checksum = value["sha256"].as_str().map_or_else(|| "0".repeat(64), str::to_owned);
-        }
-        let p = plan(action, label, &checksum);
-        let (_, pattern) = route(action);
-        let uri = format!("/api{}{}", p.path, p.query);
-        let before = snapshot(&owner).await?;
-        let mut notify_listener = db.listen("config_changed").await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let (mut first_status, mut first_text) = (None, None);
-        if p.repeat {
-            let first = send_raw(p.method, uri.clone(), p.headers.clone(), p.body.clone()).await?;
-            first_status = Some(first.status().as_u16());
-            first_text = Some(String::from_utf8_lossy(&common::body_bytes(first).await).into_owned());
-        }
-        let response = send_raw(p.method, uri.clone(), p.headers.clone(), p.body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if recording && status != p.wanted {
-            return Err(format!("Go {action}/{label}: expected {}, got {status}: {raw}", p.wanted).into());
-        }
-        let after = snapshot(&owner).await?;
-        let notify_raw = notify_listener.drain(&owner).await?;
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) { row[key] = json!("<checksum>"); }
-            }
-            let shown = masked(row.clone(), &users, &names)?;
-            *row = serde_json::from_str(&shown.to_string().replace(&format!("domain={}", b.domain), "domain=<scope>"))?;
-            // The source row id is sequence-issued.
-            if let Some(source) = row.pointer_mut("/after_state/sourceId") {
-                if source.is_number() { *source = json!("<source-id>"); }
-            }
-        }
-        let mut notify = Vec::new();
-        for event in notify_raw {
-            let payload: Value = serde_json::from_str(&event)?;
-            notify.push(json!({"channel":"config_changed","payload":masked(payload, &users, &names)?}));
-        }
-        // Volatile text: whole-database counts, generation instants, run-issued ids.
-        let volatile = |raw: &str| -> String {
-            let mut text = scrub_instants(&mask_uuids(&names(raw))).replace(&checksum, "<checksum>");
-            if matches!(action, "status" | "preflight" | "doctor" | "backfill" | "rollback") && status == 200 {
-                text = mask_numbers(&text);
-                for marker in ["\"sha256\":\""] {
-                    while let Some(at) = text.find(marker) {
-                        let from = at + marker.len();
-                        let Some(len) = text[from..].find('"') else { break };
-                        if len == 64 { text.replace_range(from..from + len, "<sha256>"); } else { break }
+        let send_raw =
+            |method: &'static str, uri: String, headers: Vec<(String, String)>, body: String| {
+                let token = admin_token(a.user);
+                async move {
+                    let mut request = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header("x-request-id", admin::REQUEST)
+                        .header("authorization", format!("Bearer {token}"));
+                    for (k, v) in headers {
+                        request = request.header(k, v);
                     }
-                }
-            }
-            text
-        };
-        let text = if action == "diag-download" && status == 200 {
-            names(&raw)
-        } else {
-            volatile(&raw)
-        };
-        // Masking hides the digest from the golden comparison, so check it here against the raw
-        // (unmasked) report it travels in: a stale or copied digest fails, it is not just hidden.
-        if matches!(action, "preflight" | "backfill") && status == 200 {
-            digest_is_current(&owner, &raw).await?;
-            // A self-consistent but out-of-date report still hashes to its own digest, so also take
-            // a fresh preflight in the same database state (read-only; its audit row is cleaned
-            // with the case's window) and require the same report: only `generatedAt` may differ.
-            let fresh = send_raw("POST", "/api/admin/identity/v2/upgrade/preflight".into(), vec![], String::new()).await?;
-            let fresh = String::from_utf8(common::body_bytes(fresh).await.to_vec())?;
-            report_matches_fresh(&raw, &fresh)?;
-            facts_match_database(&owner, &raw).await?;
-        }
-        let wire_etag = headers.get("etag").cloned();
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(tag) = headers.get_mut("etag") {
-            if tag[0].as_str().is_some_and(|t| t.len() == 66) { *tag = json!(["<etag>"]); }
-        }
-        let _ = wire_etag;
-        for key in ["location", "content-disposition"] {
-            if let Some(value) = headers.get_mut(key) {
-                *value = json!(value.as_array().unwrap().iter().map(|v| mask_uuids(v.as_str().unwrap())).collect::<Vec<_>>());
-            }
-        }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let (before, after) = (masked(before, &users, &names)?, masked(after, &users, &names)?);
-        // The backfill job request records the checksum of the preflight report.
-        let (before, after): (Value, Value) = (
-            serde_json::from_str(&before.to_string().replace(&checksum, "<checksum>"))?,
-            serde_json::from_str(&after.to_string().replace(&checksum, "<checksum>"))?,
-        );
-        let effects = json!([{"table":"identity","before":before,"after":after}]);
-        let mut request = json!({"method":p.method,"path":pattern,"external_path":format!("/api{pattern}")});
-        if !p.query.is_empty() { request["query"] = json!(p.query); }
-        let shown_headers: Vec<&str> = p.headers.iter().map(|(k, _)| k.as_str()).collect();
-        if !shown_headers.is_empty() { request["headers"] = json!(shown_headers); }
-        if !p.shown_body.is_empty() { request["body"] = json!(names(&p.shown_body)); }
-        let mut observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if let (Some(s), Some(t)) = (first_status, first_text) {
-            observation["first"] = json!({"status": s, "body": volatile(&t)});
-        }
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
-        }
-        server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/admin-identity/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("idv2u-{name}.json"));
-        let row_file = dir.join(format!("idv2u-{name}-row-effects.json"));
-        let route_name = format!("{} {pattern}", p.method);
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            if mutator(action) {
-                record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-            }
-        } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-            let strip_retired_toggles = |eff: &mut Value| {
-                for phase in ["before", "after"] {
-                    if let Some(obj) = eff.pointer_mut(&format!("/0/{phase}")).and_then(Value::as_object_mut) {
-                        obj.insert("toggles".into(), json!([]));
-                    }
+                    Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
                 }
             };
-            strip_retired_toggles(&mut expected["observation"]["effects"]);
-            if matches!(action, "status" | "preflight" | "doctor" | "backfill" | "rollback")
-                && status == 200
-            {
-                let normalize_retired_body = |body: &str| -> String {
-                    body.replace("\"transitionsEnabled\": false", "\"transitionsEnabled\": true")
-                        .replace("\"transitions\": false", "\"transitions\": true")
-                        .replace("\"masterEnabled\": false", "\"masterEnabled\": true")
-                        .replace("\"normalizedReadsEnabled\": false", "\"normalizedReadsEnabled\": true")
-                };
-                if let Some(body) = expected["observation"]["response"]["body"].as_str() {
-                    let updated = normalize_retired_body(body);
-                    if let Some(hdrs) = expected["observation"]["response"]["headers"].as_object_mut()
-                    {
-                        if hdrs.contains_key("content-length") {
-                            hdrs.insert(
-                                "content-length".into(),
-                                json!([updated.len().to_string()]),
-                            );
+
+        // The write contract requires the digest emitted by a fresh preflight.
+        let mut checksum = "0".repeat(64);
+        if action == "backfill"
+            && !matches!(
+                label,
+                "plan" | "stale" | "scoped" | "denied" | "only-upgrade"
+            )
+        {
+            let report = admin::Reply::read(
+                send_raw(
+                    "POST",
+                    "/api/admin/identity/v2/upgrade/preflight".into(),
+                    vec![],
+                    String::new(),
+                )
+                .await?,
+            )
+            .await?;
+            let text = std::str::from_utf8(&report.bytes)?;
+            digest_is_current(&owner, text).await?;
+            facts_match_database(&owner, text).await?;
+            let facts = report.json()?;
+            resource(&report, &facts, None, false)?;
+            checksum = facts["sha256"].as_str().ok_or("checksum")?.into();
+        }
+        let p = plan(action, label, &checksum);
+        let uri = format!("/api{}{}", p.path, p.query);
+        let base: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM identity_sources WHERE source_key NOT LIKE 'admin9-%'",
+                &[],
+            )
+            .await?
+            .get(0);
+        let mut submitted = None;
+        for attempt in 0..=usize::from(p.repeat) {
+            let mut expected = snapshot(&owner).await?;
+            let mut notify = db.listen("config_changed").await?;
+            let window = admin::Window::open(&db, &owner).await?;
+            let reply = admin::Reply::read(
+                send_raw(p.method, uri.clone(), p.headers.clone(), p.body.clone()).await?,
+            )
+            .await?;
+            let window = window.collect().await?;
+            let after = snapshot(&owner).await?;
+            let mut audits = Vec::new();
+            let again = attempt > 0;
+            if let Some(error) = refusal(action, label, &p.path, again) {
+                reply.problem(&error)?;
+                if error["detail"] == "Forbidden" {
+                    let scoped = format!(
+                        "audit.export (domain-scoped principal; org-wide-only surface, domain={})",
+                        b.domain
+                    );
+                    let perm = if label == "scoped" {
+                        &scoped
+                    } else if is_diag(action) {
+                        "audit.export"
+                    } else if label == "only-upgrade" || action == "doctor" {
+                        "identity.write"
+                    } else {
+                        "system.upgrade"
+                    };
+                    audits.push(admin::denied(&p.path, perm));
+                }
+                if error["detail"] == "reason_required" {
+                    let mut entry = admin::audit(a.user, "sensitive_action.reason_missing", "", 0);
+                    entry["target_id"] = Value::Null;
+                    entry["ip"] = json!("127.0.0.1");
+                    entry["notes"] = json!(if is_diag(action) {
+                        "audit.export"
+                    } else {
+                        "identity.write"
+                    });
+                    audits.push(entry);
+                }
+            } else if label == "etag-match" {
+                let tag = reply
+                    .headers
+                    .get("etag")
+                    .ok_or("missing entity tag")?
+                    .to_str()?;
+                if tag.len() != 66
+                    || !tag.starts_with('"')
+                    || !tag.ends_with('"')
+                    || !tag.as_bytes()[1..65].iter().all(u8::is_ascii_hexdigit)
+                {
+                    return Err("invalid entity tag".into());
+                }
+                reply.with_headers(304, &Value::Null, &[("etag", tag)])?;
+            } else {
+                match action {
+                    "status" => resource(&reply, &status(false, base), None, false)?,
+                    "retirement" => resource(&reply, &retirement(), None, false)?,
+                    "shadow" => resource(&reply, &shadow(label == "oidc"), None, false)?,
+                    "doctor" => report(&window, &reply, true, label).await?,
+                    "preflight" | "backfill" if action == "preflight" || label == "plan" => {
+                        report(&window, &reply, false, label).await?;
+                        let fresh = send_raw(
+                            "POST",
+                            "/api/admin/identity/v2/upgrade/preflight".into(),
+                            vec![],
+                            String::new(),
+                        )
+                        .await?;
+                        let fresh = String::from_utf8(common::body_bytes(fresh).await.to_vec())?;
+                        report_matches_fresh(std::str::from_utf8(&reply.bytes)?, &fresh)?;
+                    }
+                    "canary" | "rollback" => {
+                        let rollback = action == "rollback";
+                        let metadata = if rollback {
+                            resource(&reply, &status(true, base), None, false)?;
+                            json!({"cohortMembersCleared":0,"identityModelEnabled":false,"normalizedReadsEnabled":false,"operation":"global_rollback","sourcesChanged":i32::from(!again),"transitionsEnabled":false})
+                        } else {
+                            resource(
+                                &reply,
+                                &json!({"readMode":"shadow","sourceKey":OIDC,"cohortSize":0,"generation":"3"}),
+                                Some("\"3\""),
+                                false,
+                            )?;
+                            json!({"readMode":"shadow"})
+                        };
+                        let source = check::row_mut(&mut expected["sources"], "key", &json!(OIDC))?;
+                        source["generation"] = json!(3);
+                        source["read_mode"] = json!("shadow");
+                        source["updated_by"] = json!(a.user);
+                        expected["events"].as_array_mut().ok_or("events")?.push(json!({"action":"source_updated","actor_user_id":a.user,"metadata":metadata,"reason":REASON,"source":(!rollback).then_some(OIDC)}));
+                    }
+                    "diag-status" => resource(&reply, &seeded_job(label), None, label == "running")?,
+                    "diag-download" => {
+                        let count = download(&reply, label == "large-artifact")?;
+                        audits.push(diagnostic(
+                            a.user,
+                            "download",
+                            json!({"byteCount":count,"jobId":J_DONE,"sha256":"0e".repeat(32)}),
+                            "sanitized diagnostic bundle downloaded",
+                        ));
+                    }
+                    "diag-delete" => {
+                        reply.empty(204)?;
+                        if !again && !matches!(label, "other-actor" | "missing") {
+                            let row = check::row_mut(&mut expected["jobs"], "id", &json!(J_DONE))?;
+                            row["has_artifact"] = json!(false);
+                            row["state"] = json!("expired");
+                            row["next_action"] = json!("create a new job");
+                            audits.push(diagnostic(
+                                a.user,
+                                "delete",
+                                json!({"jobId":J_DONE}),
+                                REASON,
+                            ));
                         }
                     }
-                    expected["observation"]["response"]["body"] = json!(updated);
-                }
-                if let Some(first_body) = expected["observation"]["first"]["body"].as_str() {
-                    expected["observation"]["first"]["body"] = json!(normalize_retired_body(first_body));
-                }
-            }
-            if action == "rollback" {
-                // #762 retired feature.identity_model_v2 / identity_normalized_reads / identity_transitions:
-                // rollback resets identity_sources and cohort while keeping retired switches permanently ON.
-                if let Some(list) = expected["observation"]["notify"].as_array_mut() {
-                    list.retain(|n| {
-                        !(n["channel"].as_str() == Some("config_changed")
-                            && matches!(
-                                n["payload"]["key"].as_str(),
-                                Some(
-                                    "feature.identity_model_v2"
-                                        | "feature.identity_normalized_reads"
-                                        | "feature.identity_transitions"
-                                )
-                            ))
-                    });
-                }
-            }
-            // The preflight digest covers the database schema version (a `schema_binary_compatible`
-            // fact), which has advanced past the recording's V276 while the recording stays
-            // immutable. The wire digest must still be a SHA-256 hex string; both sides are
-            // masked for the comparison, every other byte is compared as recorded.
-            if matches!(action, "preflight" | "backfill") && status == 200 {
-                let digest = regex::Regex::new(r#""sha256":\s*"([0-9a-f]{64})""#)?;
-                let body = observation["response"]["body"].as_str().unwrap_or_default().to_owned();
-                if !digest.is_match(&body) { return Err("preflight report has no sha256 digest".into()); }
-                for value in [&mut expected["observation"], &mut observation] {
-                    if let Some(body) = value["response"]["body"].as_str() {
-                        value["response"]["body"] = json!(digest.replace_all(body, "\"sha256\": \"<sha256>\"").into_owned());
+                    "diag-create" | "backfill" => {
+                        let diag = action == "diag-create";
+                        let kind = if diag {
+                            "diagnostics"
+                        } else {
+                            "upgrade_backfill"
+                        };
+                        let row=owner.query_one("SELECT id::text,snapshot_id::text,to_jsonb(created_at)::text,to_jsonb(expires_at)::text,source_id,expires_at>created_at AND expires_at<=created_at+interval '7 days 5 minutes' FROM identity_jobs WHERE actor_user_id=$1 AND kind=$2 AND idempotency_key=$3::text::uuid",&[&a.user,&kind,&IDEM]).await?;
+                        let id = row.get::<_, String>(0);
+                        let snapshot_id = row.get::<_, String>(1);
+                        let created: Value = serde_json::from_str(&row.get::<_, String>(2))?;
+                        let expires: Value = serde_json::from_str(&row.get::<_, String>(3))?;
+                        if !row.get::<_, bool>(5) || id == snapshot_id {
+                            return Err("invalid job lifetime or snapshot".into());
+                        }
+                        let mut value = json!({"jobId":id,"snapshotId":snapshot_id,"kind":kind,"state":"queued","progress":{"failed":0,"processed":0},"terminal":false,"createdAt":created,"expiresAt":expires,"nextAction":"wait","cancelRequested":false});
+                        if diag {
+                            value["sourceKey"] = json!(ALPHA);
+                        }
+                        let url = format!(
+                            "/api/admin/identity/v2/{}/{id}",
+                            if diag { "diagnostics" } else { "jobs" }
+                        );
+                        reply.with_headers(
+                            202,
+                            &value,
+                            &[
+                                ("etag", &etag(&reply.bytes)),
+                                ("location", &url),
+                                ("retry-after", "2"),
+                            ],
+                        )?;
+                        if again {
+                            check::same(
+                                "idempotent job",
+                                submitted.as_ref().ok_or("first job")?,
+                                &value,
+                            )?;
+                        } else {
+                            window.timestamp(&created).await?;
+                            submitted = Some(value);
+                            let request = if diag {
+                                audits.push(diagnostic(a.user,"create",json!({"expiresAt":expires,"jobId":id,"sourceId":row.get::<_,i64>(4),"transitionId":null}),REASON));
+                                json!({"sinceSeconds":if label=="max-since"{86400}else{300}})
+                            } else {
+                                json!({"afterUserId":"0","batchSize":500,"preflightChecksum":checksum})
+                            };
+                            let job = json!({"id":id,"kind":kind,"state":"queued","actor_user_id":a.user,"source":diag.then_some(ALPHA),"has_transition":false,
+                            "request":request,"reason":REASON,"has_artifact":false,"cancel_requested":false,"next_action":"wait","terminal":false});
+                            let jobs = expected["jobs"].as_array_mut().ok_or("jobs")?;
+                            let at = jobs
+                                .iter()
+                                .position(|r| r["id"] == J_DONE)
+                                .ok_or("seed job")?;
+                            jobs.insert(at, job);
+                        }
                     }
+                    _ => return Err("unhandled operation".into()),
                 }
             }
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
+            check::same("identity upgrade state", &expected, &after)?;
+            window.verify(&audits, &[])?;
+            if !notify.drain(&owner).await?.is_empty() {
+                return Err("retired identity switches published".into());
             }
-            compared?;
-            if mutator(action) {
-                let mut expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
-                strip_retired_toggles(&mut expected["effects"]);
-                golden::compare(&expected["effects"], &observation["effects"])?;
-            }
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
+        }
+        server.abort();
         Ok::<_, BoxError>(())
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
     clean(&owner).await?;
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
-    for account in [a, b, t].into_iter().chain(pads.iter()) {
+    for account in [a, b, t].into_iter() {
         common::remove_blob_account(&owner, account).await?;
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
@@ -1117,7 +1193,9 @@ pub fn report_matches_fresh(reported: &str, fresh: &str) -> Result<(), BoxError>
     if reported != fresh {
         return Err(format!(
             "stale preflight report: differs from a fresh one: {}",
-            golden::compare(&fresh, &reported).err().unwrap_or_default()
+            check::same("preflight", &fresh, &reported)
+                .err()
+                .unwrap_or_default()
         )
         .into());
     }
@@ -1160,7 +1238,7 @@ pub async fn facts_match_database(
 /// `identity_upgrade_preflight` over the jsonb text form. Recompute it in the database from the
 /// wire body (minus `sha256` and `generatedAt`) and require it to equal the wire digest, so a
 /// digest that does not describe its own report (stale, copied, or left unmasked-but-wrong) is
-/// rejected even though the golden comparison masks the value.
+/// rejected on its own.
 pub async fn digest_is_current(owner: &tokio_postgres::Client, body: &str) -> Result<(), BoxError> {
     let report: Value = serde_json::from_str(body)?;
     let wire = report["sha256"]
@@ -1181,15 +1259,4 @@ pub async fn digest_is_current(owner: &tokio_postgres::Client, body: &str) -> Re
         );
     }
     Ok(())
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

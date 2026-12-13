@@ -1,20 +1,13 @@
 //! Consolidated integration test suite `suite_calendar_mail` (preserves exact submodule test coverage).
 
-#[allow(dead_code)]
+mod calendar_mail_checks; // precheck: helper
 pub mod calendar_oracle;
-#[allow(dead_code)]
 pub mod common;
-#[allow(dead_code)]
 pub mod contacts_oracle;
-#[allow(dead_code)]
 pub mod mailbox_io_oracle;
-#[allow(dead_code)]
 pub mod mailboxes_oracle;
-#[allow(dead_code)]
 pub mod migration_oracle;
-#[allow(dead_code)]
 pub mod offline_oracle;
-#[allow(dead_code)]
 pub mod rules_oracle;
 
 #[path = "calendar.rs"]

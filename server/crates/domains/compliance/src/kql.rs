@@ -1,6 +1,6 @@
-//! Frozen Go KQL grammar and bounds. SQL contains only fixed columns/operators;
-//! every term is a bound text-array value. A NUL byte is refused (#436).
-include!("go_print.rs");
+//! Bounded KQL grammar. The generated SQL uses fixed columns and operators.
+//! Each term is a bound text-array value.
+
 #[derive(Debug)]
 pub struct Predicate {
     pub sql: String,
@@ -41,9 +41,8 @@ pub fn parse(query: &str) -> Result<Predicate, String> {
     if query.chars().count() > 4096 {
         return Err("query exceeds maximum length of 4096 characters".into());
     }
-    // Owner-approved security fix 2026-11-05 (#436): frozen Go's advance() could not advance
-    // over a NUL inside a quote and hung the request. A NUL anywhere is refused up front.
-    if query.contains('\0') && !setjoin_contracts::mutants::on("kql-nul-accepted") {
+    // NUL is reserved for end of input, including inside quoted strings (#436).
+    if query.contains('\0') {
         return Err("query contains a NUL character".into());
     }
     let mut p = Parser {
@@ -55,12 +54,7 @@ pub fn parse(query: &str) -> Result<Predicate, String> {
     let expr = p.expression()?;
     p.space();
     if p.pos < p.input.len() {
-        let rest = p.input[p.pos..].iter().collect::<String>();
-        return Err(format!(
-            "unexpected token at position {}: {}",
-            p.pos,
-            go_quote(&rest)
-        ));
+        return Err(format!("unexpected token at position {}", p.pos));
     }
     let mut values = Vec::new();
     let sql = compile(&expr, &mut values);
@@ -204,7 +198,7 @@ impl Parser {
             } else {
                 let value = self.bare();
                 if value.is_empty() {
-                    return Err(format!("expected value after {}:", go_quote(&term.field)));
+                    return Err(format!("expected value for {}", term.field));
                 }
                 value
             };
@@ -367,48 +361,6 @@ fn compile(expr: &Expr, values: &mut Vec<String>) -> String {
         format!("({})", parts.join(if expr.or { " OR " } else { " AND " }))
     }
 }
-fn go_quote(value: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("\"");
-    for c in value.chars() {
-        match c {
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x0b' => out.push_str("\\v"),
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c => {
-                let n = c as u32;
-                let printable = GO_PRINT_RANGES
-                    .binary_search_by(|&(a, b)| {
-                        if b < n {
-                            std::cmp::Ordering::Less
-                        } else if a > n {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    })
-                    .is_ok();
-                if printable {
-                    out.push(c)
-                } else if n < 32 || n == 127 {
-                    write!(out, "\\x{n:02x}").expect("string");
-                } else if n < 65536 {
-                    write!(out, "\\u{n:04x}").expect("string");
-                } else {
-                    write!(out, "\\U{n:08x}").expect("string");
-                }
-            }
-        }
-    }
-    out.push('"');
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -433,22 +385,13 @@ mod tests {
 
     #[test]
     fn rejects_trailing_operators_and_unclosed_quotes() {
-        assert_eq!(
-            parse("oracle AND").unwrap_err(),
-            "expected term after AND"
-        );
-        assert_eq!(
-            parse("oracle OR").unwrap_err(),
-            "expected term after OR"
-        );
+        assert_eq!(parse("oracle AND").unwrap_err(), "expected term after AND");
+        assert_eq!(parse("oracle OR").unwrap_err(), "expected term after OR");
         assert_eq!(
             parse("(oracle AND)").unwrap_err(),
             "expected term after AND"
         );
-        assert_eq!(
-            parse("\"oracle").unwrap_err(),
-            "unterminated quoted string"
-        );
+        assert_eq!(parse("\"oracle").unwrap_err(), "unterminated quoted string");
         assert_eq!(
             parse("\"oracle\\").unwrap_err(),
             "unterminated quoted string"

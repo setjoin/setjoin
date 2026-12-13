@@ -1,12 +1,6 @@
-//! Admin identity (F01) slice `idv2-sources`: the identity v2 list and detail reads
-//! (sources, people, conflicts, events). Go serves these on its worker pool with
-//! `identity_*` reducers and plain `SELECT`s; every statement here is a read, so the
-//! reads run on the executor the caller passes (the worker credential in production).
-//!
-//! Wire shapes follow `encoding/json` over `map[string]any`: keys sorted, compact,
-//! HTML-escaped, `time.Time` as RFC 3339 with trimmed fractions, `json.RawMessage`
-//! compacted. List cursors are Go's opaque base64url JSON, bound to the actor, the
-//! domain scope and the filters, and expire after 15 minutes.
+//! Admin identity list and detail projections.
+//! Pagination binds each continuation to the actor, domain, resource and filters.
+//! Only a complete base64url document is valid, for at most fifteen minutes.
 use super::{invalid, s, sql};
 use base64::Engine as _;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
@@ -75,9 +69,10 @@ pub const TRANSITIONS: Spec = Spec {
     state_max: 32,
 };
 
-/// Go's `identityListCursor`; absent fields keep their zero value.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Cursor {
+    #[serde(rename = "v")]
     pub version: i64,
     pub resource: String,
     pub binding: String,
@@ -98,7 +93,7 @@ pub struct Opts {
     pub had_cursor: bool,
 }
 
-/// A refusal rendered as Go's bare problem (`WriteProblemStatus`).
+/// A refusal rendered by the common HTTP problem builder.
 pub struct Refusal {
     pub status: u16,
     pub detail: String,
@@ -113,73 +108,19 @@ fn refuse(status: u16, detail: &str) -> Refusal {
     }
 }
 
-/// One query pair as Go's `url.Values` holds it. Go keeps raw bytes; names and
-/// values are read here lossily, which no accepted name, enum, key, number or
-/// base64 cursor can equal, and `raw_len`/`invalid` keep what the lossy text loses.
-struct Pair {
-    name: String,
-    value: String,
-    /// Byte length of the unescaped value (Go's `len`).
-    raw_len: usize,
-    /// The value is not UTF-8.
-    invalid: bool,
-}
-
-/// Go's `url.Values` for a raw query: pairs with a `;` or a bad escape are dropped,
-/// `+` is a space.
-fn query_pairs(raw: &str) -> Vec<Pair> {
-    let mut out = Vec::new();
-    for part in raw.split('&') {
-        if part.is_empty() || part.contains(';') {
-            continue;
-        }
-        let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        let (Some(key), Some(value)) = (unescape(key), unescape(value)) else {
-            continue;
-        };
-        out.push(Pair {
-            name: String::from_utf8_lossy(&key).into_owned(),
-            raw_len: value.len(),
-            invalid: std::str::from_utf8(&value).is_err(),
-            value: String::from_utf8_lossy(&value).into_owned(),
-        });
+/// First value for options where repetition has defined first-value semantics.
+pub fn query_first(raw: &str) -> Result<std::collections::HashMap<String, String>, Refusal> {
+    let (pairs, malformed) = setjoin_http_wire::query::parse_query(Some(raw));
+    if malformed {
+        return Err(refuse(400, "invalid identity query"));
     }
-    out
-}
-/// `url.Values.Get` for every name: the first value (non-UTF-8 values read lossily).
-pub fn query_first(raw: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    for pair in query_pairs(raw) {
-        out.entry(pair.name).or_insert(pair.value);
+    for (k, v) in pairs {
+        out.entry(k).or_insert(v);
     }
-    out
-}
-fn unescape(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hex = bytes.get(i + 1..i + 3)?;
-                let hex = std::str::from_utf8(hex).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    Some(out)
+    Ok(out)
 }
 
-/// Go's `validIdentitySourceKey`.
 pub fn valid_source_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 64 {
         return false;
@@ -195,8 +136,6 @@ pub fn valid_source_key(key: &str) -> bool {
     true
 }
 
-/// `parseIdentityListOptions`. A non-UTF-8 value is read as Go reads it: only `filter`
-/// can carry one past the checks, and the database then refuses it.
 pub fn parse_list(
     raw_query: &str,
     spec: &Spec,
@@ -204,26 +143,34 @@ pub fn parse_list(
     domain_scope: i64,
     now: i64,
 ) -> Result<Opts, Refusal> {
-    let pairs = query_pairs(raw_query);
+    let (pairs, malformed) = setjoin_http_wire::query::parse_query(Some(raw_query));
+    if malformed {
+        return Err(refuse(
+            400,
+            "unsupported or repeated identity list query parameter",
+        ));
+    }
     let mut allowed = vec!["cursor", "limit", "sort", "filter", "source"];
     if spec.state.is_some() {
         allowed.push("state");
     }
     // A name given twice, or one that is not accepted, is refused.
-    for (index, Pair { name, .. }) in pairs.iter().enumerate() {
-        if !allowed.contains(&name.as_str()) || pairs[..index].iter().any(|p| &p.name == name) {
+    for (index, (name, _)) in pairs.iter().enumerate() {
+        if !allowed.contains(&name.as_str()) || pairs[..index].iter().any(|(key, _)| key == name) {
             return Err(refuse(
                 400,
                 "unsupported or repeated identity list query parameter",
             ));
         }
     }
-    let pair = |name: &str| pairs.iter().find(|p| p.name == name);
-    let get = |name: &str| pair(name).map(|p| p.value.clone()).unwrap_or_default();
-    let raw_len = |name: &str| pair(name).map_or(0, |p| p.raw_len);
-    let (mut filter, source, state, sort) =
-        (get("filter"), get("source"), get("state"), get("sort"));
-    let filter_invalid = pair("filter").is_some_and(|p| p.invalid);
+    let get = |name: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    };
+    let (filter, source, state, sort) = (get("filter"), get("source"), get("state"), get("sort"));
     let sort = if sort.is_empty() {
         spec.default_sort.to_owned()
     } else {
@@ -245,7 +192,7 @@ pub fn parse_list(
         bounds.push(("state", spec.state_max, &state));
     }
     for (name, max, value) in bounds {
-        if raw_len(name) > max {
+        if value.len() > max {
             return Err(Refusal {
                 status: 400,
                 detail: format!("identity list {name} exceeds {max} bytes"),
@@ -262,12 +209,6 @@ pub fn parse_list(
     }
     if !source.is_empty() && !valid_source_key(&source) {
         return Err(refuse(400, "invalid identity source filter"));
-    }
-    // Go sends a non-UTF-8 filter to PostgreSQL, which refuses the parameter (the
-    // handler's "query failed" answer). A NUL never reaches the server either, so it
-    // stands for those bytes and fails the same way in the list query.
-    if filter_invalid {
-        filter = "\u{0}".to_owned();
     }
     let material = format!(
         "v1\n{}\n{actor}\n{domain_scope}\n{sort}\n{filter}\n{source}\n{state}",
@@ -289,32 +230,15 @@ pub fn parse_list(
     }
     opts.had_cursor = true;
     let bad_cursor = || refuse(400, "invalid identity list cursor");
-    if raw_len("cursor") > CURSOR_MAX {
+    if raw_cursor.len() > CURSOR_MAX {
         return Err(bad_cursor());
     }
-    // Go's base64 decoder skips CR and LF and ignores non-zero trailing bits.
-    let stripped: String = raw_cursor
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n'))
-        .collect();
-    let engine = base64::engine::GeneralPurpose::new(
-        &base64::alphabet::URL_SAFE,
-        base64::engine::GeneralPurposeConfig::new()
-            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
-            .with_decode_allow_trailing_bits(true),
-    );
-    let decoded = engine.decode(stripped).map_err(|_| bad_cursor())?;
-    let mut stream = serde_json::Deserializer::from_slice(&decoded).into_iter::<CursorWire>();
-    let Some(Ok(CursorWire(cursor))) = stream.next() else {
-        return Err(bad_cursor());
-    };
-    // Anything after the first value, other than whitespace, is refused.
-    if decoded[stream.byte_offset()..]
-        .iter()
-        .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return Err(bad_cursor());
-    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw_cursor)
+        .map_err(|_| bad_cursor())?;
+    let setjoin_http_wire::input::Object(cursor) =
+        setjoin_http_wire::input::parse_json::<setjoin_http_wire::input::Object<Cursor>>(&decoded)
+            .map_err(|_| bad_cursor())?;
     if cursor.version != 1 || cursor.resource != spec.resource || cursor.binding != opts.binding {
         return Err(refuse(
             400,
@@ -328,82 +252,11 @@ pub fn parse_list(
     Ok(opts)
 }
 
-/// Go's `json.Decoder` with `DisallowUnknownFields` over `identityListCursor`:
-/// case-folded names, `null` keeps the zero value, wrong types fail.
-struct CursorWire(Cursor);
-impl<'de> serde::Deserialize<'de> for CursorWire {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = CursorWire;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a cursor object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<CursorWire, E> {
-                Ok(CursorWire(Cursor::default()))
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<CursorWire, M::Error> {
-                let mut c = Cursor::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match crate::fold(&key).as_str() {
-                        "v" => {
-                            if let Some(x) = map.next_value::<Option<i64>>()? {
-                                c.version = x;
-                            }
-                        }
-                        "resource" => {
-                            if let Some(x) = map.next_value::<Option<String>>()? {
-                                c.resource = x;
-                            }
-                        }
-                        "binding" => {
-                            if let Some(x) = map.next_value::<Option<String>>()? {
-                                c.binding = x;
-                            }
-                        }
-                        "expires" => {
-                            if let Some(x) = map.next_value::<Option<i64>>()? {
-                                c.expires = x;
-                            }
-                        }
-                        "text" => {
-                            if let Some(x) = map.next_value::<Option<String>>()? {
-                                c.text = x;
-                            }
-                        }
-                        "number" => {
-                            if let Some(x) = map.next_value::<Option<i64>>()? {
-                                c.number = x;
-                            }
-                        }
-                        "time" => {
-                            if let Some(x) = map.next_value::<Option<String>>()? {
-                                c.time = x;
-                            }
-                        }
-                        "id" => {
-                            if let Some(x) = map.next_value::<Option<String>>()? {
-                                c.id = x;
-                            }
-                        }
-                        _ => return Err(serde::de::Error::custom("unknown field")),
-                    }
-                }
-                Ok(CursorWire(c))
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `encodeIdentityListCursor`: the struct's field order, zero fields omitted.
+/// Write the cursor with unused position fields omitted.
 pub fn encode_cursor(resource: &str, binding: &str, now: i64, c: &Cursor) -> String {
     let mut text = format!(
         "{{\"v\":1,\"resource\":{},\"binding\":{},\"expires\":{}",
@@ -424,10 +277,10 @@ pub fn encode_cursor(resource: &str, binding: &str, now: i64, c: &Cursor) -> Str
         text.push_str(&format!(",\"id\":{}", s(&c.id)));
     }
     text.push('}');
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::go_escape(&text))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
 }
 
-/// `json.Compact` with HTML escaping, for a `json.RawMessage` inside a map.
+/// Remove insignificant whitespace while preserving exact string and number tokens.
 pub fn compact(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let (mut in_string, mut escaped) = (false, false);
@@ -456,7 +309,7 @@ fn text_or_null(value: Option<String>) -> String {
 }
 
 /// Go's `time.Parse(time.RFC3339Nano, text)` for a cursor time; the canonical
-/// form (UTC, microseconds) is returned, `None` when Go would refuse it.
+/// form (UTC, microseconds) is returned, `None` for invalid input.
 pub fn parse_rfc3339(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let digits = |from: usize, len: usize| -> Option<i64> {
@@ -522,10 +375,7 @@ pub fn parse_rfc3339(text: &str) -> Option<String> {
     Some(format!("{}T{}{fraction}{zone}", &text[..10], &text[11..19]))
 }
 
-/// Go's `uuid.Parse`: 36 hyphenated, 32 hex, 38-byte wrapped or `urn:uuid:` forms (#323).
-pub fn parse_uuid(text: &str) -> Option<String> {
-    setjoin_contracts::ids::go_uuid(text)
-}
+pub use setjoin_contracts::ids::parse_uuid;
 
 /// One page of a list: the encoded body and nothing else (the adapter adds the
 /// ETag). `Err` carries Go's bare problem.
@@ -971,7 +821,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_uuid_delegates_to_go_uuid() {
+    fn parse_uuid_normalizes_valid_spellings() {
         let canonical = "45500000-0000-4000-8000-000000000001";
         assert_eq!(parse_uuid(canonical).as_deref(), Some(canonical));
         assert_eq!(

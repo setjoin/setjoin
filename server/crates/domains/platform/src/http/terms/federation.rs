@@ -1,120 +1,42 @@
-//! Group `federation`: Go's `FederationHandler` (`/admin/federation/peers*`), all behind
-//! `federation.manage`. Validation that lives in the handler stays here: the real X.509
-//! parse of the pasted anchor and the refusal of this server's own domain.
+//! Administration of the federation allow-list under `federation.manage`.
 use super::super::Body;
 use super::{Action, Env};
 use crate::federation;
 use hyper::Request;
 use hyper::Response;
-use serde::de::{MapAccess, Visitor};
 use setjoin_pg::{CommandOutcome, Rejection};
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Peer {
     domain: String,
+    #[serde(rename = "anchorPem")]
     anchor: String,
     scope: String,
     enabled: bool,
 }
-impl<'de> serde::Deserialize<'de> for Peer {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Peer;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Peer, E> {
-                Ok(Peer::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Peer, M::Error> {
-                let mut peer = Peer::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
-                        "domain" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                peer.domain = v;
-                            }
-                        }
-                        "anchorpem" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                peer.anchor = v;
-                            }
-                        }
-                        "scope" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                peer.scope = v;
-                            }
-                        }
-                        "enabled" => {
-                            if let Some(v) = map.next_value::<Option<bool>>()? {
-                                peer.enabled = v;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(peer)
-            }
-        }
-        decoder.deserialize_any(V)
-    }
-}
 
-/// Go's `pem.Decode` followed by `x509.ParseCertificate` on the first decodable block.
+// Only one certificate is stored per peer. Check the complete input, including
+// any data following the PEM block or the certificate inside it.
 fn certificate_ok(text: &str) -> bool {
-    use base64::Engine as _;
     use x509_parser::prelude::FromDer as _;
-    let mut rest = text;
-    loop {
-        let start = if rest.starts_with("-----BEGIN ") {
-            0
-        } else if let Some(i) = rest.find("\n-----BEGIN ") {
-            i + 1
-        } else {
-            return false;
-        };
-        let block = &rest[start + 11..];
-        let Some(line_end) = block.find("-----") else {
-            return false;
-        };
-        let kind = &block[..line_end];
-        let after = &block[line_end + 5..];
-        let body_start = after
-            .strip_prefix("\r\n")
-            .or_else(|| after.strip_prefix('\n'))
-            .or(Some(after).filter(|a| a.is_empty()));
-        let end_marker = format!("-----END {kind}-----");
-        if let (Some(body), true) = (body_start, !kind.contains('\n')) {
-            if let Some(end) = body.find(&end_marker) {
-                let mut lines: Vec<&str> = body[..end].lines().collect();
-                // A header section ends at the first blank line.
-                if lines.first().is_some_and(|l| l.contains(':')) {
-                    match lines.iter().position(|l| l.trim().is_empty()) {
-                        Some(i) => lines.drain(..=i).for_each(drop),
-                        None => lines.clear(),
-                    }
-                }
-                let joined: String = lines
-                    .iter()
-                    .flat_map(|l| l.chars())
-                    .filter(|c| !matches!(c, ' ' | '\t' | '\r'))
-                    .collect();
-                if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(joined) {
-                    return matches!(
-                        x509_parser::certificate::X509Certificate::from_der(&der),
-                        Ok((rest, _)) if rest.is_empty()
-                    );
-                }
-            }
-        }
-        rest = &rest[start + 11..];
+    let text = text.trim_end_matches(['\r', '\n']);
+    if !text.starts_with("-----BEGIN CERTIFICATE-----")
+        || !text.ends_with("-----END CERTIFICATE-----")
+    {
+        return false;
     }
+    let Ok((remaining, block)) = x509_parser::pem::parse_x509_pem(text.as_bytes()) else {
+        return false;
+    };
+    remaining.is_empty()
+        && block.label == "CERTIFICATE"
+        && matches!(
+            x509_parser::certificate::X509Certificate::from_der(&block.contents),
+            Ok(([], _))
+        )
 }
 
-/// Go's `reducererr.WriteClassified` for the codes the two writers raise.
 fn classified(e: &setjoin_pg::StatementFailure, env: &Env<'_>) -> Response<Body> {
     let (status, detail, remediation) = match e.sqlstate.as_deref() {
         Some("BZ207") => (
@@ -136,7 +58,7 @@ fn classified(e: &setjoin_pg::StatementFailure, env: &Env<'_>) -> Response<Body>
             "https://setjoin.com/problems/reducer/{}",
             code.to_ascii_lowercase()
         ))
-        .instance(env.go_path)
+        .instance(env.instance_path)
         .remediation(remediation)
         .code(code)
         .retryable(false)
@@ -149,15 +71,19 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
     match what {
         Action::PeerList => match crate::federation::list(e.factory, e.admin).await {
             Ok(body) => {
-                let _ = federation::audit_list(
+                match federation::audit_list(
                     e.factory,
                     e.user,
                     e.admin,
                     &e.c.client_ip.to_string(),
                     e.operation,
                 )
-                .await;
-                e.reply(body, 200)
+                .await
+                {
+                    CommandOutcome::Committed(()) => e.reply(body, 200),
+                    CommandOutcome::RolledBack(_) => e.database(),
+                    CommandOutcome::Unknown { operation } => e.unknown(operation),
+                }
             }
             Err(_) => e.database(),
         },
@@ -165,8 +91,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             let Ok(peer) = super::json_body::<Peer>(&mut r, 1 << 20).await else {
                 return e.problem(400, "invalid JSON");
             };
-            let domain = setjoin_http_wire::input::lower(peer.domain.trim());
-            let domain = domain.trim().to_owned();
+            let domain = peer.domain.trim_ascii().to_ascii_lowercase();
             if domain.is_empty() {
                 return e.problem(400, "domain is required");
             }
@@ -176,7 +101,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             if !e.local_domain.is_empty() && domain == e.local_domain {
                 return e.problem(400, "cannot allow-list this server's own domain");
             }
-            let mut anchor = peer.anchor.clone();
+            let mut anchor = peer.anchor;
             if anchor.trim().is_empty() {
                 match federation::anchor(e.factory, e.admin, &domain).await {
                     Ok(Some(stored)) => anchor = stored,
@@ -208,8 +133,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         }
         _ => {
             let domain = setjoin_http_wire::query::segment(r.uri().path(), 5);
-            let domain = setjoin_http_wire::input::lower(domain.trim());
-            let domain = domain.trim().to_owned();
+            let domain = domain.trim_ascii().to_ascii_lowercase();
             if domain.is_empty() {
                 return e.problem(400, "invalid domain");
             }

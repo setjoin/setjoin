@@ -163,7 +163,7 @@ impl JmapCommands {
         }
         let raw_json = serde_json::json!({"accountId":account,"blobId":hash,"size":size,"type":ct})
             .to_string();
-        let body = reply::go_compact(&raw_json).unwrap_or(raw_json) + "\n";
+        let body = reply::compact_json(&raw_json).unwrap_or(raw_json) + "\n";
         let mut r = reply::response(body, ctx.identity.proto, id.into());
         *r.status_mut() = hyper::StatusCode::CREATED;
         r

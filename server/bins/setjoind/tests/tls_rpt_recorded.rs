@@ -1,36 +1,17 @@
-//! #323: seed-plus-one-tick oracle for `tls-rpt-report`. Frozen Go's real
-//! `TLSRPTWorker.sendReports` (overlays `tls_rpt_tick_test.go.txt` and `tls_rpt_source.go.txt`
-//! in `tests/conformance/drain/`) runs one report pass over a seeded `tls_rpt_sessions`; the
-//! Rust worker's `tick()` must leave the same rows and POST the same requests (method, path,
-//! content type, exact body bytes) to a loopback TLS receiver.
-//!
-//! `V306__tls_rpt_sessions.sql` adds `tls_rpt_sessions` to the active schema (#244); tests
-//! clean rows via `DELETE FROM tls_rpt_sessions` (never `DROP TABLE`) and `table-missing`
-//! runs the worker against a restricted `search_path=pg_catalog` connection.
-//!
-//! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); replay needs no Go.
-use crate::drain_oracle;
-
-use drain_oracle::{settle, BoxError, GoTick};
+//! Check TLS reports at the real loopback HTTPS and queued MIME boundaries.
+//! Unsuccessful delivery must retain exactly the original sessions for retry.
+//! The missing-table case uses a schema-restricted connection without DDL.
+use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::tls_rpt::TlsRptReport;
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::tls_rpt::TlsRptReport;
 use std::sync::{Arc, Mutex};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const HOST: &str = "mx.oracle.test";
 const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWOgAwIBAgIUeTsVydbKk2JhFxxWUH2SpAhMa9kwCgYIKoZIzj0EAwIw\nMzEXMBUGA1UECgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUu\ndGVzdDAgFw0yNjExMDMxMjU4MzBaGA8yMDk1MDQxNTEyNTgzMFowMzEXMBUGA1UE\nCgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUudGVzdDBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABFme8wfeFa3l6j63tPkbzV70HdtDxb1KVfhg\nQJYT8wRJB5xrpb8Gp9WJ3ivSJUKecfUrx/t5ABoLihU6g5a01xqjUzBRMB0GA1Ud\nDgQWBBRLDw9lvjbFwf8EVrrNPbuqx0F4hTAfBgNVHSMEGDAWgBRLDw9lvjbFwf8E\nVrrNPbuqx0F4hTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBGi\nSxI25ek6TMsn9qbHXjo6zsaEggo4Trl2UcNxx4obAiEA7D/adTkpQAambjZr/GEv\n3szZWVRFwOqP6f4Iq3S89i8=\n-----END CERTIFICATE-----";
 const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC2pGDY0ZIGMQWFHg\nLCe8vS59NebOjL0n69B7ThNghzuhRANCAARZnvMH3hWt5eo+t7T5G81e9B3bQ8W9\nSlX4YECWE/MESQeca6W/BqfVid4r0iVCnnH1K8f7eQAaC4oVOoOWtNca\n-----END PRIVATE KEY-----";
-const DDL: &str = "CREATE TABLE tls_rpt_sessions (
-    id BIGSERIAL PRIMARY KEY, policy_domain TEXT NOT NULL, policy_type TEXT NOT NULL DEFAULT 'sts',
-    mx_host TEXT NOT NULL, mx_ip TEXT, result TEXT NOT NULL, failure_reason TEXT,
-    session_count INT NOT NULL DEFAULT 1, report_uri TEXT, report_date DATE NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now());
-    CREATE INDEX tls_rpt_sessions_date_idx ON tls_rpt_sessions(report_date);
-    CREATE INDEX tls_rpt_sessions_domain_idx ON tls_rpt_sessions(policy_domain, report_date);
-    CREATE UNIQUE INDEX tls_rpt_sessions_uniq_idx ON tls_rpt_sessions(policy_domain, mx_host, mx_ip, result, report_date)";
-
 #[derive(Clone, Copy)]
 enum Uri {
     Null,
@@ -39,6 +20,7 @@ enum Uri {
     Https(&'static str),
     /// Port 1: nothing listens.
     Refused,
+    FailedPostThenEmail,
 }
 
 #[derive(Clone, Copy)]
@@ -120,11 +102,11 @@ fn cases() -> Vec<Case> {
             vec![row("c.test", "validation-failure", 4, ok)],
         ),
         case(
-            "tls-rpt-server-error-still-deletes",
+            "tls-rpt-server-error-keeps-rows",
             vec![row("d.test", "success", 1, Uri::Https("/five"))],
         ),
         case(
-            "tls-rpt-client-error-still-deletes",
+            "tls-rpt-client-error-keeps-rows",
             vec![row("d.test", "success", 1, Uri::Https("/rejected"))],
         ),
         case(
@@ -142,12 +124,7 @@ fn cases() -> Vec<Case> {
                 ),
                 row("f2.test", "success", 1, Uri::Raw("ftp://x.test/r")),
                 row("f3.test", "success", 1, Uri::Raw("mailto:ops@f3.test!10m")),
-                row(
-                    "f4.test",
-                    "success",
-                    1,
-                    Uri::Raw("https://x.test/a,mailto:ops@f4.test"),
-                ),
+                row("f4.test", "success", 1, Uri::FailedPostThenEmail),
                 row("f5.test", "success", 1, Uri::Null),
                 row("f6.test", "success", 1, Uri::Raw("")),
             ],
@@ -197,7 +174,7 @@ fn cases() -> Vec<Case> {
             name: "tls-rpt-table-missing",
             guard: false,
             table: false,
-            rows: vec![],
+            rows: vec![row("missing.test", "success", 1, ok)],
         },
         Case {
             guard: true,
@@ -266,7 +243,7 @@ async fn receiver() -> Result<Receiver, BoxError> {
                             "method": parts.method.as_str(),
                             "path": path,
                             "content_type": parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or(""),
-                            "body": String::from_utf8_lossy(&bytes),
+                            "body": String::from_utf8(bytes.to_vec()).unwrap(),
                         }));
                             let status = match path.as_str() {
                                 "/five" => 500,
@@ -300,232 +277,269 @@ async fn tls_rpt_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let record = std::env::var("GOFREE_RECORD_DRAIN").ok();
-    let only = std::env::var("GOFREE_DRAIN_ONLY").ok();
-    let listed = |filter: &Option<String>, name: &str| {
-        filter
-            .as_deref()
-            .is_none_or(|f| f == "all" || f.split(',').any(|t| t == name))
-    };
-    let mut failures = Vec::new();
-    let mut ran = 0;
-    for case in cases() {
-        let label = case.name.to_owned();
-        let recording = record.is_some() && listed(&record, &label);
-        if record.is_some() && !recording || !listed(&only, &label) {
-            continue;
-        }
-        ran += 1;
-        let result = run_case(&db, &owner, &case, &label, recording).await;
-        let _ = owner
-            .batch_execute(
-                "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
-            )
-            .await;
-        if let Err(error) = result {
-            failures.push(format!("{label}: {error}"));
-        }
+    let cases = cases();
+    assert_eq!(cases.len(), 13);
+    for case in cases {
+        let result = run_case(&db, &owner, &case).await;
+        owner.batch_execute(
+            "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+        ).await?;
+        result.map_err(|e| format!("{}: {e}", case.name))?;
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(ran > 0, "no case selected");
     Ok(())
 }
 
-async fn run_case(
-    db: &Db,
-    owner: &tokio_postgres::Client,
-    case: &Case,
-    label: &str,
-    recording: bool,
+fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<(), BoxError> {
+    let report: Value = serde_json::from_str(raw)?;
+    assert_eq!(
+        raw,
+        serde_json::to_string_pretty(&report)?,
+        "pretty JSON should preserve literal non-ASCII and symbols"
+    );
+    assert_eq!(report.as_object().unwrap().len(), 5);
+    assert_eq!(report["organization-name"], HOST);
+    assert_eq!(report["contact-info"], format!("tls-rpt@{HOST}"));
+    assert_eq!(
+        report["report-id"],
+        format!("{}.{domain}", date.replace('-', ""))
+    );
+    let next = date.parse::<jiff::civil::Date>()?.tomorrow()?;
+    assert_eq!(
+        report["date-range"],
+        json!({
+            "start-datetime":format!("{date}T00:00:00Z"), "end-datetime":format!("{next}T00:00:00Z"),
+        })
+    );
+    let policies = report["policies"].as_array().unwrap();
+    assert_eq!(policies.len(), 1);
+    let policy = &policies[0];
+    assert_eq!(policy.as_object().unwrap().len(), 3);
+    assert_eq!(
+        policy["policy"],
+        json!({
+            "policy-type":"sts",
+            "policy-string":format!(r#""version":"STSv1","mode":"testing","mx":"*.{domain}""#),
+        })
+    );
+    let (success, failures): (Vec<_>, Vec<_>) = input
+        .iter()
+        .filter(|r| r.domain == domain && r.day == -1)
+        .partition(|r| r.result == "success");
+    let count = |rows: &[&Row]| rows.iter().map(|r| r.count).sum::<i32>();
+    assert_eq!(
+        policy["summary"],
+        json!({
+            "total-successful-session-count":count(&success),
+            "total-failure-session-count":count(&failures),
+        })
+    );
+    if failures.is_empty() {
+        assert!(policy["failure-details"].is_null());
+    } else {
+        let details = policy["failure-details"].as_array().unwrap();
+        assert_eq!(details.len(), failures.len());
+        for (actual, row) in details.iter().zip(failures) {
+            assert_eq!(actual.as_object().unwrap().len(), 6);
+            assert_eq!(actual["result-type"], row.result);
+            assert_eq!(actual["sending-mta-ip"], "0.0.0.0");
+            assert_eq!(actual["receiving-ip"], row.ip.unwrap_or_default());
+            assert_eq!(actual["receiving-mx-hostname"], row.mx);
+            assert_eq!(actual["failed-session-count"], row.count);
+            assert_eq!(
+                actual["additional-information"],
+                row.failure.unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_email(
+    row: &tokio_postgres::Row,
+    domain: &str,
+    to: &str,
+    date: &str,
+    inputs: &[Row],
 ) -> Result<(), BoxError> {
+    use mailparse::MailHeaderMap;
+    use std::io::Read;
+    let raw = row.get::<_, &str>(1);
+    let email = mailparse::parse_mail(raw.as_bytes())?;
+    let header = |key: &str| email.headers.get_first_value(key).unwrap();
+    assert_eq!(row.get::<_, Vec<String>>(0), [to]);
+    assert_eq!(row.get::<_, &str>(2), "pending");
+    assert_eq!(row.get::<_, i32>(3), 0);
+    assert_eq!(header("From"), format!("TLS-RPT Reporter <tls-rpt@{HOST}>"));
+    assert_eq!(header("To"), to);
+    assert_eq!(header("TLS-Report-Submitter"), HOST);
+    assert_eq!(header("TLS-Report-Domain"), domain);
+    assert_eq!(header("MIME-Version"), "1.0");
+    let report_id = format!("{}.{domain}", date.replace('-', ""));
+    assert_eq!(
+        header("Subject"),
+        format!("Report Domain: {domain} Submitter: {HOST} Report-ID: <{report_id}>")
+    );
+    let epoch = mailparse::dateparse(&header("Date"))?;
+    assert_eq!(
+        header("Message-ID"),
+        format!("<tls-rpt-{domain}-{date}-{epoch}@{HOST}>")
+    );
+    assert_eq!(row.get::<_, &str>(4), header("Message-ID"));
+    assert_eq!(email.ctype.mimetype, "multipart/report");
+    assert_eq!(email.ctype.params["report-type"], "tlsrpt");
+    assert_eq!(email.subparts.len(), 2);
+    assert_eq!(email.subparts[0].ctype.mimetype, "text/plain");
+    assert_eq!(
+        email.subparts[0].get_body()?.trim_end(),
+        format!("This is a TLS-RPT aggregate report for {domain} ({date}).")
+    );
+    let file = &email.subparts[1];
+    let name = format!("{HOST}!{domain}!{date}.json.gz");
+    assert_eq!(file.ctype.mimetype, "application/tlsrpt+gzip");
+    assert_eq!(file.ctype.params["name"], name);
+    assert_eq!(file.get_content_disposition().params["filename"], name);
+    assert_eq!(
+        file.headers
+            .get_first_value("Content-Transfer-Encoding")
+            .as_deref(),
+        Some("base64")
+    );
+    let mut json = String::new();
+    let bytes = file.get_body_raw()?;
+    flate2::read::GzDecoder::new(bytes.as_slice()).read_to_string(&mut json)?;
+    check_report(&json, domain, date, inputs)
+}
+
+async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Result<(), BoxError> {
     owner
         .batch_execute(
             "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
         )
         .await?;
-    let _ = DDL;
     let receiver = receiver().await?;
     let uri = |u: Uri| -> Option<String> {
         match u {
             Uri::Null => None,
             Uri::Raw(text) => Some(text.to_owned()),
             Uri::Https(path) => Some(format!("https://127.0.0.1:{}{path}", receiver.port)),
+            Uri::FailedPostThenEmail => Some(format!(
+                "https://127.0.0.1:{}/five,mailto:ops@f4.test",
+                receiver.port
+            )),
             Uri::Refused => Some("https://127.0.0.1:1/refused".into()),
         }
     };
+    let mut before = vec![];
     for r in &case.rows {
-        owner
-            .execute(
+        let inserted=owner
+            .query_one(
                 "INSERT INTO tls_rpt_sessions (policy_domain, mx_host, mx_ip, result, failure_reason, session_count, report_uri, report_date) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,(now() AT TIME ZONE 'UTC')::date + $8::int)",
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,(now() AT TIME ZONE 'UTC')::date + $8::int) RETURNING to_jsonb(tls_rpt_sessions)::text",
                 &[&r.domain, &r.mx, &r.ip, &r.result, &r.failure, &r.count, &uri(r.uri), &r.day],
             )
             .await?;
+        before.push(inserted.get::<_, String>(0));
     }
-    if recording {
-        let mut env = vec![
-            ("GOFREE_DRAIN_DSN".to_string(), db.dsn.clone()),
-            ("GOFREE_TLSRPT_HOSTNAME".into(), HOST.into()),
-        ];
-        if case.guard {
-            env.push(("GOFREE_TLSRPT_GUARD".into(), "on".into()));
-        }
-        GoTick {
-            package: "internal/smtp",
-            overlay: "tls_rpt_tick_test.go.txt",
-            test: "TestGoFreeTLSRPTTick",
-            file: "gofree_tls_rpt_tick_test.go",
-            env,
-            docker: vec![],
-        }
-        .run_replacing(&[("tlsrpt.go", "tls_rpt_source.go.txt")])?;
+    let dsn = db.worker_dsn();
+    let worker_dsn = if case.table {
+        dsn.to_owned()
     } else {
-        let worker_dsn = if case.table {
-            db.dsn.clone()
-        } else {
-            let sep = if db.dsn.contains('?') { '&' } else { '?' };
-            format!("{}{sep}options=-csearch_path%3Dpg_catalog", db.dsn)
-        };
-        let database = WorkerPool::from_dsn(&worker_dsn, 2)?;
-        let worker = if case.guard {
-            TlsRptReport::new(database, HOST.into())
-        } else {
-            TlsRptReport::unguarded_for_tests(database, HOST.into())
-        };
-        worker.tick().await;
-    }
-    let yesterday = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24))
-        .to_zoned(jiff::tz::TimeZone::UTC);
-    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
-    let mask = |text: &str| {
-        text.replace(&yesterday.strftime("%Y%m%d").to_string(), "<yesterday>")
-            .replace(
-                &yesterday.strftime("%Y-%m-%d").to_string(),
-                "<yesterday-date>",
-            )
-            .replace(&today.strftime("%Y-%m-%d").to_string(), "<today-date>")
-            .replace(&format!("127.0.0.1:{}", receiver.port), "127.0.0.1:<port>")
+        let sep = if dsn.contains('?') { '&' } else { '?' };
+        format!("{dsn}{sep}options=-csearch_path%3Dpg_catalog")
     };
-    let mut requests: Vec<Value> = receiver.seen.lock().unwrap().clone();
-    for request in &mut requests {
-        request["body"] = json!(mask(request["body"].as_str().unwrap_or("")));
-    }
-    requests.sort_by_key(|r| (r["path"].to_string(), r["body"].to_string()));
-    let mut rows = vec![];
-    if case.table {
-        for r in owner
-            .query(
-                "SELECT policy_domain, mx_host, COALESCE(mx_ip,'<null>'), result, COALESCE(failure_reason,'<null>'), session_count, \
-                 COALESCE(report_uri,'<null>'), (report_date - (now() AT TIME ZONE 'UTC')::date)::int \
-                 FROM tls_rpt_sessions ORDER BY id",
-                &[],
-            )
-            .await?
-        {
-            rows.push(json!({
-                "domain": r.get::<_, String>(0), "mx": r.get::<_, String>(1), "ip": r.get::<_, String>(2),
-                "result": r.get::<_, String>(3), "failure": r.get::<_, String>(4), "count": r.get::<_, i32>(5),
-                "uri": mask(&r.get::<_, String>(6)), "day": r.get::<_, i32>(7),
-            }));
+    let database = WorkerPool::from_dsn(&worker_dsn, 2)?;
+    let worker = if case.guard {
+        TlsRptReport::new(database, HOST.into())
+    } else {
+        TlsRptReport::unguarded_for_tests(database, HOST.into())
+    };
+    let date = owner
+        .query_one(
+            "SELECT to_char((now() AT TIME ZONE 'UTC')::date - 1,'YYYY-MM-DD')",
+            &[],
+        )
+        .await?
+        .get::<_, String>(0);
+    worker.tick().await;
+
+    // Route expectations come from each fixture's supported recipients.
+    // A domain with two URIs is reported once after its first successful post.
+    let mut posts = vec![];
+    let mut mails = vec![];
+    let mut sent = std::collections::BTreeSet::new();
+    for r in &case.rows {
+        if r.day != -1 || !case.table || case.guard || sent.contains(r.domain) {
+            continue;
         }
-    }
-    if !recording {
-        let queued = owner
-            .query(
-                "SELECT rcpt_addrs, raw_ref FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test' ORDER BY id",
-                &[],
-            )
-            .await?;
-        owner
-            .execute(
-                "DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
-                &[],
-            )
-            .await?;
-        match label {
-            "tls-rpt-post-success-deletes" => {
-                // #282 item 7: mailto: RUA now enqueues an RFC 8460 report email and deletes the row.
-                assert_eq!(
-                    queued.len(),
-                    1,
-                    "{label}: mailto report must be enqueued (#282)"
-                );
-                assert_eq!(queued[0].get::<_, Vec<String>>(0), vec!["x@other.test"]);
-                let raw = queued[0].get::<_, String>(1);
-                assert!(
-                    raw.contains("multipart/report; report-type=\"tlsrpt\"")
-                        && raw.contains("Content-Type: application/tlsrpt+gzip"),
-                    "{label}: unexpected mailto MIME: {raw}"
-                );
-                assert!(
-                    rows.is_empty(),
-                    "{label}: mailto session row must be deleted after enqueue"
-                );
-                rows.push(json!({
-                    "domain": "other.test",
-                    "mx": "mx1.remote.test",
-                    "ip": "192.0.2.1",
-                    "result": "success",
-                    "failure": "<null>",
-                    "count": 1,
-                    "uri": "mailto:x@other.test",
-                    "day": -1,
-                }));
+        match r.uri {
+            Uri::Https(path) => {
+                posts.push((r.domain, path));
+                if matches!(path, "/five" | "/rejected") {
+                    continue;
+                }
             }
-            "tls-rpt-server-error-still-deletes" | "tls-rpt-client-error-still-deletes" => {
-                // #282 item 8: non-2xx HTTP responses must keep session rows for retry.
-                assert!(queued.is_empty());
-                assert_eq!(rows.len(), 1, "{label}: non-2xx must keep rows (#282)");
-                assert_eq!(rows[0]["domain"], json!("d.test"));
-                rows.clear();
+            Uri::Raw("mailto:x@other.test") => mails.push((r.domain, "x@other.test")),
+            Uri::Raw("mailto:ops@f3.test!10m") => mails.push((r.domain, "ops@f3.test")),
+            Uri::FailedPostThenEmail => {
+                posts.push((r.domain, "/five"));
+                mails.push((r.domain, "ops@f4.test"));
             }
-            "tls-rpt-non-https-keeps-rows" => {
-                // #282 item 7: mailto: entries (including !10m limit and fallback after failed https)
-                // enqueue reports and delete their session rows; http/ftp/null/empty stay queued.
-                let mut rcpts: Vec<Vec<String>> =
-                    queued.iter().map(|r| r.get::<_, Vec<String>>(0)).collect();
-                rcpts.sort();
-                assert_eq!(
-                    rcpts,
-                    vec![
-                        vec!["ops@f3.test".to_string()],
-                        vec!["ops@f4.test".to_string()]
-                    ],
-                    "{label}: mailto URIs must enqueue reports (#282)"
-                );
-                let remaining: Vec<&str> =
-                    rows.iter().map(|r| r["domain"].as_str().unwrap()).collect();
-                assert_eq!(remaining, vec!["f1.test", "f2.test", "f5.test", "f6.test"]);
-                rows.insert(
-                    2,
-                    json!({
-                        "domain": "f3.test", "mx": "mx1.remote.test", "ip": "192.0.2.1",
-                        "result": "success", "failure": "<null>", "count": 1,
-                        "uri": "mailto:ops@f3.test!10m", "day": -1,
-                    }),
-                );
-                rows.insert(
-                    3,
-                    json!({
-                        "domain": "f4.test", "mx": "mx1.remote.test", "ip": "192.0.2.1",
-                        "result": "success", "failure": "<null>", "count": 1,
-                        "uri": "https://x.test/a,mailto:ops@f4.test", "day": -1,
-                    }),
-                );
-            }
-            _ => {
-                assert!(queued.is_empty(), "{label}: unexpected mailto queue rows");
-            }
+            Uri::Null | Uri::Refused | Uri::Raw(_) => continue,
         }
+        sent.insert(r.domain);
     }
-    settle(
-        label,
-        json!({"requests": requests, "rows": rows}),
-        recording,
-    )
+    let mut requests = receiver.seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), posts.len(), "{}: POST count", case.name);
+    for (domain, path) in posts {
+        let idx = requests
+            .iter()
+            .position(|r| r["path"] == path)
+            .ok_or_else(|| format!("missing POST {path}"))?;
+        let request = requests.swap_remove(idx);
+        assert_eq!(request["method"], "POST");
+        assert_eq!(request["content_type"], "application/tlsrpt+json");
+        check_report(request["body"].as_str().unwrap(), domain, &date, &case.rows)?;
+    }
+    let mut queued = owner
+        .query(
+            "SELECT rcpt_addrs,raw_ref,status,attempt_count::int,message_id
+         FROM outbound_queue WHERE from_addr=$1 ORDER BY id",
+            &[&format!("tls-rpt@{HOST}")],
+        )
+        .await?;
+    assert_eq!(queued.len(), mails.len(), "{}: mail count", case.name);
+    for (domain, recipient) in mails {
+        let idx = queued
+            .iter()
+            .position(|r| r.get::<_, Vec<String>>(0) == [recipient])
+            .ok_or_else(|| format!("missing TLS report to {recipient}"))?;
+        check_email(
+            &queued.swap_remove(idx),
+            domain,
+            recipient,
+            &date,
+            &case.rows,
+        )?;
+    }
+    let expected = before
+        .into_iter()
+        .zip(&case.rows)
+        .filter_map(|(stored, r)| (r.day != -1 || !sent.contains(r.domain)).then_some(stored))
+        .collect::<Vec<_>>();
+    let after = owner
+        .query(
+            "SELECT to_jsonb(s)::text FROM tls_rpt_sessions s ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .collect::<Vec<_>>();
+    assert_eq!(after, expected, "{}: remaining sessions", case.name);
+    Ok(())
 }
 
-/// `enabled` mirrors Go's toggle store: a stored row wins, the default is ON.
+/// Explicit settings take precedence over the enabled default.
 #[tokio::test]
 async fn toggle_default_is_on_and_a_stored_row_wins() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
@@ -536,7 +550,7 @@ async fn toggle_default_is_on_and_a_stored_row_wins() -> Result<(), BoxError> {
     owner
         .batch_execute("DELETE FROM feature_toggles WHERE key='feature.tls_rpt'")
         .await?;
-    let database = WorkerPool::from_dsn(&db.dsn, 2)?;
+    let database = WorkerPool::from_dsn(db.worker_dsn(), 2)?;
     let default = setjoin_worker_adapters::tls_rpt::enabled(&database).await;
     owner
         .batch_execute(
@@ -587,7 +601,8 @@ async fn rua_comma_separated_prefers_https_and_falls_back_only_on_failure() -> R
             )
             .await?;
     }
-    let worker = TlsRptReport::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?, HOST.into());
+    let worker =
+        TlsRptReport::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?, HOST.into());
     worker.tick().await;
 
     let remaining: i64 = owner

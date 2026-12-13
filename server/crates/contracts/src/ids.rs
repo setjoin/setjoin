@@ -60,17 +60,18 @@ impl Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OperationId(pub [u8; 16]);
 
-/// Canonical lowercase identifier using frozen google/uuid.Parse's accepted forms.
-/// Parsing does not grant ownership; each caller decides whether nil is allowed.
-pub fn go_uuid(text: &str) -> Option<String> {
-    let inner = match text.len() {
-        32 | 36 => text,
-        // Go ignores BOTH wrapper bytes for a 38-byte input, even non-braces.
-        38 => text.get(1..37)?,
-        45 if text.get(..9)?.eq_ignore_ascii_case("urn:uuid:") => text.get(9..)?,
-        _ => return None,
-    };
-    uuid::Uuid::parse_str(inner)
+/// Parse a UUID in a supported Rust spelling and return lowercase hyphenated text.
+/// This is syntax validation only. Ownership and nil handling belong to the caller.
+pub fn parse_uuid(text: &str) -> Option<String> {
+    uuid::Uuid::parse_str(text)
         .ok()
+        .map(|id| id.hyphenated().to_string())
+}
+
+/// A resource identifier for routes which forbid the nil UUID.
+pub fn parse_nonzero_uuid(text: &str) -> Option<String> {
+    uuid::Uuid::parse_str(text)
+        .ok()
+        .filter(|id| !id.is_nil())
         .map(|id| id.hyphenated().to_string())
 }

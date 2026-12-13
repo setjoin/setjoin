@@ -97,7 +97,7 @@ impl PeerStream {
         Self::new(domain, hello, r, w)
     }
 
-    /// Single reader only (as in Go): a second concurrent caller waits.
+    /// Serialize reads so a second concurrent caller waits.
     pub async fn read_frame(&self) -> Result<Frame, WireError> {
         let mut r = self.reader.lock().await;
         tokio::select! {

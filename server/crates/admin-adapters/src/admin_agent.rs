@@ -198,7 +198,14 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
         AgentError::Forbidden(msg) => crate::compliance::problem(403, &msg, c, id),
         AgentError::NotFound(msg) => crate::compliance::problem(404, &msg, c, id),
         AgentError::Conflict(msg) => crate::compliance::problem(409, &msg, c, id),
-        AgentError::Unavailable(msg) => crate::compliance::problem(503, &msg, c, id),
+        AgentError::UnknownOutcome(operation) => setjoin_http_wire::response::unknown_outcome(
+            &setjoin_pg::operation_hex(operation),
+            c.identity.proto,
+            id,
+        ),
+        AgentError::Unavailable(_) => {
+            crate::compliance::problem(503, setjoin_agent::SERVICE_UNAVAILABLE_DETAIL, c, id)
+        }
     }
 }
 
@@ -217,8 +224,8 @@ async fn read_optional_grant_revoke_reason(r: &mut Request<Body>) -> Result<Opti
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(None);
     }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let parsed: AdminAgentGrantRevokeRequest = serde_json::from_slice(&fixed).map_err(|_| ())?;
+    let parsed: AdminAgentGrantRevokeRequest =
+        setjoin_http_wire::input::parse_json(&bytes).map_err(|_| ())?;
     Ok(parsed.reason)
 }
 
@@ -544,5 +551,26 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_admin_commit_has_a_lookup_header() {
+        let ctx = RequestContext {
+            identity: setjoin_http_adapters::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+        };
+        let operation = setjoin_contracts::ids::OperationId([0x9d; 16]);
+        let response = map_agent_error(AgentError::UnknownOutcome(operation), &ctx, "admin-policy");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["x-operation-id"], "9d".repeat(16));
+        assert_eq!(response.headers()["x-request-id"], "admin-policy");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
     }
 }

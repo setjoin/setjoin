@@ -98,38 +98,4 @@ pub async fn reason_missing(
     crate::missing_reason(factory, user, ip, "apps.manage", operation).await;
 }
 
-/// Google's `uuid.Parse` forms, normalized to the canonical lower-case text.
-pub fn uuid(raw: &str) -> Option<String> {
-    if !raw.is_ascii() {
-        return None;
-    }
-    let raw = if raw.len() == 45 && raw[..9].eq_ignore_ascii_case("urn:uuid:") {
-        &raw[9..]
-    } else if raw.len() == 38 {
-        &raw[1..37]
-    } else {
-        raw
-    };
-    let hex = if raw.len() == 36 {
-        if [8, 13, 18, 23].iter().any(|&i| raw.as_bytes()[i] != b'-') {
-            return None;
-        }
-        raw.replace('-', "")
-    } else if raw.len() == 32 {
-        raw.to_owned()
-    } else {
-        return None;
-    };
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let h = hex.to_ascii_lowercase();
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    ))
-}
+pub use setjoin_contracts::ids::parse_uuid as uuid;

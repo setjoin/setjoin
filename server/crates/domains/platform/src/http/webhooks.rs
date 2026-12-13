@@ -1,12 +1,12 @@
 //! F08 slice `webhooks` HTTP handlers (#302/#684).
-use super::{bare, json_body, segment, unknown_outcome, Body, BoxFuture, RequestContext};
+use super::{json_body, segment, unknown_outcome, Body, BoxFuture, RequestContext};
 use crate::{
     webhook_secret::SecretCodec,
     webhooks::{self as db, Failure},
 };
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
 pub struct CreateWebhook<'a> {
@@ -97,54 +97,13 @@ pub fn gate(what: Action) -> &'static [&'static str] {
     }
 }
 
-#[derive(Default)]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
     url: String,
     event_types: Vec<String>,
+    #[serde(default)]
     scope: String,
-}
-
-impl<'de> serde::Deserialize<'de> for CreateBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = CreateBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<CreateBody, E> {
-                Ok(CreateBody::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<CreateBody, M::Error> {
-                let mut body = CreateBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
-                        "url" => {
-                            if let Some(text) = map.next_value::<Option<String>>()? {
-                                body.url = text;
-                            }
-                        }
-                        "eventtypes" => {
-                            if let Some(list) = map.next_value::<Option<Vec<Option<String>>>>()? {
-                                body.event_types =
-                                    list.into_iter().map(Option::unwrap_or_default).collect();
-                            }
-                        }
-                        "scope" => {
-                            if let Some(text) = map.next_value::<Option<String>>()? {
-                                body.scope = text;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
 }
 
 pub fn valid_webhook_url(raw: &str) -> bool {
@@ -184,27 +143,27 @@ pub async fn handle_authorized(
     let target = || segment(&path, 4).parse::<i64>().ok();
     let owner = user_principal.user().get();
     let failed = |failure: Failure| match failure {
-        Failure::Detail(text) | Failure::Stored(text) => bare(500, text, c.scheme, id),
-        Failure::NotFound => bare(404, "not found", c.scheme, id),
-        Failure::Database => bare(500, "database error", c.scheme, id),
+        Failure::Detail(text) | Failure::Stored(text) => status_problem(500, text, c.scheme, id),
+        Failure::NotFound => status_problem(404, "not found", c.scheme, id),
+        Failure::Database => status_problem(500, "database error", c.scheme, id),
     };
     match what {
         Action::Events => reply(db::event_catalog(), 200),
         Action::List => match db::list(factory, admin, owner).await {
             Ok(body) => reply(body, 200),
-            Err(_) => bare(500, "database error", c.scheme, id),
+            Err(_) => status_problem(500, "database error", c.scheme, id),
         },
         Action::Deliveries => {
             let Some(sub_id) = target() else {
-                return bare(400, "invalid webhook id", c.scheme, id);
+                return status_problem(400, "invalid webhook id", c.scheme, id);
             };
             match db::deliveries(factory, admin, sub_id, owner).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "query failed", c.scheme, id),
+                Err(_) => status_problem(500, "query failed", c.scheme, id),
             }
         }
         Action::Create => {
-            let invalid = || bare(400, "url and eventTypes required", c.scheme, id);
+            let invalid = || status_problem(400, "url and eventTypes required", c.scheme, id);
             let Ok(mut body) = json_body::<CreateBody>(&mut r, 16 << 20).await else {
                 return invalid();
             };
@@ -215,10 +174,10 @@ pub async fn handle_authorized(
                 body.scope = "self".into();
             }
             if let Err(detail) = db::create_refusal(&body.url, &body.event_types, &body.scope) {
-                return bare(400, detail, c.scheme, id);
+                return status_problem(400, detail, c.scheme, id);
             }
             if !valid_webhook_url(&body.url) {
-                return bare(400, "invalid webhook url", c.scheme, id);
+                return status_problem(400, "invalid webhook url", c.scheme, id);
             }
             let prepared = match db::prepare_create(codec, &body.event_types) {
                 Ok(p) => p,
@@ -243,32 +202,38 @@ pub async fn handle_authorized(
                     db::format_created(created_id, &body.scope, &prepared.secret, &body.url),
                     201,
                 ),
-                Ok(CommandOutcome::RolledBack(_)) => bare(500, "create failed", c.scheme, id),
+                Ok(CommandOutcome::RolledBack(_)) => {
+                    status_problem(500, "create failed", c.scheme, id)
+                }
                 Ok(CommandOutcome::Unknown { operation }) => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
-                Err(()) => bare(500, "database error", c.scheme, id),
+                Err(()) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::Delete => {
             let Some(sub_id) = target() else {
-                return bare(400, "invalid webhook id", c.scheme, id);
+                return status_problem(400, "invalid webhook id", c.scheme, id);
             };
             match worker.webhook_delete(admin, sub_id, owner, operation).await {
                 Ok(CommandOutcome::Committed(true)) => {
                     setjoin_http_wire::response::no_content(c.scheme, id)
                 }
-                Ok(CommandOutcome::Committed(false)) => bare(404, "not found", c.scheme, id),
-                Ok(CommandOutcome::RolledBack(_)) => bare(500, "database error", c.scheme, id),
+                Ok(CommandOutcome::Committed(false)) => {
+                    status_problem(404, "not found", c.scheme, id)
+                }
+                Ok(CommandOutcome::RolledBack(_)) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 Ok(CommandOutcome::Unknown { operation }) => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
-                Err(()) => bare(500, "database error", c.scheme, id),
+                Err(()) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::Rotate => {
             let Some(sub_id) = target() else {
-                return bare(400, "invalid webhook id", c.scheme, id);
+                return status_problem(400, "invalid webhook id", c.scheme, id);
             };
             let (secret, sealed_new) = match db::prepare_rotate_new(codec) {
                 Ok(pair) => pair,
@@ -315,7 +280,7 @@ pub async fn handle_authorized(
                             id,
                         );
                     }
-                    Err(()) => return bare(500, "database error", c.scheme, id),
+                    Err(()) => return status_problem(500, "database error", c.scheme, id),
                 }
             }
             failed(Failure::Database)

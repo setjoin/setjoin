@@ -1,11 +1,5 @@
 //! Real PostgreSQL cuts before/after COMMIT, through the public auth/front door.
-#[allow(unused_imports)]
-use crate::common;
-include!("saml_oracle/harness.rs");
-#[path = "saml_oracle/flows.rs"]
-mod flows;
-#[path = "saml_oracle/links.rs"]
-mod links;
+use crate::saml::*;
 use crate::webauthn_commit as wire;
 struct Proxy(tokio::task::JoinHandle<std::io::Result<wire::CommitCut>>);
 impl Drop for Proxy {
@@ -29,7 +23,7 @@ async fn proof(
 }
 async fn lost(unlink: bool, cut: wire::CommitCut) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
-    let env = links::Env::start().await?;
+    let env = links::Env::start(false).await?;
     let result=async{
         let db=Db::for_case("IDFED3-commit").unwrap();let marker=if unlink{"identity-unlink"}else{"saml-link-begin"};
         let mut listener=db.listen("identity_link").await?;
@@ -37,7 +31,7 @@ async fn lost(unlink: bool, cut: wire::CommitCut) -> Result<(), Err> {
         let (dsn,task)=wire::multiplex_commit_cut_proxy(target,cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=flows::config()?;cfg.worker_dsn=Some(if unlink{db.worker_dsn().to_owned()}else{dsn.clone()});
         let exec=setjoin_pg::AppPool::from_dsn(if unlink{&dsn}else{db.app_dsn()},4).map_err(|e|e.0)?;
-        let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?),false).await;let gw=gateway(auth.addr,None).await;
+        let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?)).await;let gw=gateway(auth.addr,false).await;
         let path=if unlink{format!("/auth/identity-links/{}",env.link)}else{"/auth/saml/idfed3/link".into()};
         let response=request(gw.addr,if unlink{"DELETE"}else{"POST"},&path,if unlink{"{\"reason\":\"IDFED3 commit\"}".into()}else{String::new()},&[("cookie",&format!("access_token={}",env.token))]).await;
         gw.close().await;auth.close().await;let response=response?;
@@ -59,10 +53,17 @@ async fn lost(unlink: bool, cut: wire::CommitCut) -> Result<(), Err> {
         if setjoin_identity::rp::lookup_session(&clean_db,&fresh,operation,kind).await.map_err(|e|e.message)?!=committed{return Err("owner receipt disagrees with COMMIT".into());}
         let foreign=proof(&clean,&env.other).await?;
         if setjoin_identity::rp::lookup_session(&clean_db,&foreign,operation,kind).await.unwrap_or(false){return Err("foreign principal observed receipt".into());}
-        let effects=env.effects().await?;
-        if unlink {
-            if effects["actor"]["links"][0]["state"]!=if committed{"detached"}else{"active"}||effects["actor"]["revocations"].as_array().unwrap().len()!=usize::from(committed){return Err("unlink effects split from receipt".into());}
-        }else if effects["actor"]["elevations"].as_array().unwrap().len()!=usize::from(committed){return Err("elevation split from receipt".into());}
+        let row=env.base.c.query_one("SELECT
+            (SELECT state FROM user_identity_links WHERE user_id=$1 AND id=$2),
+            (SELECT count(*) FROM session_revocations WHERE user_id=$1),
+            (SELECT count(*) FROM identity_auth_link_elevations WHERE user_id=$1)",&[&env.a.user,&env.link]).await?;
+        let state:&str=row.get(0);
+        let revocations:i64=row.get(1);
+        let elevations:i64=row.get(2);
+        if state!=if unlink&&committed{"detached"}else{"active"} ||
+           revocations!=i64::from(unlink&&committed) || elevations!=i64::from(!unlink&&committed){
+            return Err("SAML effects split from receipt".into())
+        }
         if listener.drain(&env.base.c).await?.len()!=usize::from(unlink&&committed){return Err("NOTIFY escaped COMMIT".into());}
         env.base.c.execute("UPDATE users SET enabled=false WHERE id=$1",&[&env.a.user]).await?;
         let disabled=setjoin_identity::rp::lookup_session(&clean_db,&fresh,operation,kind).await;

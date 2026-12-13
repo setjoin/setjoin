@@ -64,7 +64,7 @@ impl SigningKey {
             // Owner-approved security fix 2026-11-05 (#523): never sign with a
             // factorable modulus or a tiny exponent; fail closed, never rotate silently.
             let small_e = *public.e() < *openssl::bn::BigNum::from_u32(65537)?;
-            if (key.bits() < 2048 || small_e) && !crate::mutants::on("oidc-weak-keys") {
+            if key.bits() < 2048 || small_e {
                 return Err(format!("OIDC signing key {private_path} is RSA-{} with public exponent {}: below the 2048-bit / e>=65537 minimum, refusing to sign. Rotate it: stop the auth server, delete {private_path} and {public_path}, restart to generate a fresh 2048-bit key, and have relying parties refetch /keys",key.bits(),public.e().to_dec_str()?).into());
             }
             let spki = key.public_key_to_der()?;

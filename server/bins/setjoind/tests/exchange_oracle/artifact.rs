@@ -61,7 +61,7 @@ fn open(frame: &[u8], key: &[u8], aad: &[u8]) -> Result<Vec<u8>, BoxError> {
         .map_err(|_| "AEAD authentication")?
         .to_vec())
 }
-pub async fn inspect(fx: &Fx, row: &mut Value) -> Result<Value, BoxError> {
+async fn inspect(fx: &Fx, row: &Value, put: &Value) -> Result<Vec<u8>, BoxError> {
     let key = row["object_key"].as_str().ok_or("object key")?.to_owned();
     let run = row["run_id"].as_i64().ok_or("artifact run")?;
     let (domain, project) = if run == fx.ra {
@@ -71,7 +71,7 @@ pub async fn inspect(fx: &Fx, row: &mut Value) -> Result<Value, BoxError> {
     } else {
         return Err("foreign artifact run".into());
     };
-    let canonical = remember_key(fx, &key, run)?;
+    validate_key(fx, &key, row["kind"] == "receipt")?;
     let address = fx.storage.lock().unwrap().ok_or("fake storage missing")?;
     let response = common::send(
         address,
@@ -82,6 +82,9 @@ pub async fn inspect(fx: &Fx, row: &mut Value) -> Result<Value, BoxError> {
         return Err("committed artifact has no object".into());
     }
     let bytes = common::body_bytes(response).await;
+    if put["body_sha256"] != hash(&bytes) || put["body_len"] != bytes.len() {
+        return Err("stored artifact differs from PUT bytes".into());
+    }
     let envelope: Value = serde_json::from_slice(&bytes)?;
     if envelope["schemaVersion"] != "setjoin.exchange.artifact-envelope/v1"
         || envelope["profile"] != fx.profile
@@ -139,62 +142,36 @@ pub async fn inspect(fx: &Fx, row: &mut Value) -> Result<Value, BoxError> {
         if plain != canonical.as_bytes() {
             return Err("noncanonical receipt bytes".into());
         }
-        fx.crypto_literals.lock().unwrap().push((
-            format!("\"ciphertext_size\":{}", ciphertext.len()),
-            "\"ciphertext_size\":\"<receipt ciphertext size>\"".into(),
-        ));
-        row["ciphertext_size"] = json!("<receipt ciphertext size>");
     }
-    let key_digest = hash(key.as_bytes());
-    fx.object_digests.lock().unwrap().push(key_digest);
-    for (name, placeholder) in [
-        ("nonce", "<12-byte nonce>"),
-        ("wrapped_dek", "<wrapped-DEK>"),
-        ("aad_sha256", "<binding-sha256>"),
-    ] {
-        fx.crypto_literals.lock().unwrap().push((
-            serde_json::to_string(&row[name])?,
-            serde_json::to_string(placeholder)?,
-        ));
-    }
-    row["nonce"] = json!("<12-byte nonce>");
-    row["wrapped_dek"] = json!("<wrapped-DEK>");
-    row["aad_sha256"] = json!("<binding-sha256>");
-    Ok(
-        json!({"key":canonical,"schema":envelope["schemaVersion"],"profile":envelope["profile"],"plaintext":String::from_utf8(plain)?,"ciphertext_size":ciphertext.len(),"wrapped_key_size":wrapped.len()}),
-    )
+    Ok(plain)
 }
 
-pub fn remember_key(fx: &Fx, key: &str, run: i64) -> Result<String, BoxError> {
-    let (domain, project, tag) = if run == fx.ra {
-        (fx.a.domain, fx.pa, "a")
-    } else if run == fx.rb {
-        (fx.b.domain, fx.pb, "b")
-    } else {
-        return Err("foreign object run".into());
-    };
-    let prefix = format!("exchange-assessment/{domain}/{project}/{run}/");
-    let suffix = key.strip_prefix(&prefix).ok_or("wrong object namespace")?;
-    let filename = suffix.strip_prefix("receipts/").unwrap_or(suffix);
-    let uuid = filename.strip_suffix(".sjae").ok_or("object suffix")?;
+fn validate_key(fx: &Fx, key: &str, receipt: bool) -> Result<(), BoxError> {
+    let prefix = format!(
+        "exchange-assessment/{}/{}/{}/{}",
+        fx.a.domain,
+        fx.pa,
+        fx.ra,
+        if receipt { "receipts/" } else { "" }
+    );
+    let uuid = key
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".sjae"))
+        .ok_or("artifact namespace")?;
     if uuid.len() != 36
         || uuid.as_bytes()[14] != b'4'
         || !matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+        || uuid.bytes().enumerate().any(|(n, b)| {
+            if matches!(n, 8 | 13 | 18 | 23) {
+                b != b'-'
+            } else {
+                !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }
+        })
     {
         return Err("object UUID is not v4".into());
     }
-    let canonical = {
-        let mut objects = fx.objects.lock().unwrap();
-        if let Some((_, value)) = objects.iter().find(|(k, _)| k == key) {
-            value.clone()
-        } else {
-            let n = objects.len();
-            let value=format!("exchange-assessment/<domain-{tag}>/<project-{tag}>/<run-{tag}>/{}<object-{n}>.sjae",if suffix.starts_with("receipts/"){"receipts/"}else{""});
-            objects.push((key.to_owned(), value.clone()));
-            value
-        }
-    };
-    Ok(canonical)
+    Ok(())
 }
 
 // Canonicalize independently from the producer's struct serialization.
@@ -258,27 +235,9 @@ fn verify_receipt(fx: &Fx, v: &Value) -> Result<Vec<u8>, BoxError> {
     {
         return Err("receipt issuance time".into());
     }
-    let canonical = format!(
-        "{{\"claims\":{},\"algorithm\":\"ed25519\",\"signature\":{}}}",
-        receipt_bytes(c, false)?,
-        v["signature"]
-    );
-    for (value, placeholder) in [
-        (c["receiptId"].as_str().unwrap(), "<receipt-id>"),
-        (v["signature"].as_str().unwrap(), "<Ed25519 signature>"),
-    ] {
-        fx.crypto_literals.lock().unwrap().push((
-            serde_json::to_string(value)?,
-            serde_json::to_string(placeholder)?,
-        ));
-    }
-    fx.crypto_literals.lock().unwrap().push((
-        serde_json::to_string(&hash(canonical.as_bytes()))?,
-        "\"<receipt-sha256>\"".into(),
-    ));
     Ok(signature)
 }
-pub fn inspect_receipt_row(fx: &Fx, row: &mut Value) -> Result<(), BoxError> {
+fn inspect_receipt_row(fx: &Fx, row: &Value) -> Result<(), BoxError> {
     let sig = verify_receipt(fx, &row["receipt"])?;
     if row["signature_algorithm"] != "ed25519"
         || row["signing_key_id"] != "blobs1-test-continuity"
@@ -287,6 +246,145 @@ pub fn inspect_receipt_row(fx: &Fx, row: &mut Value) -> Result<(), BoxError> {
     {
         return Err("stored receipt signature metadata".into());
     }
-    row["signature"] = json!("<64-byte Ed25519 signature>");
     Ok(())
+}
+
+// Only committed uploads survive. A reducer rollback has to delete precisely
+// the object just sent. A denied write must not cause a compensating deletion.
+pub fn storage(
+    fx: &Fx,
+    store: &super::fake_s3::DriveS3,
+    action: &str,
+    kind: &str,
+    e: &super::state::Effects,
+) -> Result<Option<Value>, BoxError> {
+    use setjoin_conformance::check;
+    let log = store.take_log();
+    let publication = action == "publish";
+    let commits = matches!(kind, "success" | "smx" | "hybrid");
+    let rollback = matches!(
+        (action, kind),
+        (
+            "publish",
+            "bad-state" | "missing-snapshot" | "stale-cell" | "unassessed"
+        ) | ("bundle", "bad-state" | "stale-generation")
+    );
+    if !commits && !rollback && kind != "put-denied" {
+        check::same("no storage calls", &json!([]), &json!(log))?;
+        let keys = e.expected["artifacts"]
+            .as_array()
+            .ok_or("artifacts")?
+            .iter()
+            .map(|r| r["object_key"].clone())
+            .collect::<Vec<_>>();
+        check::same("unchanged storage", &json!(keys), &json!(store.keys()))?;
+        return Ok(None);
+    }
+    let put = log.first().ok_or("missing artifact PUT")?;
+    let path = put["path"].as_str().ok_or("artifact path")?;
+    let key = path
+        .strip_prefix("/mailblobs/")
+        .ok_or("wrong artifact bucket")?;
+    validate_key(fx, key, publication)?;
+    if put["body_len"].as_u64().is_none_or(|n| n == 0)
+        || put["body_sha256"]
+            .as_str()
+            .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("empty or missing artifact payload".into());
+    }
+    let mut calls = vec![
+        json!({"method":"PUT","path":path,"content_type":"application/vnd.setjoin.exchange-artifact+json",
+        "body_sha256":put["body_sha256"],"body_len":put["body_len"]}),
+    ];
+    if rollback {
+        calls.push(json!({"method":"DELETE","path":path}));
+    }
+    check::same("Exchange object operations", &json!(calls), &json!(log))?;
+    let keys = if commits { vec![key] } else { vec![] };
+    check::same(
+        "Exchange retained artifacts",
+        &json!(keys),
+        &json!(store.keys()),
+    )?;
+    Ok(Some(put.clone()))
+}
+
+pub async fn committed(
+    fx: &Fx,
+    e: &mut super::state::Effects,
+    action: &str,
+    kind: &str,
+    put: Option<&Value>,
+) -> Result<(u16, Value), BoxError> {
+    use setjoin_conformance::check;
+    if kind == "repeat" {
+        let mut result = if action == "publish" {
+            check::row_mut(&mut e.expected["publications"], "run_id", &json!(fx.ra))?.clone()
+        } else {
+            let mut row =
+                check::row_mut(&mut e.expected["artifacts"], "run_id", &json!(fx.ra))?.clone();
+            row["runGeneration"] = json!(2);
+            row
+        };
+        result["replayed"] = json!(true);
+        return Ok((200, result));
+    }
+    if !matches!(kind, "success" | "hybrid" | "smx") {
+        return Err(format!("unexpected storage outcome {action}/{kind}").into());
+    }
+    let put = put.ok_or("missing object upload")?;
+    let key = put["path"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("/mailblobs/"))
+        .ok_or("missing storage key")?;
+    let (id, stored) = e.inserted("artifacts")?;
+    let publication = action == "publish";
+    if stored["kind"] != if publication { "receipt" } else { "bundle" }
+        || stored["run_id"] != fx.ra
+        || stored["object_key"] != key
+    {
+        return Err("artifact stored against the wrong resource".into());
+    }
+    // The independent envelope reader binds the random metadata to the
+    // transmitted bytes and verifies the actual plaintext and receipt.
+    let plaintext = inspect(fx, stored, put).await?;
+    let sha = hash(&plaintext);
+    let mut artifact = json!({"id":id,"run_id":fx.ra,"kind":if publication{"receipt"}else{"bundle"},
+        "object_key":key,"sha256":sha,"crypto_profile":fx.profile,"key_id":"db-encryption-key:v1",
+        "disposition":"active","created_at":e.time.check(&stored["created_at"])?,"deleted_at":null,
+        "ciphertext_size":stored["ciphertext_size"],"nonce":stored["nonce"],"wrapped_dek":stored["wrapped_dek"],
+        "aad_sha256":stored["aad_sha256"],"retention_until":null});
+    e.add("artifacts", &artifact)?;
+    if !publication {
+        e.advance_run(fx, "validating")?;
+        e.audit_write(fx.a.user,"artifact.commit","artifact",id,&json!({"sha256":sha,"cryptoProfile":fx.profile,"objectKeyDigest":hash(key.as_bytes())}),None);
+        e.changed
+            .push(json!({"runId":fx.ra,"artifactId":id,"state":"validating"}));
+        artifact["runGeneration"] = json!(2);
+        return Ok((201, artifact));
+    }
+    let receipt: Value = serde_json::from_slice(&plaintext)?;
+    let (receipt_id, row) = e.inserted("receipts")?;
+    inspect_receipt_row(fx, row)?;
+    let receipt_row = json!({"id":receipt_id,"run_id":fx.ra,"kind":"publication","subject_digest":fx.pub_digest,
+        "receipt":receipt,"signature_algorithm":"ed25519","signing_key_id":"blobs1-test-continuity",
+        "signature":row["signature"],"created_by":fx.a.user,"created_at":artifact["created_at"]});
+    e.add("receipts", &receipt_row)?;
+    let (publication_id, _) = e.inserted("publications")?;
+    let mut publication = json!({"id":publication_id,"run_id":fx.ra,"projection_digest":fx.pub_digest,
+        "receipt_artifact_id":id,"published_by":fx.a.user,"published_at":artifact["created_at"],"revoked_at":null});
+    e.add("publications", &publication)?;
+    e.audit_write(
+        fx.a.user,
+        "publish",
+        "run",
+        fx.ra,
+        &json!({"projectionDigest":fx.pub_digest,"receiptArtifactId":id}),
+        None,
+    );
+    e.events
+        .push(json!({"event":"publication.created","runId":fx.ra}));
+    publication["receiptArtifactId"] = json!(id);
+    Ok((201, publication))
 }

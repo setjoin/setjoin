@@ -1,5 +1,4 @@
-//! Go's anonymous EmailSubmission request structs: ordered, case-folded
-//! fields, unknown keys ignored, null scalars preserve the prior value.
+//! Exact EmailSubmission field names and method-local argument errors.
 use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::fmt;
@@ -62,33 +61,13 @@ impl<'de> serde::Deserialize<'de> for Fields {
         d.deserialize_any(Object)
     }
 }
-fn kind(raw: &str) -> &'static str {
-    match raw.as_bytes().first() {
-        Some(b'"') => "string",
-        Some(b'[') => "array",
-        Some(b'{') => "object",
-        Some(b't' | b'f') => "bool",
-        _ => "number",
-    }
-}
-fn type_error(raw: &str, field: &str, ty: &str) -> Failure {
-    let value = if ty == "int" && kind(raw) == "number" {
-        format!("number {raw}")
-    } else {
-        kind(raw).into()
-    };
-    Failure::invalid(format!(
-        "json: cannot unmarshal {value} into Go struct field .{field} of type {ty}"
-    ))
-}
 fn string(raw: &str, field: &str) -> Result<Option<String>, Failure> {
     if raw == "null" {
         return Ok(None);
     }
-    let bytes = crate::guests_input::go_json_bytes(raw.as_bytes());
-    serde_json::from_slice::<String>(&bytes)
+    serde_json::from_str::<String>(raw)
         .map(Some)
-        .map_err(|_| type_error(raw, field, "string"))
+        .map_err(|_| Failure::invalid(format!("{field} must be a string")))
 }
 fn integer(raw: &str, field: &str) -> Result<Option<i64>, Failure> {
     if raw == "null" {
@@ -96,7 +75,7 @@ fn integer(raw: &str, field: &str) -> Result<Option<i64>, Failure> {
     }
     raw.parse::<i64>()
         .map(Some)
-        .map_err(|_| type_error(raw, field, "int"))
+        .map_err(|_| Failure::invalid(format!("{field} must be an integer")))
 }
 
 pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
@@ -104,21 +83,21 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
         serde_json::from_str(raw).map_err(|_| Failure::invalid("args must be a JSON object"))?;
     let mut input = Input::default();
     for (name, value) in fields.0 {
-        let key = crate::guests_input::fold(&name);
+        let key = &name;
         let raw = value.get();
         match key.as_str() {
-            "accountid" => {
+            "accountId" => {
                 if let Some(v) = string(raw, "accountId")? {
                     input.account = v;
                 }
             }
-            "emailid" if method == "EmailSubmission/cancel" => {
+            "emailId" if method == "EmailSubmission/cancel" => {
                 if let Some(v) = string(raw, "emailId")? {
                     input.email = v;
                 }
             }
             "create" if method == "EmailSubmission/set" => input.create = Some(raw.into()),
-            "onsuccessupdateemail" if method == "EmailSubmission/set" => {
+            "onSuccessUpdateEmail" if method == "EmailSubmission/set" => {
                 input.on_success_update_email = (raw != "null").then(|| raw.to_owned())
             }
             "filter" if method == "EmailSubmission/query" => {
@@ -139,11 +118,17 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
                     input.ids = None;
                     continue;
                 }
-                let items: Vec<Box<RawValue>> =
-                    serde_json::from_str(raw).map_err(|_| type_error(raw, "ids", "[]string"))?;
+                let items: Vec<Box<RawValue>> = serde_json::from_str(raw)
+                    .map_err(|_| Failure::invalid("ids must be an array of strings"))?;
                 let mut ids = Vec::new();
-                for item in items {
-                    ids.push(string(item.get(), "ids")?.unwrap_or_default());
+                for (index, item) in items.iter().enumerate() {
+                    ids.push(
+                        serde_json::from_str::<Option<String>>(item.get())
+                            .map_err(|_| {
+                                Failure::invalid(format!("ids[{index}] must be a string"))
+                            })?
+                            .unwrap_or_default(),
+                    );
                 }
                 input.ids = Some(ids);
             }

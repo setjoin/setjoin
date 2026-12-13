@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Replay enabled frozen-Go SMTP on rendered, disposable real-systemd sockets.
+"""Exercise clean and quarantined delivery on disposable systemd sockets.
 Only the assigned SMTP6 database and gofree-smtp6-* resources are used. S3 and
-clamd are independent wire peers; no Go process is present. Public fixture keys only.
+clamd are independent wire peers. Public fixture keys only.
 """
 
 import argparse
-import base64
 import contextlib
+from email import policy
+from email.parser import BytesParser
+import hashlib
+import hmac
 import http.server
 import json
 import os
-import re
 import shutil
 import socket
 import socketserver
@@ -50,6 +52,12 @@ class Store(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_HEAD(self):
+        body = self.server.blobs.get(self.path)
+        self.send_response(200 if body is not None else 404)
+        self.send_header("Content-Length", str(len(body or b"")))
+        self.end_headers()
+
     def do_PUT(self):
         self.server.blobs[self.path] = self.rfile.read(
             int(self.headers["Content-Length"])
@@ -82,11 +90,17 @@ class Clam(socketserver.StreamRequestHandler):
                 self.wfile.write(b"PONG\n")
                 self.wfile.flush()
             elif command == b"nINSTREAM\n":
+                data = bytearray()
                 while True:
-                    length = int.from_bytes(self.rfile.read(4), "big")
+                    header = self.rfile.read(4)
+                    assert len(header) == 4
+                    length = int.from_bytes(header, "big")
                     if not length:
                         break
-                    assert len(self.rfile.read(length)) == length
+                    piece = self.rfile.read(length)
+                    assert len(piece) == length
+                    data.extend(piece)
+                self.server.scans.append(bytes(data))
                 self.wfile.write((self.server.reply + "\n").encode())
                 self.wfile.flush()
             else:
@@ -108,15 +122,104 @@ def peer(server):
         assert not thread.is_alive()
 
 
-def compare_effects(dsn, case):
-    for field, file in [
-        ("effects", "observe.sql"),
-        ("security_effects", "security-observe.sql"),
-        ("pipeline_effects", "pipeline-observe.sql"),
-    ]:
-        if field in case:
-            got = json.loads(sql(dsn, (ORACLE / file).read_text()))
-            assert got == case[field], (field, case["name"], got, case[field])
+def cases():
+    scripts = json.loads((ORACLE / "security-joint-pipeline-requests.json").read_text())
+    selected = [s for s in scripts if s["name"] in {"joint-av-clean", "joint-av-detected"}]
+    assert [s["name"] for s in selected] == ["joint-av-clean", "joint-av-detected"]
+    assert [s["pipeline"]["clam_reply"] for s in selected] == ["stream: OK", "stream: Eicar.Test FOUND"]
+    return selected
+
+
+def exchange(connection, reader, case):
+    replies = [
+        [b"220 mailserver ESMTP"],
+        [
+            b"250-mailserver", b"250-PIPELINING", b"250-8BITMIME",
+            b"250-ENHANCEDSTATUSCODES", b"250-STARTTLS", b"250 SIZE 157286400",
+        ],
+        [b"250 OK", b"250 OK", b"354 Start mail input; end with <CRLF>.<CRLF>"],
+        [b"250 OK"],
+        [b"221 Bye"],
+    ]
+    for step, lines in zip(case["steps"], replies, strict=True):
+        connection.sendall(step["send"].encode())
+        for expected in lines:
+            actual = reader.readline()
+            assert actual == expected + b"\r\n", (case["name"], actual, expected)
+    assert reader.read(1) == b""
+    data = case["steps"][3]["send"].encode()
+    assert data.endswith(b"\r\n.\r\n")
+    return data[:-3].replace(b"\r\n..", b"\r\n.")
+
+
+def blob_key(data):
+    return "inbound/" + hashlib.sha256(data).hexdigest()
+
+
+def observe(dsn, file):
+    return json.loads(sql(dsn, (ORACLE / file).read_text()))
+
+
+def compare_effects(dsn, case, data, expected):
+    # The seed includes every mailbox and tag. Apply only the effects due
+    # to this delivery. Any change to an unrelated mailbox fails equality.
+    mail = BytesParser(policy=policy.default).parsebytes(data)
+    assert not mail.defects
+    message = str(mail["Message-ID"])
+    detected = case["name"] == "joint-av-detected"
+    mailbox = 9348021
+    identity = {"mailbox_id": mailbox, "message_id": message}
+    score = {"spam_score": 0.5, "spam_headers": ["MISSING_DATE"]}
+    expected["messages"].append({
+        **identity, **score, "subject": str(mail["Subject"]),
+        "from_name": "Visitor", "from_addr": "visitor@external.test",
+        "to_addrs": [{"email": "alias@smtp1.test"}], "cc_addrs": [], "bcc_addrs": [],
+        "body_text": "hello", "body_html": "", "size_bytes": len(data), "raw_ref": blob_key(data),
+        "spf_result": "none", "dkim_result": "none", "dmarc_result": "none",
+        "crypto_type": "none", "is_read": False, "is_draft": False, "is_deleted": False,
+    })
+    expected["audit"].append({"mailbox_id": mailbox, "actor_user_id": None, "action": "message_delivered"})
+    owner = next(row for row in expected["mailboxes"] if row["id"] == mailbox)
+    owner["used_bytes"] += len(data)
+    for op in (["created", "updated"] if detected else ["created"]):
+        owner["jmap_email_state"] += 1
+        owner["jmap_tag_state"] += 1
+        expected["journal"].append({
+            "mailbox_id": mailbox, "state_seq": owner["jmap_email_state"], "op": op, "datatype": "email"
+        })
+    tags = {row["name"]: row for row in expected["tags"] if row["mailbox_id"] == mailbox}
+    if detected and "Quarantined" not in tags:
+        tags["Quarantined"] = {
+            "mailbox_id": mailbox, "name": "Quarantined", "total_count": 0,
+            "unread_count": 0, "imap_uid_next": 1, "jmap_state": 0,
+        }
+        expected["tags"].append(tags["Quarantined"])
+    for name in (["Inbox", "Other", "Quarantined"] if detected else ["Inbox", "Other"]):
+        tag = tags[name]
+        tag["imap_uid_next"] += 2 if name == "Inbox" else 1
+        tag["jmap_state"] += 1
+        if detected and name == "Inbox":
+            tag["jmap_state"] += 1
+        else:
+            tag["total_count"] += 1
+            tag["unread_count"] += 1
+    actual = observe(dsn, "observe.sql")
+    for state in [actual, expected]:
+        state["tags"].sort(key=lambda row: (row["mailbox_id"], row["name"]))
+    assert actual == expected, (case["name"], actual, expected)
+    assert observe(dsn, "security-observe.sql") == [{
+        **identity, **score, "is_external": True, "is_name_spoof": False,
+        "smime_status": None, "smime_signer_email": None, "smime_signer_cn": None, "smime_issuer_cn": None,
+    }]
+    assert observe(dsn, "pipeline-observe.sql") == {
+        "held": [], "harvest": [],
+        "locations": [] if detected else [{**identity, "name": "Inbox"}],
+        "quarantine": [{
+            **identity, "original_tag": "Inbox", "virus_name": "Eicar.Test",
+            "reason_type": "virus", "reason": "Virus detected: Eicar.Test",
+        }] if detected else [],
+    }
+    assert observe(dsn, "imip-observe.sql") == {"attendees": [], "states": [], "rates": []}
 
 
 def verify(binary):
@@ -127,7 +230,10 @@ def verify(binary):
     assert dsn.endswith("/gofree_e2e_smtp6") and os.environ.get("REQUIRE_DB") == "1"
     assert os.geteuid() == 0
     run("systemctl", "show", "--property=Version", "--value")
-    cases = json.loads((ORACLE / "security-joint-pipeline-go.json").read_text())[:2]
+    scripts = cases()
+    link_key = hmac.digest(
+        scripts[0]["pipeline"]["link_secret"].encode(), b"link-protect-v2: link-protect token hmac key", "sha256"
+    ).hex()
     previous = sql(dsn, "SELECT jsonb_object_agg(key,enabled) FROM feature_toggles")
     with (
         tempfile.TemporaryDirectory(prefix="gofree-smtp6-systemd-", dir="/run") as path,
@@ -169,7 +275,7 @@ def verify(binary):
             f"CLAMAV_ADDR=127.0.0.1:{clam.server_address[1]}\n"
             "SANDBOX_FAIL_MODE=\n"
             "JWT_SECRET=smtp6-joint-secret-32-bytes-minimum\n"
-            "JWT_LINK_PROTECT_TOKEN_VERSION=2\n"
+            f"SMTP_LINK_PROTECT_KEY={link_key}\nSMTP_LINK_PROTECT_VERSION=2\n"
             "INTERNAL_DOMAINS=smtp1.test\nPROTECTED_DOMAINS=smtp1.test\n"
             f"S3_ENDPOINT=http://127.0.0.1:{store.server_address[1]}\n"
             "S3_SECURE=false\nS3_BUCKET=mailblobs\n"
@@ -192,7 +298,7 @@ def verify(binary):
             sock.close()
         with registered(units):
             try:
-                for generation, case in enumerate(cases):
+                for generation, case in enumerate(scripts):
                     sql(
                         dsn,
                         (ORACLE / "cleanup.sql").read_text()
@@ -203,61 +309,31 @@ def verify(binary):
                     flags = dict(case["mail_auth"])
                     flags["feature.smtp_inbound"] = True
                     flags["feature.smtp_submission"] = True
-                    # NewStatic in the recorder explicitly disables every registered key.
-                    # Missing DB rows otherwise inherit default-ON, so materialize them.
-                    toggle_dir = ROOT / "server/crates/domains/platform/testdata/toggle"
-                    newest_registry = max(
-                        toggle_dir.glob("registry-v*.json"),
-                        key=lambda p: int(re.search(r"v(\d+)", p.stem).group(1)),
-                    )
-                    keys = [
-                        d["key"]
-                        for d in json.loads(newest_registry.read_text())["definitions"]
-                    ]
-                    seed = (
-                        "INSERT INTO feature_toggles(key,enabled) VALUES "
-                        + ",".join("(" + quote(k) + ",false)" for k in keys)
-                        + " ON CONFLICT(key) DO UPDATE SET enabled=false;"
-                    )
+                    # Pin the exercised runtime branches even when a feature
+                    # is absent from the database and defaults on.
+                    for key in ("arc", "dmarc", "greylisting", "journaling", "retention", "external_sender_first_time"):
+                        flags.setdefault(f"feature.{key}", False)
+                    values = ",".join(f"({quote(k)},{str(v).lower()})" for k, v in flags.items())
                     sql(
                         dsn,
                         "UPDATE feature_toggles SET enabled=false;"
-                        + seed
-                        + "".join(
-                            f"UPDATE feature_toggles SET enabled=true WHERE key={quote(k)};"
-                            for k, v in flags.items()
-                            if v
-                        ),
+                        f"INSERT INTO feature_toggles(key,enabled) VALUES {values} "
+                        "ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
                     )
+                    baseline = observe(dsn, "observe.sql")
                     store.blobs = {}
+                    clam.scans = []
                     clam.reply = case["pipeline"]["clam_reply"]
                     run("systemctl", "start" if generation == 0 else "restart", service)
                     with socket.create_connection(
                         ("127.0.0.1", smtp), timeout=20
                     ) as connection:
                         connection.settimeout(30)
-                        reader = connection.makefile("rb")
-                        for step in case["steps"]:
-                            connection.sendall(
-                                base64.b64decode(step["send_base64"])
-                                if step.get("send_base64")
-                                else step["send"].encode()
-                            )
-                            got = b"".join(
-                                reader.readline() for _ in range(step["lines"])
-                            ).decode()
-                            assert got == step["reply"], (
-                                case["name"],
-                                got,
-                                step["reply"],
-                            )
-                    reader.close()
-                    compare_effects(dsn, case)
-                    expected = {
-                        f"/mailblobs/{key}": base64.b64decode(value)
-                        for key, value in case["blobs"].items()
-                    }
-                    assert store.blobs == expected, (case["name"], "raw objects differ")
+                        with connection.makefile("rb") as reader:
+                            raw = exchange(connection, reader, case)
+                    assert clam.scans == [raw]
+                    assert store.blobs == {f"/mailblobs/{blob_key(raw)}": raw}
+                    compare_effects(dsn, case, raw, baseline)
                     pid = int(
                         run("systemctl", "show", service, "-p", "MainPID", "--value")
                     )

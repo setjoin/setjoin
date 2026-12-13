@@ -137,12 +137,11 @@ pub fn problem_of(error: &Rejection<StatementFailure>) -> Option<Problem> {
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).expect("string")
 }
 pub(crate) fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 pub fn first_bool(rows: &[Row]) -> Result<bool, StatementFailure> {
     rows.first()

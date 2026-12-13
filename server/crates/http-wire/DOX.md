@@ -1,33 +1,53 @@
 # HTTP wire representations
 
-The gateway and standalone auth process share the Problem encoder. Domain crates and calendar-format use the JSON encoders, and asrbot, auth, and gateway use the HTML text escaper. The Problem builder preserves the field order, Go status titles, HTML escaping and trailing newline described in the [workspace contract](../../DOX.md#problem-bodies-364-394). JMAP and middleware retain their separate wire representations.
+## Errors and JSON output
 
-Replacing a response body preserves its status and headers. Hyper receives a fixed-length body for the replacement, including bodies larger than 2 KiB. The HTTP/1 regression test covers GET and HEAD on both sides of that boundary.
+The shared `problem::Problem` builder wraps [Edge `ProblemDetails`](../edge-contract/DOX.md).
+Use `response::status_problem` for a status-only error. It emits
+`application/problem+json` with `type` set to `about:blank`, the HTTP status,
+a canonical title, public detail and an empty instance. Use `instance_problem`
+for a request path or `render_problem` for a typed or translated problem.
+The reducer adapter retains typed business codes. Preserve optional
+`remediation`, `remediation_tou_id`, `holderId` and `retryable`, including
+explicit false. Unknown commits use HTTP 503 with an operation ID. Never
+project database messages, hints, tokens or private input into error text.
 
-The query helpers preserve repeated pairs in encounter order and report malformed pairs. The strict query-component decoder rejects invalid UTF-8. Raw-byte lookup and path decoding preserve octets, and a plus sign in a path stays literal. `query::segment` splits the raw path before decoding one segment. `query::segment_path` removes an exact `/api` mount before decoding the full path for logging and Problem instances.
+A typed response may flatten the shared problem into a fixed extension
+schema. Keep the standard fields intact. The [conditional access preview](../domains/conditional-access/DOX.md)
+adds impact counts and users to the promotion conflict for Webmail.
 
-`read_json_body` and `read_first_json` check the cumulative data-frame size before appending bytes. The strict reader requires a complete document. The first-value reader accepts trailing syntax after a successfully decoded value while still enforcing transport errors and the size limit on the entire body. Field-name matching and malformed UTF-8/UTF-16 handling follow the Go wire contract. Raw JSON compaction preserves numeric spelling.
+JMAP request errors carry their registered URN, status and optional detail.
+Method errors, OAuth, DAV and other protocols retain their own formats.
+Challenge, Allow and retry headers survive body replacement. Replacing a
+body always uses fixed-length framing. JSON uses UTF-8 with standard string
+escapes. Only HTML rendering uses the HTML and template escapers.
 
-`input::read_prefix_json` preserves the limited-reader behavior of
-Platform endpoints that stop at their byte limit. `read_capped` reports
-whether more bytes followed, so strict routes can preserve their own
-error messages. The optional `multipart` feature adds `read_multipart`,
-which checks the boundary and entire body limit before exposing fields.
+## Input
 
-With the `wire` feature, `input::Fields` keeps ordered raw fields for
-case-insensitive lookup, repeated keys and explicit nulls. `input::time`
-shares timestamp parsing and serialization. `html_template_escape`
-preserves the template spelling `&quot;` where the standard HTML escaper
-uses a numeric entity.
+`input::read_body` checks the cumulative frame length before copying bytes.
+`read_bounded_json` distinguishes invalid, trailing and oversized input.
+`read_json_body` combines those errors for handlers with one refusal.
+`read_json_object` and `Object<T>` require named fields. Use `Vec<Object<T>>`
+for lists of objects so a positional array cannot stand in for a row.
+Both read through the document end and fail on transport errors.
+HTTP re-exports the [shared decoder](../contracts/DOX.md#json-documents-760). `parse_json`
+and `json_text` reject malformed UTF-8, unpaired surrogate escapes, repeated
+decoded keys and trailing values anywhere in the document. `Fields` keeps
+the order and raw values of an object. Match property names exactly. Optional
+extensions are endpoint-specific. `compact_json` preserves numeric spelling
+and strings. `input::time` uses the strict RFC 3339 parser in the contracts crate.
+It requires two-digit hours, a decimal point for fractional seconds and a
+valid offset. PostgreSQL binds truncate to whole microseconds after validation.
+The optional `multipart` feature validates the boundary and entire body limit.
 
-`response` defines the request context, body and future aliases, operation
-ID generation, bare and instance problems and reducer errors. An unknown
-commit returns HTTP 503 and the operation ID for receipt lookup.
-`unknown_commit` retains the Office-specific detail. `Problem::json_body`
-uses plain JSON escaping for Office, including literal ampersands in the
-decoded instance. The default `Problem::body` keeps Go's HTML escaping.
-`empty_response` and `no_content` keep security headers and the request ID
-while omitting the media type on empty successes.
+`query` preserves repeated pairs in order and reports decoding errors.
+`valid_url_text` checks percent escapes and UTF-8 before dispatch. `segment`
+splits before decoding. `segment_path` strips an exact `/api` mount for logging
+and Problem instances. A path plus sign stays literal. Byte-oriented helpers
+preserve opaque octets. The [Edge router](../edge-contract/DOX.md) owns the
+shared percent decoder.
+
+## Responses
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.
 

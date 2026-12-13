@@ -1,9 +1,9 @@
 //! Code grants and token publication. Only a consumed credential supplies a user.
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_contracts::ids::{ActorId, OperationId};
-use setjoin_pg::{CommandOutcome, Param, Rejection, StatementFailure};
+use setjoin_pg::{CommandOutcome, Param, StatementFailure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -44,22 +44,6 @@ const REFRESH_FAMILY_SECS: u64 = 90 * 24 * 3600;
 fn invalid_code() -> OAuthError {
     OAuthError::new("invalid_grant", "invalid code")
 }
-fn db_error(prefix: &str, error: &StatementFailure) -> OAuthError {
-    if error.message == "refresh token no longer active: invalid_refresh_token" {
-        return OAuthError::new("server_error", &error.message);
-    }
-    let phase = error
-        .hint
-        .as_ref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v["oidc_phase"].as_str().map(str::to_owned));
-    let prefix = phase.as_deref().unwrap_or(prefix);
-    let detail = error.sqlstate.as_ref().map_or_else(
-        || error.message.clone(),
-        |s| format!("ERROR: {} (SQLSTATE {s})", error.message),
-    );
-    OAuthError::new("server_error", format!("{prefix}: {detail}"))
-}
 pub(super) async fn write<T, D>(
     exec: &AuthDb,
     user: i64,
@@ -87,12 +71,9 @@ where
         CommandOutcome::Committed(v) => Ok(v),
         CommandOutcome::Unknown { operation } => Err(OAuthError {
             kind: "server_error",
-            description: format!("{prefix}: unexpected EOF"),
+            description: format!("{prefix}: outcome unknown"),
             operation: Some(operation),
         }),
-        CommandOutcome::RolledBack(Rejection::Statement(e) | Rejection::Body(e)) => {
-            Err(db_error(prefix, &e))
-        }
         _ => Err(OAuthError::new(
             "server_error",
             format!("{prefix}: database unavailable"),
@@ -153,15 +134,10 @@ async fn consume(exec: &AuthDb, code: &str, client_id: &str) -> Result<Authoriza
         .ok_or_else(invalid_code)?;
     // The reducer consumes only a code issued to the presenting client, so
     // client A can never burn client B's code (#523).
-    let owner: String = rows
+    let _: String = rows
         .first()
         .and_then(|r| r.try_get(1).ok())
         .ok_or_else(invalid_code)?;
-    let client_id = if crate::mutants::on("oidc-consume-any-client") {
-        owner.as_str()
-    } else {
-        client_id
-    };
     write(
         exec,
         user,
@@ -223,34 +199,23 @@ pub async fn code_exchange(
     // Owner-approved security fix 2026-11-05 (#523): authenticate the client
     // BEFORE the single-use code is consumed, so a code holder who cannot
     // authenticate cannot burn it (frozen Go consumes first).
-    let early = !crate::mutants::on("oidc-consume-before-client-auth");
-    let mut client_early = None;
-    if early {
-        let client = client(exec, get("client_id"))
-            .await
-            .map_err(|_| OAuthError::new("invalid_client", ""))?;
-        if !client.public && !secret(exec, &client.id, get("client_secret")).await {
-            return Err(OAuthError::new(
-                "invalid_client",
-                "invalid client_id / client_secret",
-            ));
-        }
-        if !client.grants.iter().any(|s| s == "authorization_code") {
-            return Err(OAuthError::new(
-                "unauthorized_client",
-                "client missing grant type authorization_code",
-            ));
-        }
-        client_early = Some(client);
+
+    let client = client(exec, get("client_id"))
+        .await
+        .map_err(|_| OAuthError::new("invalid_client", ""))?;
+    if !client.public && !secret(exec, &client.id, get("client_secret")).await {
+        return Err(OAuthError::new(
+            "invalid_client",
+            "invalid client_id / client_secret",
+        ));
     }
-    let request = consume(
-        exec,
-        get("code"),
-        client_early
-            .as_ref()
-            .map_or(get("client_id"), |c| c.id.as_str()),
-    )
-    .await?;
+    if !client.grants.iter().any(|s| s == "authorization_code") {
+        return Err(OAuthError::new(
+            "unauthorized_client",
+            "client missing grant type authorization_code",
+        ));
+    }
+    let request = consume(exec, get("code"), &client.id).await?;
     if request.challenge.is_empty() {
         if !get("code_verifier").is_empty() {
             return Err(OAuthError::new(
@@ -274,32 +239,13 @@ pub async fn code_exchange(
             return Err(OAuthError::new("invalid_grant", "invalid code_verifier"));
         }
     }
-    let client = match client_early {
-        Some(c) => c,
-        None => client(exec, get("client_id"))
-            .await
-            .map_err(|_| OAuthError::new("invalid_client", ""))?,
-    };
     // OAuth 2.1: PKCE for every client, confidential ones included (#523).
-    if request.challenge.is_empty()
-        && (client.public || !crate::mutants::on("oidc-confidential-no-pkce"))
-    {
+    if request.challenge.is_empty() {
         return Err(OAuthError::new("invalid_request", "PKCE required"));
     }
-    if !client.public && !early && !secret(exec, &client.id, get("client_secret")).await {
-        return Err(OAuthError::new(
-            "invalid_client",
-            "invalid client_id / client_secret",
-        ));
-    }
+
     if client.id != request.client {
         return Err(OAuthError::new("invalid_grant", ""));
-    }
-    if !client.grants.iter().any(|s| s == "authorization_code") {
-        return Err(OAuthError::new(
-            "unauthorized_client",
-            "client missing grant type authorization_code",
-        ));
     }
     if get("redirect_uri") != request.redirect {
         return Err(OAuthError::new(
@@ -429,25 +375,20 @@ async fn finish(
                 &[(&user, Type::INT8)],
             )
             .await
-            .map_err(|e| db_error("read OIDC subject claims", &e))?;
-        let row = rows.first().ok_or_else(|| {
-            OAuthError::new(
-                "server_error",
-                "read OIDC subject claims: no rows in result set",
-            )
-        })?;
+            .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?;
+        let row = rows
+            .first()
+            .ok_or_else(|| OAuthError::new("server_error", "subject claims unavailable"))?;
         if email {
-            claims["email"] = json!(row.try_get::<_, String>(0).map_err(|_| OAuthError::new(
-                "server_error",
-                "read OIDC subject claims: no rows in result set"
-            ))?);
+            claims["email"] = json!(row
+                .try_get::<_, String>(0)
+                .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?);
             claims["email_verified"] = json!(true);
         }
         if profile {
-            claims["name"] = json!(row.try_get::<_, String>(1).map_err(|_| OAuthError::new(
-                "server_error",
-                "read OIDC subject claims: no rows in result set"
-            ))?);
+            claims["name"] = json!(row
+                .try_get::<_, String>(1)
+                .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?);
         }
     }
     let id_token = key
@@ -493,11 +434,7 @@ pub async fn refresh_exchange(
     let old_hash = format!("{:x}", Sha256::digest(get("refresh_token").as_bytes()));
     // #525: the credential-keyed read goes through the worker-owned reducer that
     // derives the user from the hash (oidc_tokens is FORCE-RLS on the user GUC).
-    let anchor_sql = if crate::mutants::on("oidc-direct-refresh-anchor") {
-        &crate::sql::OIDC_GRANTS_L430
-    } else {
-        &crate::sql::OIDC_GRANTS_L432
-    };
+    let anchor_sql = &crate::sql::OIDC_GRANTS_L432;
     let rows = exec
         .read_contract(anchor_sql, &[(&old_hash, Type::TEXT)])
         .await
@@ -523,7 +460,7 @@ pub async fn refresh_exchange(
     if spent {
         // A rotated (or revoked) refresh token presented again means it leaked:
         // revoke the whole family (owner-approved security fix 2026-11-05, #523).
-        if !crate::mutants::on("oidc-refresh-reuse-ignored") {
+        {
             write(
                 exec,
                 user,
@@ -572,11 +509,7 @@ pub async fn refresh_exchange(
     };
     // #523: every refresh redemption spends the presented token, narrowed scope
     // included; its access row joins the family. (Go minted without rotating.)
-    if crate::mutants::on("oidc-narrow-no-rotate")
-        && !request.scopes.iter().any(|s| s == "offline_access")
-    {
-        return mint_fresh(exec, key, issuer, &request, &client, "").await;
-    }
+
     let id = random_hex(16)?;
     let refresh = random_hex(32)?;
     let hash = format!("{:x}", Sha256::digest(refresh.as_bytes()));

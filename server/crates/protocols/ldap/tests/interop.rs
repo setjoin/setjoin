@@ -15,9 +15,8 @@ const IMAGE: &str = "setjoin-interop-ldap:local";
 #[tokio::test]
 async fn test_ldap_container_clients() {
     use futures_util::FutureExt;
-    let Some(db) = Db::for_case("ldap-openldap-interop") else {
-        return;
-    };
+    let db = Db::for_case("ldap-openldap-interop")
+        .expect("OpenLDAP client tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -52,7 +51,7 @@ async fn test_ldap_container_clients() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
     let groups = std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(app.clone()));
     let tx = setjoin_authz::principals::TxFactory::with_admin_pool(app, worker.clone(), groups);
@@ -156,7 +155,7 @@ async fn test_ldap_container_clients() {
     }
 }
 
-// Only the legacy protocol oracle uses an allow-all policy. Production serve
+// Only the client fixture uses an allow-all policy. Production serve
 // still requires explicit Enforced wiring, including for anonymous operations.
 struct FixtureGate;
 impl setjoin_threat::ThreatGate for FixtureGate {

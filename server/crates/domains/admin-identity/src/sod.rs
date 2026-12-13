@@ -125,9 +125,6 @@ pub async fn deactivate(
 
 /// Whether the caller may touch the role's activation policy (#393, #510).
 pub async fn role_in_scope(factory: &TxFactory, admin: &AdminPermissionProof, role: i64) -> bool {
-    if setjoin_contracts::mutants::on("jit-policy-foreign-role") {
-        return true;
-    }
     let user = admin.actor().get();
     factory
         .run_admin_read_contract(admin, &sql::SOD_ROLE_IN_SCOPE, &[&user, &role])
@@ -191,21 +188,11 @@ pub async fn put_policy(
     );
     // Interactive 2-RTT write: foreign roles return 0 rows and must roll back cleanly
     // (1-RTT pipelined writes cannot roll back on post-commit decoder Err).
-    let unscoped = setjoin_contracts::mutants::on("jit-policy-foreign-role");
+
     factory
         .run_user_write(user, &env, deadline(), async move |tx| {
-            let rows = if unscoped {
-                tx.query_contract(
-                    &sql::SOD_POLICY_PUT_UNSCOPED,
-                    &[
-                        &role as &(dyn setjoin_pg::ToSql + Sync),
-                        &minutes,
-                        &require_justification,
-                    ],
-                )
-                .await?
-            } else {
-                tx.query_contract(
+            let rows = tx
+                .query_contract(
                     &sql::SOD_POLICY_PUT,
                     &[
                         &actor as &(dyn setjoin_pg::ToSql + Sync),
@@ -214,8 +201,7 @@ pub async fn put_policy(
                         &require_justification,
                     ],
                 )
-                .await?
-            };
+                .await?;
             if rows.len() == 1 {
                 tx.record_receipt(
                     setjoin_contracts::ids::OperationId(operation),

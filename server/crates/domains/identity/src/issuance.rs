@@ -19,37 +19,12 @@ pub fn object(fields: &[(&str, Value)]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!("{{{raw}}}")
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
 }
-fn valid_pair(raw: &str) -> bool {
-    if raw.contains(';') {
-        return false;
-    }
-    let b = raw.as_bytes();
-    let mut at = 0;
-    while at < b.len() {
-        if b[at] == b'%' {
-            if at + 2 >= b.len() || !b[at + 1].is_ascii_hexdigit() || !b[at + 2].is_ascii_hexdigit()
-            {
-                return false;
-            }
-            at += 2;
-        }
-        at += 1;
-    }
-    true
-}
-/// Go URL.Query retains the first value and ignores malformed pairs.
+/// Query lookups preserve the first value for each exact name.
 pub fn query(raw: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for pair in raw.split('&').filter(|p| valid_pair(p)) {
-        for (k, v) in form_urlencoded::parse(pair.as_bytes()) {
-            out.entry(k.into_owned()).or_insert(v.into_owned());
-        }
+    for (key, value) in setjoin_http_wire::query::parse_query(Some(raw)).0 {
+        out.entry(key).or_insert(value);
     }
     out
 }
@@ -219,13 +194,20 @@ pub async fn introspect(exec: &AuthDb, _caller: &ClientProof, token: &str, issue
     object(&fields) + "\n"
 }
 
-/// net/http ParseForm's strict percent/semicolon errors (PostForm only).
+/// Accept only an unambiguous UTF-8 form, including percent-decoded names.
 pub fn form(raw: &[u8]) -> Result<BTreeMap<String, String>, &'static str> {
-    let text = String::from_utf8_lossy(raw);
-    if !text.split('&').all(valid_pair) {
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid request body")?;
+    let (pairs, malformed) = setjoin_http_wire::query::parse_query(Some(text));
+    if malformed {
         return Err("invalid request body");
     }
-    Ok(query(&text))
+    let mut fields = BTreeMap::new();
+    for (key, value) in pairs {
+        if fields.insert(key, value).is_some() {
+            return Err("duplicate parameter");
+        }
+    }
+    Ok(fields)
 }
 
 /// Go's single-statement RFC7009 transaction. Hash possession plus verified

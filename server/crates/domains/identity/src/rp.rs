@@ -114,7 +114,7 @@ impl Transport {
         let sent = self.0.send(request);
         Box::pin(async move {
             let response = sent.await?;
-            if response.body().len() > MAX_IDP_BODY && !crate::mutants::on("rp-body-uncapped") {
+            if response.body().len() > MAX_IDP_BODY {
                 return Err(too_large());
             }
             Ok(response)
@@ -635,18 +635,12 @@ impl Registry {
                 {
                     return Err("invalid OIDC authorization endpoint".into());
                 }
-                let require_https = !crate::mutants::on("rp-http-endpoints");
+
                 if [&discovery.token_endpoint, &discovery.jwks_uri]
                     .iter()
                     .any(|u| {
-                        !url::Url::parse(u).is_ok_and(|u| {
-                            u.host_str().is_some()
-                                && if require_https {
-                                    u.scheme() == "https"
-                                } else {
-                                    matches!(u.scheme(), "http" | "https")
-                                }
-                        })
+                        !url::Url::parse(u)
+                            .is_ok_and(|u| u.host_str().is_some() && u.scheme() == "https")
                     })
                 {
                     return Err("OIDC discovery endpoints require https".into());
@@ -748,8 +742,7 @@ impl VerifiedClaims {
     pub fn nonce_matches(&self, cookie: Option<&str>) -> bool {
         // An empty cookie against a nonce-less token used to agree (security fix #530).
         let claim = self.raw["nonce"].as_str().unwrap_or("");
-        crate::mutants::on("rp-empty-nonce") && cookie == Some(claim)
-            || cookie.is_some_and(|cookie| !cookie.is_empty() && cookie == claim)
+        cookie.is_some_and(|cookie| !cookie.is_empty() && cookie == claim)
     }
     pub fn email_verified(&self) -> bool {
         self.email_verified
@@ -821,7 +814,7 @@ fn parse_and_precheck_id_token(
         .and_then(Value::as_str)
         .ok_or("invalid ID token algorithm")?;
     let alg = Alg::parse(alg_name).ok_or("unsupported ID token algorithm")?;
-    if !crate::mutants::on("rp-alg-unpinned") && !algs.contains(&alg) {
+    if !algs.contains(&alg) {
         return Err("unpinned ID token algorithm".into());
     }
 
@@ -1102,18 +1095,25 @@ mod wave5b_tests {
     use serde_json::json;
 
     #[test]
-    fn mapping_decoder_is_case_insensitive_like_go() {
+    fn mapping_decoder_requires_exact_claim_names() {
         let m: Mapping = serde_json::from_str(
             r#"{"IDP_GROUP":"Engineering","DiStRiBuTiOn_GrOuP_iD":42,"AdMiN_rOlE":"auditor","DePaRtMeNt_Id":7,"unknown_extra":{"nested":[1,2]}}"#,
         )
         .unwrap();
+        assert!(m.idp_group.is_empty());
+        assert_eq!(m.distribution_group_id, None);
+        assert_eq!(m.admin_role, None);
+        assert_eq!(m.department_id, None);
+        let m: Mapping = serde_json::from_str(
+            r#"{"idp_group":"Engineering","distribution_group_id":42,"admin_role":"auditor","department_id":7}"#,
+        ).unwrap();
         assert_eq!(m.idp_group, "Engineering");
         assert_eq!(m.distribution_group_id, Some(42));
         assert_eq!(m.admin_role.as_deref(), Some("auditor"));
         assert_eq!(m.department_id, Some(7));
 
         let null_fields: Mapping =
-            serde_json::from_str(r#"{"IDP_GROUP":"ops","ADMIN_ROLE":null,"DEPARTMENT_ID":null}"#)
+            serde_json::from_str(r#"{"idp_group":"ops","admin_role":null,"department_id":null}"#)
                 .unwrap();
         assert_eq!(null_fields.idp_group, "ops");
         assert_eq!(null_fields.admin_role, None);

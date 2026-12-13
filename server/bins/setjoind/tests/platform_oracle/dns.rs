@@ -1,15 +1,15 @@
-//! Group `dns` cases for the `terms-remaining` oracle: `/admin/dns/*`. Go resolves through a
-//! mounted `resolv.conf` that names a fake zone server on 127.0.0.77:53 (the run needs root,
-//! as the AD oracle does); Rust asks the same server. The zone answers MX and TXT.
+//! Isolated MX, SPF, DMARC and DKIM observations. Bind an ephemeral
+//! loopback resolver and record only the query name and record type.
 use super::terms::Case;
+use super::terms::RequestCheck;
+use crate::common::BoxError;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
-/// Go queries `domain_signing_keys.domain`, a column that does not exist (the table keys on
-/// `domain_id`), so its selector reads always fail; the effects are the table's rows anyway.
 const EFFECTS: &str = "SELECT to_jsonb(s)::text FROM domain_signing_keys s ORDER BY id";
-pub const ADDRESS: &str = "127.0.0.77:53";
 
 /// A record of the fake zone: `(type, rdata)`.
 type Record = (u16, Vec<u8>);
@@ -67,13 +67,18 @@ fn zone() -> HashMap<String, Vec<Record>> {
     // The scoped admin's own domain.
     add("host-a.test", mx(10, "mx.host-a.test."));
     add("host-a.test", txt(&["v=spf1 -all"]));
+    add("text.test", mx(1, "mail.text.test."));
+    add(
+        "text.test",
+        (16, vec![8, b'v', b'=', b's', b'p', b'f', b'1', b' ', 0xff]),
+    );
     z
 }
 
-/// The fake zone server: UDP on `ADDRESS`; names ending `servfail.test` answer SERVFAIL.
+/// A private UDP resolver for the duration of one request.
 pub struct Zone {
     task: tokio::task::JoinHandle<()>,
-    #[allow(dead_code)]
+    pub address: SocketAddr,
     pub log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 impl Drop for Zone {
@@ -83,7 +88,8 @@ impl Drop for Zone {
 }
 impl Zone {
     pub async fn start() -> Result<Self, std::io::Error> {
-        let socket = UdpSocket::bind(ADDRESS.parse::<SocketAddr>().expect("address")).await?;
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = socket.local_addr()?;
         let zone = zone();
         let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let seen = log.clone();
@@ -104,7 +110,9 @@ impl Zone {
                         break;
                     }
                     name.push_str(
-                        &String::from_utf8_lossy(&packet[at..at + len as usize]).to_lowercase(),
+                        &std::str::from_utf8(&packet[at..at + len as usize])
+                            .expect("ASCII question")
+                            .to_ascii_lowercase(),
                     );
                     name.push('.');
                     at += len as usize;
@@ -141,7 +149,7 @@ impl Zone {
                 let _ = socket.send_to(&out, peer).await;
             }
         });
-        Ok(Self { task, log })
+        Ok(Self { task, log, address })
     }
 }
 
@@ -162,15 +170,12 @@ fn base(pattern: &'static str, perm: &'static str) -> Case {
         effects: EFFECTS,
         table: "domain_signing_keys",
         channels: vec![],
-        status: 200,
-        replace: vec![],
-        unshift: vec![],
     }
 }
 
-/// A signing key of the named domain (the recorded Go never sees it: see `EFFECTS`).
+/// Create a real domain so that SELECT-based fixture setup cannot silently insert zero selectors.
 fn selector(domain: &str, selector: &str) -> String {
-    format!("INSERT INTO domain_signing_keys(domain_id,selector,public_key_pem,private_key_pem,created_at) SELECT id,'{selector}','y','x','2026-10-01 10:00:00+00' FROM domains WHERE name='{domain}'")
+    format!("INSERT INTO domains(name) VALUES ('{domain}') ON CONFLICT(name) DO NOTHING; INSERT INTO domain_signing_keys(domain_id,selector,public_key_pem,private_key_pem,created_at) SELECT id,'{selector}','y','x','2026-10-01 10:00:00+00' FROM domains WHERE name='{domain}'")
 }
 
 pub fn specs(action: &str, label: &str) -> Option<Case> {
@@ -220,16 +225,169 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
         "dkim-missing" if verify => {
             c.seed.push(selector("ok.test", "absent"));
         }
+        "zero-byte" => c.query = "?domain=ok%00.test".into(),
+        "invalid-txt" if verify => c.query = "?domain=text.test".into(),
         "invalid-name" if verify => c.query = "?domain=bad%20name".into(),
         "underscore-name" if verify => c.query = "?domain=_x.ok.test".into(),
         "numeric-name" if verify => c.query = "?domain=12345".into(),
         "long-label" if verify => c.query = format!("?domain={}.test", "a".repeat(64)),
         _ => return None,
     }
+    c.cleanup
+        .push("DELETE FROM domains WHERE name IN ('ok.test','weak.test')".into());
     let scoped_label = label == "scoped-own" || label == "scoped-other";
     if scoped_label && label == "scoped-other" {
         c.query = "?domain=ok.test".into();
     }
-    c.status = if label == "denied" { 403 } else { 0 };
     Some(c)
+}
+
+fn target(label: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    let domain = match label {
+        "zero-byte" | "denied" | "scoped-other" | "missing-domain" | "blank-domain"
+        | "empty-domain" | "repeated-domain" | "invalid-name" | "numeric-name"
+        | "underscore-name" | "long-label" | "escaped-domain" => return None,
+        "scoped-own" => "host-a.test",
+        "mx-only" => "mxonly.test",
+        "nxdomain" => "nothere.test",
+        "nodata" => "nodata.test",
+        "servfail" => "servfail.test",
+        "weak-records" => "weak.test",
+        "mx-order" => "order.test",
+        "invalid-txt" => "text.test",
+        _ => "ok.test",
+    };
+    let selectors = match label {
+        "success" | "weak-records" => vec!["sel1"],
+        "multi-selector" => vec!["sel1", "sel2"],
+        "dkim-missing" => vec!["absent"],
+        _ => vec![],
+    };
+    Some((domain, selectors))
+}
+
+impl Zone {
+    pub(super) fn queries(&self, action: &str, label: &str, state: &Value) -> Result<(), BoxError> {
+        let mut expected = BTreeSet::new();
+        if let Some((domain, selectors)) = target(label) {
+            if action == "dns-verify" {
+                expected.insert(format!("type=15 name={domain}"));
+                expected.insert(format!("type=16 name={domain}"));
+                expected.insert(format!("type=16 name=_dmarc.{domain}"));
+                if let Some(last) = selectors.last() {
+                    expected.insert(format!("type=16 name={last}._domainkey.{domain}"));
+                }
+            }
+            if !selectors.is_empty() {
+                let actual = state
+                    .as_array()
+                    .ok_or("DNS fixture")?
+                    .iter()
+                    .filter_map(|v| v["selector"].as_str())
+                    .collect::<Vec<_>>();
+                if actual != selectors {
+                    return Err("selector setup failed".into());
+                }
+            }
+        }
+        let seen: BTreeSet<_> = self
+            .log
+            .lock()
+            .map_err(|_| "DNS log")?
+            .iter()
+            .cloned()
+            .collect();
+        if expected != seen {
+            return Err(format!("DNS questions {seen:?} expected {expected:?}").into());
+        }
+        Ok(())
+    }
+}
+
+impl RequestCheck<'_> {
+    pub(super) async fn dns(&self, _state: &Value) -> Result<(), BoxError> {
+        let Some((domain, selectors)) = target(self.label) else {
+            return match self.label {
+                "scoped-other" => self.fail(403, "access denied: domain not in scope"),
+                "missing-domain" | "empty-domain" | "blank-domain" => {
+                    self.fail(400, "domain required")
+                }
+                _ => self.fail(400, "invalid domain"),
+            };
+        };
+        if self.action == "dns-records" {
+            let host = if self.label == "gateway-host" {
+                "mx.custom.test".to_string()
+            } else {
+                format!("mail.{domain}")
+            };
+            let values = self.reply.json()?;
+            let stamp = values["mtasts"]
+                .as_str()
+                .and_then(|s| s.split_once("id="))
+                .and_then(|(_, v)| v.strip_suffix('"'))
+                .ok_or("MTA-STS stamp")?;
+            let valid:bool=self.window.db.query_one(r#"SELECT $1::text BETWEEN to_char($2::text::timestamptz AT TIME ZONE 'UTC','YYYYMMDD"T"HH24MISS"Z"') AND to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYYMMDD"T"HH24MISS"Z"')"#,&[&stamp,&self.window.started]).await?.get(0);
+            if !valid || stamp.len() != 16 {
+                return Err("unexpected policy stamp".into());
+            }
+            let selectors = if selectors.is_empty() {
+                vec!["default"]
+            } else {
+                selectors
+            };
+            let dkim:Vec<_>=selectors.iter().map(|s|json!({"selector":s,"record":format!("{s}._domainkey.{domain} IN TXT \"v=DKIM1; k=rsa; p=<public-key>\"")})).collect();
+            return self.reply.expect(200,&json!({"domain":domain,"dkim":dkim,
+        "mx":format!("{domain} IN MX 10 {host}."),"spf":format!("{domain} IN TXT \"v=spf1 mx ~all\""),
+        "dmarc":format!("_dmarc.{domain} IN TXT \"v=DMARC1; p=quarantine; rua=mailto:dmarc@{domain}; pct=100\""),
+        "mtasts":format!("_mta-sts.{domain} IN TXT \"v=STSv1; id={stamp}\""),
+        "tlsa":format!("_25._tcp.{host} IN TLSA 3 1 1 (<sha256-hex-of-server-cert>)"),
+        "reverseDns":format!("<your-server-ip>.in-addr.arpa IN PTR {host}."),"recommendedA":format!("{host} IN A <your-server-ip>")}));
+        }
+        let (ok, mx) = match domain {
+            "ok.test" => (true, "mx1.ok.test."),
+            "host-a.test" => (true, "mx.host-a.test."),
+            "mxonly.test" => (true, "mail.mxonly.test."),
+            "weak.test" => (true, "mx.weak.test."),
+            "order.test" => (true, "a.order.test."),
+            "text.test" => (true, "mail.text.test."),
+            "servfail.test" => (false, "DNS lookup failed"),
+            _ => (false, "no records found"),
+        };
+        let mut checks =
+            vec![json!({"type":"MX","name":domain,"status":if ok{"pass"}else{"fail"},"value":mx})];
+        let mut txt = |kind: &str, name: String, expected: &str, value: Option<&str>| {
+            checks.push(match value {
+                Some(v) => json!({"type":kind,"name":name,"value":v,"status":"pass"}),
+                None => json!({"type":kind,"name":name,"expected":expected,"status":"fail"}),
+            });
+        };
+        txt(
+            "SPF",
+            domain.to_string(),
+            "v=spf1 ...",
+            match domain {
+                "ok.test" => Some("v=spf1 mx ~all"),
+                "host-a.test" => Some("v=spf1 -all"),
+                _ => None,
+            },
+        );
+        txt(
+            "DMARC",
+            format!("_dmarc.{domain}"),
+            "v=DMARC1; ...",
+            (domain == "ok.test").then_some("v=DMARC1; p=none"),
+        );
+        if let Some(s) = selectors.last() {
+            txt(
+                "DKIM",
+                format!("{s}._domainkey.{domain}"),
+                "v=DKIM1; ...",
+                (*s == "sel1" && domain == "ok.test").then_some("v=DKIM1; k=rsa; p=AAAA"),
+            );
+        }
+        let all = checks.iter().all(|check| check["status"] == "pass");
+        self.reply
+            .expect(200, &json!({"domain":domain,"checks":checks,"allPass":all}))
+    }
 }

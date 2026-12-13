@@ -1,10 +1,9 @@
-//! Database-backed parity oracles for commands moving to Rust authority
-//! (ARCH-026). Not runtime code: nothing here is linked into a gateway.
+//! Shared integration fixtures for real services and database-backed commands.
+pub mod check;
 pub mod db_gate;
 pub mod dns_fake;
 pub mod email_list;
 pub mod fixture;
-pub mod golden;
 pub mod harness;
 pub mod identity;
 pub mod ldap_fake;
@@ -13,7 +12,11 @@ pub mod ports;
 pub mod reducer;
 pub mod reducer_list;
 
-pub mod shared_vectors;
+/// Preserve the lane's per-process profile path after clearing a child's
+/// environment. Never forward unrelated configuration into a boot test.
+pub fn coverage_env() -> Option<(&'static str, std::ffi::OsString)> {
+    std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path))
+}
 
 /// Check actual host telemetry and the absence of obsolete forwarding counters.
 /// Route fixtures independently assert response bodies and fake transport hits.

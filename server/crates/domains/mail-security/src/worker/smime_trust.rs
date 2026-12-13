@@ -13,15 +13,6 @@ use std::sync::Arc;
 pub const NAME: &str = "smime-trust-listener";
 pub const CHANNEL: &str = "smime_trust_changed";
 
-#[cfg(feature = "oracle-mutants")]
-fn mutant(id: &str) -> bool {
-    std::env::var("SETJOIN_MAILSEC_MUTANT").is_ok_and(|v| v == id)
-}
-#[cfg(not(feature = "oracle-mutants"))]
-fn mutant(_: &str) -> bool {
-    false
-}
-
 /// Fail-closed controller for the process-local S/MIME [`TrustCache`].
 pub struct SmimeTrustController {
     cache: Arc<TrustCache>,
@@ -43,7 +34,7 @@ impl SmimeTrustController {
     }
 
     pub fn on_connected(&self) {
-        if !mutant("smime-no-reconnect-reload") {
+        {
             // Anything removed while the subscription was down produced no notification.
             self.cache.invalidate();
         }
@@ -57,7 +48,7 @@ impl SmimeTrustController {
 
     pub fn on_disconnected(&self) {
         self.listening.store(false, Ordering::SeqCst);
-        if !mutant("smime-no-reconnect-reload") {
+        {
             self.cache.set_cached(false);
         }
     }

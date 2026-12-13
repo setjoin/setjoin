@@ -279,15 +279,9 @@ pub async fn subscription_count(
     user: &UserPrincipal,
 ) -> Result<i64, StatementFailure> {
     let uid = user.user().get();
-    let rows = if setjoin_contracts::mutants::on("subscription-cap-unscoped") {
-        tx_factory
-            .run_public_read_contract(&sql::SUBSCRIPTION_COUNT_UNSCOPED_MUTANT, &[&uid])
-            .await?
-    } else {
-        tx_factory
-            .run_user_read_contract(user, &sql::SUBSCRIPTION_COUNT, &[&uid])
-            .await?
-    };
+    let rows = tx_factory
+        .run_user_read_contract(user, &sql::SUBSCRIPTION_COUNT, &[&uid])
+        .await?;
     rows.first()
         .and_then(|r| r.try_get(0).ok())
         .ok_or_else(invalid)

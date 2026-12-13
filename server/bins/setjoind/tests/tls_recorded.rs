@@ -1,13 +1,12 @@
-//! #413: frozen-Go TLS/HTTP negotiations replayed against the native front door (pure Rust).
+//! ARCH-040, RFC 7301, RFC 8446 and RFC 9113 at the public HTTPS and h2c listeners.
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use serde_json::{json, Value};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::{
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -21,20 +20,6 @@ use tokio_rustls::rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, HandshakeKind, NamedGroup, RootCertStore,
 };
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .unwrap()
-}
-
-struct Work(PathBuf);
-impl Drop for Work {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Debug)]
 struct CountingStore {
@@ -94,197 +79,143 @@ impl ClientSessionStore for CountingStore {
     }
 }
 
-fn prepare(work: &Work, a: &Value) {
-    std::fs::write(work.0.join("cert.pem"), a["certificate"].as_str().unwrap()).unwrap();
-    std::fs::write(
-        work.0.join("key.pem"),
-        a["public_test_key"].as_str().unwrap(),
-    )
-    .unwrap();
-    std::fs::write(work.0.join("roots.pem"), a["roots"].as_str().unwrap()).unwrap();
+#[derive(Clone, Copy, Debug)]
+enum Transport {
+    PriorKnowledge,
+    H2,
+    Http11Tls12,
+    Http11Tls13,
 }
 
-fn http_version_label(version: hyper::Version) -> &'static str {
-    match version {
-        hyper::Version::HTTP_10 => "HTTP/1.0",
-        hyper::Version::HTTP_11 => "HTTP/1.1",
-        hyper::Version::HTTP_2 => "HTTP/2.0",
-        hyper::Version::HTTP_3 => "HTTP/3.0",
-        _ => "HTTP/unknown",
+impl Transport {
+    fn http2(self) -> bool {
+        matches!(self, Self::PriorKnowledge | Self::H2)
     }
 }
 
-fn header_str(headers: &hyper::HeaderMap, name: &str) -> String {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_owned()
+async fn check_response(response: hyper::Response<hyper::body::Incoming>, transport: Transport) {
+    assert_eq!(response.status(), hyper::StatusCode::OK);
+    let version = if transport.http2() {
+        hyper::Version::HTTP_2
+    } else {
+        hyper::Version::HTTP_11
+    };
+    assert_eq!(response.version(), version);
+    let headers = response.headers();
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+    let hsts = headers.get("strict-transport-security");
+    if matches!(transport, Transport::PriorKnowledge) {
+        assert!(hsts.is_none());
+    } else {
+        assert_eq!(
+            hsts.unwrap(),
+            "max-age=63072000; includeSubDomains; preload"
+        );
+    }
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "ok\n"
+    );
 }
 
-fn leaf_common_name(der: &[u8]) -> String {
-    let (_, cert) = x509_parser::parse_x509_certificate(der).expect("parse leaf certificate");
-    let cn = cert
-        .subject()
-        .iter_common_name()
-        .next()
-        .and_then(|attr| attr.as_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    cn
-}
-
-async fn probe(work: &Work, addr: SocketAddr, c: &Value) -> Value {
-    let plain = c["plain"].as_bool().unwrap();
-    let sni = c["sni"].as_str().unwrap();
-    if plain {
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let (mut sender, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
-                .await
-                .unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = hyper::Request::builder()
-            .method("GET")
-            .uri(format!("http://{sni}/_gateway/healthz"))
-            .body(Empty::<Bytes>::new())
+async fn request_h2<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    transport: Transport,
+) {
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
             .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        let status = resp.status().as_u16();
-        let http_version = http_version_label(resp.version());
-        let content_type = header_str(resp.headers(), "content-type");
-        let hsts = header_str(resp.headers(), "strict-transport-security");
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        drop(sender);
-        driver.abort();
-        return json!({
-            "resumed": false,
-            "version": 0,
-            "cipher": 0,
-            "alpn": "",
-            "subject": "",
-            "chain": 0,
-            "body": String::from_utf8(body.to_vec()).unwrap(),
-            "status": status,
-            "http_version": http_version,
-            "content_type": content_type,
-            "hsts": hsts,
-            "tickets_issued": 0,
-        });
-    }
+    let driver = tokio::spawn(conn);
+    let scheme = if matches!(transport, Transport::PriorKnowledge) {
+        "http"
+    } else {
+        "https"
+    };
+    let request = hyper::Request::get(format!("{scheme}://localhost/_gateway/healthz"))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    check_response(sender.send_request(request).await.unwrap(), transport).await;
+    drop(sender);
+    driver.await.unwrap().unwrap();
+}
 
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(work.0.join("roots.pem")).unwrap() {
-        roots.add(cert.unwrap()).unwrap();
+async fn probe(files: &Path, addr: SocketAddr, transport: Transport, aes: bool) {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    if matches!(transport, Transport::PriorKnowledge) {
+        request_h2(tcp, transport).await;
+        return;
     }
-    let version = c["version"].as_u64().unwrap() as u16;
-    let versions: &[&rustls::SupportedProtocolVersion] = match version {
-        0x303 => &[&rustls::version::TLS12],
-        0x304 => &[&rustls::version::TLS13],
-        _ => panic!("unexpected TLS version {version:#x}"),
+    let mut roots = RootCertStore::empty();
+    let leaf = CertificateDer::from_pem_file(files.join("cert.pem")).unwrap();
+    roots.add(leaf.clone()).unwrap();
+    let tls12 = matches!(transport, Transport::Http11Tls12);
+    let version = if tls12 {
+        &rustls::version::TLS12
+    } else {
+        &rustls::version::TLS13
+    };
+    let protocol = if transport.http2() {
+        b"h2".as_slice()
+    } else {
+        b"http/1.1".as_slice()
     };
     let store = Arc::new(CountingStore::new());
-    let mut cfg = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
-        .with_protocol_versions(versions)
+    // Specify the client order independently of the server provider.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    use rustls::crypto::aws_lc_rs::cipher_suite as cs;
+    provider.cipher_suites = vec![
+        cs::TLS13_AES_128_GCM_SHA256,
+        cs::TLS13_CHACHA20_POLY1305_SHA256,
+        cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    ];
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.resumption = Resumption::store(store.clone());
-    let alpn = c["alpn"].as_str().unwrap();
-    if !alpn.is_empty() {
-        cfg.alpn_protocols = alpn.split(',').map(|s| s.as_bytes().to_vec()).collect();
-    }
-
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let server_name = ServerName::try_from(sni.to_owned()).unwrap();
+    cfg.alpn_protocols = vec![protocol.to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-        .connect(server_name, tcp)
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap();
-
-    let (resumed, negotiated_version, cipher, negotiated_alpn, chain, subject) = {
-        let conn = tls.get_ref().1;
-        let certs = conn.peer_certificates().unwrap_or_default();
-        let subject = certs
-            .first()
-            .map(|der| leaf_common_name(der.as_ref()))
-            .unwrap_or_default();
-        (
-            conn.handshake_kind() == Some(HandshakeKind::Resumed),
-            u16::from(conn.protocol_version().unwrap()),
-            u16::from(conn.negotiated_cipher_suite().unwrap().suite()),
-            String::from_utf8_lossy(conn.alpn_protocol().unwrap_or_default()).into_owned(),
-            certs.len(),
-            subject,
-        )
+    let conn = tls.get_ref().1;
+    assert_eq!(conn.handshake_kind(), Some(HandshakeKind::Full));
+    assert_eq!(conn.protocol_version(), Some(version.version));
+    assert_eq!(conn.alpn_protocol(), Some(protocol));
+    assert_eq!(conn.peer_certificates().unwrap(), &[leaf]);
+    let expected = if tls12 {
+        cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    } else if aes {
+        cs::TLS13_AES_128_GCM_SHA256
+    } else {
+        cs::TLS13_CHACHA20_POLY1305_SHA256
     };
-
-    let (status, http_version, content_type, hsts, body) = if negotiated_alpn == "h2" {
-        let (mut sender, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-                .await
-                .unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = hyper::Request::builder()
-            .method("GET")
-            .uri(format!("https://{sni}/_gateway/healthz"))
-            .body(Empty::<Bytes>::new())
-            .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        let status = resp.status().as_u16();
-        let http_version = http_version_label(resp.version());
-        let content_type = header_str(resp.headers(), "content-type");
-        let hsts = header_str(resp.headers(), "strict-transport-security");
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        drop(sender);
-        driver.abort();
-        (status, http_version, content_type, hsts, body)
+    assert_eq!(
+        conn.negotiated_cipher_suite().unwrap().suite(),
+        expected.suite()
+    );
+    if transport.http2() {
+        request_h2(tls, transport).await;
     } else {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = hyper::Request::builder()
-            .method("GET")
-            .uri("/_gateway/healthz")
-            .header("host", sni)
+        let driver = tokio::spawn(conn);
+        let request = hyper::Request::get("/_gateway/healthz")
+            .header("host", "localhost")
             .body(Empty::<Bytes>::new())
             .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
-        let status = resp.status().as_u16();
-        let http_version = http_version_label(resp.version());
-        let content_type = header_str(resp.headers(), "content-type");
-        let hsts = header_str(resp.headers(), "strict-transport-security");
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        check_response(sender.send_request(request).await.unwrap(), transport).await;
         drop(sender);
-        driver.abort();
-        (status, http_version, content_type, hsts, body)
-    };
-
-    json!({
-        "resumed": resumed,
-        "version": negotiated_version,
-        "cipher": cipher,
-        "alpn": negotiated_alpn,
-        "subject": subject,
-        "chain": chain,
-        "body": String::from_utf8(body.to_vec()).unwrap(),
-        "status": status,
-        "http_version": http_version,
-        "content_type": content_type,
-        "hsts": hsts,
-        "tickets_issued": store.issued(),
-    })
+        driver.await.unwrap().unwrap();
+    }
+    assert_eq!(store.issued(), 1, "{transport:?}");
 }
 
-async fn replay(work: &Work, a: &Value, c: &Value, aes: bool) -> Value {
-    prepare(work, a);
+async fn serve(transport: Transport, aes: bool) {
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/tlsfront");
     let gateway = Gateway::new(
         Config {
             upstream_header_timeout: Duration::from_secs(5),
@@ -299,58 +230,41 @@ async fn replay(work: &Work, a: &Value, c: &Value, aes: bool) -> Value {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let frontend = setjoin_tls::Frontend::from_env_with_aes(
         &|key| match key {
-            "TLS_CERT_FILE" => Some(work.0.join("cert.pem").display().to_string()),
-            "TLS_KEY_FILE" => Some(work.0.join("key.pem").display().to_string()),
+            "TLS_CERT_FILE" => Some(files.join("cert.pem").display().to_string()),
+            "TLS_KEY_FILE" => Some(files.join("key.pem").display().to_string()),
             _ => None,
         },
         aes,
     )
     .unwrap()
     .unwrap();
-    let plain = c["plain"].as_bool().unwrap();
     let server = tokio::spawn(async move {
         let stop = async {
             let _ = stopped.await;
         };
-        if plain {
+        if matches!(transport, Transport::PriorKnowledge) {
             gateway.serve_until(listener, stop).await
         } else {
             gateway.serve_tls_until(listener, frontend, stop).await
         }
     });
-    let observed = probe(work, addr, c).await;
-    let _ = stop.send(());
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(10), probe(&files, addr, transport, aes)).await;
+    stop.send(()).unwrap();
     server.await.unwrap();
-    observed
+    outcome.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn https_h2c_and_sni_match_recorded_go() {
-    let work = Work(
-        root()
-            .join("test-results/gofree-tlsfront")
-            .join(format!("http-oracle-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(&work.0).unwrap();
+async fn https_h2c_and_sni_honor_negotiated_transport() {
     for aes in [true, false] {
-        let name = if aes {
-            "http-negotiation.json"
-        } else {
-            "http-negotiation-no-aes.json"
-        };
-        let path = root().join("server/tests/conformance/tlsfront").join(name);
-        let recorded: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let mut replayed = 0usize;
-        for case in recorded["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["cache"].as_str() == Some("none"))
-        {
-            let actual = replay(&work, &recorded["fixtures"], case, aes).await;
-            assert_eq!(actual, case["observation"], "AES={aes}, {}", case["name"]);
-            replayed += 1;
+        for transport in [
+            Transport::H2,
+            Transport::Http11Tls13,
+            Transport::Http11Tls12,
+            Transport::PriorKnowledge,
+        ] {
+            serve(transport, aes).await;
         }
-        assert_eq!(replayed, 4, "expected 4 static-PEM/h2c cases for AES={aes}");
     }
 }

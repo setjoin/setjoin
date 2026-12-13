@@ -11,7 +11,7 @@ Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Se
 3. IMAP STARTTLS / IMAPS (`crates/protocols/imap`)
 4. LDAPS (`crates/protocols/ldap`)
 5. Federation mTLS (`crates/protocols/federation`)
-6. `bins/setjoind` & `bins/setjoind` direct HTTPS startup and `CertMonitor` (`Frontend::served_chain()`)
+6. `bins/setjoind` direct HTTPS startup and `CertMonitor` (`Frontend::served_chain()`)
 
 `Frontend::from_env` reads `TLS_CERT` / `TLS_KEY` (falling back to native `TLS_CERT_FILE` / `TLS_KEY_FILE` aliases when neither primary variable is present); no configured pair returns `Ok(None)`. `ReloadingPem`:
 
@@ -37,4 +37,4 @@ Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Se
 - `cargo test --locked -p setjoin-tls`:
   - `tests/listener.rs` — ALPN (`h2` / `http/1.1`), built-in `Ticketer` session resumption with 0-RTT disabled (`max_early_data_size == 0`), `X25519MLKEM768` default negotiation + classical fallback + `TLS_PQC=0`/`false` kill-switch, 30s handshake timeout, `TLS_CERT`/`TLS_KEY` loading.
   - `tests/pem_hot_reload.rs` — DANE-EE key-reuse & full key rotation with active h2 survival, concurrent fault tolerance & cooldown recovery, symlink rotation, size/mismatch startup refusal, and direct HTTPS + mTLS `PeerCertificate` across atomic PEM swap.
-  - `tests/policy.rs` — TLS 1.2/1.3 cipher/curve/ALPN negotiation against immutable recordings with both AES-GCM hardware predicates, `pqc_enabled_from` matrix, and centralized provider invariants.
+  - `tests/policy.rs` — TLS 1.2/1.3 cipher/curve/ALPN negotiation at a real client for nine offers with each hardware AES-GCM preference, refusal alerts, same-suite resumption and cross-suite full handshakes, `pqc_enabled_from` matrix, and centralized provider invariants.

@@ -9,7 +9,7 @@ use setjoin_authz::{
 };
 use setjoin_calendar::http::carddav::{self, CardDavGalPort};
 use setjoin_calendar::sql as cal_sql;
-use setjoin_pg::{AppPool, WorkerPool};
+use setjoin_pg::{AppPool, StatementFailure, WorkerPool};
 use std::sync::Arc;
 
 struct GatewayCardDavGal(WorkerPool);
@@ -21,27 +21,17 @@ impl CardDavGalPort for GatewayCardDavGal {
         id: Option<i64>,
         text: &'a str,
         limit: Option<i64>,
-    ) -> setjoin_calendar::http::BoxFuture<'a, Vec<Value>> {
+    ) -> setjoin_calendar::http::BoxFuture<'a, Result<Vec<Value>, StatementFailure>> {
         Box::pin(async move {
             let uid = user.user().get();
             let pattern = format!("%{text}%");
-            let contract = if setjoin_contracts::mutants::on("gal-manager-disclosed") {
-                &cal_sql::CARDDAV_GAL_USERS_MUTANT
-            } else {
-                &cal_sql::CARDDAV_GAL_USERS
-            };
-            let Ok(mut tx) = self.0.begin_repeatable_read_only().await else {
-                return Vec::new();
-            };
-            let res = tx
+            let contract = &cal_sql::CARDDAV_GAL_USERS;
+            let mut tx = self.0.begin_repeatable_read_only().await?;
+            let rows = tx
                 .query_contract(contract, &[&uid, &id, &text, &pattern, &limit])
                 .await;
-            let _ = tx.rollback().await;
-            res.unwrap_or_default()
-                .iter()
-                .filter_map(|r| r.try_get::<_, String>(0).ok())
-                .filter_map(|raw| serde_json::from_str(&raw).ok())
-                .collect()
+            tx.rollback().await?;
+            setjoin_calendar::carddav::decode_gal_users(&rows?)
         })
     }
 }

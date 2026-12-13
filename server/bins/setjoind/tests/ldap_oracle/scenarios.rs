@@ -1,4 +1,4 @@
-//! Scenario table for the #380 LDAP oracle: one entry per recorded case.
+//! Loopback LDAP entries and public route inputs.
 use setjoin_conformance::ldap_fake::Entry;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,12 +31,8 @@ pub struct Scenario {
     pub activate_source: bool,
     pub fail_search: bool,
     pub expect: u16,
-    /// Worker-mode replay: run the Rust worker loop once instead of the request.
-    pub worker_tick: bool,
-    /// Send the request once before the observed one (mutator repeat floor).
+    /// Send and check both requests, including effects committed by each.
     pub repeat: bool,
-    /// Extra `system_config` rows seeded verbatim (key, JSON text, encrypted).
-    pub extra: &'static [(&'static str, &'static str, bool)],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,13 +77,11 @@ pub fn base() -> Scenario {
         activate_source: false,
         fail_search: false,
         expect: 200,
-        worker_tick: false,
         repeat: false,
-        extra: &[],
     }
 }
 
-/// (route, case) -> scenario; the golden is `ldap-<route>-<case>.json`.
+/// Pair each LDAP route and case label with synthetic inputs.
 pub fn scenario(route: &str, case: &str) -> Scenario {
     let b = base();
     match (route, case) {
@@ -137,6 +131,21 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             tls: "false",
             ..b
         },
+        ("preview", "negative") => Scenario {
+            path: "/admin/ldap/preview?limit=-3",
+            expect: 400,
+            ..b
+        },
+        ("preview", "zero") => Scenario {
+            path: "/admin/ldap/preview?limit=0",
+            expect: 400,
+            ..b
+        },
+        ("preview", "overflow") => Scenario {
+            path: "/admin/ldap/preview?limit=9223372036854775808",
+            expect: 400,
+            ..b
+        },
         ("preview", "success") => Scenario {
             path: "/admin/ldap/preview",
             seed: Seed::Preview,
@@ -154,6 +163,7 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             ..b
         },
         ("preview", "invalid") => Scenario {
+            expect: 400,
             path: "/admin/ldap/preview?limit=abc",
             ..b
         },
@@ -270,6 +280,15 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             dir: Dir::Page,
             ..b
         },
+        ("sync", "cursor") => Scenario {
+            method: "POST",
+            path: "/admin/ldap/sync",
+            dir: Dir::Normalized,
+            subject: "entryUUID",
+            activate_source: true,
+            expect: 500,
+            ..b
+        },
         ("sync", "normalized") => Scenario {
             method: "POST",
             path: "/admin/ldap/sync",
@@ -305,7 +324,12 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             expect: 403,
             ..b
         },
+        ("health", "unconfigured") => Scenario {
+            configured: false,
+            ..b
+        },
         ("health", "invalid") => Scenario {
+            expect: 400,
             path: "/admin/ldap/health?x=%zz",
             configured: false,
             ..b
@@ -365,14 +389,14 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             path: "/admin/ldap/config",
             body: r#"{"ldap_sync_user_filter":"(a=\\zz)","ldap_sync_enabled":"false"}"#,
             enabled: "false",
-            expect: 500,
+            expect: 400,
             ..b
         },
         ("config", "put-bad-bool") => Scenario {
             method: "PUT",
             path: "/admin/ldap/config",
             body: r#"{"ldap_sync_enabled":"maybe"}"#,
-            expect: 500,
+            expect: 400,
             ..b
         },
         ("config", "put-preserve") => Scenario {
@@ -395,7 +419,7 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             method: "PUT",
             path: "/admin/ldap/config",
             body: "null",
-            expect: 204,
+            expect: 400,
             enabled: "false",
             ..b
         },
@@ -404,10 +428,10 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             path: "/admin/ldap/config",
             body: r#"{"ldap_sync_interval_min":"30","ldap_sync_enabled":"false"} trailing"#,
             enabled: "false",
-            expect: 204,
+            expect: 400,
             ..b
         },
-        _ => panic!("unknown LDAP oracle scenario {route}/{case}"),
+        _ => panic!("unknown LDAP scenario {route}/{case}"),
     }
 }
 
@@ -632,52 +656,3 @@ pub fn entries(kind: Dir, dom: &str) -> Vec<Entry> {
         )],
     }
 }
-
-pub const CASES: &[(&str, &str)] = &[
-    ("test", "success"),
-    ("test", "foreign"),
-    ("test", "invalid"),
-    ("test", "bad-password"),
-    ("test", "unreachable"),
-    ("test", "search-failure"),
-    ("test", "starttls"),
-    ("preview", "success"),
-    ("preview", "limit"),
-    ("preview", "foreign"),
-    ("preview", "invalid"),
-    ("preview", "empty"),
-    ("preview", "bad-password"),
-    ("preview", "unconfigured"),
-    ("sync", "success"),
-    ("sync", "foreign"),
-    ("sync", "invalid"),
-    ("sync", "unconfigured"),
-    ("sync", "search-failure"),
-    ("sync", "bad-password"),
-    ("sync", "no-dept"),
-    ("sync", "incremental"),
-    ("sync", "sweep-due"),
-    ("sync", "sweep-fresh"),
-    ("sync", "filtered"),
-    ("sync", "paged"),
-    ("sync", "normalized"),
-    ("sync", "normalized-duplicate"),
-    ("sync", "normalized-blocked"),
-    ("sync", "repeat"),
-    ("health", "success"),
-    ("health", "foreign"),
-    ("health", "invalid"),
-    ("health", "error"),
-    ("config", "put-success"),
-    ("config", "put-foreign"),
-    ("config", "put-invalid"),
-    ("config", "put-bad-json"),
-    ("config", "put-foreign-key"),
-    ("config", "put-bad-filter"),
-    ("config", "put-bad-bool"),
-    ("config", "put-preserve"),
-    ("config", "put-absent-secret"),
-    ("config", "put-repeat"),
-    ("config", "put-null"),
-    ("config", "put-trailing"),
-];

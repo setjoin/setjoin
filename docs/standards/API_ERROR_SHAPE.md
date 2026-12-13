@@ -1,63 +1,43 @@
-# API error shape: RFC 7807 Problem Details
+# HTTP errors and RFC 9457 Problem Details
 
-Every app-JSON-API error response (webmail SPA, admin console, mobile/desktop
-clients — anything served under `/api` or a pinned JSON prefix, see
-`scripts/api-pinned-prefixes.txt`) uses the same wire shape: RFC 7807
-(`application/problem+json`).
+Application JSON errors use `application/problem+json`. The
+[Edge schema](../../contracts/edge/openapi/edge.v1.yaml) defines `ProblemDetails`.
+[HTTP wire](../../server/crates/http-wire/DOX.md#errors-and-json-output)
+owns the shared [builder](../../server/crates/http-wire/src/problem.rs)
+and [response helpers](../../server/crates/http-wire/src/response.rs).
 
-## The rule
+## Building a response
 
-- **Write errors with `httputil.WriteProblem(w, r, problem)`** (has `r` — sets
-  `Instance` to the request path and resolves `Content-Language`) or
-  **`httputil.WriteProblemStatus(w, code, detail)`** (no `r` — for middleware
-  and deep call sites that don't hold the request). Both live in
-  `shared/httputil/problem.go`.
-- **`httputil.WriteError(w, code, msg)` is a deprecated alias.** It forwards
-  to `WriteProblemStatus` under the hood, so it already emits
-  `application/problem+json` — but it produces only a minimal Problem (no
-  typed `type` URI, no `Instance`). Prefer `WriteProblem`/`WriteProblemStatus`
-  directly in new code; don't add new `WriteError` call sites.
-- **`http.Error(w, msg, code)` (the stdlib plain-text emitter) is banned**
-  outside a narrow allowlist. It writes `text/plain` with no machine-readable
-  `type`/`detail`/`instance` — every client-side error handler that expects a
-  `Problem` breaks silently against it. Enforced by
-  `scripts/check-http-error-shape.sh` (see below) — that guard is the source
-  of truth for exactly which files are exempt; do not hand-audit for new
-  `http.Error(` sites, run the guard.
+- Use `response::status_problem` for a status-only error. It sets `type` to
+  `about:blank`, uses the canonical HTTP title, includes the public `detail`
+  and an empty `instance`, and takes the response status from the same problem.
+- Use `instance_problem` to include a request path. Use `render_problem` with
+  `problem::Problem` for an explicit type URI, localized title or extension.
+  Preserve the applicable language, challenge, retry, method and request ID
+  headers. HEAD suppresses the body.
+- Map known reducer errors to public text and typed fields. Keep `code`,
+  `remediation`, `remediation_tou_id`, `holderId` and `retryable` when set,
+  including `retryable: false`. Keep database messages, hints and private
+  input out of responses. Preserve the operation ID on an uncertain commit.
+- A route can extend the shared object with documented fields, such as
+  `invalid-params` or the [policy promotion preview](../../server/crates/domains/conditional-access/DOX.md#policy-operations-313-760).
+  Extensions cannot override standard fields.
 
-## The published contract
+## Protocol responses
 
-The wire shape is documented once, formally, at
-`contracts/edge/openapi/edge.v1.yaml` (RFC 9457 `ProblemDetails`) and in the legacy full surface at `server/crates/domains/static/assets/openapi.full.yaml` → `#/components/schemas/Problem`. That schema
-is what clients (and this doc) should treat as canonical; this file explains
-the legacy plumbing that produced it.
+JMAP request errors carry a registered `urn:ietf:params:jmap:error:*` type,
+status and optional detail. JMAP method errors stay inside the response.
+OAuth and OIDC, SCIM, DAV, login challenges, MCP JSON-RPC and non-HTTP
+protocols retain their own wire contracts. A malformed query on the
+matched [Agent OAuth preview](../../server/crates/admin-adapters/DOX.md#agent-requests)
+uses the OAuth error response for GET and the corresponding status and
+headers for HEAD. Health probes, redirects and explicitly empty responses
+keep their endpoint framing.
 
-## Carve-outs (legitimate non-`Problem` responses)
+## Verification
 
-Not everything the gateway serves is app JSON API. These are intentionally
-**not** converted to `Problem`:
-
-| Surface | Shape | Why |
-|---|---|---|
-| `writeThreatResponse` (`shared/threat/interceptor.go`) / login-threat responses | custom JSON (`{"error","captcha_prompt","captcha_token","retry_after"}` + `X-Threat-*` headers) | The threat interceptor's response carries CAPTCHA/tarpit-specific fields and headers a generic `Problem` doesn't model; it predates and sits outside the app-JSON-API surface this standard governs. |
-| OAuth2 / OIDC endpoints (JWKS, discovery documents, token/authorize responses) | RFC 7517 / RFC 8414 / RFC 6749 shapes | These are interoperability contracts with external specs, not this app's API — they must match the RFC, not `Problem`. |
-| WebDAV / CalDAV / CardDAV (`internal/webdav`, `internal/caldav`, `internal/carddav`) | RFC 4918/4791/6352 XML + HTTP status | Protocol responses to DAV clients (not the SPA); XML, not JSON. |
-| IMAP / SMTP / LDAP | protocol-native error responses | Not HTTP at all. |
-| Health / readiness / redirect handlers | plain text or empty body, or a `3xx` redirect | Infra probes (HAProxy, Kubernetes) and click-through redirect handlers (e.g. link-protect) don't parse JSON; a `Problem` body would be dead weight or, for a redirect, moot. |
-
-Every carve-out that calls `http.Error(` directly is listed with its reason
-in `scripts/http-error-allowlist.txt`, which the guard reads. If you're
-adding a new non-JSON surface, add it there (narrowly — a file, or a
-directory for a whole protocol package) rather than disabling the guard.
-
-## The guard
-
-`scripts/check-http-error-shape.sh` scans `authserver/`, `mailserver/`, and
-`shared/` for `http.Error(` call sites (excluding `_test.go`), fails the
-build if any are found outside `scripts/http-error-allowlist.txt`, and names
-`file:line` for each. It runs as part of the structural-guard manifest
-(`scripts/run-guards.sh`, invoked by `scripts/test.sh` and CI) — dropping the
-file into `scripts/` was enough to wire it in, no orchestrator edit needed.
-Self-test: `scripts/check-http-error-shape.sh --self-test` (proves the guard
-fires on a planted non-allowlisted site and stays silent on an allowlisted
-one).
+Use the [problem checks](../../server/bins/setjoind/tests/problem_bytes.rs)
+and [Edge conformance tests](../../server/bins/setjoind/tests/edge_contract_conformance.rs)
+in `setjoind` target `suite_misc`, plus the affected live listener tests.
+Assert the status, headers and complete decoded fields. JSON member order
+and HTML escaping are outside the contract. Ordinary JSON uses UTF-8.

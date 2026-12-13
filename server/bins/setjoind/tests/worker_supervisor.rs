@@ -1995,6 +1995,7 @@ async fn gateway_ignores_schedule_leases_off_and_uses_schedule_runner(
     let mut child = Command::new(env!("CARGO_BIN_EXE_setjoind"))
         .arg("--subsystems=workers")
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("GATEWAY_LISTEN", "127.0.0.1:0")
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())

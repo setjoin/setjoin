@@ -23,13 +23,13 @@ impl<'de> serde::Deserialize<'de> for RawScope {
             fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<RawScope, M::Error> {
                 let mut scope = RawScope::default();
                 while let Some(key) = m.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
-                        "scopekind" | "kind" => {
+                    match key.as_str() {
+                        "scopeKind" | "kind" => {
                             if let Some(v) = m.next_value::<Option<String>>()? {
                                 scope.scope_kind = v;
                             }
                         }
-                        "scopeid" | "id" => {
+                        "scopeId" | "id" => {
                             if let Some(v) = m.next_value::<Option<String>>()? {
                                 scope.scope_id = v;
                             }
@@ -49,9 +49,9 @@ impl<'de> serde::Deserialize<'de> for RawScope {
 #[derive(Default)]
 pub struct Envelope {
     pub kind: String,
-    pub id: String,
+    pub id: Option<String>,
     pub using: Vec<String>,
-    pub calls: Vec<Call>,
+    pub calls: Option<Vec<Call>>,
     pub scopes: Option<Vec<RawScope>>,
 }
 #[derive(Clone)]
@@ -63,12 +63,8 @@ pub struct Call {
 
 impl<'de> serde::Deserialize<'de> for Call {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (name, args, id) = <(Option<String>, Box<RawValue>, Option<String>)>::deserialize(d)?;
-        Ok(Self {
-            name: name.unwrap_or_default(),
-            args,
-            id: id.unwrap_or_default(),
-        })
+        let (name, args, id) = <(String, Box<RawValue>, String)>::deserialize(d)?;
+        Ok(Self { name, args, id })
     }
 }
 
@@ -80,48 +76,32 @@ impl<'de> serde::Deserialize<'de> for Envelope {
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("WebSocket envelope")
             }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Envelope, E> {
-                Ok(Envelope::default())
-            }
             fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Envelope, M::Error> {
                 let mut env = Envelope::default();
                 while let Some(key) = m.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
-                        "@type" => {
-                            if let Some(v) = m.next_value::<Option<String>>()? {
-                                env.kind = v
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = m.next_value::<Option<String>>()? {
-                                env.id = v
-                            }
-                        }
+                    match key.as_str() {
+                        "@type" => env.kind = m.next_value()?,
+                        "id" => env.id = Some(m.next_value()?),
                         "using" => {
-                            env.using = m
-                                .next_value::<Option<Vec<Option<String>>>>()?
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(Option::unwrap_or_default)
-                                .collect()
+                            env.using = m.next_value::<Option<Vec<String>>>()?.unwrap_or_default();
                         }
-                        "methodcalls" => {
-                            env.calls = m.next_value::<Option<Vec<Call>>>()?.unwrap_or_default()
+                        "methodCalls" => {
+                            env.calls = m.next_value()?;
                         }
-                        "datatypes" => {
+                        "dataTypes" => {
                             m.next_value::<Option<Vec<Option<String>>>>()?;
                         }
-                        "methodresponses" => {
+                        "methodResponses" => {
                             m.next_value::<Option<Vec<Call>>>()?;
                         }
-                        "sessionstate" | "requestid" | "type" | "detail" | "pushstate" => {
+                        "sessionState" | "requestId" | "type" | "detail" | "pushState" => {
                             m.next_value::<Option<String>>()?;
                         }
                         "status" => {
                             m.next_value::<Option<i64>>()?;
                         }
-                        "createdids" => {
-                            m.next_value::<Option<BTreeMap<String, Option<String>>>>()?;
+                        "createdIds" => {
+                            m.next_value::<BTreeMap<String, String>>()?;
                         }
                         "changed" => {
                             m.next_value::<Option<BTreeMap<String,Option<BTreeMap<String,Option<String>>>>>>()?;
@@ -134,15 +114,29 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                         }
                     }
                 }
+                if env.kind.is_empty() {
+                    return Err(serde::de::Error::missing_field("@type"));
+                }
                 Ok(env)
             }
         }
-        d.deserialize_any(Fields)
+        d.deserialize_map(Fields)
     }
 }
 
-pub fn decode(data: &[u8]) -> Option<Envelope> {
-    serde_json::from_slice(&crate::guests_input::go_json_bytes(data)).ok()
+pub fn decode(data: &[u8]) -> Result<Envelope, String> {
+    super::decode_request(data).map_err(|error| {
+        // A malformed method tuple may come before the id. Read only the
+        // correlation field on error, never a partial batch (RFC 8887 §4.3.4).
+        #[derive(serde::Deserialize)]
+        struct Correlation {
+            id: String,
+        }
+        let id = serde_json::from_slice::<setjoin_http_wire::input::Object<Correlation>>(data)
+            .ok()
+            .map(|object| object.0.id);
+        error.websocket(id.as_deref())
+    })
 }
 
 pub const CORE: &str = "urn:ietf:params:jmap:core";
@@ -153,40 +147,30 @@ pub async fn execute(
     identity: &setjoin_authz::push::PushIdentity,
     env: &Envelope,
 ) -> String {
-    if env.using.is_empty() {
-        return request_error(&env.id, "notRequest", "'using' array must not be empty");
-    }
-    if env.calls.len() > 32 {
-        return request_error(
-            &env.id,
-            "requestTooLarge",
-            &format!(
-                "maxCallsInRequest of 32 exceeded ({} calls)",
-                env.calls.len()
-            ),
-        );
-    }
+    let id = env.id.as_deref();
+    let batch = match super::Batch::validate(&env.using, env.calls.as_deref()) {
+        Ok(batch) => batch,
+        Err(error) => return error.websocket(id),
+    };
     let Some(authorized) = commands.admission.command_authorization(identity).await else {
-        return request_error_status(&env.id, "serverFail", 500, "internal error");
+        return request_error_status(id, "serverFail", 500, "internal error");
     };
     let session = authorized.session_state().encode();
     let (_, outcome) = commands
-        .execute_batch_verified(&authorized, "", &env.using, &env.calls, false)
+        .execute_batch_verified(&authorized, "", batch, false)
         .await;
     match outcome {
-        super::BatchOutcome::Problem {
-            status,
-            kind,
-            detail,
-        } => request_error_status(&env.id, kind, status, &detail),
-        super::BatchOutcome::Response(responses) => response(&session, &responses, &env.id),
+        super::BatchOutcome::ServerFail => {
+            request_error_status(id, "serverFail", 500, "internal error")
+        }
+        super::BatchOutcome::Response(responses) => response(&session, &responses, id),
     }
 }
 
-pub fn response(session: &str, calls: &[Call], id: &str) -> String {
+pub fn response(session: &str, calls: &[Call], id: Option<&str>) -> String {
     let mut out = format!(
         "{{\"@type\":\"Response\",\"sessionState\":{}",
-        crate::problem::go_string(session)
+        setjoin_http_wire::json_string(session)
     );
     if !calls.is_empty() {
         out.push_str(",\"methodResponses\":[");
@@ -196,9 +180,9 @@ pub fn response(session: &str, calls: &[Call], id: &str) -> String {
             }
             out.push_str(&format!(
                 "[{},{},{}]",
-                crate::problem::go_string(&call.name),
+                setjoin_http_wire::json_string(&call.name),
                 call.args.get(),
-                crate::problem::go_string(&call.id)
+                setjoin_http_wire::json_string(&call.id)
             ));
         }
         out.push(']');
@@ -207,25 +191,31 @@ pub fn response(session: &str, calls: &[Call], id: &str) -> String {
     if !created_ids.is_empty() {
         out.push_str(",\"createdIds\":");
         out.push_str(
-            &super::reply::go_compact(&serde_json::to_string(&created_ids).expect("created IDs"))
+            &super::reply::compact_json(&serde_json::to_string(&created_ids).expect("created IDs"))
                 .expect("created IDs JSON"),
         );
     }
-    if !id.is_empty() {
-        out.push_str(&format!(",\"requestId\":{}", crate::problem::go_string(id)))
+    if let Some(id) = id {
+        out.push_str(&format!(
+            ",\"requestId\":{}",
+            setjoin_http_wire::json_string(id)
+        ))
     }
     out.push('}');
     out
 }
 
-pub fn request_error(id: &str, kind: &str, detail: &str) -> String {
+pub fn request_error(id: Option<&str>, kind: &str, detail: &str) -> String {
     request_error_status(id, kind, 400, detail)
 }
 
-pub fn request_error_status(id: &str, kind: &str, status: u16, detail: &str) -> String {
+pub fn request_error_status(id: Option<&str>, kind: &str, status: u16, detail: &str) -> String {
     let mut out = "{\"@type\":\"RequestError\"".to_owned();
-    if !id.is_empty() {
-        out.push_str(&format!(",\"requestId\":{}", crate::problem::go_string(id)))
+    if let Some(id) = id {
+        out.push_str(&format!(
+            ",\"requestId\":{}",
+            setjoin_http_wire::json_string(id)
+        ))
     }
     out.push_str(&format!(
         ",\"type\":\"urn:ietf:params:jmap:error:{kind}\",\"status\":{status}"
@@ -233,7 +223,7 @@ pub fn request_error_status(id: &str, kind: &str, status: u16, detail: &str) -> 
     if !detail.is_empty() {
         out.push_str(&format!(
             ",\"detail\":{}",
-            crate::problem::go_string(detail)
+            setjoin_http_wire::json_string(detail)
         ))
     }
     out.push('}');
@@ -245,7 +235,7 @@ pub fn method_error(kind: &str, detail: &str) -> String {
     if !detail.is_empty() {
         out.push_str(&format!(
             ",\"detail\":{}",
-            crate::problem::go_string(detail)
+            setjoin_http_wire::json_string(detail)
         ))
     }
     out.push('}');
@@ -272,8 +262,8 @@ impl<'de> serde::Deserialize<'de> for ResultReference {
             fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
                 let mut reference = ResultReference::default();
                 while let Some(key) = m.next_key::<String>()? {
-                    let target = match crate::guests_input::fold(&key).as_str() {
-                        "resultof" => &mut reference.result_of,
+                    let target = match key.as_str() {
+                        "resultOf" => &mut reference.result_of,
                         "name" => &mut reference.name,
                         "path" => &mut reference.path,
                         _ => {
@@ -292,7 +282,7 @@ impl<'de> serde::Deserialize<'de> for ResultReference {
     }
 }
 pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static str, String)> {
-    // Go rewrites map[string]RawMessage: only referenced values are decoded.
+    // Decode only the referenced values.
     // Preserve every ordinary nested object's order and numeric spelling.
     let Ok(mut args) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(raw) else {
         return Ok(raw.into());
@@ -312,7 +302,7 @@ pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static 
                 "invalidArguments",
                 format!(
                     "argument {} given in both plain and referenced (#{name}) form",
-                    crate::problem::go_string(name)
+                    setjoin_http_wire::json_string(name)
                 ),
             ));
         }
@@ -330,18 +320,19 @@ pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static 
         let Some(call) = prior.iter().find(|c| c.id == reference.result_of) else {
             return Err(error(format!(
                 "no prior response with resultOf {}",
-                crate::problem::go_string(&reference.result_of)
+                setjoin_http_wire::json_string(&reference.result_of)
             )));
         };
         if call.name != reference.name {
             return Err(error(format!(
                 "response name {} does not match referenced name {}",
-                crate::problem::go_string(&call.name),
-                crate::problem::go_string(&reference.name)
+                setjoin_http_wire::json_string(&call.name),
+                setjoin_http_wire::json_string(&reference.name)
             )));
         }
-        let doc: Value = serde_json::from_str(call.args.get()).expect("prior JSON");
-        check_float64(&doc).map_err(|number|error(format!("prior response args are not valid JSON: json: cannot unmarshal number {number} into Go value of type float64")))?;
+        let doc: Value = serde_json::from_str(call.args.get())
+            .map_err(|_| error("referenced response cannot be represented as JSON".to_owned()))?;
+        check_float64(&doc).map_err(|_| error("referenced number is out of range".to_owned()))?;
         let value = pointer(&doc, &reference.path).map_err(error)?;
         args.insert(
             name.to_owned(),
@@ -353,17 +344,17 @@ pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static 
         args.iter()
             .map(|(key, value)| format!(
                 "{}:{}",
-                crate::problem::go_string(key),
-                super::reply::go_compact(value.get()).expect("raw JSON")
+                setjoin_http_wire::json_string(key),
+                super::reply::compact_json(value.get()).expect("raw JSON")
             ))
             .collect::<Vec<_>>()
             .join(",")
     );
     Ok(rewritten)
 }
-fn check_float64(value: &Value) -> Result<(), String> {
+fn check_float64(value: &Value) -> Result<(), ()> {
     match value {
-        Value::Number(n) if n.as_f64().is_none_or(|n| !n.is_finite()) => return Err(n.to_string()),
+        Value::Number(n) if n.as_f64().is_none_or(|n| !n.is_finite()) => return Err(()),
         Value::Array(items) => {
             for item in items {
                 check_float64(item)?
@@ -400,7 +391,7 @@ fn resolved_json(value: &Value) -> String {
                 format!("{n}")
             }
         }
-        Value::String(text) => crate::problem::go_string(text),
+        Value::String(text) => setjoin_http_wire::json_string(text),
         Value::Array(items) => format!(
             "[{}]",
             items
@@ -417,7 +408,7 @@ fn resolved_json(value: &Value) -> String {
                     .iter()
                     .map(|(key, value)| format!(
                         "{}:{}",
-                        crate::problem::go_string(key),
+                        setjoin_http_wire::json_string(key),
                         resolved_json(value)
                     ))
                     .collect::<Vec<_>>()
@@ -435,7 +426,7 @@ fn pointer(doc: &Value, path: &str) -> Result<Value, String> {
     if !path.starts_with('/') {
         return Err(format!(
             "invalid JSON Pointer {}: must be empty or begin with '/'",
-            crate::problem::go_string(path)
+            setjoin_http_wire::json_string(path)
         ));
     }
     tokens(doc, &path[1..].split('/').collect::<Vec<_>>())
@@ -458,7 +449,7 @@ fn tokens(doc: &Value, path: &[&str]) -> Result<Value, String> {
         return Ok(Value::Array(out));
     }
     let key = head.replace("~1", "/").replace("~0", "~");
-    let quoted = crate::problem::go_string(&key);
+    let quoted = setjoin_http_wire::json_string(&key);
     let next = match doc {
         Value::Object(object) => object
             .get(&key)
@@ -488,7 +479,7 @@ pub(super) fn server_fail() -> String {
         .into()
 }
 
-// Frozen Go registerMethods metadata; unknown names retain core.
+/// A capability belongs only to a registered method.
 pub(super) fn metadata(name: &str) -> Option<&'static str> {
     Some(match name {
         "Core/echo" => "urn:ietf:params:jmap:core",
@@ -603,9 +594,6 @@ pub(super) fn metadata(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-pub(super) fn capability(name: &str) -> &'static str {
-    metadata(name).unwrap_or(CORE)
-}
 pub(super) fn registered(name: &str) -> bool {
     metadata(name).is_some()
 }
@@ -626,10 +614,10 @@ mod family_tests {
             args: RawValue::from_string("null".into()).expect("null"),
             id: "c".into(),
         };
-        assert_eq!(capability(&call.name), CORE);
+        assert_eq!(metadata(&call.name), Some(CORE));
         assert!(registered(&call.name));
         assert_eq!(
-            request_error_status("r1", "serverFail", 500, "internal error"),
+            request_error_status(Some("r1"), "serverFail", 500, "internal error"),
             r#"{"@type":"RequestError","requestId":"r1","type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"internal error"}"#
         );
     }

@@ -5,8 +5,9 @@ pub mod common;
 #[allow(dead_code)]
 #[path = "common/fake_imap.rs"]
 pub mod fake_imap;
-#[allow(dead_code)]
-pub mod jmap_family_oracle;
+pub mod jmap_checks; // precheck: cases
+pub mod jmap_effects; // precheck: cases
+pub mod jmap_mail;
 #[allow(dead_code)]
 #[path = "common/meet_peripherals.rs"]
 pub mod meet_peripherals;
@@ -106,14 +107,10 @@ mod http_lifecycle;
 mod identity_source_startup;
 #[path = "imap_activation.rs"]
 mod imap_activation;
-#[path = "route_ownership.rs"]
-mod route_ownership;
 #[path = "jmap_batch_delegate.rs"]
 mod jmap_batch_delegate;
 #[path = "jmap_db.rs"]
 mod jmap_db;
-#[path = "jmap_family_oracle_selftest.rs"]
-mod jmap_family_oracle_selftest;
 #[path = "jmap_push_profiles_recorded.rs"]
 mod jmap_push_profiles_recorded;
 #[path = "ldap_startup.rs"]
@@ -156,6 +153,8 @@ mod recovery_dispatch;
 mod recovery_s3;
 #[path = "recovery_worker.rs"]
 mod recovery_worker;
+#[path = "route_ownership.rs"]
+mod route_ownership;
 #[path = "rtc_unconfigured_recorded.rs"]
 mod rtc_unconfigured_recorded;
 #[path = "runtime_access_failures.rs"]
@@ -238,7 +237,7 @@ mod w2_cov_workers;
 
 #[allow(dead_code)]
 #[path = "common/host_fixture.rs"]
-mod host_fixture;
+mod host_fixture; // precheck: helper
 
 #[path = "acme_deprecation.rs"]
 mod acme_deprecation;
@@ -267,7 +266,7 @@ mod rule_replay;
 #[path = "rule_rescue.rs"]
 mod rule_rescue;
 #[path = "rules_session.rs"]
-mod rules_session;
+mod rules_session; // precheck: helper
 #[path = "schema_refusal.rs"]
 mod schema_refusal;
 #[path = "socket_activation.rs"]

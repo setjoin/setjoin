@@ -1,4 +1,4 @@
-//! F05 slice `mailboxes` frozen-Go oracle, replayed without a Go upstream.
+//! Mailbox administration, folder CRUD, retention and purge through the live listener.
 use crate::common;
 use crate::mailboxes_oracle;
 macro_rules! case {
@@ -19,6 +19,7 @@ macro_rules! fault {
 }
 
 case!(list_success, "list", "success");
+case!(list_rejects_bad_row, "list", "bad-list-row");
 case!(list_q, "list", "q");
 case!(list_global_q, "list", "global-q");
 case!(list_q_escape, "list", "q-escape");
@@ -46,12 +47,14 @@ case!(create_repeat, "create", "repeat");
 case!(create_no_primary, "create", "no-primary");
 case!(create_no_quota, "create", "no-quota");
 case!(create_display_email, "create", "display-email");
+case!(create_quoted_display, "create", "quoted-display");
 case!(create_zero_quota, "create", "zero-quota");
 case!(create_foreign, "create", "foreign");
 case!(create_invalid, "create", "invalid");
 case!(create_bad_json, "create", "bad-json");
 case!(create_typed, "create", "typed");
 case!(create_bad_email, "create", "bad-email");
+case!(create_leading_comment, "create", "leading-comment");
 case!(create_dots, "create", "dots");
 case!(create_leading_dot, "create", "leading-dot");
 case!(create_no_dot_domain, "create", "no-dot-domain");
@@ -75,6 +78,7 @@ case!(update_bad_json, "update", "bad-json");
 case!(update_typed, "update", "typed");
 case!(update_missing, "update", "missing");
 case!(update_partial, "update", "partial");
+case!(update_rename_held, "update", "rename-held");
 case!(update_empty, "update", "empty");
 case!(update_huge_purge, "update", "huge-purge");
 case!(update_huge_purge_missing, "update", "huge-purge-missing");
@@ -313,39 +317,6 @@ case!(cancel_key_mismatch, "cancel", "key-mismatch");
 case!(cancel_repeat, "cancel", "repeat");
 case!(cancel_denied, "cancel", "denied");
 case!(cancel_wrong_perm, "cancel", "wrong-perm");
-case!(list_status_mutant, "list", "success-status-mutant");
-case!(get_status_mutant, "get", "success-status-mutant");
-case!(create_status_mutant, "create", "success-status-mutant");
-case!(update_status_mutant, "update", "success-status-mutant");
-case!(delete_status_mutant, "delete", "success-status-mutant");
-case!(folders_status_mutant, "folders", "success-status-mutant");
-case!(
-    folder_create_status_mutant,
-    "folder-create",
-    "success-status-mutant"
-);
-case!(
-    folder_update_status_mutant,
-    "folder-update",
-    "success-status-mutant"
-);
-case!(
-    folder_delete_status_mutant,
-    "folder-delete",
-    "success-status-mutant"
-);
-case!(preview_status_mutant, "preview", "success-status-mutant");
-case!(retained_status_mutant, "retained", "success-status-mutant");
-case!(parity_status_mutant, "parity", "success-status-mutant");
-case!(
-    transition_status_mutant,
-    "transition",
-    "success-status-mutant"
-);
-case!(purge_status_mutant, "purge", "success-status-mutant");
-case!(approval_status_mutant, "approval", "success-status-mutant");
-case!(execute_status_mutant, "execute", "success-status-mutant");
-case!(cancel_status_mutant, "cancel", "success-status-mutant");
 fault!(
     list_no_tenant_filter_fault,
     "list",
@@ -365,3 +336,34 @@ fault!(
     "no-notify"
 );
 fault!(update_double_bump_fault, "update", "success", "double-bump");
+
+#[tokio::test]
+async fn read_fixture_restores_schema_when_request_panics() -> Result<(), crate::common::BoxError> {
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("read-fixture") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let result = AssertUnwindSafe(crate::common::with_read_fixture(
+        &owner,
+        Some((
+            "CREATE TEMP TABLE scoped_read_fixture (v integer)",
+            "DROP TABLE pg_temp.scoped_read_fixture",
+        )),
+        async { panic!("request stopped") },
+    ))
+    .catch_unwind()
+    .await;
+    let failure = result.expect_err("request panic must propagate");
+    assert_eq!(failure.downcast_ref::<&str>(), Some(&"request stopped"));
+    let gone: bool = owner
+        .query_one(
+            "SELECT to_regclass('pg_temp.scoped_read_fixture') IS NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(gone, "the request left the temporary schema altered");
+    Ok(())
+}

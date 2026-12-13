@@ -7,7 +7,7 @@ use setjoin_calendar::contacts::ContactRow;
 use setjoin_calendar::http::caldav::ical;
 use setjoin_calendar::http::calendar::{action as calendar_action, normalize_webcal};
 use setjoin_calendar::http::contacts::matches as contacts_matches;
-use setjoin_calendar::http::contacts_csv::{detect_mapping, text as csv_text, Reader as CsvReader};
+use setjoin_calendar::http::contacts_csv::{detect_mapping, record_text, Reader as CsvReader};
 use setjoin_calendar::http::contacts_vcard::{parse as parse_vcard, render as render_vcard};
 use setjoin_calendar::worker::subscription_sync::{SubscriptionSyncRunner, SubscriptionSyncStore};
 use std::sync::Arc;
@@ -312,7 +312,8 @@ fn http_calendar_contacts_vcard_csv_and_ical_seams_work() {
         .read_all()
         .expect("csv rows");
     assert_eq!(records.len(), 2);
-    let headers: Vec<String> = records[0].iter().map(|f| csv_text(f)).collect();
+    let headers = record_text(&records[0]).expect("UTF-8 column names");
+    assert!(record_text(&vec![b"Name".to_vec(), vec![0xc0, 0x80]]).is_err());
     let mapping = detect_mapping(&headers);
     assert_eq!(mapping.email, 0);
     assert_eq!(mapping.first_name, 1);

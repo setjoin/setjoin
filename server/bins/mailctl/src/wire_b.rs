@@ -1,4 +1,4 @@
-//! Wire shapes translated from frozen Go; field order, nil slices and omissions are observable.
+//! Typed CLI responses. Retain field order, nullable arrays and optional field omission.
 
 #[derive(Default)]
 pub struct Raw(Option<Box<serde_json::value::RawValue>>);
@@ -1464,8 +1464,7 @@ fn zero<T: Default + PartialEq>(v: &T) -> bool {
 pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
     match name {
         "approvalPolicy" => {
-            let v: Option<ApprovalPolicy> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<ApprovalPolicy> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1473,29 +1472,26 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "[]approvalPolicy" => {
             let v: Option<Vec<ApprovalPolicy>> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
             ))
         }
         "roleRow" => {
-            let v: Option<RoleRow> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<RoleRow> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
             ))
         }
         "[]roleRow" => {
-            let v: Option<Vec<RoleRow>> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<Vec<RoleRow>> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
             ))
         }
         "roleMemberRow" => {
-            let v: Option<RoleMemberRow> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<RoleMemberRow> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1503,14 +1499,13 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "[]roleMemberRow" => {
             let v: Option<Vec<RoleMemberRow>> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
             ))
         }
         "roleExport" => {
-            let v: Option<RoleExport> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<RoleExport> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1518,7 +1513,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "officeDoctorReport" => {
             let v: Option<OfficeDoctorReport> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1526,7 +1521,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "officeDiagnosticsReport" => {
             let v: Option<OfficeDiagnosticsReport> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1534,7 +1529,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityInventoryResponse" => {
             let v: Option<IdentityInventoryResponse> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1542,7 +1537,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identitySourceList" => {
             let v: Option<IdentitySourceList> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1550,7 +1545,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identitySourceDetail" => {
             let v: Option<IdentitySourceDetail> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1558,7 +1553,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identitySourcePlanResult" => {
             let v: Option<IdentitySourcePlanResult> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1566,7 +1561,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identitySourceMutationResult" => {
             let v: Option<IdentitySourceMutationResult> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1574,7 +1569,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityPeopleList" => {
             let v: Option<IdentityPeopleList> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1582,7 +1577,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityPersonDetail" => {
             let v: Option<IdentityPersonDetail> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1590,7 +1585,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityConflictList" => {
             let v: Option<IdentityConflictList> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1598,7 +1593,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityConflictDetail" => {
             let v: Option<IdentityConflictDetail> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1606,7 +1601,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityConflictDecisionResult" => {
             let v: Option<IdentityConflictDecisionResult> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1614,7 +1609,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityTransitionList" => {
             let v: Option<IdentityTransitionList> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1622,7 +1617,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityEventList" => {
             let v: Option<IdentityEventList> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1630,7 +1625,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityTransitionPreview" => {
             let v: Option<IdentityTransitionPreview> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1638,7 +1633,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityTransitionDetail" => {
             let v: Option<IdentityTransitionDetail> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1646,7 +1641,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityTransitionChallenge" => {
             let v: Option<IdentityTransitionChallenge> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1654,7 +1649,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityTransitionElevation" => {
             let v: Option<IdentityTransitionElevation> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1662,7 +1657,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityUpgradeStatus" => {
             let v: Option<IdentityUpgradeStatus> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1670,7 +1665,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityUpgradeCanaryResult" => {
             let v: Option<IdentityUpgradeCanaryResult> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1678,15 +1673,14 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityUpgradeRollbackResult" => {
             let v: Option<IdentityUpgradeRollbackResult> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
             ))
         }
         "identityDoctor" => {
-            let v: Option<IdentityDoctor> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<IdentityDoctor> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1694,15 +1688,14 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityInventoryExport" => {
             let v: Option<IdentityInventoryExport> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
             ))
         }
         "identityJob" => {
-            let v: Option<IdentityJob> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+            let v: Option<IdentityJob> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1710,7 +1703,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityJobResults" => {
             let v: Option<IdentityJobResults> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1718,7 +1711,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityUpgradePreflight" => {
             let v: Option<IdentityUpgradePreflight> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1726,7 +1719,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityUpgradeShadow" => {
             let v: Option<IdentityUpgradeShadow> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1734,7 +1727,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityUpgradeRetirementCheck" => {
             let v: Option<IdentityUpgradeRetirementCheck> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),
@@ -1742,7 +1735,7 @@ pub fn json(name: &str, raw: &str) -> Result<String, crate::client::Failure> {
         }
         "identityTransitionReport" => {
             let v: Option<IdentityTransitionReport> =
-                serde_json::from_str(raw).map_err(|e| crate::client::json_error(raw, &e, false))?;
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let v = v.unwrap_or_default();
             Ok(crate::part_b::ordered_pretty(
                 &serde_json::to_string(&v).unwrap(),

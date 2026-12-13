@@ -1,19 +1,11 @@
-//! F01 slice `user-lifecycle` frozen-Go oracle, replayed without a Go upstream.
+//! HTTP account lifecycle, imports and administration side effects.
 use crate::admin_users_lifecycle_oracle;
 use crate::common;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            admin_users_lifecycle_oracle::run($action, $kind, None).await
-        }
-    };
-}
-macro_rules! fault {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            admin_users_lifecycle_oracle::run($action, $kind, Some($fault)).await
+            admin_users_lifecycle_oracle::run($action, $kind).await
         }
     };
 }
@@ -40,7 +32,6 @@ case!(create_duplicate, "create", "duplicate");
 case!(create_oversize, "create", "oversize");
 case!(create_denied, "create", "denied");
 case!(create_repeat, "create", "repeat");
-case!(create_status_mutant, "create", "success-status-mutant");
 
 case!(update_success, "update", "success");
 case!(update_disable, "update", "disable");
@@ -59,7 +50,6 @@ case!(update_guest, "update", "guest");
 case!(update_denied, "update", "denied");
 case!(update_outbox, "update", "outbox");
 case!(update_repeat, "update", "repeat");
-case!(update_status_mutant, "update", "success-status-mutant");
 
 case!(delete_success, "delete", "success");
 case!(delete_bad_id, "delete", "bad-id");
@@ -71,7 +61,6 @@ case!(delete_lifecycle, "delete", "lifecycle");
 case!(delete_denied, "delete", "denied");
 case!(delete_outbox, "delete", "outbox");
 case!(delete_repeat, "delete", "repeat");
-case!(delete_status_mutant, "delete", "success-status-mutant");
 
 case!(password_success, "password", "success");
 case!(password_keep, "password", "keep");
@@ -87,7 +76,6 @@ case!(password_foreign, "password", "foreign");
 case!(password_guest, "password", "guest");
 case!(password_denied, "password", "denied");
 case!(password_repeat, "password", "repeat");
-case!(password_status_mutant, "password", "success-status-mutant");
 
 case!(secure_success, "secure", "success");
 case!(secure_bad_id, "secure", "bad-id");
@@ -95,7 +83,6 @@ case!(secure_missing, "secure", "missing");
 case!(secure_foreign, "secure", "foreign");
 case!(secure_denied, "secure", "denied");
 case!(secure_repeat, "secure", "repeat");
-case!(secure_status_mutant, "secure", "success-status-mutant");
 
 case!(sign_ins_success, "sign-ins", "success");
 case!(sign_ins_empty, "sign-ins", "empty");
@@ -103,7 +90,6 @@ case!(sign_ins_bad_id, "sign-ins", "bad-id");
 case!(sign_ins_missing, "sign-ins", "missing");
 case!(sign_ins_foreign, "sign-ins", "foreign");
 case!(sign_ins_denied, "sign-ins", "denied");
-case!(sign_ins_status_mutant, "sign-ins", "success-status-mutant");
 
 case!(
     app_password_revoke_success,
@@ -129,16 +115,13 @@ case!(
     "foreign"
 );
 case!(app_password_revoke_denied, "app-password-revoke", "denied");
-case!(
-    app_password_revoke_status_mutant,
-    "app-password-revoke",
-    "success-status-mutant"
-);
 
 case!(import_success, "import", "success");
 case!(import_headers_only, "import", "headers-only");
 case!(import_malformed, "import", "malformed");
 case!(import_bare_quote, "import", "bare-quote");
+case!(import_invalid_utf8_row, "import", "invalid-utf8-row");
+case!(import_invalid_utf8_header, "import", "invalid-utf8-header");
 case!(import_missing_column, "import", "missing-column");
 case!(import_missing_email, "import", "missing-email");
 case!(import_empty_file, "import", "empty-file");
@@ -154,15 +137,6 @@ case!(import_no_boundary, "import", "no-boundary");
 case!(import_truncated_form, "import", "truncated-form");
 case!(import_denied, "import", "denied");
 case!(import_repeat, "import", "repeat");
-case!(import_status_mutant, "import", "success-status-mutant");
-
-fault!(
-    app_password_revoke_no_audit_fault,
-    "app-password-revoke",
-    "success",
-    "no-audit"
-);
-fault!(secure_no_notify_mutant, "secure", "success", "no-notify");
 
 #[tokio::test]
 async fn wave7c_177_nul_password_csv_canonical_and_app_password_db_error(

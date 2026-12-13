@@ -1,18 +1,14 @@
 //! #333 native Drive token issuance; proof and mint live in shared authz/identity.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use http_body_util::BodyExt;
-use hyper::{Request, Response};
-fn full(raw: String) -> Body {
-    http_body_util::Full::new(bytes::Bytes::from(raw))
-        .map_err(|never| match never {})
-        .boxed()
-}
+use hyper::{Request, Response, StatusCode};
 use setjoin_authz::{
     auth_authority::{AuthAuthority, AuthAuthorityError, DriveTokenRequest},
     policy_gate::PolicyGate,
     push,
     token::KeySource,
 };
+use setjoin_http_wire::response;
+use setjoin_identity::drive_token::Refused;
 use setjoin_pg::AppPool;
 use std::sync::Arc;
 
@@ -78,26 +74,6 @@ impl<K: KeySource + 'static> NativeTokenRoute<K> {
         self
     }
 }
-fn response(status: u16, raw: String, problem: bool) -> Response<Body> {
-    Response::builder()
-        .status(status)
-        .header(
-            "content-type",
-            if problem {
-                "application/problem+json"
-            } else {
-                "application/json"
-            },
-        )
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(full(raw))
-        .unwrap_or_else(|_| {
-            let mut fallback = Response::new(full("internal server error\n".into()));
-            *fallback.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
-            fallback
-        })
-}
 impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
     fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
         true
@@ -118,8 +94,7 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, context: RequestContext) -> BoxFuture<Response<Body>> {
-        let (_exec, keys, issuer, signer, authority, basic, tx_factory, policy_gate) = (
-            self.exec.clone(),
+        let (keys, issuer, signer, authority, basic, tx_factory, policy_gate) = (
             self.keys.clone(),
             self.issuer.clone(),
             self.signer.clone(),
@@ -129,17 +104,20 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
             self.policy_gate.clone(),
         );
         Box::pin(async move {
+            let id = response::request_id(
+                r.headers().get("x-request-id"),
+                response::random_operation().unwrap_or_default(),
+            );
+            let scheme = context.identity.proto;
             // Preserve CSRF-before-auth ordering (#491) ahead of credential parsing & PolicyGate.
             if !matches!(
                 *r.method(),
                 hyper::Method::GET | hyper::Method::HEAD | hyper::Method::OPTIONS
             ) && !setjoin_authz::csrf::allows(r.headers(), context.identity.proto)
             {
-                return response(
-                    403,
-                    crate::problem::middleware(403, "csrf_failed", "CSRF validation failed"),
-                    true,
-                );
+                let problem = crate::problem::Problem::new(403, "CSRF validation failed")
+                    .title("csrf_failed");
+                return response::render_problem(&problem, None, scheme, &id);
             }
             let admission = match basic
                 .admit_drive_native(
@@ -156,29 +134,15 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
                 Err(resp) => return resp,
             };
             let source = admission.to_push_identity();
-            if let Some(signer) = signer {
+            let issued = if let Some(signer) = signer {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64);
-                return match signer.issue(&source, now) {
-                    Ok(raw) => response(200, raw, false),
-                    Err(setjoin_identity::drive_token::Refused::DeviceBound) => response(
-                        403,
-                        crate::problem::Problem::new(
-                            403,
-                            "native tokens are unavailable to device-bound sessions",
-                        )
-                        .body(),
-                        true,
-                    ),
-                    Err(setjoin_identity::drive_token::Refused::Expired) => response(
-                        401,
-                        crate::problem::Problem::new(401, "session expired").body(),
-                        true,
-                    ),
-                };
-            }
-            if let Some(authority) = authority {
+                signer.issue(&source, now).map_err(|e| match e {
+                    Refused::DeviceBound => AuthAuthorityError::DeviceBound,
+                    Refused::Expired => AuthAuthorityError::Expired,
+                })
+            } else if let Some(authority) = authority {
                 let req = DriveTokenRequest {
                     user_id: source.user_id(),
                     email: source.email().to_owned(),
@@ -189,40 +153,26 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
                     expires_at: source.expires_at(),
                     device_bound: source.has_device_binding(),
                 };
-                return match authority.mint_drive_token(req).await {
-                    Ok(minted) => response(200, minted.raw_json, false),
-                    Err(AuthAuthorityError::DeviceBound) => response(
-                        403,
-                        crate::problem::Problem::new(
-                            403,
-                            "native tokens are unavailable to device-bound sessions",
-                        )
-                        .body(),
-                        true,
-                    ),
-                    Err(AuthAuthorityError::Expired) => response(
-                        401,
-                        crate::problem::Problem::new(401, "session expired").body(),
-                        true,
-                    ),
-                    Err(AuthAuthorityError::Unavailable(_)) => response(
-                        503,
-                        crate::problem::Problem::new(503, "service unavailable").body(),
-                        true,
-                    ),
-                    Err(_) => response(
-                        500,
-                        crate::problem::Problem::new(500, "native-token minting is not configured")
-                            .body(),
-                        true,
-                    ),
-                };
+                authority
+                    .mint_drive_token(req)
+                    .await
+                    .map(|minted| minted.raw_json)
+            } else {
+                return context.problem(500, "native-token minting is not configured", &id);
+            };
+            match issued {
+                Ok(body) => response::json_response(body, StatusCode::OK, scheme, &id),
+                Err(AuthAuthorityError::DeviceBound) => context.problem(
+                    403,
+                    "native tokens are unavailable to device-bound sessions",
+                    &id,
+                ),
+                Err(AuthAuthorityError::Expired) => context.problem(401, "session expired", &id),
+                Err(AuthAuthorityError::Unavailable(_)) => {
+                    context.problem(503, "service unavailable", &id)
+                }
+                Err(_) => context.problem(500, "native-token minting is not configured", &id),
             }
-            response(
-                500,
-                crate::problem::Problem::new(500, "native-token minting is not configured").body(),
-                true,
-            )
         })
     }
 }

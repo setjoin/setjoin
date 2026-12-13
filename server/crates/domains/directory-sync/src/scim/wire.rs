@@ -2,7 +2,6 @@
 //! Output keeps struct field order, `omitempty` and HTML escaping; input follows
 //! `json.Decoder.Decode`: case-folded keys, `null` is a no-op, a type mismatch
 //! fails the whole decode.
-use crate::go_escape;
 use serde_json::Value;
 
 pub const SCHEMA_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -13,7 +12,7 @@ pub const SCHEMA_ENTERPRISE: &str = "urn:ietf:params:scim:schemas:extension:ente
 pub const CONTENT_TYPE: &str = "application/scim+json";
 
 pub fn quote(text: &str) -> String {
-    go_escape(&serde_json::to_string(text).expect("string"))
+    serde_json::to_string(text).expect("string")
 }
 
 /// Ordered object builder that applies `omitempty` for strings.
@@ -231,8 +230,6 @@ pub fn error_json(status: u16, detail: &str, scim_type: &str) -> String {
 
 type Decoded<T> = Result<T, ()>;
 
-use setjoin_http_wire::input::fold;
-
 /// `null` leaves the field untouched; any other non-string is a type error.
 fn text_into(target: &mut String, value: &Value) -> Decoded<()> {
     match value {
@@ -286,7 +283,7 @@ fn array<T: Default>(value: &Value, mut one: impl FnMut(&Value) -> Decoded<T>) -
 fn ignore_strings(value: &Value, keys: &[&str]) -> Decoded<()> {
     if let Some(map) = object(value)? {
         for (k, v) in map {
-            if keys.contains(&fold(k).as_str()) {
+            if keys.contains(&k.to_ascii_lowercase().as_str()) {
                 text_into(&mut String::new(), v)?;
             }
         }
@@ -298,7 +295,7 @@ fn email(value: &Value) -> Decoded<Email> {
     let mut e = Email::default();
     if let Some(map) = object(value)? {
         for (k, v) in map {
-            match fold(k).as_str() {
+            match k.to_ascii_lowercase().as_str() {
                 "value" => text_into(&mut e.value, v)?,
                 "display" => text_into(&mut e.display, v)?,
                 "type" => text_into(&mut e.kind, v)?,
@@ -313,7 +310,7 @@ fn phone(value: &Value) -> Decoded<Phone> {
     let mut p = Phone::default();
     if let Some(map) = object(value)? {
         for (k, v) in map {
-            match fold(k).as_str() {
+            match k.to_ascii_lowercase().as_str() {
                 "value" => text_into(&mut p.value, v)?,
                 "type" => text_into(&mut p.kind, v)?,
                 _ => {}
@@ -326,7 +323,7 @@ pub fn member(value: &Value) -> Decoded<Member> {
     let mut m = Member::default();
     if let Some(map) = object(value)? {
         for (k, v) in map {
-            match fold(k).as_str() {
+            match k.to_ascii_lowercase().as_str() {
                 "value" => text_into(&mut m.value, v)?,
                 "display" => text_into(&mut m.display, v)?,
                 "$ref" => text_into(&mut m.reference, v)?,
@@ -377,7 +374,7 @@ pub fn decode_user(value: &Value) -> Decoded<User> {
         return Ok(user);
     };
     for (key, v) in map {
-        let folded = fold(key);
+        let folded = key.to_ascii_lowercase();
         match folded.as_str() {
             "schemas" => strings(v)?,
             "id" => text_into(&mut user.id, v)?,
@@ -398,7 +395,7 @@ pub fn decode_user(value: &Value) -> Decoded<User> {
                 Some(fields) => {
                     let mut name = user.name.take().unwrap_or_default();
                     for (k, x) in fields {
-                        match fold(k).as_str() {
+                        match k.to_ascii_lowercase().as_str() {
                             "formatted" => text_into(&mut name.formatted, x)?,
                             "familyname" => text_into(&mut name.family, x)?,
                             "givenname" => text_into(&mut name.given, x)?,
@@ -421,12 +418,12 @@ pub fn decode_user(value: &Value) -> Decoded<User> {
                     "version",
                 ],
             )?,
-            other if other == fold(SCHEMA_ENTERPRISE) => match object(v)? {
+            other if other == SCHEMA_ENTERPRISE.to_ascii_lowercase() => match object(v)? {
                 None => user.enterprise = None,
                 Some(fields) => {
                     let mut ent = user.enterprise.take().unwrap_or_default();
                     for (k, x) in fields {
-                        match fold(k).as_str() {
+                        match k.to_ascii_lowercase().as_str() {
                             "employeenumber" => text_into(&mut String::new(), x)?,
                             "department" => text_into(&mut ent.department, x)?,
                             "manager" => match object(x)? {
@@ -434,7 +431,7 @@ pub fn decode_user(value: &Value) -> Decoded<User> {
                                 Some(m) => {
                                     let mut value = ent.manager.take().unwrap_or_default();
                                     for (mk, mv) in m {
-                                        match fold(mk).as_str() {
+                                        match mk.to_ascii_lowercase().as_str() {
                                             "value" => text_into(&mut value, mv)?,
                                             "displayname" | "$ref" => {
                                                 text_into(&mut String::new(), mv)?
@@ -463,7 +460,7 @@ pub fn decode_group(value: &Value) -> Decoded<Group> {
         return Ok(group);
     };
     for (key, v) in map {
-        match fold(key).as_str() {
+        match key.to_ascii_lowercase().as_str() {
             "schemas" => strings(v)?,
             "id" => text_into(&mut group.id, v)?,
             "externalid" => text_into(&mut group.external_id, v)?,
@@ -497,7 +494,7 @@ pub fn decode_patch(value: &Value) -> Decoded<Vec<Op>> {
         return Ok(ops);
     };
     for (key, v) in map {
-        match fold(key).as_str() {
+        match key.to_ascii_lowercase().as_str() {
             "schemas" => strings(v)?,
             "operations" => {
                 ops = match v {
@@ -512,7 +509,7 @@ pub fn decode_patch(value: &Value) -> Decoded<Vec<Op>> {
                             };
                             if let Some(fields) = object(item)? {
                                 for (k, x) in fields {
-                                    match fold(k).as_str() {
+                                    match k.to_ascii_lowercase().as_str() {
                                         "op" => text_into(&mut op.op, x)?,
                                         "path" => text_into(&mut op.path, x)?,
                                         "value" => op.value = Some(x.clone()),

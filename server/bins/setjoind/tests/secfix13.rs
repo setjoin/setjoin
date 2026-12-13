@@ -1,8 +1,4 @@
-//! Owner-approved security fixes of 2026-11-05 for the self-service routes (#547 items 5-8):
-//! no inherited private-network allowlist, no plaintext IMAP, capped JSON bodies, and DNS
-//! resolution at webhook registration. Each test states the secure behaviour at the real front
-//! door; the mutants (feature `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT`,
-//! scripts/dev/test-secfix13-mutants.py) restore frozen Go's behaviour and must make them fail.
+//! Self-service route checks for registration, IMAP policy and JSON size limits (#547).
 use crate::common;
 use crate::fake_imap;
 use common::BoxError;
@@ -35,7 +31,7 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
         )
         .await?
         .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)));
-    // A failed run (a restored-bug mutant) skips `finish`: what it left is not the original.
+    // A failed run skips `finish`: what it left is not the original.
     let saved_defaults = match saved_defaults {
         Some((text, _)) if text.contains("secfix13.test") => {
             owner
@@ -169,12 +165,10 @@ impl HostResolver for Table {
 }
 
 fn padded(prefix: &str, to: usize) -> String {
-    // A valid JSON object whose last member is `pad`, `to` bytes long in all.
-    let used = prefix.len() + 9;
-    format!(
-        "{prefix}\"pad\":\"{}\"}}",
-        "a".repeat(to.saturating_sub(used))
-    )
+    // Pad with JSON whitespace so size is the only variable under strict decoding.
+    let fields = prefix.strip_suffix(',').expect("object prefix");
+    let spaces = to.checked_sub(fields.len()+1).expect("size covers object");
+    format!("{fields}{}}}", " ".repeat(spaces))
 }
 
 /// #547 item 8: a webhook URL whose NAME resolves to a non-public address is refused at

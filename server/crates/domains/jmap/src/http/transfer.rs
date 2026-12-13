@@ -4,12 +4,8 @@ use super::{reply, token, JmapCommands};
 use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use http_body_util::BodyExt;
 use hyper::{Request, Response};
-use serde::{
-    de::{self, MapAccess, Visitor},
-    Deserialize, Serialize,
-};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -38,7 +34,7 @@ impl Signer {
     fn sign(&self, claims: &Claims<'_>) -> Option<String> {
         let header = URL_SAFE_NO_PAD
             .encode(br#"{"alg":"HS256","kid":"mailserver-mail-attachment-1","typ":"JWT"}"#);
-        let raw = reply::go_compact(&serde_json::to_string(claims).ok()?)?;
+        let raw = reply::compact_json(&serde_json::to_string(claims).ok()?)?;
         let data = format!("{header}.{}", URL_SAFE_NO_PAD.encode(raw));
         let sig = ring::hmac::sign(&self.key, data.as_bytes());
         Some(format!("{data}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref())))
@@ -109,42 +105,15 @@ struct Reply {
     size: String,
     etag: String,
 }
-#[derive(Default)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Args {
+    #[serde(rename = "accountId")]
     account: String,
+    #[serde(rename = "sha256")]
     hash: String,
 }
-impl<'de> Deserialize<'de> for Args {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Args;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("attachment transfer request")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Args, M::Error> {
-                let mut args = Args::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    // Go's EqualFold has two non-ASCII folds into ASCII.
-                    let folded = key.replace('ſ', "s").replace('K', "k");
-                    let field = if folded.eq_ignore_ascii_case("accountId") {
-                        &mut args.account
-                    } else if folded.eq_ignore_ascii_case("sha256") {
-                        &mut args.hash
-                    } else {
-                        return Err(de::Error::unknown_field(&key, &["accountId", "sha256"]));
-                    };
-                    // JSON null leaves a Go scalar field unchanged; later duplicates win.
-                    if let Some(value) = map.next_value::<Option<String>>()? {
-                        *field = value;
-                    }
-                }
-                Ok(args)
-            }
-        }
-        d.deserialize_map(Fields)
-    }
-}
+
 impl JmapCommands {
     pub(super) async fn mint_transfer(
         &self,
@@ -182,22 +151,7 @@ impl JmapCommands {
         let Some(signer) = &services.attachment_signer else {
             return fail(503, "attachment transfer unavailable");
         };
-        let mut bytes = Vec::new();
-        while let Some(frame) = req.body_mut().frame().await {
-            let Ok(frame) = frame else {
-                return fail(400, "invalid attachment transfer request");
-            };
-            if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) > 4096 {
-                    return fail(400, "invalid attachment transfer request");
-                }
-                bytes.extend_from_slice(&data);
-            }
-        }
-        let Some(args) = serde_json::from_slice::<Option<Args>>(&bytes)
-            .ok()
-            .flatten()
-        else {
+        let Ok(args) = setjoin_http_wire::input::read_json_object::<Args>(req, 4096).await else {
             return fail(400, "invalid attachment transfer request");
         };
         let account = args
@@ -328,7 +282,7 @@ impl JmapCommands {
         };
         let Some(json_body) = serde_json::to_string(&result)
             .ok()
-            .and_then(|s| reply::go_compact(&s))
+            .and_then(|s| reply::compact_json(&s))
         else {
             return fail(500, "attachment transfer unavailable");
         };

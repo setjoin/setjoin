@@ -1,4 +1,5 @@
 //! approval-notify system worker. Only its explicit worker DSN can cross tenants.
+use setjoin_contracts::json::{parse_json, Object};
 use std::future::Future;
 use tokio_postgres::{types::Type, NoTls};
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -11,12 +12,12 @@ impl ApprovalNotify {
     pub fn new(dsn: String, secret: Vec<u8>, base: String) -> Self {
         Self { dsn, secret, base }
     }
-    /// One committed approval_created event, matching Go's best-effort fan-out.
+    /// One committed approval_created event for best-effort delivery.
     pub async fn tick(&self, payload: &str) -> Result<(), Error> {
         if self.secret.is_empty() || self.base.is_empty() {
             return Ok(());
         }
-        let Ok(event) = serde_json::from_str::<Event>(payload) else {
+        let Ok(Object(event)) = parse_json::<Object<Event>>(payload.as_bytes()) else {
             return Ok(());
         };
         let request = event.request_id;
@@ -104,7 +105,7 @@ impl ApprovalNotify {
             let to = serde_json::json!([{"email":email,"name":""}]).to_string();
             let size = (text.len() + html.len()) as i64;
             let title = format!("Approval required: {subject}");
-            // Go's entire delivery transaction is this canonical reducer call. Do not retry an unknown commit.
+            // The reducer owns delivery. Do not retry an unknown commit.
             if client
                 .query_typed(
                     crate::sql::NOTIFY_DELIVER.sql,
@@ -179,55 +180,9 @@ impl ApprovalNotify {
     }
 }
 
-#[derive(Default)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Event {
     request_id: i64,
     consumer_type: String,
-}
-impl<'de> serde::Deserialize<'de> for Event {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = Event;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("approval_created object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Event, E> {
-                Ok(Event::default())
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut fields: M,
-            ) -> Result<Event, M::Error> {
-                let mut event = Event::default();
-                while let Some(key) = fields.next_key::<String>()? {
-                    let folded = key
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect::<String>();
-                    match folded.as_str() {
-                        "request_id" => {
-                            if let Some(id) = fields.next_value::<Option<i64>>()? {
-                                event.request_id = id;
-                            }
-                        }
-                        "consumer_type" => {
-                            if let Some(value) = fields.next_value::<Option<String>>()? {
-                                event.consumer_type = value;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = fields.next_value()?;
-                        }
-                    }
-                }
-                Ok(event)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
 }

@@ -1,4 +1,4 @@
-//! The identity source file's closed offline schema, matching frozen Go.
+//! The identity source file's closed offline schema.
 use crate::{
     client::Failure,
     part_b::{json_arg, text},

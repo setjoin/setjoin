@@ -555,7 +555,31 @@ pub(super) fn render(
     out
 }
 
-pub fn vfreebusy(intervals: &[Value]) -> String {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BusyStatus {
+    Busy,
+    Tentative,
+    Free,
+}
+
+fn busy_time<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Timestamp, D::Error> {
+    let raw = <String as serde::Deserialize>::deserialize(input)?;
+    setjoin_contracts::go_time::parse_rfc3339_jiff(&raw)
+        .map(|(_, _, timestamp)| timestamp)
+        .ok_or_else(|| serde::de::Error::custom("invalid free/busy timestamp"))
+}
+
+#[derive(serde::Deserialize)]
+pub struct BusyInterval {
+    #[serde(deserialize_with = "busy_time")]
+    start: Timestamp,
+    #[serde(deserialize_with = "busy_time")]
+    end: Timestamp,
+    status: BusyStatus,
+}
+
+pub fn vfreebusy(intervals: &[BusyInterval]) -> String {
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mailserver//NONSGML CalDAV//EN\r\nBEGIN:VFREEBUSY\r\n",
     );
@@ -566,23 +590,20 @@ pub fn vfreebusy(intervals: &[Value]) -> String {
             .strftime("%Y%m%dT%H%M%SZ")
     ));
     for iv in intervals {
-        let status = iv["status"].as_str().unwrap_or("");
-        let fb_type = match status {
-            "tentative" => "BUSY-TENTATIVE",
-            "free" => continue,
-            _ => "BUSY",
+        let fb_type = match iv.status {
+            BusyStatus::Tentative => "BUSY-TENTATIVE",
+            BusyStatus::Free => continue,
+            BusyStatus::Busy => "BUSY",
         };
-        let start = iv["start"].as_str().unwrap_or("");
-        let end = iv["end"].as_str().unwrap_or("");
-        if let (Ok(s), Ok(e)) = (start.parse::<Timestamp>(), end.parse::<Timestamp>()) {
-            out.push_str(&format!(
-                "FREEBUSY;FBTYPE={fb_type}:{}/{}\r\n",
-                s.to_zoned(jiff::tz::TimeZone::UTC)
-                    .strftime("%Y%m%dT%H%M%SZ"),
-                e.to_zoned(jiff::tz::TimeZone::UTC)
-                    .strftime("%Y%m%dT%H%M%SZ")
-            ));
-        }
+        out.push_str(&format!(
+            "FREEBUSY;FBTYPE={fb_type}:{}/{}\r\n",
+            iv.start
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y%m%dT%H%M%SZ"),
+            iv.end
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y%m%dT%H%M%SZ")
+        ));
     }
     out.push_str("END:VFREEBUSY\r\nEND:VCALENDAR\r\n");
     out
@@ -669,11 +690,13 @@ mod tests {
 
     #[test]
     fn formats_vfreebusy_intervals() {
-        let ics = vfreebusy(&[
-            json!({"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T10:00:00Z", "status": "busy"}),
-            json!({"start": "2026-12-01T11:00:00Z", "end": "2026-12-01T12:00:00Z", "status": "tentative"}),
-            json!({"start": "2026-12-01T13:00:00Z", "end": "2026-12-01T14:00:00Z", "status": "free"}),
-        ]);
+        let intervals: Vec<BusyInterval> = serde_json::from_value(json!([
+            {"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T10:00:00Z", "status": "busy"},
+            {"start": "2026-12-01T11:00:00Z", "end": "2026-12-01T12:00:00Z", "status": "tentative"},
+            {"start": "2026-12-01T13:00:00Z", "end": "2026-12-01T14:00:00Z", "status": "free"},
+        ]))
+        .expect("valid intervals");
+        let ics = vfreebusy(&intervals);
         assert!(ics.contains("BEGIN:VFREEBUSY\r\n"), "{ics}");
         assert!(
             ics.contains("FREEBUSY;FBTYPE=BUSY:20261201T090000Z/20261201T100000Z\r\n"),

@@ -1,8 +1,5 @@
-//! Owner-approved security fixes of 2026-11-07 (#536: Microsoft migration calendar ownership,
-//! Graph bearer origin pinning, worker-only auxiliary-object reducers). Each test states the
-//! secure behaviour at the real seam; the mutants (feature `oracle-mutants`,
-//! `SETJOIN_SECFIX3_MUTANT`, scripts/dev/test-secfix9-mutants.py) restore frozen behaviour and
-//! must make these tests fail.
+//! Exercise calendar ownership, Graph origin selection and worker-only migration
+//! reducers through the Microsoft migration service (#536).
 use crate::common;
 use crate::fake_microsoft;
 use common::BoxError;
@@ -59,8 +56,7 @@ struct World {
     victim_calendar: i64,
 }
 
-/// Removes every `secfix9-*` fixture (a panicking, mutant-rejected test leaves its accounts
-/// behind; leftovers would otherwise reach the migration oracle's thread reconciliation).
+/// Remove interrupted fixtures before reconciling migration threads.
 async fn cleanup(owner: &Client) -> Result<(), BoxError> {
     // Undo the probe-failure test's column rename if a panic left it behind.
     owner

@@ -633,7 +633,6 @@ pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntent
 }
 
 /// Drive sweeps, chunk queues and render queues use the cross-tenant worker credential.
-
 /// The drive-maintenance worker requires storage and retention for its five-minute sweep,
 /// chunk GC, orphan reap and WORM retry (#409).
 pub(super) fn drive_maintenance_worker(

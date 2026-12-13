@@ -1,7 +1,317 @@
-# Account and administration adapters
+# Administration HTTP adapters
 
-[setjoind](../../bins/setjoind/DOX.md) installs these [HTTP handlers](../http-adapters/DOX.md) for account management, Agent Access, policies, directory synchronization, migration, mail security and platform administration. The host owns routing and cancellation. Domain services own authorization and persistence contracts.
+The unified host registers [Edge routes](../edge-contract/src/route_catalog.rs).
+This crate binds HTTP requests to domain operations. Use the verified actor
+and live grants. Keep transactions, scope checks and audit effects in the
+[admin identity domain](../domains/admin-identity/DOX.md) and its reducers.
 
-An administrative route still needs a verified actor and current scope. Keep the shared group resolver, scoped reader and audit requirements. Bind the worker pool only for an explicit worker operation. Never substitute it for a failed mailbox query. Return the existing operation receipt when an outcome is uncertain.
+## Agent requests
 
-Run `suite_admin`, `suite_serial_platform` and the `setjoind` Agent Access and policy tests. The database-backed platform library case must use the lane's isolated clone.
+The [Agent adapter](src/agent.rs) accepts one bounded body up to 1 MiB.
+Use the [Agent request and error contracts](../domains/agent/DOX.md) for
+REST commands, OAuth parameters and MCP tools. Check duplicate decoded
+names, repeated filters and malformed escapes before dispatch. Consent
+accepts each parameter once across its camelCase and snake_case spellings.
+
+REST uses Problem Details. Preserve `required_factors` for step-up and
+`X-Operation-ID` on an uncertain commit. OAuth errors retain their own
+envelope, including malformed queries on the matched `GET` or `HEAD`
+`/api/v1/agent/oauth/authorize` preview. MCP uses JSON-RPC and reports
+an uncertain operation as `operation_id` in the tool error.
+
+## Identity routes
+
+The paths below are relative to the `/api` mount.
+
+| Slice | Routes | State |
+| --- | --- | --- |
+| `users` (#277, this crate) | 11: `GET /admin/users`, `GET /admin/users/{id}`, `GET\|POST /admin/users/{id}/aliases`, `DELETE /admin/users/{id}/aliases/{aliasId}`, `GET\|PUT /admin/users/{id}/quota`, `GET /admin/users/{id}/app-passwords`, `GET /admin/users/{id}/app-access`, `PUT /admin/users/{id}/app-access/{app}`, `GET /admin/users/{id}/sessions` | ON |
+| `roles` (#278, this crate) | 11: `GET\|POST /admin/roles`, `GET\|PUT\|DELETE /admin/roles/{id}`, `POST /admin/roles/{id}/members`, `DELETE /admin/roles/{id}/members/{userId}`, `POST\|DELETE /admin/roles/{id}/members:bulk`, `GET /admin/permissions`, `GET /admin/users/{id}/effective-permissions` | ON |
+| `scope-sets` (#279) | 7: `/admin/scope-sets*` | ON |
+| `access-reviews` (#280) | 6: `/admin/access-reviews*` | ON |
+| `sod` (#281) | 5: just-in-time role activation `/admin/me/roles*` and role activation policy `GET\|PUT /admin/roles/{id}/activation-policy` | ON |
+| `user-lifecycle` (#282, this crate) | 8: `POST /admin/users`, `POST /admin/users/import`, `PUT\|DELETE /admin/users/{id}`, `PUT /admin/users/{id}/password`, `POST /admin/users/{id}/secure-account`, `GET /admin/users/{id}/sign-ins`, `DELETE /admin/users/{userId}/app-passwords/{apId}` | ON |
+| `idv2-transitions` (#370) | 14: `/admin/identity/v2/transitions*` (list, read, report, preview, step-up challenge and complete, request, approve, deny, execute, cancel, rollback preview, rollback, effect retry) | ON |
+| `idv2-upgrade` (#371) | 12: `GET /admin/identity/v2/upgrade/{status,shadow,retirement-check}`, `POST .../upgrade/{preflight,backfill,canary,rollback}`, `GET .../v2/doctor`, `POST .../v2/diagnostics`, `GET\|DELETE .../v2/diagnostics/{id}`, `GET .../diagnostics/{id}/download` | ON |
+| `org-policies` (#372) | 16: departments (6), email-address policies (9), `GET /admin/distribution-groups` | ON |
+| `idv2-sources` (#369) | Sources, jobs, conflicts, people, inventory, events and group mappings | ON |
+
+## Authority and responses
+
+Resolve permissions and domain scope from current governed assignments for
+signed administrators. Other tokens keep their signed claims. A failed
+authority lookup fails closed. Permission denials write `console.denied`.
+Use the [shared problems](src/problems.rs) for refusals. Report an unknown
+command outcome with 503 and `X-Operation-ID`.
+
+Read a single bounded object with exact field names. Reject duplicate keys,
+unknown properties on closed requests and nulls in required fields. Finish
+[all query rows](../pg/DOX.md#complete-query-results-760) and decode required
+columns before sending a successful page. Return 500 for a failed query,
+missing flags row or invalid column, including failures after earlier rows.
+An unassigned department or a missing primary mailbox can be valid.
+
+User reads require `users.read`, `identity.write`, `access.policy_read` or
+`access.policy_write`. Session reads also accept global `audit.read`.
+Escape LIKE wildcards in the user search. A missing or out-of-scope mailbox
+returns 404 on quota lookup. Alias, quota and app-access changes require
+`users.create`. Repeat ownership and domain predicates in each statement.
+Resolve the primary mailbox before inserting an alias. App access calls
+`set_app_entitlement` and maps BZ033 to 404 and BZ226 to 409.
+
+[User tests](../../bins/setjoind/tests/admin_identity.rs) run in `suite_admin`.
+Check the full page, error response and stored state after each request.
+
+## Slice `roles` (#278)
+
+Role routes require `roles.manage`. If `roles` is a required reason area,
+a missing `X-Audit-Reason` records `sensitive_action.reason_missing` and
+returns 400. Domain-scoped administrators see roles in their own domain.
+Effective permissions use current assignments. When no console is reachable,
+`consoles` is null.
+
+`GET /admin/roles/{id}` includes all members. Each member has a required
+`grantedBy` field. A manual grant carries the administrator ID. An SSO
+assignment carries JSON `null` (V021). Never omit that member or invent
+an ID. [Role tests](../../bins/setjoind/tests/admin_identity_roles.rs)
+exercise both cases and incomplete reads.
+
+Role and membership reducers commit the change and audit together. Check
+grantor permissions, scope, role protection and separation of duties. A
+protection refusal rolls back and records `admin_protection.denied`
+separately. Bulk enqueue uses the verified actor. A 202 acknowledges
+the queued job. The worker can still report `out_of_scope` for a target.
+
+## Slice `scope-sets` (#279)
+
+List, get and membership routes require live `scope_sets.manage`.
+For writes check the `scope_sets` reason policy. List and detail queries
+and each reducer derive the domain restriction from current grants.
+An inaccessible set returns 404. Check member reach when adding a member.
+
+Each write uses a [scope set reducer](../../../sql/DOX.md#rust-admin-scope-set-transactions-279).
+Mutation and audit commit together, refusals are statuses that roll the command back, 23505
+is the 409 duplicate, P0001 (in use) is a 409 with the grant count. Unknown commit outcomes
+answer 503 with `X-Operation-ID`. Validate the path ID, the complete JSON document and
+required fields in order. Duplicate names and source diagnostics use JSON
+quoting, including escaped quotes, backslashes and control characters.
+
+[Scope-set integration tests](../../bins/setjoind/tests/admin_scope_sets.rs)
+verify memberships, domain reach, duplicate and in-use conflicts, before and
+after state, audit reasons and notifications on each call.
+
+## Slice `access-reviews` (#280)
+
+List, get, start, decide, bulk decide and close require `roles.manage`.
+Bind the live domain restriction to reads and reducer calls. Order tied
+items by ID. Detail returns reviewed and total counts. Missing names for
+deleted users or roles render as empty strings.
+
+Validate path IDs before reading the body. Commands use the
+`access_review_{start,decide,decide_bulk,close}` reducers with the receipt
+in the same transaction. Map BZ060 to 404, BZ061, BZ065, BZ066 and BZ069
+to 403, and BZ062, BZ063 and BZ064 to 409. Verify the item state, membership
+and audit in [access review tests](../../bins/setjoind/tests/admin_access_reviews.rs).
+
+## Slice `sod` (#281)
+
+The three self-service routes operate on the verified user's assignments.
+`admin_role_activate` and `admin_role_deactivate` run in receipted commands.
+A pending approval commits the `rbac.jit_activation` request and returns
+202. The activation-policy routes require `roles.manage` and enforce the
+stored role's domain. The PUT preserves the approval columns.
+
+Check the role ID, parse one object up to 4096 bytes and validate positive
+minutes before the database call. BZ104 and BZ105 return 400.
+[Activation tests](../../bins/setjoind/tests/admin_sod.rs) exercise the
+policy, approval and activation outcomes.
+
+## Slice `idv2-sources` (#369, all 26 ON)
+
+[Identity source and job operations](../domains/admin-identity/DOX.md#identity-sources-and-jobs-369)
+cover source configuration, lifecycle, conflicts, jobs, inventory and group
+mappings. Reads require `users.read`, with global `audit.read` for events.
+Validate query encoding before filtering. Reject unknown or repeated options,
+invalid UTF-8 and folded cursor fields. Bind the cursor to actor, scope and
+filters. A cursor expires after 15 minutes (410). Validate positive person
+IDs and [nonzero UUIDs](../contracts/DOX.md#uuid-identifiers-760) for conflicts.
+
+`PUT /admin/identity/group-mappings/{type}/{id}` calls
+`rust_admin_group_mappings_put` to check the actor and scope, refresh grant
+authority and update the provider atomically. Unknown SAML providers return
+404. The OIDC JSONB merge preserves integers above 2^53. See the
+[reducer tests](../../../sql/tests/rust_admin_group_mappings_put.pg).
+
+For a job, require `audit.export` or both `system.upgrade` and
+`identity.write`. Check kind, ownership and reach inside the worker
+statement. Lifecycle commands use `identity_source_lifecycle`. On a
+nonterminal job send `Retry-After: 2`. Apply `If-None-Match` only to GET
+and HEAD. Successful writes keep their body.
+
+Seal `document` and `secrets` together under `identity_source.<key>`.
+Check the expected generation in `identity_source_config_apply` and
+`identity_source_secret_set`. An unreadable document returns 500.
+A dry run checks the source key before lookup. With configured secrets,
+probe AD or LDAP through `directory_sync::DirectoryProbe`. Distinguish
+`runtime_configuration_invalid`, `credential_rejected`,
+`directory_probe_failed` and successful validation. A missing probe
+returns 503. Secret writes accept `X-Audit-Reason` on its own. When
+`X-Identity-Reason` is present the reasons must match.
+
+Run the separate [admin_identity_v2 target](../../bins/setjoind/tests/admin_identity_v2.rs)
+against a disposable database. Check response fields, committed source and
+job rows, audit events, receipts, notifications and the loopback directory.
+
+## Slice `user-lifecycle` (#282)
+
+`lifecycle.rs` handles data access and validation. The HTTP adapter in
+`admin_users_lifecycle.rs` uses the [shared CSV reader](../contracts/DOX.md#csv-records).
+An unreadable header fails with 400. Invalid UTF-8, malformed quoting or a
+field count mismatch rejects that entire record with its row number and an
+empty email. Independently valid records can still commit. The
+`suite_admin::admin_users_lifecycle` tests check imported accounts, audit
+and notification effects.
+
+All eight routes check live grants. Create, import and app-password
+revocation require `users.create`. Update requires `users.suspend`, delete
+requires `users.delete`, and reset or secure-account requires
+`users.password_reset`. The sign-in grant set includes the global-only
+`audit.read`. Domain-scoped sign-in requests receive an audited 403.
+
+The [lifecycle reducers](../../../sql/DOX.md#rust-admin-user-lifecycle-transactions-282)
+handle writes. Create, update and delete use the worker connection for
+webhook publication and cross-tenant cascades. Each validated CSV row calls
+`provision_account` in its own worker transaction after domain and optional
+department scope checks. The import returns 200 with `created` and `failed`,
+using null when no rows failed. Invalid optional `is_local_admin`,
+`department_id` or `quota_bytes` cells count as absent. The HTTP import
+accepts the first named file part called `file` in a valid multipart form
+of at most 10 MiB.
+
+Password reset calls `admin_reset_password`. App-password revocation and
+its `app_password_revoke` audit commit together. A rejected lifecycle
+mutation rolls back without a receipt. Protection denials write a separate
+`admin_protection.denied` audit. Password validation checks the configured
+policy, common passwords and Unicode categories and rejects NUL before
+bcrypt hashing at cost 10 with the `$2a$` prefix.
+
+After a committed create, update or delete the gateway dispatches the
+corresponding user event to organization and self subscriptions unless the
+reducer already queued it in the publication outbox. CSV import sends no
+webhook. Welcome mail after creation and session revocation on suspension
+run asynchronously.
+
+Create and import resolve the local domain from the canonical email
+address. Update ignores an empty display name and checks reach before
+reporting no changes. Update checks for guests before JSON decoding.
+Password reset checks for guests after the privacy-preserving 404s.
+Direct deletion returns 409 when mailbox lifecycle policy requires a
+retention workflow. Missing user or app-password rows return 404 for
+deletions. App-password storage errors return 500. Sign-ins and secure
+account requests return 404 if the scope lookup fails.
+
+## Slice `idv2-transitions` (#370, all 14 ON)
+
+[Transition commands](../domains/admin-identity/DOX.md#identity-transitions-370)
+require `identity.write`. Reads need `users.read` and the report needs
+global `audit.export`. Check the reason policy for writes except the two
+step-up routes. Validate the path, bounded 64 KiB object, reason, digest or
+generation fence, idempotency key and reach. Bind the verified actor in
+each receipted worker statement. Preview checks person reach.
+
+Step-up binds a fresh AAL2 session and two verified factors to the actor,
+transition, challenge and preview. Use a positive decimal string without
+leading zeroes for `approvalRequestId`. Request, execution, rollback and
+retry return 202. The report rejects the nil UUID and hashes its stable
+projection without `generatedAt` so unchanged reports can return 304.
+
+## Slice `idv2-upgrade` (#371, all 12 ON)
+
+[Upgrade and diagnostics](../domains/admin-identity/DOX.md#upgrades-and-diagnostics-371)
+use worker reducers. Check `system.upgrade` then `identity.write` for upgrades,
+`identity.write` for doctor, and global `audit.export` for diagnostics.
+Apply the identity reason policy to canary and rollback and the audit policy
+to creating and deleting diagnostics. The preflight checks schema and runtime
+readiness. Doctor and shadow check key availability. Download checks the job
+before the auditing reducer and sends `Digest`, `X-Setjoin-Manifest-Version`
+and `Content-Disposition`. Deleting a missing or foreign job returns 204.
+
+[Upgrade tests](../../bins/setjoind/tests/admin_identity_v2_upgrade.rs)
+verify the current database facts and recompute the preflight digest,
+excluding `sha256` and `generatedAt`. They reject altered reports.
+
+## Slice `org-policies` (#372, all 16 ON)
+
+The department and policy read routes check mail permissions. Department
+writes require `users.create`. Policy writes require global `identity.write`.
+The distribution group picker requires `scope_sets.manage`. Pass the actor's
+domain restriction to the reducers. Return 500 for incomplete department,
+tree or policy results.
+
+Writes carry the foundation receipt (`F01`). Department create/update/delete/assign-user call
+`rust_admin_department_*` in one transaction each (`{status,detail[,id]}`, any non-success refusal
+rolls back completely). Post-parity fixes (#184): `create` and `update` validate `parentId <= 0` up
+front (400 instead of FK 500); `update` also validates empty field sets, self/descendant parent
+moves, and int4 `sortOrder` bounds before any subtree path rewrite so failed updates never leave
+rewritten paths behind; `rust_admin_eap_reorder` performs a two-phase priority swap inside one
+transaction so swapping two enabled policies succeeds with 204 instead of colliding on
+`eap_priority_unique_idx` (and maps unlisted priority collisions to 409); `POST .../preview` validates
+positive IDs (400) and maps `BZ076` to 422 / `BZ075` to 409 / `22*` to 400; `POST .../match-count`
+validates `condDomainIds` and `condMailboxType` (400) and maps `22*` to 400. Policy
+create, update, delete and apply are single statements under the receipt.
+
+Policy create, update and match count accept typed filter arrays. Explicit
+JSON null lists and null elements fail with 400. On create and match count,
+omitted or empty lists mean unrestricted. On PUT, omitted filters and
+`additionalTemplates` keep the saved values. Send `[]` to clear them to SQL
+NULL. Policy responses omit cleared lists. Match count accepts `personal`,
+`shared`, `room`, `equipment` and `distribution` mailbox types.
+
+Deleting a missing department or assigning an unknown user the actor can
+reach returns 204. A `duplicateResolution` other than `numeric_suffix`
+(including `""`) fails the CHECK with 500. Preview of an unknown policy
+returns `null`. Apply enqueues a job. `createdAt` is `created_at::text`.
+
+`GET /admin/departments/tree` orders siblings by `(sort_order, name, id)`
+and links descendants with cycle protection. [Organization policy tests](../../bins/setjoind/tests/admin_org_policies.rs)
+exercise the HTTP routes and compare the entire tree, saved policy and job rows.
+
+## Security fixes: domain-scoped admin boundaries (#510)
+
+A domain-scoped admin
+reads and changes only objects of its own domain; org-wide objects need an org-wide grant
+(`Authority::global_any`, SQL `admin_org_wide_grant`); a target's domain always comes
+from the stored row; the scope sits in the mutating statement's own WHERE (R3).
+
+- #373 alias: `add_alias` binds only an address of the mailbox's own domain for a scoped
+  admin (`alias_domain_allowed` gives the route its 403; the INSERT repeats it).
+- #384 scope sets: the restriction is derived in SQL from the caller's live `scope_sets.manage`
+  grants (`admin_domain_restriction`: 0 org-wide, a domain, or -1 none, so a domain-less OU/set
+  holder gets nothing) by the list/get reads and by every reducer itself; a foreign or
+  domain-less set is 404, create with another domain or none is 403.
+- #393 activation policy: `sod::role_in_scope` / the PUT statement use the same SQL restriction
+  over `roles.manage` grants; a scoped holder reads and writes the policy of roles owned by its
+  domain only (404 otherwise, nothing without a domain grant).
+- #402 departments: reducers `rust_admin_department_create|update|delete` refuse an actor whose
+  `users.create` grants reach a whole domain unless one is org-wide (403); `assign_user` uses
+  `admin_can_reach_perm`. Email-address policy writes (create/update/delete/reorder/apply) need
+  an org-wide `identity.write` grant (`org_policies::org_wide`, 403 + console.denied).
+
+Verify refused foreign, allowed local and allowed global actions in
+[secfix4](../../bins/setjoind/tests/secfix4.rs) in `suite_misc`.
+
+## Conditional access
+
+The [console routes](../domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
+use organization-wide policy grants for named locations and authentication
+strengths. Check `suite_admin::ca_remaining` for list, write and export fields,
+including the retained strength after a custom DELETE.
+
+## Group mapping replacement (#760)
+
+A provider replacement requires an unscoped identity administrator. The
+1 MiB input must be a complete JSON list of objects with `idp_group` and
+optional `distribution_group_id`, `admin_role` and `department_id`. Only `[]`
+clears the list. Reject null, positional rows, duplicate keys, aliases and
+extra fields before invoking the reducer. The existing role, department
+and distribution-group checks still apply.

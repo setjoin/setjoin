@@ -1,42 +1,16 @@
-//! F17 slice `contacts` frozen-Go oracle: HTTP wire, committed rows, change
-//! journal and NOTIFY for the contacts CSV/vCard import and export. Record mode
-//! runs the covered Go binary behind the front door; replay serves the same
-//! requests from Rust with no Go upstream.
-use crate::common::{self, BoxError};
-use hyper::{Request, Response};
-use serde_json::{json, Map, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{
-    contacts::ContactsRoute, Body, BoxFuture, Intercept, RequestContext, TrustedProxies,
+//! Calendar contacts. Check both address books and every client-visible delta after each request.
+use crate::calendar_mail_checks::{
+    audit_id, clock, increment, row, scoped, Receipts, Reply, Window,
 };
+use crate::common::{self, BoxError};
+use hyper::Request;
+use serde_json::{json, Value};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::{contacts::ContactsRoute, TrustedProxies};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct Probe {
-    inner: ContactsRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Caller {
@@ -53,7 +27,6 @@ const CONTACT_B: i64 = 972003;
 
 struct Spec {
     method: &'static str,
-    pattern: &'static str,
     path: String,
     query: String,
     content_type: String,
@@ -97,7 +70,6 @@ fn vcf(uid: &str, name: &str, extra: &str) -> String {
 fn spec(route: &str, label: &str) -> Spec {
     let mut s = Spec {
         method: "POST",
-        pattern: "/contacts/import/",
         path: String::new(),
         query: String::new(),
         content_type: format!("multipart/form-data; boundary={BOUNDARY}"),
@@ -190,7 +162,32 @@ fn spec(route: &str, label: &str) -> Spec {
                     s.body = upload(Some(BOOK_A), Some(CSV), &[("mapping", "{\"email\":\"x\"}")]);
                     s.wanted = 400;
                 }
+                "duplicate-file" => {
+                    s.body = form(&[
+                        part("addressBookId", None, &BOOK_A.to_string()),
+                        part("file", Some("a.csv"), CSV),
+                        part("file", Some("b.csv"), CSV_CHANGED),
+                    ]);
+                    s.wanted = 400;
+                }
+                "duplicate-field" => {
+                    s.body = upload(
+                        Some(BOOK_A),
+                        Some(CSV),
+                        &[("strategy", "skip"), ("strategy", "overwrite")],
+                    );
+                    s.wanted = 400;
+                }
+                "invalid-utf8" => s.wanted = 400,
+                "explicit-mapping" => {
+                    s.body = upload(
+                        Some(BOOK_A),
+                        Some("a,b,c\nDana,Import,mapped@imp.test\n"),
+                        &[("mapping", "{\"email\":2,\"firstName\":0,\"lastName\":1}")],
+                    );
+                }
                 "mapping" => {
+                    s.wanted = 400;
                     s.body = upload(
                         Some(BOOK_A),
                         Some("a,b,c\nDana,Import,mapped@imp.test\n"),
@@ -305,7 +302,6 @@ fn spec(route: &str, label: &str) -> Spec {
         }
         "csv-export" => {
             s.method = "GET";
-            s.pattern = "/contacts/export/";
             s.path = "/api/contacts/export/csv".into();
             s.query = format!("?addressBookId={BOOK_A}");
             s.content_type = String::new();
@@ -332,7 +328,6 @@ fn spec(route: &str, label: &str) -> Spec {
         }
         "vcf-export" => {
             s.method = "GET";
-            s.pattern = "/contacts/export/";
             s.path = "/api/contacts/export/vcf".into();
             s.query = format!("?addressBookId={BOOK_A}");
             s.content_type = String::new();
@@ -371,112 +366,411 @@ fn spec(route: &str, label: &str) -> Spec {
     s
 }
 
-fn mask_ids(text: &str, ids: &[(i64, String)]) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let run = &text[start..i];
-            match run
-                .parse::<i64>()
-                .ok()
-                .filter(|_| run.len() >= 5)
-                .and_then(|n| ids.iter().find(|(id, _)| *id == n))
-            {
-                Some((_, label)) => out.push_str(label),
-                None => out.push_str(run),
-            }
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
+const REQUEST_ID: &str = "contact-import-export";
 
-fn mask_numbers(v: &mut Value, ids: &[(i64, String)]) {
-    match v {
-        Value::Number(n) => {
-            if let Some((_, label)) = n
-                .as_i64()
-                .filter(|n| *n >= 100000)
-                .and_then(|n| ids.iter().find(|(id, _)| *id == n))
-            {
-                *v = Value::String(label.clone());
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask_numbers(x, ids)),
-        Value::Object(m) => m.iter_mut().for_each(|(_, x)| mask_numbers(x, ids)),
-        _ => {}
-    }
-}
-
-fn mask_value(v: &mut Value, f: &dyn Fn(&str) -> String) {
-    match v {
-        Value::String(s) => *s = f(s),
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask_value(x, f)),
-        Value::Object(m) => m.iter_mut().for_each(|(_, x)| mask_value(x, f)),
-        _ => {}
-    }
-}
-
-async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
-    c.query(sql, &[])
-        .await?
-        .iter()
-        .map(|r| serde_json::from_str(&r.get::<_, String>(0)).map_err(Into::into))
-        .collect()
-}
-
-async fn snapshot(c: &tokio_postgres::Client, a: i64, b: i64) -> Result<Value, BoxError> {
-    let who = format!("CASE x.mailbox_id WHEN {a} THEN 'a' WHEN {b} THEN 'b' END");
+async fn snapshot(c: &tokio_postgres::Client, boxes: &[i64]) -> Result<Value, BoxError> {
     Ok(json!({
-        "contacts": rows(c, &format!("SELECT jsonb_build_object('book',CASE k.addressbook_id WHEN {BOOK_A} THEN 'a' WHEN {BOOK_B} THEN 'b' END,'uid',k.vcard_uid,'display',k.display_name,'first',k.first_name,'last',k.last_name,'company',k.company,'title',k.job_title,'department',k.department,'emails',k.emails,'phones',k.phones,'addresses',k.addresses,'urls',k.urls,'impps',k.instant_msgs,'notes',k.notes,'birthday',k.birthday,'anniversary',k.anniversary,'categories',k.categories,'etag_set',k.etag<>'')::text FROM contacts k WHERE k.addressbook_id IN ({BOOK_A},{BOOK_B}) ORDER BY k.addressbook_id, k.vcard_uid")).await?,
-        "addressbooks": rows(c, &format!("SELECT jsonb_build_object('owner',{who},'name',x.name,'state',x.jmap_state)::text FROM addressbooks x WHERE x.id IN ({BOOK_A},{BOOK_B}) ORDER BY x.id")).await?,
-        "journal": rows(c, &format!("SELECT jsonb_build_object('owner',{who},'datatype',x.datatype,'state',x.state_seq,'op',x.op,'uid',x.resource_uid)::text FROM jmap_changes_journal x WHERE x.mailbox_id IN ({a},{b}) ORDER BY x.mailbox_id, x.state_seq, x.resource_uid")).await?,
+        "contacts": scoped(c,"SELECT to_jsonb(c)::text FROM contacts c JOIN addressbooks b ON b.id=c.addressbook_id WHERE b.mailbox_id=ANY($1) ORDER BY c.id",boxes).await?,
+        "books": scoped(c,"SELECT to_jsonb(b)::text FROM addressbooks b WHERE mailbox_id=ANY($1) ORDER BY id",boxes).await?,
+        "journal": scoped(c,"SELECT to_jsonb(j)::text FROM jmap_changes_journal j WHERE mailbox_id=ANY($1) ORDER BY mailbox_id,datatype,state_seq,entity_id",boxes).await?,
+        "states": scoped(c,"SELECT to_jsonb(s)::text FROM jmap_entity_state s WHERE mailbox_id=ANY($1) ORDER BY mailbox_id,datatype",boxes).await?,
     }))
 }
 
-pub async fn run(route: &str, label: &str, mutant: bool) -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    run_inner(route, label, mutant).await
+fn refusal(route: &str, label: &str) -> Result<&'static str, BoxError> {
+    Ok(match (route, label) {
+        (_, "wrong-method") => "not found",
+        ("csv-preview", "empty") => "empty csv",
+        ("csv-preview", "bad-header") => "could not parse csv header",
+        ("csv-import", "bad-mapping" | "mapping") => "invalid mapping",
+        ("csv-import", "bad-dialect") => "invalid dialect",
+        ("csv-export" | "vcf-export", "bad-json") => "export failed",
+        ("csv-export" | "vcf-export", "invalid-input") | (_, "bad-book" | "no-book") => {
+            "invalid addressBookId"
+        }
+        ("vcf-export", "bad-contact") => "invalid contactId",
+        ("vcf-export", "contact-foreign" | "contact-missing") => "contact not found",
+        (_, "cross-tenant" | "unknown-book") => "address book not found",
+        (_, "missing-file") => "missing file",
+        (_, "bad-query") => "invalid URL encoding",
+        (_, "invalid-input" | "invalid-utf8" | "duplicate-file" | "duplicate-field") => {
+            "invalid upload"
+        }
+        _ => return Err("unclassified contacts error".into()),
+    })
 }
 
-async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxError> {
+fn preview(label: &str) -> Result<Value, BoxError> {
+    Ok(match label {
+        "bad-row" | "header-only" => json!({
+            "headers":["Name","Email"],
+            "mapping":{"fullName":0,"firstName":-1,"lastName":-1,"email":1,"company":-1,"jobTitle":-1,"phone":-1,"notes":-1},
+            "sample": if label=="bad-row" {Value::Null} else {json!([])}
+        }),
+        "success" | "cross-tenant" => json!({
+            "headers":["First Name","Last Name","E-mail Address","Company","Mobile Phone","Notes"],
+            "mapping":{"fullName":-1,"firstName":0,"lastName":1,"email":2,"company":3,"jobTitle":-1,"phone":4,"notes":5},
+            "sample":[["Dana","Import","dana@imp.test","Imp Co","+200","note one"], ["Eli","Import","ELI@imp.test","","",""]]
+        }),
+        _ => return Err("missing preview expectation".into()),
+    })
+}
+
+fn export(reply: &Reply, route: &str, label: &str, before: &Value) -> Result<(), BoxError> {
+    let (kind, filename, mut body) = match route {
+        "csv-export" => {
+            let mut csv=String::from("First Name,Last Name,Display Name,E-mail Address,Company,Job Title,Mobile Phone,Notes\n");
+            match label {
+                "success"=>csv.push_str("Alice,Seed,Alice Seed,alice@seed.test,'=Evil Corp,Engineer,'+100,\"line1\nline2, with comma\"\nBob,Seed,Bob Seed,bob@seed.test,,,'+101,\n"),
+                "empty-book"=>{},
+                _=>return Err("missing CSV export expectation".into())
+            }
+            ("text/csv; charset=utf-8", "contacts.csv", csv)
+        }
+        "vcf-export" => (
+            "text/vcard; charset=utf-8",
+            if label == "contact" {
+                "alice-seed.vcf"
+            } else {
+                "contacts.vcf"
+            },
+            String::new(),
+        ),
+        _ => return Err("unknown export".into()),
+    };
+    if route == "vcf-export" {
+        let mut card = |uid: &str,
+                        name: &str,
+                        properties: &str,
+                        links: &str|
+         -> Result<(), BoxError> {
+            let contact = row(&before["contacts"], "vcard_uid", &json!(uid))?;
+            let stamp: jiff::Timestamp = contact["updated_at"]
+                .as_str()
+                .ok_or("missing revision")?
+                .parse()?;
+            let rev = stamp.strftime("%Y%m%dT%H%M%SZ");
+            let (first, last) = if uid == "cal2-long" {
+                ("", "")
+            } else {
+                name.split_once(' ').ok_or("expected first and last name")?
+            };
+            body.push_str(&format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\nN:{last};{first};;;\r\n{properties}KIND:individual\r\nPRODID:-//Mailserver//CardDAV//EN\r\n{links}REV:{rev}\r\nEND:VCARD\r\n"));
+            Ok(())
+        };
+        card("cal2-seed-1","Alice Seed","ORG:=Evil Corp\r\nTITLE:Engineer\r\nROLE:Sales\r\nNOTE:line1\\nline2\\, with comma\r\nBDAY:19900203\r\n",
+        "EMAIL;TYPE=work:alice@seed.test\r\nTEL;TYPE=work:+100\r\nADR;TYPE=home:\\;\\;1 Main St\\;Town\\;R\\;123\\;X\r\nURL;TYPE=work:https://seed.test\r\nCATEGORIES:friends\\,work\r\n")?;
+        if label != "contact" {
+            card(
+                "cal2-seed-2",
+                "Bob Seed",
+                "",
+                "EMAIL;TYPE=home:bob@seed.test\r\nTEL;TYPE=home:+101\r\n",
+            )?;
+        }
+        if label == "long-line" {
+            let e = "\u{e9}";
+            card(
+                "cal2-long",
+                "Long Line",
+                &format!(
+                    "NOTE:{}\r\n {}\r\n {}\r\n",
+                    e.repeat(35),
+                    e.repeat(37),
+                    e.repeat(28)
+                ),
+                "",
+            )?;
+        }
+    }
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    reply.api(
+        REQUEST_ID,
+        200,
+        Some(kind),
+        &[("content-disposition", &disposition)],
+    )?;
+    if reply.body != body {
+        return Err("contact export bytes differ".into());
+    }
+    Ok(())
+}
+
+struct Import {
+    contacts: Vec<Value>,
+    skipped: usize,
+    errors: Value,
+}
+
+fn contact(uid: &str, display: &str, first: &str, last: &str, mail: &str) -> Value {
+    let emails = if mail.is_empty() {
+        json!([])
+    } else {
+        json!([{"type":"work","address":mail}])
+    };
+    json!({"addressbook_id":BOOK_A,"vcard_uid":uid,"display_name":display,"first_name":first,"last_name":last,
+        "company":"","job_title":"","department":null,"emails":emails,"phones":[],"addresses":[],"urls":[],
+        "instant_msgs":[],"notes":"","birthday":null,"anniversary":null,"avatar_sha256":null,"categories":[],
+        "etag":"","jmap_state":0})
+}
+
+fn csv(display: &str, first: &str, last: &str, mail: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let (key, value) = if mail.is_empty() {
+        ("name", display)
+    } else {
+        ("email", mail)
+    };
+    let identity = format!(
+        "setjoin-csv-contact-v1\0{BOOK_A}\0{key}\0{}",
+        value.to_ascii_lowercase()
+    );
+    let uid = format!("csv-{:x}", Sha256::digest(identity.as_bytes()));
+    contact(&uid, display, first, last, mail)
+}
+
+fn vcard(uid: &str, name: &str, rename: bool) -> Value {
+    let suffix = if rename { "-migrated" } else { "" };
+    let mut r = contact(
+        &format!("{uid}{suffix}"),
+        name,
+        name,
+        "Card",
+        &format!("{uid}@v.test"),
+    );
+    r["company"] = json!("Vcorp");
+    r["job_title"] = json!("Boss");
+    r["notes"] = json!("hello, world");
+    r["phones"] = json!([{"type":"cell","number":"+300"}]);
+    r["urls"] = json!([{"type":"other","url":"https://v.test"}]);
+    r["addresses"] = json!([{"type":"home","street":"1 Rd","city":"City","region":"ST","code":"999","country":"Land"}]);
+    r
+}
+
+fn import(route: &str, label: &str, repeated: bool) -> Result<Import, BoxError> {
+    let mut skipped = 0;
+    let mut errors = Value::Null;
+    let contacts = match (route, label, repeated) {
+        (_, "skip", true) => {
+            skipped = 2;
+            vec![]
+        }
+        ("csv-import", "repeat", true) => {
+            errors = json!(["row 2: database error", "row 3: database error"]);
+            vec![]
+        }
+        ("vcf-import", "repeat", true) => {
+            errors = json!([
+                "contact cal2-v1: database error",
+                "contact cal2-v2: database error"
+            ]);
+            vec![]
+        }
+        ("csv-import", "success" | "repeat" | "skip" | "query-wins" | "overwrite", _) => {
+            let changed = label == "overwrite";
+            let mut dana = csv("Dana Import", "Dana", "Import", "dana@imp.test");
+            let (company, phone, note) = if changed {
+                ("Changed Co", "+201", "note two")
+            } else {
+                ("Imp Co", "+200", "note one")
+            };
+            dana["company"] = json!(company);
+            dana["phones"] = json!([{"type":"work","number":phone}]);
+            dana["notes"] = json!(note);
+            if changed {
+                vec![dana]
+            } else {
+                vec![dana, csv("Eli Import", "Eli", "Import", "ELI@imp.test")]
+            }
+        }
+        ("csv-import", "explicit-mapping", _) => {
+            vec![csv("Dana Import", "Dana", "Import", "mapped@imp.test")]
+        }
+        ("csv-import", "setjoin-dialect", _) => {
+            let mut item = csv("=SUM(1)", "", "", "sj@imp.test");
+            item["notes"] = json!("+123");
+            vec![item]
+        }
+        ("csv-import", "parse-error", _) => {
+            errors =
+                json!(["csv parse: parse error on line 2, column 2: bare \" in non-quoted-field"]);
+            vec![]
+        }
+        ("csv-import", "empty", _) => {
+            errors = json!(["empty csv"]);
+            vec![]
+        }
+        ("csv-import", "blank-email", _) => {
+            skipped = 1;
+            vec![
+                csv("Has Mail", "", "", "hm@imp.test"),
+                csv("Short", "", "", ""),
+            ]
+        }
+        ("csv-import", "no-email-column", _) => {
+            skipped = 1;
+            let mut item = csv("Only Name", "", "", "");
+            item["notes"] = json!("n1");
+            vec![item]
+        }
+        ("csv-import", "nul-cell", _) => {
+            errors = json!(["row 2: database error"]);
+            vec![]
+        }
+        ("vcf-import", "success" | "repeat" | "skip" | "rename" | "overwrite", _) => {
+            let rename = label == "rename" && repeated;
+            vec![
+                vcard("cal2-v1", "Vera", rename),
+                vcard("cal2-v2", "Walt", rename),
+            ]
+        }
+        ("vcf-import", "dates", _) => {
+            let mut item = vcard("cal2-v4", "Yuri", false);
+            item["birthday"] = json!("1990-02-03");
+            item["anniversary"] = json!("2010-04-05");
+            vec![item]
+        }
+        ("vcf-import", "missing-uid", _) => {
+            errors = json!(["vcard parse: missing UID"]);
+            vec![vcard("cal2-v3", "Xena", false)]
+        }
+        ("vcf-import", "bad-date", _) => {
+            errors = json!(["contact cal2-v5: database error"]);
+            vec![]
+        }
+        _ => return Err("missing contacts import expectation".into()),
+    };
+    Ok(Import {
+        contacts,
+        skipped,
+        errors,
+    })
+}
+
+fn journal(
+    expected: &mut Value,
+    after: &Value,
+    window: &Window,
+    mailbox: i64,
+    contact: Option<&Value>,
+    op: &str,
+) -> Result<(), BoxError> {
+    let (datatype, id, book, uid) = if let Some(c) = contact {
+        (
+            "ContactCard",
+            c["id"].clone(),
+            json!(BOOK_A),
+            c["vcard_uid"].clone(),
+        )
+    } else {
+        ("AddressBook", json!(BOOK_A), Value::Null, Value::Null)
+    };
+    let state = expected["states"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["mailbox_id"] == mailbox && r["datatype"] == datatype)
+        .ok_or("missing seed state")?;
+    let seq = increment(&mut state["seq"])?;
+    let event = after["journal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["mailbox_id"] == mailbox && r["datatype"] == datatype && r["state_seq"] == seq)
+        .ok_or_else(|| format!("missing {datatype} event"))?;
+    let created = window.stamp(&event["created_at"])?;
+    if op != "destroyed" && contact.is_some_and(|r| r["updated_at"] != created) {
+        return Err("contact row and journal entry were not committed together".into());
+    }
+    expected["journal"].as_array_mut().unwrap().push(json!({
+        "mailbox_id":mailbox,"datatype":datatype,"state_seq":seq,"entity_id":id,"op":op,
+        "collection_id":book,"resource_uid":uid,"created_at":created,"imap_uid":null
+    }));
+    Ok(())
+}
+
+fn apply(
+    expected: &mut Value,
+    after: &Value,
+    window: &Window,
+    mailbox: i64,
+    imported: Vec<Value>,
+    overwrite: Option<&str>,
+) -> Result<(), BoxError> {
+    for mut change in imported {
+        let saved = row(&after["contacts"], "vcard_uid", &change["vcard_uid"])?;
+        let id = saved["id"]
+            .as_i64()
+            .filter(|i| *i > 980000)
+            .ok_or("invalid generated contact id")?;
+        change["id"] = json!(id);
+        change["updated_at"] = window.stamp(&saved["updated_at"])?;
+        let mut op = "created";
+        if let Some(route) = overwrite {
+            let rows = expected["contacts"].as_array_mut().unwrap();
+            let index = rows
+                .iter()
+                .position(|r| {
+                    r["vcard_uid"] == change["vcard_uid"] && r["addressbook_id"] == BOOK_A
+                })
+                .ok_or("overwrite did not name an existing contact")?;
+            let prior = rows.remove(index);
+            if route == "csv-import" {
+                if prior["id"] != id
+                    || prior["etag"] == saved["etag"]
+                    || saved["etag"]
+                        .as_str()
+                        .is_none_or(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err("upsert lost identity or did not regenerate the etag".into());
+                }
+                op = "updated";
+                change["created_at"] = prior["created_at"].clone();
+                change["etag"] = saved["etag"].clone();
+            } else {
+                if prior["id"] == id {
+                    return Err("VCF overwrite must replace the contact".into());
+                }
+                journal(expected, after, window, mailbox, Some(&prior), "destroyed")?;
+            }
+        }
+        if op == "created" {
+            change["created_at"] = change["updated_at"].clone();
+        }
+        journal(expected, after, window, mailbox, Some(&change), op)?;
+        expected["contacts"].as_array_mut().unwrap().push(change);
+    }
+    increment(&mut check::row_mut(&mut expected["books"], "id", &json!(BOOK_A))?["jmap_state"])?;
+    journal(expected, after, window, mailbox, None, "updated")?;
+    expected["contacts"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|r| r["id"].as_i64());
+    expected["journal"].as_array_mut().unwrap().sort_by(|a, b| {
+        let key = |r: &Value| {
+            (
+                r["mailbox_id"].as_i64(),
+                r["datatype"].to_string(),
+                r["state_seq"].as_i64(),
+                r["entity_id"].as_i64(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    Ok(())
+}
+pub async fn run(route: &str, label: &str) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    run_inner(route, label).await
+}
+
+async fn run_inner(route: &str, label: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("cal2-http") else {
         return Ok(());
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "cal2-owner").await?;
     let b = fixture::account(&owner, "cal2-other").await?;
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domains = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domains {
-            out = out.replace(domain.as_str(), name);
-        }
-        out
-    };
     for sequence in ["addressbooks", "contacts"] {
         owner.batch_execute(&format!("SELECT setval(pg_get_serial_sequence('{sequence}','id'), greatest(980000, (SELECT last_value FROM {sequence}_id_seq)))")).await?;
     }
@@ -521,34 +815,25 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let ids: Vec<(i64, String)> = vec![
-        (a.user, "<user-a>".into()),
-        (b.user, "<user-b>".into()),
-        (a.mailbox, "<mailbox-a>".into()),
-        (b.mailbox, "<mailbox-b>".into()),
-        (BOOK_A, "<book-a>".into()),
-        (BOOK_B, "<book-b>".into()),
-        (CONTACT_1, "<contact-1>".into()),
-        (CONTACT_2, "<contact-2>".into()),
-        (CONTACT_B, "<contact-b>".into()),
-    ];
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named_with_env(&db, s3, "gofree-cal2-http", &[]).await?;
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
-            setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+            setjoin_pg::Timeouts {
+                pool_wait: patient,
+                create: patient,
+                statement: patient,
+            },
         )
         .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
         .map_err(|e| e.0)?;
-        let adapter = Probe {
-            inner: ContactsRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
+        let adapter = ContactsRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
+            exec,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
-
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
@@ -560,7 +845,11 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
-        let token = common::recovery_token(if spec.caller == Caller::A { a.user } else { b.user });
+        let token = common::recovery_token(if spec.caller == Caller::A {
+            a.user
+        } else {
+            b.user
+        });
         let send = || {
             let uri = format!("{}{}", spec.path, spec.query);
             let mut request = Request::builder()
@@ -568,135 +857,89 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
                 .uri(uri)
                 .header("host", "mail.test")
                 .header("origin", "http://mail.test")
-                .header("x-request-id", "gofree-cal2-oracle")
+                .header("x-request-id", REQUEST_ID)
                 .header("authorization", format!("Bearer {token}"));
             if !spec.content_type.is_empty() {
                 request = request.header("content-type", spec.content_type.clone());
             }
-            let body = spec.body.clone();
-            async move { Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await) }
+            let mut body = spec.body.as_bytes().to_vec();
+            if label == "invalid-utf8" {
+                let at = body
+                    .windows(4)
+                    .position(|w| w == b"Dana")
+                    .expect("file marker");
+                body[at..at + 2].copy_from_slice(&[0xe2, 0x82]);
+            }
+            async move {
+                Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
+            }
         };
-        if spec.first {
-            let first = send().await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && status != 200 {
-                return Err(format!("initial {route}: {status} {data:?}").into());
-            }
-        }
-        let before = snapshot(&owner, a.mailbox, b.mailbox).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut notices_a = db.listen(&format!("contact:{}", a.mailbox)).await?;
-        let mut notices_b = db.listen(&format!("contact:{}", b.mailbox)).await?;
-        let response = send().await?;
-        let status = response.status().as_u16();
-        let mut headers = Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if recording && status != spec.wanted {
-            return Err(format!("Go {route}/{label}: expected {}, got {status}: {raw}", spec.wanted).into());
-        }
-        let after = snapshot(&owner, a.mailbox, b.mailbox).await?;
-        let mut audit: Vec<Value> = owner
-            .query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last])
-            .await?
-            .iter()
-            .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
-            .collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            row["id"] = json!("<audit>");
-        }
-        let mut notify = vec![];
-        for (channel, listener) in [("a", &mut notices_a), ("b", &mut notices_b)] {
-            for event in listener.drain(&owner).await? {
-                let payload: Value = serde_json::from_str(&event).unwrap_or(Value::String(event));
-                notify.push(json!({"mailbox":channel,"payload":payload}));
-            }
-        }
-        for row in &mut notify {
-            mask_numbers(row, &ids);
-        }
-        let mask = |text: &str| {
-            let text = names(&mask_ids(text, &ids));
-            // The REV of an exported card is the row's own `updated_at`.
-            let mut out = String::new();
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find("REV:") {
-                let (head, tail) = rest.split_at(at + 4);
-                out.push_str(head);
-                let stamp = tail.get(..16).filter(|t| t.len() == 16 && t.as_bytes()[8] == b'T' && t.ends_with('Z'));
-                if stamp.is_some() {
-                    out.push_str("<updated>");
-                    rest = &tail[16..];
-                } else {
-                    rest = tail;
+        for attempt in 0..=usize::from(spec.first) {
+            let mut expected = snapshot(&owner, &[a.mailbox, b.mailbox]).await?;
+            let mut notices_a = db.listen(&format!("contact:{}", a.mailbox)).await?;
+            let mut notices_b = db.listen(&format!("contact:{}", b.mailbox)).await?;
+            let writes = Receipts::start(&owner, "F17").await?;
+            let mut bells = db.listen("sync").await?;
+            let start = clock(&owner).await?;
+            let reply = Reply::read(send().await?).await;
+            let window = Window(start, clock(&owner).await?);
+            let after = snapshot(&owner, &[a.mailbox, b.mailbox]).await?;
+            let mut notification = json!([]);
+            let mut wakes = vec![];
+            if spec.wanted >= 400 {
+                let problem = check::problem(spec.wanted, "", refusal(route, label)?);
+                reply.json(REQUEST_ID, spec.wanted, &problem, &[])?;
+            } else if route == "csv-preview" {
+                reply.json(REQUEST_ID, 200, &preview(label)?, &[])?;
+            } else if route.ends_with("-export") {
+                export(&reply, route, label, &expected)?;
+            } else {
+                let result = import(route, label, attempt != 0)?;
+                let counts = json!({"imported":result.contacts.len(),"skipped":result.skipped,"errors":result.errors});
+                reply.json(REQUEST_ID, 200, &counts, &[])?;
+                if !result.contacts.is_empty() {
+                    let overwrite = (attempt != 0 && label == "overwrite").then_some(route);
+                    apply(
+                        &mut expected,
+                        &after,
+                        &window,
+                        a.mailbox,
+                        result.contacts,
+                        overwrite,
+                    )?;
+                    notification = json!([{"event":"contact_created","contact_id":null}]);
+                    wakes.push(format!("mailbox:{}:0:Contact", a.mailbox));
                 }
             }
-            out.push_str(rest);
-            out
-        };
-        let text = mask(&raw);
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let mut snapshots = (before, after);
-        for s in [&mut snapshots.0, &mut snapshots.1] {
-            mask_value(s, &mask);
-        }
-        for row in &mut audit {
-            mask_value(row, &mask);
-        }
-        let effects = json!([{"table":"f17-contacts","before":snapshots.0,"after":snapshots.1}]);
-        let mut request = json!({"method":"*","concrete_method":spec.method,"path":"/contacts/import/","external_path":spec.path});
-        request["path"] = json!(if spec.pattern == "/contacts/export/" { "/contacts/export/" } else { "/contacts/import/" });
-        if !spec.body.is_empty() {
-            request["body"] = json!(mask(&spec.body));
-        }
-        if !spec.query.is_empty() {
-            request["query"] = json!(mask(&spec.query));
-        }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
+            check::same("contact state", &expected, &after)?;
+            writes.check(&owner, &window, &[]).await?;
+            if bells.drain(&owner).await? != wakes {
+                return Err("unexpected contact sync wakeups".into());
             }
+            if audit_id(&owner).await? != audit_start {
+                return Err("unexpected contact audit".into());
+            }
+            for (listener, events) in [(&mut notices_a, notification), (&mut notices_b, json!([]))]
+            {
+                let got = listener
+                    .drain(&owner)
+                    .await?
+                    .into_iter()
+                    .map(|e| serde_json::from_str::<Value>(&e))
+                    .collect::<Result<Vec<_>, _>>()?;
+                check::same("contact notices", &events, &json!(got))?;
+            }
+        }
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{route}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/contacts/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{name}.json"));
-        let row_file = dir.join(format!("{name}-row-effects.json"));
-        let route_name = format!("* {} {route}", request["path"].as_str().unwrap());
-        let mutator = matches!(route, "csv-import" | "vcf-import");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            if mutator {
-                record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-            }
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            compared?;
-            if row_file.exists() {
-                let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-                golden::compare(&expected["effects"], &observation["effects"])?;
-            }
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
@@ -708,20 +951,19 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
             a.mailbox, b.mailbox
         ))
         .await?;
+    owner
+        .execute(
+            "DELETE FROM notify_intents WHERE channel='sync' AND payload IN ($1,$2)",
+            &[
+                &format!("mailbox:{}:0:Contact", a.mailbox),
+                &format!("mailbox:{}:0:Contact", b.mailbox),
+            ],
+        )
+        .await?;
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F17' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
-}
-
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

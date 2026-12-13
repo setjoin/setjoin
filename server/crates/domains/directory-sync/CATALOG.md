@@ -1,43 +1,19 @@
-# Directory sync: catalog runtime
+# Directory sync catalog runtime
 
-Moved verbatim from [DOX.md](DOX.md) to keep it under the child budget.
+The [catalog manager](../../worker-adapters/src/directory_sync_workers/catalog.rs) runs when `RUST_WORKERS_ON` selects `identity-source-runtime`. It reads active AD and LDAP sources on `DB_WORKER_DSN`. The source state controls eligibility. The former global identity-model flag was retired in #762.
 
-## Catalog runtime (#400)
+## Reconciliation
 
-Module `src/catalog.rs`: Go's `identitysource.Supervisor` plus `mailserverd`'s
-`identitySourceRuntimeManager` as `IdentitySourceRuntime`. It reads the active catalog `ad`/`ldap`
-sources behind the master gate (`feature.identity_model_v2`, read from the database; Go's in-memory
-toggle is a cache of the same row), starts one loop per source generation (an immediate cycle, then
-one per `AD_SYNC_INTERVAL_MIN` / `LDAP_SYNC_INTERVAL_MIN`, default 15) and runs the shared
-`ldap::normalized::sync_with` under the catalog key (`ldap:*`/`ad:*`). Reconcile order is Go's:
-build what is new or moved, stop what left or moved (a failed build still stops the old
-generation) with every stale worker signalled first and joined against ONE shared 5 s deadline
-(stragglers aborted; `catalog::tests` prove 8 stalled workers stop in ~5 s, not 40 s), start what built; an unreadable catalog or a closed gate stops everything; a source whose secrets/envelope
-cannot be decoded or validated or whose directory client fails to build is isolated, logged,
-and stamped with `last_failure_at`/`last_error_code = 'SOURCE_BUILD_FAILED'` (while any
-stale prior generation is still stopped), rather than aborting boot or reconcile (#186).
-Fetch/bind errors and blocked batch completions also record `last_failure_at` and
-`last_error_code` on `identity_sources` (#186).
-`Notify` wakes it (the `identity-toggle-observer`'s signal), a 30 s poll closes the lost-notification
-window. The decoder is `admin_identity::idv2_source::decode_runtime` passed in by the gateway
-(family crates do not depend on each other); the bind password never reaches `Debug`.
-`AdClient::configured` is `NewConfiguredClient` (exact host:port, `ldaps`/`starttls`, subject
-attribute `objectGUID` or base64 `msDS-ConsistencyGuid`, user filter); the LDAP source uses
-`LdapClient::new` with the same validations as `NewClientWithTransport`.
+Each source generation gets one worker. Its first cycle runs immediately. Subsequent cycles use `AD_SYNC_INTERVAL_MIN` or `LDAP_SYNC_INTERVAL_MIN`, each defaulting to 15 minutes. An observer notification wakes the manager when the catalog changes. A 30-second poll catches missed notifications.
 
-`RUST_WORKERS_ON=identity-source-runtime` activates the catalog worker on
-`DB_WORKER_DSN`. Each effect is a
-reducer call (lease, batch, apply, finish). `catalog::probe` is the dry-run probe of #369.
+Reconciliation builds new and changed generations, stops obsolete workers and starts the successfully built replacements. All workers being stopped share a five-second deadline. The manager signals all of them before joining any of them, then aborts stragglers. An interrupted cycle can resume its durable batch after the lease expires. The catalog tests cover eight stalled workers sharing one deadline.
 
-Parity limits: cycles are cancelled by dropping the future (Go cancels a context; the durable open
-batch is resumed after the lease, as after a crash); a catalog AD source's `userFilter`/`subject`
-are built once per generation; Go's gate reads its in-memory toggle, Rust the row.
+An unreadable catalog fails initial startup. If a later reconciliation loses the authoritative catalog, it stops the managed workers. An invalid envelope, missing secret or client construction failure affects only that source. The old generation stops and the source records `last_failure_at` and `SOURCE_BUILD_FAILED`. Fetch errors, bind errors and blocked batches also update source health.
 
-Oracle: `cargo test -p setjoind --test identity_source_runtime -- --test-threads=1`. Seed a
-catalog (ldap/ad: active, paused, retired, draft; secrets set, envelope without secret, no
-envelope; ldaps and starttls; filters; cursors; down and bad-password directories) and the master
-gate, run frozen Go (its manager reconciles at boot) and the Rust manager once, compare rows and
-directory operations (goldens `identity-source-<case>.json`; no routes, no DNS since catalog
-sources name host and port). Mutants plant a database fault or never start the manager;
-`manager_follows_the_catalog` and `poll_closes_the_lost_notification_window` cover trigger, pause,
-generation bump, gate and poll. Startup guard: `identity_source_startup`.
+## Source configuration and effects
+
+The host supplies the administrative identity decoder. It keeps the bind password out of debug output. The client connects to the configured host and port using LDAPS or StartTLS, applies the configured filter and reads the selected subject attribute. AD supports `objectGUID` and base64-encoded `msDS-ConsistencyGuid`. The [normalized sync worker](../../worker-adapters/src/directory_sync_workers/ldap_normalized.rs) uses the source's own key and reducers for leases, batches, application and completion. `catalog::probe` checks a configuration without starting a managed loop.
+
+## Verification
+
+Use the isolated PostgreSQL lane to run `setjoind --test identity_source_runtime` and the `identity_source_startup` module of `suite_misc`. The [runtime tests](../../../bins/setjoind/tests/identity_source_runtime.rs) use loopback directory peers and independent checks derived from the submitted attributes. They cover active and inactive catalogs, incremental cursors, directory and configuration errors, local user conflicts, applied links, quarantine, source health, sync logs, lease release, notifications, polling and generation changes.

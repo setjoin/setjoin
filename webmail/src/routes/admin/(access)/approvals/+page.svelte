@@ -170,19 +170,15 @@
 		editorOpen = true;
 	}
 
-	async function handleSave(data: Omit<ApprovalPolicy, 'id' | 'createdAt' | 'updatedAt'>) {
-		try {
-			if (editTarget) {
-				await adminUpdateApprovalPolicy(editTarget.id, data);
-			} else {
-				await adminCreateApprovalPolicy(data);
-			}
-			editorOpen = false;
-			showToast(t('admin.approvals.saved'));
-			await loadTab(activeTab);
-		} catch (e) {
-			error = parseError(e).message;
+	async function handleSave(data: Omit<ApprovalPolicy, 'id' | 'createdAt' | 'updatedAt' | 'priority'>) {
+		if (editTarget) {
+			await adminUpdateApprovalPolicy(editTarget.id, data);
+		} else {
+			await adminCreateApprovalPolicy(data);
 		}
+		editorOpen = false;
+		showToast(t('admin.approvals.saved'));
+		await loadTab(activeTab);
 	}
 
 	// ── delete ────────────────────────────────────────────────────────────────

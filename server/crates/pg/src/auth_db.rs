@@ -13,7 +13,7 @@
 #[cfg(any(feature = "mint", feature = "worker-pool"))]
 use crate::AdminWorkerPool;
 use crate::{
-    capability::{run_pool_read_iterated, run_pool_user_command_inner, WorkerAuthInner},
+    capability::{run_pool_user_command_inner, WorkerAuthInner},
     pipeline::{execute_read_pipeline, Preamble},
     AppPool, CommandOutcome, Param, ProvenStatement, ReceiptCommand, Rejection, Row, SqlContract,
     SqlScope, StatementFailure, ToSql, Type,
@@ -231,20 +231,6 @@ impl AuthDb {
             .await
     }
 
-    /// Run a pre-auth or worker `BEGIN READ ONLY` `SELECT` [`SqlContract`] with
-    /// Go-compatible deferred-iteration semantics on the private worker credential.
-    pub async fn read_iterated_contract(
-        &self,
-        contract: &'static SqlContract,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        validate_params(contract, params)?;
-        Self::check_pre_auth_scope(contract)?;
-        self.worker
-            .run_pre_auth_read_iterated(contract.sql, params)
-            .await
-    }
-
     /// Run an actor-scoped read-only `SELECT` [`SqlContract`] with
     /// `SET LOCAL app.current_user_id = actor` on `setjoin_app` (for
     /// `UserScoped`) or `setjoin_worker` (for `WorkerBypass`).
@@ -278,38 +264,6 @@ impl AuthDb {
             SqlScope::WorkerBypass => {
                 self.worker
                     .run_worker_user_scoped_read_pipelined(actor, contract.sql, params)
-                    .await
-            }
-            _ => unreachable!("checked by check_user_scope"),
-        }
-    }
-
-    /// Run an actor-scoped `SELECT` [`SqlContract`] with Go-compatible
-    /// deferred-iteration semantics and `SET LOCAL app.current_user_id = actor`.
-    pub async fn read_user_scoped_iterated_contract(
-        &self,
-        actor: ActorId,
-        contract: &'static SqlContract,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        validate_params(contract, params)?;
-        Self::check_user_scope(contract)?;
-        match contract.scope {
-            SqlScope::UserScoped => {
-                let preamble = Preamble {
-                    mailbox: String::new(),
-                    actor: actor.decimal(),
-                    agent_grant_id: String::new(),
-                    operation_id: None,
-                    audit_keys: self.app.audit_keys_arc().clone(),
-                    lock_key: None,
-                };
-                run_pool_read_iterated(self.app.setjoin_pool(), &preamble, contract.sql, params)
-                    .await
-            }
-            SqlScope::WorkerBypass => {
-                self.worker
-                    .run_worker_user_scoped_read_iterated(actor, contract.sql, params)
                     .await
             }
             _ => unreachable!("checked by check_user_scope"),

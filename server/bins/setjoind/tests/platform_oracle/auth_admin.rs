@@ -1,19 +1,15 @@
-//! F21 `gateway * /auth/admin/` (#365) frozen-Go oracle and native replay.
-//!
-//! Separated from `platform_oracle/terms.rs` because `#365` owns F21 `* /auth/admin/`,
-//! not F08 `/admin/*` / `/terms/*`. Reuses `platform_oracle` fixture, masking, token,
-//! and rate-limit helpers.
+//! Verify the public auth administrator routes with the native listener and
+//! real administrative audit writes. All fixtures are local to this database.
 use super::terms::{expand, whole_window};
-use super::{admin_token, mask_uuids, masked, record};
+use super::{admin_token, commands};
+use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_admin_adapters::auth_admin::AuthAdminRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{
-    catchall::CatchallRoute, jmap::jwks::Jwks, Body, BoxFuture, Intercept, RequestContext,
-    TrustedProxies,
-};
+use setjoin_conformance::check;
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::{catchall::CatchallRoute, jmap::jwks::Jwks, Body, TrustedProxies};
 use setjoin_pg::AppPool;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
@@ -26,38 +22,6 @@ struct Case {
     status: u16,
     burst: Option<usize>,
 }
-
-struct Probe {
-    inner: AuthAdminRoute<Jwks>,
-    changed_status: bool,
-}
-
-impl Intercept for Probe {
-    fn requires_session(&self, r: &Request<Body>) -> bool {
-        self.inner.requires_session(r)
-    }
-
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
-
 fn spec(label: &str) -> Option<Case> {
     let mut c = Case {
         method: "GET",
@@ -169,7 +133,7 @@ fn build_request(case: &Case, user: i64) -> Result<Request<Body>, BoxError> {
     if !origin.is_empty() {
         request = request.header("origin", origin);
     }
-    request = request.header("x-request-id", "gofree-auth-admin-oracle");
+    request = request.header("x-request-id", admin::REQUEST);
     let auth = named("authorization").map_or_else(
         || format!("Bearer {}", admin_token(user)),
         |(_, v)| expand(v, user),
@@ -180,17 +144,12 @@ fn build_request(case: &Case, user: i64) -> Result<Request<Body>, BoxError> {
     Ok(request.body(common::full(""))?)
 }
 
-pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
+pub async fn run(label: &str) -> Result<(), BoxError> {
     let _serial = super::SERIAL.lock().await;
     let case = spec(label).ok_or_else(|| format!("unknown auth-admin case: {label}"))?;
-    let db = Db::for_case("gofree-auth-admin-365").expect("database required");
+    let db = Db::for_case("auth-admin-365").expect("database required");
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "authadmin-actor").await?;
-    let users: Vec<(i64, &str)> = vec![(a.user, "<admin>")];
-    let domain_a: String = owner
-        .query_one("SELECT name FROM domains WHERE id=$1", &[&a.domain])
-        .await?
-        .get(0);
     let role = format!("authadmin-role-{}", a.user);
     let permissions = vec![case.perm];
     owner
@@ -220,24 +179,6 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         .collect();
 
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let authserver_stub = common::fake_upstream(|req| async move {
-            let mut resp = Response::new(common::full(if req.method() == hyper::Method::HEAD {
-                ""
-            } else {
-                "404 page not found\n"
-            }));
-            *resp.status_mut() = hyper::StatusCode::NOT_FOUND;
-            resp.headers_mut()
-                .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
-            resp
-        })
-        .await;
-        let auth_env = [("AUTHSERVER_URL", format!("http://{authserver_stub}"))];
-        let go = common::go_oracle::start_named_with_env(&db, s3, "gofree-auth-admin", &auth_env)
-            .await?;
-        let recording = go.is_some();
-
         let patient = std::time::Duration::from_secs(30);
         let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
@@ -250,20 +191,18 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: AuthAdminRoute::new(exec.clone(), Arc::new(common::recovery_keys()), "mailserver".into()),
-            changed_status: mutant,
-        };
-
-        let edge_limit = (!recording && case.burst.is_some()).then(|| {
+        let adapter = AuthAdminRoute::new(
+            exec.clone(),
+            Arc::new(common::recovery_keys()),
+            "mailserver".into(),
+        );
+        let edge_limit = (case.burst.is_some()).then(|| {
             setjoin_http_adapters::jmap::limit::EdgeLimit::new(
                 setjoin_http_adapters::jmap::limit::Limiter::new(100_000, 60),
             )
         });
         let denylist = common::loaded_denylist(&db).await?;
-        let table = if recording {
-            RouteTable::default()
-        } else {
+        let table = {
             let gate = Arc::new(
                 setjoin_authz::policy_gate::PolicyGate::new(
                     exec,
@@ -271,11 +210,15 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
                     "mailserver",
                 )
                 .with_denylist(denylist)
-                .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+                .with_guest_allowlist(Arc::new(
+                    setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+                )),
             );
             RouteTable::default()
                 .with(adapter)
-                .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate))
+                .with_policy_gate(
+                    setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate),
+                )
                 .with_catchall(CatchallRoute::new())
         };
         let gateway = Gateway::new(
@@ -290,90 +233,102 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
 
-        let last: i64 = owner
-            .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
-            .await?
-            .get(0);
-        if let Some(spend) = case.burst {
-            whole_window(900).await?;
-            for _ in 0..spend {
-                let spent = common::send(address, build_request(&case, a.user)?).await;
-                let st = spent.status().as_u16();
-                let _ = common::body_bytes(spent).await;
-                if st == 429 {
-                    return Err("auth-admin/rate-limit: budget spent before burst ended".into());
+        let outcome = async {
+            let before = commands(&owner).await?;
+            let started = admin::Window::open(&db, &owner).await?;
+            if let Some(spend) = case.burst {
+                whole_window(900).await?;
+                for _ in 0..spend {
+                    let spent = common::send(address, build_request(&case, a.user)?).await;
+                    let st = spent.status().as_u16();
+                    let _ = common::body_bytes(spent).await;
+                    if st != 404 {
+                        return Err(
+                            "auth-admin/rate-limit: expected a miss before exhausting the budget"
+                                .into(),
+                        );
+                    }
                 }
             }
-        }
-        let response = common::send(address, build_request(&case, a.user)?).await;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(
-                name.to_string(),
-                json!(response
-                    .headers()
-                    .get_all(name)
-                    .iter()
-                    .map(|v| v.to_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()),
-            );
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let mut audit: Vec<Value> = owner
-            .query(
-                "SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id",
-                &[&last],
-            )
-            .await?
-            .iter()
-            .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
-            .collect::<Result<_, _>>()?;
-        let names = |text: &str| text.replace(&domain_a, "host-a.test");
-        for row in &mut audit {
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) {
-                    row[key] = json!("<checksum>");
+            let response = common::send(address, build_request(&case, a.user)?).await;
+
+            let reply = admin::Reply::read(response).await?;
+            let observed = started.collect().await?;
+            let mut audits = vec![];
+            match case.status {
+                401 if label == "guest" => {
+                    reply.problem(&check::problem(401, "", "Unauthorized"))?
                 }
+                401 => reply.with_headers(
+                    401,
+                    &check::problem(401, "", "Unauthorized"),
+                    &[(
+                        "www-authenticate",
+                        r#"Negotiate, Bearer realm="mailserver""#,
+                    )],
+                )?,
+                403 if label == "csrf" => reply
+                    .problem(&json!({"status":403,"title":"csrf_failed",
+                "detail":"CSRF validation failed","type":"about:blank","instance":""}))?,
+                403 => {
+                    let path = case.external.strip_prefix("/api").unwrap_or(case.external);
+                    audits.push(admin::denied(path, "identity.write"));
+                    reply.problem(&check::problem(403, "", "Forbidden"))?;
+                }
+                429 => reply.problem(&check::problem(429, "", "rate limit exceeded"))?,
+                404 => {
+                    let text = b"404 page not found\n";
+                    check::reply(
+                        reply.status,
+                        &reply.headers,
+                        text,
+                        404,
+                        Some("text/plain; charset=utf-8"),
+                    )?;
+                    check::api_headers(&reply.headers, admin::REQUEST, &[])?;
+                    let wanted = if case.method == "HEAD" {
+                        &[][..]
+                    } else {
+                        text.as_slice()
+                    };
+                    if reply.bytes != wanted {
+                        return Err("unexpected admin miss response".into());
+                    }
+                }
+                307 => {
+                    let path = if label == "bare-query" {
+                        "/auth/admin/?next=1"
+                    } else {
+                        "/auth/admin/"
+                    };
+                    let (media, body) = if case.method == "POST" {
+                        (None, String::new())
+                    } else {
+                        (
+                            Some("text/html; charset=utf-8"),
+                            format!("<a href=\"{path}\">Temporary Redirect</a>.\n\n"),
+                        )
+                    };
+                    check::reply(reply.status, &reply.headers, &reply.bytes, 307, media)?;
+                    check::api_headers(&reply.headers, admin::REQUEST, &[("location", path)])?;
+                    if reply.bytes != body.as_bytes() {
+                        return Err("unexpected admin redirect response".into());
+                    }
+                }
+                _ => return Err("unknown auth-admin assertion".into()),
             }
-            *row = masked(row.clone(), &users, &names)?;
-        }
-        if recording && case.status != 0 && status != case.status {
-            return Err(format!("Go auth-admin/{label}: expected {}, got {status}: {raw}", case.status).into());
-        }
-        if let Some(date) = headers.get_mut("date") {
-            *date = json!(["<timestamp>"]);
-        }
-        let text = mask_uuids(&names(&raw));
-        if case.method == "HEAD" {
-            let length = headers.remove("content-length");
-            if !recording && length != Some(json!(["19"])) {
-                return Err(format!(
-                    "auth-admin/{label}: expected HEAD content-length 19, got {length:?}"
-                )
-                .into());
+            observed.verify(&audits, &[])?;
+            let after = commands(&owner).await?;
+            let added: Vec<_> = after
+                .iter()
+                .filter(|(id, _)| !before.contains_key(*id))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if added != vec!["console.denied"; audits.len()]
+                || before.iter().any(|(id, cmd)| after.get(id) != Some(cmd))
+            {
+                return Err("unexpected administrative receipts".into());
             }
-        } else if let Some(length) = headers.get_mut("content-length") {
-            *length = json!([text.len().to_string()]);
-        }
-        let observation = json!({
-            "request": {
-                "method": "*",
-                "path": "/auth/admin/",
-                "wire_method": case.method,
-                "external_path": case.external,
-            },
-            "response": {
-                "status": status,
-                "headers": headers,
-                "body": text,
-            },
-            "effects": [{"table": "none", "before": [], "after": []}],
-            "audit": audit,
-            "notify": [],
-        });
-        if !recording {
             let metrics = common::send(
                 address,
                 Request::get("/_gateway/metrics").body(common::full(""))?,
@@ -381,35 +336,13 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
             .await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
-        }
-        server.abort();
 
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/platform/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("auth-admin-{label}.json"));
-        let route_name = "* /auth/admin/";
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(
-                &file,
-                &json!({"format": 1, "route": route_name, "case": label, "go_source": source, "observation": observation}),
-            )?;
-        } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") {
-                    return Err(format!("mutant failed outside response status: {error}").into());
-                }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            compared?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
+            Ok::<_, BoxError>(())
         }
-        Ok::<_, BoxError>(())
+        .await;
+        server.abort();
+        let _ = server.await;
+        outcome
     }
     .await;
 
@@ -439,10 +372,10 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
 
 /// Verifies `POST /api/auth/admin/users/1/impersonate` dispatches to `rust-auth`
 /// with `/api` stripped instead of being captured by `* /auth/admin/`, and that an active guest
-/// is rejected by `PolicyGateHttpAdapter` (`404`) with zero Go hops.
+/// is rejected by `PolicyGateHttpAdapter` (`404`) before forwarding.
 pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
     let _serial = super::SERIAL.lock().await;
-    let db = Db::for_case("gofree-auth-admin-routing-365").expect("database required");
+    let db = Db::for_case("auth-admin-routing-365").expect("database required");
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "authadmin-route").await?;
     let email: String = owner

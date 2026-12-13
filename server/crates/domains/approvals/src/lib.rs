@@ -133,12 +133,12 @@ pub async fn my_approvals(
         my_requests: mine.iter().map(item).collect::<Result<_, _>>()?,
         pending_for_me: pending.iter().map(item).collect::<Result<_, _>>()?,
     })
-    .map(|s| go_json(&s) + "\n")
+    .map(|s| compact_json(&s) + "\n")
     .map_err(|_| invalid())
 }
 
 /// encoding/json's HTML escaping, also applied to RawMessage fields.
-pub fn go_json(s: &str) -> String {
+pub fn compact_json(s: &str) -> String {
     let (mut compact, mut quoted, mut escaped) = (String::with_capacity(s.len()), false, false);
     for ch in s.chars() {
         if quoted {
@@ -158,11 +158,6 @@ pub fn go_json(s: &str) -> String {
         }
     }
     compact
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
 }
 
 /// Requester-bound cancellation. The existing reducer commits its pending
@@ -358,7 +353,7 @@ pub async fn policies(
         });
     }
     serde_json::to_string(&policies)
-        .map(|s| go_json(&s) + "\n")
+        .map(|s| compact_json(&s) + "\n")
         .map_err(|_| invalid())
 }
 
@@ -636,7 +631,7 @@ pub async fn audit_requests(
         })
         .collect::<Vec<_>>();
     serde_json::to_string(&items)
-        .map(|s| go_json(&s) + "\n")
+        .map(|s| compact_json(&s) + "\n")
         .map_err(|_| invalid())
 }
 

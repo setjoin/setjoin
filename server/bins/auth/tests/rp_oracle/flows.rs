@@ -1,37 +1,25 @@
 use super::*;
-use setjoin_conformance::golden;
-pub(super) struct Env {
+use super::observation::Watch;
+use common::factors::{verify,problem};
+pub(crate) struct Env {
     pub c: tokio_postgres::Client,
     pub gw: Server,
-    pub mutation: Arc<std::sync::atomic::AtomicBool>,
-    listener: Option<setjoin_identity::rp::Listener>,
     auth: Server,
     pub idp: idp::Idp,
     old: Option<String>,
     old_rate: Option<bool>,
     old_sentinel: Option<(String, bool)>,
-    pub recording: bool,
 }
 const CONFIG: &str = "oidc_provider_idfed2_config";
 impl Env {
-    pub async fn start(mutant: bool) -> Result<Self, Err> {
-        Self::issuer(mutant, idp::ISSUER).await
+    pub async fn start(outer:bool)->Result<Self,Err>{
+        Self::issuer(outer,idp::ISSUER).await
     }
-    pub async fn issuer(mutant: bool, issuer: &str) -> Result<Self, Err> {
-        Self::configured(mutant, issuer, json!({})).await
+    pub async fn issuer(outer:bool,issuer:&str)->Result<Self,Err>{
+        Self::configured(outer,issuer,json!({})).await
     }
-    pub async fn configured(mutant: bool, issuer: &str, extra: Value) -> Result<Self, Err> {
-        Self::start_with_serving(mutant, issuer, extra, false).await
-    }
-    pub async fn worker_test() -> Result<Self, Err> {
-        Self::start_with_serving(false, idp::ISSUER, json!({}), true).await
-    }
-    async fn start_with_serving(
-        mutant: bool,
-        issuer: &str,
-        extra: Value,
-        use_native_serving: bool,
-    ) -> Result<Self, Err> {
+    pub async fn worker_test()->Result<Self,Err>{Self::start(true).await}
+    pub async fn configured(outer:bool,issuer:&str,extra:Value)->Result<Self,Err>{
         let db = Db::for_case("IDFED2-rp").expect("assigned DB required");
         let c = db.connect().await?;
         c.query_one(
@@ -79,77 +67,21 @@ impl Env {
         c.execute("INSERT INTO system_config(key,value,encrypted) VALUES($1,$2::text::jsonb,false) ON CONFLICT(key) DO UPDATE SET value=excluded.value,encrypted=false",&[&sentinel_key,&sentinel.to_string()]).await?;
         let mut cfg = Config::for_secret(fixture()["secret"].as_str().unwrap().into());
         cfg.signing_alg = "ES256".into();
-        cfg.dsn = db.dsn.clone();
+        cfg.dsn=db.app_dsn().to_owned();
+        cfg.worker_dsn=Some(db.worker_dsn().to_owned());
         cfg.direct_dsn = db.direct.clone();
         cfg.oidc_rp_enabled = true;
         let native = Arc::new(
             AuthServer::load_with_rp_http(
-                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap(),
                 cfg,
                 idp::http()?,
             )
             .await?,
         );
-        let record = std::env::var("GOFREE_RECORD_UPSTREAM").ok();
-        let recording = record.is_some();
-        assert!(!mutant || !recording);
-        let mutation = Arc::new(std::sync::atomic::AtomicBool::new(mutant));
-        let (auth, listener) = if use_native_serving {
-            let tcp = TcpListener::bind("127.0.0.1:0").await?;
-            let addr = tcp.local_addr()?;
-            let (stop, rx) = oneshot::channel();
-            let task = tokio::spawn(setjoin_auth::serve_until(native, tcp, None, async {
-                let _ = rx.await;
-            }));
-            let auth = Server {
-                stop: Some(stop),
-                task,
-                addr,
-            };
-            (auth, None)
-        } else {
-            let listener = if recording {
-                None
-            } else {
-                native.start_rp_listener().await
-            };
-            (auth_server_armed(native, mutation.clone()).await, listener)
-        };
-        let gw = gateway_mode(auth.addr, record, true).await;
-        if recording {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            loop {
-                let response = request(
-                    gw.addr,
-                    "GET",
-                    &format!("/auth/oidc/login?provider={sentinel_name}"),
-                    String::new(),
-                    &[],
-                )
-                .await?;
-                if response.0 == 302 {
-                    break;
-                }
-                if tokio::time::Instant::now() > deadline {
-                    return Err(
-                        format!("Go provider never loaded: {} {}", response.0, response.2).into(),
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-        Ok(Self {
-            c,
-            gw,
-            auth,
-            idp,
-            old,
-            old_rate,
-            old_sentinel,
-            recording,
-            listener,
-            mutation,
-        })
+        let auth=auth_server(native).await;
+        let gw=gateway(auth.addr,outer).await;
+        Ok(Self{c,gw,auth,idp,old,old_rate,old_sentinel})
     }
     pub async fn configure(&self, extra: Value) -> Result<(), Err> {
         self.c.execute("UPDATE system_config SET value=value||$1::text::jsonb WHERE key='oidc_provider_idfed2_config'",&[&extra.to_string()]).await?;
@@ -177,7 +109,6 @@ impl Env {
     }
     pub async fn close(self) -> Result<(), Err> {
         let metrics = request(self.gw.addr, "GET", "/_gateway/metrics", String::new(), &[]).await;
-        drop(self.listener);
         self.gw.close().await;
         self.auth.close().await;
         self.idp.close().await;
@@ -233,14 +164,29 @@ impl Env {
                 .await?;
         }
         let metrics = metrics?;
-        if !self.recording && !setjoin_conformance::active_metrics(&metrics.2) {
+        if !setjoin_conformance::active_metrics(&metrics.2) {
             return Err("invalid host metrics".into());
         }
-        super::observation::regeneration_guard();
         Ok(())
     }
 }
-pub(super) fn cookies(headers: &Value) -> std::collections::BTreeMap<String, String> {
+
+pub(crate) const LOGIN:&str="/auth/oidc/login";
+pub(crate) const CALLBACK:&str="/auth/oidc/callback";
+pub(crate) type Flow=std::collections::BTreeMap<String,String>;
+
+pub(crate) async fn both(kind:&str,extra:Value,run:impl AsyncFn(&Env,&str)->Result<(),Err>)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    for outer in [false,true]{
+        let env=Env::configured(outer,idp::ISSUER,extra.clone()).await?;
+        let result=run(&env,kind).await;
+        env.close().await?;
+        result?;
+    }
+    Ok(())
+}
+
+pub(crate) fn cookies(headers: &Value) -> std::collections::BTreeMap<String, String> {
     headers["set-cookie"]
         .as_array()
         .into_iter()
@@ -251,98 +197,121 @@ pub(super) fn cookies(headers: &Value) -> std::collections::BTreeMap<String, Str
         })
         .collect()
 }
-pub(super) fn normalize_flow(
-    response: (u16, Value, String),
-) -> Result<(Value, std::collections::BTreeMap<String, String>), Err> {
-    use base64::{
-        engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
-        Engine,
-    };
-    use sha2::{Digest, Sha256};
-    let mut headers = response.1;
-    let values = cookies(&headers);
-    if response.0 != 302 {
-        return Ok((
-            json!({"status":response.0,"headers":headers,"body":response.2}),
-            values,
-        ));
-    }
-    let location = headers["location"]
-        .as_str()
-        .ok_or("missing RP redirect")?
-        .to_owned();
-    let query =
-        setjoin_identity::issuance::query(location.split_once('?').ok_or("missing IdP query")?.1);
-    let get = |key: &str| values.get(key).ok_or("missing flow cookie");
-    let state = get("oidc_state")?;
-    let nonce = get("oidc_nonce")?;
-    let verifier = get("oidc_verifier")?;
-    if URL_SAFE.decode(state)?.len() != 16
-        || URL_SAFE.decode(nonce)?.len() != 16
-        || URL_SAFE_NO_PAD.decode(verifier)?.len() != 32
-    {
-        return Err("flow entropy shape differs from Go".into());
-    }
-    if query.get("state") != Some(state)
-        || query.get("nonce") != Some(nonce)
-        || query.get("code_challenge")
-            != Some(&URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
-    {
-        return Err("cookie/redirect/PKCE binding failed".into());
-    }
-    let challenge = query["code_challenge"].clone();
-    let mut text =
-        serde_json::to_string(&json!({"status":response.0,"headers":headers,"body":response.2}))?;
-    for (raw, placeholder) in [
-        (state, "_state"),
-        (nonce, "_nonce"),
-        (verifier, "_verifier"),
-        (&challenge, "_challenge"),
-    ] {
-        let encoded = setjoin_identity::oidc::query_response("", &[("x", raw)], false)
-            .strip_prefix("?x=")
-            .unwrap()
-            .to_owned();
-        text = text
-            .replace(&encoded, placeholder)
-            .replace(raw, placeholder);
-    }
-    headers = serde_json::from_str::<Value>(&text)?;
-    Ok((headers, values))
+
+pub(crate) fn linked_flow(reply:Reply)->Result<Flow,Err>{
+    let fields=cookies(&reply.1);
+    let seal=fields.get("identity_link_flow").ok_or("no sealed link")?;
+    flow(reply,"POST",Some(seal))
 }
-pub(super) async fn login(kind: &str, mutant: bool) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
-    let env = Env::start(mutant).await?;
-    let result=async{
+
+pub(crate) fn flow(reply:Reply,method:&str,link:Option<&str>)->Result<Flow,Err>{
+    use base64::{engine::general_purpose::{URL_SAFE,URL_SAFE_NO_PAD},Engine};
+    use sha2::{Digest,Sha256};
+    let values=cookies(&reply.1);
+    let get=|name:&str|values.get(name).ok_or("missing flow cookie");
+    let state=get("oidc_state")?;
+    let nonce=get("oidc_nonce")?;
+    let verifier=get("oidc_verifier")?;
+    if URL_SAFE.decode(state)?.len()!=16 || URL_SAFE.decode(nonce)?.len()!=16
+        || URL_SAFE_NO_PAD.decode(verifier)?.len()!=32 || state==nonce{
+        return Err("wrong RP state, nonce or verifier".into())
+    }
+    let challenge=URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let query=form_urlencoded::Serializer::new(String::new()).extend_pairs([
+        ("client_id",idp::CLIENT),("code_challenge",&challenge),("code_challenge_method","S256"),
+        ("nonce",nonce),("redirect_uri",idp::REDIRECT),("response_type","code"),
+        ("scope","openid email profile groups"),("state",state),
+    ]).finish();
+    let location=format!("{}/authorize?{query}",idp::ISSUER);
+    let mut set=Vec::new();
+    if let Some(seal)=link{
+        set.push(format!("identity_link_flow={seal}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax"));
+    }
+    for (name,value) in [("oidc_state",state.as_str()),("oidc_nonce",nonce.as_str()),
+        ("oidc_provider","idfed2"),("oidc_verifier",verifier.as_str())]{
+        set.push(format!("{name}={value}; Max-Age=600; HttpOnly; SameSite=Lax"));
+    }
+    let mut headers=json!({"location":location,"set-cookie":set});
+    if method!="POST"{headers["content-type"]=json!("text/html; charset=utf-8");}
+    let body=if method=="GET"{format!("<a href=\"{}\">Found</a>.\n\n",location.replace('&',"&amp;"))}else{String::new()};
+    verify(if link.is_some(){"/auth/oidc/link"}else{LOGIN},reply,(302,headers,json!(body)))?;
+    Ok(values)
+}
+
+pub(crate) fn cleared(mut expected:Expected,full:bool)->Expected{
+    let names=["oidc_state","oidc_verifier","oidc_nonce","oidc_provider"];
+    let mut cookies=names[..if full{4}else{2}].iter().map(|name|json!(format!("{name}=; Max-Age=0; HttpOnly; SameSite=Lax"))).collect::<Vec<_>>();
+    if let Some(rest)=expected.1["set-cookie"].as_array(){cookies.extend(rest.iter().cloned());}
+    expected.1["set-cookie"]=json!(cookies);
+    expected
+}
+
+pub(crate) async fn unavailable(env:&Env)->Result<(),Err>{
+    let watch=Watch::public(env).await?;
+    let reply=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;
+    verify(LOGIN,reply,problem(400,LOGIN,"unknown OIDC provider"))?;
+    watch.unchanged(env).await
+}
+
+pub(crate) async fn login_flow(env:&Env)->Result<Flow,Err>{
+    let watch=Watch::public(env).await?;
+    let reply=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;
+    let values=flow(reply,"GET",None)?;
+    watch.unchanged(env).await?;
+    Ok(values)
+}
+
+#[tokio::test]
+async fn providers_are_public_on_both_listeners() {
+    both("providers", json!({}), async |env, _| {
+        let watch = Watch::public(env).await?;
+        let path = "/auth/oidc/providers";
+        let headers = [("cookie", "access_token=unused")];
+        let (status, fields, raw) =
+            request(env.gw.addr, "GET", path, String::new(), &headers).await?;
+        assert_eq!(status, 200);
+        assert_eq!(fields["cache-control"], "no-store");
+        assert_eq!(fields["content-type"], "application/json");
+        let length = raw.len();
+        let body: Value = serde_json::from_str(&raw)?;
+        let entries = body["providers"].as_array().ok_or("missing providers")?;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&json!({"name":"idfed2"})));
+        assert!(entries
+            .iter()
+            .all(|p| p.as_object().is_some_and(|o| o.len() == 1)
+                && p["name"].as_str().is_some_and(|name| !name.is_empty())));
+        let (status, fields, raw) =
+            request(env.gw.addr, "HEAD", path, String::new(), &headers).await?;
+        assert_eq!(status, 200);
+        assert_eq!(fields["cache-control"], "no-store");
+        assert_eq!(fields["content-length"], length.to_string());
+        assert!(raw.is_empty());
+        watch.unchanged(env).await
+    })
+    .await
+    .unwrap();
+}
+
+pub(crate) async fn login(kind:&str)->Result<(),Err>{
+    both(kind,json!({}),async|env,kind|{
+        let watch=Watch::public(env).await?;
         let method=if kind=="head"{"HEAD"}else{"GET"};
         let query=if kind=="invalid-input"{"provider=missing"}else{"provider=idfed2"};
         let headers=if kind=="cross-tenant"{vec![("authorization","Bearer foreign"),("x-user-id","9999")]}else{vec![]};
         let response=request(env.gw.addr,method,&format!("/auth/oidc/login?{query}"),if kind=="invalid-input"{"{".into()}else{String::new()},&headers).await?;
-        let (response,_)=normalize_flow(response)?;
-        let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/oidc/login","case":format!("login-{kind}"),"observation":{"request":{"method":method,"path":"/auth/oidc/login","query":query},"response":response,"effects":[],"audit":[],"notify":[]}});
-        let expected_status=if kind=="invalid-input"{400}else{302};
-        if !mutant&&actual["observation"]["response"]["status"]!=expected_status{return Err(format!("login status: {}",actual["observation"]["response"]).into());}
-        let path=corpus().join("goldens").join(format!("login-{kind}.json"));
-        if env.recording&&!path.exists(){std::fs::create_dir_all(path.parent().unwrap())?;golden::record(&path,&actual)?;}
-        // #548: the login flow cookies are Lax; the pinned divergence supplies the reviewed expectation.
-        let expected:Value=if mutant{super::observation::pinned_for(&path)?}else{super::observation::expected_for(&path,&actual)?};
-        if mutant{
-            let error=golden::compare(&expected,&actual).expect_err("HTTP status mutant escaped");
-            if !error.contains("/observation/response/status"){return Err(error.into());}
-            println!("MUTANT-REJECTED: GET /auth/oidc/login :: status");
-        }else{golden::compare(&expected,&actual)?;}
-        if mutant{super::observation::compare(&actual,true)?;}else{super::observation::replay(&actual,env.recording)?;}
-        println!("GOLDEN-REPLAY: GET /auth/oidc/login :: login-{kind}");Ok::<(),Err>(())
-    }.await;
-    env.close().await?;
-    result
+        match kind{
+            "invalid-input"=>verify(LOGIN,response,problem(400,LOGIN,"unknown OIDC provider"))?,
+            "head"|"success"|"cross-tenant"=>{flow(response,method,None)?;}
+            _=>return Err("unknown login check".into())
+        }
+        watch.unchanged(env).await
+    }).await
 }
 
-pub(super) async fn callback_guard(kind: &str) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
-    let env = Env::start(false).await?;
-    let result=async{
-        env.idp.state.calls.lock().unwrap().clear();
+pub(crate) async fn callback_guard(kind:&str)->Result<(),Err>{
+    both(kind,json!({}),async|env,kind|{
+        let watch=Watch::public(env).await?;
         let query=if kind=="redirect-mismatch"{"state=foreign-flow&code=invalid&redirect_uri=https%3A%2F%2Fforeign.test%2Fcallback"}else{"state=foreign-flow&code=invalid"};
         let cookie=match kind{
             "missing-verifier"=>"oidc_state=foreign-flow",
@@ -353,23 +322,21 @@ pub(super) async fn callback_guard(kind: &str) -> Result<(), Err> {
             _=>""};
         let headers=if cookie.is_empty(){vec![]}else{vec![("cookie",cookie)]};
         let response=request(env.gw.addr,"GET",&format!("/auth/oidc/callback?{query}"),String::new(),&headers).await?;
-        let calls=env.idp.state.calls.lock().unwrap().clone();
-        let mut actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/oidc/callback","case":format!("callback-{kind}"),"observation":{"request":{"method":"GET","path":"/auth/oidc/callback","query":query},"response":{"status":response.0,"headers":response.1,"body":response.2},"effects":[],"audit":[],"notify":[],"outbound":calls}});
-        if !cookie.is_empty(){actual["observation"]["request"]["cookie"]=json!(cookie);}
-        if actual["observation"]["response"]["status"]!=400{return Err(format!("callback flow state status: {}",actual["observation"]["response"]).into());}
-        let path=corpus().join("goldens").join(format!("callback-{kind}.json"));
-        if env.recording&&!path.exists(){golden::record(&path,&actual)?;}
-        let expected=super::observation::expected_for(&path,&actual)?;
-        golden::compare(&expected,&actual)?;
-        super::observation::replay(&actual,env.recording)?;
-        println!("GOLDEN-REPLAY: GET /auth/oidc/callback :: callback-{kind}");Ok::<(),Err>(())
-    }.await;
-    env.close().await?;
-    result
+        let detail=match kind{
+            "invalid-input"=>"invalid state",
+            "missing-verifier"=>"missing code verifier",
+            "bad-verifier"=>"invalid code verifier",
+            "missing-provider"=>"missing provider",
+            "unknown-provider"=>"unknown OIDC provider",
+            "redirect-mismatch"=>"redirect_uri mismatch",
+            _=>return Err("unknown callback guard".into())
+        };
+        verify(CALLBACK,response,problem(400,CALLBACK,detail))?;
+        watch.unchanged(env).await
+    }).await
 }
 
-pub(super) async fn token_claims(kind: &str) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
+pub(crate) async fn token_claims(kind:&str)->Result<(),Err>{
     // Configuration that changes provider rows must be written before the registry loads and the
     // listener starts: a live `configure()` queues reloads that can still be running (each one
     // fetching discovery) after the observation below clears the IdP call log.
@@ -384,10 +351,8 @@ pub(super) async fn token_claims(kind: &str) -> Result<(), Err> {
     } else {
         json!({})
     };
-    let env = Env::configured(false, idp::ISSUER, extra).await?;
-    let result=async{
-        let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;
-        let (_,flow)=normalize_flow(response)?;
+    both(kind,extra,async|env,kind|{
+        let flow=login_flow(env).await?;
         let mut sent=flow.clone();
         if kind=="pkce-mismatch"{sent.insert("oidc_verifier".into(),"b".repeat(43));}
         if kind=="missing-nonce-cookie"{sent.remove("oidc_nonce");}
@@ -412,20 +377,26 @@ pub(super) async fn token_claims(kind: &str) -> Result<(), Err> {
             _=>{},
         }
         let code=env.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],extra);
-        env.idp.state.calls.lock().unwrap().clear();
-        let path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
+        let watch=Watch::public(env).await?;
+        let path=callback_path(&flow["oidc_state"],&code);
         let response=request(env.gw.addr,"GET",&path,String::new(),&[("cookie",&cookie)]).await?;
-        let calls=env.idp.state.calls.lock().unwrap().clone();
-        let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/oidc/callback","case":format!("callback-{kind}"),"observation":{"request":{"method":"GET","path":"/auth/oidc/callback","query":"code=_code&state=_state","cookie":"_bound-flow"},"response":{"status":response.0,"headers":response.1,"body":response.2},"effects":[],"audit":[],"notify":[],"outbound":calls}});
-        let expected_status=if matches!(kind,"bad-nonce"|"missing-nonce-cookie"|"no-email"){400}else if matches!(kind,"unverified-email"|"multi-audience-azp"|"valid-at-hash"|"client-secret"){403}else{401};
-        if actual["observation"]["response"]["status"]!=expected_status{return Err(format!("callback claims status: {}",actual["observation"]["response"]).into());}
-        let path=corpus().join("goldens").join(format!("callback-{kind}.json"));
-        if env.recording&&!path.exists(){golden::record(&path,&actual)?;}
-        let expected=super::observation::expected_for(&path,&actual)?;
-        golden::compare(&expected,&actual)?;
-        super::observation::replay(&actual,env.recording)?;
-        println!("GOLDEN-REPLAY: GET /auth/oidc/callback :: callback-{kind}");Ok::<(),Err>(())
-    }.await;
-    env.close().await?;
-    result
+        let (status,detail,full)=match kind{
+            "pkce-mismatch"|"bad-signature"|"bad-issuer"|"bad-audience"|"multi-audience-no-azp"|"bad-azp"|
+            "expired"|"future-iat"|"bad-at-hash"=>(401,"token exchange failed",false),
+            "missing-nonce-cookie"|"bad-nonce"=>(400,"invalid nonce",false),
+            "unverified-email"|"valid-at-hash"|"multi-audience-azp"|"client-secret"=>(403,"email not verified by provider",true),
+            "no-email"=>(400,"no email in ID token",true),
+            "invalid-groups"=>(401,"invalid OIDC group assertion",true),
+            "unknown-user"=>(401,"user not found",true),
+            _=>return Err("unknown assertion outcome".into()),
+        };
+        verify(CALLBACK,response,cleared(problem(status,CALLBACK,detail),full))?;
+        let observation=watch.finish(env).await?;
+        observation.calls(&code,&sent["oidc_verifier"],kind)?;
+        observation.verify(&[])
+    }).await
+}
+pub(crate) fn callback_path(state:&str,code:&str)->String{
+    let query=form_urlencoded::Serializer::new(String::new()).extend_pairs([("code",code),("state",state)]).finish();
+    format!("{CALLBACK}?{query}")
 }

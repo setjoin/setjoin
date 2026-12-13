@@ -1,4 +1,6 @@
-//! The SMTP batch store's frozen-Go gauges reach the real authenticated dashboard.
+//! The SMTP batch store's load, cache and memory gauges reach the real authenticated dashboard.
+#[path = "../../../crates/protocols/smtp/tests/support/inbound_host.rs"]
+mod incoming;
 use crate::common;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
@@ -8,11 +10,7 @@ use setjoin_admin_adapters::mail_security::MailSecurityRoute;
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::watch,
-};
+use tokio::{net::TcpListener, sync::watch};
 
 #[tokio::test]
 async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
@@ -36,7 +34,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
         .unwrap();
     owner.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) SELECT 9348011,id,9348011,false FROM admin_role_groups WHERE name=$1", &[&role]).await.unwrap();
     let corpus: Value = serde_json::from_str(include_str!(
-        "../../../crates/protocols/smtp/oracle/security-ftrl-go.json"
+        "../../../crates/protocols/smtp/oracle/security-ftrl-requests.json"
     ))
     .unwrap();
     let case = corpus
@@ -45,7 +43,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
         .iter()
         .find(|c| c["name"] == "ftrl-batch-reuse")
         .unwrap();
-    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap();
     let stats = setjoin_spam::process_stats();
     let store = Arc::new(
         setjoin_spam::Store::new(Arc::new(setjoin_smtp::SpamModelPool(worker.clone())))
@@ -68,8 +66,8 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
     let (stop, rx) = watch::channel(false);
     let smtp_task = tokio::spawn(smtp.serve(listener, rx));
     let route = MailSecurityRoute::new(
-        common::patient_exec(db.app.as_deref().unwrap(), 2).unwrap(),
-        common::patient_worker(&db.dsn, 2).unwrap(),
+        common::patient_exec(db.app_dsn(), 2).unwrap(),
+        common::patient_worker(db.worker_dsn(), 2).unwrap(),
         Arc::new(common::recovery_keys()),
         "mailserver".into(),
     );
@@ -86,7 +84,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
     let http = listener.local_addr().unwrap();
     let gateway_task = tokio::spawn(gateway.serve(listener));
     let token = common::recovery_token_with(9348011, json!({"admin":true}));
-    let check = |expected: Value| {
+    let check = |loads: u64, hits: u64, models: u64| {
         let token = token.clone();
         async move {
             let response = common::send(
@@ -103,57 +101,30 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
             let body: Value =
                 serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
-            for (field, observed) in [
-                ("batch_load_loads", "Loads"),
-                ("batch_load_hits", "Hits"),
-                ("batch_load_resident_models", "ResidentModels"),
-                ("batch_load_resident_bytes", "ResidentBytes"),
+            // An FTRL batch holds one u64 counter and three f64 arrays of 2^20 entries per model.
+            let bytes_per_model = 8 + 3 * 8 * (1 << 20);
+            for (field, expected) in [
+                ("batch_load_loads", loads),
+                ("batch_load_hits", hits),
+                ("batch_load_resident_models", models),
+                ("batch_load_resident_bytes", models * bytes_per_model),
             ] {
-                assert_eq!(body[field], expected[observed], "SMTP store gauge {field}");
+                assert_eq!(body[field], expected, "SMTP store gauge {field}");
             }
         }
     };
     let result = std::panic::AssertUnwindSafe(async {
-        let mut socket = TcpStream::connect(address).await.unwrap();
-        let mut batch_checks = 0usize;
-        for step in case["steps"].as_array().unwrap() {
-            socket
-                .write_all(step["send"].as_str().unwrap().as_bytes())
-                .await
-                .unwrap();
-            let mut reply = Vec::new();
-            for _ in 0..step["lines"].as_u64().unwrap() {
-                loop {
-                    let mut byte = [0];
-                    tokio::time::timeout(Duration::from_secs(10), socket.read_exact(&mut byte))
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    reply.push(byte[0]);
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                }
-            }
-            assert_eq!(
-                String::from_utf8(reply).unwrap(),
-                step["reply"].as_str().unwrap()
-            );
-            if let Some(expected) = step.get("batch_stats") {
-                // #322/#325: frozen Go left Hits=0 on cache reuse; Rust increments Hits on the reused load.
-                let mut adjusted = expected.clone();
-                if batch_checks > 0 {
-                    adjusted["Hits"] = json!(batch_checks);
-                }
-                batch_checks += 1;
-                check(adjusted).await;
-            }
-        }
-        let mut byte = [0];
-        assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
-        // Wait for the closed session's monitoring row, after its batch was dropped.
-        for _ in 0..100 {
-            if owner
+        check(0, 0, 0).await;
+        let mut client = incoming::Client::begin(address, case, "").await;
+        client.deliver().await;
+        client.noop().await;
+        check(1, 0, 1).await;
+        client.deliver().await;
+        client.noop().await;
+        check(1, 1, 1).await;
+        client.quit().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while owner
                 .query_one(
                     "SELECT count(*) FROM smtp_sessions WHERE remote_ip='127.0.0.1'",
                     &[],
@@ -161,17 +132,14 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
                 .await
                 .unwrap()
                 .get::<_, i64>(0)
-                == 0
+                != 0
             {
-                break;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let mut after = case["batch_stats_after"].clone();
-        if batch_checks > 1 {
-            after["Hits"] = json!(batch_checks - 1);
-        }
-        check(after).await;
+        })
+        .await
+        .expect("closed SMTP session still registered");
+        check(1, 1, 0).await;
     })
     .catch_unwind()
     .await;

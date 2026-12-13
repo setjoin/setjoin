@@ -1,9 +1,11 @@
-//! #357/#378: `/auth/*` spellings no inventory row claims get frozen Go's root-mux
-//! answer natively (slash redirect, SPA or 404), never Go auth; the redirect runs after
-//! CSRF, both budgets and admission; adapter-less local rows keep today's Go fallback.
-//! A2: without a deployment verifier the guest belt fails closed (D-357a-1).
+//! Unmatched authentication paths use the root redirect, webmail or plain 404.
+//! Test admission, budgets and local dispatch with counted loopback peers.
 use crate::common;
-use common::mux_oracle::{run, MuxCase, Website};
+use common::mux_oracle::{
+    run, MuxCase,
+    Outcome::{Missing, Page, Redirect},
+    Website,
+};
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::{Method, Request, Response};
@@ -15,8 +17,6 @@ use setjoind::{Config, Gateway, RouteTable};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-
-const CORPUS: &str = "unmatched/goldens";
 
 fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
     let keys = Arc::new(common::recovery_keys());
@@ -30,7 +30,7 @@ fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
 }
 
 macro_rules! case {
-    ($name:ident, $method:literal, $uri:literal, $bearer:literal, $website:literal) => {
+    ($name:ident, $method:literal, $uri:literal, $bearer:literal, $website:literal, $outcome:expr) => {
         #[tokio::test]
         async fn $name() -> Result<(), BoxError> {
             let case = MuxCase {
@@ -39,92 +39,180 @@ macro_rules! case {
                 uri: $uri,
                 bearer: $bearer,
                 website: $website,
+                expected: $outcome,
             };
-            run(CORPUS, &case, &[], &table).await
+            run(&case, &table).await
         }
     };
 }
 
-case!(auth_unknown_get, "GET", "/auth/unknown", false, false);
-case!(auth_unknown_head, "HEAD", "/auth/unknown", false, false);
-case!(auth_unknown_post, "POST", "/auth/unknown", false, false);
+case!(
+    auth_unknown_get,
+    "GET",
+    "/auth/unknown",
+    false,
+    false,
+    Missing
+);
+case!(
+    auth_unknown_head,
+    "HEAD",
+    "/auth/unknown",
+    false,
+    false,
+    Missing
+);
+case!(
+    auth_unknown_post,
+    "POST",
+    "/auth/unknown",
+    false,
+    false,
+    Missing
+);
 case!(
     auth_unknown_delete,
     "DELETE",
     "/auth/unknown/deeper?x=1",
     false,
-    false
+    false,
+    Missing
 );
-case!(auth_escaped_login, "POST", "/auth/login%2Fx", false, false);
-case!(auth_escaped_prefix, "GET", "/auth%2Flogin", false, false);
+case!(
+    auth_escaped_login,
+    "POST",
+    "/auth/login%2Fx",
+    false,
+    false,
+    Missing
+);
+case!(
+    auth_escaped_prefix,
+    "GET",
+    "/auth%2Flogin",
+    false,
+    false,
+    Missing
+);
 case!(
     auth_escaped_root_segment,
     "GET",
     "/%61uth/totp",
     false,
-    false
+    false,
+    Redirect("/auth/totp/")
 );
-case!(auth_wrong_method, "GET", "/auth/login", false, false);
-case!(auth_wrong_method_bearer, "GET", "/auth/login", true, false);
-case!(auth_slash_redirect, "GET", "/auth/totp?x=1", false, false);
-case!(auth_slash_redirect_post, "POST", "/auth/totp", false, false);
+case!(
+    auth_wrong_method,
+    "GET",
+    "/auth/login",
+    false,
+    false,
+    Missing
+);
+case!(
+    auth_wrong_method_bearer,
+    "GET",
+    "/auth/login",
+    true,
+    false,
+    Missing
+);
+case!(
+    auth_slash_redirect,
+    "GET",
+    "/auth/totp?x=1",
+    false,
+    false,
+    Redirect("/auth/totp/?x=1")
+);
+case!(
+    auth_slash_redirect_post,
+    "POST",
+    "/auth/totp",
+    false,
+    false,
+    Redirect("/auth/totp/")
+);
 case!(
     auth_slash_redirect_head,
     "HEAD",
     "/auth/webauthn",
     false,
-    false
+    false,
+    Redirect("/auth/webauthn/")
 );
 case!(
     auth_slash_redirect_decoded,
     "GET",
     "/auth/%74otp",
     false,
-    false
+    false,
+    Redirect("/auth/totp/")
 );
 case!(
     auth_slash_redirect_query_slashes,
     "GET",
     "/auth/totp?//evil.example",
     false,
-    false
+    false,
+    Redirect("/auth/totp/?//evil.example")
 );
 case!(
     auth_escaped_slash_suffix,
     "GET",
     "/auth/totp%2F",
     false,
-    false
+    false,
+    Missing
 );
-case!(auth_admin_bare, "GET", "/auth/admin", false, false);
-case!(auth_dot_segments, "GET", "/auth/./unknown", false, false);
+case!(
+    auth_admin_bare,
+    "GET",
+    "/auth/admin",
+    false,
+    false,
+    Redirect("/auth/admin/")
+);
+case!(
+    auth_dot_segments,
+    "GET",
+    "/auth/./unknown",
+    false,
+    false,
+    Redirect("/auth/unknown")
+);
 case!(
     auth_unknown_get_website,
     "GET",
     "/auth/unknown",
     false,
-    true
+    true,
+    Page
 );
 case!(
     auth_unknown_get_website_bearer,
     "GET",
     "/auth/unknown",
     true,
-    true
+    true,
+    Page
 );
 case!(
     auth_unknown_post_website,
     "POST",
     "/auth/unknown",
     false,
-    true
+    true,
+    Missing
 );
 case!(
     auth_slash_redirect_website,
     "GET",
     "/auth/totp",
     false,
-    true
+    true,
+    Redirect("/auth/totp/")
 );
 
 fn counting(
@@ -157,11 +245,11 @@ fn config(edge: Option<EdgeLimit>) -> Result<Config, BoxError> {
     })
 }
 
-/// Finding 1 (post-#359): adapter-less local rows fail closed natively with 404, zero Go hits.
+/// Local rows without an adapter must return 404 without contacting the listener.
 #[tokio::test]
 async fn adapter_less_local_rows_return_native_not_found() -> Result<(), BoxError> {
     let hits = Arc::new(AtomicUsize::new(0));
-    let upstream = common::fake_upstream(counting(hits.clone(), "go")).await;
+    let upstream = common::fake_upstream(counting(hits.clone(), "unexpected routing")).await;
     let gw = common::gateway(
         upstream,
         "",
@@ -187,7 +275,8 @@ async fn unmatched_auth_paths_never_reach_either_remote_endpoint() -> Result<(),
     let mail_hits = Arc::new(AtomicUsize::new(0));
     let auth_hits = Arc::new(AtomicUsize::new(0));
     let mail = common::fake_upstream(counting(mail_hits.clone(), "alternate")).await;
-    let auth = common::fake_upstream(counting(auth_hits.clone(), "go auth")).await;
+    let auth =
+        common::fake_upstream(counting(auth_hits.clone(), "unexpected identity request")).await;
     for auth in [auth, mail] {
         let gateway = Gateway::new(
             config(None)?,
@@ -218,13 +307,11 @@ async fn unmatched_auth_paths_never_reach_either_remote_endpoint() -> Result<(),
     Ok(())
 }
 
-/// Finding 3: CSRF, the spent budget and admission all answer before the slash
-/// redirect; no Location ever leaves the origin.
+/// A slash redirect follows admission and must stay on the same origin.
 #[tokio::test]
 async fn the_slash_redirect_runs_after_csrf_budget_and_admission() -> Result<(), BoxError> {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("unmatched-gates") else {
-        return Ok(());
-    };
+    let db = setjoin_conformance::harness::Db::for_case("unmatched-gates")
+        .ok_or("missing disposable database")?;
     let owner = db.connect().await?;
     let account = setjoin_conformance::fixture::account(&owner, "unmatched-gates").await?;
     let result = std::panic::AssertUnwindSafe(gates(&db, account.user))
@@ -295,7 +382,7 @@ async fn gates(db: &setjoin_conformance::harness::Db, user: i64) -> Result<(), B
         }
         common::send(addr, request.body(common::full("")).unwrap()).await
     };
-    // Cross-site mutation: the global CSRF gate's 403, not the 307.
+    // Cross-site mutations must fail before the route can redirect.
     let response = send(
         "POST",
         "/auth/totp",
@@ -378,7 +465,7 @@ impl Intercept for AdminProbe {
 }
 
 async fn belt(hits: Arc<AtomicUsize>, invalid_base: bool) -> Result<SocketAddr, BoxError> {
-    let upstream = common::fake_upstream(counting(hits, "go")).await;
+    let upstream = common::fake_upstream(counting(hits, "unexpected routing")).await;
     let gateway = Gateway::new(
         config(Some(common::edge(600)))?,
         RouteTable::default()

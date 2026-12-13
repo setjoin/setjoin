@@ -1,6 +1,6 @@
 # `setjoin-agent` (`server/crates/domains/agent`)
 
-Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#721`, `#722`, `#723`, `#724`, `#725`, [ARCH-039](../../../docs/adr/ARCH-039-agent-access-door.md)):
+Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#721`, `#722`, `#723`, `#724`, `#725`, [ARCH-039](../../../../docs/adr/ARCH-039-agent-access-door.md)):
 - Personal `AgentGrant` lifecycle (`grants.rs`): listing, step-up-gated creation (default `read`-only scopes, 30d default / 90d max / 14d idle expiry, SHA-256 hashed `sja_...` secret returned once), step-up-gated widening, immediate revocation, and metadata-only `agent_audit_log` listing under `UserPrincipal` (`ProtocolSurface::Http` ONLY).
 - Pending out-of-band confirmation (`actions.rs`): `*:act` operations stage immutable canonical JSON payload snapshots + `payload_sha256` (`agent_pending_actions`, `< 10` concurrent pending per grant under `SELECT ... FOR UPDATE`, 15m default / 60m org max TTL) via `agent_pending_action_stage`. Status polling (`agent_action_status`, `GET /api/v1/agent/actions/{actionId}`) uses `AgentPrincipal`; personal pending-action queue listing (`GET /api/v1/agent/actions`, `list_user_pending_actions`) and human preview/decision (`GET`/`POST /api/v1/agent/confirm/{actionId}`) require `ProtocolSurface::Http` (`UserPrincipal` for listing/preview/reject; `MailboxPrincipal` with `SubmitCapability`/`MutateCapability`/`CalendarCapability` for mail/calendar approvals, with `mail_send` local-recipient fan-out executing on `WorkerPool` via `gateway` after `SubmitCapability` proof), single-use `pending -> executing` claim, live `PolicyGate` grant revalidation, savepoint-guarded terminal outcomes (`executed` / `awaiting_org_approval` / `failed`), and dual-layer audit attribution (`agent_audit_log` + `mailbox_audit_log` / `calendar` / `drive_audit_log` / `chat_audit_log` / `approval_requests`).
 - SSRF-hardened CIMD client (`cimd.rs`): HTTPS-only URLs with path component, `Policy::none()`, `.no_proxy()`, `.pool_max_idle_per_host(0)`, dial-time `setjoin_authz::ssrf::blocked` DNS resolver (`PublicCimdDns`) blocking DNS rebinding, `application/json` + 64 KiB body + 5s timeout caps, strict `client_id` equality, and strict `redirect_uris` validation rejecting wildcards, fragments, `javascript:`, `data:`, and non-loopback `http://`.
@@ -13,6 +13,30 @@ Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#
 - Stateless Streamable HTTP MCP shell (`mcp.rs`) & REST `/api/v1/agent/{me,actions/*,mail/*,calendar/*,drive/*,chat/*}` (`ProtocolSurface::Agent` ONLY): `initialize`, `notifications/initialized`, `ping`, `tools/list` (with accurate `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`), `tools/call` (returning JSON-RPC `-32042` URL-mode elicitation on `*:act` staging and polling via `agent_action_status`), recording metadata-only `agent_audit_log` rows for every read, `write_local`, and `*:act` call without message/event/file bodies or token secrets. Human decisions hit `/api/v1/agent/confirm/{actionId}` (`ProtocolSurface::Http` ONLY).
 - Organization-wide Admin Portal governance & audit export (`admin.rs`, `#727`): `/api/admin/agent/{overview,feature,policy,clients,clients/revoke,grants,grants/{grantId}/revoke,audit,audit/export}` exposed exclusively on `ProtocolSurface::Http` (`AdminAgentRoute`) using `AdminRead`/`AdminSensitiveRead` (`audit_write(..., 'core')` before `BEGIN READ ONLY`)/`AdminWriteTx` (`ReducerWritesCoreAudit`) on `AdminWorkerPool`; enforces global-only RBAC for org feature/policy/allowlist changes, `admin_can_reach_perm` reach for user grant inspection/emergency revocation and `agent_audit_log` query/export (JSON & formula-escaped CSV via `setjoin_contracts::csv`), and `audit_policy` retention/`reason_required_areas`.
 - Typed SQL contracts (`sql.rs`, `SQL_CONTRACTS`) registered in `verify-sql-contracts`.
+
+## Agent request and error contracts
+
+The [Agent HTTP adapter](../../admin-adapters/src/agent.rs) reads at most
+1 MiB. REST commands follow the [Edge models](../../../../contracts/edge/modules/agent.tsp).
+Use named objects with exact field names, including each address and attendee.
+Optional fields may be null. Duplicate decoded names, invalid Unicode, trailing
+JSON, malformed form escapes and repeated query filters fail before dispatch
+to the command. Numeric filters must fit their declared integer types.
+
+OAuth consent accepts the browser's camelCase names and the OAuth snake_case
+names. Send each parameter once across both spellings. OAuth extensions and
+MCP metadata remain open. MCP checks the complete JSON document and requires
+named tool arguments. Errors keep the OAuth and JSON-RPC envelopes.
+
+REST errors use the shared [HTTP problem response](../../http-wire/DOX.md).
+Step-up challenges retain `required_factors`. For an unknown commit, use
+`X-Operation-ID` on the HTTP 503 response or `operation_id` in the MCP tool
+error to identify the operation. Keep this separate from `X-Request-ID`.
+Backend diagnostics stay out of public service errors.
+
+Verify with the `setjoin-agent` unit tests, the Agent route tests in
+`setjoin-admin-adapters`, and `suite_misc` cases under `agent_access`,
+`agent_admin_governance` and `agent_oauth21` against disposable PostgreSQL.
 
 ## Reply drafts
 

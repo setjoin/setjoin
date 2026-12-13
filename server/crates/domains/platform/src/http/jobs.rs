@@ -5,8 +5,9 @@ use crate::{jobs as jobs_db, storage as storage_db};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_http_wire::problem::Problem;
-use setjoin_http_wire::query::{atoi, query_param, query_param_bytes};
+use setjoin_http_wire::query::parse_query;
 use setjoin_http_wire::response::no_content;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,6 +88,46 @@ pub fn gate(what: Action) -> &'static [&'static str] {
     }
 }
 
+fn queue_filters(query: Option<&str>) -> Option<(String, i32, i32)> {
+    let (pairs, invalid) = parse_query(query);
+    if invalid {
+        return None;
+    }
+    let mut status = None;
+    let mut limit = None;
+    let mut offset = None;
+    for (name, value) in pairs {
+        let number = || {
+            value
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| value.parse::<i32>().ok())
+                .flatten()
+        };
+        match name.as_str() {
+            "limit" if limit.is_none() => limit = Some(number().filter(|v| (1..=200).contains(v))?),
+            "offset" if offset.is_none() => {
+                offset = Some(number().filter(|v| (0..=1_000_000).contains(v))?)
+            }
+            "status"
+                if status.is_none()
+                    && matches!(
+                        value.as_str(),
+                        "" | "active" | "dead" | "failed" | "done" | "attention" | "all"
+                    ) =>
+            {
+                status = Some(value)
+            }
+            "limit" | "offset" | "status" => return None,
+            _ => {}
+        }
+    }
+    Some((
+        status.unwrap_or_default(),
+        limit.unwrap_or(50),
+        offset.unwrap_or(0),
+    ))
+}
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_authorized(
     what: Action,
@@ -98,20 +139,20 @@ pub async fn handle_authorized(
     storage: Option<&StorageRuntime>,
     operation: [u8; 16],
     id: &str,
-    go_path: &str,
+    instance_path: &str,
 ) -> Response<Body> {
     // Storage maintenance and its read models cover all tenants. A scoped
     // console grant alone must never admit a job or reveal the catalog.
     let allowed = match what {
-        Action::DrScanStart => crate::storage_org_wide(factory, admin, "scan").await,
-        Action::DrReconcile => crate::storage_org_wide(factory, admin, "reconcile").await,
-        Action::MigrateStart => crate::storage_org_wide(factory, admin, "migrate").await,
-        Action::MigrateCancel => crate::storage_org_wide(factory, admin, "cancel").await,
-        Action::StorageStatus => crate::storage_read_org_wide(factory, admin, "status").await,
-        Action::DrScanList => crate::storage_read_org_wide(factory, admin, "scan-list").await,
-        Action::DrScanGet => crate::storage_read_org_wide(factory, admin, "scan-get").await,
-        Action::MigrateList => crate::storage_read_org_wide(factory, admin, "migrate-list").await,
-        Action::MigrateStatus => crate::storage_read_org_wide(factory, admin, "migrate-get").await,
+        Action::DrScanStart
+        | Action::DrReconcile
+        | Action::MigrateStart
+        | Action::MigrateCancel => crate::storage_org_wide(factory, admin).await,
+        Action::StorageStatus
+        | Action::DrScanList
+        | Action::DrScanGet
+        | Action::MigrateList
+        | Action::MigrateStatus => crate::storage_read_org_wide(factory, admin).await,
         Action::JobSummary
         | Action::JobList
         | Action::JournalRetry
@@ -123,8 +164,9 @@ pub async fn handle_authorized(
             "{} (organization-wide grant required)",
             gate(what).join("|")
         );
-        let _ = crate::console_denied(factory, user_principal, go_path, &detail, operation).await;
-        return super::bare(403, "Forbidden", c.scheme, id);
+        let _ =
+            crate::console_denied(factory, user_principal, instance_path, &detail, operation).await;
+        return status_problem(403, "Forbidden", c.scheme, id);
     }
     let head = r.method() == Method::HEAD;
     let reply = |body: String, status: u16| {
@@ -133,7 +175,7 @@ pub async fn handle_authorized(
     let path = r.uri().path().to_owned();
     let problem = |status: u16, detail: &str| {
         render(
-            &Problem::new(status, detail).instance(go_path),
+            &Problem::new(status, detail).instance(instance_path),
             Some(&language(r.headers())),
             c.scheme,
             id,
@@ -161,20 +203,12 @@ pub async fn handle_authorized(
             let Some(storage) = storage else {
                 return db_error();
             };
-            let raw =
-                query_param_bytes(r.uri().query().unwrap_or(""), "target").unwrap_or_default();
-            let requested = match std::str::from_utf8(&raw) {
-                Ok(value) => value,
-                Err(_) => {
-                    return problem(
-                        500,
-                        &format!(
-                            "failed to create target driver: storage: unknown provider {}",
-                            setjoin_contracts::go_quote::quote(&raw)
-                        ),
-                    )
-                }
-            };
+            let (fields, malformed) = parse_query(r.uri().query());
+            let mut targets = fields.iter().filter(|(key, _)| key == "target");
+            let requested = targets.next().map_or("", |(_, value)| value.as_str());
+            if malformed || targets.next().is_some() {
+                return problem(400, "invalid migration target");
+            }
             match storage
                 .start_migration(factory, user_principal, admin, operation, requested)
                 .await
@@ -216,7 +250,7 @@ pub async fn handle_authorized(
                 Err(StorageFailure::Problem(409, detail)) => render(
                     &Problem::new(409, &detail)
                         .kind("https://setjoin.com/errors/conflict")
-                        .instance(go_path),
+                        .instance(instance_path),
                     Some(&language(r.headers())),
                     c.scheme,
                     id,
@@ -250,14 +284,10 @@ pub async fn handle_authorized(
             let result = if what == Action::JobSummary {
                 jobs_db::summary(factory, admin, &queue).await
             } else {
-                let mut limit = atoi(&query_param(r.uri().query(), "limit").unwrap_or_default());
-                if !(1..=200).contains(&limit) {
-                    limit = 50;
-                }
-                let offset = atoi(&query_param(r.uri().query(), "offset").unwrap_or_default())
-                    .clamp(0, 1_000_000);
-                let status = query_param(r.uri().query(), "status").unwrap_or_default();
-                jobs_db::list(factory, admin, &queue, &status, limit as i32, offset as i32).await
+                let Some((status, limit, offset)) = queue_filters(r.uri().query()) else {
+                    return problem(400, "invalid jobs filter");
+                };
+                jobs_db::list(factory, admin, &queue, &status, limit, offset).await
             };
             match result {
                 Ok(body) => reply(body, 200),
@@ -284,8 +314,9 @@ pub async fn handle_authorized(
                 return problem(400, "invalid job id");
             };
             match jobs_db::bulk_detail(factory, admin, job).await {
-                Some(row) => reply(row, 200),
-                None => problem(404, "job not found"),
+                Ok(Some(row)) => reply(row, 200),
+                Ok(None) => problem(404, "job not found"),
+                Err(_) => db_error(),
             }
         }
         Action::BulkRetry => {
@@ -295,7 +326,8 @@ pub async fn handle_authorized(
             let ip = c.client_ip.to_string();
             match jobs_db::bulk_retry(factory, admin, job, &ip, operation).await {
                 CommandOutcome::Committed(true) => no_content(c.scheme, id),
-                CommandOutcome::Committed(false) | CommandOutcome::RolledBack(_) => {
+                CommandOutcome::RolledBack(_) => db_error(),
+                CommandOutcome::Committed(false) => {
                     problem(409, "job not found or not in error state")
                 }
                 CommandOutcome::Unknown { operation } => {
@@ -326,8 +358,9 @@ pub async fn handle_authorized(
                 return problem(400, "invalid migration id");
             };
             match storage_db::migrate_status(factory, admin, migration).await {
-                Some(body) => reply(body, 200),
-                None => problem(404, "migration not found"),
+                Ok(Some(body)) => reply(body, 200),
+                Ok(None) => problem(404, "migration not found"),
+                Err(_) => db_error(),
             }
         }
     }

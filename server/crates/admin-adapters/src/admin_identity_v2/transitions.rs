@@ -1,12 +1,7 @@
-//! F01 slice `idv2-transitions`: identity v2 transition reads, preview, step-up
-//! challenge and commands. The parent adapter has already run Go's route guards (live
-//! permission, audited bare 403, reason policy); each handler here keeps Go's own order of
-//! checks (path id, strict body, reason, preview/generation fence, idempotency key, reach)
-//! and answers Go's bare problems or `writeIdentityRawJSON` documents.
-#![allow(clippy::result_large_err)]
+//! Transition preview, step-up, approval, execution and recovery commands.
 use super::{
-    bare, body_refusal, header_text, mutation_key, raw_json, raw_json_as, read_body,
-    reason_matches, refusal, rejection, segment, unknown_outcome,
+    body_refusal, header_text, mutation_key, raw_json, raw_json_as, read_body, reason_matches,
+    refusal, rejection, segment, unknown_outcome,
 };
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
@@ -84,42 +79,14 @@ async fn list(r: Request<Body>, call: &Call<'_>) -> Response<Body> {
     )
     .await
     {
-        Ok(body) => raw_json(
-            setjoin_admin_identity::go_escape(&body),
-            r.method(),
-            r.headers().get("if-none-match"),
-            c,
-            id,
-        ),
+        Ok(body) => raw_json(body, r.method(), r.headers().get("if-none-match"), c, id),
         Err(e) => refusal(e, call.go_path, c, id),
     }
 }
 
-/// `{"transitionGeneration": "<n>"}` as Go decodes it from the reducer's jsonb.
 fn generation_of(raw: &str) -> Result<String, &'static str> {
-    const INVALID: &str = "identity transition returned an invalid response";
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| INVALID)?;
-    let generation = match &value {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::Object(object) => {
-            let member = object.get("transitionGeneration").or_else(|| {
-                object
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("transitionGeneration"))
-                    .map(|(_, v)| v)
-            });
-            match member {
-                None | Some(serde_json::Value::Null) => String::new(),
-                Some(serde_json::Value::String(g)) => g.clone(),
-                Some(_) => return Err(INVALID),
-            }
-        }
-        _ => return Err(INVALID),
-    };
-    match generation.parse::<i64>() {
-        Ok(n) if n > 0 => Ok(generation),
-        _ => Err("identity transition returned an invalid generation"),
-    }
+    super::positive_generation(raw, "transitionGeneration")
+        .ok_or("identity transition returned an invalid generation")
 }
 
 fn read_failure(
@@ -129,18 +96,18 @@ fn read_failure(
 ) -> Response<Body> {
     match ops::classify(&f) {
         Some(e) => refusal(e, call.go_path, call.c, call.id),
-        None => bare(500, fallback, call.c, call.id),
+        None => call.c.problem(500, fallback, call.id),
     }
 }
 
 async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
     let Call { c, id, .. } = call;
     let Some(transition) = uuid(&segment(call.path, 6)) else {
-        return bare(400, "invalid transition id", c, id);
+        return c.problem(400, "invalid transition id", id);
     };
     match tr::reachable(call.factory, call.admin, call.actor.user_id(), &transition).await {
-        Err(e) => return bare(500, &e.detail, c, id),
-        Ok(false) => return bare(404, "identity transition not found", c, id),
+        Err(e) => return c.problem(500, &e.detail, id),
+        Ok(false) => return c.problem(404, "identity transition not found", id),
         Ok(true) => {}
     }
     let raw = match tr::read(call.factory, call.admin, call.actor.user_id(), &transition).await {
@@ -149,7 +116,7 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
     };
     let generation = match generation_of(raw.as_deref().unwrap_or("")) {
         Ok(g) => g,
-        Err(detail) => return bare(500, detail, c, id),
+        Err(detail) => return c.problem(500, detail, id),
     };
     raw_json_as(
         raw.unwrap_or_default(),
@@ -165,13 +132,13 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
 async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
     let Call { c, id, .. } = call;
     let Some(transition) = uuid(&segment(call.path, 6)) else {
-        return bare(400, "invalid transition id", c, id);
+        return c.problem(400, "invalid transition id", id);
     };
     let (raw, etag) =
         match tr::report(call.factory, call.admin, call.actor.user_id(), &transition).await {
             Ok(Some(pair)) => pair,
-            Ok(None) => return bare(404, "identity transition not found", c, id),
-            Err(e) => return bare(500, &e.detail, c, id),
+            Ok(None) => return c.problem(404, "identity transition not found", id),
+            Err(e) => return c.problem(500, &e.detail, id),
         };
     let mut response = raw_json_as(
         raw,
@@ -193,7 +160,7 @@ async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
 
 type Members = std::collections::BTreeMap<&'static str, Box<serde_json::value::RawValue>>;
 
-/// Go's `decodeIdentityJSON`: strict body, 64 KiB; any failure is the route's 400.
+/// Decode a bounded, strictly typed request.
 async fn decode(
     r: &mut Request<Body>,
     names: &[&'static str],
@@ -201,7 +168,7 @@ async fn decode(
     call: &Call<'_>,
 ) -> Result<Members, Response<Body>> {
     let Some(bytes) = read_body(r).await else {
-        return Err(bare(400, detail, call.c, call.id));
+        return Err(call.c.problem(400, detail, call.id));
     };
     wr::strict_object(&bytes, names).map_err(|e| body_refusal(e, detail, call.c, call.id))
 }
@@ -212,11 +179,11 @@ fn text(
     detail: &str,
     call: &Call<'_>,
 ) -> Result<String, Response<Body>> {
-    wr::text(members, name).map_err(|_| bare(400, detail, call.c, call.id))
+    wr::text(members, name).map_err(|_| call.c.problem(400, detail, call.id))
 }
 
 fn fail(status: u16, detail: &str, call: &Call<'_>) -> Response<Body> {
-    bare(status, detail, call.c, call.id)
+    call.c.problem(status, detail, call.id)
 }
 
 /// `identityTransitionDigestFence`.
@@ -275,7 +242,7 @@ fn outcome(
     let Call { c, id, .. } = call;
     match done {
         CommandOutcome::Committed(v) if v.status == 404 => {
-            bare(404, "identity transition not found", c, id)
+            c.problem(404, "identity transition not found", id)
         }
         CommandOutcome::Committed(v) => {
             let raw = v.body.unwrap_or_default();
@@ -283,7 +250,7 @@ fn outcome(
                 Some(digest) => digest,
                 None => match generation_of(&raw) {
                     Ok(g) => g,
-                    Err(detail) => return bare(500, detail, c, id),
+                    Err(detail) => return c.problem(500, detail, id),
                 },
             };
             raw_json_as(
@@ -683,7 +650,7 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
         match target_text.parse::<i64>().ok().filter(|n| *n > 0) {
             Some(n) => Some(n),
             None => {
-                // Go checks reach (404) before it parses the target link.
+                // Check reachability before parsing the target link.
                 return match tr::person_reachable(
                     call.factory,
                     call.admin,
@@ -767,5 +734,32 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
             call.id,
         ),
         CommandOutcome::Unknown { operation } => unknown_outcome(operation, call.c, call.id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generation_of;
+    #[test]
+    fn strict_transition_generation() {
+        assert_eq!(
+            generation_of(r#"{"id":"abc","transitionGeneration":"13"}"#),
+            Ok("13".to_owned())
+        );
+        for raw in [
+            r#"{"transitiongeneration":"13"}"#,
+            r#"{"transitionGeneration":"7","transitionGeneration":"8"}"#,
+            r#"{"transitionGeneration":"3","id":1e999}"#,
+            r#"{"transitionGeneration":"05"}"#,
+            r#"{"transitionGeneration":"+4"}"#,
+            r#"{"transitionGeneration":42}"#,
+            "null",
+            "{}",
+        ] {
+            assert!(
+                generation_of(raw).is_err(),
+                "accepted invalid transition generation {raw}"
+            );
+        }
     }
 }

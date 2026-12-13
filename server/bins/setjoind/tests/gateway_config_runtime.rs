@@ -1,4 +1,17 @@
-//! The executable must resolve YAML without any Go upstream.
+//! File, environment and live configuration through the executable's HTTP listener.
+use crate::reply::Expected;
+use crate::static_assets::documents::{autoconfig, favicon, login, redirect, well_known};
+use setjoin_conformance::check;
+use std::net::SocketAddr;
+
+const REQUEST_ID: &str = "gateway-config-test";
+const PROFILE: &str = "/.well-known/setjoin";
+const RELOAD: &str = "/api/admin/reload";
+const DOWNLOAD: &str = "/downloads/asset/SetJoin_latest_linux-x86_64.deb";
+const LOCAL: &str = "/updates/SetJoin_latest_linux-x86_64.deb";
+const INVALID_ALGORITHM: &str =
+    r#"SMIME_ENCRYPT_ALGORITHM must be "aes-256-gcm" or "aes-256-cbc" (got "typo")"#;
+const INVALID_FILE: &str = "smime:\n  encrypt_algorithm: typo\n";
 use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
@@ -20,13 +33,7 @@ async fn grant_admin_role(
     perms: &[&str],
 ) -> Result<i64, BoxError> {
     let name = format!("gwconfig-{label}-{user_id}");
-    let role_id: i64 = owner
-        .query_one(
-            "INSERT INTO admin_role_groups(name,permissions,sod_class) VALUES($1,$2,'system') RETURNING id",
-            &[&name, &perms],
-        )
-        .await?
-        .get(0);
+    let role_id: i64 = owner.query_one("INSERT INTO admin_role_groups(name,permissions,sod_class) VALUES($1,$2,'system') RETURNING id", &[&name, &perms]).await?.get(0);
     owner
         .execute(
             "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",
@@ -78,7 +85,7 @@ async fn start_configured(
     let address = listener.local_addr()?;
     drop(listener);
     let dir = std::env::temp_dir().join(format!(
-        "gofree-gwconfig-{}-{}",
+        "gwconfig-{}-{}",
         std::process::id(),
         address.port()
     ));
@@ -89,7 +96,7 @@ async fn start_configured(
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
     command.arg("--subsystems=http");
     command
-        .arg0("gofree-gwconfig-gateway")
+        .arg0("gwconfig-gateway")
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
         .env("AUTHSERVER_URL", "http://127.0.0.1:1")
@@ -113,6 +120,9 @@ async fn start_configured(
         .env("ADMIN_RATE_LIMIT", "100000")
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(dir.join("stderr.log"))?);
+    if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", file);
+    }
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -137,33 +147,28 @@ async fn start_configured(
     }
     Ok((process, address))
 }
-async fn no_go(address: std::net::SocketAddr) -> Result<(), BoxError> {
+async fn check_metrics(address: std::net::SocketAddr) -> Result<(), BoxError> {
     let response = common::send(
         address,
         Request::get("/_gateway/metrics").body(common::full(""))?,
     )
     .await;
+    if response.status() != 200 {
+        return Err("gateway metrics unavailable".into());
+    }
     let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    assert!(setjoin_conformance::active_metrics(&text), "{text}");
+    if !setjoin_conformance::active_metrics(&text) {
+        return Err("gateway metrics did not report the active runtime".into());
+    }
     Ok(())
 }
 #[tokio::test]
-async fn yaml_download_asset_is_native_without_go() -> Result<(), BoxError> {
+async fn airgap_download_uses_local_updates() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-download").expect("required disposable database");
     let (_process, address) = start(&db, "network:\n  mode: airgap\n").await?;
-    let response = common::send(
-        address,
-        Request::get("/downloads/asset/SetJoin_latest_linux-x86_64.deb").body(common::full(""))?,
-    )
-    .await;
-    assert_eq!(response.status(), 302);
-    assert_eq!(
-        response.headers()["location"],
-        "/updates/SetJoin_latest_linux-x86_64.deb"
-    );
-    common::body_bytes(response).await;
-    no_go(address).await
+    get(address, DOWNLOAD, "mail.test", None, redirect(302, LOCAL)).await?;
+    check_metrics(address).await
 }
 
 use serde_json::{json, Value};
@@ -172,14 +177,12 @@ use sha2::{Digest, Sha256};
 struct Workspace(PathBuf);
 impl Drop for Workspace {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).expect("remove owned oracle workspace");
+        std::fs::remove_dir_all(&self.0).expect("remove owned gateway workspace");
     }
 }
 fn workspace() -> Result<Workspace, BoxError> {
-    let parent = std::env::var_os("GOFREE_RECORD_GO_BINARY")
-        .map(|p| PathBuf::from(p).parent().unwrap().to_owned())
-        .unwrap_or_else(std::env::temp_dir);
-    let path = parent.join(format!("gofree-gwconfig-fixture-{}", std::process::id()));
+    let parent = std::env::temp_dir();
+    let path = parent.join(format!("gwconfig-fixture-{}", std::process::id()));
     std::fs::create_dir(&path)?;
     Ok(Workspace(path))
 }
@@ -210,38 +213,50 @@ fn website(path: &std::path::Path) -> Result<(), BoxError> {
     }
     Ok(())
 }
-async fn observation(
-    address: std::net::SocketAddr,
+async fn verify(
+    response: Response<hyper::body::Incoming>,
+    expected: Expected,
+) -> Result<(), BoxError> {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = common::body_bytes_unchecked(response).await;
+    expected.verify(REQUEST_ID, status, &headers, &body)
+}
+
+async fn get(
+    address: SocketAddr,
     path: &str,
     domain: &str,
     token: Option<&str>,
-) -> Result<Value, BoxError> {
+    expected: Expected,
+) -> Result<(), BoxError> {
     let mut request = Request::get(path)
         .header("host", domain)
-        .header("x-request-id", "gwconfig-oracle");
+        .header("x-request-id", REQUEST_ID);
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
-    let response = common::send(address, request.body(common::full(""))?).await;
-    let status = response.status().as_u16();
-    let mut headers = serde_json::Map::new();
-    for (name, value) in response.headers() {
-        if !matches!(
-            name.as_str(),
-            "date" | "content-length" | "transfer-encoding"
-        ) {
-            headers.insert(
-                name.to_string(),
-                value.to_str()?.replace(domain, "gwconfig.test").into(),
-            );
-        }
-    }
-    let body = String::from_utf8(common::body_bytes(response).await.to_vec())?
-        .replace(domain, "gwconfig.test");
-    Ok(json!({"status":status,"headers":headers,"body":body}))
+    verify(
+        common::send(address, request.body(common::full(""))?).await,
+        expected,
+    )
+    .await
+    .map_err(|err| format!("GET {path}: {err}").into())
 }
+
+fn scim_error(detail: &str) -> Expected {
+    Expected::json_media(
+        401,
+        "application/scim+json",
+        json!({
+            "schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],
+            "status":"401","scimType":"invalidToken","detail":detail
+        }),
+    )
+}
+
 #[tokio::test]
-async fn yaml_f7_conditions_replay_frozen_go_with_zero_proxies() -> Result<(), BoxError> {
+async fn yaml_enables_scim_and_selects_public_documents() -> Result<(), BoxError> {
     f7_case(true).await
 }
 async fn f7_case(scim: bool) -> Result<(), BoxError> {
@@ -257,7 +272,7 @@ async fn f7_case(scim: bool) -> Result<(), BoxError> {
     let work = workspace()?;
     let website_path = work.0.join("website");
     website(&website_path)?;
-    // These are global operator settings, saved and restored around the oracle.
+    // These are global operator settings, restored after the child exits.
     let saved: Vec<_> = owner
         .query(
             "SELECT key,value::text,encrypted,description FROM system_config WHERE key=ANY($1)",
@@ -273,294 +288,195 @@ async fn f7_case(scim: bool) -> Result<(), BoxError> {
     let yaml = |website: &str| {
         format!("network:\n  mode: airgap\nscim:\n  enabled: {scim}\nad:\n  sync_enabled: true\nimap:\n  tls_addr: \"\"\ncrypto:\n  algorithm_profile: hybrid\nwebsite:\n  dir: {website}\n")
     };
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let mut native = None;
-    let mut oracle = None;
-    let address = if record {
-        let file = work.0.join("config.yaml");
-        let rel = work.0.file_name().unwrap().to_str().unwrap();
-        std::fs::write(&file, yaml(&format!("/evidence/{rel}/website")))?;
-        let s3=common::fake_upstream(|_|async {Response::new(common::full("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"))}).await;
-        oracle = common::go_oracle::start_unscoped_with_env(
-            &db,
-            s3,
-            "gofree-gwconfig",
-            &[("SETJOIN_CONFIG", format!("/evidence/{rel}/config.yaml"))],
-        )
-        .await?;
-        common::gateway(
-            oracle.as_ref().unwrap().address,
-            "",
-            setjoind::RouteTable::default(),
-        )
-        .await
-    } else {
-        let (process, address) = start(&db, &yaml(website_path.to_str().unwrap())).await?;
-        native = Some(process);
-        address
-    };
-    let token =
-        common::recovery_token_with(actor.user, json!({"admin":true,"perms":["users.read"]}));
-    let mut observations = serde_json::Map::new();
-    for (name, path, auth) in [
-        ("scim-by-file", "/scim/v2/ServiceProviderConfig", None),
-        (
-            "ad-runtime-enable",
-            "/api/admin/ad/health",
-            Some(token.as_str()),
-        ),
-        (
-            "ldap-runtime-enable",
-            "/api/admin/ldap/health",
-            Some(token.as_str()),
-        ),
-        ("well-known", "/.well-known/setjoin", None),
-        (
-            "autoconfig",
-            "/.well-known/autoconfig/mail/config-v1.1.xml",
-            None,
-        ),
-        (
-            "downloads-asset",
-            "/downloads/asset/SetJoin_latest_linux-x86_64.deb",
-            None,
-        ),
-        ("favicon", "/favicon.ico", None),
-    ] {
-        observations.insert(
-            name.into(),
-            observation(address, path, &domain, auth).await?,
-        );
+    let result = async {
+        let (_process, address) = start(&db, &yaml(website_path.to_str().ok_or("fixture path")?)).await?;
+        let token = common::recovery_token_with(actor.user, json!({"admin":true,"perms":["users.read"]}));
+        let registration = if scim {
+            scim_error("Missing or invalid Authorization header")
+        } else {
+            let body = std::fs::read(website_path.join("index.html"))?;
+            let tag = format!("\"sha256-{:x}\"", Sha256::digest(&body));
+            Expected::bytes(200, Some("text/html; charset=utf-8"), body)
+                .cache("no-cache")
+                .with("etag", tag)
+                .with("accept-ranges", "bytes")
+                .with("vary", "Accept-Encoding")
+                .with("last-modified", "Tue, 14 Nov 2023 22:13:20 GMT")
+        };
+        get(address, "/scim/v2/ServiceProviderConfig", &domain, None, registration).await?;
+        for path in ["/api/admin/ad/health", "/api/admin/ldap/health"] {
+            let health = json!({"lastSync":null,"status":"unknown","checked":0,"created":0,"updated":0,
+                "disabled":0,"skipped":0,"errors":0,"pendingConflicts":0});
+            get(address, path, &domain, Some(&token), Expected::json(200, health)).await?;
+        }
+        for (path, expected) in [
+            (PROFILE, well_known("hybrid")),
+            ("/.well-known/autoconfig/mail/config-v1.1.xml", autoconfig(&domain, false)),
+            (DOWNLOAD, redirect(302, LOCAL)),
+            ("/favicon.ico", favicon()),
+        ] {
+            get(address, path, &domain, None, expected).await?;
+        }
+        check_metrics(address).await
     }
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if scim {
-        "../../tests/conformance/gateway-config/f7.json"
-    } else {
-        "../../tests/conformance/gateway-config/f7-disabled-scim.json"
-    });
-    let result = if record {
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observations}),
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        no_go(address).await?;
-        let golden: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        setjoin_conformance::golden::compare(&golden["observation"], &observations.into())
-    };
-    drop(native);
-    drop(oracle);
+    .await;
     owner.batch_execute("DELETE FROM system_config WHERE key IN ('ad_sync_domain','ad_sync_ldap_host','ldap_sync_enabled','ldap_sync_host')").await?;
     for row in saved {
         let key: String = row.get(0);
         let value: String = row.get(1);
         let encrypted: bool = row.get(2);
         let description: Option<String> = row.get(3);
-        owner
-            .execute(
-                "INSERT INTO system_config(key,value,encrypted,description) VALUES($1,$2::text::jsonb,$3,$4)",
-                &[&key, &value, &encrypted, &description],
-            )
-            .await?;
+        owner.execute("INSERT INTO system_config(key,value,encrypted,description) VALUES($1,$2::text::jsonb,$3,$4)", &[&key, &value, &encrypted, &description]).await?;
     }
     revoke_admin_role(&owner, role).await?;
     setjoin_conformance::fixture::remove(&owner, &actor).await?;
-    result.map_err(Into::into)
+    result
+}
+
+fn reload_ok() -> Expected {
+    Expected::json(200, json!({"status":"reloaded"}))
+}
+fn reload_error() -> Expected {
+    Expected::json_media(
+        500,
+        "application/json",
+        json!({"error":format!("config reload failed: {INVALID_ALGORITHM}")}),
+    )
 }
 
 async fn reload_request(
-    address: std::net::SocketAddr,
+    address: SocketAddr,
     method: &str,
     path: &str,
     token: &str,
-) -> Result<Value, BoxError> {
-    let response = common::send(
-        address,
-        Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "mail.test")
-            .header("x-request-id", "gwconfig-oracle")
-            .header("x-forwarded-for", "198.51.100.7")
-            .header("authorization", format!("Bearer {token}"))
-            .body(common::full("ignored malformed JSON"))?,
-    )
-    .await;
-    let status = response.status().as_u16();
-    let mut headers = serde_json::Map::new();
-    for (name, value) in response.headers() {
-        if !matches!(
-            name.as_str(),
-            "date" | "content-length" | "transfer-encoding"
-        ) {
-            headers.insert(name.to_string(), value.to_str()?.into());
+    expected: Expected,
+) -> Result<(), BoxError> {
+    // The command has no body schema. Even malformed body bytes must be ignored.
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "mail.test")
+        .header("x-request-id", REQUEST_ID)
+        .header("x-forwarded-for", "198.51.100.7")
+        .header("authorization", format!("Bearer {token}"))
+        .body(common::full("ignored malformed JSON"))?;
+    verify(common::send(address, request).await, expected)
+        .await
+        .map_err(|err| format!("{method} {path}: {err}").into())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reload {
+    Sequence,
+    Success,
+    Scoped,
+    Invalid,
+    Denied,
+    Repeat,
+}
+
+#[tokio::test]
+async fn reload_http_preserves_registration_and_last_good_settings() -> Result<(), BoxError> {
+    reload_http_case(Reload::Sequence).await
+}
+
+async fn audit_after(
+    owner: &tokio_postgres::Client,
+    floor: i64,
+    since: &str,
+    denied: bool,
+) -> Result<(), BoxError> {
+    let rows = owner
+        .query(
+            "SELECT (to_jsonb(a)-ARRAY['id','occurred_at','checksum','prev_checksum'])::text,
+        occurred_at BETWEEN $2::text::timestamptz AND clock_timestamp(), checksum IS NOT NULL
+        FROM admin_audit_log a WHERE id>$1 ORDER BY id",
+            &[&floor, &since],
+        )
+        .await?;
+    if rows.len() != usize::from(denied) {
+        return Err("unexpected reload audit count".into());
+    }
+    if let Some(row) = rows.first() {
+        let expected = json!({"user_id":null,"ip":null,"action":"console.denied","target_type":"console","target_id":null,
+            "before_state":{"actor":"x@test","target":"/admin/reload","missingPermission":"system.config"},
+            "after_state":null,"notes":"/admin/reload"});
+        check::same(
+            "reload audit",
+            &expected,
+            &serde_json::from_str(row.get(0))?,
+        )?;
+        if !row.get::<_, bool>(1) || !row.get::<_, bool>(2) {
+            return Err("reload audit outside call window or unsigned".into());
         }
     }
-    let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    Ok(json!({"status":status,"headers":headers,"body":body}))
+    Ok(())
 }
-#[tokio::test]
-async fn reload_http_matches_go_and_refreshes_proxies_without_rebuilding_handlers(
-) -> Result<(), BoxError> {
-    reload_http_case("sequence").await
-}
-async fn reload_http_case(receipt: &str) -> Result<(), BoxError> {
+
+async fn reload_http_case(case: Reload) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-reload").expect("required disposable database");
     let owner = db.connect().await?;
     let actor = setjoin_conformance::fixture::account(&owner, "gwconfig-reload").await?;
     let role = grant_admin_role(&owner, actor.user, "reload", &["system.config"]).await?;
-    let saved = owner
-        .query_opt(
-            "SELECT value::text,encrypted,description FROM system_config WHERE key='trusted_proxy_ips'",
-            &[],
-        )
+    let saved = owner.query_opt("SELECT value::text,encrypted,description FROM system_config WHERE key='trusted_proxy_ips'", &[]).await?;
+    owner
+        .batch_execute("INSERT INTO system_config(key,value) VALUES('trusted_proxy_ips','[\"127.0.0.1\"]') ON CONFLICT(key) DO UPDATE SET value=excluded.value,encrypted=false")
         .await?;
-    owner.batch_execute("INSERT INTO system_config(key,value) VALUES('trusted_proxy_ips','[\"127.0.0.1\"]') ON CONFLICT(key) DO UPDATE SET value=excluded.value,encrypted=false").await?;
     let before: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let work = workspace()?;
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let yaml = "network:\n  mode: airgap\nscim:\n  enabled: true\n";
-    let mut native = None;
-    let mut oracle = None;
-    let (address, file) = if record {
-        let file = work.0.join("config.yaml");
-        std::fs::write(&file, yaml)?;
-        let rel = work.0.file_name().unwrap().to_str().unwrap();
-        let s3=common::fake_upstream(|_|async {Response::new(common::full("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"))}).await;
-        oracle = common::go_oracle::start_unscoped_with_env(
-            &db,
-            s3,
-            "gofree-gwconfig",
-            &[("SETJOIN_CONFIG", format!("/evidence/{rel}/config.yaml"))],
-        )
-        .await?;
-        // Preserve the forwarded identity at this recording front door, as in production.
-        (
-            common::gateway(
-                oracle.as_ref().unwrap().address,
-                "127.0.0.1",
-                setjoind::RouteTable::default(),
-            )
-            .await,
-            file,
-        )
-    } else {
-        let (process, address) = start(&db, yaml).await?;
+    let result = async {
+        let (process, address) = start(&db, "network:\n  mode: airgap\nscim:\n  enabled: true\n").await?;
         let file = process.dir.join("config.yaml");
-        native = Some(process);
-        (address, file)
-    };
-    let allowed =
-        common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
-    let denied = common::recovery_token(actor.user);
-    let scoped = common::recovery_token_with(
-        actor.user,
-        json!({"admin":true,"perms":["system.config"],"domain":actor.domain}),
-    );
-    let mut observations = serde_json::Map::new();
-    observations.insert(
-        "before".into(),
-        reload_request(address, "GET", "/.well-known/setjoin", &allowed).await?,
-    );
-    observations.insert(
-        "denied".into(),
-        reload_request(address, "POST", "/api/admin/reload", &denied).await?,
-    );
-    observations.insert(
-        "cross-tenant".into(),
-        reload_request(address, "POST", "/api/admin/reload", &scoped).await?,
-    );
-    std::fs::write(
-        &file,
-        "network:\n  mode: china\ncrypto:\n  algorithm_profile: hybrid\nscim:\n  enabled: false\n",
-    )?;
-    owner
-        .batch_execute(
-            "UPDATE system_config SET value='[\"192.0.2.1\"]' WHERE key='trusted_proxy_ips'",
-        )
-        .await?;
-    observations.insert(
-        "success".into(),
-        reload_request(address, "POST", "/api/admin/reload", &allowed).await?,
-    );
-    observations.insert(
-        "repeat".into(),
-        reload_request(address, "POST", "/api/admin/reload", &allowed).await?,
-    );
-    observations.insert(
-        "after".into(),
-        reload_request(address, "GET", "/.well-known/setjoin", &allowed).await?,
-    );
-    // Go keeps boot route registration, even when the newly loaded file disables SCIM.
-    observations.insert(
-        "scim-after".into(),
-        reload_request(address, "GET", "/scim/v2/Users", "opaque-invalid").await?,
-    );
-    owner
-        .batch_execute(
-            "UPDATE system_config SET value='[\"127.0.0.1\"]' WHERE key='trusted_proxy_ips'",
-        )
-        .await?;
-    std::fs::write(&file, "smime:\n  encrypt_algorithm: typo\n")?;
-    observations.insert(
-        "invalid-input".into(),
-        reload_request(address, "POST", "/api/admin/reload", &allowed).await?,
-    );
-    observations.insert(
-        "after-failure".into(),
-        reload_request(address, "GET", "/.well-known/setjoin", &allowed).await?,
-    );
-    let audit_rows=owner.query("SELECT id,(to_jsonb(a)-ARRAY['id','occurred_at','checksum','prev_checksum'])::text FROM admin_audit_log a WHERE id>$1 ORDER BY id",&[&before]).await?;
-    let audit_ids: Vec<i64> = audit_rows.iter().map(|r| r.get(0)).collect();
-    let audits: Vec<Value> = audit_rows
-        .iter()
-        .map(|r| {
-            serde_json::from_str(
-                &r.get::<_, String>(1)
-                    .replace(&format!("domain={}", actor.domain), "domain=<actor>"),
-            )
-        })
-        .collect::<Result<_, _>>()?;
-    observations.insert("audit".into(), audits.into());
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/gateway-config/reload-http.json");
-    let result = if record {
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observations}),
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        no_go(address).await?;
-        // #284 item 2: reload now refreshes profile-dependent handlers live instead of
-        // leaving /.well-known/setjoin stuck on startup config. Assert the reloaded
-        // hybrid profile before normalizing back to the immutable frozen-Go recording.
-        assert!(
-            observations["before"]["body"]
-                .as_str()
-                .unwrap_or("")
-                .contains("\"crypto_profile\":\"standard\""),
-            "before reload must report startup standard profile: {}",
-            observations["before"]["body"]
-        );
-        for key in ["after", "after-failure"] {
-            let body = observations[key]["body"].as_str().unwrap_or("").to_owned();
-            assert!(
-                body.contains("\"crypto_profile\":\"hybrid\"")
-                    && body.contains("\"features\":[\"jmap\",\"mam\",\"push\",\"hybrid\"]"),
-                "{key} must report reloaded hybrid profile (#284): {body}"
-            );
-            observations[key]["body"] = json!(body.replace("\"hybrid\"", "\"standard\""));
+        let mut alerts = db.listen("admin:alert").await?;
+        let original = setjoin_conformance::fixture::snapshot(&owner, actor.mailbox).await?;
+        let since: String = owner.query_one("SELECT clock_timestamp()::text", &[]).await?.get(0);
+        let allowed = common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
+        let denied = common::recovery_token(actor.user);
+        let scoped = common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"],"domain":actor.domain}));
+        let includes = |step| case == Reload::Sequence || case == step;
+        let denied_attempt = includes(Reload::Denied);
+        reload_request(address, "GET", PROFILE, &allowed, well_known("standard")).await?;
+        audit_after(&owner, before, &since, false).await?;
+        if denied_attempt {
+            reload_request(address, "POST", RELOAD, &denied, Expected::problem(403, "Forbidden")).await?;
+            audit_after(&owner, before, &since, true).await?;
+            reload_request(address, "GET", PROFILE, &allowed, well_known("standard")).await?;
         }
-        let golden: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        setjoin_conformance::golden::compare(&golden["observation"], &observations.into())
-    };
-    drop(native);
-    drop(oracle);
+        if includes(Reload::Scoped) {
+            // The actor has a global system.config grant and a token scoped to their own domain.
+            reload_request(address, "POST", RELOAD, &scoped, reload_ok()).await?;
+            audit_after(&owner, before, &since, denied_attempt).await?;
+            reload_request(address, "GET", PROFILE, &allowed, well_known("standard")).await?;
+        }
+        if includes(Reload::Success) || includes(Reload::Invalid) || includes(Reload::Repeat) {
+            std::fs::write(&file, "network:\n  mode: china\ncrypto:\n  algorithm_profile: hybrid\nscim:\n  enabled: false\n")?;
+            owner.batch_execute("UPDATE system_config SET value='[\"192.0.2.1\"]' WHERE key='trusted_proxy_ips'").await?;
+            let calls = if includes(Reload::Repeat) { 2 } else { 1 };
+            for _ in 0..calls {
+                reload_request(address, "POST", RELOAD, &allowed, reload_ok()).await?;
+                audit_after(&owner, before, &since, denied_attempt).await?;
+                reload_request(address, "GET", PROFILE, &allowed, well_known("hybrid")).await?;
+            }
+            // The file changes, but route registration is fixed at boot.
+            reload_request(address, "GET", "/scim/v2/Users", "opaque-invalid", scim_error("Invalid or expired SCIM token")).await?;
+        }
+        if includes(Reload::Invalid) {
+            owner.batch_execute("UPDATE system_config SET value='[\"127.0.0.1\"]' WHERE key='trusted_proxy_ips'").await?;
+            std::fs::write(&file, INVALID_FILE)?;
+            reload_request(address, "POST", RELOAD, &allowed, reload_error()).await?;
+            reload_request(address, "GET", PROFILE, &allowed, well_known("hybrid")).await?;
+        }
+        audit_after(&owner, before, &since, denied_attempt).await?;
+        if original != setjoin_conformance::fixture::snapshot(&owner, actor.mailbox).await? || !alerts.drain(&owner).await?.is_empty() {
+            return Err("reload changed mailbox or delivered an administrative alert".into());
+        }
+        check_metrics(address).await
+    }
+    .await;
+    let audit_ids: Vec<i64> = owner.query("SELECT id FROM admin_audit_log WHERE id>$1 AND action='console.denied' AND notes='/admin/reload'", &[&before]).await?.iter().map(|r| r.get(0)).collect();
     owner
         .batch_execute("DELETE FROM system_config WHERE key='trusted_proxy_ips'")
         .await?;
@@ -568,7 +484,9 @@ async fn reload_http_case(receipt: &str) -> Result<(), BoxError> {
         let value: String = row.get(0);
         let encrypted: bool = row.get(1);
         let description: Option<String> = row.get(2);
-        owner.execute("INSERT INTO system_config(key,value,encrypted,description) VALUES('trusted_proxy_ips',$1::text::jsonb,$2,$3)",&[&value,&encrypted,&description]).await?;
+        owner
+            .execute("INSERT INTO system_config(key,value,encrypted,description) VALUES('trusted_proxy_ips',$1::text::jsonb,$2,$3)", &[&value, &encrypted, &description])
+            .await?;
     }
     if !audit_ids.is_empty() {
         owner
@@ -584,97 +502,85 @@ async fn reload_http_case(receipt: &str) -> Result<(), BoxError> {
     }
     revoke_admin_role(&owner, role).await?;
     setjoin_conformance::fixture::remove(&owner, &actor).await?;
-    if result.is_ok() && !record {
-        // The recorded case is one wire sequence; each test names the golden case it stands for.
-        println!("GOLDEN-REPLAY: POST /admin/reload :: {receipt}");
-    }
-    result.map_err(Into::into)
+    result
 }
 
-async fn proxy_status(
-    address: std::net::SocketAddr,
-    ip: &str,
-    token: Option<&str>,
-) -> Result<u16, BoxError> {
-    let mut request = Request::builder()
-        .method(if token.is_some() { "POST" } else { "GET" })
-        .uri(if token.is_some() {
-            "/api/admin/reload"
-        } else {
-            "/.well-known/setjoin"
-        })
+async fn check_budget(address: SocketAddr, ip: Option<&str>, admit: bool) -> Result<(), BoxError> {
+    let mut request = Request::get(PROFILE)
         .header("host", "mail.test")
-        .header("x-forwarded-for", ip)
-        .header("x-request-id", "gwconfig-proxy");
-    if let Some(token) = token {
-        request = request.header("authorization", format!("Bearer {token}"));
+        .header("x-request-id", REQUEST_ID);
+    if let Some(ip) = ip {
+        request = request.header("x-forwarded-for", ip)
     }
     let response = common::send(address, request.body(common::full(""))?).await;
+    if admit {
+        return verify(response, well_known("standard")).await;
+    }
+    // The global budget rejects the request before route headers are attached.
     let status = response.status().as_u16();
-    common::body_bytes(response).await;
-    Ok(status)
+    let headers = response.headers().clone();
+    let body = common::body_bytes_unchecked(response).await;
+    check::reply(
+        status,
+        &headers,
+        &body,
+        429,
+        Some("application/problem+json"),
+    )?;
+    check::header(&headers, "x-request-id", Some(REQUEST_ID))?;
+    check::header(&headers, "cache-control", Some("no-store"))?;
+    let date = headers.get("date").ok_or("missing date")?.to_str()?;
+    httpdate::parse_http_date(date)?;
+    check::header(&headers, "date", Some(date))?;
+    if headers.len() != 5 {
+        return Err("unexpected response headers on global throttle".into());
+    }
+    common::problem_bytes::check(status, &body)?;
+    check::same(
+        "rate limit",
+        &check::problem(429, "", "rate limit exceeded"),
+        &setjoin_http_wire::input::parse_json(&body)?,
+    )?;
+    Ok(())
 }
-async fn signal_and_wait(
-    native: &mut Option<Process>,
-    oracle: &Option<common::go_oracle::GoOracle>,
-    expected: &str,
-) -> Result<(), BoxError> {
-    let logs = || -> Result<String, BoxError> {
-        match oracle {
-            Some(o) => o.logs(),
-            None => Ok(std::fs::read_to_string(
-                native.as_ref().unwrap().dir.join("stderr.log"),
-            )?),
-        }
-    };
-    let before = logs()?.matches(expected).count();
-    if let Some(oracle) = oracle {
-        oracle.reload_signal()?;
-    } else {
-        let pid = native.as_ref().unwrap().child.id();
-        // This PID belongs to this RAII child; never signal by a global process name.
-        if unsafe { libc::kill(pid as i32, libc::SIGHUP) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+
+async fn signal_and_wait(process: &mut Process, expected: &str) -> Result<(), BoxError> {
+    let path = process.dir.join("stderr.log");
+    let before = std::fs::read_to_string(&path)?.matches(expected).count();
+    let pid = process.child.id();
+    // The PID belongs to this child until it is reaped.
+    if unsafe { libc::kill(pid as i32, libc::SIGHUP) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let text = match oracle {
-            Some(o) => o.logs()?,
-            None => {
-                let process = native.as_mut().unwrap();
-                if let Some(status) = process.child.try_wait()? {
-                    return Err(format!("gateway exited after SIGHUP: {status}").into());
-                }
-                std::fs::read_to_string(process.dir.join("stderr.log"))?
-            }
-        };
-        if text.matches(expected).count() > before {
-            break;
+        if let Some(status) = process.child.try_wait()? {
+            return Err(format!("gateway exited after SIGHUP: {status}").into());
+        }
+        if std::fs::read_to_string(&path)?.matches(expected).count() > before {
+            return Ok(());
         }
         if tokio::time::Instant::now() > deadline {
-            return Err(format!("signal did not produce {expected}: {text}").into());
+            return Err(format!("missing signal receipt: {expected}").into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    Ok(())
 }
-async fn proxy_reload_case(signal: bool) -> Result<(), BoxError> {
-    proxy_reload_input(signal, "v2", "[\"192.0.2.1\"]").await
-}
-async fn proxy_reload_input(signal: bool, case: &str, trust: &str) -> Result<(), BoxError> {
+
+async fn proxy_reload_input(
+    signal: bool,
+    trust: &str,
+    peer_still_trusted: bool,
+) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-proxy-refresh").expect("required disposable database");
     let owner = db.connect().await?;
     let actor = setjoin_conformance::fixture::account(&owner, "gwconfig-proxy").await?;
     let role = grant_admin_role(&owner, actor.user, "proxy", &["system.config"]).await?;
-    let saved = owner
-        .query_opt(
-            "SELECT value::text,encrypted,description FROM system_config WHERE key='trusted_proxy_ips'",
-            &[],
-        )
+    let saved = owner.query_opt("SELECT value::text,encrypted,description FROM system_config WHERE key='trusted_proxy_ips'", &[]).await?;
+    owner
+        .batch_execute("INSERT INTO system_config(key,value) VALUES('trusted_proxy_ips','[\"127.0.0.1\"]') ON CONFLICT(key) DO UPDATE SET value=excluded.value,encrypted=false")
         .await?;
-    owner.batch_execute("INSERT INTO system_config(key,value) VALUES('trusted_proxy_ips','[\"127.0.0.1\"]') ON CONFLICT(key) DO UPDATE SET value=excluded.value,encrypted=false").await?;
     let ips = vec![
         "127.0.0.1",
         "198.51.100.61",
@@ -694,105 +600,69 @@ async fn proxy_reload_input(signal: bool, case: &str, trust: &str) -> Result<(),
     owner
         .execute("DELETE FROM rate_limit_counters WHERE key=ANY($1)", &[&ips])
         .await?;
-    // A rate window must not turn over during this bounded oracle.
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs()
-        % 60;
-    if seconds > 50 {
-        tokio::time::sleep(std::time::Duration::from_secs(61 - seconds)).await;
-    }
-    let work = workspace()?;
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let yaml = "network:\n  mode: airgap\n";
-    let mut native = None;
-    let mut oracle = None;
-    let (address, file) = if record {
-        let file = work.0.join("config.yaml");
-        std::fs::write(&file, yaml)?;
-        let rel = work.0.file_name().unwrap().to_str().unwrap();
-        let s3=common::fake_upstream(|_|async {Response::new(common::full("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"))}).await;
-        oracle = common::go_oracle::start_unscoped_with_env(
-            &db,
-            s3,
-            "gofree-gwconfig",
-            &[
-                ("SETJOIN_CONFIG", format!("/evidence/{rel}/config.yaml")),
-                ("CORE_RATE_LIMIT", "2".into()),
-            ],
-        )
-        .await?;
-        (
-            common::gateway(
-                oracle.as_ref().unwrap().address,
-                "127.0.0.1",
-                setjoind::RouteTable::default(),
-            )
-            .await,
-            file,
-        )
-    } else {
-        let (process, address) =
+    let result = async {
+        let yaml = "network:\n  mode: airgap\n";
+        let (mut process, address) =
             start_configured(&db, yaml, &[("CORE_RATE_LIMIT", "2".into())]).await?;
         let file = process.dir.join("config.yaml");
-        native = Some(process);
-        (address, file)
-    };
-    // Saturate the socket-peer bucket in both processes. Startup readiness may
-    // already have spent a credit; two more calls deterministically fill it.
-    for _ in 0..2 {
-        let response = common::send(
-            address,
-            Request::get("/.well-known/setjoin").body(common::full(""))?,
-        )
-        .await;
-        common::body_bytes(response).await;
+        let token = common::recovery_token_with(
+            actor.user,
+            json!({"admin":true,"perms":["system.config"]}),
+        );
+        // Start the checks early enough in a fresh minute for both signal receipts.
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            % 60;
+        if seconds > 35 {
+            tokio::time::sleep(std::time::Duration::from_secs(61 - seconds)).await;
+        }
+        // Saturate both the socket peer and the first forwarded address independently.
+        for ip in [None, Some(ips[1])] {
+            for admit in [true, true, false] {
+                check_budget(address, ip, admit).await?;
+            }
+        }
+        owner
+            .execute(
+                "UPDATE system_config SET value=$1::text::jsonb WHERE key='trusted_proxy_ips'",
+                &[&trust],
+            )
+            .await?;
+        for valid in [false, true] {
+            std::fs::write(&file, if valid { yaml } else { INVALID_FILE })?;
+            if signal {
+                signal_and_wait(
+                    &mut process,
+                    if valid {
+                        "config reloaded successfully"
+                    } else {
+                        "config reload failed"
+                    },
+                )
+                .await?;
+            } else {
+                let command = Request::post(RELOAD)
+                    .header("host", "mail.test")
+                    .header("x-forwarded-for", ips[2])
+                    .header("x-request-id", REQUEST_ID)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(common::full(""))?;
+                verify(
+                    common::send(address, command).await,
+                    if valid { reload_ok() } else { reload_error() },
+                )
+                .await?;
+            }
+            if !valid {
+                check_budget(address, Some(ips[3]), true).await?;
+            }
+        }
+        check_budget(address, Some(ips[1]), false).await?;
+        check_budget(address, Some(ips[4]), peer_still_trusted).await?;
+        check_metrics(address).await
     }
-    let token =
-        common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
-    let mut statuses = vec![];
-    for _ in 0..3 {
-        statuses.push(proxy_status(address, ips[1], None).await?);
-    }
-    owner
-        .execute(
-            "UPDATE system_config SET value=$1::text::jsonb WHERE key='trusted_proxy_ips'",
-            &[&trust],
-        )
-        .await?;
-    std::fs::write(&file, "smime:\n  encrypt_algorithm: typo\n")?;
-    if signal {
-        signal_and_wait(&mut native, &oracle, "config reload failed").await?;
-    } else {
-        statuses.push(proxy_status(address, ips[2], Some(&token)).await?);
-    }
-    statuses.push(proxy_status(address, ips[3], None).await?);
-    std::fs::write(&file, yaml)?;
-    if signal {
-        signal_and_wait(&mut native, &oracle, "config reloaded successfully").await?;
-    } else {
-        statuses.push(proxy_status(address, ips[2], Some(&token)).await?);
-    }
-    statuses.push(proxy_status(address, ips[1], None).await?);
-    statuses.push(proxy_status(address, ips[4], None).await?);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../tests/conformance/gateway-config/proxy-{}-{}.json",
-        if signal { "sighup" } else { "http" },
-        case
-    ));
-    let result = if record {
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"statuses":statuses}),
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        no_go(address).await?;
-        let golden: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        setjoin_conformance::golden::compare(&golden["statuses"], &json!(statuses))
-    };
-    drop(native);
-    drop(oracle);
+    .await;
     owner
         .batch_execute("DELETE FROM system_config WHERE key='trusted_proxy_ips'")
         .await?;
@@ -800,24 +670,26 @@ async fn proxy_reload_input(signal: bool, case: &str, trust: &str) -> Result<(),
         let value: String = row.get(0);
         let encrypted: bool = row.get(1);
         let description: Option<String> = row.get(2);
-        owner.execute("INSERT INTO system_config(key,value,encrypted,description) VALUES('trusted_proxy_ips',$1::text::jsonb,$2,$3)",&[&value,&encrypted,&description]).await?;
+        owner
+            .execute("INSERT INTO system_config(key,value,encrypted,description) VALUES('trusted_proxy_ips',$1::text::jsonb,$2,$3)", &[&value, &encrypted, &description])
+            .await?;
     }
     owner
         .execute("DELETE FROM rate_limit_counters WHERE key=ANY($1)", &[&ips])
         .await?;
     let rows = serde_json::to_string(&counters)?;
-    owner.execute("INSERT INTO rate_limit_counters SELECT * FROM jsonb_populate_recordset(NULL::rate_limit_counters,$1::text::jsonb)",&[&rows]).await?;
+    owner.execute("INSERT INTO rate_limit_counters SELECT * FROM jsonb_populate_recordset(NULL::rate_limit_counters,$1::text::jsonb)", &[&rows]).await?;
     revoke_admin_role(&owner, role).await?;
     setjoin_conformance::fixture::remove(&owner, &actor).await?;
-    result.map_err(Into::into)
+    result
 }
 #[tokio::test]
 async fn http_reload_refreshes_client_ip_budget_after_success_only() -> Result<(), BoxError> {
-    proxy_reload_case(false).await
+    proxy_reload_input(false, r#"["192.0.2.1"]"#, false).await
 }
 #[tokio::test]
 async fn sighup_refreshes_client_ip_budget_after_success_only() -> Result<(), BoxError> {
-    proxy_reload_case(true).await
+    proxy_reload_input(true, r#"["192.0.2.1"]"#, false).await
 }
 
 #[tokio::test]
@@ -833,70 +705,64 @@ async fn double_underscore_environment_controls_startup_registration() -> Result
         ],
     )
     .await?;
-    let response = common::send(
+    get(
         address,
-        Request::get("/scim/v2/Users").body(common::full(""))?,
+        "/scim/v2/Users",
+        "mail.test",
+        None,
+        scim_error("Missing or invalid Authorization header"),
     )
-    .await;
-    assert_eq!(response.status(), 401);
-    common::body_bytes(response).await;
-    no_go(address).await
+    .await?;
+    check_metrics(address).await
 }
 
 #[tokio::test]
-async fn bare_reload_uses_go_api_alias_without_reaching_auth_listener() -> Result<(), BoxError> {
+async fn bare_reload_redirects_to_api_without_reaching_auth_listener() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-reload-alias").expect("required disposable database");
     let (_process, address) = start(&db, "network:\n  mode: airgap\n").await?;
-    let response = common::send(
-        address,
-        Request::post("/admin/reload?x=1").body(common::full("opaque"))?,
+    let request = Request::post("/admin/reload?x=1")
+        .header("x-request-id", REQUEST_ID)
+        .body(common::full("opaque"))?;
+    verify(
+        common::send(address, request).await,
+        Expected::empty(308).with("location", "/api/admin/reload?x=1"),
     )
-    .await;
-    assert_eq!(response.status(), 308);
-    assert_eq!(response.headers()["location"], "/api/admin/reload?x=1");
-    common::body_bytes(response).await;
-    no_go(address).await
+    .await?;
+    check_metrics(address).await
 }
-
-macro_rules! replay_reload {
-    ($name:ident, $case:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), BoxError> {
-            reload_http_case($case).await
-        }
-    };
-}
-replay_reload!(reload_success_recording, "success");
-replay_reload!(reload_scoped_recording, "cross-tenant");
-replay_reload!(reload_invalid_recording, "invalid-input");
-replay_reload!(reload_denied_recording, "denied");
-replay_reload!(reload_repeat_recording, "repeat");
 
 #[tokio::test]
-async fn reload_status_mutant_is_rejected() -> Result<(), BoxError> {
-    use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+async fn reload_success_applies_new_settings() -> Result<(), BoxError> {
+    reload_http_case(Reload::Success).await
+}
+#[tokio::test]
+async fn reload_scoped_actor_with_global_grant() -> Result<(), BoxError> {
+    reload_http_case(Reload::Scoped).await
+}
+#[tokio::test]
+async fn reload_invalid_preserves_last_good_settings() -> Result<(), BoxError> {
+    reload_http_case(Reload::Invalid).await
+}
+#[tokio::test]
+async fn reload_denied_records_permission() -> Result<(), BoxError> {
+    reload_http_case(Reload::Denied).await
+}
+#[tokio::test]
+async fn reload_repeat_is_idempotent() -> Result<(), BoxError> {
+    reload_http_case(Reload::Repeat).await
+}
+
+#[tokio::test]
+async fn platform_reload_dispatch_returns_success() -> Result<(), BoxError> {
+    use setjoin_http_adapters::TrustedProxies;
     use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
-    struct Changed<T>(T);
-    impl<T: Intercept + 'static> Intercept for Changed<T> {
-        fn matches(&self, r: &Request<Body>) -> bool {
-            self.0.matches(r)
-        }
-        fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-            let response = self.0.handle(r, c);
-            Box::pin(async move {
-                let mut response = response.await;
-                *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
-                response
-            })
-        }
-    }
     let _serial = SERIAL.lock().await;
-    let db = Db::for_case("gwconfig-status-mutant").expect("required disposable database");
+    let db = Db::for_case("gwconfig-status").expect("required disposable database");
     let owner = db.connect().await?;
-    let actor = setjoin_conformance::fixture::account(&owner, "gwconfig-mutant").await?;
-    let role = grant_admin_role(&owner, actor.user, "mutant", &["system.config"]).await?;
+    let actor = setjoin_conformance::fixture::account(&owner, "gwconfig-dispatch").await?;
+    let role = grant_admin_role(&owner, actor.user, "dispatch", &["system.config"]).await?;
     let environment = std::collections::BTreeMap::from([
         (
             "DB_DSN".into(),
@@ -920,11 +786,7 @@ async fn reload_status_mutant_is_rejected() -> Result<(), BoxError> {
     let worker = common::patient_worker(db.worker_dsn(), 2)?;
     let token =
         common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
-    let golden: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/gateway-config/reload-success.json"
-    ))?;
-    let expected = json!({"status":golden["observation"]["response"]["status"],"body":golden["observation"]["response"]["body"]});
-    for changed in [false, true] {
+    let result = async {
         let route = setjoin_admin_adapters::platform::PlatformRoute::new(
             exec.clone(),
             Arc::new(common::recovery_keys()),
@@ -932,11 +794,7 @@ async fn reload_status_mutant_is_rejected() -> Result<(), BoxError> {
         )
         .with_worker(worker.clone())
         .with_configuration(runtime.clone());
-        let routes = if changed {
-            RouteTable::default().with(Changed(route))
-        } else {
-            RouteTable::default().with(route)
-        };
+        let routes = RouteTable::default().with(route);
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::default(),
@@ -951,57 +809,42 @@ async fn reload_status_mutant_is_rejected() -> Result<(), BoxError> {
         let task = tokio::spawn(gateway.serve_until(listener, async {
             let _ = stopped.await;
         }));
-        let response = reload_request(address, "POST", "/api/admin/reload", &token).await?;
-        let observed = json!({"status":response["status"],"body":response["body"]});
-        no_go(address).await?;
+        let result = async {
+            reload_request(address, "POST", RELOAD, &token, reload_ok()).await?;
+            check_metrics(address).await
+        }
+        .await;
         let _ = stop.send(());
         task.await?;
-        let comparison = setjoin_conformance::golden::compare(&expected, &observed);
-        if changed {
-            assert!(comparison.is_err(), "status mutant survived");
-        } else {
-            comparison?;
-        }
+        result
     }
+    .await;
     revoke_admin_role(&owner, role).await?;
     setjoin_conformance::fixture::remove(&owner, &actor).await?;
-    println!("MUTANT-REJECTED: POST /admin/reload :: changed-status");
-    Ok(())
+    result
 }
 
 #[tokio::test]
 async fn proxy_list_whitespace_is_not_an_ip() -> Result<(), BoxError> {
-    proxy_reload_input(false, "whitespace", "[\" 127.0.0.1 \"]").await
+    proxy_reload_input(false, "[\" 127.0.0.1 \"]", false).await
 }
 #[tokio::test]
 async fn proxy_list_member_cannot_contain_a_second_ip() -> Result<(), BoxError> {
-    proxy_reload_input(false, "embedded-comma", "[\"127.0.0.1,192.0.2.1\"]").await
+    proxy_reload_input(false, "[\"127.0.0.1,192.0.2.1\"]", false).await
 }
 #[tokio::test]
-async fn proxy_list_ipv4_mapped_cidr_matches_go() -> Result<(), BoxError> {
-    proxy_reload_input(false, "mapped-cidr", "[\"::ffff:127.0.0.1/128\"]").await
+async fn proxy_list_ipv4_mapped_cidr_preserves_forwarded_budget() -> Result<(), BoxError> {
+    proxy_reload_input(false, "[\"::ffff:127.0.0.1/128\"]", true).await
 }
 
 #[tokio::test]
-async fn yaml_startup_refuses_the_same_invalid_algorithm_as_go_reload() -> Result<(), BoxError> {
+async fn yaml_startup_and_reload_reject_the_same_invalid_algorithm() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-invalid-startup").expect("required disposable database");
-    let go: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/gateway-config/reload-invalid-input.json"
-    ))?;
-    let body: Value =
-        serde_json::from_str(go["observation"]["response"]["body"].as_str().unwrap())?;
-    let expected = body["error"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("config reload failed: ")
-        .unwrap();
-    match start(&db, "smime:\n  encrypt_algorithm: typo\n").await {
-        Ok((_process, _)) => Err("invalid Go configuration opened a listener".into()),
-        Err(error) => {
-            assert!(error.to_string().contains(expected), "{error}");
-            Ok(())
-        }
+    match start(&db, INVALID_FILE).await {
+        Ok((_process, _)) => Err("invalid configuration opened a listener".into()),
+        Err(error) if error.to_string().contains(INVALID_ALGORITHM) => Ok(()),
+        Err(_) => Err("unexpected validation error at startup".into()),
     }
 }
 
@@ -1024,10 +867,7 @@ async fn gateway_serves_public_config_without_jwks_url_and_rejects_hs256() -> Re
     )
     .await?;
     let result = async {
-        let public = common::send(address, Request::get("/.well-known/setjoin").body(common::full(""))?).await;
-        let status = public.status().as_u16();
-        common::body_bytes(public).await;
-        if status != 200 { return Err::<(), BoxError>(format!("missing JWKS URL prevented public config: {status}").into()); }
+        get(address, PROFILE, "mail.test", None, well_known("standard")).await?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let claims = json!({"uid":actor.user,"email":"x@test","typ":"access","jti":"gwconfig-legacy","fam":"gwconfig-legacy","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600,"admin":true,"perms":["system.config"]});
         let header = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
@@ -1036,10 +876,10 @@ async fn gateway_serves_public_config_without_jwks_url_and_rejects_hs256() -> Re
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"blobs1-test-jwt-secret-for-recording");
         let sig = ring::hmac::sign(&key, signing.as_bytes());
         let hs_token = format!("{signing}.{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, sig.as_ref()));
-        let rejected = reload_request(address, "POST", "/api/admin/reload", &hs_token).await?;
-        assert_eq!(rejected["status"], 401, "retired authserver-hmac-1 must be rejected: {rejected}");
-        no_go(address).await
-    }.await;
+        reload_request(address, "POST", RELOAD, &hs_token, Expected::problem(401, "Unauthorized").with("www-authenticate", r#"Negotiate, Bearer realm="mailserver""#)).await?;
+        check_metrics(address).await
+    }
+    .await;
     drop(process);
     revoke_admin_role(&owner, role).await?;
     setjoin_conformance::fixture::remove(&owner, &actor).await?;
@@ -1067,24 +907,8 @@ auth:\n  login_field: email\n  login_domain_hint: before.test\n";
     let token =
         common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
     let result = async {
-        let before = observation(address, "/.well-known/setjoin", "mail.test", None).await?;
-        let before_body: Value = serde_json::from_str(before["body"].as_str().unwrap())?;
-        assert_eq!(before_body["crypto_profile"], "standard");
-        assert_eq!(before_body["login_field"], "email");
-        assert_eq!(before_body["login_domain_hint"], "before.test");
-
-        let dl_before = observation(
-            address,
-            "/downloads/asset/SetJoin_latest_linux-x86_64.deb",
-            "mail.test",
-            None,
-        )
-        .await?;
-        assert_eq!(dl_before["status"], 302);
-        assert_eq!(
-            dl_before["headers"]["location"],
-            "/updates/SetJoin_latest_linux-x86_64.deb"
-        );
+        get(address, PROFILE, "mail.test", None, login("standard", "email", Some("before.test"))).await?;
+        get(address, DOWNLOAD, "mail.test", None, redirect(302, LOCAL)).await?;
 
         std::fs::write(
             &file,
@@ -1093,27 +917,9 @@ network:\n  mode: china\n\
 crypto:\n  algorithm_profile: hybrid\n\
 auth:\n  login_field: upn\n  login_domain_hint: after.test\n",
         )?;
-        let reloaded = reload_request(address, "POST", "/api/admin/reload", &token).await?;
-        assert_eq!(reloaded["status"], 200);
-
-        let after = observation(address, "/.well-known/setjoin", "mail.test", None).await?;
-        let after_body: Value = serde_json::from_str(after["body"].as_str().unwrap())?;
-        assert_eq!(after_body["crypto_profile"], "hybrid");
-        assert_eq!(after_body["login_field"], "upn");
-        assert_eq!(after_body["login_domain_hint"], "after.test");
-
-        let dl_after = observation(
-            address,
-            "/downloads/asset/SetJoin_latest_linux-x86_64.deb",
-            "mail.test",
-            None,
-        )
-        .await?;
-        assert_eq!(dl_after["status"], 302);
-        assert_ne!(
-            dl_after["headers"]["location"], "/updates/SetJoin_latest_linux-x86_64.deb",
-            "china mode must stop redirecting to airgap /updates"
-        );
+        reload_request(address, "POST", RELOAD, &token, reload_ok()).await?;
+        get(address, PROFILE, "mail.test", None, login("hybrid", "upn", Some("after.test"))).await?;
+        get(address, DOWNLOAD, "mail.test", None, redirect(302, "https://gitee.com/setjoin/setjoin/releases/download/SetJoin_latest_linux-x86_64.deb")).await?;
         Ok::<_, BoxError>(())
     }
     .await;

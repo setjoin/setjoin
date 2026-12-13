@@ -1,19 +1,19 @@
-//! Seed-plus-one-tick oracle at DB and signed fake-S3 boundaries, no Go on replay.
+//! Feed production collector notifications while the object service records
+//! signed downloads and, for stale-save cases, races the database write.
 use crate::common;
-use crate::drain_oracle;
-use drain_oracle::{BoxError, GoTick};
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+#[path = "../../../tests/conformance/spam-trainer/reference.rs"]
+mod reference;
+use crate::common::BoxError;
 use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn, Request, Response};
 use hyper_util::rt::TokioIo;
+use reference::{SparseModel, WIDTH};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::{recovery_worker::S3Store, spam_trainer::SpamTrainer};
 use setjoin_pg::WorkerPool;
-use sha2::{Digest, Sha256};
+use setjoin_worker_adapters::{recovery_worker::S3Store, spam_trainer::SpamTrainer};
 use std::{
     convert::Infallible,
-    io::{Read, Write},
     sync::{Arc, Mutex},
 };
 
@@ -22,14 +22,6 @@ const MAILBOX: i64 = 9451101;
 const DOMAIN: i64 = 9451201;
 const MESSAGE: i64 = 9451301;
 const RAW:&str="From: sender@example.test\r\nSubject: FREE OFFER\r\n\r\nClick free prize https://shop.example.test/offer now!";
-fn root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/spam-trainer")
-}
-fn read_blob(name: &str) -> Result<Vec<u8>, BoxError> {
-    let mut v = Vec::new();
-    GzDecoder::new(std::fs::File::open(root().join(format!("{name}.gz")))?).read_to_end(&mut v)?;
-    Ok(v)
-}
 fn event(user: i64, message: i64, spam: bool) -> String {
     json!({"user_id":user,"message_id":message,"is_spam":spam}).to_string()
 }
@@ -178,23 +170,10 @@ async fn prepare(c: &tokio_postgres::Client, name: &str) -> Result<(), BoxError>
             | "disable-fence"
             | "competing-save-fence"
     ) {
-        let mut bytes = read_blob("tick-cold")?;
-        match name {
-            "foreign-seal" => bytes[4] ^= 1,
-            "negative-n" => {
-                let at = 16 + (1 << 20) * 16;
-                bytes[at..at + 8].copy_from_slice(&(-1f64).to_le_bytes());
-            }
-            "nan" => bytes[16..24].copy_from_slice(&f64::NAN.to_le_bytes()),
-            _ => {}
-        }
+        let bytes = initial_model(name);
         c.execute("INSERT INTO user_spam_model(user_id,model_bytes,sample_count,trained_at,disabled) VALUES($1,$2,7,'2026-01-01',$3)", &[&USER, &bytes, &(name=="disabled")]).await?;
     } else if matches!(name, "placeholder" | "corrupt") {
-        let bytes = if name == "corrupt" {
-            vec![1u8, 2]
-        } else {
-            vec![]
-        };
+        let bytes = initial_model(name);
         c.execute(
             "INSERT INTO user_spam_model(user_id,model_bytes,sample_count) VALUES($1,$2,0)",
             &[&USER, &bytes],
@@ -264,136 +243,188 @@ fn payloads(name: &str) -> Vec<String> {
     }
 }
 
-async fn advance(db: &Db, peer: &Peer, name: &str, recording: bool) -> Result<(), BoxError> {
+async fn advance(db: &Db, peer: &Peer, name: &str) -> Result<(), BoxError> {
     let payloads = payloads(name);
-    if recording {
-        let tick = GoTick {
-            package: "internal/spam",
-            overlay: "spam_trainer_tick_test.go.txt",
-            test: "TestGoFreeSpamTrainerTick",
-            file: "gofree_spam_trainer_tick_test.go",
-            env: vec![
-                ("GOFREE_DRAIN_DSN".into(), db.dsn.clone()),
-                (
-                    "GOFREE_SPAM_S3".into(),
-                    peer.endpoint.trim_start_matches("http://").to_owned(),
-                ),
-                (
-                    "GOFREE_SPAM_EVENTS".into(),
-                    serde_json::to_string(&payloads)?,
-                ),
-                (
-                    "GOFREE_SPAM_SECOND_TICK".into(),
-                    if name == "batch-overflow" { "1" } else { "0" }.into(),
-                ),
-            ],
-            docker: vec![],
-        };
-        tokio::task::spawn_blocking(move || tick.run()).await??;
-    } else {
-        let store = S3Store::new(&peer.endpoint, "mail", "test-access", "test-secret")?
-            .with_region("us-east-1".into());
-        let mut trainer = SpamTrainer::new(WorkerPool::from_dsn(&db.dsn, 2)?, Some(store));
-        for p in &payloads {
-            trainer.on_notification(p);
-        }
+    let store = S3Store::new(&peer.endpoint, "mail", "test-access", "test-secret")?
+        .with_region("us-east-1".into());
+    let mut trainer = SpamTrainer::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?, Some(store));
+    for p in &payloads {
+        trainer.on_notification(p);
+    }
+    trainer.tick().await;
+    if name == "batch-overflow" {
         trainer.tick().await;
-        if name == "batch-overflow" {
-            trainer.tick().await;
-        }
     }
     Ok(())
 }
 
-async fn snapshot(
+// The single message activates exactly these 21 features. Because each is
+// present once per example and no two collide, all trained coordinates
+// have the same scalar weight, cumulative gradient and sum of squares.
+const FEATURES: [&str; 21] = [
+    "from:sender@example.test",
+    "s:free",
+    "s:offer",
+    "allcaps",
+    "url:example.test",
+    "path:offer",
+    "w:click",
+    "w:free",
+    "w:prize",
+    "w:https",
+    "w:shop",
+    "w:example",
+    "w:test",
+    "w:offer",
+    "w:now",
+    "susp:click",
+    "susp:free",
+    "susp:prize",
+    "susp:offer",
+    "miss:mid",
+    "miss:date",
+];
+fn sealed(labels: &[bool]) -> Vec<u8> {
+    let mut model = SparseModel::new(USER, FEATURES.map(str::as_bytes), 0.0);
+    for &label in labels {
+        model.learn(label);
+    }
+    model.seal()
+}
+
+fn initial_model(name: &str) -> Vec<u8> {
+    if name == "corrupt" {
+        return vec![1, 2];
+    }
+    if name == "placeholder" {
+        return vec![];
+    }
+    let mut bytes = sealed(&[true]);
+    match name {
+        "foreign-seal" => bytes[4] ^= 1,
+        "negative-n" => {
+            bytes[16 + 16 * WIDTH..24 + 16 * WIDTH].copy_from_slice(&(-1_f64).to_le_bytes())
+        }
+        "nan" => bytes[16..24].copy_from_slice(&f64::NAN.to_le_bytes()),
+        _ => {}
+    }
+    bytes
+}
+
+async fn check_model(
     c: &tokio_postgres::Client,
     name: &str,
-    recording: bool,
     io: Vec<Value>,
-) -> Result<Value, BoxError> {
-    let rows=c.query("SELECT model_bytes,sample_count,disabled,trained_at>'2026-01-02',fp_count,fn_count,classified_count FROM user_spam_model WHERE user_id=$1", &[&USER]).await?;
-    let row = if let Some(r) = rows.first() {
-        let bytes: Vec<u8> = r.get(0);
-        if recording {
-            let path = root().join(format!("tick-{name}.gz"));
-            let mut z = GzEncoder::new(
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)?,
-                Compression::default(),
-            );
-            z.write_all(&bytes)?;
-            z.finish()?;
-        } else {
-            assert!(
-                bytes == read_blob(&format!("tick-{name}"))?,
-                "{name}: entire sealed blob differs"
-            );
-        }
-        let mut row = json!({"sha256":format!("{:x}",Sha256::digest(&bytes)),"bytes":bytes.len(),"sample_count":r.get::<_,i32>(1),"disabled":r.get::<_,bool>(2),"trained":r.get::<_,Option<bool>>(3)});
-        let statistics = [r.get::<_, i64>(4), r.get::<_, i64>(5), r.get::<_, i64>(6)];
-        if name == "warm-statistics" {
-            row["statistics"] = json!(statistics);
-        } else {
-            assert_eq!(
-                statistics,
-                [0, 0, 0],
-                "{name}: classification statistics changed"
-            );
-        }
-        row
-    } else {
-        Value::Null
+) -> Result<(), BoxError> {
+    let fetches = match name {
+        "disabled" | "corrupt" | "foreign-seal" | "negative-n" | "nan" | "foreign-message"
+        | "missing-message" | "inline" | "flip-cancels" | "malformed" | "empty-features" => 0,
+        "batch-overflow" => 101,
+        _ => 1,
     };
-    Ok(json!({"row":row,"s3":io}))
+    assert_eq!(io.len(), fetches, "{name}: unexpected GET count");
+    for call in io {
+        assert_eq!(call["method"], "GET");
+        assert_eq!(call["uri"], "/mail/inbound/raw");
+        assert_eq!(
+            call["scope"],
+            "test-access/<date>/us-east-1/s3/aws4_request"
+        );
+        assert_eq!(call["signature_valid"], true);
+        assert_eq!(call["body"], "");
+    }
+    let row=c.query_opt(
+        "SELECT model_bytes,sample_count,disabled,trained_at>'2026-01-02',fp_count,fn_count,classified_count
+         FROM user_spam_model WHERE user_id=$1", &[&USER]
+    ).await?;
+    let (expected, samples, disabled, fresh) = match name {
+        "flip-cancels"
+        | "foreign-message"
+        | "invalid-object-date"
+        | "malformed"
+        | "missing-message"
+        | "missing-object"
+        | "reset-fence"
+        | "unexpected-object-status" => {
+            assert!(row.is_none(), "{name}: unexpected model write");
+            return Ok(());
+        }
+        "disabled" | "disable-fence" => (initial_model(name), 7, true, false),
+        "nan" | "negative-n" | "foreign-seal" => (initial_model(name), 7, false, false),
+        "corrupt" => (initial_model(name), 0, false, true),
+        "cold-disable-fence" => (vec![], 0, true, true),
+        "cold-competing-fence" => (vec![0x12, 0x34], 0, false, true),
+        "competing-save-fence" => (vec![0x12, 0x34], 7, false, false),
+        "warm" | "warm-statistics" => (sealed(&[true, name == "warm-statistics"]), 8, false, true),
+        "empty-features" => (sealed(&[]), 1, false, true),
+        "batch-overflow" => (sealed(&[true; 101]), 101, false, true),
+        "cold"
+        | "same-label-deduplicates"
+        | "inline"
+        | "legacy-object-date"
+        | "partial-object"
+        | "placeholder" => (sealed(&[true]), 1, false, true),
+        _ => panic!("unclassified trainer case {name}"),
+    };
+    let row = row.ok_or_else(|| format!("{name}: missing model"))?;
+    let bytes = row.get::<_, &[u8]>(0);
+    assert!(
+        bytes == expected,
+        "{name}: sealed model differs at byte {:?}",
+        bytes.iter().zip(&expected).position(|(a, b)| a != b)
+    );
+    assert_eq!(
+        row.get::<_, i32>(1),
+        samples,
+        "{name}: count messages rather than flushes"
+    );
+    assert_eq!(row.get::<_, bool>(2), disabled, "{name}");
+    assert_eq!(row.get::<_, bool>(3), fresh, "{name}");
+    let stats = if name == "warm-statistics" {
+        [11_i64, 13, 17]
+    } else {
+        [0, 0, 0]
+    };
+    for (column, value) in (4..=6).zip(stats) {
+        assert_eq!(
+            row.get::<_, i64>(column),
+            value,
+            "{name}: classification counters changed"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frozen_go_spam_trainer_seed_plus_one_tick() -> Result<(), BoxError> {
+async fn spam_trainer_seed_plus_one_tick() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("spam-trainer") else {
         return Ok(());
     };
     let owner = Arc::new(db.connect().await?);
     let account = seed(&owner).await?;
-    let recording = std::env::var_os("GOFREE_RECORD_SPAM").is_some();
-    let only = std::env::var("GOFREE_SPAM_ONLY").ok();
-    let result=async {
-        let mut ran=0;
+    let result = async {
         for &name in CASES {
-            // Selection is recording-only; normal replay always checks every case.
-            if recording && only.as_deref().is_some_and(|s| !s.split(',').any(|n|n==name)) {continue;}
-            ran+=1;
-            prepare(&owner,name).await?;
-            let status=match name {"missing-object"=>404,"partial-object"=>206,"unexpected-object-status"=>204,_=>200};
-            let modified=match name {"invalid-object-date"=>"invalid","legacy-object-date"=>"Tue, 2 Nov 26 0:00:00,123 GMT",_=>"Mon, 02 Nov 2026 00:00:00 GMT"};
-            let peer=Peer::start(owner.clone(), &mutation(name), status, modified).await?;
-            let advanced=advance(&db,&peer,name,recording).await;
-            let io=peer.close().await;
+            prepare(&owner, name).await?;
+            let status = match name {
+                "missing-object" => 404,
+                "partial-object" => 206,
+                "unexpected-object-status" => 204,
+                _ => 200,
+            };
+            let modified = match name {
+                "invalid-object-date" => "invalid",
+                "legacy-object-date" => "Mon, 2 Nov 26 0:00:00,123 GMT",
+                _ => "Mon, 02 Nov 2026 00:00:00 GMT",
+            };
+            let peer = Peer::start(owner.clone(), &mutation(name), status, modified).await?;
+            let advanced = advance(&db, &peer, name).await;
+            let io = peer.close().await;
             advanced?;
-            let observation=snapshot(&owner,name,recording,io).await?;
-            let path=root().join(format!("tick-{name}.json"));
-            if recording {
-                setjoin_conformance::golden::record(&path,&json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;
-            } else {
-                let mut golden:Value=serde_json::from_slice(&std::fs::read(path)?)?;
-                if name == "batch-overflow" {
-                    // #320 divergence (spam-trainer/divergences.json): sample_count now
-                    // counts trained messages (101 across two ticks) instead of batches (2).
-                    assert_eq!(
-                        observation["row"]["sample_count"],
-                        json!(101),
-                        "batch-overflow must count 101 trained messages, not 2 batches"
-                    );
-                    golden["observation"]["row"]["sample_count"] = json!(101);
-                }
-                setjoin_conformance::golden::compare(&golden["observation"],&observation)?;
-                println!("GOLDEN-REPLAY: spam-trainer :: {name}");
-            }
+            check_model(&owner, name, io).await?;
         }
-        if ran==0 {return Err("no recording case selected".into());}
-        Ok::<_,BoxError>(())
-    }.await;
+        Ok::<_, BoxError>(())
+    }
+    .await;
     fixture::remove(&owner, &account).await?;
     result
 }

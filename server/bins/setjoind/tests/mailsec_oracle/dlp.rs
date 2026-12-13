@@ -2,7 +2,10 @@
 //! list. `dlp_policies`, the `antiphish%` configuration rows and `link_protect_audit` are
 //! global, so a case moves every row it did not seed aside (triggers off) and `teardown`
 //! removes its own rows and puts the others back.
-use super::{Req, Seed};
+use super::{
+    checks::{new_id, rows, unique, Case, Effects, Reply, MAIL_READ},
+    Req, Seed,
+};
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
@@ -28,23 +31,8 @@ pub fn granted(action: &str) -> Vec<&'static str> {
     }
 }
 
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    match (action, label) {
-        (_, "denied") => Some(403),
-        ("audit", "scoped") | ("patterns-put", "scoped") => Some(403),
-        ("audit", "bad-since") => Some(400),
-        ("patterns-put", "violation-blocks") => Some(500),
-        ("patterns-put", "invalid-json" | "wrong-type" | "bad-field" | "bad-id" | "empty-body") => {
-            Some(400)
-        }
-        ("anti-put", "invalid-json" | "wrong-type" | "empty-body" | "bad-list") => Some(400),
-        ("patterns-put", _) => Some(200),
-        ("anti-put", _) => Some(204),
-        _ => Some(200),
-    }
-}
-
-const TABLES: [(&str, &str); 3] = [
+const TABLES: [(&str, &str); 4] = [
+    ("dlp_violations", "TRUE"),
     ("dlp_policies", "TRUE"),
     ("system_config", "key LIKE 'antiphish%'"),
     ("link_protect_audit", "TRUE"),
@@ -72,20 +60,16 @@ pub async fn seed(
         {
             stash.push(format!("{table}|{}", row.get::<_, String>(0)));
         }
-        if table == "dlp_policies" {
-            owner.batch_execute("DELETE FROM dlp_violations").await?;
-        }
         owner
             .batch_execute(&format!("DELETE FROM {table} WHERE {filter}"))
             .await?;
     }
     owner.batch_execute("COMMIT;").await?;
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
     match action {
         "patterns-get" | "patterns-put" if label != "empty" => {
             // (name, regex, action, enabled, domain, is_pattern, priority)
-            let rows: [(&str, &str, &str, bool, Option<i64>, bool, i32); 8] = [
+            let rows = [
                 (
                     "p2 <card> & co",
                     "\\b\\d{16}\\b",
@@ -139,7 +123,6 @@ pub async fn seed(
                     .await?
                     .get(0);
                 vars.insert(["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"][i], id);
-                names.push(("id", id, format!("<d{i}>")));
             }
             if label == "violation-blocks" {
                 owner
@@ -199,18 +182,18 @@ pub async fn seed(
         }
         "audit" if label != "empty" => {
             // (hash, verdict, scanner, message, mailbox, ip, created)
-            let mut rows: Vec<(String, &str, &str, Option<i64>, i64, Option<&str>, &str)> = vec![
+            let mut rows = [
                 (
-                    "hash-a".into(),
+                    "hash-a",
                     "safe",
                     "spamhaus",
-                    Some(11),
+                    Some(11_i64),
                     a.mailbox,
                     Some("10.0.0.1"),
                     "2026-10-05T10:00:00Z",
                 ),
                 (
-                    "hash-b".into(),
+                    "hash-b",
                     "malicious",
                     "safebrowsing",
                     Some(12),
@@ -219,7 +202,7 @@ pub async fn seed(
                     "2026-10-04T10:00:00Z",
                 ),
                 (
-                    "hash-a".into(),
+                    "hash-a",
                     "unknown",
                     "pipeline",
                     Some(13),
@@ -228,7 +211,7 @@ pub async fn seed(
                     "2026-10-03T10:00:00.123456Z",
                 ),
                 (
-                    "hash-c".into(),
+                    "hash-c",
                     "safe",
                     "spamhaus",
                     Some(14),
@@ -237,7 +220,7 @@ pub async fn seed(
                     "2026-10-02T10:00:00Z",
                 ),
                 (
-                    "hash-d".into(),
+                    "hash-d",
                     "safe",
                     "spamhaus",
                     Some(15),
@@ -262,15 +245,15 @@ pub async fn seed(
                     .await?
                     .get(0);
                 vars.insert(["l0", "l1", "l2", "l3", "l4"][i], id);
-                names.push(("id", id, format!("<l{i}>")));
             }
         }
         _ => {}
     }
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        names.push(("mailbox_id", account.mailbox, format!("<mailbox-{who}>")));
-    }
-    Ok(Seed { stash, names, vars })
+    Ok(Seed {
+        stash,
+        directory: None,
+        vars,
+    })
 }
 
 /// Removes this case's rows, then restores the rows moved aside.
@@ -278,7 +261,6 @@ pub async fn teardown(owner: &tokio_postgres::Client, seed: &Seed) -> Result<(),
     owner
         .batch_execute("BEGIN; SET LOCAL session_replication_role=replica;")
         .await?;
-    owner.batch_execute("DELETE FROM dlp_violations").await?;
     for (table, filter) in TABLES {
         owner
             .batch_execute(&format!("DELETE FROM {table} WHERE {filter}"))
@@ -310,6 +292,12 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("patterns-put", "null") => "null".into(),
         ("patterns-put", "null-element") => "[null,{\"name\":\"after\"}]".into(),
         ("patterns-put", "folded-keys") => "[{\"ID\":7,\"NAME\":\"Up\",\"Regex\":\"r\",\"SEVERITY\":\"high\",\"Enabled\":true,\"extra\":[1]}]".into(),
+        ("patterns-put", "all-severities") => json!([
+            {"name":"one","regex":" a ","severity":"low","enabled":true},
+            {"name":"two","regex":"b","severity":"medium","enabled":false},
+            {"name":"three","regex":"c","severity":"high","enabled":true},
+            {"name":"four","regex":"d","severity":"critical","enabled":false}
+        ]).to_string(),
         ("patterns-put", "severities") => "[{\"name\":\"c\",\"regex\":\"1\",\"severity\":\"critical\",\"enabled\":true},{\"name\":\"h\",\"regex\":\"2\",\"severity\":\"high\",\"enabled\":true},{\"name\":\"m\",\"regex\":\"3\",\"severity\":\"medium\",\"enabled\":false},{\"name\":\"l\",\"regex\":\"4\",\"severity\":\"low\"},{\"name\":\"u\",\"regex\":\"5\",\"severity\":\"bogus\",\"enabled\":null},{\"name\":\"e\",\"regex\":\"\",\"severity\":\"\"}]".into(),
         ("patterns-put", "escapes") => "[{\"name\":\"<b>&\\u2028 'q'\",\"regex\":\"[<>&]\\\\d\",\"severity\":\"high\",\"enabled\":true}]".into(),
         ("patterns-put", "trailing") => "[{\"name\":\"t\",\"regex\":\"r\",\"severity\":\"low\",\"enabled\":true}] garbage".into(),
@@ -329,6 +317,13 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("audit", "since") => "?since=2026-10-03T00:00:00Z",
         ("audit", "since-offset") => "?since=2026-10-03T12:00:00%2B02:00",
         ("audit", "since-fraction") => "?since=2026-10-03T10:00:00.5Z",
+        ("audit", "since-nanos") => "?since=2026-10-03T12:00:00.123456999%2B02:00",
+        ("audit", "since-next-micro") => "?since=2026-10-03T10:00:00.123457Z",
+        ("audit", "since-comma") => "?since=2026-10-03T10:00:00,5Z",
+        ("audit", "since-precision") => "?since=2026-10-03T10:00:00.1234567890Z",
+        ("audit", "since-empty") => "?since=",
+        ("audit", "since-day") => "?since=2026-02-30T10:00:00Z",
+        ("audit", "since-semicolon") => "?since=2026-10-03T10:00:00Z;ignored",
         ("audit", "zero-since") => "?since=0001-01-01T00:00:00Z",
         ("audit", "bad-since") => "?since=yesterday",
         ("audit", "url-hash") => "?url_hash=hash-a",
@@ -346,9 +341,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     Req {
         path: pattern.to_string(),
         query: query.to_string(),
-        recorded_query: String::new(),
-        body: body.clone(),
-        recorded_body: body,
+        body,
         headers: vec![],
     }
 }
@@ -359,59 +352,233 @@ pub async fn snapshot(
     _b: &Account,
     _seed: &Seed,
 ) -> Result<Value, BoxError> {
-    let policies = super::rows(
-        owner,
-        "SELECT (to_jsonb(p) - 'id' - 'created_at' - 'updated_at' - 'domain_id')::text || '' FROM dlp_policies p ORDER BY priority, name, id",
-    )
-    .await?;
-    let config = super::rows(
-        owner,
-        "SELECT jsonb_build_object('key',key,'value',value,'description',description,'encrypted',encrypted)::text FROM system_config WHERE key LIKE 'antiphish%' ORDER BY key",
-    )
-    .await?;
-    let violations: i64 = owner
-        .query_one("SELECT count(*) FROM dlp_violations", &[])
-        .await?
-        .get(0);
-    let audit: i64 = owner
-        .query_one("SELECT count(*) FROM link_protect_audit", &[])
-        .await?
-        .get(0);
-    Ok(json!({"policies":policies,"config":config,"violations":violations,"audit_rows":audit}))
+    Ok(json!({
+        "policies":super::rows(owner, "SELECT to_jsonb(p)::text FROM dlp_policies p ORDER BY priority, id").await?,
+        "config":super::rows(owner, "SELECT to_jsonb(c)::text FROM system_config c WHERE key LIKE 'antiphish%' ORDER BY key").await?,
+        "violations":super::rows(owner, "SELECT to_jsonb(v)::text FROM dlp_violations v ORDER BY id").await?,
+        "clicks":super::rows(owner, "SELECT to_jsonb(a)::text FROM link_protect_audit a ORDER BY created_at DESC, id DESC").await?,
+    }))
 }
 
-/// Deterministic post-Go #246 expectation normalization over immutable frozen-Go
-/// `dlp-audit-null-message` and `dlp-audit-null-ip` goldens: unresolved clicks with
-/// NULL `message_id` or `client_ip` no longer truncate the rest of the audit list.
-pub fn normalize_issue246_expected(action: &str, label: &str, doc: &mut Value) {
-    if action != "audit" || !matches!(label, "null-message" | "null-ip") {
-        return;
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let label = case.label;
+    let action = case.action;
+    if label == "denied" || (action == "audit" && label == "scoped") {
+        return Ok(case.denied(
+            effects,
+            match action {
+                "patterns-put" => "mail.security",
+                "anti-put" => "security.write",
+                "audit" => "audit.read",
+                _ => MAIL_READ,
+            },
+        ));
     }
-    let Some(response) = doc.pointer_mut("/observation/response") else {
-        return;
+    if label == "ignored-query" {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
+    }
+    match action {
+        "patterns-get" => {
+            let mut items = Vec::new();
+            for row in rows(&case.before["policies"])? {
+                if row["is_pattern"] != true
+                    || (label == "scoped"
+                        && !row["domain_id"].is_null()
+                        && row["domain_id"] != case.b.domain)
+                {
+                    continue;
+                }
+                let severity = match row["action"].as_str() {
+                    Some("block") => "critical",
+                    Some("quarantine") => "high",
+                    Some("notify_admin") => "medium",
+                    Some("warn") => "low",
+                    _ => return Err("unknown policy action".into()),
+                };
+                items.push(
+                    json!({"id":row["id"], "name":row["name"],"regex":row["regex_patterns"][0],
+                                    "enabled":row["enabled"],"severity":severity}),
+                );
+            }
+            Ok(Reply::json(200, json!(items)))
+        }
+        "patterns-put" => replace(case, effects),
+        "anti-get" => anti_get(label),
+        "anti-put" => anti_put(case, effects),
+        "audit" => audit(case),
+        _ => Err(format!("unrecognized DLP action {action}").into()),
+    }
+}
+
+fn replace(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let patterns: &[(&str, &str, &str, bool)] = match case.label {
+        "scoped" => {
+            return Ok(Reply::problem(
+                403,
+                "scoped admins cannot modify global DLP patterns",
+            ))
+        }
+        "violation-blocks" => return Ok(Reply::problem(500, "failed to clear patterns")),
+        "invalid-json" | "empty-body" | "wrong-type" | "bad-field" | "bad-id" | "null"
+        | "null-element" | "folded-keys" | "severities" | "trailing" => {
+            return Ok(Reply::problem(400, "invalid JSON"))
+        }
+        "escapes" => &[("<b>&\u{2028} 'q'", r"[<>&]\d", "quarantine", true)],
+        "empty-array" => &[],
+        "all-severities" => &[
+            ("one", " a ", "warn", true),
+            ("two", "b", "notify_admin", false),
+            ("three", "c", "quarantine", true),
+            ("four", "d", "block", false),
+        ],
+        "success" | "repeat" => &[
+            ("ssn", r"\d{3}", "block", true),
+            ("card", r"\d{16}", "quarantine", false),
+        ],
+        label => return Err(format!("unspecified replacement {label}").into()),
     };
-    let (msg1, ip2) = if label == "null-message" {
-        ("null", "\"10.0.0.2\"")
-    } else {
-        ("12", "\"10.0.0.2\"")
-    };
-    let ip_row2 = if label == "null-ip" {
-        "\"\""
-    } else {
-        "\"::1\""
-    };
-    let body = format!(
-        "{{\"count\":5,\"items\":[\
-         {{\"id\":\"<l0>\",\"url_hash\":\"hash-a\",\"verdict\":\"safe\",\"scanner\":\"spamhaus\",\"message_id\":11,\"mailbox_id\":\"<mailbox-actor>\",\"client_ip\":\"10.0.0.1\",\"created_at\":\"2026-10-05T10:00:00Z\"}},\
-         {{\"id\":\"<l1>\",\"url_hash\":\"hash-b\",\"verdict\":\"malicious\",\"scanner\":\"safebrowsing\",\"message_id\":{msg1},\"mailbox_id\":\"<mailbox-other>\",\"client_ip\":{ip2},\"created_at\":\"2026-10-04T10:00:00Z\"}},\
-         {{\"id\":\"<l2>\",\"url_hash\":\"hash-a\",\"verdict\":\"unknown\",\"scanner\":\"pipeline\",\"message_id\":13,\"mailbox_id\":\"<mailbox-actor>\",\"client_ip\":{ip_row2},\"created_at\":\"2026-10-03T10:00:00Z\"}},\
-         {{\"id\":\"<l3>\",\"url_hash\":\"hash-c\",\"verdict\":\"safe\",\"scanner\":\"spamhaus\",\"message_id\":14,\"mailbox_id\":\"<mailbox-actor>\",\"client_ip\":\"\",\"created_at\":\"2026-10-02T10:00:00Z\"}},\
-         {{\"id\":\"<l4>\",\"url_hash\":\"hash-d\",\"verdict\":\"safe\",\"scanner\":\"spamhaus\",\"message_id\":15,\"mailbox_id\":\"<mailbox-actor>\",\"client_ip\":\"10.0.0.5\",\"created_at\":\"2026-10-01T10:00:00Z\"}}\
-         ]}}\n"
+    let mut saved = Vec::new();
+    for (priority, (name, regex, action, enabled)) in patterns.iter().enumerate() {
+        let row = unique(&case.after["policies"], "name", &json!(name))?;
+        let id = new_id(row, &case.before["policies"])?;
+        let time = case.generated(&row["created_at"])?;
+        saved.push(json!({"id":id,"name":name,"regex_patterns":[regex],"action":action,"enabled":enabled,
+            "priority":priority,"domain_id":null,"is_pattern":true,"applies_to_all":true,"keywords":[],
+            "blocked_file_types":[],"max_attachment_size":0,"min_confidence":0.7,
+            "created_at":time,"updated_at":time}));
+    }
+    saved.extend(
+        rows(&case.before["policies"])?
+            .iter()
+            .filter(|p| p["is_pattern"] == false)
+            .cloned(),
     );
-    let len = body.len().to_string();
-    response["body"] = json!(body);
-    if let Some(headers) = response.get_mut("headers").and_then(Value::as_object_mut) {
-        headers.insert("content-length".into(), json!([len]));
+    effects.rows["policies"] = json!(saved);
+    effects.receipt = Some("dlp.patterns.put");
+    Ok(Reply::empty(200))
+}
+
+fn anti_get(label: &str) -> Result<Reply, BoxError> {
+    let (display, lookalike, contact, strict, domains, users) = match label {
+        "success" | "scoped" => (
+            false,
+            false,
+            true,
+            true,
+            json!(["a.test", "b & c.test"]),
+            json!(["ceo@a.test"]),
+        ),
+        "mixed" => (true, true, false, true, Value::Null, json!([])),
+        "bad-list" => (
+            false,
+            true,
+            true,
+            false,
+            json!([]),
+            json!(["u@x.test", "", "<b>"]),
+        ),
+        "string-lists" | "defaults" => (true, true, true, false, json!([]), json!([])),
+        _ => return Err(format!("unspecified anti-phishing read {label}").into()),
+    };
+    Ok(Reply::json(
+        200,
+        json!({"display_name_enabled":display,"lookalike_enabled":lookalike,
+        "contact_graph_enabled":contact,"strict_mode":strict,"exclusion_domains":domains,"exclusion_users":users}),
+    ))
+}
+
+fn anti_put(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let (display, contact, strict, domains, users) = match case.label {
+        "empty-body" | "invalid-json" | "bad-list" | "wrong-type" | "folded-keys" | "null-bool"
+        | "trailing" => return Ok(Reply::problem(400, "invalid JSON")),
+        "empty-lists" => (false, false, false, json!([]), json!([])),
+        "null-lists" => (true, false, false, Value::Null, Value::Null),
+        "defaults-body" => (false, false, false, Value::Null, Value::Null),
+        "overwrite" | "success" | "scoped" | "repeat" => (
+            true,
+            true,
+            true,
+            json!(["a.test", "b.test"]),
+            json!(["ceo@a.test"]),
+        ),
+        label => return Err(format!("unspecified anti-phishing write {label}").into()),
+    };
+    let mut updated = Vec::new();
+    for (key, value) in [
+        ("antiphish_display_name", json!(display)),
+        ("antiphish_lookalike", json!(false)),
+        ("antiphish_contact_graph", json!(contact)),
+        ("antiphish_strict_mode", json!(strict)),
+        ("antiphish_exclusion_domains", domains),
+        ("antiphish_exclusion_users", users),
+    ] {
+        let actual = unique(&case.after["config"], "key", &json!(key))?;
+        let time = case.generated(&actual["updated_at"])?;
+        let prior = rows(&case.before["config"])?
+            .iter()
+            .find(|r| r["key"] == key);
+        let operation = if prior.is_some() { "update" } else { "insert" };
+        let mut expected=prior.cloned()
+            .unwrap_or_else(||json!({"key":key,"encrypted":false,"description":"anti-phish config","updated_by":null}));
+        expected["value"] = value;
+        expected["updated_at"] = time;
+        updated.push(expected);
+        effects.notify(
+            "config_changed",
+            json!({"key":key,"encrypted":false,"operation":operation}),
+        );
     }
+    updated.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+    effects.rows["config"] = Value::Array(updated);
+    effects.receipt = Some("antiphish.put");
+    Ok(Reply::empty(204))
+}
+
+fn audit(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let indices: &[usize] = match case.label {
+        "since-semicolon" => return Ok(Reply::problem(400, "invalid query")),
+        "bad-since" | "since-comma" | "since-precision" | "since-day" | "since-empty" => {
+            return Ok(Reply::problem(400, "invalid since format, use RFC 3339"))
+        }
+        "empty" | "no-match" => &[],
+        // Click 2 is stored at 10:00:00.123456Z. The bound is inclusive.
+        "since" | "since-offset" | "since-nanos" => &[0, 1, 2],
+        "since-fraction" | "since-next-micro" | "limit" => &[0, 1],
+        "url-hash" => &[0, 2],
+        "url-hash-since" => &[0],
+        "success" | "zero-since" | "bad-limit" | "zero-limit" | "negative-limit" | "big-limit"
+        | "max-limit" | "null-message" | "null-ip" => &[0, 1, 2, 3, 4],
+        label => return Err(format!("unspecified click audit {label}").into()),
+    };
+    let mut result = vec![];
+    for &i in indices {
+        let mut click = unique(
+            &case.before["clicks"],
+            "id",
+            &json!(case.seed.vars[format!("l{i}").as_str()]),
+        )?
+        .clone();
+        if click["client_ip"].is_null() {
+            click["client_ip"] = json!("");
+        }
+        let time = click["created_at"]
+            .as_str()
+            .ok_or("missing click date")?
+            .parse::<jiff::Timestamp>()?;
+        click["created_at"] = json!(time
+            .to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string()
+            .replace("+00:00", "Z"));
+        result.push(click);
+    }
+    let items = if result.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(result)
+    };
+    Ok(Reply::json(
+        200,
+        json!({"count":indices.len(),"items":items}),
+    ))
 }

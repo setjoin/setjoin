@@ -25,7 +25,7 @@ const CA: &[u8] =
 struct Dir(PathBuf);
 impl Dir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("gofree-imap3-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("setjoin-imap3-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -93,7 +93,7 @@ async fn greeting(
 }
 
 #[tokio::test]
-async fn implicit_tls_follows_gos_cipher_and_version_policy() {
+async fn implicit_tls_enforces_cipher_and_version_policy() {
     use tokio_rustls::rustls::CipherSuite as S;
     let dir = Dir::new("policy");
     let (cert, key) = dir.install();
@@ -119,7 +119,7 @@ async fn implicit_tls_follows_gos_cipher_and_version_policy() {
             .unwrap();
         assert!(hello.starts_with("* OK"), "{name:?}: {hello}");
     }
-    // ChaCha20 on TLS 1.2 is outside Go's list: no shared suite.
+    // The TLS 1.2 policy excludes ChaCha20.
     let refused = greeting(
         client(
             vec![suite(S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)],

@@ -1,12 +1,10 @@
-//! `mimeutil.WalkMIMEParts`: the fail-closed multipart framing walk. Go's
-//! reader and optional leaf-body rewrite share strict framing, nesting limits
-//! and error states. Rewrites preserve all original headers and boundaries.
-use super::gostr::{contains, find, to_lower, trim_space};
+//! Strict multipart framing with bounded nesting and byte-preserving rewrites.
+use super::bytes::{find, to_lower, trim_space};
 use super::media::parse_media_type;
 
 pub const MAX_NESTING: usize = 20;
 
-/// Any state Go reports as an error: a caller treats it as fail-closed.
+/// Invalid header, nesting or boundary structure.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WalkError;
 
@@ -146,7 +144,7 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &[u8]) -> Res<Vec<Segment<'a>>>
                 if !segs.is_empty() {
                     return Err(WalkError);
                 }
-                search = i + delim.len() + 2;
+                search = i + delim.len();
             }
             Delim::None => search = i + delim.len(),
         }
@@ -190,7 +188,7 @@ fn boundary_strict(content_type: &[u8]) -> Res<Option<Vec<u8>>> {
 /// `multipartChildContentType`: the nested container's Content-Type, if the
 /// part is one.
 fn child_content_type(headers: &[u8]) -> Res<Option<Vec<u8>>> {
-    let raw = super::extract_header(headers, "Content-Type");
+    let raw = super::header_value(headers, "Content-Type");
     if raw.is_empty() {
         return Ok(None);
     }
@@ -215,8 +213,7 @@ fn child_content_type(headers: &[u8]) -> Res<Option<Vec<u8>>> {
 }
 
 /// Walk a multipart body, calling `leaf(headers, body)` for each leaf part.
-/// Errors are Go's fail-closed states; leaves visited before the error stay
-/// visited, as in Go.
+/// Callbacks can run before a later framing error. Commit the result only on success.
 pub fn walk_parts(content_type: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], &[u8])) -> Res<()> {
     let boundary = boundary_strict(content_type)?.ok_or(WalkError)?;
     walk(&boundary, body, leaf, 0)
@@ -224,7 +221,7 @@ pub fn walk_parts(content_type: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], 
 
 /// Rewrite validated MIME leaves, preserving every header, delimiter and framing
 /// newline. The walker supplies subslices of `body`; replacements apply only
-/// after the complete framing walk succeeds, as in Go's WalkMIMEParts.
+/// after the complete framing walk succeeds.
 pub fn rewrite_parts(
     content_type: &[u8],
     body: &[u8],
@@ -272,8 +269,4 @@ fn walk(boundary: &[u8], body: &[u8], leaf: &mut dyn FnMut(&[u8], &[u8]), depth:
         leaf(headers, split_trailing_eol(part_body));
     }
     Ok(())
-}
-
-pub fn headers_say(headers: &[u8], needle_lower: &str) -> bool {
-    contains(&to_lower(headers), needle_lower)
 }

@@ -14,12 +14,13 @@ worker connection. Neither accepts request-owned authority. Both expose identica
 fingerprints and canonical authorized PEM to the verifier. The gateway supplies
 one cache to SMTP and the process-local `smime_trust_changed` listener.
 
-Verify the unchanged certificate/import oracle with gateway `mailsec_smime`, the
-cache with `smime_trust_recorded` and `smime_trust_reconnect`, and enabled native
-SMTP with `setjoin-smtp --test session enabled_smime_matches_frozen_go`, serial
-with the assigned disposable DSNs and REQUIRE_DB=1. Family isolation remains in
-force; F06 and SMTP depend on this foundation, never on one another.
+Use the disposable PostgreSQL fixture. Gateway group `mailsec_smime`
+in `suite_serial_mailsec_jmap` checks imports. `smime_trust_recorded` in
+`suite_serial_drain` and `smime_trust_reconnect` in `suite_misc` check
+cache invalidation and reconnects. From `server/` run
+`cargo test -p setjoin-smtp --test suite_misc -- session::imip::smime_mutations_require_valid_content_and_trust_for_each_domain`.
+F06 and SMTP both depend on this foundation and remain independent.
 
 F21 (#494) also composes the first-block metadata/key-byte helpers through F06
-compatibility re-exports; these grant no trust. Identity self-service HTTP replays
+compatibility re-exports. These grant no trust. Identity self-service HTTP tests
 cover their use. SMTP framing and preamble refusal remain in its inbound verifier.

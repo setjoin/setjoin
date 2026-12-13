@@ -15,6 +15,8 @@ DELETE FROM conditional_access_policies WHERE id=9501900;
 DELETE FROM rate_limit_counters WHERE key LIKE 'ip:127.0.0.1%' OR key LIKE 'acct:%smtp5.test' OR key='acct:' OR key LIKE 'auth:smtp:%';
 DELETE FROM app_passwords WHERE user_id BETWEEN 9501011 AND 9501015;
 DELETE FROM guest_accounts WHERE user_id BETWEEN 9501011 AND 9501015;
+DELETE FROM webhook_publications WHERE subject_user_id BETWEEN 9501011 AND 9501015 OR subject_mailbox_id BETWEEN 9501021 AND 9501023;
+DELETE FROM outbound_queue_hot WHERE mailbox_id BETWEEN 9501021 AND 9501023 OR from_addr LIKE '%@smtp5.test';
 DELETE FROM outbound_queue WHERE mailbox_id BETWEEN 9501021 AND 9501023 OR from_addr LIKE '%@smtp5.test';
 BEGIN;
 SET LOCAL session_replication_role='replica';

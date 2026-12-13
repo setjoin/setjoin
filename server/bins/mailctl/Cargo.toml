@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 setjoin-backup = { path = "../../crates/backup" }
+setjoin-contracts = { path = "../../crates/contracts" }
 setjoin-schema = { path = "../../crates/schema" }
 setjoin-push = { path = "../../crates/push" }
 x509-parser = "=0.18.1"
@@ -41,7 +42,7 @@ libc = "=0.2.191"
 sha2 = "=0.10.9"
 
 [dev-dependencies]
-setjoin-push = { path = "../../crates/push", features = ["oracle-loopback"] }
+setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 
 [[test]]
 name = "direct_db"

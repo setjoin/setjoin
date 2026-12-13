@@ -46,6 +46,9 @@ impl Process {
         {
             command.env(k, v);
         }
+        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", path);
+        }
         let process = Self(command.spawn_boot()?);
         if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
             use std::io::Write;
@@ -188,7 +191,7 @@ async fn activates_both_workers_on_worker_credential_and_stops() -> Result<(), B
     result
 }
 
-/// #457: subscribed events no longer keep a worker on Go. The executable enqueues them
+/// The executable enqueues subscribed events
 /// durably and its own SSRF-safe executor makes the attempt (a loopback receiver is
 /// refused at dial time, recorded on the delivery row).
 #[tokio::test]
@@ -257,7 +260,7 @@ async fn unrequested_workers_leave_queues_untouched() -> Result<(), BoxError> {
         if process.0.try_wait()?.is_some() {return Err(format!("unrequested workers affected startup: {}",process.stderr()?).into())}
         let work=owner.query_one("SELECT state,attempts FROM mail_work_outbox WHERE dedupe_key='mbox4-rollback'",&[]).await?;
         let lifecycle=owner.query_one("SELECT state,attempts FROM mailbox_lifecycle_effects WHERE operation_id='29571000-0000-4000-8000-000000000001'",&[]).await?;
-        if work.get::<_,String>(0)!="pending" || work.get::<_,i32>(1)!=0 || lifecycle.get::<_,String>(0)!="pending" || lifecycle.get::<_,i32>(1)!=0 {return Err("unrequested Rust workers consumed Go's queues".into())}
+        if work.get::<_,String>(0)!="pending" || work.get::<_,i32>(1)!=0 || lifecycle.get::<_,String>(0)!="pending" || lifecycle.get::<_,i32>(1)!=0 {return Err("unselected workers consumed queued events".into())}
         process.stop().await
     }.await;
     owner
@@ -288,7 +291,23 @@ async fn shutdown_cancels_an_established_media_horizon() -> Result<(), BoxError>
         let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
         loop {
             let calls=fake.drain();
-            if !calls.is_empty() {if calls[0]["grant"]!=serde_json::json!({"room":"cancel-room","roomAdmin":true}) {return Err("startup did not wire the signed LiveKit credentials".into())}break}
+            let mut evicting = false;
+            for call in calls {
+                assert_eq!(call["service"], "livekit.RoomService");
+                if call["method"] == "ListRooms" {
+                    // The startup observer can probe SFU health first.
+                    assert_eq!(call["body"], serde_json::json!({}));
+                    assert_eq!(call["grant"], serde_json::json!({"roomList":true}));
+                } else {
+                    assert_eq!(call["method"], "RemoveParticipant");
+                    assert_eq!(call["body"], serde_json::json!({"room":"cancel-room","identity":"u:cancel"}));
+                    assert_eq!(call["grant"], serde_json::json!({"room":"cancel-room","roomAdmin":true}));
+                    evicting = true;
+                }
+            }
+            if evicting {
+                break;
+            }
             if process.0.try_wait()?.is_some() {return Err(format!("media startup failed: {}",process.stderr()?).into())}
             if tokio::time::Instant::now()>=deadline {return Err("worker never began media eviction".into())}
             tokio::time::sleep(Duration::from_millis(25)).await;

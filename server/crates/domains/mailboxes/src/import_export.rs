@@ -70,18 +70,21 @@ pub async fn reach(
 }
 
 /// `folderToTag`: the tag that shares the folder's name in the same mailbox.
-/// Go ignores every error and treats it as "no tag".
+/// A missing mapping is distinct from a failed read.
 pub async fn folder_to_tag(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
     mailbox: i64,
     folder: i64,
-) -> Option<i64> {
+) -> Result<Option<i64>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(proof, &sql::FOLDER_TO_TAG, &[&folder, &mailbox])
-        .await
-        .ok()?;
-    rows.first()?.try_get::<_, i64>(0).ok()
+        .await?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => row.try_get(0).map(Some).map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
 }
 
 /// The text columns of a message that Postgres accepts: valid UTF-8 without a
@@ -168,14 +171,12 @@ pub async fn export_rows(
             &[&mailbox, &actor, &domain_scope, &tag],
         )
         .await?;
-    // Go skips a row it cannot scan.
-    Ok(rows
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r.try_get::<_, String>(1).ok()?,
-                r.try_get::<_, String>(2).ok()?,
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get(1).map_err(|_| invalid())?,
+                row.try_get(2).map_err(|_| invalid())?,
             ))
         })
-        .collect())
+        .collect()
 }

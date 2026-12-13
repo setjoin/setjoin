@@ -1,6 +1,6 @@
 //! Admin identity (F01) slice `org-policies`: departments, email-address policies and
 //! the distribution-group picker.
-use super::{deadline, done, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, decode_rows, done, envelope, invalid, s, sql, FAMILY};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
 
@@ -78,11 +78,7 @@ pub async fn departments(
     let rows = factory
         .run_admin_read_contract(admin, &sql::DEPARTMENTS_LIST, &[])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(department)
-        .map(|d| d.json(None))
-        .collect();
+    let out: Vec<String> = decode_rows(&rows, |row| department(row).map(|d| d.json(None)))?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -133,7 +129,7 @@ pub async fn department_tree(
     let rows = factory
         .run_admin_read_contract(admin, &sql::DEPARTMENTS_TREE, &[])
         .await?;
-    let all: Vec<Department> = rows.iter().filter_map(department).collect();
+    let all: Vec<Department> = decode_rows(&rows, department)?;
     Ok(render_department_tree(&all))
 }
 
@@ -188,9 +184,6 @@ pub fn parse_department_mut(rows: &[Row]) -> Result<(), StatementFailure> {
 /// Owner-approved security fix 2026-11-05 (#510, #402 review): email-address policies are
 /// organization-wide, so their writes need a live organization-wide `identity.write` grant.
 pub async fn org_wide(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    if setjoin_contracts::mutants::on("eap-foreign") {
-        return true;
-    }
     let user = admin.actor().get();
     factory
         .run_admin_read_contract(admin, &sql::ORG_WIDE_IDENTITY_WRITE, &[&user])
@@ -246,7 +239,7 @@ fn policy_json(row: &Row) -> Result<String, StatementFailure> {
     ))
 }
 
-/// `GET /admin/email-address-policies-list`: a row that fails to scan is skipped.
+/// `GET /admin/email-address-policies-list`.
 pub async fn policies(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -254,7 +247,7 @@ pub async fn policies(
     let rows = factory
         .run_admin_read_contract(admin, &sql::EAP_LIST, &[])
         .await?;
-    let out: Vec<String> = rows.iter().filter_map(|r| policy_json(r).ok()).collect();
+    let out: Vec<String> = rows.iter().map(policy_json).collect::<Result<_, _>>()?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -298,7 +291,7 @@ pub fn template_problem(template: &str) -> Option<String> {
     None
 }
 
-/// The request fields of create and update (`None`/empty arrays mean absent).
+/// On update, `None` preserves a list and `Some(vec![])` clears it to SQL NULL.
 pub struct PolicyInput<'a> {
     pub priority: Option<i64>,
     pub name: Option<&'a str>,

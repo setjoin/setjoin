@@ -1,5 +1,15 @@
 //! SIGHUP and HTTP must agree on one live internal-key generation.
-use super::run_case;
+use super::{run_case, AuthFixture};
+use serde_json::{json, Value};
+use setjoin_conformance::{check, fixture};
+use sha2::{Digest, Sha256};
+
+fn start(fx: &AuthFixture, command: &mut Command) -> super::OwnedChild {
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    fx.start(command)
+}
 use std::process::Command;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -41,8 +51,13 @@ async fn response_at(
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.to_ascii_lowercase();
-            if matches!(k.as_str(), "content-type" | "x-content-type-options") {
-                headers.insert(k, serde_json::json!(v.trim()));
+            if k == "content-length" && v.trim().parse::<usize>() != Ok(body.len()) {
+                return Err(format!("{path} length mismatch"));
+            }
+            if !matches!(k.as_str(), "date" | "connection" | "content-length")
+                && headers.insert(k.clone(), json!(v.trim())).is_some()
+            {
+                return Err(format!("{path} duplicate header {k}"));
             }
         }
     }
@@ -68,7 +83,7 @@ async fn run(empty: bool) {
             },
         )
         .unwrap();
-        let mut child = fx.start(fx.command().env("SETJOIN_CONFIG", &file));
+        let mut child = start(fx, fx.command().env("SETJOIN_CONFIG", &file));
         let result = check_reload(fx, &mut child, &file, empty).await;
         fx.stop(&mut child);
         assert!(result.is_ok(), "{result:?}");
@@ -76,15 +91,17 @@ async fn run(empty: bool) {
     .await;
 }
 
-async fn private_routes(addr: std::net::SocketAddr) -> Result<Vec<serde_json::Value>, String> {
-    let mut entries = Vec::new();
+async fn assert_private_routes_unmounted(addr: std::net::SocketAddr) -> Result<(), String> {
     for path in ["/auth/scim/disable", "/admin/reload"] {
-        entries.push(serde_json::json!({
-            "path": path,
-            "response": response_at(addr, "new-internal-key", path).await?,
-        }));
+        let response = response_at(addr, "new-internal-key", path).await?;
+        check::same(
+            path,
+            &json!({"status":404,"body":"404 page not found\n",
+                "headers":{"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"}}),
+            &response,
+        )?;
     }
-    Ok(entries)
+    Ok(())
 }
 
 async fn check_reload(
@@ -108,11 +125,9 @@ async fn check_reload(
     if !ready {
         return Err("auth readiness deadline".to_owned());
     }
-    let before = if empty {
-        private_routes(addr).await?
-    } else {
-        Vec::new()
-    };
+    if empty {
+        assert_private_routes_unmounted(addr).await?;
+    }
     std::fs::write(file, "internal:\n  api_key: new-internal-key\n").map_err(|e| e.to_string())?;
     if !Command::new("kill")
         .args(["-HUP", &child.child.id().to_string()])
@@ -140,18 +155,7 @@ async fn check_reload(
         return Err("old internal key remains accepted".to_owned());
     }
     if empty {
-        let after = private_routes(addr).await?;
-        let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../tests/conformance/identity-token/goldens/operator-boot-empty.json"
-        ))
-        .map_err(|e| e.to_string())?;
-        let actual = serde_json::json!({
-            "format": 1,
-            "go_source": "d431c0ecdbb362809c3fdba781a395712612bf61",
-            "before": before,
-            "after": after,
-        });
-        setjoin_conformance::golden::compare(&expected, &actual)?;
+        assert_private_routes_unmounted(addr).await?;
     }
     let kid: String = fx
         .owner
@@ -163,4 +167,94 @@ async fn check_reload(
         return Err("SIGHUP rotated signing keys".to_owned());
     }
     Ok(())
+}
+
+// A user who signed in before maintenance can keep working after a graceful
+// restart. Each child gets its own pools, key cache and HTTP listener.
+#[tokio::test]
+async fn login_and_refresh_survive_graceful_restarts() {
+    run_case("IDLOGIN2-restart", async |fx| {
+        let c=&fx.owner;
+        let a=fixture::account(c,"restart").await.unwrap();
+        let email:String=c.query_one(
+            "UPDATE users SET password_hash=$1,mfa_exempt=true WHERE id=$2 RETURNING email",
+            &[&bcrypt::hash("Password1!",4).unwrap(), &a.user]
+        ).await.unwrap().get(0);
+        let receipts:Vec<String>=c.query("SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21'", &[])
+            .await.unwrap().iter().map(|r|r.get(0)).collect();
+        let mut child=start(fx,&mut fx.command());
+        let mut tokens=post(fx,"login",json!({"email":email,"password":"Password1!"})).await;
+        fx.stop(&mut child);
+
+        let mut family=None;
+        let mut previous:Option<Vec<u8>>=None;
+        for generation in 0..=2 {
+            let hash=Sha256::digest(tokens["refresh_token"].as_str().unwrap().as_bytes()).to_vec();
+            let row=c.query_one("SELECT family_id::text,previous_token_hash FROM oauth_tokens
+                WHERE user_id=$1 AND token_hash=$2 AND revoked_at IS NULL AND rotated_at IS NULL",
+                &[&a.user,&hash]).await.unwrap();
+            let id:String=row.get(0);
+            assert_eq!(&id,family.get_or_insert(id.clone()));
+            assert!(row.get::<_,Option<Vec<u8>>>(1)==previous);
+            let rotated:i64=c.query_one("SELECT count(*) FROM oauth_tokens WHERE user_id=$1 AND family_id::text=$2
+                AND revoked_at IS NULL AND rotated_at IS NOT NULL",&[&a.user,&id]).await.unwrap().get(0);
+            assert_eq!(rotated,generation);
+
+            let mut child=start(fx,&mut fx.command());
+            let session=fx.client.get(format!("http://{}/auth/session/token",fx.addr))
+                .bearer_auth(tokens["access_token"].as_str().unwrap()).send().await.unwrap();
+            assert_eq!(session.status(),200);
+            check::same("session after restart",&json!({"access_token":tokens["access_token"]}),
+                &session.json::<Value>().await.unwrap()).unwrap();
+            if generation<2 {
+                previous=Some(hash);
+                tokens=post(fx,"refresh",json!({"refresh_token":tokens["refresh_token"]})).await;
+            }
+            fx.stop(&mut child);
+        }
+        c.execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND operation_id::text<>ALL($1::text[])",&[&receipts]).await.unwrap();
+        c.execute("DELETE FROM auth_event_log WHERE user_id=$1",&[&a.user]).await.unwrap();
+        c.execute("DELETE FROM login_events WHERE user_id=$1",&[&a.user]).await.unwrap();
+        fixture::remove(c,&a).await.unwrap();
+    }).await;
+}
+
+async fn post(fx: &AuthFixture, operation: &str, input: Value) -> Value {
+    let response = fx
+        .client
+        .post(format!("http://{}/auth/{operation}", fx.addr))
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("cache-control"));
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let cookies = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let body: Value = response.json().await.unwrap();
+    assert!(body["refresh_token"].is_string());
+    let access = body["access_token"].as_str().expect("access token");
+    check::same(
+        operation,
+        &json!({"access_token":access,"refresh_token":body["refresh_token"],"expires_in":3600}),
+        &body,
+    )
+    .unwrap();
+    if operation == "login" {
+        assert_eq!(cookies.len(), 1);
+        assert!(
+            cookies[0]
+                == format!(
+                    "access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"
+                )
+        );
+    } else {
+        assert!(cookies.is_empty());
+    }
+    body
 }

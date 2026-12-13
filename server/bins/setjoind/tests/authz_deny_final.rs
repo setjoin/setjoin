@@ -705,7 +705,7 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
 
 /// Required Test 3: Mailbox-less JMAP / HTTP / Messages / Offline / Calendar / Rules suite.
 #[tokio::test]
-async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), BoxError> {
+async fn mailboxless_access_is_denied_by_the_owning_handler() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("final359-mailboxless-jmap") else {
         return Ok(());
@@ -989,7 +989,7 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         assert_eq!(status, 404, "booking pages: {}", String::from_utf8_lossy(&bytes));
         assert!(String::from_utf8_lossy(&bytes).contains("mailbox not found"));
 
-        let (status, _, bytes) = invoke(
+        let (status, headers, bytes) = invoke(
             &calendar,
             "POST",
             "/api/calendar/free-busy",
@@ -1003,9 +1003,10 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         )
         .await;
         assert_eq!(status, 403, "free-busy: {}", String::from_utf8_lossy(&bytes));
+        assert_eq!(headers["content-type"], "application/problem+json");
         assert_eq!(
-            String::from_utf8_lossy(&bytes),
-            "{\"error\":\"no primary mailbox for caller\"}\n"
+            serde_json::from_slice::<Value>(&bytes)?,
+            setjoin_conformance::check::problem(403, "", "no primary mailbox for caller")
         );
 
         let (status, _, bytes) = invoke(

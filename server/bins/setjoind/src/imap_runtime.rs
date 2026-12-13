@@ -4,11 +4,10 @@
 //! - The shared threat gate (#420) must be wired: an `Unwired` policy is refused,
 //!   and no allow-all gate exists to pass instead.
 //! - `imaps` needs a certificate pair; a plain `imap` socket needs one too unless
-//!   it is a loopback listener (Go's `config.Validate`).
+//!   it is a loopback listener.
 //!
 //! Settings include `DB_DSN`, `IMAP_DB_POOL` (default 16),
-//! `IMAP_MAX_CONNS` (500) and `IMAP_PER_USER_MAX_CONNS` (10) per listener as in
-//! Go's `imap.max_conns`/`imap.per_user_max_conns`, and the certificate pair
+//! `IMAP_MAX_CONNS` (500) and `IMAP_PER_USER_MAX_CONNS` (10) per listener, and the certificate pair
 //! `IMAP_TLS_CERT_FILE`/`IMAP_TLS_KEY_FILE` (fallback `TLS_CERT_FILE`/`TLS_KEY_FILE`).
 use setjoin_imap::{
     AuthWebhooks, ProtocolSessionRegistry, Server, ThreatGate, ThreatPolicy, WebhookPolicy,
@@ -64,7 +63,7 @@ fn certificate_pair(
 }
 
 /// Build the listeners from the sockets systemd handed over. `None` when none
-/// were passed (Go still owns IMAP).
+/// were passed.
 pub fn start(
     plain: Option<TcpListener>,
     implicit: Option<TcpListener>,
@@ -326,9 +325,8 @@ impl ImapRuntime {
     }
 }
 
-/// Go's `webhookDispatcher.Dispatch(NewCloudEvent("mailserver/auth", ...))` at each IMAP
-/// LOGIN / AUTHENTICATE outcome: a generic event, so only organization subscriptions
-/// receive it.
+/// Only organization subscriptions receive the generic `mailserver/auth` event
+/// emitted for each IMAP LOGIN or AUTHENTICATE outcome.
 pub struct AuthEvents(pub crate::webhook::Dispatcher);
 
 impl AuthEvents {

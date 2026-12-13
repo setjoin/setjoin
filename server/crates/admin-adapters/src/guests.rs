@@ -204,8 +204,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     None
                 };
                 let Some(proof) = proof else {
-                    let decoded =
-                        crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
+                    let decoded = setjoin_http_wire::query::path_text(r.uri().path());
                     let path = decoded.strip_prefix("/api").unwrap_or(&decoded);
                     let _ = setjoin_guests::console_denied(
                         &factory,
@@ -348,7 +347,8 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                             serde_json::json!({"code":"invite_delivery_unconfirmed","retryable":true,"inviteId":prepared.invite.to_string(),"guestUserId":prepared.guest,"error":"invitation created; email delivery could not be confirmed"})
                         };
                         let mut response = crate::jmap::reply::response(
-                            crate::jmap::reply::go_compact(&value.to_string()).unwrap_or_default()
+                            crate::jmap::reply::compact_json(&value.to_string())
+                                .unwrap_or_default()
                                 + "\n",
                             c.identity.proto,
                             id,
@@ -364,20 +364,15 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         if e.sqlstate.is_none() && e.message == "allowlist denied" =>
                     {
                         let detail = "invited domain is not in the guest invite allowlist";
-                        let mut response = problem(403, detail, r.uri().path(), &c, id, None);
-                        let json_str = |s: &str| {
-                            serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
-                        };
-                        let body = format!(
-                            "{{\"type\":\"BZ218\",\"title\":\"Forbidden\",\"status\":403,\"detail\":{},\"instance\":{}}}\n",
-                            json_str(detail),
-                            json_str(r.uri().path().strip_prefix("/api").unwrap_or(r.uri().path()))
-                        );
-                        use http_body_util::BodyExt;
-                        *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(body))
-                            .map_err(|n| match n {})
-                            .boxed();
-                        response
+                        let path = r.uri().path();
+                        setjoin_http_wire::response::render_problem(
+                            &crate::problem::Problem::new(403, detail)
+                                .kind("BZ218")
+                                .instance(path.strip_prefix("/api").unwrap_or(path)),
+                            Some("en"),
+                            c.identity.proto,
+                            &id,
+                        )
                     }
                     setjoin_pg::CommandOutcome::RolledBack(e) => {
                         rejection(&e, r.uri().path(), &c, id)
@@ -483,7 +478,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     .strip_prefix("/api/admin/guest-invite-domains/")
                     .filter(|s| !s.contains('/'))
                 {
-                    let domain = crate::guests_input::lower(raw.trim());
+                    let domain = raw.trim().to_lowercase();
                     if crate::guests_input::domain(&domain).is_err() {
                         return problem(400, "invalid domain", r.uri().path(), &c, id, None);
                     }
@@ -517,7 +512,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     match crate::guests_input::read::<crate::guests_input::Domain>(&mut r, 1 << 20)
                         .await
                     {
-                        Ok(body) => crate::guests_input::lower(body.value.trim()),
+                        Ok(body) => body.value.trim().to_lowercase(),
                         Err(()) => {
                             return problem(400, "domain is required", r.uri().path(), &c, id, None)
                         }
@@ -658,7 +653,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     {
                         setjoin_pg::CommandOutcome::Committed(body) => {
                             crate::jmap::reply::response(
-                                crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                                crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                                 c.identity.proto,
                                 id,
                             )
@@ -765,7 +760,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
             {
                 return match setjoin_guests::list(&factory, &admin_proof).await {
                     Ok(body) => crate::jmap::reply::response(
-                        crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                        crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                         c.identity.proto,
                         id,
                     ),
@@ -797,7 +792,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         .await
                     {
                         Ok(body) => crate::jmap::reply::response(
-                            crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                            crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                             c.identity.proto,
                             id,
                         ),
@@ -816,7 +811,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     };
                     return match setjoin_guests::get(&factory, &admin_proof, target).await {
                         Ok(Some(body)) => crate::jmap::reply::response(
-                            crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                            crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                             c.identity.proto,
                             id,
                         ),
@@ -830,7 +825,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
             {
                 return match setjoin_guests::profile_domains(&factory, &admin_proof).await {
                     Ok(body) => crate::jmap::reply::response(
-                        crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                        crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                         c.identity.proto,
                         id,
                     ),
@@ -887,7 +882,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                 {
                     setjoin_pg::CommandOutcome::Committed(body) => {
                         let mut response = crate::jmap::reply::response(
-                            crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                            crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                             c.identity.proto,
                             id,
                         );
@@ -911,7 +906,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
             {
                 return match setjoin_guests::profiles(&factory, &admin_proof).await {
                     Ok(body) => crate::jmap::reply::response(
-                        crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                        crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                         c.identity.proto,
                         id,
                     ),
@@ -963,7 +958,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     if let Ok(target) = target.parse::<i64>() {
                         return match setjoin_guests::profile(&factory, &admin_proof, target).await {
                             Ok(body) => crate::jmap::reply::response(
-                                crate::jmap::reply::go_compact(&body).unwrap_or_default() + "\n",
+                                crate::jmap::reply::compact_json(&body).unwrap_or_default() + "\n",
                                 c.identity.proto,
                                 id,
                             ),
@@ -994,45 +989,15 @@ fn problem(
     id: String,
     classified: Option<(&str, &str)>,
 ) -> Response<Body> {
-    let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(path));
-    let path = decoded.as_str();
-    let json_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
-    let problem_type = classified
-        .map(|(s, _)| {
-            format!(
-                "https://setjoin.com/problems/reducer/{}",
-                s.to_ascii_lowercase()
-            )
-        })
-        .unwrap_or_else(|| "about:blank".into());
-    let mut body = format!(
-        "{{\"type\":{},\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}",
-        json_str(&problem_type),
-        json_str(crate::problem::title(status)),
-        json_str(detail),
-        json_str(path.strip_prefix("/api").unwrap_or(path))
-    );
-    if let Some((code, remediation)) = classified {
-        body.push_str(&format!(
-            ",\"remediation\":{},\"code\":{},\"retryable\":false",
-            json_str(remediation),
-            json_str(code)
-        ));
+    let decoded = crate::routes::unescape(path);
+    let path = std::str::from_utf8(&decoded).unwrap_or(path);
+    let instance = path.strip_prefix("/api").unwrap_or(path);
+    match classified {
+        Some((code, remediation)) => {
+            crate::problems::reducer(status, code, detail, remediation, instance, c, &id)
+        }
+        None => crate::problems::problem(status, detail, instance, c, &id),
     }
-    body.push('}');
-    let compact = crate::jmap::reply::go_compact(&body).unwrap_or(body);
-    let mut response = crate::jmap::reply::response(compact + "\n", c.identity.proto, id);
-    *response.status_mut() =
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
-    response.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    response.headers_mut().insert(
-        "content-language",
-        hyper::header::HeaderValue::from_static("en"),
-    );
-    response
 }
 fn db_error(
     error: &setjoin_pg::StatementFailure,

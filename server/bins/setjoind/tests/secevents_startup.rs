@@ -23,6 +23,9 @@ fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child
     ] {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -43,13 +46,10 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "security-event-delivery must start");
-    println!("GOLDEN-REPLAY: worker security-event-delivery :: starts-with-explicit-selection");
     Ok(())
 }
 
-/// With Go off and Rust on, the worker runs (the process stays up past a tick)
-/// and the nil sink leaves a due pending row, an exhausted row and an old
-/// delivered row exactly as seeded; with the worker not enabled nothing differs.
+/// With no sink, a tick must leave due, exhausted and delivered rows untouched.
 #[tokio::test]
 async fn nil_sink_leaves_the_outbox_untouched() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("secevents-startup") else {
@@ -77,6 +77,5 @@ async fn nil_sink_leaves_the_outbox_untouched() -> Result<(), BoxError> {
         .await?;
     assert!(running, "the gateway exited with the worker enabled");
     assert_eq!(before, after, "a nil sink must not touch the outbox");
-    println!("GOLDEN-REPLAY: worker security-event-delivery :: nil-sink-inert");
     Ok(())
 }

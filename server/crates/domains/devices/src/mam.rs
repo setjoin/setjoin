@@ -23,50 +23,29 @@ pub async fn list_policies(
     ))
 }
 
-/// Go's map[string]string decoder: first JSON value, case-folded field name,
-/// null map/values, and duplicate fields retain encoding/json's map merge.
-pub fn policies(body: &[u8]) -> Result<Option<serde_json::Map<String, Value>>, String> {
-    use super::gojson::{self, J};
-    let value = gojson::first(body)?;
-    let fields = match value {
-        J::Null => return Ok(None),
-        J::Obj(fields) => fields,
-        _ => return Err("invalid JSON".into()),
-    };
-    let mut out = None;
-    for (key, value) in fields {
-        if gojson::fold(&key) != "policies" {
-            continue;
-        }
-        match value {
-            J::Null => out = None,
-            J::Obj(pairs) => {
-                let map = out.get_or_insert_with(serde_json::Map::new);
-                for (k, v) in pairs {
-                    match v {
-                        J::Str(s) => {
-                            map.insert(k, Value::String(s));
-                        }
-                        J::Null => {
-                            map.insert(k, Value::String(String::new()));
-                        }
-                        _ => return Err("invalid JSON".into()),
-                    }
-                }
-            }
-            _ => return Err("invalid JSON".into()),
-        }
+fn policy_values(value: Option<Value>) -> Result<serde_json::Map<String, Value>, String> {
+    match value {
+        Some(Value::Object(map)) if map.values().all(Value::is_string) => Ok(map),
+        _ => Err("invalid policies".into()),
     }
-    Ok(out)
+}
+
+pub fn policies(body: &[u8]) -> Result<serde_json::Map<String, Value>, String> {
+    let mut fields = super::input::object(body)?;
+    let values = fields.remove("policies");
+    if !fields.is_empty() {
+        return Err("unknown field".into());
+    }
+    policy_values(values)
 }
 
 pub async fn set_global(
     factory: &TxFactory,
     user: &UserPrincipal,
-    policies: &Option<serde_json::Map<String, Value>>,
+    policies: &serde_json::Map<String, Value>,
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
-    let payload = json!(policies.as_ref().cloned().unwrap_or_default()).to_string();
+    let payload = json!(policies).to_string();
     let env = envelope(user.user(), user.generation(), operation, &payload);
     factory
         .run_user_write_contract_pipelined(
@@ -121,26 +100,21 @@ pub async fn notify(
 }
 
 #[allow(clippy::type_complexity)]
-pub fn group(body: &[u8]) -> Result<(String, i64, Option<serde_json::Map<String, Value>>), String> {
-    use super::gojson::{self, Kind, V};
-    // `gojson::fields` natively ignores `null` for non-pointer scalar fields,
-    // retaining an earlier duplicate's value (#217).
-    let value = gojson::first(body)?;
-    let fields = gojson::fields(
-        &value,
-        &[("group_type", Kind::Str), ("group_id", Kind::Int64)],
-        "",
-        "",
-    )?;
-    let group = match &fields[0] {
-        Some(V::Str(s)) => s.clone(),
-        _ => String::new(),
-    };
-    let id = match fields[1] {
-        Some(V::Int(n)) => n,
-        _ => 0,
-    };
-    Ok((group, id, policies(body)?))
+pub fn group(body: &[u8]) -> Result<(String, i64, serde_json::Map<String, Value>), String> {
+    let mut fields = super::input::object(body)?;
+    let group = fields
+        .remove("group_type")
+        .and_then(|s| s.as_str().map(str::to_owned))
+        .ok_or("invalid group_type")?;
+    let id = fields
+        .remove("group_id")
+        .and_then(|n| n.as_i64())
+        .ok_or("invalid group_id")?;
+    let policies = policy_values(fields.remove("policies"))?;
+    if !fields.is_empty() {
+        return Err("unknown field".into());
+    }
+    Ok((group, id, policies))
 }
 
 pub async fn set_group(
@@ -148,10 +122,10 @@ pub async fn set_group(
     user: &UserPrincipal,
     group: &str,
     id: i64,
-    policies: &Option<serde_json::Map<String, Value>>,
+    policies: &serde_json::Map<String, Value>,
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
-    let payload = json!(policies.as_ref().cloned().unwrap_or_default()).to_string();
+    let payload = json!(policies).to_string();
     let env = envelope(
         user.user(),
         user.generation(),
@@ -282,13 +256,9 @@ pub async fn events(
         );
         let details: Option<String> = row.try_get(3).map_err(|_| invalid())?;
         if let Some(details) = details {
-            let value: Value = serde_json::from_str(&details).map_err(|_| invalid())?;
-            if let Value::Object(ref map) = value {
-                if !map.is_empty() {
-                    out.push_str(&format!(",\"details\":{}", event_details_json(&value)?));
-                }
-            } else if !value.is_null() {
-                return Err(invalid());
+            if let Some(object) = event_details_json(&details)? {
+                out.push_str(",\"details\":");
+                out.push_str(&object);
             }
         }
         out.push_str(&format!(",\"occurred_at\":{}}}", super::s(&text(4)?)));
@@ -339,10 +309,10 @@ pub async fn set_device(
     user: &UserPrincipal,
     device: i64,
     domain_scope: i64,
-    policies: &Option<serde_json::Map<String, Value>>,
+    policies: &serde_json::Map<String, Value>,
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
-    let payload = json!(policies.as_ref().cloned().unwrap_or_default()).to_string();
+    let payload = json!(policies).to_string();
     let env = envelope(
         user.user(),
         user.generation(),
@@ -399,73 +369,32 @@ pub async fn delete_device(
         .await
 }
 
-/// Format event detail JSON while preserving exact 64-bit integers above 2^53
-/// (fixing frozen Go's `map[string]any` float64 rounding, #217).
-fn event_details_json(value: &Value) -> Result<String, StatementFailure> {
-    Ok(match value {
-        Value::Number(number) => {
-            if let Some(i) = number.as_i64() {
-                i.to_string()
-            } else if let Some(u) = number.as_u64() {
-                u.to_string()
-            } else {
-                let number = number
-                    .as_f64()
-                    .filter(|n| n.is_finite())
-                    .ok_or_else(invalid)?;
-                let absolute = number.abs();
-                if absolute != 0.0 && !(1e-6..1e21).contains(&absolute) {
-                    let text = format!("{number:e}");
-                    let (mantissa, exponent) = text.split_once('e').ok_or_else(invalid)?;
-                    let exponent: i32 = exponent.parse().map_err(|_| invalid())?;
-                    format!("{mantissa}e{exponent:+}")
-                } else {
-                    format!("{number}")
-                }
-            }
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(event_details_json)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(",")
-        ),
-        Value::Object(values) => format!(
-            "{{{}}}",
-            values
-                .iter()
-                .map(|(key, value)| Ok(format!("{}:{}", super::s(key), event_details_json(value)?)))
-                .collect::<Result<Vec<_>, StatementFailure>>()?
-                .join(",")
-        ),
-        _ => value.to_string(),
-    })
+/// The details column is JSONB. Keep decimal and integer tokens intact instead
+/// of converting through a binary floating-point number during serialization.
+fn event_details_json(raw: &str) -> Result<Option<String>, StatementFailure> {
+    let compact = setjoin_http_wire::input::compact_json(raw).ok_or_else(invalid)?;
+    match compact.as_str() {
+        "{}" | "null" => Ok(None),
+        s if s.starts_with('{') => Ok(Some(compact)),
+        _ => Err(invalid()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::event_details_json;
-
     #[test]
     fn event_details_preserves_exact_64bit_integers() {
-        let val: serde_json::Value = serde_json::json!({
-            "big": 9_007_199_254_740_993_i64,
-            "max_i64": i64::MAX,
-            "max_u64": u64::MAX,
-            "small": 1e-7_f64
-        });
-        let rendered = event_details_json(&val).unwrap();
-        assert!(rendered.contains("\"big\":9007199254740993"), "{rendered}");
-        assert!(
-            rendered.contains(&format!("\"max_i64\":{}", i64::MAX)),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(&format!("\"max_u64\":{}", u64::MAX)),
-            "{rendered}"
-        );
-        assert!(rendered.contains("\"small\":1e-7"), "{rendered}");
+        let fields = r#"{"big":9007199254740993,"max_i64":9223372036854775807,"max_u64":18446744073709551615,"small":1e-7,"precise":1.23456789012345678901234567}"#;
+        assert_eq!(event_details_json(fields).unwrap().as_deref(), Some(fields));
+    }
+    #[test]
+    fn event_details_only_includes_nonempty_objects() {
+        for missing in ["{ }", "null"] {
+            assert!(event_details_json(missing).unwrap().is_none());
+        }
+        for invalid in ["[]", "42", "{", "{} {}"] {
+            assert!(event_details_json(invalid).is_err());
+        }
     }
 }

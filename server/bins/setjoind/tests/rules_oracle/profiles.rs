@@ -33,6 +33,17 @@ pub async fn seed(
             .await?;
         }
         "eligible" => {
+            // admin_assignment_active gives eligible assignments standing access
+            // while the default rbac.jit setting is off.
+            if c.query_one(
+                "SELECT EXISTS (SELECT 1 FROM feature_toggles WHERE key='rbac.jit' AND enabled)",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0)
+            {
+                return Err("expected the default rbac.jit setting".into());
+            }
             c.execute("UPDATE admin_role_assignments SET eligible=true,activated_until=NULL WHERE user_id=$1",&[&a.user]).await?;
         }
         "revoked" => {
@@ -104,6 +115,7 @@ pub fn request(
         let draft = match label {
             "invalid" => "{",
             "missing" => "{}",
+            "positional" => "[[],[]]",
             _ => r#"{"conditions":[],"actions":[]}"#,
         };
         if label == "encoded-suffix" {
@@ -117,6 +129,9 @@ pub fn request(
         "961001"
     };
     let method = super::route(action).0;
+    if label == "other-account" {
+        query = format!("?mailboxId={}", a.mailbox);
+    }
     if label == "foreign" {
         if matches!(
             action,
@@ -180,6 +195,41 @@ pub fn request(
         }
         "trailing" => {
             body.push_str(" ignored trailing bytes");
+        }
+        "duplicate-key" => {
+            body = match action {
+                "retro-apply" => r#"{"window":"90d","\u0077indow":"all"}"#,
+                "personal-update" => {
+                    r#"{"actions":[{"type":"mark_read","params":{"key":"a","\u006bey":"b"}}]}"#
+                }
+                "admin-delete" => r#"{"ignored":{"x":1,"\u0078":2}}"#,
+                _ => unreachable!(),
+            }
+            .into();
+        }
+        "bad-escape" => body = r#"{"ignored":"\ud800"}"#.into(),
+        "second-value" => body = "{} {}".into(),
+        "broken-array" => body = r#"{"ignored":[1,]}"#.into(),
+        "positional" => {
+            body = match action {
+                "admin-update" => r#"["Renamed"]"#,
+                "retro-apply" => r#"["1y"]"#,
+                "template-visibility-set" => "[null,true]",
+                "personal-delete" => "[]",
+                _ => unreachable!(),
+            }
+            .into();
+        }
+        "control-byte" => body = "\u{000c}".into(),
+        "positional-action" => body = r#"{"actions":[["mark_read"]]}"#.into(),
+        "positional-leaf" => body = r#"{"conditions":["subject","contains","work"]}"#.into(),
+        "positional-child" => {
+            body =
+                r#"{"conditions":{"operator":"AND","conditions":[["subject","contains","work"]]}}"#
+                    .into()
+        }
+        "positional-parameter" => {
+            body = r#"{"parameters":[["word","Word","string",false]]}"#.into()
         }
         "folded" => {
             for (a, b) in [
@@ -282,6 +332,7 @@ pub fn request(
     if label.starts_with("from-template") {
         match label {
             "from-template-invalid" => body = "{".into(),
+            "from-template-duplicate-key" => body = r#"{"word":"a","\u0077ord":"b"}"#.into(),
             "from-template-type" => body = r#"{"word":3}"#.into(),
             "from-template-null" => body = "null".into(),
             "from-template-unresolved" => body = "{}".into(),

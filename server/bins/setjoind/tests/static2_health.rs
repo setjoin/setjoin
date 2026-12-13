@@ -4,46 +4,34 @@ use common::BoxError;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn health_none_http_matches_frozen_go() -> Result<(), BoxError> {
+async fn health_none_http_probes_every_service() -> Result<(), BoxError> {
     run("none").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn health_sfu_http_matches_frozen_go() -> Result<(), BoxError> {
+async fn health_sfu_http_probes_every_service() -> Result<(), BoxError> {
     run("sfu").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn health_egress_http_matches_frozen_go() -> Result<(), BoxError> {
+async fn health_egress_http_probes_every_service() -> Result<(), BoxError> {
     run("egress").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn health_asr_http_matches_frozen_go() -> Result<(), BoxError> {
+async fn health_asr_http_probes_every_service() -> Result<(), BoxError> {
     run("asr").await
 }
 
 async fn run(failed: &'static str) -> Result<(), BoxError> {
-    let Some(db) = Db::for_case("static2-health") else {
-        return Ok(());
-    };
+    let db = Db::for_case("static2-health").ok_or("missing disposable test database")?;
     let owner = db.connect().await?;
-    let config: String = owner
-        .query_one(
-            "SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]'::jsonb)::text FROM system_config s",
-            &[],
-        )
-        .await?
-        .get(0);
     let rows: String = owner
         .query_one(
             "SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]'::jsonb)::text FROM health_history s",
@@ -52,54 +40,83 @@ async fn run(failed: &'static str) -> Result<(), BoxError> {
         .await?
         .get(0);
     let actor = fixture::account(&owner, "static2-health").await?;
-    owner.batch_execute("DELETE FROM health_history; INSERT INTO health_history(check_name,status,details) VALUES('static2_base','ok','oracle')").await?;
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let result = observe(&db, failed, record).await;
-    if record {
-        owner
-            .batch_execute("BEGIN; DELETE FROM system_config")
-            .await?;
-        owner.execute("INSERT INTO system_config SELECT r.* FROM jsonb_populate_recordset(NULL::system_config,$1::text::jsonb) r",&[&config]).await?;
-        owner.batch_execute("COMMIT").await?;
+    owner.batch_execute("DELETE FROM health_history; INSERT INTO health_history(check_name,status,details) VALUES('static2_base','ok','fixture')").await?;
+    let result = async {
+        let snapshot =
+            || async {
+                owner.query_one(
+                "SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY check_name),'[]'::jsonb)::text,
+                 (SELECT max(id) FROM admin_audit_log) FROM health_history h", &[]).await
+            };
+        let before = snapshot().await?;
+        let mailbox = fixture::snapshot(&owner, actor.mailbox).await?;
+        let mut alerts = db.listen("admin:alert").await?;
+        observe(&db, failed).await?;
+        let after = snapshot().await?;
+        if before.get::<_, String>(0) != after.get::<_, String>(0)
+            || before.get::<_, Option<i64>>(1) != after.get::<_, Option<i64>>(1)
+            || mailbox != fixture::snapshot(&owner, actor.mailbox).await?
+            || !alerts.drain(&owner).await?.is_empty()
+        {
+            return Err("a live probe changed mail, history, audit or alerts".into());
+        }
+        Ok::<_, BoxError>(())
     }
+    .await;
     owner
         .batch_execute("BEGIN; DELETE FROM health_history")
         .await?;
-    owner.execute("INSERT INTO health_history SELECT r.* FROM jsonb_populate_recordset(NULL::health_history,$1::text::jsonb) r",&[&rows]).await?;
+    owner.execute("INSERT INTO health_history SELECT r.* FROM jsonb_populate_recordset(NULL::health_history,$1::text::jsonb) r", &[&rows]).await?;
     owner.batch_execute("COMMIT").await?;
     fixture::remove(&owner, &actor).await?;
     result
 }
-async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxError> {
+async fn observe(db: &Db, failed: &'static str) -> Result<(), BoxError> {
     let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
     let log = seen.clone();
-    let peer=common::fake_upstream(move |request| {
-        let log=log.clone();
+    let peer = common::fake_upstream(move |request| {
+        let log = log.clone();
         async move {
-            let path=request.uri().path().to_owned();
-            let component=if path.ends_with("ListRooms") {"sfu"} else if path.ends_with("ListEgress") {"egress"} else {"asr"};
-            let auth=request.headers().get("authorization").and_then(|v|v.to_str().ok()).unwrap_or("");
-            let authenticated=if component=="asr" {auth=="Bearer static2-asr"} else {valid_token(auth, component)};
-            let protobuf=request.headers().get("content-type").is_some_and(|v|v=="application/protobuf");
-            let method=request.method().as_str().to_owned();
-            let bytes=request.into_body().collect().await.unwrap().to_bytes();
-            let body=if protobuf { assert!(bytes.is_empty(), "probe request must have no filters"); "{}".to_owned() } else if component=="asr" { assert!(bytes.is_empty()); "".to_owned() } else { let fields:Value=serde_json::from_slice(&bytes).unwrap(); assert_eq!(fields,json!({})); "{}".to_owned() };
+            let path = request.uri().path().to_owned();
+            let component = if path.ends_with("ListRooms") {
+                "sfu"
+            } else if path.ends_with("ListEgress") {
+                "egress"
+            } else {
+                "asr"
+            };
+            let auth = request.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+            let authenticated = if component == "asr" { auth == "Bearer static2-asr" } else { valid_token(auth, component) };
+            let protobuf = request.headers().get("content-type").is_some_and(|v| v == "application/protobuf");
+            let method = request.method().as_str().to_owned();
+            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+            let body = if protobuf {
+                assert!(bytes.is_empty(), "probe request must have no filters");
+                "{}".to_owned()
+            } else if component == "asr" {
+                assert!(bytes.is_empty());
+                "".to_owned()
+            } else {
+                let fields: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(fields, json!({}));
+                "{}".to_owned()
+            };
             log.lock().unwrap().push(json!({"component":component,"method":method,"path":path,"authenticated":authenticated,"body":body}));
-            Response::builder().status(if component==failed {503} else {200}).header("content-type",if protobuf {"application/protobuf"} else {"application/json"}).body(common::full(if protobuf && component!=failed {""} else if component=="asr" {r#"{"rooms":[]}"#} else {"{}"})).unwrap()
+            Response::builder()
+                .status(if component == failed { 503 } else { 200 })
+                .header("content-type", if protobuf { "application/protobuf" } else { "application/json" })
+                .body(common::full(if protobuf && component != failed {
+                    ""
+                } else if component == "asr" {
+                    r#"{"rooms":[]}"#
+                } else {
+                    "{}"
+                }))
+                .unwrap()
         }
-    }).await;
-    let s3=common::fake_upstream(|_|async { Response::builder().header("content-type","application/xml").body(common::full("<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>mailblobs</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>")).unwrap() }).await;
-    let oracle = if record {
-        std::env::set_var("GOFREE_ORACLE_EXTRA_ENV",format!("LIVEKIT_URL=http://{peer}\nLIVEKIT_API_KEY=static2-key\nLIVEKIT_API_SECRET=static2-secret\nMEET_EGRESS_ENABLED=true\nASR_URL=http://{peer}\nASR_TOKEN=static2-asr"));
-        let result = common::go_oracle::start_named(db, s3, None, "gofree-static2-health").await;
-        std::env::remove_var("GOFREE_ORACLE_EXTRA_ENV");
-        result?
-    } else {
-        None
-    };
-    let table = if record {
-        RouteTable::default()
-    } else {
+    })
+    .await;
+    let table = {
         let livekit = setjoin_http_adapters::meet_livekit::LiveKit::new(
             "static2-key",
             "static2-secret",
@@ -115,14 +132,14 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
             )
         });
         RouteTable::default().with({
-            let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
+            let application = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
             setjoin_http_adapters::surface::SurfaceRoute {
                 tx_factory: crate::common::tx_factory_with(
-                    &__tx_app,
+                    &application,
                     &None::<setjoin_pg::WorkerPool>,
                 ),
                 discovery: None,
-                exec: __tx_app,
+                exec: application,
                 worker: None,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
@@ -143,25 +160,17 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let task = tokio::spawn(gateway.serve(listener));
-    // The boot recorder waits on /health; let that verdict expire before observation.
-    if record {
-        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-    }
-    seen.lock().unwrap().clear();
     let response = common::send(
         address,
-        Request::builder().uri("/health").body(common::full(""))?,
+        Request::builder()
+            .uri("/health")
+            .header("x-request-id", "health-probe")
+            .body(common::full(""))?,
     )
     .await;
     let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    let observation = json!({"request":{"method":"GET","path":"/health"},"effects":{},"audit":[],"notify":[],"response":{"status":status,"headers":{"content-type":content_type},"body_text":body},"sidecars":seen.lock().unwrap().clone()});
+    let headers = response.headers().clone();
+    let body = common::body_bytes_unchecked(response).await;
     let metrics = common::send(
         address,
         Request::builder()
@@ -172,25 +181,36 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
     let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
     task.abort();
     let _ = task.await;
-    drop(oracle);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../tests/conformance/static2/health-http-{failed}.json"
-    ));
-    if record {
-        assert_eq!(
-            status,
-            if failed == "none" { 200 } else { 503 },
-            "{observation}"
-        );
-        golden::record(
-            &path,
-            &json!({"format":1,"route":"GET /health","case":failed,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
-        )?;
-    } else {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected["observation"], &observation)?;
-        assert!(setjoin_conformance::active_metrics(&metrics));
-        println!("GOLDEN-REPLAY: GET /health :: {failed}");
+    let (expected_status, verdict) = match failed {
+        "none" => (200, "ok"),
+        "sfu" | "egress" | "asr" => (503, "error"),
+        _ => return Err("unknown probe failure".into()),
+    };
+    check::reply(
+        status,
+        &headers,
+        &body,
+        expected_status,
+        Some("application/json"),
+    )?;
+    check::api_headers(&headers, "health-probe", &[])?;
+    check::same(
+        "health summary",
+        &json!({"status":verdict}),
+        &setjoin_http_wire::input::parse_json(&body)?,
+    )?;
+    let calls = json!([
+        {"component":"sfu","method":"POST","path":"/twirp/livekit.RoomService/ListRooms","authenticated":true,"body":"{}"},
+        {"component":"egress","method":"POST","path":"/twirp/livekit.Egress/ListEgress","authenticated":true,"body":"{}"},
+        {"component":"asr","method":"GET","path":"/status","authenticated":true,"body":""}
+    ]);
+    check::same(
+        "authenticated probes",
+        &calls,
+        &Value::Array(seen.lock().unwrap().clone()),
+    )?;
+    if !setjoin_conformance::active_metrics(&metrics) {
+        return Err("gateway metrics absent".into());
     }
     Ok(())
 }
@@ -231,9 +251,7 @@ fn valid_token(header: &str, component: &str) -> bool {
 /// evaluation populates the public `/health` verdict without re-probing peripherals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Result<(), BoxError> {
-    let Some(db) = Db::for_case("static2-shared-health-295") else {
-        return Ok(());
-    };
+    let db = Db::for_case("static2-shared-health-295").ok_or("missing disposable test database")?;
     let owner = db.connect().await?;
     let rows: String = owner
         .query_one(
@@ -260,7 +278,7 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
     owner
         .batch_execute(
             "DELETE FROM health_history; \
-             INSERT INTO health_history(check_name,status,details) VALUES('shared_base','ok','oracle')",
+             INSERT INTO health_history(check_name,status,details) VALUES('shared_base','ok','fixture')",
         )
         .await?;
 
@@ -343,11 +361,14 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
 
     let pub_resp = common::send(
         address,
-        Request::builder().uri("/health").body(common::full(""))?,
+        Request::get("/health")
+            .header("x-request-id", "shared-health")
+            .body(common::full(""))?,
     )
     .await;
     let pub_status = pub_resp.status().as_u16();
-    let pub_body = String::from_utf8(common::body_bytes(pub_resp).await.to_vec())?;
+    let pub_headers = pub_resp.headers().clone();
+    let pub_body = common::body_bytes_unchecked(pub_resp).await;
     let probes_after_public = probes_seen.load(std::sync::atomic::Ordering::SeqCst);
 
     task.abort();
@@ -365,18 +386,17 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
     owner
         .batch_execute("BEGIN; DELETE FROM health_history")
         .await?;
-    owner
-        .execute(
-            "INSERT INTO health_history SELECT r.* FROM jsonb_populate_recordset(NULL::health_history,$1::text::jsonb) r",
-            &[&rows],
-        )
-        .await?;
+    owner.execute("INSERT INTO health_history SELECT r.* FROM jsonb_populate_recordset(NULL::health_history,$1::text::jsonb) r", &[&rows]).await?;
     owner.batch_execute("COMMIT").await?;
     fixture::remove(&owner, &actor).await?;
 
     assert_eq!(admin_status, 200);
-    assert_eq!(pub_status, 200);
-    assert_eq!(pub_body, "{\"status\":\"ok\"}\n");
+    crate::reply::Expected::health(200, "ok").verify(
+        "shared-health",
+        pub_status,
+        &pub_headers,
+        &pub_body,
+    )?;
     assert_eq!(probes_after_admin, 1, "admin health should probe once");
     assert_eq!(
         probes_after_public, 1,

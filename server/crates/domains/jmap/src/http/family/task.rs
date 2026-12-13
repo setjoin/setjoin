@@ -85,7 +85,6 @@ fn task_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ids", Kind::Strings),
@@ -109,7 +108,6 @@ fn task_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("filter", Kind::Raw),
@@ -151,7 +149,6 @@ fn task_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("sinceState", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -169,7 +166,6 @@ fn task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "SetRequest",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -199,7 +195,6 @@ fn task_comment_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("taskId", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -217,7 +212,6 @@ fn task_comment_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("taskId", Kind::Str),

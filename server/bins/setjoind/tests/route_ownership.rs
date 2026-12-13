@@ -43,7 +43,7 @@ fn every_registration_has_one_listener_and_owner() {
         (19, Outer, LocalRust, 29),
         (20, Outer, LocalRust, 2),
         (21, DirectAuth, RustAuth, 1),
-        (21, Auth, RustAuth, 72),
+        (21, Auth, RustAuth, 75),
         (21, Outer, RustAuth, 32),
         (21, Outer, LocalRust, 29),
         (22, Root, LocalRust, 2),
@@ -59,6 +59,26 @@ fn every_registration_has_one_listener_and_owner() {
         );
     }
     assert!(routes.is_empty(), "unclaimed registrations: {routes:?}");
+}
+
+#[test]
+fn provider_discovery_and_link_completion_have_concrete_auth_routes() {
+    let table = RouteTable::default();
+    for (path, pattern) in [
+        ("/auth/oidc/providers", "/auth/oidc/providers"),
+        ("/auth/oidc/link/complete", "/auth/oidc/link/complete"),
+        (
+            "/auth/saml/https:%2F%2Fidp.example.test%2Fmetadata/link/complete",
+            "/auth/saml/{idp}/link/complete",
+        ),
+    ] {
+        let route = table.match_edge(&Method::GET, path).unwrap();
+        assert_eq!(route.path, pattern);
+        assert_eq!(route.method, "GET");
+        assert_eq!(route.scope, Scope::Auth);
+        assert_eq!(route.target, Target::RustAuth);
+        assert_eq!(route.mount, Mount::Root);
+    }
 }
 
 fn assert_public(family: usize, scope: Scope, operations: &[(&str, &str)]) {
@@ -315,11 +335,14 @@ fn federation_routes_keep_public_and_direct_auth_ownership() {
                 "DELETE /auth/identity-links/{id}",
                 "GET /auth/oidc/callback",
                 "POST /auth/oidc/link",
+                "GET /auth/oidc/link/complete",
                 "GET /auth/oidc/login",
                 "GET /auth/oidc/op/complete",
                 "POST /auth/oidc/op/complete",
+                "GET /auth/oidc/providers",
                 "POST /auth/saml/{idp}/acs",
                 "POST /auth/saml/{idp}/link",
+                "GET /auth/saml/{idp}/link/complete",
                 "GET /auth/saml/{idp}/login",
                 "GET /auth/saml/{idp}/metadata",
                 "* /authorize",

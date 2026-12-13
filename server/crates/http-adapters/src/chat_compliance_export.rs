@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use setjoin_compliance::chat_export::{
     Begin, ChainHead, Channel, Epoch, Federation, Interval, ManifestChannel, Member, Room,
 };
-use setjoin_contracts::go_time;
+use setjoin_contracts::rfc3339;
 use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use sha2::{Digest, Sha256};
 
@@ -175,21 +175,13 @@ impl Snapshot {
         let mut members = Vec::new();
         for row in rows {
             let raw: String = row.try_get(4).map_err(|e| e.to_string())?;
-            let epochs = serde_json::from_str::<Option<Vec<Option<Epoch>>>>(&raw)
-                .map_err(|e| e.to_string())?
-                .unwrap_or_default();
-            let mut gaps = Vec::new();
+            let epochs: Vec<Epoch> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let mut gaps = Vec::with_capacity(epochs.len());
             for epoch in epochs {
-                let epoch = epoch.unwrap_or_default();
                 gaps.push(Interval {
-                    from: epoch
-                        .parked_at
-                        .as_deref()
-                        .map(parse)
-                        .transpose()?
-                        .unwrap_or_else(|| "0001-01-01T00:00:00Z".into()),
+                    from: parse(&epoch.parked_at)?,
                     to: epoch.resumed_at.as_deref().map(parse).transpose()?,
-                    reason: epoch.reason.unwrap_or_default(),
+                    reason: epoch.reason,
                 });
             }
             members.push(Member {
@@ -253,10 +245,12 @@ impl Snapshot {
         self.tx.rollback().await.map_err(|e| e.message)
     }
 }
-const DISCLAIMERS:[&str;3]=[
-"Chain heads pin the per-channel audit-chain state at export time; verify with the chain verifier and retain off-box.",
-"This record begins above the recorded purge floors. lastPurgedSeq is provenance only, never a replayable cursor (seq is re-stamped on edit).",
-"The audit chain proves what the destroyedElems leaves say and nothing more: it does not prove that a specific held message was not destroyed, and no claim is made about records that never existed."];
+const DISCLAIMERS: [&str; 3] = [
+    "Chain heads pin the per-channel audit-chain state at export time; verify with the chain verifier and retain off-box.",
+    "This record begins above the recorded purge floors. lastPurgedSeq is provenance only, never a replayable cursor (seq is re-stamped on edit).",
+    "The audit chain proves what the destroyedElems leaves say and nothing more: it does not prove that a specific held message was not destroyed, and no claim is made about records that never existed.",
+];
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest<'a> {
@@ -272,17 +266,24 @@ struct Manifest<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     federated_rooms: Vec<setjoin_compliance::chat_export::Room>,
 }
+
+/// The exact selection authorized and logged by the export command.
+pub(crate) struct Selection {
+    pub head: bool,
+    pub case: i64,
+    pub actor: i64,
+    pub query: serde_json::Value,
+    pub begin: Begin,
+}
+
 pub(crate) async fn response(
     database: WorkerPool,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
-    head: bool,
-    case: i64,
-    actor: i64,
-    query: serde_json::Value,
-    begin: Begin,
+    selection: Selection,
     c: &RequestContext,
     id: String,
 ) -> hyper::Response<Body> {
+    let case = selection.case;
     let snapshot = match Snapshot::open(&database, case).await {
         Ok(v) => v,
         Err(_) => {
@@ -302,45 +303,59 @@ pub(crate) async fn response(
             .strftime("%Y%m%d-%H%M%S")
     );
     crate::compliance_export::stream(
-        head,
+        selection.head,
         "application/zip",
         disposition,
         c,
         id,
         move |mut out| async move {
             let (write, mut read) = tokio::io::duplex(65536);
-            let producer = async move {
-                let _ = archive(write, snapshot, store, case, actor, query, begin).await;
-                Ok::<_, String>(())
-            };
-            let consumer = async move {
+            let producer = archive(write, snapshot, store, selection);
+            let consumer = async {
                 use tokio::io::AsyncReadExt;
                 let mut buffer = [0; 16384];
                 loop {
                     let n = read.read(&mut buffer).await.map_err(|e| e.to_string())?;
                     if n == 0 {
-                        break;
+                        return Ok::<_, String>(());
                     }
                     out.write(bytes::Bytes::copy_from_slice(&buffer[..n]))
                         .await?;
                 }
-                out.finish();
-                Ok::<_, String>(())
             };
-            let _ = tokio::try_join!(producer, consumer);
+            // EOF on the duplex stream only means that the ZIP writer
+            // stopped. Wait for its result and the snapshot close too.
+            match tokio::try_join!(producer, consumer) {
+                Ok(_) => out.finish(),
+                Err(error) => out.fail(error).await,
+            }
+        },
+        |id| {
+            crate::chat::problem(
+                500,
+                "failed to export chat evidence",
+                "/admin/chat-ediscovery/export",
+                c,
+                id,
+            )
         },
     )
     .await
 }
+
 async fn archive(
     write: tokio::io::DuplexStream,
     mut snapshot: Snapshot,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
-    case: i64,
-    actor: i64,
-    query: serde_json::Value,
-    begin: Begin,
+    selection: Selection,
 ) -> Result<(), String> {
+    let Selection {
+        case,
+        actor,
+        query,
+        begin,
+        ..
+    } = selection;
     let mut zip = ZipFileWriter::with_tokio(tokio::io::BufWriter::with_capacity(4096, write));
     let mut messages = zip
         .write_entry_stream(ZipEntryBuilder::new(
@@ -373,7 +388,8 @@ async fn archive(
         let mut scheduled_count = 0;
         while let Some(row) = scheduled.try_next().await.map_err(|e| e.message)? {
             let raw = setjoin_compliance::chat_export::scheduled_line(&row, channel.channel_id)?;
-            let raw = crate::jmap::reply::go_compact(&raw).ok_or("invalid scheduled line")? + "\n";
+            let raw =
+                crate::jmap::reply::compact_json(&raw).ok_or("invalid scheduled line")? + "\n";
             messages
                 .write_all(raw.as_bytes())
                 .await
@@ -454,7 +470,7 @@ async fn archive(
         federated_rooms: rooms,
     };
     let bytes = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
-    let bytes = crate::jmap::reply::go_compact(&bytes).ok_or("invalid manifest")? + "\n";
+    let bytes = crate::jmap::reply::compact_json(&bytes).ok_or("invalid manifest")? + "\n";
     let mut entry = zip
         .write_entry_stream(ZipEntryBuilder::new(
             "manifest.json".into(),
@@ -473,20 +489,20 @@ async fn archive(
 }
 
 fn coverage_time(raw: &str) -> Result<String, String> {
-    let time = go_time::parse_rfc3339(raw)?;
-    let mut text = time.to_rfc3339_opts(go_time::SecondsFormat::Nanos, true);
-    if let Some(dot) = text.find('.') {
-        let end = dot + 10;
-        let fraction = text[dot + 1..end].trim_end_matches('0').to_owned();
-        text.replace_range(
-            dot..end,
-            &if fraction.is_empty() {
-                String::new()
-            } else {
-                format!(".{fraction}")
-            },
-        );
+    let parts = rfc3339::parse_strict(raw).ok_or("invalid coverage timestamp")?;
+    // Preserve wall time and the recorded offset. Canonical spelling uses
+    // Z for a zero offset and omits insignificant fractional zeroes.
+    let zone = if parts.offset_secs == 0 {
+        "Z"
+    } else {
+        &raw[raw.len() - 6..]
+    };
+    let mut text = raw[..19].to_owned();
+    if parts.nanosecond != 0 {
+        text.push('.');
+        text.push_str(format!("{:09}", parts.nanosecond).trim_end_matches('0'));
     }
+    text.push_str(zone);
     Ok(text)
 }
 

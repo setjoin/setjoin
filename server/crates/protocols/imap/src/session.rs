@@ -99,8 +99,7 @@ pub(crate) async fn handle(server: Arc<Server>, socket: tokio::net::TcpStream) {
     session.run().await;
 }
 
-/// Go's `strings.Trim(s, "\"")` / `splitIMAPArgs` operate on the joined,
-/// whitespace-normalised argument string.
+/// Split arguments without collapsing spaces inside a quoted password.
 pub(crate) fn split_args(args: &str) -> Vec<&str> {
     let b = args.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
@@ -142,21 +141,19 @@ pub(crate) fn canonical_mailbox(name: &str) -> String {
 /// repeated internal whitespace in `raw_args` (e.g. quoted LOGIN passwords
 /// containing consecutive spaces, #224).
 pub(crate) fn split_command_line(line: &str) -> Option<(&str, &str, &str)> {
-    let rest = line.trim_start();
-    let tag_end = rest.find(char::is_whitespace)?;
-    let tag = &rest[..tag_end];
-    let after_tag = rest[tag_end..].trim_start();
-    if after_tag.is_empty() {
-        return None;
-    }
-    match after_tag.find(char::is_whitespace) {
-        Some(cmd_end) => {
-            let cmd = &after_tag[..cmd_end];
-            let args = after_tag[cmd_end..].trim_start();
-            Some((tag, cmd, args))
-        }
-        None => Some((tag, after_tag, "")),
-    }
+    let (tag, rest) = line.split_once(' ')?;
+    let rest = rest.trim_start_matches(' ');
+    let (cmd, args) = rest.split_once(' ').unwrap_or((rest, ""));
+    (!cmd.is_empty()).then_some((tag, cmd, args.trim_start_matches(' ')))
+}
+
+/// RFC 9051 tag = 1*<any ASTRING-CHAR except "+">. Invalid tags cannot
+/// safely be echoed as the first token in a tagged completion.
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\+".contains(&b))
 }
 
 struct QResyncSelectSnapshot {
@@ -306,7 +303,7 @@ impl Session {
     /// Continuation line of AUTHENTICATE (`readLineLimited`). Returns `Err(LineError::TooLong)`
     /// or `Err(LineError::Closed)` so the caller can reject oversized lines and close the
     /// connection rather than parsing trailing bytes as new commands (#224).
-    pub(crate) async fn continuation(&mut self) -> Result<String, LineError> {
+    pub(crate) async fn continuation(&mut self) -> Result<Vec<u8>, LineError> {
         if !self.flush().await {
             return Err(LineError::Closed);
         }
@@ -316,7 +313,7 @@ impl Session {
             line = timeout(READ_TIMEOUT, self.conn.read_line()) => line,
         };
         match line {
-            Ok(Ok(line)) => Ok(String::from_utf8_lossy(&line).trim().to_string()),
+            Ok(Ok(line)) => Ok(line),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(LineError::Closed),
         }
@@ -332,9 +329,26 @@ impl Session {
             let Some(raw) = self.next_line().await else {
                 return;
             };
-            let line = String::from_utf8_lossy(&raw);
-            let line = line.trim();
+            let Some(line) = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|line| line.strip_suffix("\r\n"))
+            else {
+                self.reply("*", "BAD Invalid command");
+                if !self.flush().await {
+                    return;
+                }
+                continue;
+            };
+            let line = line.trim_matches(' ');
             if line.is_empty() {
+                continue;
+            }
+            if line.contains(['\0', '\r']) || !valid_tag(line.split(' ').next().unwrap_or_default())
+            {
+                self.reply("*", "BAD Invalid command");
+                if !self.flush().await {
+                    return;
+                }
                 continue;
             }
             let Some((tag, raw_cmd, args)) = split_command_line(line) else {
@@ -345,7 +359,7 @@ impl Session {
                 }
                 continue;
             };
-            let cmd = raw_cmd.to_uppercase();
+            let cmd = raw_cmd.to_ascii_uppercase();
             let mut quit = false;
             match cmd.as_str() {
                 "CAPABILITY" => {
@@ -747,16 +761,13 @@ impl Session {
             let Some(meta) = meta_rows.first() else {
                 return Err(crate::messages::failure("mailbox disappeared"));
             };
-            let (Ok(total), Ok(mut uid_validity), Ok(mut next_uid)) = (
-                meta.try_get::<_, i64>(0),
-                meta.try_get::<_, i64>(1),
-                meta.try_get::<_, i64>(2),
-            ) else {
-                return Err(crate::messages::failure("metadata scan failed"));
-            };
-            let use_membership_uid: bool = meta.try_get(3).unwrap_or(false);
-            let highest_modseq: i64 = meta.try_get::<_, i64>(4).unwrap_or(1).max(1);
-            let mailbox_max_uid: i64 = meta.try_get::<_, i64>(5).unwrap_or(0).max(0);
+            let bad = |_| crate::messages::failure("metadata scan failed");
+            let total = meta.try_get(0).map_err(bad)?;
+            let mut uid_validity: i64 = meta.try_get(1).map_err(bad)?;
+            let mut next_uid: i64 = meta.try_get(2).map_err(bad)?;
+            let use_membership_uid: bool = meta.try_get(3).map_err(bad)?;
+            let highest_modseq = meta.try_get::<_, i64>(4).map_err(bad)?.max(1);
+            let mailbox_max_uid = meta.try_get::<_, i64>(5).map_err(bad)?.max(0);
             let uid_col = if use_membership_uid {
                 "mt.imap_uid"
             } else {
@@ -771,10 +782,10 @@ impl Session {
                 let fb = tx
                     .query(&fb_sql, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)])
                     .await?;
-                if let Some(max) = fb.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
-                    if max > 0 {
-                        next_uid = max;
-                    }
+                let max = fb.first().and_then(|r| r.try_get::<_, i64>(0).ok())
+                    .ok_or_else(|| crate::messages::failure("invalid fallback UID"))?;
+                if max > 0 {
+                    next_uid = max;
                 }
             }
             if uid_validity == 0 {
@@ -824,9 +835,7 @@ impl Session {
             })
         }
         .await;
-        let _ = tx.finish().await;
-
-        let Ok(snap) = snap_res else {
+        let (Ok(snap), Ok(())) = (snap_res, tx.finish().await) else {
             self.reply(tag, "NO Server error");
             return;
         };
@@ -930,15 +939,9 @@ impl Session {
         highest_modseq: i64,
     ) {
         self.reply("*", "FLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen)");
-        // Go emits a trailing space here (reply(fmt, "")).
-        self.out
-            .extend_from_slice(format!("* {total} EXISTS \r\n").as_bytes());
-        self.out.extend_from_slice(
-            format!("* OK [UIDVALIDITY {uid_validity}] UIDs valid \r\n").as_bytes(),
-        );
-        self.out.extend_from_slice(
-            format!("* OK [UIDNEXT {next_uid}] Predicted next UID \r\n").as_bytes(),
-        );
+        self.reply("*", &format!("{total} EXISTS"));
+        self.reply("*", &format!("OK [UIDVALIDITY {uid_validity}] UIDs valid"));
+        self.reply("*", &format!("OK [UIDNEXT {next_uid}] Predicted next UID"));
         self.reply(
             "*",
             "OK [PERMANENTFLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen)] Flags permitted",
@@ -970,7 +973,7 @@ impl Session {
 }
 
 fn fallback_uid_validity() -> i64 {
-    // Non-security jitter, as in Go: microsecond clock plus 0..1e6.
+    // Non-security jitter on the microsecond clock.
     let micros = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
@@ -1019,9 +1022,9 @@ pub(crate) async fn query_vanished_uids_in_tx(
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| crate::messages::failure("missing vanished array in vanished payload"))?
         .iter()
-        .filter_map(serde_json::Value::as_i64)
-        .filter(|uid| *uid > 0)
-        .collect();
+        .map(|value| value.as_i64().filter(|uid| *uid > 0))
+        .collect::<Option<_>>()
+        .ok_or_else(|| crate::messages::failure("invalid UID in vanished payload"))?;
     if let Some(ranges) = known_ranges {
         let max_uid = vanished.iter().copied().max().unwrap_or(0).max(star_uid);
         vanished.retain(|uid| crate::messages::uid_in_ranges(*uid, ranges, max_uid));
@@ -1073,15 +1076,22 @@ fn find_select_params(args: &str) -> Option<usize> {
 }
 
 pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static str> {
+    fn folder_name(arg: &str) -> String {
+        canonical_mailbox(
+            arg.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(arg),
+        )
+    }
     let Some(param_start) = find_select_params(args) else {
         return Ok(SelectRequest {
-            folder: canonical_mailbox(args.trim_matches('"')),
+            folder: folder_name(args),
             condstore: false,
             qresync: None,
         });
     };
     let folder_raw = args[..param_start].trim();
-    let folder = canonical_mailbox(folder_raw.trim_matches('"'));
+    let folder = folder_name(folder_raw);
     let trimmed = args.trim_end();
     let inner = trimmed[param_start + 1..trimmed.len() - 1].trim();
     let mut condstore = false;
@@ -1200,7 +1210,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_args_matches_go_splitimapargs() {
+    fn split_args_retains_quoted_arguments() {
         assert_eq!(split_args("user pass"), vec!["user", "pass"]);
         assert_eq!(
             split_args("\"a@b\" \"my secret password\""),

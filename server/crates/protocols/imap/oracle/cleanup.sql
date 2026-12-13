@@ -1,4 +1,4 @@
--- Disposable gofree_e2e_imap1 only. Fixed divergent IDs 9343xxx.
+-- Disposable IMAP fixture 1 only. Fixed divergent IDs 9343xxx.
 DELETE FROM auth_event_log WHERE user_id BETWEEN 9343011 AND 9343019 OR email LIKE '%@imap1.test';
 DELETE FROM app_passwords WHERE user_id BETWEEN 9343011 AND 9343019;
 DELETE FROM guest_accounts WHERE user_id BETWEEN 9343011 AND 9343019;

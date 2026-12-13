@@ -52,7 +52,7 @@ fn parse(raw: &[u8], head: bool) -> Result<Response, String> {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| format!("no response head in {} bytes", raw.len()))?;
-    let head_text = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let head_text = std::str::from_utf8(&raw[..split]).map_err(|e| e.to_string())?;
     let mut lines = head_text.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let status: u16 = status_line
@@ -71,11 +71,16 @@ fn parse(raw: &[u8], head: bool) -> Result<Response, String> {
         .any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
     let body_bytes = &raw[split + 4..];
     let body = if head {
+        if !body_bytes.is_empty() {
+            return Err("HEAD leaked response bytes".into());
+        }
         String::new()
     } else if chunked {
-        String::from_utf8_lossy(&dechunk(body_bytes)).into_owned()
+        String::from_utf8(dechunk(body_bytes)?).map_err(|e| e.to_string())?
     } else {
-        String::from_utf8_lossy(body_bytes).into_owned()
+        std::str::from_utf8(body_bytes)
+            .map_err(|e| e.to_string())?
+            .to_owned()
     };
     if chunked {
         headers.retain(|(k, _)| k != "transfer-encoding");
@@ -87,18 +92,25 @@ fn parse(raw: &[u8], head: bool) -> Result<Response, String> {
     })
 }
 
-/// Decode a chunked body (the client side of the framing difference documented in the DOX).
-fn dechunk(mut rest: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
-        let size =
-            usize::from_str_radix(String::from_utf8_lossy(&rest[..eol]).trim(), 16).unwrap_or(0);
+fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = vec![];
+    loop {
+        let eol = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("missing chunk header")?;
+        let length = std::str::from_utf8(&rest[..eol]).map_err(|e| e.to_string())?;
+        let size = usize::from_str_radix(length, 16).map_err(|e| e.to_string())?;
         rest = &rest[eol + 2..];
-        if size == 0 || rest.len() < size {
-            break;
+        out.extend_from_slice(rest.get(..size).ok_or("incomplete chunk")?);
+        rest = rest[size..]
+            .strip_prefix(b"\r\n")
+            .ok_or("missing chunk delimiter")?;
+        if size == 0 {
+            if !rest.is_empty() {
+                return Err("data after final chunk".into());
+            }
+            return Ok(out);
         }
-        out.extend_from_slice(&rest[..size]);
-        rest = rest.get(size + 2..).unwrap_or_default();
     }
-    out
 }

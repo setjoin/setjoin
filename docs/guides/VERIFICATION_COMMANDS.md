@@ -39,11 +39,8 @@ configuration error is an evidence failure, not a clean result.
 - Structural guards: `bash scripts/run-guards-selftest.sh && bash scripts/run-guards.sh --known-red scripts/guards-known-red.txt` (the lane's `guards` job; plain `run-guards.sh` treats every red guard as failure)
 - pgTAP suites: `bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt -h HOST -p PORT -U USER -d DB` (the lane's `pgtap` job writes unified `sql/tests/*.pg` evidence to `test-results/pgtap/sql.tap`. Suites listed in `scripts/pgtap-known-red.txt` run and warn, and a listed suite that passes fails the ratchet)
 - Hot-context guard: `bash scripts/guards/check-agent-context-budget.sh` and `bash scripts/guards/check-agent-docs.sh`
-- Rust server, front-door inventory and oracle adequacy: `bash scripts/guards/check-server-rust.sh`
-  (runs golden floor, per-route replay/coverage, and mutant checks against `server/`;
-  Rust's `llvm-tools` component is required. With no DB the dynamic
-  oracle reports a skip; `REQUIRE_DB=1` with disposable test DSNs requires all cases).
-- Oracle adequacy: replays and mutants run `LANE_ADEQUACY_JOBS` (default `LANE_JOBS`) at a time on per-replay clones; timeouts: `LANE_REPLAY_TIMEOUT` (default 900 s, run time of one replay or mutant).
+- Run `bash scripts/guards/check-server-rust.sh` for workspace tests, documentation tests, the standalone `bench-mark-read` package and static checks. Use `REQUIRE_DB=1` with disposable PostgreSQL 17 connections. Install the Rust LLVM tools component for coverage tests.
+- Run `python3 scripts/ci/test-lane-shard-plan.py`, `python3 scripts/ci/test-merge-lane-shards.py` and `python3 scripts/ci/test-lane-coverage.py` to exercise native selector planning, actual JUnit and LLVM proof. The [hosted lane](../../.github/CI-RUNNERS.md#native-rust-evidence) uses `LANE_JOBS` for per-shard concurrency.
 - Rust server full lane in parallel (#550): the `server-rust lane` workflow on GitHub-hosted
   runners (merge-queue entries: with batching on, only the batch head runs the lane; exceptions are a late arrival queued after the head had decided, which runs its own lane, and a waiter that reaches the 90-minute cap, which runs the full lane itself; manual dispatch: full lane plus coverage, sharded; `aggregate` is the
   required check; pull requests run only `pr-precheck.yml`, whose `aggregate` gates its `light` quick check and its `integration` job (selected `tests/*.rs` targets on the lane Postgres; selection self-test `python3 scripts/ci/precheck-integration.py selftest`); a push to `main` only refreshes caches, and a nightly 02:30 UTC run is the full-lane backstop), or locally `LANE_PG_PORT=<port> PGPASSWORD=<pw> bash scripts/ci/server-rust-parallel-lane.sh`

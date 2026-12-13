@@ -101,53 +101,38 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
 }
 
 fn segment(r: &Request<Body>, index: usize) -> String {
-    go_utf8(&crate::routes::unescape(
-        r.uri().path().split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(r.uri().path().split('/').nth(index).unwrap_or(""))
 }
 
-/// Go's `httputil.Problem` field order: type,title,status,detail,instance,code,holderId.
-fn ordered(
+fn acl_problem(
     status: u16,
     detail: &str,
     path: Option<&str>,
     slug: &str,
     code: &str,
     holder: Option<i64>,
-    c: &RequestContext,
-    id: String,
+    ctx: &Ctx<'_>,
 ) -> Response<Body> {
-    let mut r = problem(status, detail, path, c, id);
-    let title = if slug.ends_with("/validation-failed") {
-        "Validation Failed"
-    } else {
-        crate::problem::title(status)
-    };
-    let kind = if slug.is_empty() {
-        "about:blank".to_owned()
-    } else if slug.starts_with("https://") {
-        slug.to_owned()
-    } else {
-        format!("https://setjoin.com/problems/drive/{slug}")
-    };
-    let mut text = format!(
-        "{{\"type\":{},\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}",
-        go_string(&kind),
-        go_string(title),
-        go_string(detail),
-        go_string(path.unwrap_or(""))
-    );
-    if !code.is_empty() {
-        text += &format!(",\"code\":{}", go_string(code));
+    let mut p = crate::problem::Problem::new(status, detail)
+        .instance(path.unwrap_or(""))
+        .code(code);
+    if slug.ends_with("/validation-failed") {
+        p = p.title("Validation Failed");
+    }
+    if slug.starts_with("https://") {
+        p = p.kind(slug);
+    } else if !slug.is_empty() {
+        p = p.kind(&format!("https://setjoin.com/problems/drive/{slug}"));
     }
     if let Some(holder) = holder {
-        text += &format!(",\"holderId\":{holder}");
+        p = p.holder_id(holder);
     }
-    text += "}\n";
-    *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(text))
-        .map_err(|e| match e {})
-        .boxed();
-    r
+    setjoin_http_wire::response::render_problem(
+        &p,
+        path.map(|_| "en"),
+        ctx.c.identity.proto,
+        &ctx.id,
+    )
 }
 
 /// Everything the response helpers need, so each arm stays short.
@@ -158,16 +143,7 @@ struct Ctx<'a> {
 }
 impl Ctx<'_> {
     fn problem(&self, status: u16, detail: &str) -> Response<Body> {
-        ordered(
-            status,
-            detail,
-            Some(self.path),
-            "",
-            "",
-            None,
-            self.c,
-            self.id.clone(),
-        )
+        acl_problem(status, detail, Some(self.path), "", "", None, self)
     }
     fn wire(&self) -> Response<Body> {
         self.problem(422, "invalid Drive access input")
@@ -187,8 +163,7 @@ impl Ctx<'_> {
     fn no_content(&self) -> Response<Body> {
         empty(204, self.c, self.id.clone())
     }
-    /// `reducererr.WriteProblem` with Drive's options (BZ139..BZ327 slugs, the
-    /// ACL codes BZ252/253/254/256 and BZ149's holder), in Go's field order.
+    /// Map Drive reducer codes and preserve the BZ149 checkout holder.
     fn failure(&self, e: &StatementFailure) -> Response<Body> {
         let (status, detail, slug) = match e.sqlstate.as_deref() {
             Some("BZ139") => (404, "notFound", "not-found"),
@@ -222,16 +197,7 @@ impl Ctx<'_> {
                     .filter(|n| *n != 0)
             })
             .flatten();
-        ordered(
-            status,
-            detail,
-            Some(self.path),
-            slug,
-            code,
-            holder,
-            self.c,
-            self.id.clone(),
-        )
+        acl_problem(status, detail, Some(self.path), slug, code, holder, self)
     }
     fn read(&self, out: Result<Option<String>, StatementFailure>) -> Response<Body> {
         match out {
@@ -289,7 +255,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
         return problem(503, "service unavailable", None, &c, id);
     };
     let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
+    let path = setjoin_http_wire::query::path_text(r.uri().path())
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();
@@ -304,7 +270,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     };
     match flag("feature.drive").await {
         Ok(true) => {}
-        Ok(false) | Err(_) => return ordered(404, "not found", None, "", "", None, &c, id),
+        Ok(false) | Err(_) => return acl_problem(404, "not found", None, "", "", None, &ctx),
     }
     let client_ip = c.identity.client_ip.to_string();
     let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -661,7 +627,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let Ok(body) = optional_fields(&mut r).await else {
+            let Ok(body) = optional_fields(&mut r, LOCK_FIELDS).await else {
                 return ctx.json();
             };
             let mode = body.optional_text("mode").unwrap_or_else(|| "soft".into());
@@ -720,7 +686,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let Ok(body) = optional_fields(&mut r).await else {
+            let Ok(body) = optional_fields(&mut r, WATCH_FIELDS).await else {
                 return ctx.json();
             };
             let ops = body.list("ops");
@@ -763,22 +729,24 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 Err(e) => return e,
             };
             let Some(at) = query(&r, "at").and_then(|v| rfc3339(&v)) else {
-                return ordered(
+                return acl_problem(
                     422,
                     "at must be an RFC3339 timestamp",
                     Some(&path),
                     "https://setjoin.com/errors/validation-failed",
                     "",
                     None,
-                    &c,
-                    id.clone(),
+                    &ctx,
                 );
             };
             match dc::read_text(&factory, &user, &dsql::SPACE_AS_OF, &[&space, &at]).await {
-                Ok(items) => ctx.status(
-                    200,
-                    format!("{{\"items\":{}}}\n", go_compact(&items.unwrap_or_default())),
-                ),
+                Ok(items) => match items
+                    .as_deref()
+                    .and_then(setjoin_http_wire::input::compact_json)
+                {
+                    Some(items) => ctx.status(200, format!("{{\"items\":{items}}}\n")),
+                    None => ctx.problem(500, "request failed"),
+                },
                 Err(e) => ctx.failure(&e),
             }
         }
@@ -789,7 +757,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     }
 }
 
-/// Go's per-user mutation budget; `None` means continue.
+/// A user with remaining mutation budget can continue.
 async fn throttle(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -808,53 +776,44 @@ async fn throttle(
     }
 }
 
-// ---- Go-compatible request decoding -------------------------------------
-
-type Field = (&'static str, bool);
-const GRANT_FIELDS: &[Field] = &[
-    ("subjectKind", false),
-    ("subjectId", false),
-    ("preset", false),
-    ("scope", false),
-    ("startsAt", false),
-    ("expiresAt", false),
-    ("maxUses", false),
-    ("reason", false),
-    ("expectedEpoch", false),
-    ("idempotencyKey", false),
+const GRANT_FIELDS: &[&str] = &[
+    "subjectKind",
+    "subjectId",
+    "preset",
+    "scope",
+    "startsAt",
+    "expiresAt",
+    "maxUses",
+    "reason",
+    "expectedEpoch",
+    "idempotencyKey",
 ];
-const REVOKE_FIELDS: &[Field] = &[("expectedEpoch", false), ("reason", false)];
-const INHERITANCE_FIELDS: &[Field] = &[("break", false), ("expectedEpoch", false)];
-const REQUEST_FIELDS: &[Field] = &[
-    ("subjectKind", false),
-    ("subjectId", false),
-    ("capabilities", false),
-    ("propagation", false),
-    ("durationMinutes", false),
-    ("maxUses", false),
-    ("emergency", false),
-    ("mfaSessionId", false),
-    ("reason", false),
-    ("idempotencyKey", false),
+const REVOKE_FIELDS: &[&str] = &["expectedEpoch", "reason"];
+const INHERITANCE_FIELDS: &[&str] = &["break", "expectedEpoch"];
+const REQUEST_FIELDS: &[&str] = &[
+    "subjectKind",
+    "subjectId",
+    "capabilities",
+    "propagation",
+    "durationMinutes",
+    "maxUses",
+    "emergency",
+    "mfaSessionId",
+    "reason",
+    "idempotencyKey",
 ];
 
-/// Decoded top-level object: every key folded onto the Go field it names.
+const LOCK_FIELDS: &[&str] = &["mode", "branchId", "versionId", "deviceLabel", "ttlMinutes"];
+const WATCH_FIELDS: &[&str] = &["ops"];
+
+/// Exact, validated top-level ACL fields.
 struct Doc {
-    fields: Vec<(String, String)>,
+    fields: Fields,
     expected_epoch: String,
     idempotency: String,
 }
-fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 'S',
-            '\u{212a}' => 'K',
-            c => c.to_ascii_uppercase(),
-        })
-        .collect()
-}
 impl Doc {
-    fn new(fields: Vec<(String, String)>) -> Self {
+    fn new(fields: Fields) -> Self {
         let mut body = Doc {
             fields,
             expected_epoch: String::new(),
@@ -864,182 +823,75 @@ impl Doc {
         body.idempotency = body.text("idempotencyKey");
         body
     }
-    fn raws(&self, name: &str) -> impl Iterator<Item = &str> {
-        let wanted = fold(name);
+    fn raw(&self, name: &str) -> Option<&str> {
         self.fields
+            .0
             .iter()
-            .filter(move |(k, _)| fold(k) == wanted)
-            .map(|(_, v)| v.as_str())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.get())
     }
-    /// A `string` field: null leaves the earlier value, the last value wins.
     fn text(&self, name: &str) -> String {
-        let mut out = String::new();
-        for raw in self.raws(name) {
-            if raw != "null" {
-                out = serde_json::from_str(raw).unwrap_or_default();
-            }
-        }
-        out
+        self.optional_text(name).unwrap_or_default()
     }
     fn optional_text(&self, name: &str) -> Option<String> {
-        let mut out = None;
-        for raw in self.raws(name) {
-            out = if raw == "null" {
-                None
-            } else {
-                serde_json::from_str(raw).ok()
-            };
-        }
-        out
+        serde_json::from_str(self.raw(name)?).ok()
     }
     fn int(&self, name: &str) -> i64 {
-        let mut out = 0;
-        for raw in self.raws(name) {
-            if raw != "null" {
-                out = raw.parse().unwrap_or(0);
-            }
-        }
-        out
+        self.optional_int(name).unwrap_or_default()
     }
     fn optional_int(&self, name: &str) -> Option<i64> {
-        let mut out = None;
-        for raw in self.raws(name) {
-            out = if raw == "null" {
-                None
-            } else {
-                raw.parse().ok()
-            };
-        }
-        out
+        self.raw(name)?.parse().ok()
     }
     fn flag(&self, name: &str) -> bool {
-        let mut out = false;
-        for raw in self.raws(name) {
-            if raw != "null" {
-                out = raw == "true";
-            }
-        }
-        out
+        self.raw(name) == Some("true")
     }
-    /// A `[]string` field: null yields nil, an array (even empty) is `Some`.
+    /// Missing and null lists use the default. An empty list stays empty.
     fn list(&self, name: &str) -> Option<Vec<String>> {
-        let mut out = None;
-        for raw in self.raws(name) {
-            out = if raw == "null" {
-                None
-            } else {
-                serde_json::from_str::<Vec<Option<String>>>(raw)
-                    .ok()
-                    .map(|v| v.into_iter().map(Option::unwrap_or_default).collect())
-            };
-        }
-        out
+        serde_json::from_str::<Vec<Option<String>>>(self.raw(name)?)
+            .ok()
+            .map(|v| v.into_iter().map(Option::unwrap_or_default).collect())
     }
 }
 
-/// Validate one raw field value against the Go type it decodes into.
-fn typed(kind: &str, raw: &str) -> bool {
+fn valid_field(name: &str, raw: &str) -> bool {
     if raw == "null" {
         return true;
     }
-    match kind {
-        "string" => serde_json::from_str::<String>(raw).is_ok(),
-        "int" => raw.parse::<i64>().is_ok(),
-        "bool" => matches!(raw, "true" | "false"),
-        "list" => serde_json::from_str::<Vec<Option<String>>>(raw).is_ok(),
-        _ => true,
-    }
-}
-fn kind_of(name: &str) -> &'static str {
     match name {
-        "maxUses" | "durationMinutes" | "branchId" | "versionId" | "ttlMinutes" => "int",
-        "break" | "emergency" => "bool",
-        "capabilities" | "ops" => "list",
-        _ => "string",
-    }
-}
-
-async fn read_prefix(r: &mut Request<Body>, limit: usize) -> Result<(Vec<u8>, bool), ()> {
-    let mut bytes = Vec::new();
-    let mut over = false;
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Some(data) = frame.data_ref() {
-            let take = data.len().min(limit - bytes.len());
-            over |= take < data.len();
-            bytes.extend_from_slice(&data[..take]);
-            if over {
-                break;
-            }
+        "maxUses" | "durationMinutes" | "branchId" | "versionId" | "ttlMinutes" => {
+            raw.parse::<i64>().is_ok()
         }
+        "break" | "emergency" => matches!(raw, "true" | "false"),
+        "capabilities" | "ops" => serde_json::from_str::<Vec<Option<String>>>(raw).is_ok(),
+        _ => serde_json::from_str::<String>(raw).is_ok(),
     }
-    Ok((bytes, over))
 }
 
-fn fields_of(text: &str) -> Result<Vec<(String, String)>, ()> {
-    use serde::Deserialize;
-    let mut decoder = serde_json::Deserializer::from_str(text);
-    let Fields(fields) = Fields::deserialize(&mut decoder).map_err(|_| ())?;
-    Ok(fields
-        .into_iter()
-        .map(|(k, v)| (k, v.get().to_owned()))
-        .collect())
-}
-
-/// `decodeACLJSON`: one value, no unknown fields, then EOF (16 KiB cap).
-async fn strict_fields(r: &mut Request<Body>, known: &[Field]) -> Result<Doc, ()> {
-    let (bytes, over) = read_prefix(r, 16 << 10).await?;
-    if over {
-        return Err(());
-    }
-    let text = go_json_text(&bytes);
-    let mut decoder = serde_json::Deserializer::from_str(&text);
-    use serde::Deserialize;
-    let Fields(fields) = Fields::deserialize(&mut decoder).map_err(|_| ())?;
-    decoder.end().map_err(|_| ())?;
-    let fields: Vec<(String, String)> = fields
-        .into_iter()
-        .map(|(k, v)| (k, v.get().to_owned()))
-        .collect();
-    for (key, raw) in &fields {
-        let Some((name, _)) = known.iter().find(|(n, _)| fold(n) == fold(key)) else {
-            return Err(());
-        };
-        if !typed(kind_of(name), raw) {
+fn validate_fields(fields: Fields, known: &[&str]) -> Result<Doc, ()> {
+    for (key, value) in &fields.0 {
+        if !known.contains(&key.as_str()) || !valid_field(key, value.get()) {
             return Err(());
         }
     }
     Ok(Doc::new(fields))
 }
+async fn strict_fields(r: &mut Request<Body>, known: &[&str]) -> Result<Doc, ()> {
+    let fields = setjoin_http_wire::input::read_json_object(r, 16 << 10).await?;
+    validate_fields(fields, known)
+}
 
-/// `decodeOptionalJSON`: empty is fine; the first complete value wins; unknown
-/// fields are ignored but known ones must have the right type.
-async fn optional_fields(r: &mut Request<Body>) -> Result<Doc, ()> {
-    let (bytes, _) = read_prefix(r, 16 << 10).await?;
-    let text = go_json_text(&bytes);
-    if text
-        .bytes()
+/// A missing body is optional. A supplied body must be one complete object.
+async fn optional_fields(r: &mut Request<Body>, known: &[&str]) -> Result<Doc, ()> {
+    use setjoin_http_wire::input::{parse_json, read_body};
+    let bytes = read_body(r, 16 << 10).await.map_err(|_| ())?;
+    if bytes
+        .iter()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
     {
-        return Ok(Doc::new(Vec::new()));
+        return Ok(Doc::new(Fields(Vec::new())));
     }
-    let fields = fields_of(&text)?;
-    let known = [
-        "mode",
-        "branchId",
-        "versionId",
-        "deviceLabel",
-        "ttlMinutes",
-        "ops",
-    ];
-    for (key, raw) in &fields {
-        if let Some(name) = known.iter().find(|n| fold(n) == fold(key)) {
-            if !typed(kind_of(name), raw) {
-                return Err(());
-            }
-        }
-    }
-    Ok(Doc::new(fields))
+    let fields = parse_json(&bytes).map_err(|_| ())?;
+    validate_fields(fields, known)
 }
 
 struct Grant {
@@ -1140,7 +992,7 @@ fn page_size(raw: Option<String>, fallback: i64, maximum: i64) -> Result<i64, ()
         _ => Err(()),
     }
 }
-/// Strict Go `time.Parse(time.RFC3339, …)`, normalized to a UTC instant.
+/// Normalize an RFC 3339 timestamp to a UTC instant.
 fn rfc3339(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     if b.len() < 20 || b[10] != b'T' || !raw.is_ascii() {
@@ -1162,44 +1014,21 @@ fn rfc3339(raw: &str) -> Option<String> {
     )
 }
 
-// ---- Go-compatible response encoding ------------------------------------
+// Response encoding
 
-use setjoin_http_wire::{go_escape, go_string};
-/// `json.Marshal` of a `json.RawMessage`: whitespace outside strings removed.
-fn go_compact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let (mut in_string, mut escaped) = (false, false);
-    for c in text.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            out.push(c);
-        } else if !matches!(c, ' ' | '\t' | '\r' | '\n') {
-            out.push(c);
-        }
-    }
-    go_escape(&out)
-}
+use setjoin_http_wire::json_string;
 fn subjects_json(rows: &[[String; 4]]) -> String {
     let items: Vec<String> = rows
         .iter()
         .map(|[kind, id, label, secondary]| {
             let mut item = format!(
                 "{{\"kind\":{},\"id\":{},\"label\":{}",
-                go_string(kind),
-                go_string(id),
-                go_string(label)
+                json_string(kind),
+                json_string(id),
+                json_string(label)
             );
             if !secondary.is_empty() {
-                item += &format!(",\"secondary\":{}", go_string(secondary));
+                item += &format!(",\"secondary\":{}", json_string(secondary));
             }
             item + "}"
         })
@@ -1212,8 +1041,8 @@ fn folder_admins_json(rows: &[(i64, String, i64, String)]) -> String {
         .map(|(user, name, by, at)| {
             format!(
                 "{{\"userId\":{user},\"displayName\":{},\"grantedBy\":{by},\"grantedAt\":{}}}",
-                go_string(name),
-                go_string(at)
+                json_string(name),
+                json_string(at)
             )
         })
         .collect();
@@ -1227,13 +1056,16 @@ fn watches_json(rows: &[(i64, String, String, Option<Vec<String>>)]) -> String {
                 None => "null".to_owned(),
                 Some(v) => format!(
                     "[{}]",
-                    v.iter().map(|s| go_string(s)).collect::<Vec<_>>().join(",")
+                    v.iter()
+                        .map(|s| json_string(s))
+                        .collect::<Vec<_>>()
+                        .join(",")
                 ),
             };
             format!(
                 "{{\"nodeId\":{node},\"nodeName\":{},\"kind\":{},\"ops\":{ops}}}",
-                go_string(name),
-                go_string(kind)
+                json_string(name),
+                json_string(kind)
             )
         })
         .collect();

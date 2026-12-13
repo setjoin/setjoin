@@ -10,7 +10,8 @@ macro_rules! mailboxes_select {
             "mailbox_effective_type(m.id)::text, m.is_primary, m.quota_bytes, m.used_bytes, ",
             "m.enabled, ",
             pg_rfc3339!("m.created_at"),
-            ", d.name FROM mailboxes m LEFT JOIN users u ON u.id = m.user_id ",
+            ", d.name, m.litigation_hold, m.deleted_purge_days, m.spam_purge_days ",
+            "FROM mailboxes m LEFT JOIN users u ON u.id = m.user_id ",
             "JOIN domains d ON d.id = m.domain_id"
         )
     };
@@ -39,6 +40,9 @@ const MAILBOX_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::named("enabled", Type::BOOL),
     ColumnSpec::unnamed(Type::TEXT),
     ColumnSpec::named("name", Type::TEXT),
+    ColumnSpec::named("litigation_hold", Type::BOOL),
+    ColumnSpec::named("deleted_purge_days", Type::INT4),
+    ColumnSpec::named("spam_purge_days", Type::INT4),
 ];
 
 const MIGRATION_JOB_COLUMNS: &[ColumnSpec] = &[

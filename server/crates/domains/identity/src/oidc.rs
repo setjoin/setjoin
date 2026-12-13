@@ -14,13 +14,6 @@ pub use consumers::{access, authenticate, end_session, introspect, revoke, useri
 pub use grants::{code_exchange, refresh_exchange, OAuthError, TokenReply};
 use setjoin_pg::{AuthDb, Type};
 
-/// Go schema's scalar decoder uses the last value, unlike URL.Query.Get.
-pub fn form_last(raw: &str) -> std::collections::BTreeMap<String, String> {
-    form_urlencoded::parse(raw.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
-}
-
 /// Go url.Values.Encode ordering and application/x-www-form-urlencoded bytes.
 pub fn query_response(uri: &str, fields: &[(&str, &str)], fragment: bool) -> String {
     let (base, hash) = uri
@@ -30,9 +23,7 @@ pub fn query_response(uri: &str, fields: &[(&str, &str)], fragment: bool) -> Str
     let mut pairs: Vec<(String, String)> = if fragment {
         Vec::new()
     } else {
-        form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect()
+        setjoin_http_wire::query::parse_query(Some(query)).0
     };
     pairs.retain(|(k, _)| !fields.iter().any(|(name, _)| *name == k));
     pairs.extend(
@@ -295,13 +286,7 @@ pub fn metadata(hostname: &str) -> String {
 }
 
 pub fn discovery(hostname: &str) -> String {
-    discovery_values(hostname)
-        .to_string()
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    discovery_values(hostname).to_string()
 }
 fn discovery_values(hostname: &str) -> serde_json::Value {
     let base = format!("https://{hostname}");

@@ -30,7 +30,7 @@ pub struct Anchor {
 }
 
 impl Anchor {
-    /// Go: `pem.Decode` (first block of any type) then `x509.ParseCertificate`.
+    /// Parse the first PEM block as one X.509 certificate.
     pub fn from_pem(pem: &str) -> Result<Anchor, String> {
         let der = first_pem_block(pem).ok_or("no PEM block found")?;
         X509Certificate::from_der(&der)
@@ -74,7 +74,7 @@ fn first_pem_block(pem: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Go's `x509.ExtKeyUsageAny`: any (or no) extended key usage is acceptable.
+/// The anchor accepts any extended key usage or none.
 struct AnyUsage;
 impl ExtendedKeyUsageValidator for AnyUsage {
     fn validate(&self, _iter: KeyPurposeIdIter<'_, '_>) -> Result<(), webpki::Error> {
@@ -114,7 +114,7 @@ pub fn verify_against_anchor(
             "federation: peer certificate does not chain to the pinned trust anchor: {why}"
         ))
     };
-    // Go also validates the root's own validity window.
+    // Check the root's own validity window.
     let (_, ca) = X509Certificate::from_der(&anchor.ca_der)
         .map_err(|e| mismatch(format!("anchor unparseable: {e}")))?;
     if !ca.validity().is_valid() {
@@ -220,9 +220,8 @@ impl ServerCertVerifier for AnchorServerVerifier {
     }
 }
 
-/// Listen side: any client certificate completes TLS (like Go's
-/// `RequireAnyClientCert`); the handshake signature is still verified so the
-/// caller really holds the key, and the anchor check runs after hello.
+/// Require a client certificate and verify possession of its key at the
+/// handshake. Check the relevant domain's anchor after hello.
 #[derive(Debug)]
 pub struct AnyClientCert {
     provider: Arc<CryptoProvider>,

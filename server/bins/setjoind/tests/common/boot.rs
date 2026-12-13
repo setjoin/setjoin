@@ -200,6 +200,7 @@ fn psql(dsn: &str, query: &str) -> io::Result<String> {
 }
 impl Fixture {
     fn prepare(command: &mut Command) -> io::Result<Option<Self>> {
+        command.envs(setjoin_conformance::coverage_env());
         if !has(command, "DB_DSN") {
             return Ok(None);
         }

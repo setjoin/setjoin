@@ -29,6 +29,9 @@ fn gateway(
     // The legacy device-token passphrase is deliberately short; EK01 uses
     // its separately configured, valid startup key rather than that passphrase.
     command.env("IDENTITY_CONFIG_SECRET_KEY", "22".repeat(32));
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -49,7 +52,6 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "push-intent-drain must start");
-    println!("GOLDEN-REPLAY: worker push-intent-drain :: starts-with-explicit-selection");
     Ok(())
 }
 

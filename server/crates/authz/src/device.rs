@@ -105,11 +105,11 @@ impl DeviceResolver {
             )
             .await
             .ok()?;
-        let restored = setjoin_contracts::mutants::on("device-nonce-before-ownership");
-        if !restored {
+
+        {
             rows.first()?;
         }
-        let scope = (!restored).then_some(actor);
+        let scope = Some(actor);
         self.verify_request_inner(id, scope, r).await?;
         let row = rows.first()?;
         Some(Binding {

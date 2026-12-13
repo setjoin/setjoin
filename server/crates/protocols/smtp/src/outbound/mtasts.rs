@@ -1,4 +1,4 @@
-//! Go's process-local MTA-STS cache, loaded from its persistent policy table.
+//! MTA-STS transport policies loaded from the worker's persistent cache.
 use crate::mail_auth::{Dns, DnsType};
 use setjoin_pg::{Type, WorkerPool};
 use std::sync::Arc;
@@ -70,7 +70,7 @@ impl Policy {
             fetched,
             id,
         };
-        for line in setjoin_mime::go_lossy(body).split('\n') {
+        for line in std::str::from_utf8(body).ok()?.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -90,20 +90,12 @@ impl Policy {
                     policy.mx.push(value.into());
                 }
                 "max_age" => {
-                    let mut end = 0;
-                    for (i, b) in value.bytes().enumerate() {
-                        if b.is_ascii_digit() || (i == 0 && (b == b'+' || b == b'-')) {
-                            end = i + 1
-                        } else {
-                            break;
-                        }
+                    // The field is an unsigned decimal number of seconds.
+                    // Do not cache an invalid or overflowing numeric prefix.
+                    if !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
                     }
-                    if let Ok(n) = value[..end].parse::<i64>() {
-                        policy.max_age = n
-                    };
-                    if policy.max_age <= 0 {
-                        policy.max_age = 86400
-                    }
+                    policy.max_age = value.parse().ok()?;
                 }
                 _ => {}
             }
@@ -116,39 +108,28 @@ impl Policy {
     }
     fn from_json(raw: &str, fetched: i128) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-        if !value.is_object() {
-            return None;
+        // The cache is written as a JSON object, with these exact property
+        // names. Extra metadata cannot override the authoritative fields.
+        let fields = value.as_object()?;
+        let mx = match fields.get("MX") {
+            None => Vec::new(),
+            Some(entries) => entries
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+        };
+        if let Some(at) = fields.get("CachedAt") {
+            at.as_str()?.parse::<jiff::Timestamp>().ok()?;
         }
-        let mut policy = Self {
-            version: String::new(),
-            mode: String::new(),
-            mx: vec![],
-            max_age: 0,
+        let policy = Self {
+            version: fields.get("Version")?.as_str()?.to_owned(),
+            mode: fields.get("Mode")?.as_str()?.to_owned(),
+            mx,
+            max_age: fields.get("MaxAge")?.as_i64()?,
             fetched,
             id: None,
         };
-        for (key, value) in value.as_object().into_iter().flatten() {
-            match key.to_ascii_lowercase().as_str() {
-                "version" if !value.is_null() => policy.version = value.as_str()?.into(),
-                "mode" if !value.is_null() => policy.mode = value.as_str()?.into(),
-                "maxage" if !value.is_null() => policy.max_age = value.as_i64()?,
-                "cachedat" if !value.is_null() => {
-                    value.as_str()?.parse::<jiff::Timestamp>().ok()?;
-                }
-                "mx" => {
-                    policy.mx = if value.is_null() {
-                        vec![]
-                    } else {
-                        value
-                            .as_array()?
-                            .iter()
-                            .map(|v| v.as_str().map(str::to_owned))
-                            .collect::<Option<Vec<_>>>()?
-                    }
-                }
-                _ => {}
-            }
-        }
         // Re-validate cached policy version, mode, and MX list (#282 item 5).
         policy.is_well_formed().then_some(policy)
     }

@@ -1,15 +1,6 @@
 //! Real PostgreSQL COMMIT cuts, fresh proof lookup and failed reads during RP completion.
-use crate::common;
-include!("rp_oracle/harness.rs");
-#[path = "rp_oracle/flows.rs"]
-mod flows;
-#[path = "rp_oracle/idp.rs"]
-mod idp;
-#[path = "rp_oracle/observation.rs"]
-mod observation;
+use crate::rp::*;
 use crate::revoke;
-#[path = "rp_oracle/settlement.rs"]
-mod settlement;
 use crate::wire;
 use setjoin_conformance::fixture;
 struct Proxy(tokio::task::JoinHandle<std::io::Result<wire::CommitCut>>);
@@ -17,12 +8,6 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-fn fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap()
 }
 async fn assertion(
     env: &flows::Env,
@@ -87,7 +72,7 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         if normalized{
             env.c.execute("UPDATE identity_sources SET read_mode='normalized' WHERE provider_key='oidc:idfed2'",&[]).await?;
         }
-        let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;let (_,flow)=flows::normalize_flow(response)?;
+        let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;let flow=flows::flow(response,"GET",None)?;
         let cookie=flow.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let new_email=format!("changed@{}",email.split_once('@').unwrap().1);
         let code=env.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"email":new_email,"email_verified":true}));
@@ -97,7 +82,7 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(if work{dsn.clone()}else{db.dsn.clone()});cfg.oidc_rp_enabled=true;
         let duration=std::time::Duration::from_secs(3);
         let exec=setjoin_pg::AppPool::from_dsn_with(if work{db.app.as_deref().unwrap_or(&db.dsn)}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
-        let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?),false).await;let gw=gateway(auth.addr,None).await;
+        let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?)).await;let gw=gateway(auth.addr,false).await;
         let path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
         let response=request(gw.addr,"GET",&path,String::new(),&[("cookie",&cookie)]).await;
         gw.close().await;auth.close().await;let response=response?;
@@ -172,8 +157,6 @@ async fn normalized_mint_after_commit() {
         .await
         .unwrap();
 }
-#[path = "rp_oracle/link.rs"]
-mod link;
 async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let env = link::Env::start().await?;
@@ -183,7 +166,7 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         if kind=="finish"{
             let response=request(env.base.gw.addr,"POST",&path,String::new(),&[("cookie",&cookie)]).await?;
             if response.0!=302{return Err("fault link setup failed".into());}
-            let (_,mut flow)=flows::normalize_flow(response)?;flow.insert("access_token".into(),env.token.clone());
+            let mut flow=flows::linked_flow(response)?;flow.insert("access_token".into(),env.token.clone());
             let code=env.base.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"sub":"fault-linked-subject","email_verified":true}));
             cookie=flow.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("; ");
             method="GET";path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
@@ -192,7 +175,7 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let (dsn,task)=wire::multiplex_commit_cut_proxy(&db.dsn,cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(dsn);cfg.oidc_rp_enabled=true;
         let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
-        let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?),false).await;let gw=gateway(auth.addr,None).await;
+        let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?)).await;let gw=gateway(auth.addr,false).await;
         let response=request(gw.addr,method,&path,String::new(),&[("cookie",&cookie)]).await;
         gw.close().await;auth.close().await;let response=response?;
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong link COMMIT cut".into());}
@@ -308,7 +291,7 @@ async fn sso_once(
         &[],
     )
     .await?;
-    let (_, flow) = flows::normalize_flow(response)?;
+    let flow=flows::flow(response,"GET",None)?;
     let cookie = flow
         .iter()
         .map(|(k, v)| format!("{k}={v}"))

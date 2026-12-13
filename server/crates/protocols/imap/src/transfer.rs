@@ -1,6 +1,5 @@
-//! COPY, MOVE and `UID COPY|MOVE` (#345): a port of frozen Go's `handleCopy` and
-//! `handleMove`: one scoped transaction per command, an aligned input relation
-//! of (message id, received_at) and set-based statements around the reducers.
+//! COPY, MOVE and their UID variants. Each transfer keeps source order
+//! and runs the complete change in one scoped transaction (#345).
 use crate::{
     messages::{parse_seq_set, resolve_seq_set, Msg},
     session::{canonical_mailbox, split_args, Session},
@@ -88,7 +87,7 @@ async fn memberships(
     let rows = tx.query(sql, params).await?;
     let mut out = HashMap::with_capacity(rows.len());
     for row in &rows {
-        // pgx scans into plain int64: a NULL UID fails the command.
+        // Require a destination UID for every new membership.
         let uid = row
             .try_get::<_, Option<i64>>(2)
             .ok()
@@ -150,7 +149,7 @@ async fn transfer_in_tx(
             &[(&tag_id, Type::INT8), (&mailbox, Type::INT8)],
         )
         .await?;
-    // Frozen Go resolves COPY/MOVE targets over non-deleted rows, while RFC 9051
+    // COPY/MOVE targets exclude deleted rows. RFC 9051
     // `* <seq> EXPUNGE` sequence numbers are 1-based over ALL messages in the
     // selected folder (including unexpunged \Deleted rows, matching SELECT/FETCH).
     // A NULL imap_uid no longer fails the entire mailbox (#227); it decodes as 0.
@@ -332,7 +331,7 @@ async fn transfer_in_tx(
 }
 
 impl Session {
-    /// COPY and MOVE share Go's argument handling; `mov` selects MOVE.
+    /// MOVE removes the source membership in the transfer transaction.
     pub(crate) async fn transfer(&mut self, tag: &str, args: &str, is_uid: bool, mov: bool) {
         if !self.selected_mailbox() {
             self.reply(tag, "NO No mailbox selected");
@@ -397,10 +396,9 @@ impl Session {
             }
         };
         if moved.count > 0 {
-            // Go sends this through reply(line, ""): trailing space.
             self.out.extend_from_slice(
                 format!(
-                    "* OK [COPYUID {} {} {}] {verb} completed \r\n",
+                    "* OK [COPYUID {} {} {}] {verb} completed\r\n",
                     moved.validity,
                     uid_set(&moved.sources),
                     uid_set(&moved.destinations)

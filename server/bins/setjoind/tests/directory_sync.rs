@@ -1,19 +1,11 @@
-//! F02 slice 1 (AD administration) frozen-Go oracle, replayed without a Go upstream.
+//! AD and LDAP read, resolution, field ownership and rollback contracts.
 use crate::common;
 use crate::dirsync_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            dirsync_oracle::run($action, $kind, None).await
-        }
-    };
-}
-macro_rules! mutant {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            dirsync_oracle::run($action, $kind, Some($fault)).await
+            dirsync_oracle::run($action, $kind).await
         }
     };
 }
@@ -62,69 +54,6 @@ case!(principal_invalid_input, "principal", "invalid");
 case!(principal_repeat, "principal", "repeat");
 case!(principal_blank, "principal", "blank");
 case!(principal_missing_user, "principal", "missing-user");
-
-case!(
-    ldap_config_status_mutant,
-    "ldap-config",
-    "success-status-mutant"
-);
-case!(
-    ldap_sync_log_status_mutant,
-    "ldap-sync-log",
-    "success-status-mutant"
-);
-case!(config_status_mutant, "config", "success-status-mutant");
-case!(sync_log_status_mutant, "sync-log", "success-status-mutant");
-case!(
-    conflicts_status_mutant,
-    "conflicts",
-    "success-status-mutant"
-);
-case!(resolve_status_mutant, "resolve", "success-status-mutant");
-case!(
-    resolve_all_status_mutant,
-    "resolve-all",
-    "success-status-mutant"
-);
-case!(
-    policy_get_status_mutant,
-    "policy-get",
-    "success-status-mutant"
-);
-case!(
-    policy_set_status_mutant,
-    "policy-set",
-    "success-status-mutant"
-);
-case!(
-    principal_status_mutant,
-    "principal",
-    "success-status-mutant"
-);
-mutant!(
-    principal_no_audit_mutant,
-    "principal",
-    "success",
-    "no-audit"
-);
-mutant!(
-    principal_no_notify_mutant,
-    "principal",
-    "success",
-    "no-notify"
-);
-mutant!(
-    resolve_double_bump_mutant,
-    "resolve",
-    "success",
-    "double-bump"
-);
-mutant!(
-    resolve_all_no_tenant_filter_mutant,
-    "resolve-all",
-    "foreign",
-    "no-tenant-filter"
-);
 
 /// Wave 3C (#157, #159): dedicated regression checks for SetFieldPolicy 500 on DB write
 /// error, `set_by`/`resolved_by` + audit attribution, escaped AD config `LIKE`, conflict

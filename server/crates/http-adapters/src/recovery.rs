@@ -22,7 +22,7 @@ use setjoin_pg::{
     AppPool, CommandOutcome, Row, SqlContract, StatementFailure, ToSql, Type, WorkerPool,
 };
 
-pub(crate) use setjoin_http_wire::go_json;
+pub(crate) use setjoin_http_wire::json_line;
 
 use crate::{
     routes::{BoxFuture, Intercept, RequestContext},

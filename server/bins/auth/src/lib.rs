@@ -27,7 +27,6 @@ pub use config::Config;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::Body as _;
 use hyper::{Method, Request, Response};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_identity::login;
 use std::sync::Arc;
@@ -173,14 +172,9 @@ pub fn load_reloading_tls_config(
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
     load_reloading_tls_config_with_pqc(cert_path, key_path, setjoin_tls::pqc_enabled())
 }
-/// Request-body cap shared by every JSON route (the mutant restores Go's none for
-/// the owner-approved #491 fix test).
+/// Shared request limit for all JSON routes (#491).
 fn body_cap() -> usize {
-    if setjoin_contracts::mutants::on("unbounded-request-bodies") {
-        usize::MAX
-    } else {
-        1 << 20
-    }
+    1 << 20
 }
 /// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
 /// optional SM2 profile keys for [`setjoin_authz::policy_runtime::PolicyRuntime`].
@@ -797,7 +791,7 @@ impl AuthServer {
         )
     }
     fn json(status: u16, v: Value) -> Response<Body> {
-        let text = setjoin_http_wire::go_json(&v);
+        let text = setjoin_http_wire::json_line(&v);
         finish_response(
             Response::builder()
                 .status(status)
@@ -948,7 +942,7 @@ impl AuthServer {
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/login"
         {
-            return boxed(|| self.rp_login(req)).await;
+            return self.rp_login(req);
         }
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/callback"
@@ -1500,13 +1494,12 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let input = match ingress::fields(&raw, &["refresh_token"]) {
+        let token = match ingress::refresh_token(&raw) {
             Ok(v) => v,
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let token = input.get("refresh_token").map_or("", String::as_str);
         let Some(session) = setjoin_identity::session::Session::verify(
-            token,
+            &token,
             self.keys.as_deref(),
             self.legacy.as_ref(),
             &self.config.issuer,
@@ -2017,9 +2010,7 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let decode = ingress::go_decode_bytes(&raw);
-        let mut stream = serde_json::Deserializer::from_slice(&decode);
-        let input = match ingress::Login::deserialize(&mut stream) {
+        let input = match ingress::login(&raw) {
             Ok(v) => v,
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
@@ -2847,12 +2838,20 @@ mod unit_tests {
         )
         .unwrap();
         let secret = b"unit-test-secret-at-least-32-bytes!";
-        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard).unwrap();
+        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard)
+            .unwrap();
         let ks = setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap();
-        let aks = AuthKeySource { keys: Arc::new(ks), profile: None };
+        let aks = AuthKeySource {
+            keys: Arc::new(ks),
+            profile: None,
+        };
         assert!(setjoin_authz::token::KeySource::profile_keys(&aks).is_none());
-        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test").await.is_some());
-        assert!(setjoin_authz::token::KeySource::key(&aks, "missing").await.is_none());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test")
+            .await
+            .is_some());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "missing")
+            .await
+            .is_none());
     }
 }
 

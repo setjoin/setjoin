@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `feature.federation` as the components read it (Go: `flags.IsEnabled`).
+/// Read the current `feature.federation` setting.
 /// Production supplies the platform feature snapshot; the default is OFF.
 pub trait Flags: Send + Sync {
     fn federation_enabled(&self) -> bool;

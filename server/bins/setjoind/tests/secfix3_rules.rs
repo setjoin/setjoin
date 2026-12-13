@@ -1,5 +1,4 @@
-//! Owner-approved security fixes of 2026-11-05 (#484). Mutants: feature
-//! `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT` (see scripts/dev/test-secfix3-mutants.py).
+//! Personal rule caps and grant resolution (#484).
 use crate::common;
 use common::BoxError;
 use setjoin_conformance::{fixture, harness::Db};
@@ -93,21 +92,6 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
     let a = fixture::account(&owner, "secfix3-cap").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
-    // The cap belongs to the database. Apply this mutant only to the private test
-    // database and restore the exact reducer definition before fixture cleanup.
-    let original = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
-        let sql: String = owner.query_one(
-            "SELECT pg_get_functiondef('public.rule_personal_create(bigint,bigint,text,boolean,integer,text,jsonb,jsonb,boolean)'::regprocedure)",
-            &[],
-        ).await?.get(0);
-        ensure_eq(sql.matches(">= 100 THEN").count(), 1, "cap mutant anchor")?;
-        owner
-            .batch_execute(&sql.replace(">= 100 THEN", ">= 2147483647 THEN"))
-            .await?;
-        Some(sql)
-    } else {
-        None
-    };
     let cap = setjoin_rules::PERSONAL_RULE_CAP;
     let mut all_ops = Vec::new();
     let result = async {
@@ -180,9 +164,6 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
         Ok::<_, BoxError>(())
     }
     .await;
-    if let Some(original) = original {
-        owner.batch_execute(&original).await?;
-    }
     owner
         .execute(
             "DELETE FROM notify_intents WHERE channel='sync' AND payload=$1",
@@ -479,7 +460,7 @@ async fn failed_authority_lookup_drops_signed_grants() -> Result<(), BoxError> {
             kept.allows(&setjoin_rules::authority::PIPELINE),
             "control: a non-admin keeps its claim grants"
         );
-        let failed = setjoin_rules::authority::lookup_failed(ctx);
+        let failed = setjoin_rules::authority::lookup_failed();
         assert!(
             !failed.allows(&setjoin_rules::authority::PIPELINE),
             "failed lookup kept signed grants"

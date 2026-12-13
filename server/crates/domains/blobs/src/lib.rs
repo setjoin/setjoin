@@ -36,45 +36,7 @@ fn envelope(user: &UserPrincipal, operation: [u8; 16], payload: &str) -> Command
     }
 }
 
-/// Go's UUID parser accepts canonical, compact, braced and URN spellings.
-/// Zero UUIDs are rejected by the recovery HTTP boundary.
-pub fn recovery_uuid(value: &str) -> Option<String> {
-    if !value.is_ascii() {
-        return None;
-    }
-    let value = if value.len() == 45 && value[..9].eq_ignore_ascii_case("urn:uuid:") {
-        &value[9..]
-    } else if value.len() == 38 && value.starts_with('{') && value.ends_with('}') {
-        &value[1..37]
-    } else {
-        value
-    };
-    let compact = if value.len() == 36 {
-        if [8, 13, 18, 23]
-            .iter()
-            .any(|&at| value.as_bytes()[at] != b'-')
-        {
-            return None;
-        }
-        value.replace('-', "")
-    } else if value.len() == 32 {
-        value.to_owned()
-    } else {
-        return None;
-    };
-    if !compact.bytes().all(|b| b.is_ascii_hexdigit()) || compact.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let compact = compact.to_ascii_lowercase();
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &compact[..8],
-        &compact[8..12],
-        &compact[12..16],
-        &compact[16..20],
-        &compact[20..]
-    ))
-}
+pub use setjoin_contracts::ids::parse_nonzero_uuid as recovery_uuid;
 
 /// Call Go's existing atomic abort reducer. The authenticated actor is the
 /// reducer's ownership predicate; the URL supplies only the target identifier.

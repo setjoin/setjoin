@@ -1,17 +1,11 @@
-//! LOGIN and AUTHENTICATE PLAIN: a port of `handleLogin`/`handleAuthenticate`
-//! including their ordering, replies and audit effects. Credential checks are
-//! the shared `setjoin_authz::basic` module (#355-0); a TOTP user's account
-//! password is refused (owner-approved divergence, oracle/divergences.json).
+//! LOGIN and AUTHENTICATE PLAIN use shared account and app-password
+//! verification. Invalid encodings are refused before credential lookup.
 use crate::{
     conn::LineError,
     hooks::{ConnectionMeta, ThreatAction, ThreatPolicy, WebhookPolicy},
     session::{split_args, Session},
 };
-use base64::{
-    alphabet,
-    engine::{general_purpose::GeneralPurposeConfig, GeneralPurpose},
-    Engine,
-};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use setjoin_authz::{
     basic::{Policy, Verdict},
     policy_gate::{self, GateDenial, ProtocolSurface},
@@ -20,12 +14,6 @@ use setjoin_authz::{
 use setjoin_contracts::ids::ActorId;
 use setjoin_pg::Type;
 use std::time::SystemTime;
-
-/// Go's `base64.StdEncoding`: padded, but non-zero trailing bits are accepted.
-const STD: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-);
 
 /// IMAP's unified credential policy (#355-0, #542): app-then-account order,
 /// guest app passwords refused (`GuestAppPasswords::Refuse`), and TOTP users'
@@ -54,9 +42,22 @@ pub(crate) async fn login(s: &mut Session, tag: &str, args: &str) {
         s.reply(tag, "BAD Missing arguments");
         return;
     }
-    let email = parts[0].trim_matches('"').to_string();
-    let password = parts[1].trim_matches('"').to_string();
-    credentials(s, tag, &email, &password, Style::Login).await;
+    // Exactly two atoms or quoted strings. This listener does not advertise
+    // non-synchronizing literals, and does not consume literal LOGIN bodies.
+    let argument = |part: &str| {
+        if part.starts_with('"') {
+            part.len() >= 2 && part.ends_with('"')
+        } else {
+            !part.contains(['{', '"'])
+        }
+    };
+    if parts.len() != 2 || !parts.iter().all(|part| argument(part)) {
+        s.reply(tag, "BAD Invalid arguments");
+        return;
+    }
+    let email = parts[0].trim_matches('"');
+    let password = parts[1].trim_matches('"');
+    credentials(s, tag, email, password, Style::Login).await;
 }
 
 /// Returns `false` when the connection must close (e.g. EOF or oversized
@@ -90,17 +91,23 @@ pub(crate) async fn authenticate(s: &mut Session, tag: &str, args: &str) -> bool
         }
         Err(LineError::Closed) => return false,
     };
-    if line == "*" {
+    if line == b"*\r\n" {
         s.reply(tag, "BAD Authentication cancelled");
         return true;
     }
-    let Ok(decoded) = STD.decode(line.as_bytes()) else {
+    let Some(decoded) = line
+        .strip_suffix(b"\r\n")
+        .and_then(|bytes| STANDARD.decode(bytes).ok())
+    else {
         s.reply(tag, "BAD Invalid base64");
         return true;
     };
-    let decoded = String::from_utf8_lossy(&decoded).into_owned();
-    let parts: Vec<&str> = decoded.splitn(3, '\0').collect();
-    if parts.len() < 3 {
+    let Ok(decoded) = std::str::from_utf8(&decoded) else {
+        s.reply(tag, "BAD Invalid PLAIN credentials");
+        return true;
+    };
+    let parts: Vec<&str> = decoded.split('\0').collect();
+    if parts.len() != 3 {
         s.reply(tag, "BAD Invalid PLAIN credentials");
         return true;
     }
@@ -261,7 +268,7 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
     }
 }
 
-/// Identity install plus the post-credential checks, in Go's order. The app
+/// Identity installation and post-credential checks. The app
 /// password branch dispatches its webhook after the threat evaluation; the
 /// password branch already dispatched it.
 #[allow(clippy::too_many_arguments)]

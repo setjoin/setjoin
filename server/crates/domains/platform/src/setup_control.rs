@@ -3,15 +3,16 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Method, Request, Response, StatusCode};
-use serde_json::{json, Map, Value};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use setjoin_backup::{restore, store::Store};
+use setjoin_http_wire::input::{parse_json, Object};
 pub use setjoin_http_wire::response::BoxFuture;
 use std::time::Duration;
 
 pub const NAME: &str = "setup-control";
 pub const DEFAULT_SOCKET: &str = "/run/setjoin/control.sock";
 
-/// Go's `DecodeJSON` cap.
 const BODY_LIMIT: usize = 1 << 20;
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -57,7 +58,6 @@ fn text(status: StatusCode, body: &'static str, allow: Option<&'static str>) -> 
     )
 }
 
-/// Go's `httputil.WriteProblemStatus`.
 fn problem(status: u16, detail: &str) -> Resp {
     finish_resp(
         Response::builder()
@@ -70,9 +70,8 @@ fn problem(status: u16, detail: &str) -> Resp {
     )
 }
 
-/// Go's `httputil.WriteJSON` (encoder newline, HTML escaping).
 fn json_response(status: u16, value: &Value) -> Resp {
-    let body = setjoin_http_wire::go_json(value);
+    let body = setjoin_http_wire::json_line(value);
     finish_resp(
         Response::builder()
             .status(status)
@@ -82,6 +81,10 @@ fn json_response(status: u16, value: &Value) -> Resp {
     )
 }
 
+// Omitted optional fields keep their defaults. Missing required strings
+// still use the configuration validation error below.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RestoreRequest {
     provider: String,
     endpoint: String,
@@ -89,51 +92,9 @@ struct RestoreRequest {
     bucket: String,
     access_key: String,
     secret_key: String,
+    #[serde(rename = "type")]
     kind: String,
     hashes: Vec<String>,
-}
-
-/// Go's `json.Decoder` into `restoreRequest`: case-insensitive keys, wrong types fail, one value.
-fn decode(body: &[u8]) -> Result<RestoreRequest, ()> {
-    let mut stream = serde_json::Deserializer::from_slice(body).into_iter::<Value>();
-    let first = stream.next().ok_or(())?.map_err(|_| ())?;
-    if stream.next().is_some() {
-        return Err(());
-    }
-    let Value::Object(object) = first else {
-        return Err(());
-    };
-    let fields: Map<String, Value> = object
-        .into_iter()
-        .map(|(k, v)| (k.to_lowercase(), v))
-        .collect();
-    let string = |name: &str| match fields.get(name) {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(_) => Err(()),
-    };
-    let hashes = match fields.get("hashes") {
-        None | Some(Value::Null) => vec![],
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| match v {
-                Value::String(s) => Ok(s.clone()),
-                Value::Null => Ok(String::new()),
-                _ => Err(()),
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(()),
-    };
-    Ok(RestoreRequest {
-        provider: string("provider")?,
-        endpoint: string("endpoint")?,
-        region: string("region")?,
-        bucket: string("bucket")?,
-        access_key: string("access_key")?,
-        secret_key: string("secret_key")?,
-        kind: string("type")?,
-        hashes,
-    })
 }
 
 impl RestoreRequest {
@@ -192,7 +153,7 @@ impl<'a> SetupControlRunner<'a> {
             Ok(collected) => collected.to_bytes(),
             Err(_) => return problem(400, "invalid JSON body"),
         };
-        let Ok(request) = decode(&body) else {
+        let Ok(Object(request)) = parse_json::<Object<RestoreRequest>>(&body) else {
             return problem(400, "invalid JSON body");
         };
         if !request.valid() {

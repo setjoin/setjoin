@@ -24,8 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F04";
 
-/// Go's `admin.ConsoleScopes[ConsoleMail]`, in registration order
-/// (`requireMailPerm`, any-of).
+/// Any one of these permissions admits the Mail console.
 pub const MAIL_CONSOLE: [&str; 5] = [
     "domains.read",
     "queue.read",
@@ -72,7 +71,7 @@ pub(crate) fn command(name: &'static str) -> ReceiptCommand {
     }
 }
 
-/// Go writes the same durable console-denial audit row, best effort.
+/// Write a best-effort audit for denied console access.
 pub async fn console_denied(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -111,12 +110,7 @@ fn quote(text: &str) -> String {
 }
 
 pub fn finish(text: String) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-        + "\n"
+    text + "\n"
 }
 
 fn case_json(r: &Row) -> Result<String, StatementFailure> {
@@ -160,7 +154,10 @@ pub async fn list_cases(
     let rows = factory
         .run_admin_read_contract(admin, &sql::CASES_LIST, &[])
         .await?;
-    let entries = rows.iter().map(case_json).collect::<Result<Vec<_>, _>>()?;
+    let entries = rows
+        .iter()
+        .map(case_json)
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
     Ok(finish(format!("[{}]", entries.join(","))))
 }
 
@@ -168,26 +165,26 @@ pub async fn get_case(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
-) -> Result<String, StatementFailure> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::CASE_GET, &[&id])
         .await?;
-    let case = case_json(rows.first().ok_or_else(invalid)?)?;
-    let mut tx = factory.begin_admin_read(admin).await?;
-    let rows = tx
-        .query_iterated_contract(&sql::CASE_SEARCHES, &[&id])
-        .await
-        .unwrap_or_default();
-    let _ = tx.finish().await;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let case = case_json(row)?;
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::CASE_SEARCHES, &[&id])
+        .await?;
     let searches = rows
         .iter()
-        .filter_map(|r| {
-            let id: i64 = r.try_get(0).ok()?;
-            let name: String = r.try_get(1).ok()?;
-            let status: String = r.try_get(2).ok()?;
-            let count: Option<i32> = r.try_get(3).ok()?;
-            let created: String = r.try_get(4).ok()?;
-            Some(format!(
+        .map(|r| {
+            let id: i64 = r.try_get(0).map_err(|_| invalid())?;
+            let name: String = r.try_get(1).map_err(|_| invalid())?;
+            let status: String = r.try_get(2).map_err(|_| invalid())?;
+            let count: Option<i32> = r.try_get(3).map_err(|_| invalid())?;
+            let created: String = r.try_get(4).map_err(|_| invalid())?;
+            Ok(format!(
                 "{{\"id\":{id},\"name\":{},\"status\":{}{count},\"createdAt\":{}}}",
                 quote(&name),
                 quote(&status),
@@ -197,11 +194,11 @@ pub async fn get_case(
                     .unwrap_or_default()
             ))
         })
-        .collect::<Vec<_>>();
-    Ok(finish(format!(
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
+    Ok(Some(finish(format!(
         "{{\"case\":{case},\"searches\":[{}]}}",
         searches.join(",")
-    )))
+    ))))
 }
 
 pub async fn create_case(
@@ -362,11 +359,13 @@ pub async fn get_search(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
-) -> Result<String, StatementFailure> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::SEARCH_GET, &[&id])
         .await?;
-    let r = rows.first().ok_or_else(invalid)?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
     let id: i64 = r.try_get(0).map_err(|_| invalid())?;
     let name: String = r.try_get(1).map_err(|_| invalid())?;
     let keywords: String = r
@@ -402,7 +401,7 @@ pub async fn get_search(
     let count: Option<i32> = r.try_get(9).map_err(|_| invalid())?;
     let case: Option<i64> = r.try_get(10).map_err(|_| invalid())?;
     let created: String = r.try_get(11).map_err(|_| invalid())?;
-    let provenance: Option<String> = r.try_get(12).ok().flatten();
+    let provenance: Option<String> = r.try_get(12).map_err(|_| invalid())?;
     let mut search = format!(
         "{{\"id\":{id},\"name\":{},\"keywords\":{}",
         quote(&name),
@@ -418,24 +417,19 @@ pub async fn get_search(
             search += &format!(",\"{key}\":{}", quote(&value));
         }
     }
-    let query: serde_json::Value = serde_json::from_str(&query).map_err(|_| invalid())?;
-    let ids = query["mailboxIds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_f64())
-        .map(|f| {
-            if f >= i64::MAX as f64 || f < i64::MIN as f64 {
-                i64::MIN
-            } else {
-                f as i64
-            }
-        })
-        .collect::<Vec<_>>();
+    // Read the optional list directly as integers. A malformed stored ID
+    // invalidates the search projection before any result rows are emitted.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StoredQuery {
+        mailbox_ids: Option<Vec<i64>>,
+    }
+    let stored: StoredQuery = serde_json::from_str(&query).map_err(|_| invalid())?;
+    let ids = stored.mailbox_ids.unwrap_or_default();
     if !ids.is_empty() {
         search += &format!(
             ",\"mailboxIds\":{}",
-            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string(&ids).map_err(|_| invalid())?
         );
     }
     if let Some(case) = case {
@@ -451,12 +445,9 @@ pub async fn get_search(
     search += &format!(",\"createdAt\":{}}}", quote(&created));
     let mut results = Vec::new();
     if status == "complete" && count.is_some_and(|n| n > 0) && case.is_some() {
-        let mut tx = factory.begin_admin_read(admin).await?;
-        let rows = tx
-            .query_iterated_contract(&sql::SEARCH_RESULTS, &[&id])
-            .await
-            .unwrap_or_default();
-        let _ = tx.finish().await;
+        let rows = factory
+            .run_admin_read_contract(admin, &sql::SEARCH_RESULTS, &[&id])
+            .await?;
         for r in rows {
             let fields = (
                 r.try_get::<_, i64>(0),
@@ -473,6 +464,8 @@ pub async fn get_search(
                     quote(&received),
                     quote(&subject)
                 ));
+            } else {
+                return Err(invalid());
             }
         }
     }
@@ -481,7 +474,7 @@ pub async fn get_search(
     } else {
         format!("[{}]", results.join(","))
     };
-    Ok(finish(format!(
+    Ok(Some(finish(format!(
         "{{\"results\":{results},\"search\":{search}}}"
-    )))
+    ))))
 }

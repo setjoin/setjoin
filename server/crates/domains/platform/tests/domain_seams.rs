@@ -60,16 +60,28 @@ async fn health_alerts_tracker_emits_only_on_ok_to_error_transitions() {
 }
 
 #[test]
-fn telemetry_decode_and_rate_limiter_follow_go_contract() {
-    let raw = br#"{"device_id":42,"app_version":"1.2.3","os_version":"macOS","crash_count":1,"uptime_hours":5,"feature_usage":{"a":1},"FEATURE_USAGE":{"b":2}}"#;
+fn telemetry_requires_canonical_fields_and_enforces_per_device_quota() {
+    let raw = br#"{"device_id":42,"app_version":"1.2.3","os_version":"macOS","crash_count":1,"uptime_hours":5,"feature_usage":{"a":1,"b":2}}"#;
     let (device_id, report) = decode_report(raw).expect("valid telemetry");
     assert_eq!(device_id, 42);
     assert_eq!(report.app_version, "1.2.3");
+    assert_eq!(report.os_version, "macOS");
+    assert_eq!((report.crash_count, report.uptime_hours), (1, 5));
     assert_eq!(report.feature_usage.get("a"), Some(&1));
     assert_eq!(report.feature_usage.get("b"), Some(&2));
-    let cleared = br#"{"device_id":42,"feature_usage":{"a":1},"FEATURE_USAGE":null}"#;
-    let (_, cleared_report) = decode_report(cleared).expect("null clears map");
-    assert!(cleared_report.feature_usage.is_empty());
+    let (_, empty) = decode_report(br#"{"device_id":42}"#).expect("optional measurements");
+    assert!(empty.feature_usage.is_empty());
+    for invalid in [
+        br#"{"device_id":42,"feature_usage":{"a":1},"FEATURE_USAGE":{"b":2}}"#.as_slice(),
+        br#"{"device_id":42,"feature_usage":{"a":1},"FEATURE_USAGE":null}"#,
+        br#"{"device_id":42,"feature_usage":{"a":1,"a":2}}"#,
+        br#"{"device_id":42,"feature_usage":{"a":null}}"#,
+        br#"{"device_id":42,"app_version":4}"#,
+        br#"{"device_id":42} true"#,
+        b"{\"device_id\":42,\"app_version\":\"\xff\"}",
+    ] {
+        assert!(decode_report(invalid).is_err());
+    }
 
     let limiter = TelemetryRateLimiter::new(2, Duration::from_secs(60));
     assert!(limiter.admitted(42));
@@ -290,7 +302,7 @@ async fn setup_control_rejects_bad_token_and_populated_system() {
 }
 
 #[test]
-fn webhook_cloud_event_and_circuit_breaker_follow_go_contract() {
+fn webhook_preserves_json_text_and_limits_failure_bursts() {
     let ev = CloudEvent::with_raw_data(
         "evt_1",
         "mailserver/gateway",
@@ -299,8 +311,20 @@ fn webhook_cloud_event_and_circuit_breaker_follow_go_contract() {
         Some(r#"{"msg":"<a>"}"#),
     );
     let marshaled = ev.marshal();
-    assert!(marshaled.contains(r#""id":"evt_1""#));
-    assert!(marshaled.contains(r#"\u003ca\u003e"#));
+    assert_eq!(
+        marshaled,
+        r#"{"specversion":"1.0","id":"evt_1","source":"mailserver/gateway","type":"user.created","time":"2026-01-01T00:00:00Z","datacontenttype":"application/json","data":{"msg":"<a>"}}"#
+    );
+    let precise = CloudEvent::with_raw_data(
+        "evt_1",
+        "s",
+        "k",
+        "2026-01-01T00:00:00Z",
+        Some(r#"{"n": 9007199254740993}"#),
+    );
+    assert!(precise
+        .marshal()
+        .contains(r#""data":{"n":9007199254740993}"#));
 
     let breaker = CircuitBreaker::default();
     assert!(breaker.allow(1));

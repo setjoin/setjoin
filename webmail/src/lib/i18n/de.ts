@@ -1515,6 +1515,9 @@ const de: Record<string, string> = {
   "admin.users.form.is_admin": "Administrator",
   "admin.users.account_enabled": "Konto für {email} aktiviert",
   "admin.users.local_admin": "Lokale Administratorrechte für {email}",
+  "admin.users.no_department": "Keine Abteilung",
+  "admin.users.department_permission_changed": "Sie dürfen die Abteilung nicht mehr ändern.",
+  "admin.users.department_save_failed": "Anzeigename gespeichert. Die Änderung der Abteilung konnte nicht bestätigt werden. {message}",
   "admin.users.form.admin_role": "Admin-Rolle",
   "admin.users.role.super_admin": "Super-Admin",
   "admin.users.role.user_admin": "Benutzer-Admin",
@@ -1526,6 +1529,7 @@ const de: Record<string, string> = {
   "admin.mailboxes.title": "Postfachverwaltung",
   "admin.mailboxes.subtitle": "Benutzerpostfächer verwalten",
   "admin.mailboxes.create": "Postfach erstellen",
+  "admin.mailboxes.new": "Neues Postfach",
   "admin.mailboxes.edit": "Postfach bearbeiten",
   "admin.mailboxes.delete": "Postfach löschen",
   "admin.mailboxes.search_placeholder": "Postfächer suchen...",
@@ -1534,9 +1538,17 @@ const de: Record<string, string> = {
     "Möchten Sie dieses Postfach wirklich löschen?",
   "admin.mailboxes.form.name": "Name",
   "admin.mailboxes.form.email": "E-Mail-Adresse",
+  "admin.mailboxes.form.user": "Benutzer",
+  "admin.mailboxes.form.quota_bytes": "Kontingent (Bytes)",
+  "admin.mailboxes.form.deleted_days": "Gelöschte Elemente entfernen nach (Tagen)",
+  "admin.mailboxes.form.spam_days": "Spam entfernen nach (Tagen)",
+  "admin.mailboxes.form.inherit": "Globalen Standard verwenden",
+  "admin.mailboxes.form.hold": "Beweissicherung",
+  "admin.mailboxes.form.invalid_number": "Geben Sie eine ganze Zahl zwischen 0 und {max} ein.",
   "admin.mailboxes.form.password": "Passwort",
   "admin.mailboxes.form.quota": "Kontingent (MB)",
   "admin.mailboxes.form.domain": "Domäne",
+  "admin.mailboxes.retention_unavailable": "Die Aufbewahrungseinstellungen des Postfachs sind nicht verfügbar. Laden Sie die Seite vor dem Bearbeiten neu.",
   "admin.mailboxes.delegate_access": "Stellvertretungszugriff",
 
   // admin.domains
@@ -2756,6 +2768,8 @@ const de: Record<string, string> = {
   "admin.roles.member_added": "Mitglied hinzugefügt.",
   "admin.roles.member_removed": "Mitglied entfernt.",
   "admin.roles.no_members": "Keine Mitglieder zugewiesen.",
+  "admin.roles.granted_sso": "Über SSO zugewiesen",
+  "admin.roles.granted_by": "Zugewiesen durch Administrator #{id}",
   "admin.roles.scope_inherit": "Von Rolle übernehmen",
   "admin.roles.expiring_soon": "Läuft bald ab",
   "admin.roles.never": "Nie",
@@ -3626,11 +3640,13 @@ const de: Record<string, string> = {
   "admin.conditional_access.auth_strength.echo_one": "Erforderlich: {factor}",
   "admin.conditional_access.auth_strength.echo_and": "Erforderlich: {factors}",
   "admin.conditional_access.auth_strength.empty_matrix":
-    "Eine Stärke benötigt mindestens eine Faktorkombination.",
+    "Wählen Sie für jede Kombination mindestens einen Faktor aus.",
   "admin.conditional_access.auth_strength.delete_title":
     'Stärke „{name}" löschen?',
   "admin.conditional_access.auth_strength.delete_body":
-    "Richtlinien, die darauf verweisen, werden bei der nächsten Auswertung auf Sperren zurückfallen.",
+    "Wird diese Stärke gelöscht, blockieren Richtlinien, die sie erfordern, die Anmeldung.",
+  "admin.conditional_access.auth_strength.delete_retained":
+    "{name} ist weiterhin aufgelistet. Der Server hat die Stärke beibehalten.",
   "admin.conditional_access.auth_strength.delete_token": "DELETE",
   "admin.conditional_access.auth_strength.saved_toast": "{name} gespeichert.",
   "admin.conditional_access.auth_strength.deleted_toast": "{name} gelöscht.",
@@ -3639,6 +3655,9 @@ const de: Record<string, string> = {
   "admin.conditional_access.auth_strength.form_new": "Neue Stärke",
   "admin.conditional_access.auth_strength.form_edit": "Stärke bearbeiten",
   "admin.conditional_access.auth_strength.name_label": "Name der Stärke",
+  "admin.conditional_access.auth_strength.slug_label": "Kennung der Stärke",
+  "admin.conditional_access.auth_strength.slug_hint":
+    "Richtlinien verwenden diese eindeutige Kennung auch nach dem Umbenennen der Stärke.",
   "admin.conditional_access.auth_strength.min_acr_label":
     "Minimales ACR-Niveau",
   "admin.conditional_access.auth_strength.add_branch":

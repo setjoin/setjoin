@@ -3,13 +3,12 @@
 //! role activation policy (`/admin/roles/{id}/activation-policy`, gated by live
 //! `roles.manage`). Activation calls Go's own reducers; the policy write is one
 //! statement. See the crate DOX for the contract.
+use crate::problems::{problem, reducer};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::sod as db;
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection};
-use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminSodRoute<K: KeySource + 'static> {
@@ -59,81 +58,28 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
-/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null keeps
-/// the zero value, unknown keys ignored.
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ActivateBody {
+    #[serde(rename = "durationMinutes")]
+    duration_minutes: i64,
+    justification: Option<String>,
 }
-body!(ActivateBody {
-    duration_minutes: i64 = "durationminutes",
-    justification: Option<String> = "justification"
-});
-body!(PolicyBody {
-    max_duration_minutes: i64 = "maxdurationminutes",
-    require_justification: bool = "requirejustification"
-});
 
-/// Go's `http.MaxBytesReader(w, r.Body, 4096)` plus `Decode`: only the first JSON
-/// value is read, and it fails when it does not end within the first 4096 bytes.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PolicyBody {
+    #[serde(rename = "maxDurationMinutes")]
+    max_duration_minutes: i64,
+    #[serde(rename = "requireJustification")]
+    require_justification: bool,
+}
+
 async fn json_body<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
-    use http_body_util::BodyExt;
-    const CAP: usize = 4096;
-    let mut bytes = Vec::new();
-    while bytes.len() < CAP {
-        let Some(frame) = r.body_mut().frame().await else {
-            break;
-        };
-        if let Ok(data) = frame.map_err(|_| ())?.into_data() {
-            bytes.extend_from_slice(&data[..data.len().min(CAP - bytes.len())]);
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    match serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<T>()
-        .next()
-    {
-        Some(Ok(value)) => Ok(value),
-        _ => Err(()),
-    }
+    setjoin_http_wire::input::read_json_object(r, 4096).await
 }
 
 impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
@@ -160,7 +106,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -169,13 +115,13 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let path = r.uri().path().to_owned();
             let go_path = segment_path(&path);
@@ -198,7 +144,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 };
                 if !admin_principal.allows_any(required) {
                     let _ = setjoin_admin_identity::console_denied(
@@ -209,7 +155,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 }
                 if admin_principal.refused_for_scope(required) {
                     let detail = format!(
@@ -225,7 +171,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 }
                 let Ok(proof) = admin_principal.require_any_permission(required) else {
                     let _ = setjoin_admin_identity::console_denied(
@@ -236,7 +182,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 };
                 admin_proof = Some(proof);
             }
@@ -245,7 +191,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let database = || full(500, "database error");
             let unknown = |operation| {
-                let mut response = bare(503, "operation outcome unknown", &c, &id);
+                let mut response = c.problem(503, "operation outcome unknown", &id);
                 response.headers_mut().insert(
                     "x-operation-id",
                     setjoin_pg::operation_hex(operation)
@@ -335,7 +281,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                 }
                 Action::Policy => {
                     let Some(proof) = admin_proof.as_ref() else {
-                        return bare(403, "Forbidden", &c, &id);
+                        return c.problem(403, "Forbidden", &id);
                     };
                     // Owner-approved security fix 2026-11-05 (#393): role ownership.
                     if !db::role_in_scope(&factory, proof, role).await {
@@ -348,7 +294,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                 }
                 Action::PutPolicy => {
                     let Some(proof) = admin_proof.as_ref() else {
-                        return bare(403, "Forbidden", &c, &id);
+                        return c.problem(403, "Forbidden", &id);
                     };
                     if !db::role_in_scope(&factory, proof, role).await {
                         return full(404, "role not found");
@@ -384,96 +330,5 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
 }
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
-}
-
-fn render(
-    status: u16,
-    body: String,
-    language: bool,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = code;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    if language {
-        r.headers_mut().insert(
-            "content-language",
-            hyper::header::HeaderValue::from_static("en"),
-        );
-    }
-    r
-}
-fn title(status: u16) -> &'static str {
-    crate::problem::title(status)
-}
-fn quote(text: &str) -> String {
-    serde_json::to_string(text).expect("string")
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-            quote(title(status)),
-            quote(detail)
-        ),
-        false,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with a bare status and detail.
-fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}}}",
-            quote(title(status)),
-            quote(detail),
-            quote(path)
-        ),
-        true,
-        c,
-        id,
-    )
-}
-/// Go's `reducererr.WriteClassified` for a known reducer code.
-fn reducer(
-    status: u16,
-    code: &str,
-    detail: &str,
-    remediation: &str,
-    path: &str,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"https://setjoin.com/problems/reducer/{}\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{},\"remediation\":{},\"code\":{},\"retryable\":false}}",
-            code.to_ascii_lowercase(),
-            quote(title(status)),
-            quote(detail),
-            quote(path),
-            quote(remediation),
-            quote(code)
-        ),
-        true,
-        c,
-        id,
-    )
+    setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }

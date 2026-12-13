@@ -1,14 +1,12 @@
-//! F21 `gateway * /auth/admin/` (#365) native deny-by-default oracle tests.
+//! F21 public HTTP responses, request routing and console audits.
 use crate::platform_oracle;
 
 async fn check(label: &str) {
-    platform_oracle::auth_admin::run(label, false)
-        .await
-        .unwrap();
+    platform_oracle::auth_admin::run(label).await.unwrap();
 }
 
 #[tokio::test]
-async fn auth_admin_success_returns_go_404() {
+async fn auth_admin_success_returns_404() {
     check("success").await;
 }
 
@@ -18,7 +16,7 @@ async fn auth_admin_head_returns_empty_404_with_length() {
 }
 
 #[tokio::test]
-async fn auth_admin_post_returns_go_404() {
+async fn auth_admin_post_returns_404() {
     check("post").await;
 }
 
@@ -48,12 +46,12 @@ async fn auth_admin_alg_none_returns_401_challenge() {
 }
 
 #[tokio::test]
-async fn auth_admin_basic_auth_returns_401_challenge_without_go() {
+async fn auth_admin_basic_auth_returns_401_challenge() {
     check("basic-auth").await;
 }
 
 #[tokio::test]
-async fn auth_admin_guest_claim_is_rejected_without_go() {
+async fn auth_admin_guest_claim_is_rejected() {
     check("guest").await;
 }
 
@@ -63,7 +61,7 @@ async fn auth_admin_csrf_is_rejected_before_auth_and_audit() {
 }
 
 #[tokio::test]
-async fn auth_admin_rate_limit_spends_auth_budget_without_go() {
+async fn auth_admin_rate_limit_spends_auth_budget() {
     check("rate-limit").await;
 }
 
@@ -88,7 +86,7 @@ async fn auth_admin_bare_api_redirects_307_to_canonical_root() {
 }
 
 #[tokio::test]
-async fn auth_admin_api_alias_returns_go_404() {
+async fn auth_admin_api_alias_returns_404() {
     check("api-alias").await;
 }
 
@@ -120,13 +118,6 @@ async fn auth_admin_get_impersonate_unauth_returns_401_challenge() {
 #[tokio::test]
 async fn auth_admin_post_api_impersonate_routes_to_rust_auth_and_active_guest_404s() {
     platform_oracle::auth_admin::verify_routing_and_guest()
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn auth_admin_status_mutant_is_rejected() {
-    platform_oracle::auth_admin::run("success", true)
         .await
         .unwrap();
 }

@@ -2,7 +2,7 @@
 //! `CaptionsController` drives (Go `bot.Server`), with `net/http` ServeMux
 //! behaviour reproduced where a client can observe it.
 
-use crate::gojson;
+use crate::control_input::{decode, Start, Stop};
 use crate::registry::RoomRegistry;
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
-/// Bounds every decoded body (`maxControlBodyBytes` in Go's main).
+/// Maximum encoded command size in bytes.
 pub const MAX_CONTROL_BODY_BYTES: usize = 8 << 10;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -73,13 +73,16 @@ impl Server {
     where
         F: std::future::Future<Output = Option<Vec<u8>>>,
     {
+        if !setjoin_http_wire::query::valid_url_text(raw_path)
+            || query.is_some_and(|q| !setjoin_http_wire::query::valid_url_text(q))
+        {
+            return bad_request_close();
+        }
         let cleaned = clean_path(raw_path);
         if cleaned != raw_path {
             return redirect(method, &cleaned, query);
         }
-        let Some(path) = unescape_path(raw_path) else {
-            return bad_request_close();
-        };
+        let path = setjoin_http_wire::query::path_text(raw_path);
         let (allowed, handler): (&[Method], Handler) = match path.as_str() {
             "/start" => (&[Method::POST], Handler::Start),
             "/stop" => (&[Method::POST], Handler::Stop),
@@ -124,7 +127,7 @@ impl Server {
                     .rooms
                     .rooms()
                     .iter()
-                    .map(|r| gojson::encode_string(r))
+                    .map(|r| setjoin_http_wire::json_string(r))
                     .collect();
                 json(
                     StatusCode::OK,
@@ -132,10 +135,7 @@ impl Server {
                 )
             }
             Handler::Start => {
-                let fields = decode(body.await, &["room", "token"]);
-                let Some((room, token)) =
-                    fields.and_then(|mut f| Some((f.remove(0)?, f.remove(0)?)))
-                else {
+                let Some(Start { room, token }) = decode(body.await) else {
                     return json(
                         StatusCode::BAD_REQUEST,
                         "{\"error\":\"bad_request\"}\n".into(),
@@ -153,10 +153,8 @@ impl Server {
                 json(StatusCode::OK, "{}\n".into())
             }
             Handler::Stop => {
-                let room = decode(body.await, &["room"])
-                    .and_then(|mut f| f.remove(0))
-                    .filter(|r| !r.is_empty());
-                let Some(room) = room else {
+                let Some(Stop { room }) = decode::<Stop>(body.await).filter(|c| !c.room.is_empty())
+                else {
                     return json(
                         StatusCode::BAD_REQUEST,
                         "{\"error\":\"bad_request\"}\n".into(),
@@ -187,34 +185,16 @@ enum Handler {
     Ready,
 }
 
-fn decode(body: Option<Vec<u8>>, fields: &[&str]) -> Option<Vec<Option<String>>> {
-    gojson::decode_string_fields(&body?, fields).ok()
-}
-
-/// Read at most `MAX_CONTROL_BODY_BYTES` of the body within the read timeout;
-/// `None` is an unreadable body (Go's decoder then fails the same way).
-async fn read_limited(mut body: Incoming) -> Option<Vec<u8>> {
-    let read = async {
-        let mut out: Vec<u8> = Vec::new();
-        while out.len() < MAX_CONTROL_BODY_BYTES {
-            match body.frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        out.extend_from_slice(&data);
-                    }
-                }
-                Some(Err(_)) => return None,
-                None => break,
-            }
-        }
-        // Go's decoder only ever sees the first limit bytes.
-        out.truncate(MAX_CONTROL_BODY_BYTES);
-        Some(out)
-    };
-    tokio::time::timeout(READ_TIMEOUT, read)
-        .await
-        .ok()
-        .flatten()
+/// Read the entire command. A valid prefix at the limit is not a valid request.
+async fn read_limited(body: Incoming) -> Option<Vec<u8>> {
+    let mut request = Request::new(body);
+    tokio::time::timeout(
+        READ_TIMEOUT,
+        setjoin_http_wire::input::read_body(&mut request, MAX_CONTROL_BODY_BYTES),
+    )
+    .await
+    .ok()?
+    .ok()
 }
 
 fn json(status: StatusCode, body: String) -> Resp {
@@ -320,23 +300,6 @@ pub fn clean_path(p: &str) -> String {
         }
     }
     np
-}
-
-fn unescape_path(p: &str) -> Option<String> {
-    let bytes = p.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `url.URL.EscapedPath` for a decoded path (RFC 3986 path characters kept).
@@ -524,6 +487,43 @@ mod tests {
         }
         let rooms = Arc::new(RoomRegistry::new(1, Arc::new(NoopRunner)));
         Server::new(rooms, "secret-tok".into(), funasr_url)
+    }
+
+    #[tokio::test]
+    async fn start_requires_a_complete_utf8_command_before_mutating_rooms() {
+        let srv = test_server(String::new());
+        let auth = Some(b"Bearer secret-tok".as_slice());
+        let mut padded = br#"{"room":"x","token":"t"}"#.to_vec();
+        padded.resize(MAX_CONTROL_BODY_BYTES + 1, b' ');
+        for bytes in [
+            br#"{"ROOM":"a","token":"t"}"#.as_slice(),
+            br#"["a","t"]"#,
+            br#"{"room":"a","room":"b","token":"t"}"#,
+            br#"{"room":"a","token":"t","x":true}"#,
+            br#"{"room":"a","token":"t"} trailing"#,
+            b"{\"room\":\"a\xff\xfeb\",\"token\":\"t\"}",
+            br#"{"room":"a\ud800x","token":"t"}"#,
+            br#"{"room":"a\udc00","token":"t"}"#,
+            &padded,
+        ] {
+            let res = srv
+                .route(&Method::POST, "/start", None, auth, async {
+                    Some(bytes.to_vec())
+                })
+                .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(res.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(
+                res.into_body().collect().await.unwrap().to_bytes(),
+                "{\"error\":\"bad_request\"}\n"
+            );
+            assert!(srv.rooms.rooms().is_empty());
+        }
+        padded.pop();
+        let res = srv
+            .route(&Method::POST, "/start", None, auth, async { Some(padded) })
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]

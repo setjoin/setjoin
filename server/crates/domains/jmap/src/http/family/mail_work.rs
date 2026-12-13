@@ -4,11 +4,12 @@ use std::collections::BTreeSet;
 
 use jiff::civil::{Date, Time};
 use serde::Serialize;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use super::args::{decode, Kind};
 use super::seam::{ics, read, read_sql, resolve, since_state, write, write_sql, Type};
-use super::{always, go_compact, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{always, compact_json, Answer, Cx, Gate, Method, MethodError, Reply};
 
 const MAIL_CAP: &str = "urn:ietf:params:jmap:mail";
 
@@ -129,6 +130,7 @@ fn invalid(detail: &str) -> MethodError {
     MethodError::new("invalidArguments", detail)
 }
 
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -141,58 +143,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn canonical_digest<T: Serialize>(value: &T) -> Result<String, MethodError> {
     let raw = serde_json::to_string(value).map_err(|_| MethodError::server_fail())?;
-    let canonical = go_compact(&raw).ok_or_else(MethodError::server_fail)?;
-    Ok(sha256_hex(canonical.as_bytes()))
+    let canonical = compact_json(&raw).ok_or_else(MethodError::server_fail)?;
+    Ok(super::seam::request_digest_v1(&canonical))
 }
 
-fn parse_nonzero_uuid(raw: &str) -> Option<String> {
-    let inner = match raw.len() {
-        36 => raw,
-        38 if raw.starts_with('{') && raw.ends_with('}') => &raw[1..37],
-        45 if raw
-            .get(..9)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:")) =>
-        {
-            &raw[9..]
-        }
-        32 => {
-            if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let lower = raw.to_ascii_lowercase();
-            if lower.bytes().all(|b| b == b'0') {
-                return None;
-            }
-            let mut formatted = String::with_capacity(36);
-            formatted.push_str(&lower[0..8]);
-            formatted.push('-');
-            formatted.push_str(&lower[8..12]);
-            formatted.push('-');
-            formatted.push_str(&lower[12..16]);
-            formatted.push('-');
-            formatted.push_str(&lower[16..20]);
-            formatted.push('-');
-            formatted.push_str(&lower[20..32]);
-            return Some(formatted);
-        }
-        _ => return None,
-    };
-    let bytes = inner.as_bytes();
-    let dashes = [8usize, 13, 18, 23];
-    let mut any_nonzero = false;
-    for (i, b) in bytes.iter().enumerate() {
-        if dashes.contains(&i) {
-            if *b != b'-' {
-                return None;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return None;
-        } else if *b != b'0' {
-            any_nonzero = true;
-        }
-    }
-    any_nonzero.then(|| inner.to_ascii_lowercase())
-}
+use super::seam::parse_nonzero_uuid;
 
 fn parse_non_negative_decimal(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|v| *v >= 0)
@@ -297,7 +252,7 @@ struct NotificationPreferencesSetCanonical<'a> {
 fn run_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("ids", Kind::Strings)];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let ids = args.strings("ids");
         if ids.is_some_and(|list| list.len() > 256) {
             return Err(MethodError::new(
@@ -328,7 +283,7 @@ fn run_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("sinceState", Kind::Str),
             ("maxChanges", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let since = args.str("sinceState");
         since_state(since)?;
         let raw_max = args.int("maxChanges");
@@ -365,7 +320,7 @@ fn run_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("dueAt", Kind::Str),
             ("reason", Kind::Str),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_non_negative_decimal(args.str("expectedGeneration"))
@@ -434,7 +389,7 @@ fn run_action<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("actionKind", Kind::Str),
             ("targetId", Kind::Str),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_positive_decimal(args.str("expectedGeneration"))
@@ -496,7 +451,7 @@ fn run_collaborators_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("query", Kind::Str),
             ("limit", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let query = args.str("query");
         if query.len() > 128 {
             return Err(invalid("query is too long"));
@@ -527,7 +482,7 @@ fn run_collaborators_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn run_policy_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(cx, &scope, read_sql!(FAMILY_MAIL_WORK_SLA_POLICY_GET), &[]).await?;
         Ok(Answer {
@@ -550,7 +505,7 @@ fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("holidays", Kind::Strings),
             ("slaMinutes", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_non_negative_decimal(args.str("expectedGeneration"))
@@ -630,7 +585,7 @@ fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn run_notification_preferences_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(
             cx,
@@ -657,7 +612,7 @@ fn run_notification_preferences_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("digestHour", Kind::Int),
             ("expectedGeneration", Kind::Str),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_non_negative_decimal(args.str("expectedGeneration"))
@@ -709,7 +664,7 @@ fn run_metrics_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("to", Kind::Str),
             ("policyVersion", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let from = parse_ymd(args.str("from")).ok_or_else(|| invalid("from must be YYYY-MM-DD"))?;
         let to = parse_ymd(args.str("to"))
             .ok_or_else(|| invalid("to must be YYYY-MM-DD, on or after from, within 366 days"))?;
@@ -792,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn uuid_parser_mirrors_go_uuid_parse() {
+    fn uuid_normalizes_supported_forms_and_rejects_nil() {
         assert_eq!(
             parse_nonzero_uuid("00000000-0000-4000-8000-000000000007").as_deref(),
             Some("00000000-0000-4000-8000-000000000007")
@@ -842,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_digests_match_go_json_marshal_order_and_escaping() {
+    fn persisted_v1_work_digests_are_stable() {
         let digest_work_set = canonical_digest(&WorkSetCanonical {
             account_id: "7",
             thread_id: "t<1>",

@@ -7,8 +7,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) const REAP_EXPIRED_SQL: &str =
     "DELETE FROM chat_link_previews WHERE fetched_at < now() - interval '14 days'";
 
-/// Frozen Go's complete one-statement transaction. Existing SQL triggers own
-/// image reference decrements and deferred object cleanup; no Rust GC loop.
+/// Evict expired previews. The blob reference manifest determines liveness,
+/// and the garbage collector owns object removal.
 pub async fn reap(pool: &WorkerPool) -> Result<(), Error> {
     run_chat_reducer(pool, REAP_EXPIRED_SQL).await
 }
@@ -27,15 +27,12 @@ async fn run_chat_reducer(pool: &WorkerPool, sql: &str) -> Result<(), Error> {
         .map_err(|e| std::io::Error::other(e.message).into())
 }
 
-/// Frozen Go's `chat-chain-anchor` cron callback (02:40): exactly its one
-/// reducer statement, on the worker credential. Inert until
-/// `feature.chat_compliance` is ON, as the reducer itself decides.
+/// The 02:40 anchor reducer requires `feature.chat_compliance`.
 pub async fn chain_anchor(pool: &WorkerPool) -> Result<(), Error> {
     run_chat_reducer(pool, "SELECT chat_chain_anchor()").await
 }
 
-/// Frozen Go's `chat-purge-expired` cron callback (02:50): the draining
-/// `chat_purge_run()` reducer, same guard and credential as the anchor.
+/// The 02:50 purge uses the same compliance gate and worker credential.
 pub async fn purge_expired(pool: &WorkerPool) -> Result<(), Error> {
     run_chat_reducer(pool, "SELECT chat_purge_run()").await
 }
@@ -47,7 +44,7 @@ impl UnfurlReaper {
     pub fn new(pool: WorkerPool) -> Self {
         Self { pool }
     }
-    /// Frozen Go waits a full hour before its first sweep, then drops missed ticks.
+    /// Wait one hour before the first sweep, then skip missed ticks.
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
         let hour = Duration::from_secs(3600);
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);

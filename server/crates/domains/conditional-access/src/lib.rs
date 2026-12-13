@@ -110,7 +110,6 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 
 pub fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
@@ -118,5 +117,5 @@ pub fn s(text: &str) -> String {
 
 /// Go's `Encoder` output: escaped, with the trailing newline.
 pub fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }

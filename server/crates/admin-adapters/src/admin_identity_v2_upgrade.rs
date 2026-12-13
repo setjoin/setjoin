@@ -4,7 +4,7 @@
 //! request bodies and bare problem documents. Every statement is one existing reducer
 //! on the worker executor, as Go's `workerPool` calls it. See the crate DOX.
 use crate::admin_identity_v2::{
-    bare, body_refusal, header_text, raw_json, raw_json_as, read_body, reason_matches, refusal,
+    body_refusal, header_text, raw_json, raw_json_as, read_body, reason_matches, refusal,
     rejection, segment, unknown_outcome, SourceSecrets, LIVE, UNSCOPED,
 };
 use crate::{Body, BoxFuture, Intercept, RequestContext};
@@ -131,14 +131,14 @@ fn failed(
 ) -> Response<Body> {
     match ops::classify(e) {
         Some(r) => refusal(r, path, c, id),
-        None => bare(500, fallback, c, id),
+        None => c.problem(500, fallback, id),
     }
 }
 
 /// An error Go answers with a fixed 500 (it does not classify these).
 fn flat(e: &StatementFailure, fallback: &str, c: &RequestContext, id: &str) -> Response<Body> {
     let _ = e;
-    bare(500, fallback, c, id)
+    c.problem(500, fallback, id)
 }
 
 /// `json.Unmarshal` of the member `name` as a string field of a decoded struct.
@@ -221,7 +221,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -230,13 +230,13 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -245,7 +245,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
             };
             let path = r.uri().path().to_owned();
             let go_path = path.strip_prefix("/api").unwrap_or(&path).to_owned();
-            let go_path = crate::guests_input::go_utf8(&crate::routes::unescape(&go_path));
+            let go_path = setjoin_http_wire::query::path_text(&go_path);
             let query = r.uri().query().unwrap_or("").to_owned();
             // `r.URL.Query()` is read before the gate by the shadow handler's key check
             // only; every route resolves its query lazily below.
@@ -260,7 +260,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     )
                     .await;
                 }
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = authority.enforced_domain_scope().unwrap_or(0);
             // Go's audited route guards (`RequirePermAudited`), one per permission.
@@ -274,7 +274,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 }
                 if authority.refused_for_scope(&[perm]) {
                     let detail = format!(
@@ -289,21 +289,29 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 }
             }
             let Ok(admin_proof) = authority.require_any_permission(gates(what)) else {
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             if let Some(perm) = reason_perm(what) {
-                let area = perm.split('.').next().unwrap_or("");
-                if up::reason_required(&factory, &admin_proof, area).await
-                    && r.headers()
-                        .get("x-audit-reason")
-                        .is_none_or(|v| v.as_bytes().is_empty())
+                if r.headers()
+                    .get("x-audit-reason")
+                    .is_none_or(|v| v.as_bytes().is_empty())
                 {
-                    up::missing_reason(&factory, &user_principal, &ip, perm, operation).await;
-                    return bare(400, "reason_required", &c, &id);
+                    if let Err(failure) = setjoin_admin_identity::check_missing_reason(
+                        &factory,
+                        &admin_proof,
+                        &user_principal,
+                        &ip,
+                        perm,
+                        operation,
+                    )
+                    .await
+                    {
+                        return crate::admin_identity::reason_problem(failure, &c, &id);
+                    }
                 }
             }
             // `requireUnscopedIdentityAdmin(perms...)`: every permission live and global,
@@ -323,7 +331,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
             match what {
                 Action::Status | Action::Preflight | Action::Retirement => {
                     if let Some(detail) = unscoped(&upgrade) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     let (result, fallback) = match what {
                         Action::Status => (
@@ -350,21 +358,22 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     }
                 }
                 Action::Shadow => {
-                    let pairs = db::query_first(&query);
+                    let Ok(pairs) = db::query_first(&query) else {
+                        return c.problem(400, "invalid identity query", &id);
+                    };
                     let key = pairs
                         .get("sourceKey")
                         .map(|k| k.trim().to_owned())
                         .unwrap_or_default();
                     if !db::valid_source_key(&key) {
-                        return bare(
+                        return c.problem(
                             400,
                             "identity shadow check requires a valid sourceKey",
-                            &c,
                             &id,
                         );
                     }
                     if let Some(detail) = unscoped(&upgrade) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     match up::shadow(&factory, &admin_proof, &key).await {
                         Ok(raw) => {
@@ -375,15 +384,17 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::Doctor => {
                     if let Some(detail) = unscoped(&["identity.write"]) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
-                    let pairs = db::query_first(&query);
+                    let Ok(pairs) = db::query_first(&query) else {
+                        return c.problem(400, "invalid identity query", &id);
+                    };
                     let key = pairs
                         .get("source")
                         .map(|k| k.trim().to_owned())
                         .unwrap_or_default();
                     if !key.is_empty() && !db::valid_source_key(&key) {
-                        return bare(400, "invalid identity source key", &c, &id);
+                        return c.problem(400, "invalid identity source key", &id);
                     }
                     let ok = secrets_ok().await;
                     let source = (!key.is_empty()).then_some(key.as_str());
@@ -396,7 +407,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::Backfill => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity backfill request", &c, &id);
+                        return c.problem(400, "invalid identity backfill request", &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -413,11 +424,11 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         wr::text(&members, "reason"),
                         wr::text(&members, "idempotencyKey"),
                     ) else {
-                        return bare(400, "invalid identity backfill request", &c, &id);
+                        return c.problem(400, "invalid identity backfill request", &id);
                     };
                     if act == "plan" {
                         if let Some(detail) = unscoped(&upgrade) {
-                            return bare(403, detail, &c, &id);
+                            return c.problem(403, detail, &id);
                         }
                         let ok = secrets_ok().await;
                         return match up::preflight(&factory, &admin_proof, &runtime, ok).await {
@@ -428,23 +439,21 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         };
                     }
                     if act != "start" {
-                        return bare(
+                        return c.problem(
                             400,
                             "identity backfill action must be plan or start",
-                            &c,
                             &id,
                         );
                     }
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     let header_key = header_text(&r, "idempotency-key");
                     let header_key = header_key.trim();
                     if !header_key.is_empty() && !key_text.is_empty() && header_key != key_text {
-                        return bare(
+                        return c.problem(
                             400,
                             "Idempotency-Key must match body idempotencyKey",
-                            &c,
                             &id,
                         );
                     }
@@ -455,15 +464,14 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     };
                     let (Some(key), true) = (nonzero_uuid(&key_text), valid_digest(&checksum))
                     else {
-                        return bare(
+                        return c.problem(
                             400,
                             "identity backfill start requires checksum and idempotency UUID",
-                            &c,
                             &id,
                         );
                     };
                     if let Some(detail) = unscoped(&upgrade) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     let ok = secrets_ok().await;
                     let raw = match up::backfill_start(
@@ -494,10 +502,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         }
                     };
                     let Some(job) = member_text(&raw, "jobId") else {
-                        return bare(
+                        return c.problem(
                             500,
                             "identity backfill returned an invalid response",
-                            &c,
                             &id,
                         );
                     };
@@ -505,7 +512,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::Canary => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity canary request", &c, &id);
+                        return c.problem(400, "invalid identity canary request", &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -551,42 +558,41 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     };
                     let Some((source, generation_text, enabled, user_texts, reason)) = decode()
                     else {
-                        return bare(400, "invalid identity canary request", &c, &id);
+                        return c.problem(400, "invalid identity canary request", &id);
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     let generation = generation_text.parse::<i64>().ok().filter(|g| *g > 0);
                     let (Some(generation), true) = (generation, db::valid_source_key(&source))
                     else {
-                        return bare(400, "invalid identity canary request", &c, &id);
+                        return c.problem(400, "invalid identity canary request", &id);
                     };
                     if !if_match(&r, &generation_text) {
-                        return bare(
+                        return c.problem(
                             412,
                             "identity resource version does not match If-Match",
-                            &c,
                             &id,
                         );
                     }
                     if user_texts.len() > 500 {
-                        return bare(400, "identity canary cohort exceeds 500 users", &c, &id);
+                        return c.problem(400, "identity canary cohort exceeds 500 users", &id);
                     }
                     let mut users: Vec<i64> = Vec::with_capacity(user_texts.len());
                     for text in &user_texts {
                         let Some(n) = text.parse::<i64>().ok().filter(|n| *n > 0) else {
-                            return bare(400, "invalid identity canary user id", &c, &id);
+                            return c.problem(400, "invalid identity canary user id", &id);
                         };
                         if users.contains(&n) {
-                            return bare(400, "identity canary user ids must be unique", &c, &id);
+                            return c.problem(400, "identity canary user ids must be unique", &id);
                         }
                         users.push(n);
                     }
                     if enabled && users.is_empty() {
-                        return bare(400, "invalid identity canary request", &c, &id);
+                        return c.problem(400, "invalid identity canary request", &id);
                     }
                     if let Some(detail) = unscoped(&upgrade) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     let raw = match up::canary(
                         &factory,
@@ -610,7 +616,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         }
                     };
                     let Some(next) = member_text(&raw, "generation") else {
-                        return bare(500, "identity canary returned an invalid response", &c, &id);
+                        return c.problem(500, "identity canary returned an invalid response", &id);
                     };
                     raw_json_as(
                         raw,
@@ -624,7 +630,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::Rollback => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity rollback request", &c, &id);
+                        return c.problem(400, "invalid identity rollback request", &id);
                     };
                     let members = match wr::strict_object(&bytes, &["readPath", "reason"]) {
                         Ok(m) => m,
@@ -635,16 +641,16 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     let (Ok(read_path), Ok(reason)) =
                         (wr::text(&members, "readPath"), wr::text(&members, "reason"))
                     else {
-                        return bare(400, "invalid identity rollback request", &c, &id);
+                        return c.problem(400, "invalid identity rollback request", &id);
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     if read_path != "legacy" {
-                        return bare(400, "identity rollback readPath must be legacy", &c, &id);
+                        return c.problem(400, "identity rollback readPath must be legacy", &id);
                     }
                     if let Some(detail) = unscoped(&upgrade) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     match up::rollback(&factory, &user_principal, &admin_proof, &reason, operation)
                         .await
@@ -666,7 +672,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::DiagCreate => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity diagnostic request", &c, &id);
+                        return c.problem(400, "invalid identity diagnostic request", &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -695,18 +701,17 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         wr::text(&members, "idempotencyKey"),
                         since,
                     ) else {
-                        return bare(400, "invalid identity diagnostic request", &c, &id);
+                        return c.problem(400, "invalid identity diagnostic request", &id);
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     let header_key = header_text(&r, "idempotency-key");
                     let header_key = header_key.trim();
                     if !header_key.is_empty() && !key_text.is_empty() && header_key != key_text {
-                        return bare(
+                        return c.problem(
                             400,
                             "Idempotency-Key must match body idempotencyKey",
-                            &c,
                             &id,
                         );
                     }
@@ -720,7 +725,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     if !transition_text.is_empty() {
                         match nonzero_uuid(&transition_text) {
                             Some(t) => transition = Some(t),
-                            None => return bare(400, "invalid identity transition id", &c, &id),
+                            None => return c.problem(400, "invalid identity transition id", &id),
                         }
                     }
                     let Some(key) = key.filter(|_| {
@@ -728,15 +733,10 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                             && (source.is_empty() || db::valid_source_key(&source))
                             && (1..=86400).contains(&since)
                     }) else {
-                        return bare(
-                            400,
-                            "diagnostics requires one source or transition and a 1..86400 second range",
-                            &c,
-                            &id,
-                        );
+                        return c.problem(400, "diagnostics requires one source or transition and a 1..86400 second range", &id);
                     };
                     if let Some(detail) = unscoped(&["audit.export"]) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     let request = format!("{{\"sinceSeconds\":{since}}}");
                     let source = (!source.is_empty()).then_some(source.as_str());
@@ -767,10 +767,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         }
                     };
                     let Some(job) = member_text(&raw, "jobId") else {
-                        return bare(
+                        return c.problem(
                             500,
                             "identity diagnostic creation returned an invalid response",
-                            &c,
                             &id,
                         );
                     };
@@ -779,24 +778,24 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 Action::DiagStatus => {
                     // Go's `IdentityJob`: any of the three job permissions, unscoped.
                     if scope != 0 {
-                        return bare(403, UNSCOPED, &c, &id);
+                        return c.problem(403, UNSCOPED, &id);
                     }
                     if !authority.global_any(&["audit.export", "identity.write", "system.upgrade"])
                     {
-                        return bare(403, LIVE, &c, &id);
+                        return c.problem(403, LIVE, &id);
                     }
                     let Some(job) = nonzero_uuid(&segment(&path, 6)) else {
-                        return bare(400, "invalid identity job id", &c, &id);
+                        return c.problem(400, "invalid identity job id", &id);
                     };
                     let raw = match ops::job(&factory, &admin_proof, user, &job).await {
                         Ok(raw) => raw,
-                        Err(_) => return bare(500, "identity job read failed", &c, &id),
+                        Err(_) => return c.problem(500, "identity job read failed", &id),
                     };
                     if raw.is_empty() || raw == "null" {
-                        return bare(404, "identity job not found", &c, &id);
+                        return c.problem(404, "identity job not found", &id);
                     }
                     let Some((kind, terminal)) = job_state(&raw) else {
-                        return bare(500, "identity job returned an invalid response", &c, &id);
+                        return c.problem(500, "identity job returned an invalid response", &id);
                     };
                     let held = match kind.as_str() {
                         "diagnostics" => authority.global_any(&["audit.export"]),
@@ -807,7 +806,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         _ => false,
                     };
                     if !held {
-                        return bare(403, "identity job permission is no longer held", &c, &id);
+                        return c.problem(403, "identity job permission is no longer held", &id);
                     }
                     let mut response =
                         raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id);
@@ -820,17 +819,17 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::DiagDownload => {
                     if let Some(detail) = unscoped(&["audit.export"]) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     let Some(job) = nonzero_uuid(&segment(&path, 6)) else {
-                        return bare(400, "invalid identity job id", &c, &id);
+                        return c.problem(400, "invalid identity job id", &id);
                     };
                     let raw = match ops::job(&factory, &admin_proof, user, &job).await {
                         Ok(raw) => raw,
-                        Err(_) => return bare(500, "identity diagnostic status failed", &c, &id),
+                        Err(_) => return c.problem(500, "identity diagnostic status failed", &id),
                     };
                     if raw.is_empty() || raw == "null" {
-                        return bare(404, "identity diagnostic bundle not found", &c, &id);
+                        return c.problem(404, "identity diagnostic bundle not found", &id);
                     }
                     let fields = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
                         let object = v.as_object()?.clone();
@@ -847,16 +846,16 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     });
                     let Some((_kind, state, expires)) = fields.filter(|f| f.0 == "diagnostics")
                     else {
-                        return bare(500, "identity diagnostic status is invalid", &c, &id);
+                        return c.problem(500, "identity diagnostic status is invalid", &id);
                     };
                     let Ok(expires) = expires.parse::<jiff::Timestamp>() else {
-                        return bare(500, "identity diagnostic expiry is invalid", &c, &id);
+                        return c.problem(500, "identity diagnostic expiry is invalid", &id);
                     };
                     if state == "expired" || expires <= jiff::Timestamp::now() {
-                        return bare(410, "identity diagnostic bundle has expired", &c, &id);
+                        return c.problem(410, "identity diagnostic bundle has expired", &id);
                     }
                     if state != "completed" {
-                        return bare(409, "identity diagnostic bundle is not ready", &c, &id);
+                        return c.problem(409, "identity diagnostic bundle is not ready", &id);
                     }
                     let bundle = match up::diagnostic_download(
                         &factory,
@@ -869,17 +868,17 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     {
                         CommandOutcome::Committed(Some(bundle)) => bundle,
                         CommandOutcome::Committed(None) => {
-                            return bare(404, "identity diagnostic bundle not found", &c, &id)
+                            return c.problem(404, "identity diagnostic bundle not found", &id)
                         }
                         CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
                         | CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(e)) => {
                             return match ops::classify(&e) {
                                 Some(refusal_) => refusal(refusal_, &go_path, &c, &id),
-                                None => bare(404, "identity diagnostic bundle not found", &c, &id),
+                                None => c.problem(404, "identity diagnostic bundle not found", &id),
                             }
                         }
                         CommandOutcome::RolledBack(_) => {
-                            return bare(404, "identity diagnostic bundle not found", &c, &id)
+                            return c.problem(404, "identity diagnostic bundle not found", &id)
                         }
                         CommandOutcome::Unknown { operation } => {
                             return unknown_outcome(operation, &c, &id)
@@ -925,7 +924,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 }
                 Action::DiagDelete => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid diagnostic deletion request", &c, &id);
+                        return c.problem(400, "invalid diagnostic deletion request", &id);
                     };
                     let members = match wr::strict_object(&bytes, &["reason"]) {
                         Ok(m) => m,
@@ -934,16 +933,16 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         }
                     };
                     let Ok(reason) = wr::text(&members, "reason") else {
-                        return bare(400, "invalid diagnostic deletion request", &c, &id);
+                        return c.problem(400, "invalid diagnostic deletion request", &id);
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     if let Some(detail) = unscoped(&["audit.export"]) {
-                        return bare(403, detail, &c, &id);
+                        return c.problem(403, detail, &id);
                     }
                     let Some(job) = nonzero_uuid(&segment(&path, 6)) else {
-                        return bare(400, "invalid identity job id", &c, &id);
+                        return c.problem(400, "invalid identity job id", &id);
                     };
                     match up::diagnostic_delete(&factory, &admin_proof, &job, &reason, operation)
                         .await

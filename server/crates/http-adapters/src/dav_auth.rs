@@ -342,7 +342,6 @@ impl DavBasicAuth {
                 credential: GateCredential::Password {
                     email: &email,
                     secret: &secret,
-                    run_dummy_hash: true,
                 },
                 client_ip: c.identity.client_ip,
                 user_agent: &ua,
@@ -407,14 +406,12 @@ async fn map_dav_denial(
                 "Session verification unavailable — re-authenticate.",
             ),
             false,
-            false,
         ),
         GateDenial::TokenBindingFailed => crate::http_gate::policy_response(
             r,
             c,
             hyper::StatusCode::UNAUTHORIZED,
             crate::problem::runtime_binding(),
-            false,
             false,
         ),
         GateDenial::SignInFrequencyExpired => crate::http_gate::policy_response(
@@ -427,7 +424,6 @@ async fn map_dav_denial(
                 "Session expired — re-authenticate.",
             ),
             true,
-            false,
         ),
         GateDenial::DeviceComplianceFailed { title, detail } => crate::http_gate::policy_response(
             r,
@@ -435,23 +431,23 @@ async fn map_dav_denial(
             hyper::StatusCode::FORBIDDEN,
             crate::problem::middleware(403, &title, &detail),
             false,
-            false,
         ),
         GateDenial::DeviceRevoked => {
-            let body = format!(
-                "{{\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
-                crate::problem::go_string(
-                    "This device's access has been revoked. Contact your administrator."
-                )
-            );
-            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+            let body = crate::problem::Problem::new(
+                403,
+                "This device's access has been revoked. Contact your administrator.",
+            )
+            .body();
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false)
         }
         GateDenial::DeviceLockdown => {
-            let body = format!(
-                "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
-                crate::problem::go_string("device not enrolled — contact your administrator")
-            );
-            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+            let body = crate::problem::Problem::new(
+                403,
+                "device not enrolled — contact your administrator",
+            )
+            .code("BZ095")
+            .body();
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false)
         }
         GateDenial::PolicyBlocked {
             reason,
@@ -464,7 +460,6 @@ async fn map_dav_denial(
             hyper::StatusCode::FORBIDDEN,
             crate::problem::runtime_block(&reason, &remediation, terms_id),
             false,
-            false,
         ),
         GateDenial::StepUpRequired { reason, .. } => crate::http_gate::policy_response(
             r,
@@ -472,7 +467,6 @@ async fn map_dav_denial(
             hyper::StatusCode::UNAUTHORIZED,
             crate::problem::middleware(401, "step_up_required", &reason),
             true,
-            false,
         ),
         GateDenial::EntitlementDenied(_) => {
             let client_ip = c.identity.client_ip.to_string();
@@ -498,7 +492,7 @@ async fn map_dav_denial(
                 r.headers().get("x-request-id"),
                 crate::jmap::random().unwrap_or([0; 16]),
             );
-            let instance = crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
+            let instance = setjoin_http_wire::query::path_text(r.uri().path());
             let body = crate::problem::Problem::new(
                 403,
                 "Access to this application is not permitted for your account.",
@@ -523,7 +517,6 @@ async fn map_dav_denial(
             c,
             hyper::StatusCode::FORBIDDEN,
             crate::problem::middleware(403, "csrf_failed", "CSRF validation failed"),
-            false,
             false,
         ),
         GateDenial::EdgeRateLimited => {
@@ -555,7 +548,6 @@ async fn map_drive_native_denial(
             hyper::StatusCode::FORBIDDEN,
             crate::problem::middleware(403, "csrf_failed", "CSRF validation failed"),
             false,
-            false,
         ),
         GateDenial::DeviceBoundRefused => crate::http_gate::policy_response(
             r,
@@ -566,7 +558,6 @@ async fn map_drive_native_denial(
                 "native tokens are unavailable to device-bound sessions",
             )
             .body(),
-            false,
             false,
         ),
         GateDenial::GuestNotFound | GateDenial::AgentAccessDisabled | GateDenial::GuestRefused => {
@@ -589,7 +580,6 @@ async fn map_drive_native_denial(
                 "Session has been revoked. Sign in again.",
             ),
             false,
-            false,
         ),
         GateDenial::DenylistUnavailable => crate::http_gate::policy_response(
             r,
@@ -601,14 +591,12 @@ async fn map_drive_native_denial(
                 "Session verification unavailable — re-authenticate.",
             ),
             false,
-            false,
         ),
         GateDenial::TokenBindingFailed => crate::http_gate::policy_response(
             r,
             c,
             hyper::StatusCode::UNAUTHORIZED,
             crate::problem::runtime_binding(),
-            false,
             false,
         ),
         GateDenial::SignInFrequencyExpired => crate::http_gate::policy_response(
@@ -621,7 +609,6 @@ async fn map_drive_native_denial(
                 "Session expired — re-authenticate.",
             ),
             true,
-            false,
         ),
         GateDenial::DeviceComplianceFailed { title, detail } => crate::http_gate::policy_response(
             r,
@@ -629,23 +616,23 @@ async fn map_drive_native_denial(
             hyper::StatusCode::FORBIDDEN,
             crate::problem::middleware(403, &title, &detail),
             false,
-            false,
         ),
         GateDenial::DeviceRevoked => {
-            let body = format!(
-                "{{\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
-                crate::problem::go_string(
-                    "This device's access has been revoked. Contact your administrator."
-                )
-            );
-            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+            let body = crate::problem::Problem::new(
+                403,
+                "This device's access has been revoked. Contact your administrator.",
+            )
+            .body();
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false)
         }
         GateDenial::DeviceLockdown => {
-            let body = format!(
-                "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
-                crate::problem::go_string("device not enrolled — contact your administrator")
-            );
-            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+            let body = crate::problem::Problem::new(
+                403,
+                "device not enrolled — contact your administrator",
+            )
+            .code("BZ095")
+            .body();
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false)
         }
         GateDenial::PolicyBlocked {
             reason,
@@ -658,7 +645,6 @@ async fn map_drive_native_denial(
             hyper::StatusCode::FORBIDDEN,
             crate::problem::runtime_block(&reason, &remediation, terms_id),
             false,
-            false,
         ),
         GateDenial::StepUpRequired { reason, .. } => crate::http_gate::policy_response(
             r,
@@ -666,7 +652,6 @@ async fn map_drive_native_denial(
             hyper::StatusCode::UNAUTHORIZED,
             crate::problem::middleware(401, "step_up_required", &reason),
             true,
-            false,
         ),
         GateDenial::EntitlementDenied(_) => crate::http_gate::policy_response(
             r,
@@ -678,7 +663,6 @@ async fn map_drive_native_denial(
             )
             .kind("https://setjoin.com/errors/forbidden")
             .body(),
-            false,
             false,
         ),
         GateDenial::EdgeRateLimited => {

@@ -1,27 +1,11 @@
-//! #380 LDAP runtime routes and `ldap-sync` worker: frozen-Go oracle replayed without a Go upstream.
+//! Live LDAP gateway and worker checks against PostgreSQL and a loopback directory.
 mod common;
 mod ldap_oracle;
 macro_rules! case {
     ($name:ident, $route:literal, $case:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            ldap_oracle::run($route, $case, None).await
-        }
-    };
-}
-macro_rules! mutant {
-    ($name:ident, $route:literal, $case:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            ldap_oracle::run($route, $case, Some("changed-status")).await
-        }
-    };
-}
-macro_rules! fault {
-    ($name:ident, $route:literal, $case:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            ldap_oracle::run($route, $case, Some($fault)).await
+            ldap_oracle::run($route, $case).await
         }
     };
 }
@@ -79,22 +63,9 @@ case!(config_put_trailing, "config", "put-trailing");
 case!(preview_unconfigured, "preview", "unconfigured");
 case!(sync_repeat, "sync", "repeat");
 case!(config_put_repeat, "config", "put-repeat");
-mutant!(test_success_status_mutant, "test", "success");
-mutant!(preview_success_status_mutant, "preview", "success");
-mutant!(sync_success_status_mutant, "sync", "success");
-mutant!(health_success_status_mutant, "health", "success");
-mutant!(config_put_success_status_mutant, "config", "put-success");
 worker!(worker_replays_sync_success, "sync", "success");
 worker!(worker_replays_sync_normalized, "sync", "normalized");
 worker!(worker_replays_sync_sweep_due, "sync", "sweep-due");
-fault!(
-    sync_drop_conflicts_mutant,
-    "sync",
-    "success",
-    "drop-conflicts"
-);
-fault!(sync_touch_users_mutant, "sync", "success", "touch-users");
-fault!(sync_skip_disable_mutant, "sync", "success", "skip-disable");
 
 /// Regression for #179: verifies that `LdapRuntime` constructed via `WorkerDatabase::from_dsns`
 /// uses `DB_WORKER_DSN` (`setjoin_worker`, BYPASSRLS) under FORCE RLS, applies multi-field
@@ -103,26 +74,22 @@ fault!(sync_skip_disable_mutant, "sync", "success", "skip-disable");
 #[tokio::test]
 async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_deterministically(
 ) -> Result<(), common::BoxError> {
-    use setjoin_conformance::ldap_fake::{Entry, FakeLdap, Transport, CA_PEM};
+    use setjoin_conformance::ldap_fake::{Entry, FakeLdap, Transport};
     use setjoin_conformance::{fixture, harness::Db};
     use setjoin_directory_sync::ldap::client::LdapUser;
     use setjoin_directory_sync::ldap::SyncResult;
-    use setjoin_worker_adapters::directory_sync_workers::ldap_engine::{apply_user_update, sync_attrs};
-    use setjoin_worker_adapters::directory_sync_workers::ldap_runtime::LdapRuntime;
     use setjoin_pg::WorkerPool;
+    use setjoin_worker_adapters::directory_sync_workers::ldap_engine::{
+        apply_user_update, sync_attrs,
+    };
+    use setjoin_worker_adapters::directory_sync_workers::ldap_runtime::LdapRuntime;
     use std::collections::{BTreeMap, HashSet};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::time::Duration;
 
-    std::env::set_var(
-        "SSL_CERT_FILE",
-        std::env::temp_dir().join("setjoin-ldap-oracle-ca.pem"),
-    );
-    std::fs::write(
-        std::env::temp_dir().join("setjoin-ldap-oracle-ca.pem"),
-        CA_PEM,
-    )?;
+    let _serial = ldap_oracle::SERIAL.lock().await;
+    let _ca = ldap_oracle::directory::peer_ca()?;
     let Some(db) = Db::for_case("ldap-worker-rls-coalesce-order") else {
         return Ok(());
     };
@@ -159,8 +126,7 @@ async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_determinist
         ],
     )]);
 
-    let worker_db =
-        WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    let worker_db = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let result = async {
         // 1. Deterministic conflict-row and SET-column ordering via apply_user_update on worker DSN.
         let bob_email = format!("bob@{domain}");
@@ -364,3 +330,20 @@ async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_determinist
         .await?;
     result
 }
+
+case!(health_log_unavailable, "health", "log-unavailable");
+case!(
+    health_conflicts_unavailable,
+    "health",
+    "conflicts-unavailable"
+);
+case!(health_unconfigured, "health", "unconfigured");
+case!(preview_negative, "preview", "negative");
+case!(preview_zero, "preview", "zero");
+case!(preview_overflow, "preview", "overflow");
+case!(sync_cursor_array, "sync", "cursor-array");
+case!(sync_cursor_null, "sync", "cursor-null");
+case!(sync_cursor_case, "sync", "cursor-case");
+case!(sync_cursor_number, "sync", "cursor-number");
+case!(sync_cursor_extra, "sync", "cursor-extra");
+case!(sync_cursor_missing, "sync", "cursor-missing");

@@ -11,8 +11,8 @@ use setjoin_directory_sync::ldap::client::{
     normalize_dn, ClientError, ConnClass, ConnError, LdapClient, LdapUser,
 };
 use setjoin_directory_sync::ldap::{
-    build_sync_filter, canonical_address, go_duration, go_json, go_json_string, go_quote,
-    parse_rfc3339, rfc3339_now, PreviewRow, SyncResult,
+    build_sync_filter, canonical_address, format_duration, parse_rfc3339, quoted_config,
+    rfc3339_now, PreviewRow, SyncResult,
 };
 use setjoin_pg::{Type, WorkerPool};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -305,7 +305,7 @@ impl Worker {
             .unwrap_or("")
             .to_owned();
         if !max_stamp.is_empty() && result.errors == 0 {
-            let quoted = go_quote(&max_stamp);
+            let quoted = quoted_config(&max_stamp);
             query_rw(
                 &self.db,
                 "INSERT INTO system_config (key, value, description) VALUES ('ldap_sync_last_cursor', $1::text::jsonb, 'LDAP modifyTimestamp cursor') \
@@ -315,14 +315,11 @@ impl Worker {
             .await
             .map_err(|e| format!("LDAP sync: update cursor: {e}"))?;
         }
-        let details = if full {
-            format!(
-                "{{\"cursor_after\":{},\"full_enumeration\":true}}",
-                go_quote(&max_stamp)
-            )
-        } else {
-            format!("{{\"cursor_after\":{}}}", go_quote(&max_stamp))
-        };
+        let mut details = serde_json::json!({"cursor_after":max_stamp});
+        if full {
+            details["full_enumeration"] = serde_json::json!(true);
+        }
+        let details = details.to_string();
         let summary = if result.errors == 0 {
             String::new()
         } else {
@@ -356,7 +353,7 @@ impl Worker {
         {
             log_warn(&format!("LDAP sync: failed to insert sync log: {e}"));
         }
-        result.duration = go_duration(start.elapsed());
+        result.duration = format_duration(start.elapsed());
         Ok(result)
     }
 
@@ -379,7 +376,7 @@ impl Worker {
     }
 
     async fn record_absence_sweep(&self) -> Res<()> {
-        let now = go_quote(&rfc3339_now());
+        let now = quoted_config(&rfc3339_now());
         query_rw(
             &self.db,
             "INSERT INTO system_config (key, value, description) VALUES ('ldap_sync_last_absence_sweep', $1::text::jsonb, \
@@ -772,8 +769,8 @@ pub async fn apply_user_update(
             continue;
         }
         if local_overrides.get(col).is_some_and(|v| !v.is_null()) {
-            let remote = go_json_string(val);
-            let local = go_json(&local_overrides[col]);
+            let remote = serde_json::Value::from(val.as_str()).to_string();
+            let local = local_overrides[col].to_string();
             query_rw(
                 db,
                 "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, $2, $3, $4, $5)",

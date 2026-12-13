@@ -168,7 +168,7 @@
     ]
   },
   {
-    "name": "unknown-mechanism-ignored",
+    "name": "unknown-mechanism",
     "mail_auth": {
       "feature.spf": true
     },
@@ -294,7 +294,7 @@
     ]
   },
   {
-    "name": "malformed-ip-skipped",
+    "name": "malformed-ip",
     "mail_auth": {
       "feature.spf": true
     },
@@ -420,7 +420,7 @@
     ]
   },
   {
-    "name": "a-cidr-unsupported",
+    "name": "a-cidr-no-address",
     "mail_auth": {
       "feature.spf": true
     },
@@ -763,7 +763,7 @@
     ]
   },
   {
-    "name": "match-mx-mail.test",
+    "name": "mx-address-temporary",
     "mail_auth": {
       "feature.spf": true
     },
@@ -861,7 +861,7 @@
     ]
   },
   {
-    "name": "match-exists-exists.test",
+    "name": "empty-exists-result",
     "mail_auth": {
       "feature.spf": true
     },
@@ -1039,7 +1039,7 @@
     ]
   },
   {
-    "name": "error-is-nonmatch-a",
+    "name": "dns-error-a",
     "mail_auth": {
       "feature.spf": true
     },
@@ -1085,7 +1085,7 @@
     ]
   },
   {
-    "name": "error-is-nonmatch-mx",
+    "name": "dns-error-mx",
     "mail_auth": {
       "feature.spf": true
     },
@@ -1131,7 +1131,7 @@
     ]
   },
   {
-    "name": "error-is-nonmatch-ptr",
+    "name": "dns-error-ptr",
     "mail_auth": {
       "feature.spf": true
     },
@@ -1177,7 +1177,7 @@
     ]
   },
   {
-    "name": "error-is-nonmatch-exists-bad.test",
+    "name": "dns-error-exists-bad.test",
     "mail_auth": {
       "feature.spf": true
     },
@@ -1441,7 +1441,7 @@
     ]
   },
   {
-    "name": "a-budget-becomes-fail",
+    "name": "a-budget-exceeded",
     "mail_auth": {
       "feature.spf": true
     },
@@ -1484,7 +1484,7 @@
     ]
   },
   {
-    "name": "redirect-eager",
+    "name": "redirect-applied-last",
     "mail_auth": {
       "feature.spf": true
     },

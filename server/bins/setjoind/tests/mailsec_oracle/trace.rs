@@ -3,14 +3,21 @@
 //!
 //! `message_trace` and `outbound_queue` are global tables: a case moves every foreign row
 //! aside and `teardown` puts them back. The user trace reads the actor's own messages; its
-//! inbound path fetches the header block from `<jmap_base>/...`, so replay cases start a
-//! stand-in on an ephemeral loopback port wired via `TraceConfig::with_jmap_base` (#248;
-//! historical recording bound `127.0.0.1:80`) that serves only the exact path and credentials
-//! expected.
-use super::{Req, Seed};
+//! inbound path fetches the header block from a loopback listener. Check
+//! the download method, path, forwarded fixture headers and request count.
+use super::{
+    checks::{
+        csv_record, rows, scoped_rows, unique, utc, utc_seconds, Case, Effects, Reply, MAIL_READ,
+    },
+    Req, Seed,
+};
 use crate::common::BoxError;
-use serde_json::Value;
+use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 
 pub fn route(action: &str) -> (&'static str, &'static str) {
     match action {
@@ -27,20 +34,6 @@ pub fn granted(action: &str) -> Vec<&'static str> {
     match action {
         "export" => vec!["mail.export"],
         _ => vec!["mail.pipeline"],
-    }
-}
-
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    match (action, label) {
-        ("user", "other" | "missing" | "negative-id") => Some(404),
-        ("user", "bad-id" | "float-id" | "huge-id" | "empty-id") => Some(400),
-        (_, "denied") => Some(403),
-        // An unparsable date is ignored, so even invalid UTF-8 there answers 200.
-        (_, "bad-utf8-date") => Some(200),
-        // pgx prepares first, so the bind error reaches an iteration the export never checks.
-        ("export", l) if l.starts_with("bad-utf8") || l == "nul-byte" => Some(200),
-        (_, l) if l.starts_with("bad-utf8") || l == "nul-byte" => Some(500),
-        _ => Some(200),
     }
 }
 
@@ -559,18 +552,10 @@ pub async fn seed(
         .batch_execute(
             "DO $$ BEGIN \
               IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'message_trace_2026_10') THEN \
-               EXECUTE 'CREATE TABLE message_trace_2026_10 PARTITION OF message_trace FOR VALUES FROM (''2026-09-30 00:00:00+00'') TO (''2026-11-01 00:00:00+00'')'; \
+               EXECUTE 'CREATE TABLE message_trace_2026_10 PARTITION OF message_trace FOR VALUES FROM (''2026-10-01 00:00:00+00'') TO (''2026-11-01 00:00:00+00'')'; \
               END IF; END $$;",
         )
-        .await
-        .ok();
-    owner
-        .execute(
-            "SELECT setval('message_trace_id_seq', $1)",
-            &[&(3_000_000 + a.user * 10)],
-        )
         .await?;
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
     if label != "empty" {
         for (n, (mid, event, from, rcpt, host, details, when)) in TRACES.iter().enumerate() {
@@ -586,7 +571,6 @@ pub async fn seed(
                 "t14",
             ][n];
             vars.insert(key, id);
-            names.push(("id", id, format!("<{key}>")));
         }
     }
     // Messages: the actor's, plus one that belongs to the other tenant.
@@ -596,11 +580,9 @@ pub async fn seed(
         pks.insert(m.key, pk);
         let key: &'static str = m.key;
         vars.insert(key, pk);
-        names.push(("id", pk, format!("<{}>", m.key)));
     }
     let other = insert_message(owner, b, "bm1", Some("Other tenant"), false).await?;
     vars.insert("bm1", other);
-    names.push(("id", other, "<bm1>".into()));
     for (key, status, rcpts, next, delivered, queued, mid, with_pk) in QUEUES {
         let rcpts: Vec<String> = rcpts.iter().map(|r| (*r).to_owned()).collect();
         let message_id = mid.map_or_else(|| format!("<{key}@trace.test>"), str::to_owned);
@@ -608,7 +590,7 @@ pub async fn seed(
         owner
             .execute(
                 "INSERT INTO outbound_queue (message_id,from_addr,rcpt_addrs,raw_ref,status,attempt_count,next_attempt_at,last_error,queued_at,delivered_at,mailbox_id,message_pk) \
-                 VALUES ($1,'me@x.test',$2,$3,$4,2,$5::text::timestamptz,CASE WHEN $4='deferred' THEN 'temp <fail> & retry' END,$6::text::timestamptz,$7::text::timestamptz,$8,$9)",
+                 VALUES ($1,'me@x.test',$2,$3,$4,2,$5::text::timestamptz,CASE $4 WHEN 'deferred' THEN 'temp <fail> & retry' WHEN 'sending' THEN 'reset by startup_recovery after crash' END,$6::text::timestamptz,$7::text::timestamptz,$8,$9)",
                 &[&message_id, &rcpts, &format!("raw-{key}"), &status, &next, &queued, &delivered, &a.mailbox, &pk],
             )
             .await?;
@@ -624,20 +606,37 @@ pub async fn seed(
                 .await?;
         }
     }
-    let _ = action;
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        names.push(("mailboxId", account.mailbox, format!("<mailbox-{who}>")));
+    // PostgreSQL supports infinite timestamps. They have no printable
+    // RFC3339 value, even when earlier rows of the same report are valid.
+    match label {
+        "bad-next" | "sent-bad-next" => {
+            owner.execute("UPDATE outbound_queue SET next_attempt_at='infinity' WHERE mailbox_id=$1 AND message_pk=$2",&[&a.mailbox,&vars["out1"]]).await?;
+        }
+        "bad-event" => {
+            owner
+                .execute(
+                    "UPDATE message_trace SET occurred_at='infinity' WHERE id=$1",
+                    &[&vars["t1"]],
+                )
+                .await?;
+        }
+        "sent-bad-history" | "bad-history" | "sent-bad-latest" | "bad-latest" => {
+            let recipient = if label.ends_with("history") {
+                "r1@ext.test"
+            } else {
+                "r2@ext.test"
+            };
+            owner.execute("UPDATE delivery_attempts SET attempted_at='infinity' WHERE mailbox_id=$1 AND message_pk=$2 AND recipient_email=$3 AND attempt_number=1",
+                &[&a.mailbox,&vars["out1"],&recipient]).await?;
+        }
+        _ => {}
     }
-    Ok(Seed { stash, names, vars })
-}
-
-/// Go's startup recovery resets every `sending` queue row to `pending`, so the `sending`
-/// item exists only once the process is up (record and replay alike).
-pub async fn after_start(owner: &tokio_postgres::Client, a: &Account) -> Result<(), BoxError> {
-    owner
-        .execute("UPDATE outbound_queue SET status='sending', last_error='reset by startup_recovery after crash' WHERE message_id='<out8@trace.test>' AND mailbox_id=$1", &[&a.mailbox])
-        .await?;
-    Ok(())
+    let _ = action;
+    Ok(Seed {
+        stash,
+        directory: None,
+        vars,
+    })
 }
 
 /// Removes what the case left in the global tables and restores the stash.
@@ -691,6 +690,16 @@ fn list_query(label: &str) -> String {
         "date-offset" => "?dateFrom=2026-10-01T12:00:05%2B02:00",
         "date-fraction" => "?dateFrom=2026-10-01T10:00:00.4Z&dateTo=2026-10-01T10:00:00.6Z",
         "date-micro" => "?dateFrom=2026-10-02T10:05:00.123456Z&dateTo=2026-10-02T10:05:00.1234569Z",
+        // Both endpoints truncate the UTC range to the exact microsecond of t12.
+        "date-nanos" => {
+            "?dateFrom=2026-10-02T12:05:00.123456789%2B02:00&dateTo=2026-10-02T10:05:00.123456999Z"
+        }
+        "date-comma" => "?dateFrom=2026-10-01T10:00:00Z&dateTo=2026-10-02T10:05:00,123456Z",
+        "date-precision" => "?dateFrom=2026-10-01T10:00:00.1234567890Z",
+        "date-invalid-day" => "?dateFrom=2026-02-30T10:00:00Z",
+        "date-leap-second" => "?dateFrom=2026-10-01T10:00:60Z",
+        "date-missing-zone" => "?dateTo=2026-10-01T10:00:00",
+        "date-empty" => "?dateFrom=",
         "bad-date" => "?dateFrom=yesterday&dateTo=2026-13-01T00:00:00Z",
         "date-space" => "?dateFrom=2026-10-01%2010:00:05Z",
         "date-lower" => "?dateFrom=2026-10-01t10:00:05z",
@@ -782,9 +791,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     let mut req = Req {
         path: pattern.to_owned(),
         query: String::new(),
-        recorded_query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         headers: vec![],
     };
     match action {
@@ -806,38 +813,55 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
 
 pub async fn snapshot(
     owner: &tokio_postgres::Client,
-    _a: &Account,
-    _b: &Account,
-    _seed: &Seed,
+    a: &Account,
+    b: &Account,
+    seed: &Seed,
 ) -> Result<Value, BoxError> {
-    let text: String = owner
-        .query_one(
-            "SELECT jsonb_build_object('message_trace',(SELECT count(*) FROM message_trace),\
-             'outbound_queue',(SELECT COALESCE(jsonb_agg(jsonb_build_array(q.message_id,q.status,q.attempt_count) ORDER BY q.id),'[]'::jsonb) FROM outbound_queue q),\
-             'delivery_attempts',(SELECT count(*) FROM delivery_attempts))::text",
-            &[],
-        )
-        .await?
-        .get(0);
-    Ok(serde_json::from_str(&text)?)
+    Ok(json!({
+        "events":super::rows(owner,"SELECT (to_jsonb(t)||jsonb_build_object('details_text',details::text))::text FROM message_trace t ORDER BY id").await?,
+        "queue":super::rows(owner,"SELECT to_jsonb(q)::text FROM outbound_queue q ORDER BY id").await?,
+        "attempts":scoped_rows(owner,"SELECT to_jsonb(d)::text FROM delivery_attempts d WHERE mailbox_id=ANY($1) ORDER BY message_pk,recipient_email,attempt_number",&[a.mailbox,b.mailbox]).await?,
+        "mail":super::quarantine::snapshot(owner,a,b,seed).await?
+    }))
 }
 
-/// The masks beyond the shared ones: the run's mailbox id in the download link and the
-/// percent-encoded `+id` a path id may carry.
-pub fn mask_text(text: &str, a: &Account, b: &Account, seed: &Seed) -> String {
-    let plus = format!("%2B{}", seed.vars.get("in1").copied().unwrap_or(0));
-    text.replace(&plus, "%2B<in1>")
-        .replace(
-            &format!("/download/{}/", a.mailbox),
-            "/download/<mailbox-actor>/",
-        )
-        .replace(
-            &format!("/download/{}/", b.mailbox),
-            "/download/<mailbox-other>/",
-        )
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    if case.label == "denied" {
+        return Ok(case.denied(
+            effects,
+            if case.action == "export" {
+                "mail.export"
+            } else {
+                MAIL_READ
+            },
+        ));
+    }
+    if matches!(
+        case.label,
+        "bad-next"
+            | "sent-bad-next"
+            | "bad-event"
+            | "bad-latest"
+            | "bad-history"
+            | "sent-bad-latest"
+            | "sent-bad-history"
+    ) {
+        return Ok(Reply::problem(500, "database error"));
+    }
+    if case.label == "ignored-query" || case.label.starts_with("bad-utf8") {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
+    }
+    if case.label == "nul-byte" {
+        return Ok(Reply::problem(500, "database error"));
+    }
+    match case.action {
+        "list" | "export" => report(case),
+        "timeline" => timeline(case),
+        "user" if case.label.starts_with("sent-") => outbound(case),
+        "user" => inbound(case.label),
+        _ => Err(format!("unrecognized trace case {}/{}", case.action, case.label).into()),
+    }
 }
-
-// ---- the loopback JMAP download stand-in ----
 
 fn received(host: &str, by: &str, date: &str) -> String {
     format!("Received: from {host} (mx.{host} [203.0.113.5]) by {by} with ESMTPS id 1; {date}\r\n")
@@ -880,6 +904,10 @@ fn jmap_body(label: &str) -> Option<Vec<u8>> {
             received("h2.example", "h1.example", "Mon, 02 Oct 2026 10:00:00 +0000"),
         )
         .into_bytes(),
+        "inbound-body-non-utf8" => {
+            // Opaque message bytes and unrelated fields do not enter the trace.
+            b"Subject: \xff\r\nReceived: from a.example by mailserver with SMTP; Mon, 02 Oct 2026 10:00:00 +0000\r\n\r\nbody\xff".to_vec()
+        }
         "inbound-invalid-utf8" => {
             let mut v = b"Received: from a.example by mailserver (\xff\xfe) with SMTP; Mon, 02 Oct 2026 10:00:00 +0000\r\n\r\n".to_vec();
             v.extend_from_slice(b"body\xff");
@@ -912,19 +940,40 @@ fn jmap_body(label: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// Starts the loopback JMAP download stand-in for the labels that reach it.
-/// In replay mode (`!recording`) it binds an ephemeral loopback port (`127.0.0.1:0`) so tests
-/// exercise non-port-80 `TraceConfig.jmap_base` without requiring root privileges (#248).
+pub struct Download {
+    pub address: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+    calls: Arc<AtomicUsize>,
+    valid: Arc<AtomicBool>,
+    expected: usize,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Download {
+    pub fn verify(&self) -> Result<(), BoxError> {
+        if self.valid.load(Ordering::SeqCst) && self.calls.load(Ordering::SeqCst) == self.expected {
+            Ok(())
+        } else {
+            Err("unexpected loopback download".into())
+        }
+    }
+}
+
+/// Count each download, including the second GET of a local redirect. A
+/// failed request still needs to reach the correct fixture endpoint.
 pub async fn jmap_standin(
     label: &str,
     a: &Account,
-    seed: &Seed,
     token: &str,
-    recording: bool,
-) -> Result<Option<(tokio::task::JoinHandle<()>, std::net::SocketAddr)>, BoxError> {
+) -> Result<Option<Download>, BoxError> {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    if !label.starts_with("inbound") || label == "inbound-no-listener" {
+    if matches!(label, "inbound-no-listener" | "plus-id") {
         return Ok(None);
     }
     let subject = match label {
@@ -937,7 +986,6 @@ pub async fn jmap_standin(
         "inbound-nosubject" => "in3",
         _ => "in1",
     };
-    let _ = seed;
     let want_path = format!("/jmap/download/{}/raw-{key}/{subject}.eml", a.mailbox);
     let want_auth = format!("Bearer {token}");
     let cookie = label == "inbound-cookie";
@@ -948,73 +996,440 @@ pub async fn jmap_standin(
     };
     let body = jmap_body(label);
     let redirect = label == "inbound-redirect";
-    let bind_addr = if recording {
-        "127.0.0.1:80"
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let valid = Arc::new(AtomicBool::new(true));
+    let expected = if redirect {
+        2
     } else {
-        "127.0.0.1:0"
+        usize::from(label.starts_with("inbound"))
     };
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    let addr = listener.local_addr()?;
-    Ok(Some((
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let (want_path, want_auth, body) =
-                    (want_path.clone(), want_auth.clone(), body.clone());
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let (want_path, want_auth, body) =
-                            (want_path.clone(), want_auth.clone(), body.clone());
-                        async move {
-                            let auth = req
-                                .headers()
-                                .get("authorization")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_owned();
-                            let got_cookie = req
-                                .headers()
-                                .get("cookie")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_owned();
-                            let path = req.uri().path().to_owned();
-                            let ok =
-                                auth == want_auth && (!cookie || got_cookie == "sid=trace-cookie");
-                            let mut response = hyper::Response::new(crate::common::full(""));
-                            if redirect && path == want_path {
-                                *response.status_mut() = hyper::StatusCode::FOUND;
-                                response
-                                    .headers_mut()
-                                    .insert("location", "/jmap/redirected.eml".parse().unwrap());
-                            } else if (redirect && path == "/jmap/redirected.eml"
-                                || path == want_path)
-                                && ok
-                            {
-                                match &body {
-                                    Some(b) if status == 200 => {
-                                        response =
-                                            hyper::Response::new(crate::common::full(b.clone()));
-                                    }
-                                    _ => {
-                                        *response.status_mut() =
-                                            hyper::StatusCode::from_u16(status).unwrap()
-                                    }
-                                }
-                            } else {
-                                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
-                            }
-                            Ok::<_, std::convert::Infallible>(response)
+    let seen = calls.clone();
+    let correct = valid.clone();
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (want_path, want_auth, body) = (want_path.clone(), want_auth.clone(), body.clone());
+            let (seen, correct) = (seen.clone(), correct.clone());
+            connections.spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let (want_path, want_auth, body) =
+                        (want_path.clone(), want_auth.clone(), body.clone());
+                    let (seen, correct) = (seen.clone(), correct.clone());
+                    async move {
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let got_cookie = req
+                            .headers()
+                            .get("cookie")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let path = req.uri().path().to_owned();
+                        let ok = auth == want_auth && (!cookie || got_cookie == "sid=trace-cookie");
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        let target = if redirect && n == 1 {
+                            "/jmap/redirected.eml"
+                        } else {
+                            &want_path
+                        };
+                        if !ok
+                            || req.method() != hyper::Method::GET
+                            || path != target
+                            || req.uri().query().is_some()
+                        {
+                            correct.store(false, Ordering::SeqCst);
                         }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        let mut response = hyper::Response::new(crate::common::full(""));
+                        if redirect && path == want_path {
+                            *response.status_mut() = hyper::StatusCode::FOUND;
+                            response
+                                .headers_mut()
+                                .insert("location", "/jmap/redirected.eml".parse().unwrap());
+                        } else if (redirect && path == "/jmap/redirected.eml" || path == want_path)
+                            && ok
+                        {
+                            match &body {
+                                Some(b) if status == 200 => {
+                                    response = hyper::Response::new(crate::common::full(b.clone()));
+                                }
+                                _ => {
+                                    *response.status_mut() =
+                                        hyper::StatusCode::from_u16(status).unwrap()
+                                }
+                            }
+                        } else {
+                            *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                        }
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
                 });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    Ok(Some(Download {
+        address,
+        task,
+        calls,
+        valid,
+        expected,
+    }))
+}
+
+// The t1..t14 setup order is fixed even though sequence IDs vary. These are
+// fixture matches in descending occurrence order, before pagination.
+fn report(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let matches: &[usize] = match case.label {
+        "empty" | "no-match" | "event-none" => &[],
+        "from" => &[12, 11, 1, 2, 8],
+        "to" | "to-underscore" => &[14, 13, 1, 2, 5, 6, 7, 8, 9, 10],
+        "from-wildcard" => &[14, 13, 12, 11, 1, 2, 3, 4, 6, 7, 8, 9, 10],
+        "event" => &[12, 3],
+        "status" => &[11, 1, 8],
+        "subject" => &[1, 2, 8],
+        "subject-wildcard" => &[4],
+        "subject-unicode" => &[3],
+        "combined" => &[1],
+        "date-from" | "date-offset" => &[14, 13, 12, 11, 1, 2, 3, 4, 5],
+        "date-to" => &[5, 6, 7, 8, 9, 10],
+        "date-range" => &[4, 5, 6, 7, 8],
+        "date-fraction" => &[10],
+        "date-micro" | "date-nanos" => &[12],
+        "bad-date" | "date-space" | "date-lower" | "date-offset-24" | "date-comma"
+        | "date-precision" | "date-invalid-day" | "date-leap-second" | "date-missing-zone"
+        | "date-empty" => return Ok(Reply::problem(400, "invalid filter")),
+        _ => &[14, 13, 12, 11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    };
+    let (limit, offset) = match case.label {
+        "limit" => (3, 0),
+        "offset" => (3, 3),
+        "max-limit" => (200, 0),
+        "plus-limit" => (2, 0),
+        "huge-offset" => (50, 1_000_000),
+        "past-end" => (50, 1000),
+        _ => (50, 0),
+    };
+    let mut records = Vec::new();
+    let mut csv =
+        String::from("message_id,event,from_addr,rcpt_addr,remote_host,details,occurred_at\n");
+    for &n in matches.iter().skip(offset).take(limit) {
+        let row = unique(
+            &case.before["events"],
+            "id",
+            &json!(case.seed.vars[format!("t{n}").as_str()]),
+        )?;
+        if case.action == "export" {
+            csv.push_str(&csv_record([
+                row["message_id"].as_str().ok_or("missing message id")?,
+                row["event"].as_str().ok_or("missing event")?,
+                row["from_addr"].as_str().ok_or("missing From")?,
+                row["rcpt_addr"].as_str().ok_or("missing recipient")?,
+                row["remote_host"].as_str().unwrap_or_default(),
+                row["details_text"].as_str().unwrap_or_default(),
+                &utc_seconds(&row["occurred_at"])?,
+            ]));
+        } else {
+            let mut event = json!({"id":row["id"],"messageId":row["message_id"],"event":row["event"],
+                "fromAddr":row["from_addr"],"rcptAddr":row["rcpt_addr"],"occurredAt":utc(&row["occurred_at"])?});
+            if !row["remote_host"].is_null() {
+                event["remoteHost"] = row["remote_host"].clone();
             }
-        }),
-        addr,
-    )))
+            if !row["details_text"].is_null() {
+                event["details"] = row["details"].clone();
+            }
+            records.push(event);
+        }
+    }
+    if case.action == "export" {
+        return Ok(Reply::csv(csv, "\"message-trace.csv\""));
+    }
+    Ok(Reply::json(
+        200,
+        json!({"records":records,"total":matches.len(),"limit":limit,"offset":offset}),
+    ))
+}
+
+fn timeline(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let id = percent_encoding::percent_decode_str(timeline_id(case.label)).decode_utf8()?;
+    let mut events = vec![];
+    for row in rows(&case.before["events"])?
+        .iter()
+        .filter(|r| r["message_id"] == id.as_ref())
+    {
+        events.push(json!({
+            "event":row["event"],"rcptAddr":row["rcpt_addr"],"fromAddr":row["from_addr"],
+            "remoteHost":row["remote_host"],"details":row["details"],"occurredAt":utc(&row["occurred_at"])?
+        }));
+    }
+    events.sort_by_key(|event| event["occurredAt"].to_string());
+    let mut body = json!({"messageId":id,"events":events,"queue":null,"multiRecipient":false});
+    let queue = rows(&case.before["queue"])?
+        .iter()
+        .filter(|q| q["message_id"] == id.as_ref())
+        .max_by_key(|q| q["queued_at"].as_str());
+    let Some(q) = queue else {
+        return Ok(Reply::json(200, body));
+    };
+    body["queue"] = json!({"status":q["status"],"attemptCount":q["attempt_count"],"nextAttemptAt":utc(&q["next_attempt_at"])?,
+        "lastError":q["last_error"],"rcptAddrs":q["rcpt_addrs"],"queuedAt":utc(&q["queued_at"])?});
+    body["multiRecipient"] = json!(rows(&q["rcpt_addrs"])?.len() > 1);
+    if !q["message_pk"].is_null() {
+        let (status, recipients) = delivery(case, id.as_ref(), None)?;
+        body["overallStatus"] = json!(status);
+        if !recipients.is_empty() {
+            body["recipients"] = json!(recipients);
+        }
+        if case.label == "queue-skew" {
+            body["detailExpired"] = json!(true);
+        }
+    }
+    Ok(Reply::json(200, body))
+}
+
+fn outbound(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let id: i64 = user_id(case.label, case.seed).parse()?;
+    let message = unique(&case.before["mail"]["messages"], "id", &json!(id))?;
+    let queue = rows(&case.before["queue"])?
+        .iter()
+        .filter(|q| q["message_pk"] == id)
+        .max_by_key(|q| q["queued_at"].as_str());
+    let subject = message["subject"]
+        .as_str()
+        .ok_or("missing sent subject")?
+        .replace(' ', "_");
+    let raw = message["raw_ref"].as_str().ok_or("missing raw reference")?;
+    let url = format!(
+        "{}/{}/{raw}/{subject}.eml",
+        case.jmap_base.ok_or("missing JMAP base")?,
+        case.a.mailbox
+    );
+    let key = raw.strip_prefix("raw-").ok_or("invalid sent fixture")?;
+    let (status, recipients) = delivery(case, &format!("<{key}@trace.test>"), queue)?;
+    Ok(Reply::json(
+        200,
+        json!({"direction":"outbound","auth":{},"raw":{"url":url,"sizeBytes":0},
+        "overallStatus":status,"recipients":recipients}),
+    ))
+}
+
+// Recipients are ordered by the severity of their last attempt. A missing
+// history for a terminal queue is distinct from a recipient still waiting.
+fn delivery(
+    case: &Case<'_>,
+    message: &str,
+    user_queue: Option<&Value>,
+) -> Result<(&'static str, Vec<Value>), BoxError> {
+    let (overall, expected): (&str, &[(&str, &str)]) = match message {
+        "<out1@trace.test>" => (
+            "delivered",
+            &[("r2", "bounced"), ("r3", "queued"), ("r1", "delivered")],
+        ),
+        "<out2@trace.test>" => ("queued", &[("p1", "queued")]),
+        "<out3@trace.test>" => ("delivered", &[]),
+        "<out4@trace.test>" => ("deferred", &[("u2", "deferred"), ("u1", "delivered")]),
+        "<out5@trace.test>" => (
+            "deferred",
+            &[("d1", "deferred"), ("d2", "deferred"), ("d3", "queued")],
+        ),
+        "<out6@trace.test>" => ("bounced", &[("b1", "bounced")]),
+        "<out7@trace.test>" => ("queued", &[]),
+        "<out8@trace.test>" => ("sending", &[("s2", "queued"), ("s1", "delivered")]),
+        "<dup@trace.test>" => ("queued", &[("new1", "queued"), ("new2", "queued")]),
+        _ => return Err("unrecognized delivery fixture".into()),
+    };
+    let mut recipients = vec![];
+    for &(local, status) in expected {
+        let email = format!("{local}@ext.test");
+        let mut attempts = vec![];
+        for row in rows(&case.before["attempts"])?
+            .iter()
+            .filter(|a| a["recipient_email"] == email)
+        {
+            attempts.push(json!({
+                "n":row["attempt_number"],"at":utc(&row["attempted_at"])?,"mxHost":row["mx_host"],
+                "smtpCode":row["smtp_code"],"smtpText":row["smtp_text"],"outcome":row["outcome"],"tls":row["tls"]
+            }));
+        }
+        let latest = attempts.last().unwrap_or(&Value::Null);
+        let delivered = match (status, user_queue) {
+            ("delivered", Some(q)) if !q["delivered_at"].is_null() => {
+                json!(utc(&q["delivered_at"])?)
+            }
+            ("delivered", _) => latest["at"].clone(),
+            _ => Value::Null,
+        };
+        let next = match (status, user_queue) {
+            ("deferred", Some(q)) => json!(utc(&q["next_attempt_at"])?),
+            _ => Value::Null,
+        };
+        recipients.push(
+            json!({"email":email,"status":status,"mxHost":latest["mxHost"],
+            "deliveredAt":delivered,"nextAttemptAt":next,"lastSmtpCode":latest["smtpCode"],
+            "lastSmtpText":latest["smtpText"],"attempts":attempts}),
+        );
+    }
+    Ok((overall, recipients))
+}
+
+/// The fixtures below describe the hops from origin to destination, with
+/// explicit UTC instants and delays independent of the production parser.
+fn hop(
+    index: usize,
+    from: &str,
+    by: &str,
+    date: &str,
+    timestamp: Option<&str>,
+    delay: Option<i64>,
+) -> Value {
+    let line = received(from, by, date);
+    let text = line
+        .trim_end()
+        .strip_prefix("Received: ")
+        .expect("fixture line");
+    json!({"index":index,"fromHost":from,"byHost":by,"withProtocol":"ESMTPS","ip":"203.0.113.5",
+        "rdns":format!("mx.{from}"),"timestamp":timestamp,"delayMs":delay,"tlsActive":true,
+        "isOurInfra":by=="mail.test","parseOk":true,"rawLine":text})
+}
+
+fn inbound(label: &str) -> Result<Reply, BoxError> {
+    let day = "Mon, 02 Oct 2026 10:00:00 +0000";
+    let ten = "2026-10-02T10:00:00Z";
+    let mut total = None;
+    let mut slowest = None;
+    let hops: Vec<Value> = match label {
+        "other" | "missing" | "negative-id" => return Ok(Reply::problem(404, "email not found")),
+        "bad-id" | "float-id" | "huge-id" => return Ok(Reply::problem(400, "invalid email ID")),
+        "inbound-no-listener"
+        | "plus-id"
+        | "inbound-non200"
+        | "inbound-server-error"
+        | "inbound-empty"
+        | "inbound-no-received"
+        | "inbound-hostile"
+        | "inbound-space-start"
+        | "inbound-invalid-utf8"
+        | "inbound-year-overflow" => Vec::new(),
+        "inbound-big" => vec![hop(0, "first.example", "mail.test", day, Some(ten), None)],
+        "inbound-folded" => vec![
+            json!({"index":0,"fromHost":"a.example","byHost":"mailserver","withProtocol":"ESMTP",
+            "ip":"10.0.0.1","rdns":"x.example","timestamp":ten,"delayMs":null,"tlsActive":false,
+            "isOurInfra":true,"parseOk":true,"rawLine":format!("from a.example (x.example [10.0.0.1]) by mailserver with ESMTP id 7; {day}")}),
+        ],
+        "inbound-body-non-utf8" => vec![
+            json!({"index":0,"fromHost":"a.example","byHost":"mailserver","withProtocol":"SMTP",
+            "timestamp":ten,"delayMs":null,"tlsActive":false,"isOurInfra":true,"parseOk":true,
+            "rawLine":format!("from a.example by mailserver with SMTP; {day}")}),
+        ],
+        "inbound-long-line" => vec![
+            json!({"index":0,"fromHost":"a".repeat(253),"timestamp":null,
+            "delayMs":null,"tlsActive":false,"isOurInfra":false,"parseOk":true,
+            "rawLine":format!("from {}","a".repeat(4096-5))}),
+        ],
+        "inbound-dates" => {
+            total = Some(10_000);
+            slowest = Some(4);
+            vec![
+                hop(
+                    0,
+                    "h5.example",
+                    "h4.example",
+                    "Mon, 02 Oct 2026 10:00:00.5 -0700 (PDT)",
+                    Some("2026-10-02T17:00:00.5Z"),
+                    None,
+                ),
+                hop(
+                    1,
+                    "h4.example",
+                    "h3.example",
+                    "2 Oct 26 10:00 EST",
+                    Some(ten),
+                    Some(-25_200_500),
+                ),
+                hop(2, "h3.example", "h2.example", "garbage", None, None),
+                hop(
+                    3,
+                    "h2.example",
+                    "h1.example",
+                    "Mon, 02 Oct 2026 09:59:50 +0000",
+                    Some("2026-10-02T09:59:50Z"),
+                    None,
+                ),
+                hop(4, "h1.example", "mail.test", day, Some(ten), Some(10_000)),
+            ]
+        }
+        "inbound-many" => {
+            // Only the first 100 header lines are retained. Their times go
+            // back a minute per hop except for the rollover from :00 to :59.
+            total = Some(3_540_000);
+            slowest = Some(40);
+            (0..100)
+                .map(|i| {
+                    let n = 99 - i;
+                    let minute = n % 60;
+                    let delay = match i {
+                        0 => None,
+                        40 => Some(3_540_000),
+                        _ => Some(-60_000),
+                    };
+                    hop(
+                        i,
+                        &format!("h{n}.example"),
+                        "mail.test",
+                        &format!("Mon, 02 Oct 2026 10:{minute:02}:00 +0000"),
+                        Some(&format!("2026-10-02T10:{minute:02}:00Z")),
+                        delay,
+                    )
+                })
+                .collect()
+        }
+        "inbound-success" | "inbound-cookie" | "inbound-subject" | "inbound-nosubject"
+        | "inbound-redirect" => {
+            total = Some(3_603_000);
+            slowest = Some(1);
+            vec![
+                hop(
+                    0,
+                    "origin.example",
+                    "relay.example",
+                    "Mon, 02 Oct 2026 10:00:00 +0100",
+                    Some("2026-10-02T09:00:00Z"),
+                    None,
+                ),
+                hop(
+                    1,
+                    "relay.example",
+                    "edge.test",
+                    "Mon, 02 Oct 2026 10:00:02 +0000",
+                    Some("2026-10-02T10:00:02Z"),
+                    Some(3_602_000),
+                ),
+                hop(
+                    2,
+                    "edge.test",
+                    "mail.test",
+                    "Mon, 02 Oct 2026 10:00:03 +0000",
+                    Some("2026-10-02T10:00:03Z"),
+                    Some(1000),
+                ),
+            ]
+        }
+        _ => return Err(format!("unknown inbound fixture {label}").into()),
+    };
+    let mut result = json!({"direction":"inbound","hopCount":hops.len(),"totalTransitMs":total,
+        "slowestHopIndex":slowest,"hops":hops});
+    if label == "inbound-many" {
+        result["truncated"] = json!(true);
+    }
+    Ok(Reply::json(200, result))
 }

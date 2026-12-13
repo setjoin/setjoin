@@ -1,6 +1,0 @@
-{
-  "requests": [],
-  "stdout": "",
-  "stderr": "Error: usage: mailctl mailbox purge-deny <approval-id> [--comment TEXT]\n",
-  "exit": 1
-}

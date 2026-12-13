@@ -1,4 +1,4 @@
-//! Scenario table for the #381 AD oracle: one entry per recorded case.
+//! Synthetic directory records and request inputs for the AD routes and worker.
 use setjoin_conformance::ldap_fake::Entry;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct Scenario {
     pub revoked: bool,
     /// Seeds no `ad_sync_*` rows at all when false.
     pub configured: bool,
-    /// `AD_SYNC_ENABLED` for Go and the Rust runtime.
+    /// `AD_SYNC_ENABLED` for the runtime.
     pub enabled: bool,
     pub discovery: Discovery,
     pub reach: Reach,
@@ -110,7 +110,7 @@ fn put(body: &'static str) -> Scenario {
 const TEST: &str = "/admin/ad/test-connection";
 const SYNC: &str = "/admin/ad/sync";
 
-/// (route, case) -> scenario; the golden is `ad-<route>-<case>.json`.
+/// Pair a public route and case label with synthetic test inputs.
 pub fn scenario(route: &str, case: &str) -> Scenario {
     let b = base();
     match (route, case) {
@@ -236,6 +236,66 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             expect: 500,
             ..post(SYNC)
         },
+        ("sync", "cursor-sequence") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"["1005"]"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-empty") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":""}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-leading-zero") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":"01005"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-mixed-case") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"UsN":"1005"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-negative") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":"-2"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-numeric") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":1005}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-missing") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"position":"1005"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-overflow") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":"9223372036854775808"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-noncanonical") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":"+2"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
+        ("sync", "cursor-unknown-field") => Scenario {
+            activate_source: true,
+            cursor: Some(r#"{"usn":"1005","cursor":"a"}"#),
+            expect: 500,
+            ..post(SYNC)
+        },
         ("sync", "srv") => Scenario {
             discovery: Discovery::Srv,
             dir: Dir::Fresh,
@@ -257,6 +317,7 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             ..b
         },
         ("health", "invalid") => Scenario {
+            expect: 400,
             path: "/admin/ad/health?x=%zz",
             configured: false,
             ..b
@@ -313,11 +374,11 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
             ..put(r#"{"ad_sync_password_enc":"[ENCRYPTED]"}"#)
         },
         ("config", "put-null") => Scenario {
-            expect: 204,
+            expect: 400,
             ..put("null")
         },
         ("config", "put-trailing") => Scenario {
-            expect: 204,
+            expect: 400,
             ..put(r#"{"ad_sync_interval_min":"30"} trailing"#)
         },
         ("config", "put-no-domain") => Scenario {
@@ -345,7 +406,7 @@ pub fn scenario(route: &str, case: &str) -> Scenario {
                 r#"{"ad_sync_domain":"ad.example.test","ad_sync_ldap_host":"127.0.0.1","ad_sync_password_enc":"pw"}"#,
             )
         },
-        _ => panic!("unknown AD oracle scenario {route}/{case}"),
+        _ => panic!("unknown AD test scenario {route}/{case}"),
     }
 }
 

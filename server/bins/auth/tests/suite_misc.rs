@@ -35,6 +35,9 @@ mod http_recorded;
 mod identity_fail_closed_454;
 #[path = "mfa_faults.rs"]
 mod mfa_faults;
+#[allow(dead_code)]
+#[path = "oidc_oracle/harness.rs"]
+pub mod provider;
 #[path = "oidc_config.rs"]
 mod oidc_config;
 #[path = "oidc_faults.rs"]
@@ -53,6 +56,9 @@ mod policy_runtime_db;
 mod push_delivery;
 #[path = "rp_secrets.rs"]
 mod rp_secrets;
+#[allow(dead_code)]
+#[path = "saml_oracle/harness.rs"]
+mod saml; // precheck: helper
 #[path = "saml_faults.rs"]
 mod saml_faults;
 #[path = "saml_interop.rs"]

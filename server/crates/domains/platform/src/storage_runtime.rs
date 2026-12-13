@@ -1,4 +1,5 @@
 //! Storage DR scans, orphaned blob reconciliation, and migration backfill runtime (#459).
+mod status;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
@@ -57,7 +58,7 @@ pub struct RefcountDrift {
 
 pub trait StorageObjectStore: MigrationSource {
     fn bucket_name(&self) -> String;
-    fn bucket_count(&self) -> BoxFuture<'_, usize>;
+    fn bucket_count(&self) -> BoxFuture<'_, Result<usize, String>>;
     fn stage_reactivation<'a>(
         &'a self,
         sha: &'a str,
@@ -201,93 +202,6 @@ impl StorageRuntime {
     pub fn with_migration_config(mut self, config: MigrationConfig) -> Self {
         self.migration = Arc::new(config);
         self
-    }
-
-    async fn seaweed(&self, path: &str) -> Result<Value, String> {
-        let response = self
-            .http
-            .get(format!("{}{path}", self.master))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let value: Value = response.json().await.map_err(|e| e.to_string())?;
-        if !value.is_object() && !value.is_null() {
-            return Err("invalid storage master document".into());
-        }
-        Ok(value)
-    }
-
-    pub async fn status(&self) -> Result<String, String> {
-        let cluster = self.seaweed("/cluster/status").await?;
-        let directory = self.seaweed("/dir/status").await.unwrap_or(Value::Null);
-        let mut topology = Vec::new();
-        let mut volumes = Vec::new();
-        fn push_datacenters(dcs: &[Value], topology: &mut Vec<Value>, volumes: &mut Vec<Value>) {
-            for dc in dcs.iter().filter(|d| d.is_object()) {
-                let dc_name = dc["Id"].as_str().unwrap_or("");
-                let mut racks = Vec::new();
-                if let Some(rack_list) = dc["Racks"].as_array() {
-                    for rack in rack_list.iter().filter(|r| r.is_object()) {
-                        let rack_name = rack["Id"].as_str().unwrap_or("");
-                        let nodes = rack["DataNodes"].as_array();
-                        racks.push(json!({"name": rack_name, "nodes": nodes.map_or(0, Vec::len)}));
-                        for node in nodes.into_iter().flatten().filter(|n| n.is_object()) {
-                            let vol_count = node["Volumes"]
-                                .as_array()
-                                .map(|a| a.len() as u64)
-                                .or_else(|| node["Volumes"].as_u64())
-                                .unwrap_or(0);
-                            volumes.push(json!({
-                                "url": node["Url"],
-                                "volumes": vol_count,
-                                "free": node["Free"],
-                                "max": node["Max"],
-                            }));
-                        }
-                    }
-                }
-                topology.push(json!({"name": dc_name, "racks": racks}));
-            }
-        }
-        if let Some(dcs) = directory["Topology"]["DataCenters"].as_array() {
-            push_datacenters(dcs, &mut topology, &mut volumes);
-        } else if let Some(centers) = directory["Topology"].as_object() {
-            for (name, center) in centers {
-                if let Some(dcs) = center["DataCenters"].as_array() {
-                    push_datacenters(dcs, &mut topology, &mut volumes);
-                    continue;
-                }
-                let mut racks = Vec::new();
-                if let Some(rack_map) = center.as_object() {
-                    for (rack_name, rack) in rack_map {
-                        let Some(nodes) = rack["DataNodes"].as_array() else {
-                            continue;
-                        };
-                        racks.push(json!({"name": rack_name, "nodes": nodes.len()}));
-                        for node in nodes.iter().filter(|n| n.is_object()) {
-                            volumes.push(json!({
-                                "url": node["Url"],
-                                "volumes": node["Volumes"].as_array().map_or(0, Vec::len),
-                                "free": node["Free"],
-                                "max": node["Max"],
-                            }));
-                        }
-                    }
-                }
-                topology.push(json!({"name": name, "racks": racks}));
-            }
-        }
-        let buckets = self.objects.bucket_count().await;
-        let response = json!({
-            "mode": "distributed",
-            "version": directory["Version"].as_str().unwrap_or(""),
-            "isLeader": cluster["IsLeader"].as_bool().unwrap_or(false),
-            "leader": cluster["Leader"].as_str().unwrap_or(""),
-            "buckets": {"count": buckets},
-            "topology": if topology.is_empty() { Value::Null } else { json!(topology) },
-            "volumes": if volumes.is_empty() { Value::Null } else { json!(volumes) },
-        });
-        Ok(format!("{}\n", crate::config::go_any(&response)))
     }
 
     pub async fn reconcile(
@@ -623,11 +537,8 @@ impl StorageRuntime {
         }
         if !matches!(target, "posix" | "backup_s3" | "oss") {
             return Err(StorageFailure::Problem(
-                500,
-                format!(
-                    "failed to create target driver: storage: unknown provider {}",
-                    setjoin_contracts::go_quote::quote(target.as_bytes())
-                ),
+                400,
+                "unknown storage provider".into(),
             ));
         }
         let config = &self.migration;
@@ -841,15 +752,12 @@ impl StorageRuntime {
     ) -> Result<String, StorageFailure> {
         let status = crate::storage::migration_row_status(factory, admin, id)
             .await
+            .map_err(|_| StorageFailure::Problem(500, "database error".into()))?
             .ok_or_else(|| StorageFailure::Problem(404, "migration not found".into()))?;
-        let quote = |s: &str| setjoin_contracts::go_quote::quote(s.as_bytes());
         if !matches!(status.as_str(), "dual_write" | "backfill") {
             return Err(StorageFailure::Problem(
                 409,
-                format!(
-                    "migration: not in a cancellable state: migration {id} is {}",
-                    quote(&status)
-                ),
+                format!("migration: not in a cancellable state: migration {id} is {status:?}"),
             ));
         }
         let run = {
@@ -864,8 +772,7 @@ impl StorageRuntime {
             return Err(StorageFailure::Problem(
                 409,
                 format!(
-                    "migration: no live run for this migration in this process: migration {id} (row status {})",
-                    quote(&status)
+                    "migration: no live run for this migration in this process: migration {id} (row status {status:?})"
                 ),
             ));
         };
@@ -886,7 +793,7 @@ impl StorageRuntime {
         .map_err(|_| {
             StorageFailure::Problem(
                 503,
-                "migration: cancel drain deadline expired — run goroutine still live".into(),
+                "migration: cancel drain deadline expired — worker still running".into(),
             )
         })?;
         match outcome {
@@ -904,8 +811,7 @@ impl StorageRuntime {
             other => Err(StorageFailure::Problem(
                 409,
                 format!(
-                    "migration: not in a cancellable state: migration {id} stopped at {} — not the cancelled outcome",
-                    quote(other)
+                    "migration: not in a cancellable state: migration {id} stopped at {other:?} — not the cancelled outcome"
                 ),
             )),
         }

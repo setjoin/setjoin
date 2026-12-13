@@ -3,7 +3,8 @@
 //! `upgrade_*` reducer with the verified actor and writes its JSONB verbatim (no trailing
 //! newline, no content-length games: `w.Write(raw)`). Reducer refusals with an updater code
 //! (BZ242-BZ251) are `reducererr.WriteClassified` problems; anything else is Go's fixed 500.
-use super::{bare, language, render, unknown_outcome};
+use setjoin_http_wire::response::status_problem;
+use super::{language, render, unknown_outcome};
 use super::{Body, RequestContext};
 use crate::upgrades as db;
 use hyper::{Method, Request, Response};
@@ -115,7 +116,7 @@ fn refused(
             c.scheme,
             id,
         ),
-        None => bare(500, FAILED, c.scheme, id),
+        None => status_problem(500, FAILED, c.scheme, id),
     }
 }
 
@@ -134,39 +135,25 @@ const BODY_CAP: usize = 64 << 10;
 /// Go's `decodeUpgradeJSON`: one object, strict fields, 64 KiB. `Ok(None)` is a JSON `null`
 /// (a no-op decode that leaves the zero request).
 async fn decode(r: &mut Request<Body>) -> Result<Option<Map<String, Value>>, &'static str> {
-    let (bytes, over) = setjoin_http_wire::input::read_capped(r, BODY_CAP)
+    setjoin_http_wire::input::read_bounded_json::<Map<String, Value>>(r, BODY_CAP)
         .await
-        .map_err(|_| "invalid upgrade request")?;
-    let fixed = setjoin_http_wire::input::go_json_bytes(&bytes);
-    let mut stream = serde_json::Deserializer::from_slice(&fixed).into_iter::<Value>();
-    let first = match stream.next() {
-        Some(Ok(value)) => value,
-        _ => return Err("invalid upgrade request"),
-    };
-    let object = match first {
-        Value::Object(map) => Some(map),
-        Value::Null => None,
-        _ => return Err("invalid upgrade request"),
-    };
-    if over || stream.next().is_some() {
-        return Err("upgrade request must contain one JSON object");
-    }
-    Ok(object)
+        .map(Some)
+        .map_err(|error| match error {
+            setjoin_http_wire::input::JsonBodyError::Trailing => {
+                "upgrade request must contain one JSON object"
+            }
+            _ => "invalid upgrade request",
+        })
 }
 
-/// Case-folded, strict member lookup (`DisallowUnknownFields`): a member naming no known
-/// field fails the decode; a repeated member is last-wins.
+/// Only the documented, exact request field names are accepted.
 fn members<'a>(
     map: &'a Map<String, Value>,
     known: &[&'static str],
 ) -> Result<BTreeMap<&'static str, &'a Value>, ()> {
     let mut found = BTreeMap::new();
     for (key, value) in map {
-        let folded = setjoin_http_wire::input::fold(key);
-        let Some(name) = known
-            .iter()
-            .find(|k| setjoin_http_wire::input::fold(k) == folded)
-        else {
+        let Some(name) = known.iter().find(|k| **k == key) else {
             return Err(());
         };
         found.insert(*name, value);
@@ -238,7 +225,7 @@ fn checks(v: Option<&&Value>) -> Result<String, ()> {
 }
 
 fn uuid(text: &str) -> Option<String> {
-    setjoin_contracts::ids::go_uuid(text).filter(|u| u != "00000000-0000-0000-0000-000000000000")
+    setjoin_contracts::ids::parse_nonzero_uuid(text)
 }
 
 use setjoin_http_wire::input::header_text as header;
@@ -350,7 +337,7 @@ pub async fn serve(
         *r.method(),
         Method::GET | Method::HEAD | Method::POST
     ));
-    let problem = |detail: &str| bare(400, detail, c.scheme, id);
+    let problem = |detail: &str| status_problem(400, detail, c.scheme, id);
     macro_rules! decoded {
         ($object:ident, $found:ident, $known:expr) => {
             let $object = match decode(&mut r).await {
@@ -386,7 +373,7 @@ pub async fn serve(
                 CommandOutcome::RolledBack(rejection) => match rejection {
                     setjoin_pg::Rejection::Statement(failure)
                     | setjoin_pg::Rejection::Body(failure) => refused(&failure, path, &r, c, id),
-                    _ => bare(500, FAILED, c.scheme, id),
+                    _ => status_problem(500, FAILED, c.scheme, id),
                 },
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
@@ -414,7 +401,7 @@ pub async fn serve(
                 return problem("invalid upgrade challenge id");
             };
             let Some((session, factor, amr)) = step_up(auth, &challenge) else {
-                return bare(
+                return status_problem(
                     403,
                     "fresh AAL2 step-up with two verified factors is required",
                     c.scheme,
@@ -556,7 +543,7 @@ pub async fn serve(
                 return problem("invalid recovery-set identity");
             };
             let Ok(schema) = i32::try_from(schema) else {
-                return bare(500, FAILED, c.scheme, id);
+                return status_problem(500, FAILED, c.scheme, id);
             };
             finish_write!(
                 db::recovery_set_record(

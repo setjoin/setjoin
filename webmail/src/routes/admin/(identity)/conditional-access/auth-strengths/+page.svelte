@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { parseError } from '$lib/errors';
+	import { parseError, problemDetail } from '$lib/errors';
 	import { Card, Badge, Button, Input, Select, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
 	import { t } from '$lib/i18n';
@@ -11,11 +11,11 @@
 	// ── Types ──
 	interface AuthStrength {
 		id: number;
+		slug: string;
 		name: string;
 		builtin: boolean;
 		min_acr: string;
-		combinations: string[][];
-		deleted_at?: string | null;
+		requirement: string[][];
 	}
 
 	// ── State ──
@@ -25,12 +25,14 @@
 
 	let showForm = $state(false);
 	let editing: AuthStrength | null = $state(null);
+	let formSlug = $state('');
 	let formName = $state('');
 	let formMinAcr = $state('aal1');
 	let formCombinations: string[][] = $state([[]]);
 	let showMatrixValidation = $state(false);
 	let saving = $state(false);
 	let formError = $state('');
+	const canSave = $derived(!saving && !!formName.trim() && !!formSlug.trim());
 
 	// Delete confirm (T2: type-to-confirm "DELETE")
 	let deleteTarget: AuthStrength | null = $state(null);
@@ -47,7 +49,6 @@
 		listError = '';
 		try {
 			const res = await adminFetch('/admin/conditional-access/auth-strengths-list');
-			if (!res.ok) throw new Error(String(res.status));
 			strengths = await res.json();
 		} catch (e) {
 			listError = parseError(e).message;
@@ -59,6 +60,7 @@
 	// ── CRUD ──
 	function openNew() {
 		editing = null;
+		formSlug = '';
 		formName = '';
 		formMinAcr = 'aal1';
 		formCombinations = [[]];
@@ -70,23 +72,28 @@
 	function openEdit(s: AuthStrength) {
 		if (s.builtin) return; // built-ins are read-only
 		editing = s;
+		formSlug = s.slug;
 		formName = s.name;
 		formMinAcr = s.min_acr;
-		formCombinations = s.combinations.map((r) => [...r]);
+		formCombinations = s.requirement.length ? s.requirement.map((r) => [...r]) : [[]];
 		showMatrixValidation = false;
 		formError = '';
 		showForm = true;
 	}
 
 	async function save() {
-		// validate: must have at least one non-empty combination
-		const valid = formCombinations.some((r) => r.length > 0);
-		if (!valid) {
+		if (!canSave) return;
+		if (!formCombinations.length || formCombinations.some((r) => !r.length)) {
 			showMatrixValidation = true;
 			return;
 		}
 
-		const body = { name: formName, min_acr: formMinAcr, combinations: formCombinations };
+		const body = {
+			slug: editing?.slug ?? formSlug.trim(),
+			name: formName,
+			min_acr: formMinAcr,
+			combinations: formCombinations
+		};
 		saving = true;
 		formError = '';
 		try {
@@ -94,21 +101,10 @@
 			const url = editing
 				? `/admin/conditional-access/auth-strengths/${editing.id}`
 				: '/admin/conditional-access/auth-strengths';
-			const res = await adminFetch(url, { method, body: JSON.stringify(body) });
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				formError = (err as Record<string, string>)?.message ?? String(res.status);
-				return;
-			}
-			const saved: AuthStrength = await res.json();
-			if (editing) {
-				const idx = strengths.findIndex((s) => s.id === editing!.id);
-				if (idx >= 0) strengths[idx] = saved;
-			} else {
-				strengths = [...strengths, saved];
-			}
+			await adminFetch(url, { method, body: JSON.stringify(body), onError: problemDetail });
 			showForm = false;
 			showToast(t('admin.conditional_access.auth_strength.saved_toast', { name: formName }));
+			await load();
 		} catch (e) {
 			formError = parseError(e).message;
 		} finally {
@@ -117,14 +113,19 @@
 	}
 
 	async function confirmDelete() {
-		if (!deleteTarget || !deleteConfirmEnabled) return;
+		if (!deleteTarget || !deleteConfirmEnabled || deleting) return;
 		const target = deleteTarget;
 		deleting = true;
 		try {
-			const res = await adminFetch(`/admin/conditional-access/auth-strengths/${target.id}`, { method: 'DELETE' });
-			if (!res.ok) throw new Error(String(res.status));
-			strengths = strengths.filter((s) => s.id !== target.id);
-			showToast(t('admin.conditional_access.auth_strength.deleted_toast', { name: target.name }));
+			await adminFetch(`/admin/conditional-access/auth-strengths/${target.id}`, { method: 'DELETE' });
+			// A 204 acknowledges the request even when the reducer retains this row.
+			await load();
+			if (listError) return;
+			if (strengths.some((s) => s.id === target.id)) {
+				showToast(t('admin.conditional_access.auth_strength.delete_retained', { name: target.name }), { variant: 'danger' });
+			} else {
+				showToast(t('admin.conditional_access.auth_strength.deleted_toast', { name: target.name }));
+			}
 		} catch (e) {
 			listError = parseError(e).message;
 		} finally {
@@ -202,7 +203,7 @@
 							</div>
 						</div>
 						<div class="as-combos">
-							{#each s.combinations as combo, ci}
+							{#each s.requirement as combo, ci (ci)}
 								{#if ci > 0}<span class="as-or-sep">OR</span>{/if}
 								<span class="as-combo-chip">{combo.join(' + ') || '—'}</span>
 							{/each}
@@ -237,22 +238,33 @@
 			? t('admin.conditional_access.auth_strength.form_edit')
 			: t('admin.conditional_access.auth_strength.form_new')}
 		wide={true}
-		onClose={() => (showForm = false)}
+		onClose={saving ? undefined : () => (showForm = false)}
 	>
 		{#snippet children()}
 			<div class="sj-form">
 				<Input
 					label={t('admin.conditional_access.auth_strength.name_label')}
-					value={formName}
-					oninput={(e) => (formName = (e.target as HTMLInputElement).value)}
+					bind:value={formName}
+					disabled={saving}
+					required
+				/>
+				<Input
+					label={t('admin.conditional_access.auth_strength.slug_label')}
+					hint={t('admin.conditional_access.auth_strength.slug_hint')}
+					bind:value={formSlug}
+					disabled={saving}
+					readonly={editing !== null}
+					mono
+					required
 				/>
 				<Select
 					label={t('admin.conditional_access.auth_strength.min_acr_label')}
 					value={formMinAcr}
+					disabled={saving}
 					options={ACR_OPTIONS}
 					onchange={(e) => (formMinAcr = (e.target as HTMLSelectElement).value)}
 				/>
-				<div class="sj-form-group">
+				<div class="sj-form-group" inert={saving}>
 					<span class="sj-form-label">Factor combinations</span>
 					<AuthStrengthMatrix
 						combinations={formCombinations}
@@ -266,11 +278,11 @@
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" disabled={saving} onclick={save}>
+			<Button variant="primary" disabled={!canSave} onclick={save}>
 				{#if saving}<Spinner size={16} />{/if}
 				{t('common.save')}
 			</Button>
-			<Button variant="secondary" onclick={() => (showForm = false)}>{t('common.cancel')}</Button>
+			<Button variant="secondary" disabled={saving} onclick={() => (showForm = false)}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}
@@ -289,7 +301,7 @@
 				</p>
 				<div class="sj-form-group">
 					<label class="sj-form-label" for="as-delete-type">
-						Type <strong>DELETE</strong> to confirm
+						{t('common.type_to_confirm', { value: 'DELETE' })}
 					</label>
 					<input
 						id="as-delete-type"

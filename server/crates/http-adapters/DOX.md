@@ -4,8 +4,31 @@
 
 Derive actor and mailbox scope from verified credentials. Retain the host's membership resolver when attaching an administrative worker store. Keep trusted proxy changes behind the configuration publisher. Callers receive a read handle so in-flight connections see reloads. Never grant in-process issuance or construct raw principals here.
 
+`guests_input` reads named guest request objects, checks exact JSON field names and preserves explicit nulls for nullable values. See [guest lifecycle](../domains/guests/DOX.md) for the profile and invitation rules.
+
 Session admission follows the EdgeContract mount. A literal root pattern such as `/api/openapi.full.json` keeps its leading segment. Mounted API patterns receive the inner path.
 
-Drive sharing returns results only after the read transaction commits. Missing ownership and a database failure lead to different outcomes.
+[Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. A version save under another editor's hard checkout returns 423 with `holderId`.
+
+Drive native-token issuance uses the same response functions for local signing
+and the delegated Auth service. Return the request ID, no-store directive
+and API headers on success and on refusal. Keep the CSRF check before
+credential processing and forward PolicyGate challenges unchanged.
+
+The [CardDAV directory](../domains/calendar/carddav.DOX.md#global-address-list)
+uses the worker credential for visibility-filtered reads. Propagate query, row
+and rollback failures to the domain before returning members. A failed
+[CalDAV timezone refresh](../domains/calendar/DOX.md#caldav-http-slice-426)
+invalidates the whole cache so the next request reads the owned definition.
+Verify both paths with the `carddav` and `caldav` targets.
 
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
+
+## Request and error contracts (#760)
+
+`RequestContext::problem` passes the listener scheme and request ID to the
+[shared HTTP builder](../http-wire/DOX.md). Use the instance and reducer
+variants for errors with a public resource path or a business error code.
+Do not expose raw database messages. Preserve the method list, authentication
+challenge and operation ID where required. Validate complete JSON and request
+text before mutation and propagate all row, decode and transaction failures.

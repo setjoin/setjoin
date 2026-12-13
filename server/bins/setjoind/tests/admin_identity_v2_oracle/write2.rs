@@ -1,4 +1,4 @@
-//! Source document, secret and dry-run cases of the `idv2-sources` write oracle.
+//! Source document, mapping and directory test requests.
 use super::write::{Ctx, Plan};
 use super::{ALPHA_KEY, BETA_KEY, GAMMA_KEY};
 use crate::common::BoxError;
@@ -50,7 +50,6 @@ fn doc(key: &str, name: &str, spec: serde_json::Value) -> serde_json::Value {
 
 const LDAP_SPEC: &str = r#"{"type":"ldap","baseDN":"dc=example,dc=test","subjectAttribute":"entryUUID","endpoint":{"host":"ldap.test","port":636,"tls":"ldaps"}}"#;
 
-/// Seals the stored documents the cases start from (what Go's apply would have stored).
 pub async fn seal_fixtures(
     owner: &tokio_postgres::Client,
     codec: &setjoin_config_secret::ConfigSecretCodec,
@@ -142,13 +141,12 @@ pub async fn mapping_fixtures(
 
 fn mappings_plan(c: &Ctx<'_>) -> Plan {
     let label = c.label;
-    let mut headers: Vec<(String, String)> = vec![
+    let headers: Vec<(String, String)> = vec![
         ("content-type".into(), "application/json".into()),
         ("x-audit-reason".into(), REASON.into()),
     ];
     let (mut kind, mut id) = ("saml".to_string(), "admin7-idp-a".to_string());
-    let mut body = r#"[{"idp_group":"eng","distribution_group_id":5,"department_id":9},{"IDP_GROUP":"ops <&>"}]"#.to_string();
-    let mut wanted = 204;
+    let mut body = r#"[{"idp_group":"eng","distribution_group_id":5,"department_id":9},{"idp_group":"ops <&>"}]"#.to_string();
     let mut repeat = false;
     match label {
         "repeat" => repeat = true,
@@ -159,67 +157,48 @@ fn mappings_plan(c: &Ctx<'_>) -> Plan {
         "with-role" => body = r#"[{"idp_group":"audit","admin_role":"auditor"}]"#.into(),
         "role-no-manage" => {
             body = r#"[{"idp_group":"audit","admin_role":"auditor"}]"#.into();
-            wanted = 403
         }
         "role-perm-missing" => {
             body = r#"[{"idp_group":"audit","admin_role":"read_only"}]"#.into();
-            wanted = 403
         }
         "unknown-role" => {
             body = r#"[{"idp_group":"audit","admin_role":"root"}]"#.into();
-            wanted = 400
         }
         "invalid-type" => {
             kind = "ldap".into();
-            wanted = 400
         }
         "oidc-missing" => {
             kind = "oidc".into();
             id = "admin7zz".into();
-            wanted = 404
         }
         "saml-missing" => id = "admin7-nothing".into(),
         "bad-json" => {
             body = "[{\"idp_group\":".into();
-            wanted = 400
         }
         "null-body" => body = "null".into(),
         "not-array" => {
             body = r#"{"idp_group":"eng"}"#.into();
-            wanted = 400
         }
         "bad-type" => {
             body = r#"[{"idp_group":7}]"#.into();
-            wanted = 400
         }
         "empty-group" => {
             body = r#"[{"idp_group":"  "}]"#.into();
-            wanted = 400
         }
         "control-char" => {
             body = "[{\"idp_group\":\"a\\u0001b\"}]".into();
-            wanted = 400
         }
         "long-group" => {
             body = format!("[{{\"idp_group\":\"{}\"}}]", "g".repeat(1025));
-            wanted = 400
         }
         "too-many" => {
             body = format!("[{}]", vec!["{\"idp_group\":\"g\"}"; 101].join(","));
-            wanted = 400
         }
+        "folded" => body = body.replace("idp_group", "IDP_GROUP"),
+        "duplicate" => body = r#"[{"idp_group":"first","idp_group":"second"}]"#.into(),
         "trailing" => body = r#"[{"idp_group":"eng"}] garbage"#.into(),
-        "scoped" | "denied" => wanted = 403,
         _ => {}
     }
-    let shown = if label == "long-group" {
-        "[{\"idp_group\":\"<1025 g>\"}]".to_string()
-    } else if label == "too-many" {
-        "[101 x {\"idp_group\":\"g\"}]".to_string()
-    } else {
-        body.clone()
-    };
-    headers.retain(|_| true);
     let path = "/admin/identity/group-mappings/{type}/{id}"
         .replace("{type}", &kind)
         .replace("{id}", &id);
@@ -228,10 +207,8 @@ fn mappings_plan(c: &Ctx<'_>) -> Plan {
         path,
         headers,
         body,
-        shown_body: shown,
         repeat,
         repeat_headers: vec![],
-        wanted,
     }
 }
 
@@ -246,7 +223,6 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
         ("x-audit-reason".into(), REASON.into()),
         ("idempotency-key".into(), IDEM.into()),
     ];
-    let mut wanted = 200;
     let mut repeat = false;
     let mut repeat_headers: Vec<(String, String)> = vec![];
     let mut key = match action {
@@ -278,7 +254,6 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
         "bad-ad-subject" => document["spec"] = serde_json::from_str(r#"{"type":"ad","baseDN":"dc=x","subjectAttribute":"cn","endpoint":{"host":"h","port":636,"tls":"ldaps"}}"#).unwrap(),
         "bad-capability" => document["spec"] = json!({"type": "scim", "capabilities": {"fly": true}}),
         "unknown-field-doc" => document["extra"] = json!(1),
-        // Decode errors whose text is Go's `encoding/json` wording (#412).
         "doc-string" => document = json!("x"),
         "doc-array" => document = json!([1]),
         "doc-number" => document = json!(5),
@@ -339,10 +314,6 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
     if action == "plan" {
         headers.retain(|(k, _)| matches!(k.as_str(), "content-type"));
     }
-    if action == "create" {
-        wanted = 201;
-    }
-    let mut shown = body.clone();
     match label {
         "repeat" => {
             repeat = true;
@@ -350,16 +321,11 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
                 repeat_headers.push(("if-match".into(), "\"1\"".into()));
             }
         }
-        "scoped" | "denied" => wanted = 403,
         "bad-json" => {
             body = "{\"document\":".into();
-            shown = body.clone();
-            wanted = 400
         }
         "unknown-field" => {
             body = body.replacen('{', "{\"extra\":1,", 1);
-            shown = body.clone();
-            wanted = 400
         }
         "doc-null" => {
             body = if action == "plan" {
@@ -367,147 +333,63 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
             } else {
                 json!({"document": null, "reason": REASON, "idempotencyKey": IDEM}).to_string()
             };
-            shown = body.clone();
-            wanted = 400;
         }
         "doc-missing" => {
             body = json!({"reason": REASON, "idempotencyKey": IDEM}).to_string();
-            shown = body.clone();
-            wanted = 400
         }
-        "bad-api-version"
-        | "bad-metadata"
-        | "spec-no-type"
-        | "spec-unknown-field"
-        | "unknown-type"
-        | "bad-endpoint"
-        | "bad-ad-subject"
-        | "bad-capability"
-        | "unknown-field-doc"
-        | "path-mismatch"
-        | "doc-string"
-        | "doc-array"
-        | "doc-number"
-        | "doc-bool"
-        | "doc-api-type"
-        | "doc-kind-type"
-        | "doc-kind-object"
-        | "doc-metadata-string"
-        | "doc-metadata-array"
-        | "doc-key-type"
-        | "doc-display-type"
-        | "doc-type-before-unknown"
-        | "doc-unknown-before-type"
-        | "doc-metadata-unknown-before-type"
-        | "doc-metadata-type-before-unknown" => wanted = 400,
         "if-match-new" => {
             headers.push(("if-match".into(), "\"1\"".into()));
-            wanted = 412
         }
         "key-mismatch" => {
             headers.retain(|(k, _)| k != "idempotency-key");
             headers.push(("idempotency-key".into(), IDEM_OTHER.into()));
-            wanted = 400
         }
         "bad-idem" => {
             headers.retain(|(k, _)| k != "idempotency-key");
             headers.push(("idempotency-key".into(), "nope".into()));
-            wanted = 400
         }
         "reason-mismatch" => {
             headers.retain(|(k, _)| k != "x-audit-reason");
             headers.push(("x-audit-reason".into(), "another".into()));
-            wanted = 400
         }
         "oversize" => {
             if matches!(action, "secret-set" | "secret-rotate") {
                 body = "x".repeat(70000);
-                shown = "<70000 x>".into();
-                wanted = 413;
             } else {
                 body = json!({"document": document, "reason": "x".repeat(70000), "idempotencyKey": IDEM}).to_string();
-                shown =
-                    "{\"document\":<doc>,\"reason\":\"<70000 x>\",\"idempotencyKey\":...}".into();
-                wanted = 413;
-            }
-        }
-        "stale" => {
-            wanted = if matches!(action, "dry-run") {
-                412
-            } else {
-                412
             }
         }
         "no-if-match" => {
             headers.retain(|(k, _)| k != "if-match");
-            wanted = 412
         }
         "not-draft" => {
             key = ALPHA_KEY.to_string();
-            wanted = 409
         }
         "bad-media" => {
             headers.retain(|(k, _)| k != "content-type");
             headers.push(("content-type".into(), "text/plain".into()));
-            wanted = 415
         }
         "bad-name" => {
             name = "nope".into();
-            wanted = 400
         }
         "bad-key" => {
             key = "-bad".into();
-            wanted = 400
         }
         "missing-source" => {
             key = "admin7-nothing".into();
-            wanted = 404
         }
         "empty" => {
             body.clear();
-            shown.clear();
-            wanted = 400
         }
         "not-configured" => {
             key = GAMMA_KEY.into();
             name = "bearerToken".into();
-            wanted = 409
         }
         "set-gamma" => {
             key = GAMMA_KEY.into();
             name = "bearerToken".into();
-            wanted = if action == "secret-set" { 202 } else { 409 }
         }
-        "blockers" => wanted = 200,
-        "invalid-doc" => wanted = 409,
-        "success" if matches!(action, "secret-set" | "secret-rotate" | "dry-run") => {
-            wanted = if action == "dry-run" { 202 } else { 202 }
-        }
-        "changed" | "unchanged" | "success" | "exists" | "ad" => {}
-        "etag-match" => {}
         _ => {}
-    }
-    if action == "dry-run" && label == "repeat" {
-        // Validation bumps the generation, so the identical second request is stale.
-        wanted = 412;
-    }
-    if action == "dry-run" && label == "success" {
-        wanted = 202;
-    }
-    if is_probe(action, label) && matches!(label, "probe-reachable" | "probe-ad") {
-        wanted = 202;
-    }
-    if action == "dry-run" && label == "blockers" {
-        wanted = 200;
-    }
-    if action == "dry-run" && label == "missing-source" {
-        wanted = 404;
-    }
-    if action == "put" && label == "success" {
-        wanted = 200;
-    }
-    if action == "create" && label == "exists" {
-        wanted = 200;
     }
     if matches!(action, "secret-set" | "secret-rotate") && label != "stale" {
         let current = if key == GAMMA_KEY { "1" } else { "5" };
@@ -515,17 +397,6 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
         if label != "no-if-match" {
             headers.push(("if-match".into(), format!("\"{current}\"")));
         }
-    }
-    if matches!(action, "secret-set" | "secret-rotate") && label == "repeat" {
-        // The first call bumps the generation, so the identical second one is stale.
-        wanted = 412;
-    }
-    if action == "put" && label == "repeat" {
-        // The first PUT bumps the generation, so the identical second one is stale.
-        wanted = 412;
-    }
-    if action == "create" && label == "repeat" {
-        wanted = 409;
     }
     let path = pattern
         .replace("{sourceKey}", &key)
@@ -535,15 +406,11 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
         path,
         headers,
         body,
-        shown_body: shown,
         repeat,
         repeat_headers,
-        wanted,
     }
 }
 
-/// The fake directory behind a `probe-*` case. Its test CA is trusted by this
-/// process and, through `GOFREE_ORACLE_EXTRA_ENV`, by the recorded Go process.
 pub async fn start_probe_directory(
     label: &str,
 ) -> Result<Option<setjoin_conformance::ldap_fake::FakeLdap>, BoxError> {
@@ -551,10 +418,6 @@ pub async fn start_probe_directory(
     let ca = std::env::temp_dir().join("setjoin-idv2-probe-ca.pem");
     std::fs::write(&ca, CA_PEM)?;
     std::env::set_var("SSL_CERT_FILE", &ca);
-    std::env::set_var(
-        "GOFREE_ORACLE_EXTRA_ENV",
-        "SSL_CERT_FILE=/src/server/tests/conformance/directory-sync/ldap-fixture/ca.pem",
-    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     PROBE_PORT.store(
         listener.local_addr()?.port(),

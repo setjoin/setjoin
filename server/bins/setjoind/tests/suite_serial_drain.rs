@@ -2,8 +2,7 @@
 
 #[allow(dead_code)]
 pub mod common;
-#[allow(dead_code)]
-pub mod drain_oracle;
+mod delivered; // precheck: helper
 #[allow(dead_code)]
 #[path = "drive_workers_oracle/fake_s3.rs"]
 pub mod fake_s3;
@@ -11,7 +10,7 @@ pub mod fake_s3;
 #[path = "common/meet_peripherals.rs"]
 pub mod meet_peripherals;
 #[allow(dead_code)]
-#[path = "drain_oracle/peers.rs"]
+#[path = "drain/peers.rs"]
 pub mod peers;
 
 #[path = "blob_cleanup_recorded.rs"]

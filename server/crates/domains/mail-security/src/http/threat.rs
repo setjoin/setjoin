@@ -29,9 +29,8 @@ pub async fn handle(
     let head = r.method() == hyper::Method::HEAD;
     let path = r.uri().path().to_owned();
     let lang = accept_language(r.headers());
-    let problem = |p: Problem<'_>| {
-        render_problem(&p.instance(&segment_path(&path)), Some(&lang), c.scheme, id)
-    };
+    let problem =
+        |p: Problem| render_problem(&p.instance(&segment_path(&path)), Some(&lang), c.scheme, id);
     let simple = |status: u16, detail: &str| problem(Problem::new(status, detail));
     let internal = || {
         problem(
@@ -102,27 +101,21 @@ pub async fn handle(
             }
         }
         Action::IpRuleCreate => {
-            let Ok(body) = input::lenient::<input::IpRule>(&mut r).await else {
+            let Ok(body) = input::request::<input::IpRule>(&mut r).await else {
                 return simple(
                     400,
                     "request body must be JSON with cidr, action, and description fields",
                 );
             };
             if let Err(error) = db::parse_prefix(&body.cidr) {
-                return simple(
-                    400,
-                    &format!(
-                        "invalid CIDR {}: {error}",
-                        setjoin_contracts::go_quote::quote(body.cidr.as_bytes())
-                    ),
-                );
+                return simple(400, error);
             }
             if body.action != "allow" && body.action != "block" {
                 return simple(
                     400,
                     &format!(
                         "action must be 'allow' or 'block', got {}",
-                        setjoin_contracts::go_quote::quote(body.action.as_bytes())
+                        crate::s(&body.action)
                     ),
                 );
             }

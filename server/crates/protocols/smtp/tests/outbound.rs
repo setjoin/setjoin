@@ -1,58 +1,54 @@
-//! Outbound worker recordings replay without Go.
+//! Real queue ticks against a loopback SMTP peer and persisted attempts.
 use crate::support;
-use serde_json::Value;
 use support::replay;
 #[tokio::test]
-async fn delivered_and_repeated_tick_match_recorded_go() {
+async fn a_second_tick_does_not_duplicate_delivery() {
     replay(
-        include_str!("../oracle/outbound-go.json"),
+        include_str!("../oracle/outbound-requests.json"),
         "all-delivered-repeat",
     )
     .await
 }
 
 #[tokio::test]
-async fn partial_delivery_names_the_accepted_recipient_like_go() {
+async fn partial_delivery_names_the_accepted_recipient() {
     replay(
-        include_str!("../oracle/outbound-partial-go.json"),
+        include_str!("../oracle/outbound-partial-requests.json"),
         "partial-first-rejected",
     )
     .await
 }
 
 #[tokio::test]
-async fn failed_recipients_retry_and_bounce_with_go_backoff() {
-    let corpus = include_str!("../oracle/outbound-retry-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn failed_recipients_retry_and_bounce_on_schedule() {
+    let corpus = include_str!("../oracle/outbound-retry-requests.json");
+    for case in support::cases(corpus, 7) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn invalid_inputs_data_failures_and_mx_fallback_match_go() {
-    let corpus = include_str!("../oracle/outbound-errors-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn invalid_inputs_data_failures_and_mx_fallback() {
+    let corpus = include_str!("../oracle/outbound-errors-requests.json");
+    for case in support::cases(corpus, 12) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn starttls_and_admin_policy_match_recorded_go() {
-    let corpus = include_str!("../oracle/outbound-tls-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn starttls_capabilities_and_admin_policy() {
+    let corpus = include_str!("../oracle/outbound-tls-requests.json");
+    for case in support::cases(corpus, 6) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn oldest_ten_due_queue_items_deliver_concurrently_like_go() {
+async fn oldest_ten_due_queue_items_deliver_concurrently() {
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
         replay(
-            include_str!("../oracle/outbound-batch-go.json"),
+            include_str!("../oracle/outbound-batch-requests.json"),
             "oldest-ten-concurrent",
         ),
     )
@@ -61,13 +57,12 @@ async fn oldest_ten_due_queue_items_deliver_concurrently_like_go() {
 }
 
 #[tokio::test]
-async fn envelope_controls_are_rejected_before_any_mail_command_like_go() {
-    let corpus = include_str!("../oracle/outbound-envelope-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
+async fn envelope_controls_are_rejected_before_any_mail_command() {
+    let corpus = include_str!("../oracle/outbound-envelope-requests.json");
+    for case in support::cases(corpus, 3) {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            replay(corpus, case["case"]["name"].as_str().unwrap()),
+            replay(corpus, case["name"].as_str().unwrap()),
         )
         .await
         .unwrap()
@@ -75,13 +70,12 @@ async fn envelope_controls_are_rejected_before_any_mail_command_like_go() {
 }
 
 #[tokio::test]
-async fn remote_command_and_data_timeouts_match_go() {
-    let corpus = include_str!("../oracle/outbound-timeout-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
+async fn remote_command_and_data_timeouts_defer_the_queue() {
+    let corpus = include_str!("../oracle/outbound-timeout-requests.json");
+    for case in support::cases(corpus, 4) {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            replay(corpus, case["case"]["name"].as_str().unwrap()),
+            replay(corpus, case["name"].as_str().unwrap()),
         )
         .await
         .unwrap()
@@ -89,18 +83,17 @@ async fn remote_command_and_data_timeouts_match_go() {
 }
 
 #[tokio::test]
-async fn lost_database_connections_preserve_go_independent_statements() {
-    let corpus = include_str!("../oracle/outbound-db-fault-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn queue_and_trace_commit_together_across_connection_loss() {
+    let corpus = include_str!("../oracle/outbound-db-fault-requests.json");
+    for case in support::cases(corpus, 4) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn future_queue_backlog_and_admin_alerts_match_go() {
+async fn future_queue_backlog_notifies_administrators() {
     replay(
-        include_str!("../oracle/outbound-backlog-go.json"),
+        include_str!("../oracle/outbound-backlog-requests.json"),
         "future-backlog-alert",
     )
     .await
@@ -109,7 +102,7 @@ async fn future_queue_backlog_and_admin_alerts_match_go() {
 #[tokio::test]
 async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_missing_trace() {
     use futures_util::FutureExt;
-    let corpus = include_str!("../oracle/outbound-go.json");
+    let corpus = include_str!("../oracle/outbound-requests.json");
     for (table, action, body) in [
         ("delivery_attempts", "INSERT", "RETURN NULL;"),
         ("delivery_attempts", "INSERT", "NEW.recipient_email='wrong@dest.test'; RETURN NEW;"),
@@ -117,11 +110,11 @@ async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_mis
         ("message_trace", "INSERT", "RETURN NULL;"),
     ] {
         replay(corpus, "all-delivered-repeat").await;
-        let install = format!("CREATE FUNCTION public.gofree_smtp3_mutant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} END $$; CREATE TRIGGER gofree_smtp3_mutant BEFORE {action} ON {table} FOR EACH ROW EXECUTE FUNCTION public.gofree_smtp3_mutant();");
-        let result = std::panic::AssertUnwindSafe(support::replay_mutant(corpus, "all-delivered-repeat", &install)).catch_unwind().await;
+        let install = format!("CREATE FUNCTION public.test_smtp_observation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} END $$; CREATE TRIGGER test_smtp_observation BEFORE {action} ON {table} FOR EACH ROW EXECUTE FUNCTION public.test_smtp_observation();");
+        let result = std::panic::AssertUnwindSafe(support::replay_with_db_fault(corpus, "all-delivered-repeat", &install)).catch_unwind().await;
         let panic = result.expect_err("observer accepted a changed worker effect");
         let message = panic.downcast_ref::<String>().map(String::as_str).or_else(||panic.downcast_ref::<&str>().copied()).unwrap_or("");
-        assert!(message.contains("committed effects"), "a transport/setup error is not a rejected mutant: {message}");
+        assert!(message.contains("committed effects"), "a transport/setup error is not an observation mismatch: {message}");
     }
 }
 
@@ -234,7 +227,7 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
     }
 
     let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),
@@ -298,4 +291,37 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
         .await
         .unwrap();
+}
+
+#[test]
+fn data_frame_preserves_line_boundaries_and_escapes_initial_dots() {
+    use setjoin_smtp::mail_auth::outbound_data_frame;
+    for (raw, wire) in [
+        ("", ".\r\n"),
+        ("abc", "abc\r\n.\r\n"),
+        ("abc\r\n", "abc\r\n.\r\n"),
+        ("abc\r\n\r\n", "abc\r\n\r\n.\r\n"),
+        (".abc\n.\r..end", "..abc\r\n..\r\n...end\r\n.\r\n"),
+    ] {
+        assert_eq!(
+            outbound_data_frame(raw.as_bytes()),
+            wire.as_bytes(),
+            "DATA framing of {raw:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn envelope_timeouts_preserve_the_failure_stage() {
+    let mut input =
+        support::cases(include_str!("../oracle/outbound-timeout-requests.json"), 4).remove(0);
+    for stage in ["mail", "rcpt"] {
+        let name = format!("timeout-{stage}");
+        input["name"] = name.clone().into();
+        input["hang_at"] = stage.into();
+        let corpus = serde_json::to_string(&[&input]).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), replay(&corpus, &name))
+            .await
+            .unwrap();
+    }
 }

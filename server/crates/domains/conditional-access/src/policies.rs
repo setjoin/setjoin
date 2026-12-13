@@ -6,50 +6,40 @@ use super::{done, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 
-/// One refusal as Go's `httputil.WriteError(w, caErrorStatus(err), caErrorDetail(err))`.
+/// Stable public error fields for a conditional access operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Projected {
     pub status: u16,
     pub detail: String,
 }
 
-/// Go's `caErrorStatus`/`caErrorDetail` over a database failure.
+/// Match only recognized reducer classes. SQL messages and hints are internal.
 pub fn project(error: &StatementFailure) -> Projected {
-    let text = |hint: &Option<String>| match hint {
-        Some(h) if !h.is_empty() => h.clone(),
-        _ => error.message.clone(),
-    };
-    let code = error.sqlstate.as_deref().unwrap_or("");
-    if code == "23514" {
-        return Projected {
-            status: 400,
-            detail: text(&error.hint),
-        };
-    }
-    // #249: unique priority constraint on active policies (`23505`) is a 409 Conflict, not 500.
-    // Scoped strictly to `ca_policies_priority_unique_idx` so unrelated unique indexes
-    // (e.g. named locations / auth strengths) keep their existing error projection.
-    if code == "23505" && error.message.contains("ca_policies_priority_unique_idx") {
-        return Projected {
-            status: 409,
-            detail: "another active policy already uses this priority".into(),
-        };
-    }
-    let status = match code {
-        "BZ080" | "BZ087" | "BZ093" | "BZ095" => 409,
-        "BZ081" | "BZ086" | "BZ091" => 404,
-        "BZ082" | "BZ085" | "BZ094" | "BZ097" | "BZ098" => 400,
-        "BZ088" | "BZ090" | "BZ092" => 422,
-        _ => {
-            return Projected {
-                status: 500,
-                detail: "request failed".into(),
-            }
+    let (status, detail) = match error.sqlstate.as_deref().unwrap_or_default() {
+        "23505" if error.message.contains("ca_policies_priority_unique_idx") => {
+            (409, "another active policy already uses this priority")
         }
+        "23514" => (400, "invalid conditional access document"),
+        "BZ080" => (409, "policy would lock out administrators"),
+        "BZ081" => (404, "policy not found"),
+        "BZ082" => (400, "at least one break-glass administrator is required"),
+        "BZ085" => (400, "unknown policy template"),
+        "BZ086" => (404, "policy audit entry not found"),
+        "BZ087" => (409, "another active policy already uses this priority"),
+        "BZ088" => (422, "unsupported policy schema version"),
+        "BZ090" => (422, "invalid policy import"),
+        "BZ091" => (404, "policy reference not found"),
+        "BZ092" => (422, "mode must be merge, replace or prune"),
+        "BZ093" => (409, "another active location already uses this name"),
+        "BZ094" => (400, "built-in authentication strengths cannot be deleted"),
+        "BZ095" => (409, "device state conflict"),
+        "BZ097" => (400, "invalid conditional access request"),
+        "BZ098" => (400, "invalid session control"),
+        _ => (500, "request failed"),
     };
     Projected {
         status,
-        detail: text(&error.hint),
+        detail: detail.into(),
     }
 }
 
@@ -88,16 +78,6 @@ pub fn compact(text: &str) -> String {
     out
 }
 
-/// Test-only: restores frozen Go's missing tenant filter (feature `oracle-mutants`).
-pub(crate) fn open() -> bool {
-    setjoin_contracts::mutants::on("ca-policy-foreign")
-}
-
-/// Test-only: restores the missing priority floor (a scoped admin ahead of org-wide policies).
-fn ahead() -> bool {
-    setjoin_contracts::mutants::on("ca-priority-ahead")
-}
-
 /// Owner decision 2026-11-06 (#467, #510): whether the caller may give a policy `priority` (or
 /// rebuild the `audit` snapshot's priority).
 pub async fn priority_allowed(
@@ -107,7 +87,7 @@ pub async fn priority_allowed(
     audit: Option<i64>,
 ) -> Result<bool, StatementFailure> {
     let user = admin.actor().get();
-    let ahead_flag = ahead();
+    let ahead_flag = false;
     let rows = factory
         .run_admin_read_contract(
             admin,
@@ -141,7 +121,7 @@ pub async fn gate(
     read: bool,
 ) -> Result<Gate, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     let (scope_type, scope_target) = scope.map_or((None, None), |(a, b)| (Some(a), Some(b)));
     let contract = if read {
         &sql::POLICY_GATE_READ
@@ -167,11 +147,11 @@ pub async fn gate(
     }
 }
 
-/// The 404 Go's reducers give a missing policy (BZ081), reused for an unreachable one.
+/// Return the same response for missing and unreachable policies.
 pub fn not_found() -> Projected {
     Projected {
         status: 404,
-        detail: "no conditional_access_policy row with the given id".into(),
+        detail: "policy not found".into(),
     }
 }
 
@@ -181,9 +161,6 @@ pub async fn user_in_reach(
     admin: &AdminPermissionProof,
     user: i64,
 ) -> Result<bool, StatementFailure> {
-    if open() {
-        return Ok(true);
-    }
     let actor_id = admin.actor().get();
     let rows = factory
         .run_admin_read_contract(admin, &sql::USER_IN_REACH, &[&actor_id, &user])
@@ -200,9 +177,6 @@ pub async fn org_wide(
     admin: &AdminPermissionProof,
     read: bool,
 ) -> Result<bool, StatementFailure> {
-    if open() {
-        return Ok(true);
-    }
     let user = admin.actor().get();
     let contract = if read {
         &sql::ORG_WIDE_READ
@@ -225,7 +199,7 @@ pub async fn list(
     include_deleted: bool,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     let rows = factory
         .run_admin_read_contract(
             admin,
@@ -262,7 +236,7 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// The create/update request after Go's decoding.
+/// The validated create or update request.
 pub struct Policy<'a> {
     pub name: &'a str,
     pub description: &'a str,
@@ -289,8 +263,7 @@ fn first_non_empty<'a>(value: &'a str, default: &'a str) -> &'a str {
 }
 
 impl Policy<'_> {
-    /// Go's `buildPolicyJSON`: `json.Marshal` of a map, so keys are sorted and the
-    /// raw documents are compacted. `state` defaults to `off`, never `enabled`.
+    /// Compact embedded documents without rounding numbers. Missing state defaults to off.
     fn document(&self) -> String {
         let raw = |value: Option<&str>, default: &str| compact(value.unwrap_or(default));
         let priority = self
@@ -327,8 +300,8 @@ pub async fn save(
     let actions = compact(policy.actions.unwrap_or(DEFAULT_ACTIONS));
     let session = policy.session_control.map(compact);
     let scope_type = first_non_empty(policy.scope_type, "global");
-    let open_flag = open();
-    let ahead_flag = ahead();
+    let open_flag = false;
+    let ahead_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -365,7 +338,7 @@ pub async fn soft_delete(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -389,7 +362,7 @@ pub async fn restore(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -414,8 +387,8 @@ pub async fn restore_from_audit(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
-    let ahead_flag = ahead();
+    let open_flag = false;
+    let ahead_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -441,12 +414,8 @@ pub async fn reorder(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
-    let write_contract = if ahead() {
-        &sql::POLICY_REORDER_MUTANT
-    } else {
-        &sql::POLICY_REORDER
-    };
+    let open_flag = false;
+    let write_contract = &sql::POLICY_REORDER;
     run_checked_audited(
         factory,
         admin,
@@ -471,7 +440,7 @@ pub async fn impact(
     list: Option<&str>,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     let rows = factory
         .run_admin_read_contract(
             admin,
@@ -490,7 +459,7 @@ pub async fn promote(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -507,7 +476,7 @@ pub async fn promote(
     .await
 }
 
-/// The promote dialog's blast-radius body (Go's `promotePreviewResponse`).
+/// The promotion dialog shows affected users and the reporting window.
 pub struct Preview {
     pub would_block_users: i64,
     pub would_block_admins: i64,
@@ -532,94 +501,66 @@ impl Preview {
             window,
         }
     }
-    pub fn render(&self) -> String {
-        let blocked: Vec<String> = self
+    pub fn fields(&self) -> serde_json::Value {
+        use serde_json::json;
+        let blocked: Vec<_> = self
             .blocked
             .iter()
-            .map(|(id, address, admin)| {
-                format!(
-                    "{{\"id\":{id},\"address\":{},\"is_admin\":{admin}}}",
-                    s(address)
-                )
-            })
+            .map(|(id, address, admin)| json!({"id":id,"address":address,"is_admin":admin}))
             .collect();
-        let admins: Vec<String> = self
+        let admins: Vec<_> = self
             .admins
             .iter()
-            .map(|(id, address)| format!("{{\"id\":{id},\"address\":{}}}", s(address)))
+            .map(|(id, address)| json!({"id":id,"address":address}))
             .collect();
-        done(format!(
-            "{{\"would_block_users\":{},\"would_block_admins\":{},\"self_locked_out\":{},\"blocked_users\":[{}],\"admin_users\":[{}],\"shown\":{},\"total\":{},\"window\":{}}}",
-            self.would_block_users,
-            self.would_block_admins,
-            self.self_locked_out,
-            blocked.join(","),
-            admins.join(","),
-            self.shown,
-            self.total,
-            s(&self.window),
-        ))
+        json!({"would_block_users":self.would_block_users,"would_block_admins":self.would_block_admins,
+         "self_locked_out":self.self_locked_out,"blocked_users":blocked,"admin_users":admins,
+         "shown":self.shown,"total":self.total,"window":self.window})
     }
 }
 
-/// The impact summary fields the promote handler reads.
+fn count(value: &serde_json::Value, name: &str) -> Option<i64> {
+    value.get(name)?.as_i64().filter(|n| *n >= 0)
+}
+
+/// A malformed summary must not be interpreted as a zero-impact decision.
 pub fn parse_summary(text: &str) -> Option<(i64, i64, String)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let object = value.as_object()?;
-    let int = |key: &str| match object.get(key) {
-        None | Some(serde_json::Value::Null) => Some(0),
-        Some(v) => v.as_i64(),
-    };
-    let window = match object.get("window") {
-        None | Some(serde_json::Value::Null) => String::new(),
-        Some(serde_json::Value::String(w)) => w.clone(),
-        Some(_) => return None,
-    };
-    Some((int("would_block")?, int("would_block_admins")?, window))
+    let window = value.get("window")?.as_str().filter(|s| !s.is_empty())?;
+    Some((
+        count(&value, "would_block")?,
+        count(&value, "would_block_admins")?,
+        window.to_string(),
+    ))
 }
 
-/// The impact list (`blocked_users`) the promote handler reads.
+/// Both lists and their typed identities are required, including for empty results.
 pub fn parse_list(text: &str) -> Option<Preview> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let object = value.as_object()?;
-    let int = |key: &str| match object.get(key) {
-        None | Some(serde_json::Value::Null) => Some(0),
-        Some(v) => v.as_i64(),
-    };
-    let address = |v: &serde_json::Value| match v.get("address") {
-        None | Some(serde_json::Value::Null) => Some(String::new()),
-        Some(serde_json::Value::String(a)) => Some(a.clone()),
-        Some(_) => None,
-    };
-    let id = |v: &serde_json::Value| match v.get("id") {
-        None | Some(serde_json::Value::Null) => Some(0),
-        Some(i) => i.as_i64(),
+    let person = |v: &serde_json::Value| -> Option<(i64, String)> {
+        Some((
+            v.get("id")?.as_i64().filter(|id| *id > 0)?,
+            v.get("address")?
+                .as_str()
+                .filter(|s| !s.is_empty())?
+                .to_owned(),
+        ))
     };
     let mut preview = Preview::zeroed(String::new());
-    for user in object
-        .get("users")
-        .and_then(|u| u.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let admin = match user.get("is_admin") {
-            None | Some(serde_json::Value::Null) => false,
-            Some(serde_json::Value::Bool(b)) => *b,
-            Some(_) => return None,
-        };
-        preview.blocked.push((id(user)?, address(user)?, admin));
+    for user in value.get("users")?.as_array()? {
+        let (id, email) = person(user)?;
+        preview
+            .blocked
+            .push((id, email, user.get("is_admin")?.as_bool()?));
     }
-    for user in object
-        .get("admin_users")
-        .and_then(|u| u.as_array())
-        .into_iter()
-        .flatten()
-    {
-        preview.admins.push((id(user)?, address(user)?));
+    for user in value.get("admin_users")?.as_array()? {
+        preview.admins.push(person(user)?);
     }
-    preview.shown = int("shown")?;
-    preview.total = int("total")?;
-    Some(preview)
+    preview.shown = count(&value, "shown")?;
+    preview.total = count(&value, "total")?;
+    (preview.shown <= preview.total
+        && usize::try_from(preview.shown).ok()? == preview.blocked.len())
+    .then_some(preview)
 }
 
 #[cfg(test)]
@@ -635,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn reducer_codes_project_like_go() {
+    fn known_errors_only_expose_public_reasons() {
         for (code, status) in [
             ("BZ080", 409),
             ("BZ081", 404),
@@ -667,12 +608,16 @@ mod tests {
             (dup_other.status, dup_other.detail.as_str()),
             (500, "request failed")
         );
-        assert_eq!(
-            project(&failure("BZ087", Some("do this"), "msg")).detail,
-            "do this"
-        );
-        assert_eq!(project(&failure("BZ087", None, "msg")).detail, "msg");
-        assert_eq!(project(&failure("BZ087", Some(""), "msg")).detail, "msg");
+        for hint in [None, Some(""), Some("internal database detail")] {
+            assert_eq!(
+                project(&failure("BZ087", hint, "database diagnostic")).detail,
+                "another active policy already uses this priority"
+            );
+            assert_eq!(
+                project(&failure("23514", hint, "database diagnostic")).detail,
+                "invalid conditional access document"
+            );
+        }
         let other = project(&failure("22003", None, "integer out of range"));
         assert_eq!(
             (other.status, other.detail.as_str()),
@@ -681,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn document_is_go_marshal_of_the_map() {
+    fn serialized_document_has_explicit_defaults_and_unescaped_text() {
         let policy = Policy {
             name: "n<&>",
             description: "",
@@ -702,12 +647,27 @@ mod tests {
     }
 
     #[test]
-    fn summary_and_list_parse_like_go() {
+    fn summary_and_list_require_typed_counts_and_people() {
         assert_eq!(
             parse_summary(r#"{"window":"7d","would_block":3,"would_block_admins":1}"#),
             Some((3, 1, "7d".into()))
         );
         assert_eq!(parse_summary(r#"{"would_block":"x"}"#), None);
+        for body in [
+            r#"{}"#,
+            r#"{"would_block":1,"would_block_admins":null,"window":"7d"}"#,
+            r#"{"would_block":-1,"would_block_admins":0,"window":"7d"}"#,
+        ] {
+            assert!(parse_summary(body).is_none());
+        }
+        for body in [
+            r#"{}"#,
+            r#"{"users":[null],"shown":1,"total":1,"admin_users":[]}"#,
+            r#"{"users":[],"admin_users":null,"shown":0,"total":0}"#,
+            r#"{"users":[],"admin_users":[],"shown":1,"total":1}"#,
+        ] {
+            assert!(parse_list(body).is_none());
+        }
         let list = parse_list(
             r#"{"users":[{"id":4,"address":"a@x","is_admin":true}],"shown":1,"total":1,"admin_users":[{"id":4,"address":"a@x"}]}"#,
         )

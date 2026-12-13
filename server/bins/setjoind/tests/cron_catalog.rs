@@ -1,5 +1,4 @@
-//! #407: the Rust cron catalog equals frozen Go's `AllTasks()`, every task is
-//! supervised by `ScheduleRunner`, and credentials split per task.
+//! Cron registration, task-specific credentials and bounded receipt pruning.
 use crate::common;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
@@ -11,7 +10,7 @@ use setjoin_worker_adapters::cron_catalog::{
 use setjoin_worker_adapters::supervisor::schedule::{
     catalog_tasks, scheduled_task_for_cron, ScheduleRunner, ScheduleRunnerConfig,
 };
-use setjoin_worker_adapters::workers::go_task_spec;
+use setjoin_worker_adapters::workers::cron_task_spec;
 use setjoin_workqueue::ScheduleStore;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -21,11 +20,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[test]
 fn catalog_tasks_have_unique_names_non_empty_sql_and_valid_specs() {
     use std::collections::BTreeSet;
-    assert_eq!(
-        CATALOG.len(),
-        32,
-        "cron catalog must retain all 31 ported tasks + 1 Rust-only task"
-    );
+    assert_eq!(CATALOG.len(), 32, "expected all 32 named catalog entries");
     let mut names = BTreeSet::new();
     for (name, sql, _) in CATALOG {
         assert!(!name.is_empty(), "cron task name must not be empty");
@@ -35,13 +30,13 @@ fn catalog_tasks_have_unique_names_non_empty_sql_and_valid_specs() {
             "{name}: SQL statement must not be empty"
         );
         let (schedule, seconds) =
-            go_task_spec(name).unwrap_or_else(|| panic!("{name}: missing cron task spec"));
+            cron_task_spec(name).unwrap_or_else(|| panic!("{name}: missing cron task spec"));
         assert!(!schedule.trim().is_empty(), "{name}: empty schedule");
         assert!(seconds > 0, "{name}: timeout must be positive");
     }
-    let rust_only = &CATALOG[31..];
+    let receipt_task = &CATALOG[31..];
     assert_eq!(
-        rust_only,
+        receipt_task,
         &[(
             PRUNE_RECEIPTS_TASK,
             "SELECT prune_rust_operation_receipts(5000)",
@@ -49,14 +44,14 @@ fn catalog_tasks_have_unique_names_non_empty_sql_and_valid_specs() {
         )]
     );
     assert_eq!(
-        go_task_spec(PRUNE_RECEIPTS_TASK),
+        cron_task_spec(PRUNE_RECEIPTS_TASK),
         Some(("@every 1h".to_string(), 30))
     );
-    assert!(go_task_spec("not-a-task").is_none());
+    assert!(cron_task_spec("not-a-task").is_none());
 }
 
 #[test]
-fn only_the_two_schema_owner_statements_use_the_owner_credential() {
+fn only_monthly_partition_creation_uses_the_owner_credential() {
     let owner: Vec<_> = CATALOG
         .iter()
         .filter(|(.., c)| *c == Credential::Owner)
@@ -81,7 +76,7 @@ async fn every_selected_task_registers() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("cron-catalog-guard") else {
         return Ok(());
     };
-    let worker = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    let worker = WorkerPool::from_dsn(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 2)?;
     for (name, ..) in CATALOG {
         scheduled_task_for_cron(name, "UTC").unwrap_or_else(|e| panic!("{name}: {e}"));
     }
@@ -102,7 +97,8 @@ async fn owner_statements_run_on_the_owner_dsn_and_the_rest_on_the_worker_dsn(
     let Some(db) = Db::for_case("cron-catalog-credentials") else {
         return Ok(());
     };
-    let good = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    let owner = WorkerPool::from_dsn(&db.dsn, 2)?;
+    let worker = WorkerPool::from_dsn(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 2)?;
     // Nothing listens on port 1: any statement sent there fails to connect.
     let dead = WorkerPool::from_dsn("postgres://nobody@127.0.0.1:1/none?connect_timeout=1", 1)
         .map_err(|e| e.0)?;
@@ -110,18 +106,18 @@ async fn owner_statements_run_on_the_owner_dsn_and_the_rest_on_the_worker_dsn(
         worker: WorkerPool,
         owner: WorkerPool,
     }
-    let split = CredPools {
+    let owner_only = CredPools {
         worker: dead.clone(),
-        owner: good.clone(),
+        owner,
     };
-    let swapped = CredPools {
-        worker: good,
+    let worker_only = CredPools {
+        worker,
         owner: dead,
     };
     for (name, sql, cred) in CATALOG.iter().filter(|(n, ..)| !n.starts_with("chat-")) {
-        let (on_owner, on_worker) = match cred {
-            Credential::Owner => (&split, &swapped),
-            Credential::Worker => (&swapped, &split),
+        let (available, unavailable) = match cred {
+            Credential::Owner => (&owner_only, &worker_only),
+            Credential::Worker => (&worker_only, &owner_only),
         };
         async fn run_on(pool: &WorkerPool, sql: &str) -> Result<u64, setjoin_pg::StatementFailure> {
             let mut tx = pool.begin_read_write().await?;
@@ -136,20 +132,13 @@ async fn owner_statements_run_on_the_owner_dsn_and_the_rest_on_the_worker_dsn(
             }
         }
         // Reached only by the credential the task is meant to use.
-        let ran = run_on(pick(on_owner, *cred), sql).await;
-        let refused = run_on(pick(on_worker, *cred), sql).await;
+        let ran = run_on(pick(available, *cred), sql).await;
+        let refused = run_on(pick(unavailable, *cred), sql).await;
         assert!(
             refused.is_err(),
             "{name} must not run on the other credential"
         );
-        if let Err(error) = ran {
-            // The reducer itself may reject an unseeded database; a connect error never.
-            assert!(
-                !error.message.contains("error connecting"),
-                "{name} did not reach the database on its credential: {}",
-                error.message
-            );
-        }
+        ran.unwrap_or_else(|error| panic!("{name} failed on {cred:?}: {}", error.message));
     }
     Ok(())
 }
@@ -162,7 +151,7 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
         return Ok(());
     };
     let owner = db.connect().await?;
-    let worker = WorkerPool::from_dsn(db.worker_dsn(), 4)?;
+    let worker = WorkerPool::from_dsn(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 4)?;
     let store = ScheduleStore::new(worker.clone());
     let mut spec = scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?.spec;
     spec.task_name = "cron-prune-catalog-test".to_owned();

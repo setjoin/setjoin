@@ -902,6 +902,7 @@ pub struct AgentCalendarAttendee {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCalendarAttendeeInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1000,6 +1001,7 @@ pub struct AgentCalendarFreeBusyEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCalendarFreeBusyRequest {
     pub start: String,
     pub end: String,
@@ -1034,6 +1036,7 @@ pub struct AgentCalendarListResponse {
 
 /// Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCalendarMutateRequest {
     pub action: String,
     #[serde(rename = "eventId", default, skip_serializing_if = "Option::is_none")]
@@ -1263,6 +1266,7 @@ pub struct AgentChatMessagesResponse {
 
 /// Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentChatPostMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
@@ -1288,6 +1292,7 @@ pub struct AgentChatPostMessageRequest {
 
 /// Human confirmation decision on a PendingAgentAction (approve or reject).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfirmDecisionRequest {
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1335,6 +1340,7 @@ pub struct AgentConfirmationRequiredPayload {
 
 /// Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveDeleteRequest {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -1403,6 +1409,7 @@ pub struct AgentDriveSearchItem {
 
 /// Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1424,6 +1431,7 @@ pub struct AgentDriveSearchResponse {
 
 /// Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveShareRequest {
     #[serde(rename = "spaceId")]
     pub space_id: i64,
@@ -1456,6 +1464,7 @@ pub struct AgentDriveShareRequest {
 
 /// Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveWriteDraftRequest {
     #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
     pub space_id: Option<i64>,
@@ -1552,6 +1561,7 @@ pub struct AgentMailAddress {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailAddressInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1571,6 +1581,7 @@ pub struct AgentMailAttachmentMeta {
 
 /// Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailOrganizeRequest {
     #[serde(rename = "messageIds")]
     pub message_ids: Vec<String>,
@@ -1642,6 +1653,7 @@ pub struct AgentMailSearchItem {
 
 /// Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1687,6 +1699,7 @@ pub struct AgentMailSearchResponse {
 
 /// Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailSendRequest {
     #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
@@ -1755,6 +1768,7 @@ pub struct AgentMailThreadResponse {
 
 /// Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailTrashRequest {
     #[serde(rename = "messageIds")]
     pub message_ids: Vec<String>,
@@ -1770,6 +1784,7 @@ pub struct AgentMailTrashRequest {
 
 /// Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailUpsertDraftRequest {
     #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
@@ -2258,6 +2273,7 @@ pub struct ChannelResync {
 
 /// Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateAgentGrantRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4479,6 +4495,16 @@ pub struct OidcCompletionForm {
     pub csrf: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProvider {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProviderList {
+    pub providers: Vec<OidcProvider>,
+}
+
 /// Generic acknowledgement payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OkStatus {
@@ -4809,8 +4835,11 @@ pub struct RoleMember {
         deserialize_with = "deserialize_optional_nullable"
     )]
     pub domain_override: Option<Option<i64>>,
-    #[serde(rename = "grantedBy")]
-    pub granted_by: i64,
+    #[serde(
+        rename = "grantedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub granted_by: Option<i64>,
     #[serde(rename = "grantedAt")]
     pub granted_at: String,
     #[serde(
@@ -5508,6 +5537,7 @@ pub struct TraceHop {
 
 /// Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateAgentGrantRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5882,10 +5912,13 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/auth/mfa/possession/webauthn/begin"),
     ("POST", "/auth/mfa/possession/webauthn/finish"),
     ("POST", "/auth/mfa/reauth"),
+    ("GET", "/auth/oidc/link/complete"),
     ("POST", "/auth/oidc/op/complete"),
+    ("GET", "/auth/oidc/providers"),
     ("GET", "/auth/password-policy"),
     ("POST", "/auth/push/status"),
     ("POST", "/auth/refresh"),
+    ("GET", "/auth/saml/{idp}/link/complete"),
     ("POST", "/auth/totp/confirm"),
     ("POST", "/auth/totp/enroll/confirm"),
     ("POST", "/auth/totp/enroll/setup"),

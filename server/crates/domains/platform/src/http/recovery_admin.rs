@@ -3,6 +3,7 @@ use super::{language, render, unknown_outcome, Body, BoxFuture, RequestContext};
 use hyper::Response;
 use setjoin_authz::AuthContext;
 use setjoin_http_wire::problem::Problem;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
 pub struct OpenIncidentParams<'a> {
@@ -75,7 +76,7 @@ pub enum Kind {
 }
 
 pub fn problem(status: u16, detail: &str, c: &RequestContext<'_>, id: &str) -> Response<Body> {
-    super::bare(status, detail, c.scheme, id)
+    status_problem(status, detail, c.scheme, id)
 }
 
 pub async fn serve(
@@ -209,7 +210,7 @@ macro_rules! strict_body {
                     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                         let mut body = $name::default();
                         while let Some(key) = map.next_key::<String>()? {
-                            match setjoin_http_wire::input::fold(&key).as_str() {
+                            match key.as_str() {
                                 $($key => { if let Some(value) = map.next_value::<Option<$ty>>()? { body.$field = value; } })+
                                 _ => return Err(serde::de::Error::custom("unknown recovery request field")),
                             }
@@ -229,38 +230,14 @@ strict_body!(ReasonBody {
 async fn decode<T: serde::de::DeserializeOwned>(
     r: &mut hyper::Request<Body>,
 ) -> Result<T, &'static str> {
-    use http_body_util::BodyExt;
-    const CAP: usize = 1 << 20;
-    let mut bytes = Vec::new();
-    let mut failed = false;
-    while bytes.len() <= CAP {
-        let Some(frame) = r.body_mut().frame().await else {
-            break;
-        };
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    bytes.extend_from_slice(&data[..data.len().min(CAP + 1 - bytes.len())]);
-                }
+    setjoin_http_wire::input::read_bounded_json(r, 1 << 20)
+        .await
+        .map_err(|error| match error {
+            setjoin_http_wire::input::JsonBodyError::Trailing => {
+                "recovery request must contain exactly one JSON object"
             }
-            Err(_) => {
-                failed = true;
-                break;
-            }
-        }
-    }
-    let over = bytes.len() > CAP;
-    bytes.truncate(CAP);
-    let fixed = setjoin_http_wire::input::go_json_bytes(&bytes);
-    let mut stream = serde_json::Deserializer::from_slice(&fixed).into_iter::<T>();
-    let first = stream
-        .next()
-        .ok_or("invalid recovery request")?
-        .map_err(|_| "invalid recovery request")?;
-    if over || failed || stream.next().is_some() {
-        return Err("recovery request must contain exactly one JSON object");
-    }
-    Ok(first)
+            _ => "invalid recovery request",
+        })
 }
 
 const BAD_REASON: &str =
@@ -317,7 +294,7 @@ async fn incident_mutation(
 }
 
 fn identifier(value: &str) -> Option<String> {
-    setjoin_contracts::ids::go_uuid(value).filter(|id| id != "00000000-0000-0000-0000-000000000000")
+    setjoin_contracts::ids::parse_nonzero_uuid(value)
 }
 
 fn refused(
@@ -396,21 +373,21 @@ impl<'de> serde::Deserialize<'de> for OpenBody {
                     };
                 }
                 while let Some(key) = fields.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
-                        "incidentid" => { string!(incident); }
-                        "minimumtimeline" => { string!(minimum); }
-                        "maximumtimeline" => { string!(maximum); }
+                    match key.as_str() {
+                        "incidentId" => { string!(incident); }
+                        "minimumTimeline" => { string!(minimum); }
+                        "maximumTimeline" => { string!(maximum); }
                         "reason" => { string!(reason); }
-                        "idempotencykey" => { string!(key); }
-                        "approvalrequired" => if let Some(value) = fields.next_value::<Option<bool>>()? { body.approval = value; },
-                        "mailboxids" => {
+                        "idempotencyKey" => { string!(key); }
+                        "approvalRequired" => if let Some(value) = fields.next_value::<Option<bool>>()? { body.approval = value; },
+                        "mailboxIds" => {
                             body.mailboxes = fields.next_value::<Option<Vec<Option<String>>>>()?.unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
                         }
                         "evidence" => match fields.next_value::<Option<std::collections::BTreeMap<String,Option<String>>>>()? {
                             None => body.evidence.clear(),
                             Some(values) => for (key,value) in values { body.evidence.insert(key,value.unwrap_or_default()); },
                         },
-                        "expiresat" => if let Some(value) = fields.next_value::<Option<String>>()? {
+                        "expiresAt" => if let Some(value) = fields.next_value::<Option<String>>()? {
                             body.expires = Some(setjoin_http_wire::input::time::parse_time(&value).map_err(|_| serde::de::Error::custom("invalid recovery time"))?);
                         },
                         _ => return Err(serde::de::Error::custom("unknown recovery request field")),

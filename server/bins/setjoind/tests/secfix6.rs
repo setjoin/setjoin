@@ -1,8 +1,4 @@
-//! Owner-approved security fixes of 2026-11-05 (#512): cross-tenant data paths. Each test
-//! drives the real Rust command, read or pure function with the secure expectation; the
-//! mutants (feature `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT`, scripts/dev/test-secfix6-mutants.py)
-//! restore frozen Go's behaviour and must make these tests (or the re-baselined recorded
-//! replays named in the mutant script) fail.
+//! Exercise the live commands, read paths and transformations for #512.
 use crate::common;
 use common::BoxError;
 use serde_json::{json, Value};
@@ -292,7 +288,6 @@ fn m365_consent_url_is_built_from_trusted_inputs() {
         "https://login.microsoftonline.com",
         "id&redirect_uri=https://evil.test/x#<",
         "mail.example.test",
-        "attacker.test",
         "tok",
     );
     assert_eq!(
@@ -370,9 +365,9 @@ async fn update_devices_are_confined_to_the_callers_reach() -> Result<(), BoxErr
             Ok(value["total_devices"].as_i64().ok_or("total_devices")?)
         };
         let all: i64 = owner.query_one("SELECT count(*) FROM devices", &[]).await?.get(0);
-        let scoped_summary = total(&setjoin_platform::updates::summary(&factory, &admin, scoped.user).await)?;
+        let scoped_summary = total(&setjoin_platform::updates::summary(&factory, &admin, scoped.user).await.map_err(|e| e.message)?)?;
         assert_eq!(scoped_summary, 1, "a domain-scoped admin counted other tenants' devices");
-        let global_summary = total(&setjoin_platform::updates::summary(&factory, &admin, 0).await)?;
+        let global_summary = total(&setjoin_platform::updates::summary(&factory, &admin, 0).await.map_err(|e| e.message)?)?;
         assert_eq!(global_summary, all);
         let listed = setjoin_platform::updates::devices(&factory, &admin, scoped.user, 50, 0).await.map_err(|e| e.message)?;
         assert!(listed.contains("secfix6-s"), "{listed}");

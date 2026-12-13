@@ -7,7 +7,6 @@ publish.workspace = true
 
 [features]
 # Test-only: restores the frozen-Go update-device scope defect (SETJOIN_SECFIX3_MUTANT).
-oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 
 [dependencies]
 setjoin-http-wire = { path = "../../http-wire", features = ["multipart"] }

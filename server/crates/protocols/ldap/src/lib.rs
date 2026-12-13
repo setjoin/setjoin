@@ -1,5 +1,5 @@
 //! Read-only LDAP GAL protocol listener. Transport is owned here; ldap3_proto
-//! is solely the BER codec. No TCP proxy or per-command Go fallback.
+//! is solely the BER codec. Each request is handled in this process.
 mod cancel;
 mod directory;
 mod filter;
@@ -130,7 +130,7 @@ impl Server {
     }
 
     /// Production STARTTLS configuration backed by [`setjoin_tls::ReloadingPem`].
-    /// Preserves Go's recorded STARTTLS rejection behavior on plaintext LDAP sockets.
+    /// Reject STARTTLS requests when this plaintext listener has no TLS configuration.
     pub fn with_starttls_files(
         mut self,
         cert: impl AsRef<std::path::Path>,
@@ -218,16 +218,14 @@ impl Server {
         Ok(())
     }
     fn normalize(&self, email: &str) -> String {
-        let mut email = email.to_string();
-        if email.contains('=') {
-            let first = email.split(',').next().unwrap_or_default();
-            if first.to_lowercase().starts_with("cn=") {
-                let local = first.strip_prefix("cn=").unwrap_or(first);
-                let local = local.strip_prefix("CN=").unwrap_or(local);
-                email = format!("{local}@{}", self.domain);
+        if let Some((attribute, local)) =
+            email.split(',').next().and_then(|rdn| rdn.split_once('='))
+        {
+            if attribute.eq_ignore_ascii_case("cn") {
+                return format!("{local}@{}", self.domain);
             }
         }
-        email
+        email.to_owned()
     }
     async fn authenticate(
         &self,
@@ -297,7 +295,6 @@ impl Server {
         if let ThreatPolicy::Enforced(gate) = &self.threat {
             gate.record_result(&meta, result.is_some(), result.map_or(0, |(u, _)| u))
                 .await;
-            #[cfg(not(feature = "oracle-mutants"))]
             if let Some((user, _)) = result {
                 meta.user_id = user;
                 if gate.evaluate_post_auth(&mut meta).await.0 == ThreatAction::Reject {
@@ -369,7 +366,7 @@ impl Server {
     ) -> io::Result<()> {
         use futures_util::{stream::FuturesUnordered, FutureExt};
         type Batch = (
-            Vec<wire::Response>,
+            Vec<LdapMsg>,
             tokio::sync::OwnedSemaphorePermit,
             Option<tokio::sync::OwnedSemaphorePermit>,
         );
@@ -416,7 +413,7 @@ impl Server {
                         let (Some(message), Ok(permit)) = (held.take(), permit) else {
                             return Ok(());
                         };
-                        if matches!(message.op,LdapOp::BindRequest(_)) && !cfg!(feature = "oracle-mutants") {
+                        if matches!(message.op,LdapOp::BindRequest(_)) {
                             // Bind is exclusive, but keep polling the transport so
                             // disconnect/Unbind drops its future and admission permits.
                             // Clear again after draining a previous Bind, even if
@@ -425,12 +422,12 @@ impl Server {
                             binding = true;
                             bind_started_at = std::time::SystemTime::now();
                             pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());
-                        } else if matches!(message.op,LdapOp::AbandonRequest(_)){release_abandon(permit);}else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
+                        } else if matches!(message.op,LdapOp::AbandonRequest(_)){drop(permit);}else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
                     }
                     message=stream.next(),if held.is_none()=>{
                         let Some(message)=message else{return Ok(())};let message=message?;
                         if matches!(message.op,LdapOp::UnbindRequest){return Ok(())}
-                        if matches!(message.op,LdapOp::BindRequest(_)) && !cfg!(feature = "oracle-mutants") {
+                        if matches!(message.op,LdapOp::BindRequest(_)) {
                             // Invalidate even if global admission returns Busy.
                             *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
                             held=Some(message);
@@ -445,7 +442,7 @@ impl Server {
                                 if matches!(message.op,LdapOp::AbandonRequest(_)) {
                                     // Abandon has no response; release its admission
                                     // immediately (owner-approved security fix).
-                                    release_abandon(permit);
+                                    drop(permit);
                                 }else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
                             }
                             Err(_)=>held=Some(message),
@@ -489,7 +486,7 @@ impl Server {
         registry: &Arc<cancel::Registry>,
         peer: &str,
     ) -> (
-        Vec<wire::Response>,
+        Vec<LdapMsg>,
         tokio::sync::OwnedSemaphorePermit,
         Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
@@ -504,7 +501,7 @@ impl Server {
                 };
                 let responses = tokio::select! {
                     response=self.operation(message,secure,bound,registry,peer)=>response,
-                    _=cancelled.changed()=>vec![wire::Response{message:LdapMsg{msgid:id,op:cancelled_op,ctrl:vec![]},generic:false}],
+                    _=cancelled.changed()=>vec![LdapMsg{msgid:id,op:cancelled_op,ctrl:vec![]}],
                 };
                 (responses, connection, Some(global))
             }
@@ -518,18 +515,14 @@ impl Server {
         bound: &std::sync::RwLock<Option<BoundPrincipal>>,
         registry: &Arc<cancel::Registry>,
         peer: &str,
-    ) -> Vec<wire::Response> {
+    ) -> Vec<LdapMsg> {
         let principal = bound.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut generic = false;
         let op = match message.op {
             LdapOp::UnbindRequest | LdapOp::AbandonRequest(_) => return vec![],
             LdapOp::BindRequest(request) => {
                 // A Bind starts a fresh authentication exchange. Retaining the
-                // previous user on failure leaks their directory (Go bug).
-                #[cfg(not(feature = "oracle-mutants"))]
-                {
-                    *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
-                }
+                // previous user on failure would retain their directory access.
+                *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
                 let password = match request.cred {
                     LdapBindCred::Simple(p) => p,
                     _ => String::new(),
@@ -556,13 +549,10 @@ impl Server {
                         .search(principal, request, &message.ctrl)
                         .await
                         .into_iter()
-                        .map(|op| wire::Response {
-                            message: LdapMsg {
-                                msgid: message.msgid,
-                                op,
-                                ctrl: vec![],
-                            },
-                            generic: false,
+                        .map(|op| LdapMsg {
+                            msgid: message.msgid,
+                            op,
+                            ctrl: vec![],
                         })
                         .collect();
                 }
@@ -575,16 +565,14 @@ impl Server {
                     LdapOp::CompareResult(result(LdapResultCode::InsufficentAccessRights))
                 }
             }
-            LdapOp::AddRequest(_) | LdapOp::DelRequest(_) | LdapOp::ModifyRequest(_) => {
-                generic = true;
+            write @ (LdapOp::AddRequest(_)
+            | LdapOp::DelRequest(_)
+            | LdapOp::ModifyRequest(_)
+            | LdapOp::ModifyDNRequest(_)) => {
                 let mut res = result(LdapResultCode::UnwillingToPerform);
                 res.message =
                     "LDAP GAL is read-only; use admin console or JMAP for provisioning".into();
-                LdapOp::ExtendedResponse(LdapExtendedResponse {
-                    res,
-                    name: None,
-                    value: None,
-                })
+                error_response(write, res)
             }
             LdapOp::ExtendedRequest(request) if request.name == cancel::OID => {
                 let res = match cancel::target(request.value.as_deref()) {
@@ -609,7 +597,6 @@ impl Server {
                 })
             }
             _ => {
-                generic = true;
                 let mut res = result(LdapResultCode::UnwillingToPerform);
                 res.message = "Operation not implemented by server".into();
                 LdapOp::ExtendedResponse(LdapExtendedResponse {
@@ -619,22 +606,18 @@ impl Server {
                 })
             }
         };
-        vec![wire::Response {
-            message: LdapMsg {
-                msgid: message.msgid,
-                op,
-                ctrl: vec![],
-            },
-            generic,
+        vec![LdapMsg {
+            msgid: message.msgid,
+            op,
+            ctrl: vec![],
         }]
     }
 }
 
-fn busy(message: LdapMsg) -> wire::Response {
-    let mut res = result(LdapResultCode::Busy);
-    res.message = "server busy: pool-wide in-flight limit".into();
-    let mut generic = false;
-    let op = match message.op {
+// RFC 4511 requests retain their response application tag on refusal,
+// including Busy before dispatch and writes sent to a read-only directory.
+fn error_response(request: LdapOp, mut res: LdapResult) -> LdapOp {
+    match request {
         LdapOp::BindRequest(_) => LdapOp::BindResponse(LdapBindResponse {
             res,
             saslcreds: None,
@@ -644,33 +627,24 @@ fn busy(message: LdapMsg) -> wire::Response {
             res.message.clear();
             LdapOp::CompareResult(res)
         }
-        LdapOp::ExtendedRequest(_) => LdapOp::ExtendedResponse(LdapExtendedResponse {
+        LdapOp::AddRequest(_) => LdapOp::AddResponse(res),
+        LdapOp::DelRequest(_) => LdapOp::DelResponse(res),
+        LdapOp::ModifyRequest(_) => LdapOp::ModifyResponse(res),
+        LdapOp::ModifyDNRequest(_) => LdapOp::ModifyDNResponse(res),
+        _ => LdapOp::ExtendedResponse(LdapExtendedResponse {
             res,
             name: None,
             value: None,
         }),
-        _ => {
-            generic = true;
-            LdapOp::ExtendedResponse(LdapExtendedResponse {
-                res,
-                name: None,
-                value: None,
-            })
-        }
-    };
-    wire::Response {
-        message: LdapMsg {
-            msgid: message.msgid,
-            op,
-            ctrl: vec![],
-        },
-        generic,
     }
 }
 
-fn release_abandon(permit: tokio::sync::OwnedSemaphorePermit) {
-    #[cfg(feature = "oracle-mutants")]
-    permit.forget();
-    #[cfg(not(feature = "oracle-mutants"))]
-    drop(permit);
+fn busy(message: LdapMsg) -> LdapMsg {
+    let mut res = result(LdapResultCode::Busy);
+    res.message = "server busy: pool-wide in-flight limit".into();
+    LdapMsg {
+        msgid: message.msgid,
+        op: error_response(message.op, res),
+        ctrl: vec![],
+    }
 }

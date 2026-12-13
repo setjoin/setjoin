@@ -1,15 +1,13 @@
-//! Frozen Go's substring REPORT dispatch, strict XML roots and scoped deltas.
+//! CardDAV REPORT dispatch, strict XML roots and scoped collection deltas.
 use super::super::caldav::xml as caldav_xml;
 use super::super::contacts_vcard;
 use super::CardDavGalPort;
 use super::{contact_props, read_body, reply, xml, MOUNT};
 use crate::http::{Body, RequestContext};
 use hyper::{Request, Response};
-use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::MailboxId;
 
-pub(super) const TOKEN: &str = "https://setjoin.invalid/ns/sync/";
 fn valid_token(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -30,39 +28,6 @@ pub(super) fn invalid_token(c: &RequestContext<'_>, id: String) -> Response<Body
         id,
     )
 }
-pub(super) fn sync_response(changes: &Value, book: i64) -> String {
-    let mut responses = vec![];
-    for row in changes["changed"].as_array().into_iter().flatten() {
-        responses.push(caldav_xml::response(
-            &format!("/carddav/{book}/{}.vcf", row["uid"].as_str().unwrap_or("")),
-            vec![xml::text(
-                "getetag",
-                format!("\"{}\"", row["etag"].as_str().unwrap_or("")),
-            )],
-            vec![],
-            false,
-        ));
-    }
-    for uid in changes["removed"].as_array().into_iter().flatten() {
-        responses.push(xml::node(
-            "response",
-            vec![
-                xml::text(
-                    "href",
-                    format!("/carddav/{book}/{}.vcf", uid.as_str().unwrap_or("")),
-                ),
-                xml::text("status", "HTTP/1.1 404 Not Found"),
-            ],
-        ));
-    }
-    let seq = changes["newToken"]
-        .as_str()
-        .unwrap_or("")
-        .parse::<i64>()
-        .unwrap_or(0);
-    xml::multistatus(responses, Some(&format!("{TOKEN}{seq}")))
-}
-
 /// Parse a CardDAV contact href (mounted `/carddav/{book}/{uid}.vcf` or unmounted
 /// `/{book}/{uid}.vcf`) into `(addressbook_id, uid)` (#304).
 fn parse_contact_href(raw: &str) -> Option<(i64, String)> {
@@ -132,8 +97,10 @@ pub(super) async fn handle(
         if parts.first().is_none_or(|s| s.parse::<i64>().is_err()) {
             return reply(404, String::new(), None, c.scheme, id);
         }
-        let Some(book) = crate::carddav::book(tx, user, book).await.ok().flatten() else {
-            return reply(404, String::new(), None, c.scheme, id);
+        let book = match crate::carddav::book(tx, user, book).await {
+            Ok(Some(book)) => book,
+            Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+            Err(_) => return reply(500, String::new(), None, c.scheme, id),
         };
         let token = root
             .children
@@ -155,20 +122,23 @@ pub(super) async fn handle(
         let Ok(read_cap) = mb_principal.require_read() else {
             return reply(404, String::new(), None, c.scheme, id);
         };
-        let Some(changes) = crate::carddav::sync(tx, &read_cap, &book, &since)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        else {
-            return reply(500, String::new(), None, c.scheme, id);
+        let raw = match crate::carddav::sync(tx, &read_cap, &book, &since).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+            Err(_) => return reply(500, String::new(), None, c.scheme, id),
         };
-        if changes["resync"] == true {
-            return invalid_token(c, id);
-        }
+        let response = match super::super::dav_wire::sync_response(
+            &raw,
+            |uid| format!("/carddav/{}/{uid}.vcf", book.id),
+            xml::multistatus,
+        ) {
+            Ok(Some(delta)) => delta,
+            Ok(None) => return invalid_token(c, id),
+            Err(_) => return reply(500, String::new(), None, c.scheme, id),
+        };
         return reply(
             207,
-            sync_response(&changes, book.id),
+            response,
             Some("application/xml; charset=utf-8"),
             c.scheme,
             id,
@@ -194,9 +164,10 @@ pub(super) async fn handle(
             vec![]
         } else {
             // Filter strictly by the requested (href_book, uid) pair (#304).
-            crate::carddav::contacts_by_uids(tx, user, &uids)
-                .await
-                .unwrap_or_default()
+            let Ok(contacts) = crate::carddav::contacts_by_uids(tx, user, &uids).await else {
+                return reply(500, String::new(), None, c.scheme, id);
+            };
+            contacts
                 .into_iter()
                 .filter(|c| {
                     keys.contains(&(c.book, c.row.uid.clone())) && (book <= 0 || c.book == book)
@@ -204,14 +175,12 @@ pub(super) async fn handle(
                 .collect()
         }
     } else {
-        if book > 0
-            && crate::carddav::book(tx, user, book)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-        {
-            return reply(404, String::new(), None, c.scheme, id);
+        if book > 0 {
+            match crate::carddav::book(tx, user, book).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+                Err(_) => return reply(500, String::new(), None, c.scheme, id),
+            }
         }
         let text = root
             .child("filter")
@@ -226,26 +195,22 @@ pub(super) async fn handle(
                     .find(|n| n.name == "text-match" && n.ns == xml::CARD)
             })
             .map_or("", |n| n.text.as_str());
-        crate::carddav::search_contacts(tx, user, book, text)
-            .await
-            .unwrap_or_default()
+        let Ok(contacts) = crate::carddav::search_contacts(tx, user, book, text).await else {
+            return reply(500, String::new(), None, c.scheme, id);
+        };
+        contacts
     };
-    let rendered = contacts
-        .iter()
-        .map(|c| contacts_vcard::render(&c.row))
-        .collect::<Vec<_>>();
-    let mut responses = vec![];
-    if multi || rendered.iter().all(Option::is_some) {
-        for (contact, data) in contacts.iter().zip(rendered) {
-            if let Some(data) = data {
-                responses.push(contact_props(
-                    &format!("/carddav/{}/{}.vcf", contact.book, contact.row.uid),
-                    req.as_deref(),
-                    contact,
-                    &data,
-                ));
-            }
-        }
+    let mut responses = Vec::with_capacity(contacts.len());
+    for contact in contacts {
+        let Some(data) = contacts_vcard::render(&contact.row) else {
+            return reply(500, String::new(), None, c.scheme, id);
+        };
+        responses.push(contact_props(
+            &format!("/carddav/{}/{}.vcf", contact.book, contact.row.uid),
+            req.as_deref(),
+            &contact,
+            &data,
+        ));
     }
     reply(
         207,

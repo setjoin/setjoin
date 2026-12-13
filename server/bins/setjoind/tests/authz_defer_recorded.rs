@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn csrf_failure_is_a_native_problem_without_go() {
+async fn csrf_rejection_is_a_problem_document() {
     let _serial = SERIAL.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -35,14 +35,12 @@ async fn csrf_failure_is_a_native_problem_without_go() {
             .uri("/api/admin/users")
             .header("host", "mail.example.test")
             .header("origin", "https://evil.example")
-            .header("x-request-id", "authzdefer-csrf")
+            .header("x-request-id", REQUEST_ID)
             .body(full("{}"))
             .unwrap(),
     )
     .await;
-    assert_eq!(response.status(), 403);
-    assert_eq!(body_bytes(response).await,
-        "{\"detail\":\"CSRF validation failed\",\"status\":403,\"title\":\"csrf_failed\",\"type\":\"about:blank\"}\n");
+    csrf("cross-site request", &observe(response).await);
     task.abort();
     let _ = task.await;
 }
@@ -183,18 +181,12 @@ async fn expired_token_is_rejected_by_the_native_executable() -> Result<(), BoxE
             .uri("/jmap")
             .header("host", "mail.test")
             .header("authorization", format!("Bearer {token}"))
-            .header("x-request-id", "gofree-t5-golden")
+            .header("x-request-id", REQUEST_ID)
             .body(full("{}"))
             .unwrap(),
     )
     .await;
-    assert_eq!(response.status(), 401);
-    let go: serde_json::Value =
-        serde_json::from_str(include_str!("golden/go-auth-responses.json"))?;
-    assert_eq!(
-        body_bytes(response).await,
-        go["expired"]["body"].as_str().unwrap().as_bytes()
-    );
+    unauthorized("expired", &observe(response).await, true);
     Ok(())
 }
 
@@ -222,29 +214,310 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("F22", "GET", "/api/openapi.full.json"),
 ];
 
-async fn observe_for_uri(
-    response: hyper::Response<hyper::body::Incoming>,
-    uri: &str,
-) -> serde_json::Value {
+use serde_json::Value;
+use setjoin_conformance::check;
+
+const REQUEST_ID: &str = "gate-contract";
+const CHALLENGE: &str = r#"Negotiate, Bearer realm="mailserver""#;
+const JSON: &str = "application/json";
+const PROBLEM: &str = "application/problem+json";
+const TEXT: &str = "text/plain; charset=utf-8";
+
+async fn observe_for_uri(response: hyper::Response<hyper::body::Incoming>, uri: &str) -> Value {
     let status = response.status().as_u16();
-    let is_jmap_session = uri == "/.well-known/jmap";
-    let headers: serde_json::Map<String, serde_json::Value> = response
-        .headers()
+    let headers = response.headers();
+    let mut custom = Vec::new();
+    for k in ["location", "www-authenticate", "content-language", "allow"] {
+        if let Some(value) = headers.get(k) {
+            custom.push((k, value.to_str().unwrap()));
+        }
+    }
+    let mut extra: serde_json::Map<String, Value> = custom
         .iter()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "date" | "content-length" | "transfer-encoding" | "connection"
-            ) && !(is_jmap_session && k.as_str() == "x-setjoin-sync-wakeup")
-        })
-        .map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap())))
+        .map(|(k, v)| (k.to_string(), json!(v)))
         .collect();
+    if uri == "/.well-known/jmap" {
+        if let Some(wakeup) = headers.get("x-setjoin-sync-wakeup") {
+            custom.push(("x-setjoin-sync-wakeup", wakeup.to_str().unwrap()));
+        }
+    }
+    check::api_headers(headers, REQUEST_ID, &custom).unwrap();
+    if let Some(mime) = headers.get("content-type") {
+        let mime = mime.to_str().unwrap();
+        check::header(headers, "content-type", Some(mime)).unwrap();
+        extra.insert("content-type".into(), json!(mime));
+    }
+    let length = headers
+        .get("content-length")
+        .map(|v| v.to_str().unwrap().parse::<usize>().unwrap());
     let bytes = body_bytes(response).await;
-    json!({"status":status,"headers":headers,"body":String::from_utf8(bytes.to_vec()).unwrap()})
+    if let Some(n) = length {
+        assert_eq!(bytes.len(), n, "body length");
+    }
+    json!({"status":status,"headers":extra,"body":String::from_utf8(bytes.to_vec()).unwrap()})
+}
+async fn observe(response: hyper::Response<hyper::body::Incoming>) -> Value {
+    observe_for_uri(response, "").await
 }
 
-async fn observe(response: hyper::Response<hyper::body::Incoming>) -> serde_json::Value {
-    observe_for_uri(response, "").await
+fn response(label: &str, v: &Value, status: u16, mime: Option<&str>, extra: &[(&str, &str)]) {
+    let mut headers = json!({});
+    if let Some(mt) = mime {
+        headers["content-type"] = json!(mt);
+    }
+    for (name, value) in extra {
+        headers[*name] = json!(value);
+    }
+    assert_eq!(v["status"], status, "{label}: HTTP status");
+    assert_eq!(v["headers"], headers, "{label}: response headers");
+}
+fn document(label: &str, v: &Value, status: u16, expected: Value, extra: &[(&str, &str)]) {
+    let mime = if status >= 400 { PROBLEM } else { JSON };
+    response(label, v, status, Some(mime), extra);
+    let body: Value = serde_json::from_str(v["body"].as_str().unwrap()).expect("complete JSON");
+    check::same(label, &expected, &body).unwrap();
+}
+fn unauthorized(label: &str, v: &Value, challenge: bool) {
+    let extra = &[("www-authenticate", CHALLENGE)];
+    document(
+        label,
+        v,
+        401,
+        check::problem(401, "", "Unauthorized"),
+        if challenge { extra } else { &[] },
+    );
+}
+fn csrf(label: &str, v: &Value) {
+    document(
+        label,
+        v,
+        403,
+        json!({"type":"about:blank","title":"csrf_failed","status":403,"detail":"CSRF validation failed","instance":""}),
+        &[],
+    );
+}
+fn hidden(label: &str, v: &Value) {
+    response(label, v, 404, Some(TEXT), &[]);
+    assert_eq!(v["body"], "404 page not found\n", "{label}");
+}
+fn imap(label: &str, v: &Value) {
+    document(
+        label,
+        v,
+        200,
+        json!({"exposeAll":false,"exposedTagIds":[],"folderSeparator":"/","showSubscribedOnly":true}),
+        &[],
+    );
+}
+fn guest_session(label: &str, v: &Value) {
+    let mut apps = json!({});
+    for app in [
+        "mail",
+        "calendar",
+        "chat",
+        "contacts",
+        "tasks",
+        "meet",
+        "drive",
+        "approvals",
+    ] {
+        apps[app] = json!(false);
+    }
+    let permissions = json!({
+        "apps":apps,
+        "features":{"agent_access":false,"external_labels":false,"guest_accounts":false,"guest_invite":false},
+        "guest":{"allowDownload":false,"allowMeetCreate":false,"allowMeetHost":false},
+        "offline":{"allowed":false,"approvalState":"pending","biometricUnlock":false,"maxOfflineDays":0,
+            "requireApproval":true,"windowsSsoUnlock":false,"wipeOnLogout":"admin_default"}
+    });
+    document(
+        label,
+        v,
+        200,
+        json!({"accounts":{},"capabilities":{},"isGuest":true,"effectiveCapabilities":permissions}),
+        &[],
+    );
+}
+fn guest_domain(family: &str, v: &Value) {
+    let english = &[("content-language", "en")];
+    match family {
+        "chat-read" => document(
+            family,
+            v,
+            200,
+            json!({"attachmentsEnabled":false,"conversations":[]}),
+            &[],
+        ),
+        "chat-create" => document(
+            family,
+            v,
+            403,
+            json!({"type":"https://setjoin.com/problems/chat/forbidden","title":"Forbidden","status":403,"detail":"forbidden","instance":"/chat/channels","code":"BZ215"}),
+            english,
+        ),
+        "meet-read" => document(family, v, 200, json!([]), &[]),
+        "meet-create" => document(
+            family,
+            v,
+            403,
+            check::problem(403, "/meet", "forbidden"),
+            english,
+        ),
+        "drive-read" => document(
+            family,
+            v,
+            404,
+            check::problem(404, "", "version not found"),
+            &[],
+        ),
+        _ => panic!("unmapped guest route {family}"),
+    }
+}
+fn full_spec(v: &Value, format: &str, admitted: bool) {
+    let r = &v["response"];
+    if admitted {
+        let (bytes, mime) = match format {
+            "yaml" => (
+                setjoin_static::openapi::FULL_YAML,
+                "application/yaml; charset=utf-8",
+            ),
+            "json" => (
+                setjoin_static::openapi::FULL_JSON,
+                "application/json; charset=utf-8",
+            ),
+            _ => unreachable!(),
+        };
+        response(format, r, 200, Some(mime), &[]);
+        assert!(
+            r["body"].as_str().unwrap().as_bytes() == bytes,
+            "{format} must match the current API document"
+        );
+        assert_eq!(v["audit"], json!([]));
+    } else {
+        document(format, r, 403, check::problem(403, "", "Forbidden"), &[]);
+        let path = format!("/api/openapi.full.{format}");
+        assert_eq!(
+            v["audit"],
+            json!([{
+                "action":"console.denied","target_type":"console","target_id":null,"user_id":null,"ip":null,
+                "notes":path,"before_state":{"actor":"authzdefer-actor@example.test","missingPermission":"system.config","target":path},
+                "after_state":null
+            }])
+        );
+    }
+}
+fn meet_denied(label: &str, v: &Value) {
+    let instance = if label.contains("-get-") {
+        "/meet/0"
+    } else {
+        "/meet"
+    };
+    document(
+        label,
+        &v["response"],
+        403,
+        json!({
+            "type":"https://setjoin.com/errors/forbidden","title":"Forbidden","status":403,
+            "detail":"Access to this application is not permitted for your account.","instance":instance
+        }),
+        &[("content-language", "en")],
+    );
+    // Only full audit persists the blocked application event.
+    if label.starts_with("lean-") {
+        assert_eq!(v["audit"], json!([]), "{label} audit");
+        return;
+    }
+    assert!(label.starts_with("full-"));
+    assert_eq!(
+        v["audit"],
+        json!([{"action":"app_blocked","target_type":"app","target_id":null,
+        "user_id":"<actor>","notes":"meet","ip":"127.0.0.1","before_state":null,"after_state":null}]),
+        "{label} audit"
+    );
+}
+fn dispatch(label: &str, v: &Value) {
+    let (_, key) = label.split_once('-').unwrap();
+    match key {
+        "api-expired"
+        | "auth-unlisted-guest"
+        | "auth-unlisted-member-claim"
+        | "bare-get-inactive"
+        | "bare-post"
+        | "spa-inactive"
+        | "unknown-api" => hidden(label, v),
+        "auth-inactive" | "disabled-false" | "disabled-true" | "expired-false" | "expired-true" => {
+            unauthorized(label, v, false)
+        }
+        "chat-unknown-expired" => unauthorized(label, v, true),
+        "alias-expired" => {
+            response(label, v, 308, None, &[("location", "/api/drive/spaces")]);
+            assert_eq!(v["body"], "");
+        }
+        "api-method-expired" => {
+            response(label, v, 405, Some(TEXT), &[("allow", "GET, HEAD, POST")]);
+            assert_eq!(v["body"], "Method Not Allowed\n");
+        }
+        "canonical-inactive" => {
+            response(
+                label,
+                v,
+                307,
+                Some("text/html; charset=utf-8"),
+                &[("location", "/api/admin/departments")],
+            );
+            assert_eq!(
+                v["body"],
+                "<a href=\"/api/admin/departments\">Temporary Redirect</a>.\n\n"
+            );
+        }
+        _ => panic!("missing router expectation {label}"),
+    }
+}
+fn check_routes(scenario: &str, cases: serde_json::Map<String, Value>) -> Result<(), BoxError> {
+    let count = match scenario {
+        "profiles" => 6 * (FAMILIES.len() + 1),
+        "db-slow" => FAMILIES.len() + 1,
+        "jwks-down" => FAMILIES.len(),
+        "csrf" => FAMILIES.len() + 8,
+        "guest-dispatch" => 32,
+        "authority-error" => 2,
+        _ => panic!("unknown scenario {scenario}"),
+    };
+    assert_eq!(cases.len(), count, "{scenario} routing checks");
+    for (k, v) in &cases {
+        match scenario {
+            "csrf" => match k.as_str() {
+                "safe-get-cross-origin" => imap(k, v),
+                "origin-wins" | "referer-userinfo" | "userinfo" | "ipv6-mixed-port" => {
+                    unauthorized(k, v, true)
+                }
+                "opaque" | "referer-cross-site" | "invalid-port" => csrf(k, v),
+                _ if k.ends_with("-cross-origin") => csrf(k, v),
+                _ => panic!("missing CSRF expectation {k}"),
+            },
+            "db-slow" if k == "recovered" => unauthorized(k, v, false),
+            "db-slow" => document(
+                k,
+                v,
+                503,
+                check::problem(503, "", "service unavailable"),
+                &[],
+            ),
+            "profiles" => {
+                let supported = k.starts_with("hybrid-sm2-") || k.starts_with("smx-sm2-");
+                if supported && k.ends_with("-member") {
+                    imap(k, v)
+                } else {
+                    unauthorized(k, v, !supported)
+                }
+            }
+            "guest-dispatch" => dispatch(k, v),
+            "authority-error" => full_spec(v, "json", false),
+            "jwks-down" => unauthorized(k, v, true),
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
 }
 
 async fn assert_zero_proxy(address: std::net::SocketAddr) -> Result<(), BoxError> {
@@ -262,33 +535,15 @@ async fn assert_zero_proxy(address: std::net::SocketAddr) -> Result<(), BoxError
 }
 
 #[tokio::test]
-async fn invalid_tokens_match_frozen_go_across_merged_families() -> Result<(), BoxError> {
+async fn invalid_tokens_require_authentication_across_families() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("authzdefer-invalid-families").expect("assigned DB required");
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-    let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-    let native = if record {
-        None
-    } else {
-        Some(Process::start(&db).await?)
-    };
-    // Recording still traverses the actual Rust front door, configured as a
-    // transparent transport. Native replay exercises the compiled routes.
-    let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::default()).await
-    } else {
-        native.as_ref().unwrap().address
-    };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/authz-defer/invalid.json");
-    let expected: serde_json::Value = if record {
-        json!({})
-    } else {
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-    };
-    let mut observed = serde_json::Map::new();
-    let mut mismatches = Vec::new();
+
+    let native = Process::start(&db).await?;
+    let address = native.address;
+
+    let mut seen = std::collections::BTreeSet::new();
+
     for &(family, method, uri) in FAMILIES {
         for kind in ["expired", "wrong-audience"] {
             let now = std::time::SystemTime::now()
@@ -308,77 +563,37 @@ async fn invalid_tokens_match_frozen_go_across_merged_families() -> Result<(), B
                     .uri(uri)
                     .header("host", "mail.test")
                     .header("authorization", format!("Bearer {token}"))
-                    .header("x-request-id", "authzdefer-oracle")
+                    .header("x-request-id", REQUEST_ID)
                     .body(full("{}"))
                     .unwrap(),
             )
             .await;
             let value = observe(response).await;
             let key = format!("{family}-{kind}");
-            if !record && value != expected[&key] {
-                mismatches.push(format!(
-                    "{key}: actual {value}; expected {}",
-                    expected[&key]
-                ));
-            }
-            observed.insert(key, value);
+            unauthorized(&key, &value, true);
+            assert!(seen.insert(key), "duplicate case");
         }
     }
-    if record {
-        assert!(!path.exists(), "immutable corpus already exists");
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(
-                &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-            )?,
-        )?;
-    } else {
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-        let metrics = send(
-            address,
-            Request::builder()
-                .uri("/_gateway/metrics")
-                .body(full(""))
-                .unwrap(),
-        )
-        .await;
-        let metrics = String::from_utf8(body_bytes(metrics).await.to_vec())?;
-        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
-    }
+    assert_eq!(seen.len(), 2 * FAMILIES.len());
+    assert_zero_proxy(address).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn guest_claim_without_satellite_matches_go_across_families() -> Result<(), BoxError> {
+async fn guest_claim_requires_satellite_across_families() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("authzdefer-guest-mismatch").expect("assigned DB required");
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-    let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-    let native = if record {
-        None
-    } else {
-        Some(Process::start(&db).await?)
-    };
-    let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::default()).await
-    } else {
-        native.as_ref().unwrap().address
-    };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/authz-defer/guest-mismatch.json");
-    let expected: serde_json::Value = if record {
-        json!({})
-    } else {
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-    };
+
+    let native = Process::start(&db).await?;
+    let address = native.address;
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let claims = json!({"uid":9000000000i64,"typ":"access","acct":"guest","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
     let token = common::sign_test_es256(&claims);
-    let mut observed = serde_json::Map::new();
-    let mut mismatches = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
     for &(family, method, uri) in FAMILIES {
         let response = send(
             address,
@@ -387,29 +602,17 @@ async fn guest_claim_without_satellite_matches_go_across_families() -> Result<()
                 .uri(uri)
                 .header("host", "mail.test")
                 .header("authorization", format!("Bearer {token}"))
-                .header("x-request-id", "authzdefer-oracle")
+                .header("x-request-id", REQUEST_ID)
                 .body(full("{}"))
                 .unwrap(),
         )
         .await;
         let value = observe(response).await;
-        if !record && value != expected[family] {
-            mismatches.push(format!("{family}: {value}; expected {}", expected[family]));
-        }
-        observed.insert(family.into(), value);
+        unauthorized(family, &value, false);
+        assert!(seen.insert(family), "duplicate case");
     }
-    if record {
-        assert!(!path.exists(), "immutable corpus already exists");
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(
-                &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-            )?,
-        )?;
-    } else {
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-        assert_zero_proxy(address).await?;
-    }
+    assert_eq!(seen.len(), FAMILIES.len());
+    assert_zero_proxy(address).await?;
     Ok(())
 }
 
@@ -466,28 +669,11 @@ async fn active_guests_are_hidden_on_every_family_when_program_is_off() -> Resul
     .await?;
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start(&db).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::default()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/authz-defer/guest-off.json");
-        let expected = if record {
-            json!({})
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-        };
-        let mut observed = serde_json::Map::new();
-        let mut mismatches = Vec::new();
+        let native = Process::start(&db).await?;
+        let address = native.address;
+
+        let mut seen = std::collections::BTreeSet::new();
+
         for &(family, method, uri) in FAMILIES.iter().chain(
             [
                 ("public", "GET", "/api/openapi.json"),
@@ -504,31 +690,19 @@ async fn active_guests_are_hidden_on_every_family_when_program_is_off() -> Resul
                         .uri(uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full("{}"))
                         .unwrap(),
                 )
                 .await;
                 let value = observe_for_uri(response, uri).await;
                 let key = format!("{family}-claimed-{claimed}");
-                if !record && value != expected[&key] {
-                    mismatches.push(format!("{key}: {value}; expected {}", expected[&key]));
-                }
-                observed.insert(key, value);
+                hidden(&key, &value);
+                assert!(seen.insert(key), "duplicate case");
             }
         }
-        if record {
-            assert!(!path.exists());
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(
-                    &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-                )?,
-            )?;
-        } else {
-            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-            assert_zero_proxy(address).await?;
-        }
+        assert_eq!(seen.len(), 46);
+        assert_zero_proxy(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -546,7 +720,7 @@ async fn active_guests_are_hidden_on_every_family_when_program_is_off() -> Resul
 }
 
 #[tokio::test]
-async fn active_guests_follow_the_go_allowlist_when_program_is_on() -> Result<(), BoxError> {
+async fn active_guests_follow_route_allowlist_when_program_is_on() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("authzdefer-guest-on").expect("assigned DB required");
     let c = db.connect().await?;
@@ -565,28 +739,11 @@ async fn active_guests_follow_the_go_allowlist_when_program_is_on() -> Result<()
     .await?;
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start(&db).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::default()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/authz-defer/guest-on.json");
-        let expected = if record {
-            json!({})
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-        };
-        let mut observed = serde_json::Map::new();
-        let mut mismatches = Vec::new();
+        let native = Process::start(&db).await?;
+        let address = native.address;
+
+        let mut seen = std::collections::BTreeSet::new();
+
         for &(family, method, uri) in FAMILIES
             .iter()
             .filter(|(f, _, _)| !matches!(*f, "F12" | "F13" | "F14"))
@@ -601,31 +758,19 @@ async fn active_guests_follow_the_go_allowlist_when_program_is_on() -> Result<()
                         .uri(uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full("{}"))
                         .unwrap(),
                 )
                 .await;
                 let value = observe_for_uri(response, uri).await;
                 let key = format!("{family}-claimed-{claimed}");
-                if !record && value != expected[&key] {
-                    mismatches.push(format!("{key}: {value}; expected {}", expected[&key]));
-                }
-                observed.insert(key, value);
+                hidden(&key, &value);
+                assert!(seen.insert(key), "duplicate case");
             }
         }
-        if record {
-            assert!(!path.exists());
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(
-                    &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-                )?,
-            )?;
-        } else {
-            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-            assert_zero_proxy(address).await?;
-        }
+        assert_eq!(seen.len(), 38);
+        assert_zero_proxy(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -662,28 +807,11 @@ async fn guest_jmap_session_never_resolves_a_mailbox() -> Result<(), BoxError> {
     .await?;
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start(&db).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::default()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/authz-defer/guest-session.json");
-        let expected = if record {
-            json!({})
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-        };
-        let mut observed = serde_json::Map::new();
-        let mut mismatches = Vec::new();
+        let native = Process::start(&db).await?;
+        let address = native.address;
+
+        let mut seen = std::collections::BTreeSet::new();
+
         for &(family, method, uri) in [("jmap-session", "GET", "/.well-known/jmap")].iter() {
             for claimed in [false, true] {
                 let token = fixture.token(claimed);
@@ -694,31 +822,19 @@ async fn guest_jmap_session_never_resolves_a_mailbox() -> Result<(), BoxError> {
                         .uri(uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full("{}"))
                         .unwrap(),
                 )
                 .await;
                 let value = observe_for_uri(response, uri).await;
                 let key = format!("{family}-claimed-{claimed}");
-                if !record && value != expected[&key] {
-                    mismatches.push(format!("{key}: {value}; expected {}", expected[&key]));
-                }
-                observed.insert(key, value);
+                guest_session(&key, &value);
+                assert!(seen.insert(key), "duplicate case");
             }
         }
-        if record {
-            assert!(!path.exists());
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(
-                    &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-                )?,
-            )?;
-        } else {
-            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-            assert_zero_proxy(address).await?;
-        }
+        assert_eq!(seen.len(), 2);
+        assert_zero_proxy(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -761,35 +877,17 @@ async fn guest_user_domains_do_not_invent_mailbox_authority() -> Result<(), BoxE
     c.execute("INSERT INTO user_app_entitlements(user_id,app,enabled) SELECT $1,app,true FROM unnest(ARRAY['chat','meet','drive']) app",&[&fixture.user]).await?;
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
         let livekit = vec![
             ("LIVEKIT_API_KEY", "authzdefer".into()),
             ("LIVEKIT_API_SECRET", "authzdefer-secret".into()),
             ("LIVEKIT_URL", "ws://127.0.0.1:1".into()),
         ];
-        let go =
-            common::go_oracle::start_named_with_env(&db, s3, "gofree-authzdefer-oracle", &livekit)
-                .await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start_with(&db, &livekit).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::default()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/authz-defer/guest-domains.json");
-        let expected = if record {
-            json!({})
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-        };
-        let mut observed = serde_json::Map::new();
-        let mut mismatches = Vec::new();
+
+        let native = Process::start_with(&db, &livekit).await?;
+        let address = native.address;
+
+        let mut seen = std::collections::BTreeSet::new();
+
         for &(family, method, uri) in [
             ("chat-read", "GET", "/api/chat/conversations"),
             ("chat-create", "POST", "/api/chat/channels"),
@@ -808,9 +906,9 @@ async fn guest_user_domains_do_not_invent_mailbox_authority() -> Result<(), BoxE
                         .uri(uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full(if family == "chat-create" {
-                            "{\"name\":\"authzdefer denied\",\"kind\":\"channel\"}"
+                            "{\"name\":\"authzdefer denied\",\"visibility\":\"private\"}"
                         } else if family == "meet-create" {
                             "{\"title\":\"authzdefer denied\"}"
                         } else {
@@ -821,24 +919,12 @@ async fn guest_user_domains_do_not_invent_mailbox_authority() -> Result<(), BoxE
                 .await;
                 let value = observe_for_uri(response, uri).await;
                 let key = format!("{family}-claimed-{claimed}");
-                if !record && value != expected[&key] {
-                    mismatches.push(format!("{key}: {value}; expected {}", expected[&key]));
-                }
-                observed.insert(key, value);
+                guest_domain(family, &value);
+                assert!(seen.insert(key), "duplicate case");
             }
         }
-        if record {
-            assert!(!path.exists());
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(
-                    &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-                )?,
-            )?;
-        } else {
-            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-            assert_zero_proxy(address).await?;
-        }
+        assert_eq!(seen.len(), 10);
+        assert_zero_proxy(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -889,7 +975,7 @@ async fn audit_rows(
 }
 
 #[tokio::test]
-async fn full_spec_uses_live_grants_and_records_go_console_denials() -> Result<(), BoxError> {
+async fn full_spec_uses_live_grants_and_records_console_denials() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -902,55 +988,68 @@ async fn full_spec_uses_live_grants_and_records_go_console_denials() -> Result<(
         .await?
         .get(0);
     let result=std::panic::AssertUnwindSafe(async{
-        let record=std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
-        let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
-        let native=if record{None}else{Some(Process::start(&db).await?)};
-        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
-        let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/authz-defer/full-spec.json");
-        let expected=if record{json!({})}else{serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()};
-        let mut observed=serde_json::Map::new();let mut mismatches=Vec::new();
-        for kind in ["no-grant","stale-signed-admin","signed-member","signed-scoped-member","live-admin"]{
-            if kind=="live-admin"{c.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",&[&actor.user,&role]).await?;}
-            let admin=matches!(kind,"stale-signed-admin"|"live-admin");
-            let perms=if matches!(kind,"stale-signed-admin"|"signed-member"|"signed-scoped-member"){&["system.config"][..]}else{&[][..]};
-            let token=member_token(actor.user,admin,perms,(kind=="signed-scoped-member").then_some(actor.domain));
-            for format in ["yaml","json"]{
-                let last:i64=c.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
-                let response=send(address,Request::builder().uri(format!("/api/openapi.full.{format}"))
-                    .header("host","mail.test").header("authorization",format!("Bearer {token}"))
-                    .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await;
-                let mut value=observe(response).await;
-                if value["status"]==200{
-                    use sha2::{Digest,Sha256};
-                    let hash=format!("{:x}",Sha256::digest(value["body"].as_str().unwrap().as_bytes()));
-                    value.as_object_mut().unwrap().remove("body");value["body_sha256"]=json!(hash);
-                }
-                let value=json!({"response":value,"audit":audit_rows(&c,last,actor.user).await?});
-                let key=format!("{kind}-{format}");
-                if !record {
-                    let mut baseline = expected[&key].clone();
-                    if baseline["response"]["status"] == 200 {
-                        // #762 changed the published API. Keep the recorded permission and audit
-                        // outcomes, and require the exact current full specification on success.
-                        use sha2::{Digest, Sha256};
-                        let bytes = match format {
-                            "yaml" => setjoin_static::openapi::FULL_YAML,
-                            "json" => setjoin_static::openapi::FULL_JSON,
-                            _ => unreachable!(),
-                        };
-                        baseline["response"]["body_sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
-                    }
-                    if value != baseline {
-                        mismatches.push(format!("{key}: {value}; expected {baseline}"));
-                    }
-                }
-                observed.insert(key,value);
+        let native = Process::start(&db).await?;
+        let address = native.address;
+
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in [
+            "no-grant",
+            "stale-signed-admin",
+            "signed-member",
+            "signed-scoped-member",
+            "live-admin",
+        ] {
+            if kind == "live-admin" {
+                c.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",&[&actor.user,&role]).await?;
+            }
+            let admin = matches!(kind, "stale-signed-admin" | "live-admin");
+            let perms = if matches!(
+                kind,
+                "stale-signed-admin" | "signed-member" | "signed-scoped-member"
+            ) {
+                &["system.config"][..]
+            } else {
+                &[][..]
+            };
+            let token = member_token(
+                actor.user,
+                admin,
+                perms,
+                (kind == "signed-scoped-member").then_some(actor.domain),
+            );
+            for format in ["yaml", "json"] {
+                let last: i64 = c
+                    .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
+                    .await?
+                    .get(0);
+                let response = send(
+                    address,
+                    Request::builder()
+                        .uri(format!("/api/openapi.full.{format}"))
+                        .header("host", "mail.test")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("x-request-id", REQUEST_ID)
+                        .body(full(""))
+                        .unwrap(),
+                )
+                .await;
+                let value = observe(response).await;
+                let value = json!({"response":value,"audit":audit_rows(&c,last,actor.user).await?});
+                let key = format!("{kind}-{format}");
+                full_spec(
+                    &value,
+                    format,
+                    matches!(
+                        kind,
+                        "signed-member" | "signed-scoped-member" | "live-admin"
+                    ),
+                );
+                assert!(seen.insert(key), "duplicate case");
             }
         }
-        if record{assert!(!path.exists());std::fs::write(path,serde_json::to_vec_pretty(&json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}))?)?;}
-        else{assert!(mismatches.is_empty(),"{}",mismatches.join("\n"));assert_zero_proxy(address).await?;}
-        Ok::<_,BoxError>(())
+        assert_eq!(seen.len(), 10);
+        assert_zero_proxy(address).await?;
+        Ok::<_, BoxError>(())
     }).catch_unwind().await;
     c.execute(
         "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
@@ -968,7 +1067,7 @@ async fn full_spec_uses_live_grants_and_records_go_console_denials() -> Result<(
 }
 
 #[tokio::test]
-async fn meet_entitlement_denials_write_go_app_blocked_audits() -> Result<(), BoxError> {
+async fn meet_entitlement_denials_write_app_blocked_audits() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -997,33 +1096,46 @@ async fn meet_entitlement_denials_write_go_app_blocked_audits() -> Result<(), Bo
     )
     .await?;
     let result=std::panic::AssertUnwindSafe(async{
-        let record=std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
-        let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
-        let native=if record{None}else{Some(Process::start(&db).await?)};
-        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
-        let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/authz-defer/meet-denial.json");
-        let expected=if record{json!({})}else{serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()};
-        let token=member_token(actor.user,false,&[],None);
-        let mut observed=serde_json::Map::new();let mut mismatches=Vec::new();
-        for policy in ["full","lean"]{
-            c.execute("UPDATE audit_policy SET level=$1 WHERE id=1",&[&policy]).await?;
-            for (name,method,uri) in [("list","GET","/api/meet"),("create","POST","/api/meet"),("get","GET","/api/meet/0")]{
-                for repeat in 0..2{
-                    let last:i64=c.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
-                    let response=send(address,Request::builder().method(method).uri(uri).header("host","mail.test")
-                        .header("authorization",format!("Bearer {token}")).header("x-request-id","authzdefer-oracle")
-                        .body(full("{\"title\":\"must not create\"}")).unwrap()).await;
-                    let value=json!({"response":observe(response).await,"audit":audit_rows(&c,last,actor.user).await?});
-                    let key=format!("{policy}-{name}-{repeat}");
-                    if !record&&value!=expected[&key]{mismatches.push(format!("{key}: {value}; expected {}",expected[&key]));}
-                    observed.insert(key,value);
+        let native = Process::start(&db).await?;
+        let address = native.address;
+
+        let token = member_token(actor.user, false, &[], None);
+        let mut seen = std::collections::BTreeSet::new();
+        for policy in ["full", "lean"] {
+            c.execute("UPDATE audit_policy SET level=$1 WHERE id=1", &[&policy])
+                .await?;
+            for (name, method, uri) in [
+                ("list", "GET", "/api/meet"),
+                ("create", "POST", "/api/meet"),
+                ("get", "GET", "/api/meet/0"),
+            ] {
+                for repeat in 0..2 {
+                    let last: i64 = c
+                        .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
+                        .await?
+                        .get(0);
+                    let response = send(
+                        address,
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("host", "mail.test")
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("x-request-id", REQUEST_ID)
+                            .body(full("{\"title\":\"must not create\"}"))
+                            .unwrap(),
+                    )
+                    .await;
+                    let value = json!({"response":observe(response).await,"audit":audit_rows(&c,last,actor.user).await?});
+                    let key = format!("{policy}-{name}-{repeat}");
+                    meet_denied(&key, &value);
+                    assert!(seen.insert(key), "duplicate case");
                 }
             }
         }
-        if record{assert!(!path.exists());std::fs::write(path,serde_json::to_vec_pretty(&json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}))?)?;}
-        else{assert!(mismatches.is_empty(),"{}",mismatches.join("\n"));assert_zero_proxy(address).await?;}
-        Ok::<_,BoxError>(())
+        assert_eq!(seen.len(), 12);
+        assert_zero_proxy(address).await?;
+        Ok::<_, BoxError>(())
     }).catch_unwind().await;
     c.execute(
         "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.meet'",
@@ -1044,8 +1156,7 @@ async fn meet_entitlement_denials_write_go_app_blocked_audits() -> Result<(), Bo
 async fn invalid_jwt_spends_route_budget_after_the_guest_belt() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("authzdefer-jwt-route-budget").expect("assigned DB required");
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
+
     let extra = vec![
         ("ADMIN_RATE_LIMIT", "1".into()),
         // The guest-belt membership check forwards (and spends no budget) when it overruns its
@@ -1053,24 +1164,14 @@ async fn invalid_jwt_spends_route_budget_after_the_guest_belt() -> Result<(), Bo
         // bound is the product's, so the test widens it rather than the product changing.
         ("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "30000".into()),
     ];
-    let go = common::go_oracle::start_named_with_env(&db, s3, "gofree-authzdefer-oracle", &extra)
-        .await?;
-    let native = if record {
-        None
-    } else {
-        Some(Process::start_with(&db, &extra).await?)
-    };
-    let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::default()).await
-    } else {
-        native.as_ref().unwrap().address
-    };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/authz-defer/jwt-route-budget.json");
+
+    let native = Process::start_with(&db, &extra).await?;
+    let address = native.address;
+
     let token = common::sign_test_es256(
         &json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}),
     );
-    // Three requests must share Go's epoch-minute bucket even on a busy host.
+    // Three requests must share one epoch-minute bucket even on a busy host.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -1088,7 +1189,7 @@ async fn invalid_jwt_spends_route_budget_after_the_guest_belt() -> Result<(), Bo
                         .uri("/api/admin/departments")
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full(""))
                         .unwrap(),
                 )
@@ -1097,24 +1198,23 @@ async fn invalid_jwt_spends_route_budget_after_the_guest_belt() -> Result<(), Bo
             .await,
         );
     }
-    if record {
-        assert!(!path.exists());
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(
-                &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"responses":values}),
-            )?,
-        )?;
-    } else {
-        let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        assert_eq!(json!(values), expected["responses"]);
-        assert_zero_proxy(address).await?;
+    assert_eq!(values.len(), 3);
+    unauthorized("before route limit", &values[0], true);
+    for value in &values[1..] {
+        document(
+            "route limit",
+            value,
+            429,
+            check::problem(429, "", "rate limit exceeded"),
+            &[],
+        );
     }
+    assert_zero_proxy(address).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn denylisted_sessions_match_go_across_families() -> Result<(), BoxError> {
+async fn revocations_block_all_families() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -1123,29 +1223,12 @@ async fn denylisted_sessions_match_go_across_families() -> Result<(), BoxError> 
     let actor = fixture::account(&c, "authzdefer-denylist").await?;
     c.execute("INSERT INTO session_revocations(user_id,scope,not_before,reason,expires_at) VALUES($1,'all',now(),'authzdefer oracle',now()+interval '1 hour')",&[&actor.user]).await?;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start(&db).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::default()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/authz-defer/denylist.json");
-        let expected = if record {
-            json!({})
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()
-        };
+        let native = Process::start(&db).await?;
+        let address = native.address;
+
         let token = member_token(actor.user, false, &[], None);
-        let mut observed = serde_json::Map::new();
-        let mut mismatches = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+
         for (family, method, uri) in FAMILIES {
             let value = observe(
                 send(
@@ -1155,30 +1238,24 @@ async fn denylisted_sessions_match_go_across_families() -> Result<(), BoxError> 
                         .uri(*uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full("{}"))
                         .unwrap(),
                 )
                 .await,
             )
             .await;
-            if !record && value != expected[*family] {
-                mismatches.push(format!("{family}: {value}; expected {}", expected[*family]));
-            }
-            observed.insert((*family).into(), value);
+            document(
+                family,
+                &value,
+                401,
+                json!({"type":"about:blank","status":401,"detail":"Session has been revoked. Sign in again.","title":"session_revoked","instance":""}),
+                &[],
+            );
+            assert!(seen.insert(*family), "duplicate case");
         }
-        if record {
-            assert!(!path.exists());
-            std::fs::write(
-                path,
-                serde_json::to_vec_pretty(
-                    &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":observed}),
-                )?,
-            )?;
-        } else {
-            assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-            assert_zero_proxy(address).await?;
-        }
+        assert_eq!(seen.len(), FAMILIES.len());
+        assert_zero_proxy(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -1195,73 +1272,13 @@ async fn denylisted_sessions_match_go_across_families() -> Result<(), BoxError> 
     }
 }
 
-fn check_corpus(
-    name: &str,
-    record: bool,
-    cases: serde_json::Map<String, serde_json::Value>,
-) -> Result<(), BoxError> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/authz-defer")
-        .join(format!("{name}.json"));
-    if record {
-        assert!(
-            !path.exists(),
-            "immutable corpus already exists: {}",
-            path.display()
-        );
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(
-                &json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"cases":cases}),
-            )?,
-        )?;
-    } else {
-        let mut expected: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        if name == "authority-error" {
-            // Owner-approved security fix 2026-11-05 (#484): a failed authority lookup drops the
-            // signed grants, so the frozen-Go baseline is replaced by a reviewed expectation.
-            let doc = json!({"go_source":expected["go_source"],"cases":cases});
-            expected = common::security_expected(path.parent().unwrap(), &path, &doc);
-        }
-        if name == "csrf" {
-            // #272: portless `[::1]` and default-port `[::1]:80` now normalize
-            // consistently and pass CSRF to the expired-token 401 check (matching
-            // `origin-wins`), fixing frozen Go's recorded 403 mismatch in csrf.json.
-            assert_eq!(expected["cases"]["ipv6-mixed-port"]["status"], 403);
-            expected["cases"]["ipv6-mixed-port"] = expected["cases"]["origin-wins"].clone();
-        }
-        if name == "profiles" {
-            let unauthorized_hs256 = expected["cases"]["standard-sm2-F01"].clone();
-            let hs256_keys: Vec<String> = expected["cases"]
-                .as_object()
-                .ok_or("profiles cases map")?
-                .keys()
-                .filter(|k| k.contains("-hs256-"))
-                .cloned()
-                .collect();
-            for k in hs256_keys {
-                if k.ends_with("-member") {
-                    assert_eq!(
-                        expected["cases"][&k]["status"], 200,
-                        "frozen Go expected 200 for {k}"
-                    );
-                }
-                expected["cases"][&k] = unauthorized_hs256.clone();
-            }
-        }
-        assert_eq!(json!(cases), expected["cases"]);
-    }
-    Ok(())
-}
-
 #[tokio::test]
-async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> {
+async fn slow_guest_probe_returns_503_and_recovers() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     let db = Db::for_case("authzdefer-db-slow").expect("assigned DB required");
     let c = db.connect().await?;
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
+
     let extra = vec![
         (
             "DB_WORKER_DSN",
@@ -1269,18 +1286,9 @@ async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> 
         ),
         ("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "1000".into()),
     ];
-    let go = common::go_oracle::start_named_with_env(&db, s3, "gofree-authzdefer-oracle", &extra)
-        .await?;
-    let native = if record {
-        None
-    } else {
-        Some(Process::start_with(&db, &extra).await?)
-    };
-    let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::default()).await
-    } else {
-        native.as_ref().unwrap().address
-    };
+
+    let native = Process::start_with(&db, &extra).await?;
+    let address = native.address;
     let token = member_token(9000000000, false, &[], None);
     c.batch_execute("BEGIN;LOCK TABLE guest_accounts IN ACCESS EXCLUSIVE MODE")
         .await?;
@@ -1296,7 +1304,7 @@ async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> 
                         .uri(*uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full("{}"))
                         .unwrap(),
                 )
@@ -1333,7 +1341,7 @@ async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> 
                     .uri("/api/settings/imap")
                     .header("host", "mail.test")
                     .header("authorization", format!("Bearer {token}"))
-                    .header("x-request-id", "authzdefer-oracle")
+                    .header("x-request-id", REQUEST_ID)
                     .body(full(""))
                     .unwrap(),
             )
@@ -1341,10 +1349,8 @@ async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> 
         )
         .await,
     );
-    check_corpus("db-slow", record, cases)?;
-    if !record {
-        assert_zero_proxy(address).await?;
-    }
+    check_routes("db-slow", cases)?;
+    assert_zero_proxy(address).await?;
     Ok(())
 }
 
@@ -1402,7 +1408,7 @@ impl Drop for SecretFile {
 }
 
 #[tokio::test]
-async fn hs256_and_sm2_profiles_match_go_across_families() -> Result<(), BoxError> {
+async fn auth_profiles_apply_consistently_across_families() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -1410,47 +1416,101 @@ async fn hs256_and_sm2_profiles_match_go_across_families() -> Result<(), BoxErro
     let c = db.connect().await?;
     let actor = fixture::account(&c, "authzdefer-profiles").await?;
     let result=std::panic::AssertUnwindSafe(async{
-        let record=std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
         let key = SecretFile::sm2(false)?;
         let public_key = SecretFile::sm2(true)?;
         let pem = std::fs::read_to_string(&key.0)?;
-        let mut cases=serde_json::Map::new();
-        for profile in ["standard","hybrid","smx"]{
-            let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
-            let go_extra=vec![("CRYPTO_ALGORITHM_PROFILE",profile.into()),("SM2_PRIVATE_KEY_FILE","/run/authzdefer-sm2.pem".into()),
-                ("--volume",format!("{}:/run/authzdefer-sm2.pem:ro",key.0.display()))];
-            let go=common::go_oracle::start_named_with_env(&db,s3,"gofree-authzdefer-oracle",&go_extra).await?;
-            let native_extra=vec![("CRYPTO_ALGORITHM_PROFILE",profile.into()),("SM2_PUBLIC_KEY_FILE",public_key.0.to_string_lossy().into_owned())];
-            let native=if record{None}else{Some(Process::start_with(&db,&native_extra).await?)};
-            let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
-            for alg in ["hs256","sm2"]{
-                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-                let mut claims=json!({"uid":9000000000i64,"acct":"guest","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
-                let sign=|claims:&serde_json::Value|->Result<String,BoxError>{Ok(if alg=="hs256"{use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};let h=URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);let p=URL_SAFE_NO_PAD.encode(claims.to_string());let s=format!("{h}.{p}");let k=ring::hmac::Key::new(ring::hmac::HMAC_SHA256,SECRET.as_bytes());format!("{s}.{}",URL_SAFE_NO_PAD.encode(ring::hmac::sign(&k,s.as_bytes()).as_ref()))}else{setjoin_authz::profile_jwt::sign_sm2(&pem,&claims.to_string())?})};
-                let token=sign(&claims)?;
-                for (family,method,uri) in FAMILIES{
-                    cases.insert(format!("{profile}-{alg}-{family}"),observe(send(address,Request::builder().method(*method).uri(*uri)
-                        .header("host","mail.test").header("authorization",format!("Bearer {token}"))
-                        .header("x-request-id","authzdefer-oracle").body(full("{}")).unwrap()).await).await);
+        let mut cases = serde_json::Map::new();
+        for profile in ["standard", "hybrid", "smx"] {
+            let native_extra = vec![
+                ("CRYPTO_ALGORITHM_PROFILE", profile.into()),
+                (
+                    "SM2_PUBLIC_KEY_FILE",
+                    public_key.0.to_string_lossy().into_owned(),
+                ),
+            ];
+            let native = Process::start_with(&db, &native_extra).await?;
+            let address = native.address;
+            for alg in ["hs256", "sm2"] {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs();
+                let mut claims = json!({"uid":9000000000i64,"acct":"guest","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
+                let sign = |claims: &serde_json::Value| -> Result<String, BoxError> {
+                    Ok(if alg == "hs256" {
+                        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                        let h = URL_SAFE_NO_PAD
+                            .encode(r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
+                        let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+                        let s = format!("{h}.{p}");
+                        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, SECRET.as_bytes());
+                        format!(
+                            "{s}.{}",
+                            URL_SAFE_NO_PAD.encode(ring::hmac::sign(&k, s.as_bytes()).as_ref())
+                        )
+                    } else {
+                        setjoin_authz::profile_jwt::sign_sm2(&pem, &claims.to_string())?
+                    })
+                };
+                let token = sign(&claims)?;
+                for (family, method, uri) in FAMILIES {
+                    cases.insert(
+                        format!("{profile}-{alg}-{family}"),
+                        observe(
+                            send(
+                                address,
+                                Request::builder()
+                                    .method(*method)
+                                    .uri(*uri)
+                                    .header("host", "mail.test")
+                                    .header("authorization", format!("Bearer {token}"))
+                                    .header("x-request-id", REQUEST_ID)
+                                    .body(full("{}"))
+                                    .unwrap(),
+                            )
+                            .await,
+                        )
+                        .await,
+                    );
                 }
-                claims["uid"]=json!(actor.user);claims.as_object_mut().unwrap().remove("acct");
-                let token=sign(&claims)?;
-                cases.insert(format!("{profile}-{alg}-member"),observe(send(address,Request::builder().uri("/api/settings/imap")
-                    .header("host","mail.test").header("authorization",format!("Bearer {token}"))
-                    .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await).await);
+                claims["uid"] = json!(actor.user);
+                claims.as_object_mut().unwrap().remove("acct");
+                let token = sign(&claims)?;
+                cases.insert(
+                    format!("{profile}-{alg}-member"),
+                    observe(
+                        send(
+                            address,
+                            Request::builder()
+                                .uri("/api/settings/imap")
+                                .header("host", "mail.test")
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("x-request-id", REQUEST_ID)
+                                .body(full(""))
+                                .unwrap(),
+                        )
+                        .await,
+                    )
+                    .await,
+                );
             }
-            if !record{
-                if profile != "smx" {
-                    let es_token = common::recovery_token(actor.user);
-                    let es_resp = send(address,Request::builder().uri("/api/settings/imap")
-                        .header("host","mail.test").header("authorization",format!("Bearer {es_token}"))
-                        .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await;
-                    assert_eq!(es_resp.status(), 200, "ES256 member must work in {profile}");
-                }
-                assert_zero_proxy(address).await?;
+            if profile != "smx" {
+                let es_token = common::recovery_token(actor.user);
+                let es_resp = send(
+                    address,
+                    Request::builder()
+                        .uri("/api/settings/imap")
+                        .header("host", "mail.test")
+                        .header("authorization", format!("Bearer {es_token}"))
+                        .header("x-request-id", REQUEST_ID)
+                        .body(full(""))
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(es_resp.status(), 200, "ES256 member must work in {profile}");
             }
+            assert_zero_proxy(address).await?;
         }
-        check_corpus("profiles",record,cases)
+        check_routes("profiles", cases)
     }).catch_unwind().await;
     fixture::remove(&c, &actor).await?;
     match result {
@@ -1460,29 +1520,19 @@ async fn hs256_and_sm2_profiles_match_go_across_families() -> Result<(), BoxErro
 }
 
 #[tokio::test]
-async fn jwks_down_matches_go_without_an_upstream() -> Result<(), BoxError> {
+async fn unavailable_jwks_returns_unauthorized() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
     let db = Db::for_case("authzdefer-jwks-down").expect("assigned DB required");
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
+
     let extra = vec![(
         "AUTHSERVER_JWKS_URL",
         "http://127.0.0.1:1/.well-known/jwks.json".into(),
     )];
-    let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-    let go = common::go_oracle::start_named_with_env(&db, s3, "gofree-authzdefer-oracle", &extra)
-        .await?;
-    let native = if record {
-        None
-    } else {
-        Some(Process::start_with(&db, &extra).await?)
-    };
-    let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::default()).await
-    } else {
-        native.as_ref().unwrap().address
-    };
+
+    let native = Process::start_with(&db, &extra).await?;
+    let address = native.address;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
@@ -1509,7 +1559,7 @@ async fn jwks_down_matches_go_without_an_upstream() -> Result<(), BoxError> {
                         .uri(*uri)
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full("{}"))
                         .unwrap(),
                 )
@@ -1518,15 +1568,13 @@ async fn jwks_down_matches_go_without_an_upstream() -> Result<(), BoxError> {
             .await,
         );
     }
-    check_corpus("jwks-down", record, cases)?;
-    if !record {
-        assert_zero_proxy(address).await?;
-    }
+    check_routes("jwks-down", cases)?;
+    assert_zero_proxy(address).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn absent_registry_refuses_startup_as_go_does() -> Result<(), BoxError> {
+async fn absent_registry_refuses_startup() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     let db = Db::for_case("authzdefer-registry-absent").expect("assigned DB required");
@@ -1544,22 +1592,7 @@ async fn absent_registry_refuses_startup_as_go_does() -> Result<(), BoxError> {
     )
     .await?;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let message = if record {
-            let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-            let started =
-                common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await;
-            let error = match started {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("Go served without the registry"),
-            };
-            std::fs::read_to_string(
-                error
-                    .split("see ")
-                    .nth(1)
-                    .ok_or("missing oracle error log")?,
-            )?
-        } else {
+        let message = {
             match Process::start(&db).await {
                 Err(e) => e.to_string(),
                 Ok(_) => panic!("native gateway served without the registry"),
@@ -1569,12 +1602,7 @@ async fn absent_registry_refuses_startup_as_go_does() -> Result<(), BoxError> {
             message.contains("registry"),
             "unexpected startup error: {message}"
         );
-        let mut cases = serde_json::Map::new();
-        cases.insert(
-            "startup".into(),
-            json!({"listening":false,"reason":"registry unavailable"}),
-        );
-        check_corpus("registry-absent", record, cases)
+        Ok::<_, BoxError>(())
     })
     .catch_unwind()
     .await;
@@ -1634,48 +1662,11 @@ async fn cold_denylist_with_cae_refuses_boot() -> Result<(), BoxError> {
     )
     .map_err(|e| format!("rewrite throwaway worker dsn: {e}"))?;
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
         let extra = vec![
             ("DB_WORKER_DSN", tmp_worker_dsn.clone()),
             ("RUST_WORKERS_ON", "session-denylist-refresh".into()),
         ];
-        if record {
-            let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-            let go = common::go_oracle::start_named_with_env(
-                &db,
-                s3,
-                "gofree-authzdefer-oracle",
-                &extra,
-            )
-            .await?
-            .expect("go oracle required when GOFREE_RECORD_GO_BINARY is set");
-            let address = common::gateway(go.address, "", RouteTable::default()).await;
-            let token = member_token(actor.user, false, &[], None);
-            let mut cases = serde_json::Map::new();
-            for (family, method, uri) in FAMILIES {
-                cases.insert(
-                    (*family).into(),
-                    observe(
-                        send(
-                            address,
-                            Request::builder()
-                                .method(*method)
-                                .uri(*uri)
-                                .header("host", "mail.test")
-                                .header("authorization", format!("Bearer {token}"))
-                                .header("x-request-id", "authzdefer-oracle")
-                                .body(full("{}"))
-                                .unwrap(),
-                        )
-                        .await,
-                    )
-                    .await,
-                );
-            }
-            check_corpus("denylist-cold", record, cases)?;
-        } else {
-            assert_cold_denylist_boot_refusal(&db, &extra).await;
-        }
+        assert_cold_denylist_boot_refusal(&db, &extra).await;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -1777,49 +1768,116 @@ async fn unreadable_revocations_with_cae_off_refuses_boot() -> Result<(), BoxErr
 }
 
 #[tokio::test]
-async fn csrf_ordering_and_origin_shapes_match_go() -> Result<(), BoxError> {
+async fn origin_and_referrer_precedence_is_consistent() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
     let db = Db::for_case("authzdefer-csrf-matrix").expect("assigned DB required");
     let c = db.connect().await?;
-    let actor = fixture::account(&c, "authzdefer-csrf").await?;
+    let actor = fixture::account(&c, REQUEST_ID).await?;
     let result=std::panic::AssertUnwindSafe(async{
-        let record=std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
-        let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
-        let native=if record{None}else{Some(Process::start(&db).await?)};
-        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
-        let expired=common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
-        let mut cases=serde_json::Map::new();
-        for (family,_,uri) in FAMILIES{
-            cases.insert(format!("{family}-cross-origin"),observe(send(address,Request::builder().method("POST").uri(*uri)
-                .header("host","mail.test").header("origin","http://foreign.test")
-                .header("authorization",format!("Bearer {expired}"))
-                .header("x-request-id","authzdefer-oracle").body(full("{}")).unwrap()).await).await);
+        let native = Process::start(&db).await?;
+        let address = native.address;
+        let expired = common::sign_test_es256(
+            &json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}),
+        );
+        let mut cases = serde_json::Map::new();
+        for (family, _, uri) in FAMILIES {
+            cases.insert(
+                format!("{family}-cross-origin"),
+                observe(
+                    send(
+                        address,
+                        Request::builder()
+                            .method("POST")
+                            .uri(*uri)
+                            .header("host", "mail.test")
+                            .header("origin", "http://foreign.test")
+                            .header("authorization", format!("Bearer {expired}"))
+                            .header("x-request-id", REQUEST_ID)
+                            .body(full("{}"))
+                            .unwrap(),
+                    )
+                    .await,
+                )
+                .await,
+            );
         }
-        for (name,host,headers) in [
-            ("userinfo","mail.test",vec![("origin","http://reader:secret@mail.test")]),
-            ("referer-userinfo","mail.test",vec![("referer","http://reader@mail.test/path?q=1")]),
-            ("referer-cross-site","mail.test",vec![("referer","http://mail.test/path"),("sec-fetch-site","cross-site")]),
-            ("origin-wins","mail.test",vec![("origin","http://mail.test"),("sec-fetch-site","cross-site")]),
-            ("opaque","mail.test",vec![("origin","null")]),
-            ("ipv6-mixed-port","[::1]",vec![("origin","http://[::1]:80")]),
-            ("invalid-port","mail.test",vec![("origin","http://mail.test:bad")]),
-        ]{
-            let mut req=Request::builder().method("POST").uri("/jmap").header("host",host)
-                .header("authorization",format!("Bearer {expired}")).header("x-request-id","authzdefer-oracle");
-            for (key,value) in headers{req=req.header(key,value);}
-            cases.insert(name.into(),observe(send(address,req.body(full("{}")).unwrap()).await).await);
+        for (name, host, headers) in [
+            (
+                "userinfo",
+                "mail.test",
+                vec![("origin", "http://reader:secret@mail.test")],
+            ),
+            (
+                "referer-userinfo",
+                "mail.test",
+                vec![("referer", "http://reader@mail.test/path?q=1")],
+            ),
+            (
+                "referer-cross-site",
+                "mail.test",
+                vec![
+                    ("referer", "http://mail.test/path"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            ),
+            (
+                "origin-wins",
+                "mail.test",
+                vec![
+                    ("origin", "http://mail.test"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            ),
+            ("opaque", "mail.test", vec![("origin", "null")]),
+            (
+                "ipv6-mixed-port",
+                "[::1]",
+                vec![("origin", "http://[::1]:80")],
+            ),
+            (
+                "invalid-port",
+                "mail.test",
+                vec![("origin", "http://mail.test:bad")],
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/jmap")
+                .header("host", host)
+                .header("authorization", format!("Bearer {expired}"))
+                .header("x-request-id", REQUEST_ID);
+            for (key, value) in headers {
+                req = req.header(key, value);
+            }
+            cases.insert(
+                name.into(),
+                observe(send(address, req.body(full("{}")).unwrap()).await).await,
+            );
         }
-        let token=member_token(actor.user,false,&[],None);
-        cases.insert("safe-get-cross-origin".into(),observe(send(address,Request::builder().uri("/api/settings/imap")
-            .header("host","mail.test").header("origin","http://foreign.test")
-            .header("authorization",format!("Bearer {token}"))
-            .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await).await);
-        check_corpus("csrf",record,cases)?;
-        if !record{assert_zero_proxy(address).await?;}
-        Ok::<_,BoxError>(())
+        let token = member_token(actor.user, false, &[], None);
+        cases.insert(
+            "safe-get-cross-origin".into(),
+            observe(
+                send(
+                    address,
+                    Request::builder()
+                        .uri("/api/settings/imap")
+                        .header("host", "mail.test")
+                        .header("origin", "http://foreign.test")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("x-request-id", REQUEST_ID)
+                        .body(full(""))
+                        .unwrap(),
+                )
+                .await,
+            )
+            .await,
+        );
+        check_routes("csrf", cases)?;
+        assert_zero_proxy(address).await?;
+        Ok::<_, BoxError>(())
     }).catch_unwind().await;
     fixture::remove(&c, &actor).await?;
     match result {
@@ -1829,7 +1887,7 @@ async fn csrf_ordering_and_origin_shapes_match_go() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
-async fn authority_read_failure_preserves_go_signed_permission_behavior() -> Result<(), BoxError> {
+async fn authority_read_failure_drops_signed_admin_grants() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -1848,19 +1906,8 @@ async fn authority_read_failure_preserves_go_signed_permission_behavior() -> Res
         .await?
         .get(0);
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start(&db).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::default()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
+        let native = Process::start(&db).await?;
+        let address = native.address;
         c.batch_execute("REVOKE SELECT ON admin_role_assignments FROM setjoin_app")
             .await?;
         let mut cases = serde_json::Map::new();
@@ -1873,38 +1920,27 @@ async fn authority_read_failure_preserves_go_signed_permission_behavior() -> Res
                 .await?
                 .get(0);
             let token = member_token(actor.user, true, &perms, None);
-            let mut response = observe(
+            let response = observe(
                 send(
                     address,
                     Request::builder()
                         .uri("/api/openapi.full.json")
                         .header("host", "mail.test")
                         .header("authorization", format!("Bearer {token}"))
-                        .header("x-request-id", "authzdefer-oracle")
+                        .header("x-request-id", REQUEST_ID)
                         .body(full(""))
                         .unwrap(),
                 )
                 .await,
             )
             .await;
-            if response["status"] == 200 {
-                use sha2::{Digest, Sha256};
-                let hash = format!(
-                    "{:x}",
-                    Sha256::digest(response["body"].as_str().unwrap().as_bytes())
-                );
-                response.as_object_mut().unwrap().remove("body");
-                response["body_sha256"] = json!(hash);
-            }
             cases.insert(
                 name.into(),
                 json!({"response":response,"audit":audit_rows(&c,last,actor.user).await?}),
             );
         }
-        check_corpus("authority-error", record, cases)?;
-        if !record {
-            assert_zero_proxy(address).await?;
-        }
+        check_routes("authority-error", cases)?;
+        assert_zero_proxy(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -1920,27 +1956,11 @@ async fn authority_read_failure_preserves_go_signed_permission_behavior() -> Res
 }
 
 #[tokio::test]
-async fn smx_requires_an_sm2_key_at_startup_as_go_does() -> Result<(), BoxError> {
+async fn smx_requires_an_sm2_key_at_startup() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("authzdefer-smx-key-absent").expect("assigned DB required");
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let extra = vec![("CRYPTO_ALGORITHM_PROFILE", "smx".into())];
-    let message = if record {
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let started =
-            common::go_oracle::start_named_with_env(&db, s3, "gofree-authzdefer-oracle", &extra)
-                .await;
-        let error = match started {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("Go served smx without an SM2 key"),
-        };
-        std::fs::read_to_string(
-            error
-                .split("see ")
-                .nth(1)
-                .ok_or("missing oracle error log")?,
-        )?
-    } else {
+
+    let message = {
         let mut auth = Command::new(env!("CARGO_BIN_EXE_setjoind"))
             .env_clear()
             .arg("--subsystems=auth")
@@ -1963,16 +1983,11 @@ async fn smx_requires_an_sm2_key_at_startup_as_go_does() -> Result<(), BoxError>
         message.to_ascii_lowercase().contains("sm2"),
         "unexpected startup failure: {message}"
     );
-    let mut cases = serde_json::Map::new();
-    cases.insert(
-        "startup".into(),
-        json!({"listening":false,"reason":"SM2 key required"}),
-    );
-    check_corpus("smx-key-absent", record, cases)
+    Ok(())
 }
 
 #[tokio::test]
-async fn guest_belt_matches_go_across_auth_spa_and_redirect_boundaries() -> Result<(), BoxError> {
+async fn guest_checks_cover_auth_spa_and_redirects() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     let db = Db::for_case("authzdefer-dispatch-belt").expect("assigned DB required");
@@ -1990,46 +2005,151 @@ async fn guest_belt_matches_go_across_auth_spa_and_redirect_boundaries() -> Resu
         .await?
         .get(0);
     let result = std::panic::AssertUnwindSafe(async {
-        let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
         let mut cases = serde_json::Map::new();
         for enabled in [false, true] {
-            c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.guest_accounts'", &[&enabled]).await?;
-            let s3 = common::fake_upstream(|_| async {hyper::Response::new(full(""))}).await;
-            let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
-            let native = if record {None} else {Some(Process::start(&db).await?)};
-            let address = if let Some(go) = &go {oracle_gateway(go.address).await?} else {native.as_ref().unwrap().address};
-            let expired = common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.guest_accounts'",
+                &[&enabled],
+            )
+            .await?;
+
+            let native = Process::start(&db).await?;
+            let address = native.address;
+            let expired = common::sign_test_es256(
+                &json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}),
+            );
             for (name, method, uri, token) in [
-                ("api-expired", "GET", "/api/not-a-real-route", expired.clone()),
+                (
+                    "api-expired",
+                    "GET",
+                    "/api/not-a-real-route",
+                    expired.clone(),
+                ),
                 ("alias-expired", "POST", "/drive/spaces", expired.clone()),
-                ("chat-unknown-expired", "GET", "/api/chat/missing_route", expired.clone()),
-                ("api-method-expired", "PUT", "/api/admin/departments", expired.clone()),
-                ("auth-inactive", "GET", "/auth/me", GuestFixture{user:9000000000,domain:0}.token(true)),
-                ("auth-unlisted-guest", "GET", "/auth/me/org-chart", guest.token(true)),
-                ("auth-unlisted-member-claim", "GET", "/auth/me/org-chart", guest.token(false)),
-                ("unknown-api", "GET", "/api/not-a-real-route", guest.token(true)),
-                ("spa-inactive", "GET", "/unregistered-spa-path", GuestFixture{user:9000000000,domain:0}.token(true)),
-                ("bare-get-inactive", "GET", "/drive/spaces", GuestFixture{user:9000000000,domain:0}.token(true)),
-                ("canonical-inactive", "GET", "/api/admin//departments", GuestFixture{user:9000000000,domain:0}.token(true)),
+                (
+                    "chat-unknown-expired",
+                    "GET",
+                    "/api/chat/missing_route",
+                    expired.clone(),
+                ),
+                (
+                    "api-method-expired",
+                    "PUT",
+                    "/api/admin/departments",
+                    expired.clone(),
+                ),
+                (
+                    "auth-inactive",
+                    "GET",
+                    "/auth/me",
+                    GuestFixture {
+                        user: 9000000000,
+                        domain: 0,
+                    }
+                    .token(true),
+                ),
+                (
+                    "auth-unlisted-guest",
+                    "GET",
+                    "/auth/me/org-chart",
+                    guest.token(true),
+                ),
+                (
+                    "auth-unlisted-member-claim",
+                    "GET",
+                    "/auth/me/org-chart",
+                    guest.token(false),
+                ),
+                (
+                    "unknown-api",
+                    "GET",
+                    "/api/not-a-real-route",
+                    guest.token(true),
+                ),
+                (
+                    "spa-inactive",
+                    "GET",
+                    "/unregistered-spa-path",
+                    GuestFixture {
+                        user: 9000000000,
+                        domain: 0,
+                    }
+                    .token(true),
+                ),
+                (
+                    "bare-get-inactive",
+                    "GET",
+                    "/drive/spaces",
+                    GuestFixture {
+                        user: 9000000000,
+                        domain: 0,
+                    }
+                    .token(true),
+                ),
+                (
+                    "canonical-inactive",
+                    "GET",
+                    "/api/admin//departments",
+                    GuestFixture {
+                        user: 9000000000,
+                        domain: 0,
+                    }
+                    .token(true),
+                ),
                 ("bare-post", "POST", "/drive/spaces", guest.token(true)),
             ] {
-                cases.insert(format!("{enabled}-{name}"), observe(send(address, Request::builder().method(method).uri(uri)
-                    .header("host", "mail.test").header("authorization", format!("Bearer {token}"))
-                    .header("x-request-id", "authzdefer-oracle").body(full("{}")).unwrap()).await).await);
+                cases.insert(
+                    format!("{enabled}-{name}"),
+                    observe(
+                        send(
+                            address,
+                            Request::builder()
+                                .method(method)
+                                .uri(uri)
+                                .header("host", "mail.test")
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("x-request-id", REQUEST_ID)
+                                .body(full("{}"))
+                                .unwrap(),
+                        )
+                        .await,
+                    )
+                    .await,
+                );
             }
-            for (state, status, expired) in [("disabled", "disabled", false), ("expired", "active", true)] {
+            for (state, status, expired) in
+                [("disabled", "disabled", false), ("expired", "active", true)]
+            {
                 c.execute("UPDATE guest_accounts SET status=$2,expires_at=CASE WHEN $3 THEN now()-interval '1 hour' ELSE NULL END WHERE user_id=$1", &[&guest.user, &status, &expired]).await?;
-                for claimed in [false,true] {
-                    let token=guest.token(claimed);
-                    cases.insert(format!("{enabled}-{state}-{claimed}"), observe(send(address, Request::builder().uri("/auth/me")
-                        .header("host","mail.test").header("authorization",format!("Bearer {token}"))
-                        .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await).await);
+                for claimed in [false, true] {
+                    let token = guest.token(claimed);
+                    cases.insert(
+                        format!("{enabled}-{state}-{claimed}"),
+                        observe(
+                            send(
+                                address,
+                                Request::builder()
+                                    .uri("/auth/me")
+                                    .header("host", "mail.test")
+                                    .header("authorization", format!("Bearer {token}"))
+                                    .header("x-request-id", REQUEST_ID)
+                                    .body(full(""))
+                                    .unwrap(),
+                            )
+                            .await,
+                        )
+                        .await,
+                    );
                 }
             }
-            c.execute("UPDATE guest_accounts SET status='active',expires_at=NULL WHERE user_id=$1", &[&guest.user]).await?;
-            if !record {assert_zero_proxy(address).await?;}
+            c.execute(
+                "UPDATE guest_accounts SET status='active',expires_at=NULL WHERE user_id=$1",
+                &[&guest.user],
+            )
+            .await?;
+            assert_zero_proxy(address).await?;
         }
-        check_corpus("guest-dispatch", record, cases)
+        check_routes("guest-dispatch", cases)
     }).catch_unwind().await;
     c.execute(
         "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.guest_accounts'",
@@ -2046,21 +2166,4 @@ async fn guest_belt_matches_go_across_auth_spa_and_redirect_boundaries() -> Resu
         Ok(value) => value,
         Err(panic) => std::panic::resume_unwind(panic),
     }
-}
-
-async fn oracle_gateway(upstream: std::net::SocketAddr) -> Result<std::net::SocketAddr, BoxError> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let uri: hyper::Uri = format!("http://{upstream}").parse()?;
-    let gateway = Gateway::new(
-        Config {
-            upstream_header_timeout: Duration::from_secs(10),
-            trusted_proxies: TrustedProxies::parse("")?,
-            edge_limit: None,
-        },
-        RouteTable::default(),
-    )?
-    .with_rust_auth_upstream(uri)?;
-    tokio::spawn(gateway.serve(listener));
-    Ok(address)
 }

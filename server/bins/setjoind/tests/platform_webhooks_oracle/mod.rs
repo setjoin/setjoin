@@ -1,75 +1,23 @@
-//! F08 slice `webhooks` frozen-Go oracle (#302): `/admin/webhooks*`.
-//!
-//! Record mode runs the covered Go binary behind the front door; replay serves the same
-//! requests from Rust with no Go upstream. Each case builds its own admin persona (governed
-//! role group + assignment) and its own subscriptions (urls `https://plat4-*`, explicit
-//! creation times so list order and `time.Time` rendering are pinned), takes `SERIAL`,
-//! and removes what it made. Signing secrets are checked independently: the harness opens
-//! every stored envelope with the shared codec and classifies it (`<returned>`, a seed
-//! label, `<other>`), so Go-sealed rows are opened by Rust and Rust-sealed rows by the
-//! same open routine Go's output already passed through in record mode.
+//! Each request uses an isolated clone. Check the live subscription and delivery
+//! projections, command receipts, and encrypted fixture round trips without logging values.
+use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::platform_webhooks::PlatformWebhooksRoute;
 use setjoin_config_secret::{open_column, seal_column, CryptoProfile};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::check;
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoin_platform::webhook_secret::SecretCodec;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// The master secret the recorded Go process runs with (`JWT_SECRET`).
+/// Local round-trip fixture for the existing synthetic envelope codec.
 const MASTER: &[u8] = b"blobs1-test-jwt-secret-for-recording";
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PREV: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-struct Probe {
-    inner: PlatformWebhooksRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
-
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Run-time timestamps differ per run; the fixed seed times (`2026-10-01...`) are kept.
-fn mask_times(value: &mut Value) {
-    match value {
-        Value::Object(map) => map.values_mut().for_each(mask_times),
-        Value::Array(items) => items.iter_mut().for_each(mask_times),
-        Value::String(text) if timestamp_like(text) && !text.starts_with("2026-10-01") => {
-            *text = "<timestamp>".into();
-        }
-        _ => {}
-    }
-}
-
 fn route(action: &str) -> (&'static str, &'static str) {
     match action {
         "list" => ("GET", "/admin/webhooks"),
@@ -98,8 +46,9 @@ fn hex_ok(text: &str) -> bool {
 }
 
 struct Seed {
-    label: &'static str,
     id: i64,
+    created: String,
+    item: Value,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -139,27 +88,18 @@ async fn subscription(
         )
         .await?
         .get(0);
-    Ok(Seed { label, id })
-}
-
-/// Text with run-specific numbers replaced by labels (`"id":12,` becomes `"id":"<sub-a>",`).
-fn label_ids(text: &str, field: &str, ids: &[(i64, String)]) -> String {
-    let mut out = text.to_owned();
-    for (id, label) in ids {
-        for end in [",", "}", "]"] {
-            out = out.replace(
-                &format!("\"{field}\":{id}{end}"),
-                &format!("\"{field}\":\"{label}\"{end}"),
-            );
-        }
+    let mut item = json!({"id":id,"url":format!("https://plat4-{label}.example/hook?x=<&>"),"eventTypes":serde_json::from_str::<Value>(types)?,"scope":scope,"isActive":active,"createdAt":created,"updatedAt":created});
+    if let Some(user) = user {
+        item["userId"] = json!(user);
     }
-    out
+    Ok(Seed { id, created, item })
 }
 
-fn classify(opened: Option<String>, returned: &Option<String>) -> Value {
+fn classify(opened: Option<String>, returned: &Option<String>, prior: &Option<String>) -> Value {
     match opened {
         None => json!("<unopenable>"),
         Some(text) if returned.as_deref() == Some(text.as_str()) => json!("<returned>"),
+        Some(text) if prior.as_deref() == Some(text.as_str()) => json!("<previous>"),
         Some(text) if text == OLD => json!("<seed:old>"),
         Some(text) if text == PREV => json!("<seed:prev>"),
         Some(_) => json!("<other>"),
@@ -168,13 +108,13 @@ fn classify(opened: Option<String>, returned: &Option<String>) -> Value {
 
 async fn snapshot(
     owner: &tokio_postgres::Client,
-    users: &[(i64, &str)],
+    prior: &Option<String>,
     returned: &Option<String>,
 ) -> Result<Value, BoxError> {
     let rows = owner
         .query(
             "SELECT id,user_id,url,secret,prev_secret,secret_enc,secret_key_id,prev_secret_enc,prev_secret_key_id,event_types::text,scope,is_active,\
-             (SELECT count(*) FROM webhook_deliveries d WHERE d.subscription_id=s.id) FROM webhook_subscriptions s WHERE url LIKE 'https://plat4-%' ORDER BY url,id",
+             (SELECT count(*) FROM webhook_deliveries d WHERE d.subscription_id=s.id) FROM webhook_subscriptions s ORDER BY id",
             &[],
         )
         .await?;
@@ -189,20 +129,21 @@ async fn snapshot(
                 (Some(bytes), key) => {
                     let opened = open_column(bytes, MASTER)
                         .ok()
-                        .map(|b| String::from_utf8_lossy(&b).into_owned());
-                    json!({"cell":"sealed","key":key,"opens_to":classify(opened,returned)})
+                        .and_then(|b| String::from_utf8(b).ok());
+                    json!({"cell":"sealed","key":key,"opens_to":classify(opened,returned,prior)})
                 }
             }
         };
         let user: Option<i64> = row.get(1);
         out.push(json!({
             "url": row.get::<_, String>(2),
-            "user": user.map(|u| users.iter().find(|(i, _)| *i == u).map_or("<unknown>".to_string(), |(_, n)| n.to_string())),
-            "legacy_secret": secret.map(|s| classify(Some(s), returned)),
-            "legacy_prev_secret": prev.map(|s| classify(Some(s), returned)),
+            "user": user,
+            "id":row.get::<_,i64>(0),
+            "legacy_secret": secret.map(|s| classify(Some(s), returned,prior)),
+            "legacy_prev_secret": prev.map(|s| classify(Some(s), returned,prior)),
             "secret_enc": open(&envelopes[0]),
             "prev_secret_enc": open(&envelopes[1]),
-            "event_types": row.get::<_, String>(9),
+            "event_types":serde_json::from_str::<Value>(&row.get::<_,String>(9))?,
             "scope": row.get::<_, String>(10),
             "is_active": row.get::<_, bool>(11),
             "deliveries": row.get::<_, i64>(12),
@@ -216,37 +157,13 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     run_inner(action, kind).await
 }
 
-async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("plat4-http") else {
-        return Ok(());
+        return Err("webhook tests require an isolated clone".into());
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "plat4-admin").await?;
     let b = fixture::account(&owner, "plat4-other").await?;
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        out
-    };
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
         "scoped" => (granted(action), Some(b.domain)),
@@ -265,13 +182,16 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             &[&a.user, &role],
         )
         .await?;
-    // The list route returns every subscription: start from a known-empty table.
+    // These fixtures own all subscription rows in the clone.
     owner
-        .execute("DELETE FROM webhook_subscriptions", &[])
+        .query_one(
+            "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM webhook_subscriptions)",
+            &[],
+        )
         .await?;
     let all = r#"["user.created","user.updated"]"#;
     let mut seeds: Vec<Seed> = Vec::new();
-    let mut deliveries: Vec<(i64, String)> = Vec::new();
+    let mut deliveries = Vec::<Value>::new();
     let me = Some(a.user);
     let other = Some(b.user);
     match (action, label) {
@@ -327,6 +247,24 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                     (None, Some((OLD, Some("v1"))), None),
                 )
                 .await?,
+            );
+        }
+        ("list", "later-invalid") => {
+            seeds.push(
+                subscription(
+                    &owner,
+                    "invalid",
+                    me,
+                    1,
+                    "self",
+                    true,
+                    r#"[42]"#,
+                    (None, None, None),
+                )
+                .await?,
+            );
+            seeds.push(
+                subscription(&owner, "ok", me, 2, "self", true, all, (None, None, None)).await?,
             );
         }
         ("list", "odd-types") => {
@@ -411,7 +349,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                 .await?,
             );
             let sub = seeds[0].id;
-            for (n, (event, code, latency, attempt, status, error, minute)) in [
+            for (event, code, latency, attempt, status, error, minute) in [
                 (
                     "evt_one",
                     Some(200i32),
@@ -440,10 +378,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                     Some("circuit breaker open"),
                     13,
                 ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 let id: i64 = owner
                     .query_one(
                         "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,response_code,latency_ms,attempt,status,error_message,created_at) \
@@ -452,7 +387,17 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                     )
                     .await?
                     .get(0);
-                deliveries.push((id, format!("<delivery-{}>", n + 1)));
+                let mut entry = json!({"id":id,"eventId":event,"eventType":"user.created","attempt":attempt,"status":status,"createdAt":format!("2026-10-01T10:{minute:02}:00Z")});
+                if let Some(v) = code {
+                    entry["responseCode"] = json!(v);
+                }
+                if let Some(v) = latency {
+                    entry["latencyMs"] = json!(v);
+                }
+                if let Some(v) = error {
+                    entry["errorMessage"] = json!(v);
+                }
+                deliveries.push(entry);
             }
             // A delivery of another subscription never shows.
             owner
@@ -651,6 +596,10 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         }
         _ => {}
     }
+
+    if label == "failed-read" {
+        owner.batch_execute("ALTER TABLE webhook_deliveries RENAME TO unavailable_deliveries; CREATE VIEW webhook_deliveries AS SELECT id,subscription_id,nullif(event_id,'evt_one') AS event_id,event_type,response_code,latency_ms,attempt,status,error_message,created_at FROM unavailable_deliveries; GRANT SELECT ON webhook_deliveries TO setjoin_app, setjoin_worker").await?;
+    }
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -664,83 +613,92 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    let users: Vec<(i64, &str)> = vec![(a.user, "<admin>"), (b.user, "<other>")];
-    let seed_ids: Vec<(i64, String)> = seeds
-        .iter()
-        .map(|s| (s.id, format!("<sub-{}>", s.label)))
-        .collect();
-    let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-plat4-http").await?;
-        let recording = go.is_some();
-        let patient = std::time::Duration::from_secs(30);
-        let exec = setjoin_pg::AppPool::from_dsn_with(
-            db.app.as_deref().unwrap_or(&db.dsn),
-            4,
-            setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
-        )
-        .map_err(|e| e.0)?
-        .with_audit_keys("22".repeat(32), String::new());
-        let worker_exec = setjoin_pg::WorkerPool::from_dsn_with(
-            &db.dsn,
-            4,
-            setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
-        )
-        .map_err(|e| e.0)?
-        .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: PlatformWebhooksRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
-                exec,
-                worker: Some(worker_exec),
-                keys: Arc::new(common::recovery_keys()),
-                issuer: "mailserver".into(),
-                codec: SecretCodec::new(MASTER, CryptoProfile::Standard),
-            },
-            changed_status: mutant,
-        };
+    let patient = std::time::Duration::from_secs(30);
+    let exec = setjoin_pg::AppPool::from_dsn_with(
+        db.app.as_deref().unwrap_or(&db.dsn),
+        4,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map_err(|e| e.0)?
+    .with_audit_keys("22".repeat(32), String::new());
+    let worker_exec = setjoin_pg::WorkerPool::from_dsn_with(
+        &db.dsn,
+        4,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map_err(|e| e.0)?
+    .with_audit_keys("22".repeat(32), String::new());
+    let adapter = PlatformWebhooksRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
+        exec,
+        worker: Some(worker_exec),
+        keys: Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+        codec: SecretCodec::new(MASTER, CryptoProfile::Standard),
+    };
+    let gateway = Gateway::new(
+        Config {
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::default().with(adapter),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+    let (method, pattern) = route(action);
+    let query = if label == "ignored-query" {
+        "?limit=-1&q=%00&x=%zz"
+    } else {
+        ""
+    };
 
-        let gateway = Gateway::new(
-            Config {
-                trusted_proxies: TrustedProxies::parse("")?,
-                upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
-                edge_limit: None,
-            },
-            RouteTable::default().with(adapter),
-        )?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = tokio::spawn(gateway.serve(listener));
-        let (method, pattern) = route(action);
-        let query = if label == "ignored-query" { "?limit=-1&q=%00&x=%zz" } else { "" };
-        let types25: Vec<&str> = setjoin_platform::webhooks::CATALOG.iter().map(|c| c.0).collect();
+    let result=async{
+        let types25: Vec<_> = catalog()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap().to_owned())
+            .collect();
         let good = r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created","mail.sent"],"scope":"organization"}"#;
-        let same = |text: &str| (text.to_string(), text.to_string());
-        let (body, recorded_body) = match (action, label) {
-            ("create", "default") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"]}"#),
-            ("create", "bad-json") => same(r#"{"url":"#),
-            ("create", "empty-body") => same(""),
-            ("create", "missing-url") => same(r#"{"eventTypes":["user.created"]}"#),
-            ("create", "empty-url") => same(r#"{"url":"","eventTypes":["user.created"]}"#),
-            ("create", "missing-types") => same(r#"{"url":"https://plat4-new.example/hook"}"#),
-            ("create", "null-types") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":null}"#),
-            ("create", "empty-types") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":[]}"#),
-            ("create", "bad-scope") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"],"scope":"everyone"}"#),
-            ("create", "unknown-event") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created","nope.event"]}"#),
-            ("create", "duplicate-event") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created","mail.sent","user.created"]}"#),
-            ("create", "too-many") => {
-                let mut list = types25.clone();
-                list.push("user.created");
-                same(&json!({"url":"https://plat4-new.example/hook","eventTypes":list}).to_string())
-            }
-            ("create", "all-types") => same(&json!({"url":"https://plat4-new.example/hook","eventTypes":types25,"scope":"self"}).to_string()),
-            ("create", "folded") => same(r#"{"URL":"https://plat4-new.example/hook","EVENTTYPES":["user.created"],"Scope":"organization","extra":[1,2]}"#),
-            ("create", "trailing-data") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"]} trailing"#),
-            ("create", "wrong-type") => same(r#"{"url":5,"eventTypes":["user.created"]}"#),
-            ("create", "null-element") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":[null]}"#),
-            ("create", "markup-url") => same(r#"{"url":"https://plat4-new.example/h?a=<b>&c= ","eventTypes":["user.created"]}"#),
-            ("create", _) => same(good),
-            _ => (String::new(), String::new()),
-        };
+        let same = |text: &str| text.to_owned();
+        let body=match (action,label) {
+       ("create","duplicate-url")=>r#"{"url":"https://plat4-new.example/hook","url":"https://plat4-extra.example/hook","eventTypes":["user.created"]}"#.to_owned(),
+       ("create","extra-field")=>r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"],"owner":99}"#.to_owned(),
+       ("create","null-scope")=>r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"],"scope":null}"#.to_owned(),
+       ("create","array")=>r#"["https://plat4-new.example/hook",["user.created"],"self"]"#.to_owned(),
+        ("create", "default") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"]}"#),
+        ("create", "bad-json") => same(r#"{"url":"#),
+        ("create", "empty-body") => same(""),
+        ("create", "missing-url") => same(r#"{"eventTypes":["user.created"]}"#),
+        ("create", "empty-url") => same(r#"{"url":"","eventTypes":["user.created"]}"#),
+        ("create", "missing-types") => same(r#"{"url":"https://plat4-new.example/hook"}"#),
+        ("create", "null-types") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":null}"#),
+        ("create", "empty-types") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":[]}"#),
+        ("create", "bad-scope") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"],"scope":"everyone"}"#),
+        ("create", "unknown-event") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created","nope.event"]}"#),
+        ("create", "duplicate-event") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created","mail.sent","user.created"]}"#),
+        ("create", "too-many") => {
+            let mut list = types25.clone();
+            list.push("user.created".into());
+            same(&json!({"url":"https://plat4-new.example/hook","eventTypes":list}).to_string())
+        }
+        ("create", "all-types") => same(&json!({"url":"https://plat4-new.example/hook","eventTypes":types25,"scope":"self"}).to_string()),
+        ("create", "folded") => same(r#"{"URL":"https://plat4-new.example/hook","EVENTTYPES":["user.created"],"Scope":"organization","extra":[1,2]}"#),
+        ("create", "trailing-data") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":["user.created"]} trailing"#),
+        ("create", "wrong-type") => same(r#"{"url":5,"eventTypes":["user.created"]}"#),
+        ("create", "null-element") => same(r#"{"url":"https://plat4-new.example/hook","eventTypes":[null]}"#),
+        ("create", "markup-url") => same(r#"{"url":"https://plat4-new.example/h?a=<b>&c= ","eventTypes":["user.created"]}"#),
+        ("create", _) => same(good),
+        _ => String::new(),
+    };
         let first = |n: usize| seeds.get(n).map(|s| s.id);
         let concrete_id: String = match (action, label) {
             (_, "bad-id") => "abc".into(),
@@ -749,168 +707,191 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             ("list" | "create" | "events", _) => String::new(),
             _ => first(0).map_or("0".into(), |n| n.to_string()),
         };
-        let recorded_id: String = match concrete_id.as_str() {
-            id if first(0).is_some_and(|n| n.to_string() == id) => "<sub-a>".into(),
-            id => id.to_owned(),
-        };
-        let build = |id: &str| pattern.replace("{id}", id);
-        let (concrete, external) = (build(&concrete_id), build(&recorded_id));
+
+        let concrete = pattern.replace("{id}", &concrete_id);
         let send = |body: String| {
             let uri = format!("/api{concrete}{query}");
             let token = crate::platform_oracle::admin_token(a.user);
             async move {
-                let request = Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-plat4-oracle").header("authorization", format!("Bearer {token}"));
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {token}"));
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        let mut returned: Option<String> = None;
-        if label == "repeat" {
-            let first_call = send(body.clone()).await?;
-            let status = first_call.status().as_u16();
-            let data = String::from_utf8(common::body_bytes(first_call).await.to_vec())?;
-            if recording && !(200..300).contains(&status) {
-                return Err(format!("initial {action}: {status} {data:?}").into());
-            }
-            if let Ok(doc) = serde_json::from_str::<Value>(&data) {
-                returned = doc["secret"].as_str().map(str::to_owned);
-            }
-        }
-        let before = snapshot(&owner, &users, &returned).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let response = send(body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-            if let Some(secret) = doc["secret"].as_str() {
-                if !hex_ok(secret) {
-                    return Err(format!("secret shape: {secret}").into());
+
+        deliveries.reverse();
+        seeds.sort_by(|l, r| r.created.cmp(&l.created));
+        let mut previous = None;
+        for turn in 0..=usize::from(label == "repeat") {
+            let mut expected = snapshot(&owner, &previous, &None).await?;
+            let before = crate::platform_oracle::commands(&owner).await?;
+            let window = admin::Window::open(&db, &owner).await?;
+            let response = send(body.clone()).await?;
+            let answer = admin::Reply::read(response).await?;
+            let observed = window.collect().await?;
+            let mut command = None;
+            let mut audit = Vec::new();
+            let mut returned = None;
+            let fail = |code, detail: &str| answer.problem(&check::problem(code, "", detail));
+            let id = concrete_id.parse::<i64>().ok();
+            match (action, label) {
+                (_, "denied") => {
+                    fail(403, "Forbidden")?;
+                    let perm = if matches!(action, "create" | "delete" | "rotate") {
+                        "system.config"
+                    } else {
+                        "system.config|system.upgrade|backup.read|mail.offline_policy"
+                    };
+                    audit.push(admin::denied(&concrete, perm));
+                    command = Some("console.denied");
                 }
-                returned = Some(secret.to_owned());
-            }
-        }
-        // The new row's id, when the route created one.
-        let mut ids = seed_ids.clone();
-        let mut text = names(&raw);
-        if action == "create" && status == 201 {
-            let doc: Value = serde_json::from_str(&text)?;
-            let new = doc["id"].as_i64().filter(|n| *n > 0).ok_or("created id")?;
-            ids.push((new, "<new>".into()));
-        }
-        text = label_ids(&text, "id", &ids);
-        text = label_ids(&text, "id", &deliveries);
-        text = label_ids(&text, "userId", &[(a.user, "<admin>".into()), (b.user, "<other>".into())]);
-        if let Some(secret) = &returned {
-            text = text.replace(secret.as_str(), "<secret>");
-        }
-        let after = snapshot(&owner, &users, &returned).await?;
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) {
-                return Err("invalid audit id".into());
-            }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) {
-                    row[key] = json!("<checksum>");
+                (_, "ignored-query") => fail(400, "invalid URL encoding")?,
+                (_, "bad-id") => fail(400, "invalid webhook id")?,
+                ("events", _) => answer.expect(200, &json!(catalog()))?,
+                ("list", "odd-types" | "later-invalid") => fail(500, "database error")?,
+                ("list", _) => {
+                    let items: Vec<_> = seeds
+                        .iter()
+                        .filter(|s| s.item["scope"] == "organization" || s.item["userId"] == a.user)
+                        .map(|s| &s.item)
+                        .collect();
+                    answer.expect(200, &json!(items))?;
                 }
-            }
-            for key in ["actor_id", "user_id"] {
-                if let Some(n) = row[key].as_i64() {
-                    if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                        row[key] = json!(name);
+                ("deliveries", "failed-read") => fail(500, "query failed")?,
+                ("deliveries", "success") => answer.expect(200, &json!(deliveries))?,
+                ("deliveries", "missing" | "empty" | "other-owner") => {
+                    answer.expect(200, &json!([]))?
+                }
+                ("create", "bad-scope") => fail(400, "scope must be self or organization")?,
+                ("create", "unknown-event") => fail(400, "unknown event type")?,
+                ("create", "duplicate-event") => fail(400, "duplicate event type")?,
+                ("create", "too-many") => fail(400, "eventTypes exceeds the catalog")?,
+                ("create", "success" | "repeat" | "default" | "all-types" | "markup-url") => {
+                    let input: Value = serde_json::from_str(&body)?;
+                    let scope = input["scope"].as_str().unwrap_or("self");
+                    let result = answer.json()?;
+                    let new = result["id"]
+                        .as_i64()
+                        .filter(|i| *i > 0)
+                        .ok_or("missing created subscription id")?;
+                    let generated = generated_value(&result, &previous)?;
+                    answer.expect(
+                        201,
+                        &json!({"id":new,"url":input["url"],"scope":scope,"secret":generated}),
+                    )?;
+                    // A second creation is independent. The first sealed value stays in its own row.
+                    if turn > 0 {
+                        expected[0]["secret_enc"]["opens_to"] = json!("<previous>");
+                    }
+                    expected
+                        .as_array_mut()
+                        .ok_or("missing subscriptions")?
+                        .push(json!({
+                            "id":new,"url":input["url"],"user":a.user,"scope":scope,
+                            "is_active":true,"event_types":input["eventTypes"],"deliveries":0,
+                            "legacy_secret":null,"legacy_prev_secret":null,
+                            "secret_enc":{"cell":"sealed","key":"v1","opens_to":"<returned>"},
+                            "prev_secret_enc":{"cell":"null","key":null}
+                        }));
+                    returned = Some(generated);
+                    command = Some("webhook_create");
+                }
+                (
+                    "create",
+                    "bad-json" | "empty-body" | "missing-url" | "empty-url" | "missing-types"
+                    | "empty-types" | "null-types" | "folded" | "trailing-data" | "wrong-type"
+                    | "null-element" | "duplicate-url" | "null-scope" | "extra-field" | "array",
+                ) => fail(400, "url and eventTypes required")?,
+                ("delete", _) => {
+                    let id = id.ok_or("delete id")?;
+                    command = Some("webhook_delete");
+                    if turn > 0 || matches!(label, "missing" | "other-owner") {
+                        fail(404, "not found")?;
+                    } else {
+                        answer.empty(204)?;
+                        let rows = expected.as_array_mut().ok_or("missing subscriptions")?;
+                        let target = rows
+                            .iter()
+                            .position(|r| r["id"] == id && r["user"] == a.user)
+                            .ok_or("missing owned subscription")?;
+                        rows.remove(target);
+                        let count: i64 = owner
+                            .query_one(
+                                "SELECT count(*) FROM webhook_deliveries WHERE subscription_id=$1",
+                                &[&id],
+                            )
+                            .await?
+                            .get(0);
+                        if count != 0 {
+                            return Err("deleted subscription still has deliveries".into());
+                        }
                     }
                 }
-            }
-            let mut text = names(&row.to_string());
-            for (id, label) in &ids {
-                text = text.replace(&format!("/webhooks/{id}"), &format!("/webhooks/{label}"));
-            }
-            *row = serde_json::from_str(&text)?;
-            mask_times(row);
-        }
-        let wanted = match (action, label) {
-            (_, "denied") => 403,
-            ("create", "success" | "default" | "repeat" | "folded" | "trailing-data" | "all-types" | "markup-url" | "scoped") => 201,
-            ("create", _) => 400,
-            ("delete", "success" | "scoped") => 204,
-            ("delete", _) => 404,
-            ("rotate", "success" | "repeat" | "legacy" | "malformed" | "scoped") => 200,
-            ("rotate", "unknown-key" | "no-key-id") => 500,
-            ("rotate", _) => 404,
-            _ => 200,
-        };
-        if recording && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        if let Some(date) = headers.get_mut("date") {
-            *date = json!(["<timestamp>"]);
-        }
-        if let Some(length) = headers.get_mut("content-length") {
-            *length = json!([text.len().to_string()]);
-        }
-        let effects = json!([{"table":"webhook_subscriptions","before":before,"after":after}]);
-        let mut request = json!({"method":method,"path":pattern,"external_path":format!("/api{external}")});
-        if !recorded_body.is_empty() {
-            request["body"] = json!(names(&recorded_body));
-        }
-        if !query.is_empty() {
-            request["query"] = json!(query);
-        }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":[]});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
-        }
-        server.abort();
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/platform/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let stem = format!("webhooks-{action}-{label}");
-        let file = dir.join(format!("{stem}.json"));
-        let row_file = dir.join(format!("{stem}-row-effects.json"));
-        let route_name = format!("{method} {pattern}");
-        if !recording && !mutant && action == "rotate" && label == "legacy" {
-            assert_eq!(status, 200, "malformed/legacy rotation must succeed");
-            assert_eq!(observation["effects"][0]["after"][0]["prev_secret_enc"]["cell"], "null");
-            assert_eq!(observation["effects"][0]["after"][0]["secret_enc"]["cell"], "sealed");
-            assert!(observation["effects"][0]["after"][0]["legacy_secret"].is_null());
-            assert!(observation["effects"][0]["after"][0]["legacy_prev_secret"].is_null());
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-            return Ok(());
-        }
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            if matches!(action, "create" | "delete" | "rotate") {
-                record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-            }
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") {
-                    return Err(format!("mutant failed outside response status: {error}").into());
+                ("rotate", "unknown-key") => fail(500, "previous secret cannot be opened")?,
+                ("rotate", "no-key-id") => fail(500, "stored secret has no key id")?,
+                ("rotate", "missing" | "other-owner") => fail(404, "not found")?,
+                ("rotate", "success" | "repeat" | "legacy" | "malformed") => {
+                    let id = id.ok_or("rotate id")?;
+                    let generated = generated_value(&answer.json()?, &previous)?;
+                    answer.expect(200, &json!({"secret":generated}))?;
+                    let row = expected
+                        .as_array_mut()
+                        .ok_or("missing subscriptions")?
+                        .iter_mut()
+                        .find(|r| r["id"] == id && r["user"] == a.user)
+                        .ok_or("missing rotation target")?;
+                    row["legacy_secret"] = Value::Null;
+                    row["legacy_prev_secret"] = Value::Null;
+                    row["secret_enc"] = json!({"cell":"sealed","key":"v1","opens_to":"<returned>"});
+                    row["prev_secret_enc"] = if matches!(label, "legacy" | "malformed") {
+                        json!({"cell":"null","key":"v1"})
+                    } else {
+                        json!({"cell":"sealed","key":"v1","opens_to":if turn==0{"<seed:old>"}else{"<previous>"}})
+                    };
+                    returned = Some(generated);
+                    command = Some("webhook_rotate_secret");
                 }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
+                _ => return Err("unexpected webhook case".into()),
             }
-            compared?;
-            if matches!(action, "create" | "delete" | "rotate") {
-                let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-                golden::compare(&expected["effects"], &observation["effects"])?;
+            let after = snapshot(&owner, &previous, &returned).await?;
+            check::same("subscription effects", &expected, &after)?;
+            previous = returned;
+            observed.verify(&audit, &[])?;
+            let now = crate::platform_oracle::commands(&owner).await?;
+            let added: Vec<_> = now
+                .iter()
+                .filter(|(id, _)| !before.contains_key(*id))
+                .map(|(_, cmd)| cmd.as_str())
+                .collect();
+            if added != command.into_iter().collect::<Vec<_>>()
+                || before.iter().any(|(id, cmd)| now.get(id) != Some(cmd))
+            {
+                return Err(format!("expected receipt {command:?}, got {added:?}").into());
             }
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
+        }
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        if !setjoin_conformance::active_metrics(&String::from_utf8(
+            common::body_bytes(metrics).await.to_vec(),
+        )?) {
+            return Err("webhook host metrics absent".into());
         }
         Ok::<_, BoxError>(())
+    }.await;
+    server.abort();
+    let _ = server.await;
+    if label == "failed-read" {
+        owner.batch_execute("DROP VIEW webhook_deliveries; ALTER TABLE unavailable_deliveries RENAME TO webhook_deliveries").await?;
     }
-    .await;
     owner
         .execute(
             "DELETE FROM webhook_subscriptions WHERE url LIKE 'https://plat4-%'",
@@ -934,13 +915,26 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
     result
 }
 
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
+fn generated_value(result: &Value, previous: &Option<String>) -> Result<String, BoxError> {
+    result["secret"]
+        .as_str()
+        .filter(|s| hex_ok(s) && Some(*s) != previous.as_deref() && *s != OLD && *s != PREV)
+        .map(str::to_owned)
+        .ok_or_else(|| "expected a new one-time value".into())
+}
+
+fn catalog() -> Vec<Value> {
+    let mut rows = vec![];
+    for (source,category,types) in [
+       ("auth","admin","user.created user.deleted user.updated auth.login_failed auth.login"),
+       ("gateway","admin","mailbox.quota_warning system.health_alert migration.completed migration.failed"),
+       ("gateway","mailbox","mail.received mail.sent mail.rule_triggered calendar.invitation"),
+       ("lifecycle","admin","mailbox.suspended mailbox.resumed mailbox.detached mailbox.reconnected mailbox.purge_scheduled mailbox.purge_cancelled mailbox.purged"),
+       ("mailwork","mailbox","mailwork.claimed mailwork.assigned mailwork.handed_off mailwork.completed mailwork.sla_breached"),
+    ]{
+       for kind in types.split_whitespace(){
+           rows.push(json!({"source":format!("mailserver/{source}"),"category":category,"type":kind}));
+       }
     }
+    rows
 }

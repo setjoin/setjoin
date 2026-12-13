@@ -5,14 +5,12 @@
 `crates/admin-adapters/src/platform_storage.rs` supplies the SQL and S3 adapters.
 
 Storage metadata, blob catalog repair and migration jobs are server-wide objects.
-Go gates status with Mail-console permissions and mutations with `system.config`;
-a domain-scoped holder passed those gates. Owner-approved security fix 2026-11-05 (#539): scan start,
-reconcile, migration start and migration cancel now also need an organization-wide `system.config`
-grant (`setjoin_platform::storage_org_wide`, SQL `admin_org_wide_grant`); a domain-scoped or
-OU/set-confined holder gets the bare 403 and a `console.denied` row. Reads keep Go's gates and (#542) also need an organization-wide grant of a gate permission (`storage_read_org_wide`; mutants `storage-read-scoped-*`, `scripts/dev/test-secfix11-mutants.py`). The
-`*-scoped` goldens of those four routes are pinned in `platform/divergences.json` with reviewed
-`platform/security/` expectations; mutants `storage-scoped-grant-{scan,reconcile,migrate,cancel}`
-(`scripts/dev/test-secfix10-mutants.py`). Request bodies never supply ownership.
+Mail-console reads need an organization-wide grant of one route permission
+(#542). Starting a scan, reconciling blobs, or starting or cancelling a
+migration requires an organization-wide `system.config` grant (#539).
+`storage_org_wide` and `storage_read_org_wide` use `admin_org_wide_grant`.
+A restricted grant produces HTTP 403 and a `console.denied` audit entry.
+Request bodies never supply ownership.
 The sealed actor binds request transactions and operation receipts. Background
 maintenance uses a dedicated worker credential.
 
@@ -25,11 +23,12 @@ further imports or count update. HTTP returns 503 and the affected
 `X-Operation-ID` for lookup under the verified actor. Keep the staged copy
 available because the verification job may have committed.
 
-Status derives the master address from shared S3 configuration, replacing an
-explicit S3 port with 9333. The master client has Go's 30-second timeout and
-accepts valid JSON even on a non-2xx HTTP status. A missing/bad cluster document
-answers Go's 503; directory errors leave version/topology/volumes empty. Both
-legacy map topology and modern SeaweedFS `DataCenters` arrays are projected (#321).
+
+The status handler in `src/storage_runtime/status.rs` queries the cluster and
+directory with a 30-second client timeout. It supports map and DataCenters
+topologies, including numeric and array volume counts. A failed request,
+invalid document, malformed node or unavailable bucket inventory produces
+HTTP 503. Never display an invented zero count or a partial inventory.
 
 DR admission detaches from the request and starts one two-hour task. It loads
 all blob keys, walks the bucket, saves progress every 1,000 objects, reports
@@ -47,27 +46,28 @@ The process registry covers pending admissions and live tasks. Shutdown closes
 admission first, cancels service-owned work and waits for observed exits before
 closing dependencies. Its 20-second drain timeout retains ownership and waits;
 the executable's outer 60-second overrun terminates the process. A failed or
-interrupted scan can retain its running row, as frozen Go does. HTTP inventory
-ownership prevents Go from admitting a second copy of these on-demand jobs.
+interrupted scan can retain its running row. A malformed catalog key, drift
+record or startup migration row fails the read. The live catalog keeps
+referenced hashes active. An unreferenced active blob past the 48-hour
+grace period contributes to drift.
 
 The gateway's `--test suite_serial_platform` includes `platform_storage_runtime`
 and the nine-route `platform_jobs_storage` regressions. Native
 `platform_storage_failures` tests lose the PostgreSQL connection before and after
 reactivation commits, check receipt lookup and staging, and inject failed
 checkpoints and final commits during scans and migrations. Use the documented disposable DSNs,
-`REQUIRE_DB=1` and `--test-threads=1`. The shared Platform runner records the real
-covered Go process behind the front door, fake S3 and (for status) master on
-127.0.0.1:9333. Replay needs no Go upstream and asserts F08 proxy count zero.
-Goldens under `tests/conformance/platform/goldens/storage-*` are create-only;
-row companions observe committed mutations. Route mutants change real responses.
+`REQUIRE_DB=1` and `--test-threads=1`. Each test runs in its own PostgreSQL
+clone and checks HTTP, database state, audit, operation receipts and relevant
+object transfers. Local S3 and master peers use ephemeral loopback ports.
 
 ## Migration owner
 
 The process `Runtime` owns starts, cancellation and startup observation. Admission
 inserts source/target/status in one actor-receipted statement. Each run reads
-source blobs with the primary `S3Store` credentials (`self.store.clone()`, #321);
-target creation uses the `STORAGE_*` configuration. Provider labels and
-case-sensitive target validation match Go.
+source blobs through the primary S3 store (#321). Target construction uses
+`STORAGE_*` configuration. An omitted target uses the configured default.
+Repeated, malformed, unknown or same-provider targets return 400. Names are
+case-sensitive. A `backup_s3` transfer records `s3` as the underlying driver.
 
 After persisting the backfill status, `MigrationSource` streams the `public.blob_live_catalog()` catalog in sha order on a separate worker
 connection from its progress writes. Verified existing targets are skipped only
@@ -85,8 +85,9 @@ Success rests at `cutover`, awaiting operator config cutover + restart (live
 dual-write and runtime driver hot-swap remain unimplemented).
 
 Cancel checks the DB read model, then joins only a run registered in this process.
-Missing rows are 404; terminal/cutover and unowned transitional rows are 409, with
-no status mutation. The run selects/persists its own `cancelled` outcome; a failed
+A failed read is 500, a missing migration is 404, and terminal or unowned
+transitional rows return 409 without changing status.
+The run selects/persists its own `cancelled` outcome; a failed
 terminal status write surfaces `500` instead of falsely returning `200 cancelled`
 (#321). A 10-second join expiry is 503 and retains the live run and transitional row. Service shutdown
 selects `failed`, rather than an admin cancellation. Local filesystem calls are
@@ -94,24 +95,15 @@ joined: dropping an async filesystem future can leave blocking work running.
 Cooperative network waits observe cancellation, and row boundaries stop accepted
 work. Cancellation racing a selected cutover is a 409 after the join.
 
-Startup `recover` reads transitional rows before HTTP admission and logs them;
-without Go's future exclusivity attestation it never reclaims another executor's
-job. These are on-demand jobs admitted by the transferred HTTP routes, rather
-than independently scheduled singleton workers; Go's idle process registry and
-read-only startup observer may remain until Go deletion.
+Startup `recover` reads and logs transitional rows before admission. It
+does not reclaim jobs from another executor. The FIFO test blocks a live
+reader and checks the 503 and unchanged row before release, then verifies
+the terminal state. The scoped cancellation test resumes the original run
+and verifies that it still reaches cutover.
 
-The migration recorder mounts an owned workdir at `/gofree-plat3b-target`; both
-implementations write the same host `mailblobs` directory. `common::go_oracle`
-supports per-case `--workdir` and a read-only owned-container descriptor probe.
-The FIFO drain case observes an actual blocked target reader, records Go's 503
-and unchanged row at response time, then releases it and observes terminal state.
-Fixture cleanup joins native jobs even when comparisons fail.
+The AWS backup target defaults to us-east-1 regardless of AWS_REGION. OSS
+uses an empty region. AWS requests carry operation query tags. Both HTTP
+and HTTPS backup targets use seekable temporary files (#321).
 
-Target query bytes preserve invalid UTF-8 through Go-compatible quoted errors. The AWS
-backup target defaults to us-east-1 regardless of AWS_REGION; OSS signs with an empty
-region. AWS requests use SDK operation query tags. Both HTTP and HTTPS `backup_s3`
-targets upload through the seekable `TempFile` staging file (#321).
-
-The late-cursor-error oracle temporarily replaces the assigned database's blobs table
-with an ordered view that raises on a later row. Cleanup restores the table before
-other fixture teardown. No production schema changes are needed.
+Late-cursor and invalid-key tests temporarily replace the assigned clone's
+blob table with an ordered view. Cleanup restores it before fixture teardown.

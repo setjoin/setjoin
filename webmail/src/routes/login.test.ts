@@ -686,6 +686,22 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 				expect(document.querySelector('a[href^="/auth/oidc/login"]')).toBeNull();
 			});
 
+			it('offers only named providers and preserves the chosen name as a single query value', async () => {
+				vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url.endsWith('/auth/oidc/providers')) {
+						return Response.json({ providers: [null, {}, { name: 17 }, { name: ' ' }, { name: 'R&D + Asia' }] });
+					}
+					return Response.json({});
+				}));
+				render(LoginPage);
+				const link = await screen.findByRole('link', { name: 'OIDC' });
+				const href = new URL(link.getAttribute('href')!, 'https://mail.example.test');
+				expect(href.pathname).toBe('/auth/oidc/login');
+				expect([...href.searchParams.entries()]).toEqual([['provider', 'R&D + Asia']]);
+				expect(screen.getByLabelText('Password')).toBeEnabled();
+			});
+
 			it('renders provider-qualified OIDC link for a single configured provider', async () => {
 				vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
 					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;

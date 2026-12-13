@@ -9199,6 +9199,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Agent.AgentAuditListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
         '401':
           description: Access is unauthorized.
           content:
@@ -11713,6 +11719,90 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.MfaReauthRequest'
+  /auth/oidc/link/complete:
+    get:
+      operationId: AuthApi_completeOidcLink
+      description: Finish an OIDC link in the same browser session that initiated it.
+      parameters:
+        - name: provider
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '303':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          headers:
+            X-Operation-ID:
+              required: false
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/oidc/op/complete:
     post:
       operationId: AuthApi_completeOidcAuthorization
@@ -11776,6 +11866,32 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/Auth.OidcCompletionForm'
+  /auth/oidc/providers:
+    get:
+      operationId: AuthApi_listOidcProviders
+      description: List the configured OIDC provider names for the sign-in screen.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Auth.OidcProviderList'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/password-policy:
     get:
       operationId: AuthApi_getPasswordPolicy
@@ -11895,6 +12011,89 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.AuthRefreshRequest'
+  /auth/saml/{idp}/link/complete:
+    get:
+      operationId: AuthApi_completeSamlLink
+      description: Finish a SAML link in the same browser session that initiated it.
+      parameters:
+        - name: idp
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '303':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          headers:
+            X-Operation-ID:
+              required: false
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/totp/confirm:
     post:
       operationId: AuthApi_confirmTotp
@@ -13407,8 +13606,11 @@ components:
               format: int64
             - type: 'null'
         grantedBy:
-          type: integer
-          format: int64
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+          description: Administrator ID, or null for an SSO assignment.
         grantedAt:
           type: string
         expiresAt:
@@ -14070,6 +14272,7 @@ components:
           type: string
         role:
           type: string
+      additionalProperties: false
     Agent.AgentCalendarBusyInterval:
       type: object
       required:
@@ -14263,6 +14466,7 @@ components:
         mailboxId:
           type: integer
           format: int64
+      additionalProperties: false
     Agent.AgentCalendarFreeBusyResponse:
       type: object
       required:
@@ -14347,6 +14551,7 @@ components:
           type: integer
           format: int32
       description: Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
+      additionalProperties: false
     Agent.AgentCalendarMutateResponse:
       type: object
       required:
@@ -14633,6 +14838,7 @@ components:
           type: integer
           format: int32
       description: Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
+      additionalProperties: false
     Agent.AgentConfirmDecisionRequest:
       type: object
       required:
@@ -14646,6 +14852,7 @@ components:
         reason:
           type: string
       description: Human confirmation decision on a PendingAgentAction (approve or reject).
+      additionalProperties: false
     Agent.AgentConfirmDecisionResponse:
       type: object
       required:
@@ -14718,6 +14925,7 @@ components:
           type: integer
           format: int32
       description: Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+      additionalProperties: false
     Agent.AgentDriveReadTextResponse:
       type: object
       required:
@@ -14807,6 +15015,7 @@ components:
           type: integer
           format: int32
       description: Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
+      additionalProperties: false
     Agent.AgentDriveSearchResponse:
       type: object
       required:
@@ -14844,6 +15053,7 @@ components:
           type: integer
           format: int32
       description: Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+      additionalProperties: false
     Agent.AgentDriveWriteDraftRequest:
       type: object
       required:
@@ -14868,6 +15078,7 @@ components:
         note:
           type: string
       description: Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
+      additionalProperties: false
     Agent.AgentDriveWriteDraftResponse:
       type: object
       required:
@@ -14984,6 +15195,7 @@ components:
           type: string
         email:
           type: string
+      additionalProperties: false
     Agent.AgentMailAttachmentMeta:
       type: object
       required:
@@ -15034,6 +15246,7 @@ components:
         snoozeUntil:
           type: string
       description: Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
+      additionalProperties: false
     Agent.AgentMailOrganizeResponse:
       type: object
       required:
@@ -15131,6 +15344,7 @@ components:
           type: integer
           format: int32
       description: Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
+      additionalProperties: false
     Agent.AgentMailSearchResponse:
       type: object
       required:
@@ -15184,6 +15398,7 @@ components:
           type: integer
           format: int32
       description: Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+      additionalProperties: false
     Agent.AgentMailThreadMessage:
       type: object
       required:
@@ -15275,6 +15490,7 @@ components:
           type: integer
           format: int32
       description: Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+      additionalProperties: false
     Agent.AgentMailUpsertDraftRequest:
       type: object
       properties:
@@ -15304,6 +15520,7 @@ components:
         references:
           type: string
       description: Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
+      additionalProperties: false
     Agent.AgentMailUpsertDraftResponse:
       type: object
       required:
@@ -15633,6 +15850,7 @@ components:
         reauthToken:
           type: string
       description: Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
+      additionalProperties: false
     Agent.CreateAgentGrantResponse:
       type: object
       required:
@@ -15669,6 +15887,7 @@ components:
         reauthToken:
           type: string
       description: Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
+      additionalProperties: false
     Auth.AuthAccountType:
       type: string
       enum:
@@ -15993,6 +16212,22 @@ components:
         csrf:
           type: string
           description: Token from the confirmation form, bound to this request and browser session.
+    Auth.OidcProvider:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+    Auth.OidcProviderList:
+      type: object
+      required:
+        - providers
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Auth.OidcProvider'
     Auth.PasskeyCredential:
       type: object
       required:

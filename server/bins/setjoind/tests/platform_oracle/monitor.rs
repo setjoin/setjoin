@@ -1,11 +1,9 @@
-//! Group `monitor` cases for the `terms-remaining` oracle: `/admin/monitor/live` and
-//! `/admin/reports/summary`. Seeds are relative to `now()` at offsets that fall on
-//! distinct UTC days (1, 27, 53, 79 and 200 hours ago); the run masks the resulting dates.
+//! Check the dashboard and reporting endpoints against independent fixture totals.
+//! Calendar dates come from the seeded events, including boundary-hour runs.
 use super::terms::Case;
-
-pub const OFFSETS: [i64; 5] = [1, 27, 53, 79, 200];
-const NONE: &str = "SELECT '{}' WHERE false";
-
+use super::terms::RequestCheck;
+use crate::common::BoxError;
+use serde_json::{json, Value};
 fn ago(hours: i64) -> String {
     format!("now() - interval '{hours} hours'")
 }
@@ -108,12 +106,10 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
             "DELETE FROM message_trace WHERE message_id LIKE 'plat5-%'".into(),
             "DELETE FROM domains WHERE id=9501".into(),
         ],
-        effects: NONE,
-        table: "none",
+        effects: "SELECT to_jsonb(t)::text FROM message_trace AS t ORDER BY message_id",
+
+        table: "message_trace",
         channels: vec![],
-        status: if label == "denied" { 403 } else { 200 },
-        replace: vec![],
-        unshift: vec![],
     };
     match action {
         "monitor-live" => {
@@ -122,6 +118,28 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
             }
             match label {
                 "success" | "denied" | "scoped" | "empty-db" => {}
+                "failed-domain-policy" => {
+                    c.seed.push(
+                        "ALTER TABLE domains RENAME COLUMN dmarc_policy TO unavailable_policy"
+                            .into(),
+                    );
+                    c.cleanup.insert(
+                        0,
+                        "ALTER TABLE domains RENAME COLUMN unavailable_policy TO dmarc_policy"
+                            .into(),
+                    );
+                }
+                "failed-queue" => {
+                    c.seed.push(
+                        "ALTER TABLE outbound_queue RENAME COLUMN status TO unavailable_status"
+                            .into(),
+                    );
+                    c.cleanup.insert(
+                        0,
+                        "ALTER TABLE outbound_queue RENAME COLUMN unavailable_status TO status"
+                            .into(),
+                    );
+                }
                 "sections-dmarc" => c.query = "?sections=dmarc".into(),
                 "sections-queue" => c.query = "?sections=queue".into(),
                 "sections-quarantine" => c.query = "?sections=quarantine".into(),
@@ -144,6 +162,17 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
             }
             match label {
                 "success" | "denied" | "scoped" | "empty" => {}
+                "failed-rule-names" => {
+                    c.seed.push(
+                        "ALTER TABLE message_trace RENAME COLUMN details TO unavailable_details"
+                            .into(),
+                    );
+                    c.cleanup.insert(
+                        0,
+                        "ALTER TABLE message_trace RENAME COLUMN unavailable_details TO details"
+                            .into(),
+                    );
+                }
                 "days-1" => c.query = "?days=1".into(),
                 "days-2" => c.query = "?days=2".into(),
                 "days-3" => c.query = "?days=3".into(),
@@ -166,4 +195,122 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
         _ => return None,
     }
     Some(c)
+}
+
+impl RequestCheck<'_> {
+    pub(super) async fn monitor(&self) -> Result<(), BoxError> {
+        match self.label {
+            "failed-domain-policy" | "failed-queue" | "failed-rule-names" => {
+                return self.fail(500, "database error")
+            }
+            "days-91" | "days-0" | "days-negative" | "days-bad" | "days-float" | "days-plus"
+            | "days-huge" | "days-empty" | "days-space" | "days-repeated" => {
+                return self.fail(400, "days must be a single integer from 1 to 90")
+            }
+            "sections-substring" | "sections-unknown" | "sections-case" | "sections-repeated" => {
+                return self.fail(400, "invalid monitor sections")
+            }
+            _ => {}
+        }
+        if self.action == "monitor-live" {
+            return self.dashboard().await;
+        }
+        let days = match self.label {
+            "days-1" => 1,
+            "days-2" => 2,
+            "days-3" | "days-padded" => 3,
+            "days-90" => 90,
+            _ => 7,
+        };
+        if self.label == "empty" {
+            return self.reply.expect(
+                200,
+                &json!({"period":"7","totalSent":0,"totalReceived":0,"totalBounced":0,"spamCount":0,
+         "daily":[],"topSenders":[],"topRecipients":[],"ruleTriggers":[]}),
+            );
+        }
+        let mut daily = vec![];
+        for (hours, index, sent, received, bounced, spam) in [
+            (200, 20, 1, 0, 0, 0),
+            (79, 19, 0, 1, 0, 0),
+            (53, 18, 0, 0, 1, 0),
+            (27, 16, 1, 1, 0, 0),
+            (1, 0, 4, 7, 1, 1),
+        ] {
+            if hours < days * 24 {
+                let id = format!("plat5-{index}");
+                let date: String = self
+                    .window
+                    .db
+                    .query_one(
+                        "SELECT occurred_at::date::text FROM message_trace WHERE message_id=$1",
+                        &[&id],
+                    )
+                    .await?
+                    .get(0);
+                daily.push(json!({"date":date,"sent":sent,"received":received,"bounced":bounced,"spam":spam}));
+            }
+        }
+        let second = i32::from(days >= 2);
+        let third = i32::from(days >= 3);
+        let fourth = i32::from(days >= 4);
+        let ninth = i32::from(days >= 9);
+        let mut rules = vec![];
+        if ninth == 1 {
+            rules.push(json!({"ruleName":"old-rule","count":3}));
+        }
+        rules.push(json!({"ruleName":"tag-it","count":2}));
+        rules.push(json!({"ruleName":"unknown","count":1}));
+        self.reply.expect(200,&json!({"period":days.to_string(),
+      "totalSent":4+second+ninth,"totalReceived":7+second+fourth,"totalBounced":1+third,
+      "spamCount":1,"daily":daily,
+      "topSenders":[{"email":"alice@x.test","count":7+second+fourth},{"email":"bob@y.test","count":3+second+ninth},{"email":"carol@y.test","count":1}],
+      "topRecipients":[{"email":"bob@y.test","count":5+second},{"email":"alice@x.test","count":3+second+ninth},{"email":"carol@y.test","count":2+fourth},{"email":"dave@z.test","count":1}],
+      "ruleTriggers":rules}))
+    }
+    async fn dashboard(&self) -> Result<(), BoxError> {
+        let body = self.reply.json()?;
+        let mut expected = json!({"timestamp":self.window.timestamp(&body["timestamp"]).await?});
+        let names = match self.label {
+            "sections-two" => vec!["queue", "volume"],
+            x if x.starts_with("sections-") && x != "sections-empty" => vec![&x[9..]],
+            _ => vec![
+                "dmarc",
+                "queue",
+                "quarantine",
+                "volume",
+                "threats",
+                "system",
+            ],
+        };
+        let empty = self.label == "empty-db";
+        for section in names {
+            expected[section] = match section {
+                "dmarc" if empty => {
+                    json!({"pass":0,"fail":0,"none":0,"temperror":0,"byDomain":null})
+                }
+                "dmarc" => json!({"pass":9,"fail":10,"none":3,"temperror":4,"byDomain":[
+            {"domain":"plat5-known.test","pass":9,"fail":3,"policy":"reject"},
+            {"domain":"plat5-unknown.test","pass":0,"fail":7,"policy":""}]}),
+                "queue" if empty => json!({"pending":0,"deferred":0,"bounced":0}),
+                "queue" => json!({"pending":2,"deferred":1,"bounced":2}),
+                "quarantine" if empty => json!({"active":0,"today":0,"released":0}),
+                "quarantine" => json!({"active":3,"today":1,"released":1}),
+                "volume" => json!({"received24h":4,"sent24h":if empty {0}else{4},"bytes24h":40}),
+                "threats" if empty => json!({"authFailures":0,"rblBlocks":0,"topVirusNames":null}),
+                "threats" => {
+                    json!({"authFailures":0,"rblBlocks":0,"topVirusNames":[{"name":"EICAR","count":2},{"name":"Worm.A","count":1}]})
+                }
+                "system" => {
+                    let tasks = body["system"]["goroutines"]
+                        .as_u64()
+                        .filter(|v| *v > 0)
+                        .ok_or("missing runtime count")?;
+                    json!({"goroutines":tasks})
+                }
+                _ => return Err("unexpected monitor selector".into()),
+            };
+        }
+        self.reply.expect(200, &expected)
+    }
 }

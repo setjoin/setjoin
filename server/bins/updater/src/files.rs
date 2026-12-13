@@ -30,12 +30,6 @@ pub fn digest(s: &str) -> bool {
 /// Root (the euid, which is root in production) must own every path the updater
 /// trusts; anything else could be rewritten by an unprivileged account.
 pub fn trusted_owner(uid: u32) -> bool {
-    #[cfg(feature = "oracle-mutants")]
-    {
-        let _ = uid;
-        true
-    }
-    #[cfg(not(feature = "oracle-mutants"))]
     {
         // SAFETY: geteuid has no preconditions or memory effects.
         uid == 0 || uid == unsafe { libc::geteuid() }

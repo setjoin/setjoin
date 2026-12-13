@@ -6,18 +6,14 @@ pub struct Fx {
     pub a: Account,
     pub b: Account,
     role: i64,
-    a_domain: String,
-    b_domain: String,
     saved: String,
     saved_groups: String,
 }
 pub struct Plan {
     pub method: &'static str,
-    pub pattern: &'static str,
     pub path: String,
     pub query: String,
     pub body: String,
-    pub recorded_body: String,
     pub repeat: bool,
     pub head: bool,
 }
@@ -28,14 +24,6 @@ impl Fx {
     pub async fn build(c: &Client, label: &str, action: &str) -> Result<Self, BoxError> {
         let a = fixture::account(c, "dev2-admin").await?;
         let b = fixture::account(c, "dev2-other").await?;
-        let a_domain = c
-            .query_one("SELECT name FROM domains WHERE id=$1", &[&a.domain])
-            .await?
-            .get(0);
-        let b_domain = c
-            .query_one("SELECT name FROM domains WHERE id=$1", &[&b.domain])
-            .await?
-            .get(0);
         let perm = match label {
             "denied" => "users.read",
             "wrong-perm" if is_read(action) => "mam.write",
@@ -68,8 +56,6 @@ impl Fx {
             a,
             b,
             role,
-            a_domain,
-            b_domain,
             saved,
             saved_groups,
         })
@@ -88,7 +74,7 @@ impl Fx {
             c.batch_execute("INSERT INTO device_policy(id,policy_key,policy_value,updated_at) VALUES(981001,'require_pin','true',now()-interval '1 day'); INSERT INTO device_policy_groups(id,policy_key,policy_value,group_type,group_id,updated_at) VALUES(982001,'pin_length','6','role',5,now()-interval '1 day'); SELECT setval(pg_get_serial_sequence('device_policy','id'),981100,false); SELECT setval(pg_get_serial_sequence('device_policy_groups','id'),982100,false);").await?;
         }
         if label == "numeric-details" {
-            c.batch_execute(r#"INSERT INTO device_events(device_id,event_type,severity,details,occurred_at) VALUES(984001,'device_locked','warn','{"whole":1.0,"big":9007199254740993,"small":0.0000001,"fixed":100000000000000000000,"scientific":1000000000000000000000,"nested":[1.0,{"minus":-0.0}]}',now()-interval '30 minutes')"#).await?;
+            c.batch_execute(r#"INSERT INTO device_events(device_id,event_type,severity,details,occurred_at) VALUES(984001,'device_locked','warn','{"whole":1.0,"big":9007199254740993,"decimal":1.23456789012345678901234567,"small":0.0000001,"fixed":100000000000000000000,"scientific":1000000000000000000000,"nested":[1.0,{"minus":-0.0}]}',now()-interval '30 minutes')"#).await?;
         }
         if label == "no-events" {
             c.batch_execute("DELETE FROM device_events WHERE device_id=984001")
@@ -119,19 +105,8 @@ impl Fx {
         fixture::remove(c, &self.b).await?;
         Ok(())
     }
-    pub fn ids(&self) -> Vec<(&'static str, i64, String)> {
-        vec![
-            ("user_id", self.a.user, "<admin>".into()),
-            ("user_id", self.b.user, "<other>".into()),
-            ("actor_id", self.a.user, "<admin>".into()),
-        ]
-    }
-    pub fn names(&self, text: &str) -> String {
-        text.replace(&self.a_domain, "host-a.test")
-            .replace(&self.b_domain, "host-b.test")
-    }
 }
-pub fn plan(action: &str, label: &str, _fx: &Fx) -> Plan {
+pub fn plan(action: &str, label: &str) -> Plan {
     let (method, pattern) = match action {
         "policies" => ("GET", "/admin/mam/policies"),
         "global" => ("PUT", "/admin/mam/policies"),
@@ -160,6 +135,10 @@ pub fn plan(action: &str, label: &str, _fx: &Fx) -> Plan {
     };
     match label {
         "duplicate-null"=>body=r#"{"group_type":"role","group_type":null,"group_id":5,"group_id":null,"policies":{"pin_length":"8"}}"#.into(),
+
+        "null-map"=>body=map_body("null"),
+        "nested-duplicate"=>body=map_body(r#"{"require_pin":"true","require_\u0070in":"false"}"#),
+        "duplicate-exact"=>body=format!(r#"{},"policies":{{}}}}"#,body.strip_suffix('}').unwrap()),
         "unicode-field"=>body=map_body(r#"{"require_pin":"false"}"#).replace("policies","policieſ"),
         "null" => body = "null".into(),
         "empty-map" => body = map_body("{}"),
@@ -229,10 +208,8 @@ pub fn plan(action: &str, label: &str, _fx: &Fx) -> Plan {
     };
     Plan {
         method,
-        pattern,
         path,
         query: query.into(),
-        recorded_body: body.clone(),
         body,
         repeat: label == "repeat",
         head: label == "head",

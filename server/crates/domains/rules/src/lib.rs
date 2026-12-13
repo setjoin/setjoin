@@ -83,14 +83,9 @@ fn rule(r: &Row) -> Result<String, StatementFailure> {
 }
 
 /// Format stored programs without projecting away legacy JSON fields.
-pub fn format_rules_json(rows: &[Row]) -> String {
-    done(format!(
-        "[{}]",
-        rows.iter()
-            .filter_map(|r| rule(r).ok())
-            .collect::<Vec<_>>()
-            .join(",")
-    ))
+pub fn format_rules_json(rows: &[Row]) -> Result<String, StatementFailure> {
+    let items = rows.iter().map(rule).collect::<Result<Vec<_>, _>>()?;
+    Ok(done(format!("[{}]", items.join(","))))
 }
 
 fn mailbox_envelope(
@@ -162,11 +157,9 @@ pub async fn personal_list(
 ) -> Result<String, StatementFailure> {
     let uid = user.user().get();
     let mut tx = tx_factory.begin_user_read(user).await?;
-    let rows = tx
-        .query_iterated_contract(&sql::PERSONAL_LIST, &[&uid])
-        .await?;
+    let rows = tx.query_contract(&sql::PERSONAL_LIST, &[&uid]).await?;
     tx.finish().await?;
-    Ok(format_rules_json(&rows))
+    format_rules_json(&rows)
 }
 
 /// Run a candidate against the signed-in owner's mailbox in one read-only snapshot.
@@ -389,17 +382,16 @@ pub async fn admin_list(
 ) -> Result<String, StatementFailure> {
     let mut tx = tx_factory.begin_admin_read(proof).await?;
     let rows = if forwarding {
-        tx.query_iterated_contract(&sql::ADMIN_FORWARDING_LIST, &[&mailbox])
+        tx.query_contract(&sql::ADMIN_FORWARDING_LIST, &[&mailbox])
             .await?
     } else if let Some(mb) = mailbox {
-        tx.query_iterated_contract(&sql::ADMIN_LIST_BY_MAILBOX, &[&mb])
+        tx.query_contract(&sql::ADMIN_LIST_BY_MAILBOX, &[&mb])
             .await?
     } else {
-        tx.query_iterated_contract(&sql::ADMIN_LIST_ALL, &[])
-            .await?
+        tx.query_contract(&sql::ADMIN_LIST_ALL, &[]).await?
     };
     tx.finish().await?;
-    Ok(format_rules_json(&rows))
+    format_rules_json(&rows)
 }
 
 pub async fn admin_get(

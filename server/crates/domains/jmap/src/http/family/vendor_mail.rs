@@ -65,7 +65,7 @@ fn raw_map(account_id: i64, key: &str, raw: &str) -> Result<String, MethodError>
     map.insert("accountId", account_raw);
     map.insert(key, value_raw);
     let json = serde_json::to_string(&map).map_err(|_| MethodError::server_fail())?;
-    super::go_compact(&json).ok_or_else(MethodError::server_fail)
+    super::compact_json(&json).ok_or_else(MethodError::server_fail)
 }
 
 fn answer(name: &'static str, args: String) -> Handled {
@@ -74,7 +74,7 @@ fn answer(name: &'static str, args: String) -> Handled {
 
 fn saved_search_list<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let list = read(cx, &scope, read_sql!(FAMILY_SAVED_SEARCH_LIST), &[]).await?;
         answer("SavedSearch/list", raw_map(scope.id(), "list", &list)?)
@@ -85,7 +85,6 @@ fn saved_search_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("name", Kind::Str),
@@ -108,11 +107,7 @@ fn saved_search_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn saved_search_delete<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(
-            cx.args(),
-            "",
-            &[("accountId", Kind::Str), ("id", Kind::Str)],
-        )?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str), ("id", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let id = parse_arg(args.str("id"), "id")?;
         let result = write(
@@ -132,7 +127,7 @@ fn saved_search_delete<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn quick_step_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let list = read(cx, &scope, read_sql!(FAMILY_QUICK_STEP_LIST), &[]).await?;
         answer("QuickStep/get", raw_map(scope.id(), "list", &list)?)
@@ -143,7 +138,6 @@ fn quick_step_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("id", Kind::Str),
@@ -207,7 +201,6 @@ fn quick_step_apply<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("id", Kind::Str),
@@ -234,7 +227,7 @@ fn quick_step_apply<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn email_template_list<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let list = read(cx, &scope, read_sql!(FAMILY_EMAIL_TEMPLATE_LIST), &[]).await?;
         answer("EmailTemplate/list", raw_map(scope.id(), "list", &list)?)
@@ -245,7 +238,6 @@ fn email_template_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("name", Kind::Str),
@@ -277,11 +269,7 @@ fn email_template_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn email_template_delete<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(
-            cx.args(),
-            "",
-            &[("accountId", Kind::Str), ("id", Kind::Str)],
-        )?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str), ("id", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let id = parse_arg(args.str("id"), "id")?;
         let result = write(
@@ -323,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_map_preserves_inner_order_and_escapes_html() {
+    fn raw_map_preserves_inner_order_and_html_text() {
         let out = raw_map(
             12,
             "created",
@@ -332,7 +320,7 @@ mod tests {
         .expect("raw_map");
         assert_eq!(
             out,
-            r#"{"accountId":"12","created":{"id":"27000001","name":"T","subject":"S","bodyHtml":"\u003cp\u003ea \u0026 b\u003c/p\u003e"}}"#
+            r#"{"accountId":"12","created":{"id":"27000001","name":"T","subject":"S","bodyHtml":"<p>a & b</p>"}}"#
         );
         assert_eq!(raw_map(12, "list", "{bad"), Err(MethodError::server_fail()));
     }

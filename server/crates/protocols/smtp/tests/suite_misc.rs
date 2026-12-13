@@ -9,9 +9,15 @@ pub mod auth_dns;
 #[allow(clippy::if_same_then_else, dead_code)]
 #[path = "../../../../bins/setjoind/tests/common/commit.rs"]
 pub mod commit;
+#[path = "support/dkim.rs"]
+mod dkim;
 #[allow(dead_code)]
 #[path = "support/pipeline.rs"]
 pub mod pipeline;
+#[path = "../../../../tests/conformance/spam-trainer/reference.rs"]
+mod reference;
+#[path = "support/smtp_peer.rs"]
+mod smtp_peer;
 #[allow(dead_code)]
 #[path = "support/outbound.rs"]
 pub mod support;
@@ -20,8 +26,6 @@ pub mod support;
 mod faults;
 #[path = "fixture_expiry.rs"]
 mod fixture_expiry;
-#[path = "inbound_recording.rs"]
-mod inbound_recording;
 #[path = "mail_auth.rs"]
 mod mail_auth;
 #[path = "outbound.rs"]
@@ -30,8 +34,6 @@ mod outbound;
 mod outbound_lifecycle;
 #[path = "outbound_pqc.rs"]
 mod outbound_pqc;
-#[path = "outbound_recording.rs"]
-mod outbound_recording;
 #[path = "pem_hot_reload.rs"]
 mod pem_hot_reload;
 #[path = "secfix_inbound.rs"]

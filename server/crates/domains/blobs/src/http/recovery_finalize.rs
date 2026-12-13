@@ -172,7 +172,7 @@ pub async fn handle_finalize(
         if let Ok(Some(raw)) = db.read_replay_finalize(&session).await {
             if let Ok(value) = serde_json::from_str::<Value>(&raw) {
                 return setjoin_http_wire::response::json_response(
-                    setjoin_http_wire::go_json(&value),
+                    setjoin_http_wire::json_line(&value),
                     StatusCode::CREATED,
                     scheme,
                     &id,
@@ -238,7 +238,7 @@ pub async fn handle_finalize(
                 return fail("mail recovery operation failed");
             };
             setjoin_http_wire::response::json_response(
-                setjoin_http_wire::go_json(&value),
+                setjoin_http_wire::json_line(&value),
                 StatusCode::CREATED,
                 scheme,
                 &id,

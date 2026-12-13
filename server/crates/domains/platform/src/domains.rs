@@ -1,5 +1,4 @@
-//! Platform slice `terms-remaining`, group `domains`: the admin email-domain editor
-//! (`/admin/domains*`), Go's `DomainsHandler`.
+//! Admin email-domain editor and scoped writes.
 use super::{command, deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};

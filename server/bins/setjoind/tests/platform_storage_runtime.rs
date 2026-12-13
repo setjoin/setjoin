@@ -1,4 +1,4 @@
-//! Remaining five F08 storage routes (#459), through the HTTP parity seam.
+//! Background queue administration and storage lifecycle through native HTTP and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 #[tokio::test]
@@ -17,7 +17,6 @@ macro_rules! case {
 case!(status_denied, "storage-status", "denied");
 case!(status_scoped, "storage-status", "scoped");
 case!(status_ignored_query, "storage-status", "ignored-query");
-case!(status_mutant, "storage-status", "success-status-mutant");
 case!(reconcile_success, "storage-reconcile", "success");
 
 case!(reconcile_denied, "storage-reconcile", "denied");
@@ -28,11 +27,6 @@ case!(reconcile_running, "storage-reconcile", "running");
 case!(reconcile_bad_details, "storage-reconcile", "bad-details");
 case!(reconcile_null_details, "storage-reconcile", "null-details");
 case!(reconcile_repeat, "storage-reconcile", "repeat");
-case!(
-    reconcile_mutant,
-    "storage-reconcile",
-    "success-status-mutant"
-);
 case!(scan_success, "storage-dr-start", "success");
 
 case!(migration_success, "storage-migration-start", "success");
@@ -60,7 +54,6 @@ case!(scan_repeat, "storage-dr-start", "repeat");
 case!(scan_insert_error, "storage-dr-start", "insert-error");
 case!(scan_list_error, "storage-dr-start", "list-error");
 case!(scan_one_run, "storage-dr-start", "one-run");
-case!(scan_mutant, "storage-dr-start", "success-status-mutant");
 case!(migration_denied, "storage-migration-start", "denied");
 case!(migration_scoped, "storage-migration-start", "scoped");
 case!(
@@ -93,11 +86,6 @@ case!(
 case!(migration_backup_s3, "storage-migration-start", "backup-s3");
 case!(migration_oss, "storage-migration-start", "oss");
 case!(migration_one_run, "storage-migration-start", "one-run");
-case!(
-    migration_mutant,
-    "storage-migration-start",
-    "transfer-status-mutant"
-);
 case!(cancel_denied, "storage-migration-cancel", "denied");
 case!(cancel_scoped, "storage-migration-cancel", "scoped");
 case!(cancel_bad_id, "storage-migration-cancel", "bad-id");
@@ -106,11 +94,6 @@ case!(cancel_terminal, "storage-migration-cancel", "terminal");
 case!(cancel_cutover, "storage-migration-cancel", "cutover");
 case!(cancel_orphan, "storage-migration-cancel", "orphan");
 case!(cancel_repeat, "storage-migration-cancel", "repeat");
-case!(
-    cancel_mutant,
-    "storage-migration-cancel",
-    "success-status-mutant"
-);
 
 case!(
     migration_backup_http_io,
@@ -211,3 +194,21 @@ async fn backup_defaults_preserve_signed_object_io() -> Result<(), common::BoxEr
     assert_eq!(*operations.lock().unwrap(), expected);
     Ok(())
 }
+
+case!(
+    start_repeated_target,
+    "storage-migration-start",
+    "repeated-target"
+);
+
+case!(reject_bad_node, "storage-status", "bad-node");
+case!(reject_null_cluster, "storage-status", "null-cluster");
+case!(
+    cancel_status_read_failure,
+    "storage-migration-cancel",
+    "failed-migration-read"
+);
+
+case!(scan_bad_key, "storage-dr-start", "bad-key");
+case!(scan_aged_unreferenced, "storage-dr-start", "aged");
+case!(current_datacenters, "storage-status", "modern");

@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `branding`: the brand name and logo, replayed without a
-//! Go upstream and against a fake object store.
+//! Live platform branding contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -60,12 +59,9 @@ case!(set_semicolon_query, "branding-set", "semicolon-query");
 case!(set_oversize, "branding-set", "oversize");
 case!(set_just_under, "branding-set", "just-under");
 
-case!(get_status_mutant, "branding-get", "success-status-mutant");
-case!(set_status_mutant, "branding-set", "success-status-mutant");
-
 /// #243: `POST /admin/branding` must persist bare display names (e.g. `Acme`) and
 /// `brand_logo_url` as valid JSONB strings that round-trip via `GET /admin/branding`,
-/// and propagate database errors (e.g. `\u0000` rejected by PostgreSQL `jsonb` parser `22P05`)
+/// and propagate database errors
 /// as 500 instead of silently ignoring them.
 #[tokio::test]
 async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common::BoxError> {
@@ -77,7 +73,7 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
 
     let _serial = platform_oracle::SERIAL.lock().await;
     let Some(db) = Db::for_case("branding-roundtrip-243") else {
-        return Ok(());
+        return Err("dedicated test database required".into());
     };
     let owner = db.connect().await?;
     let admin = fixture::account(&owner, "brand243-admin").await?;
@@ -99,7 +95,7 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
 
     let result: Result<(), common::BoxError> = async {
         owner
-            .batch_execute("DELETE FROM system_config WHERE key LIKE 'brand%'")
+            .batch_execute("ALTER TABLE system_config DROP CONSTRAINT IF EXISTS test_fail_brand_write; DELETE FROM system_config WHERE key LIKE 'brand%'")
             .await?;
 
         let s3 = common::fake_upstream(|request| async move {
@@ -174,10 +170,11 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
         assert_eq!(body["name"], serde_json::json!("Acme"));
         assert_eq!(body["logoUrl"], serde_json::json!("/blob/branding/logo"));
 
-        // A DB write failure (`\u0000` rejected by PostgreSQL `jsonb` parser with SQLSTATE `22P05`)
-        // must return 500 instead of silently answering 200.
+        // Reject an otherwise valid write in this private clone. The handler
+        // must report 500 and preserve the previous display name.
+        owner.batch_execute("ALTER TABLE system_config ADD CONSTRAINT test_fail_brand_write CHECK (key <> 'brand_name') NOT VALID").await?;
         let bad_multipart = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nAcme\0bad\r\n\
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nRejected name\r\n\
              --{boundary}--\r\n"
         );
         let req = Request::builder()
@@ -193,12 +190,13 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
             .body(common::full(bad_multipart))?;
         let resp = common::send(gw, req).await;
         assert_eq!(resp.status().as_u16(), 500);
+        assert_eq!(owner.query_one("SELECT value #>> '{}' FROM system_config WHERE key='brand_name'",&[]).await?.get::<_,String>(0),"Acme");
         Ok(())
     }
     .await;
 
     owner
-        .batch_execute("DELETE FROM system_config WHERE key LIKE 'brand%'")
+        .batch_execute("ALTER TABLE system_config DROP CONSTRAINT IF EXISTS test_fail_brand_write; DELETE FROM system_config WHERE key LIKE 'brand%'")
         .await?;
     owner
         .execute(
@@ -212,3 +210,6 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
     common::remove_blob_account(&owner, &admin).await?;
     result
 }
+
+case!(set_name_nul, "branding-set", "name-nul");
+case!(get_read_failure, "branding-get", "read-failure");

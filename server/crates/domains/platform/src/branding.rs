@@ -1,28 +1,28 @@
-//! Platform slice `terms-remaining`, group `branding`: the brand name and logo
-//! (`/admin/branding`), Go's `BrandingHandler`.
+//! Brand display name and blob URL in organization configuration.
 use super::{command, deadline, done, envelope, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
-/// `GET /admin/branding`: Go ignores a failed read and answers the empty values.
-pub async fn get(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
+/// A missing key has an installation default. Query and decoding failures
+/// must reach the caller instead of looking like missing configuration.
+pub async fn get(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::BRANDING_GET, &[])
-        .await;
-    let (name, logo) = match rows.as_deref() {
-        Ok([row]) => (
-            row.try_get::<_, String>(0).unwrap_or_default(),
-            row.try_get::<_, String>(1).unwrap_or_default(),
-        ),
-        _ => (String::new(), String::new()),
+        .await?;
+    let [row] = rows.as_slice() else {
+        return Err(super::invalid());
     };
-    done(format!(
+    let name: String = row.try_get(0).map_err(|_| super::invalid())?;
+    let logo: String = row.try_get(1).map_err(|_| super::invalid())?;
+    Ok(done(format!(
         "{{\"logoUrl\":{},\"name\":{}}}",
         s(&logo),
         s(&name)
-    ))
+    )))
 }
-
 /// One of the two upserts, encoding `value` as a valid JSON string for `system_config.value`.
 pub async fn set(
     factory: &TxFactory,

@@ -61,14 +61,9 @@ scripts/guards/check-no-duplicate-version.sh
 scripts/guards/check-queue-contract-selftest.sh
 scripts/guards/check-queue-contract.sh
 scripts/guards/check-reducer-error-codes.sh
-scripts/guards/check-rls-allow-selftest.sh
-scripts/guards/check-rls-allow.sh
-scripts/guards/check-rls-denial-selftest.sh
-scripts/guards/check-rls-denial.sh
 scripts/guards/check-schema-determinism.sh
 scripts/guards/check-server-release-build.sh
 scripts/guards/check-server-rust.sh
-scripts/guards/check-test-gate-wiring.sh
 scripts/guards/check-unified-deployment-contracts-selftest.sh
 scripts/guards/check-unified-deployment-contracts.sh
 scripts/guards/check-upgrade-contracts.sh
@@ -131,6 +126,4 @@ scripts/ci/verify-webmail-productivity.sh
 scripts/ci/worktree-gate.sh
 scripts/ci/xinchuang-smoke-test.sh
 server/bins/updater/tests/installer.sh
-server/crates/boot/tests/oracle/build-recorder.sh
-server/crates/boot/tests/oracle/record.sh
 server/crates/domains/platform/src/deploy/assets/failover.sh

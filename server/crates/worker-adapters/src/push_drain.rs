@@ -1,6 +1,6 @@
-//! `push-intent-drain` (#408): frozen Go's `pushjobs.Worker`.
+//! Push delivery and guest digests (#408).
 //!
-//! One 3 s tick runs three drain legs in Go's order, then the reaps:
+//! Each three-second tick runs these stages before pruning old intents.
 //! 1. mail push: claim one `push_intents` row (lease via `next_attempt_at`),
 //!    `push_should_notify` gate, payload, device resolution, provider dispatch,
 //!    then done / retry-with-backoff / failed;
@@ -19,20 +19,16 @@ use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
 use std::{future::Future, sync::Arc, time::Duration};
 
 pub const NAME: &str = "push-intent-drain";
-/// Go's `workerInterval`.
 pub const INTERVAL: Duration = Duration::from_secs(3);
 const MAX_ATTEMPTS: i32 = 5;
 const LEASE_SECS: f64 = 120.0;
 const DIGEST_SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// Go's `chatReapAfter`: seven days.
 const CHAT_REAP_SECS: f64 = 7.0 * 24.0 * 3600.0;
 const UNREGISTERED: &str = "push: device token no longer registered";
 const PUSH_INTENTS: &str = "push_intents";
 const CHAT_INTENTS: &str = "chat_push_intents";
 
-/// Non-database dependencies of the guest-digest leg (Go's `GuestDigestConfig`).
-/// The object store carries the bucket; Go refuses to boot without one, so the
-/// executable refuses too rather than running the leg inert.
+/// Guest digests need an object store and a sender address at startup.
 pub struct GuestDigest {
     pub store: Arc<dyn ObjectStore>,
     pub from_addr: String,
@@ -144,7 +140,7 @@ impl PushIntentDrain {
                 }
             }
         }
-        // Chat drains after mail within one tick, as in Go.
+        // Chat drains after mail within one tick.
         loop {
             match self.process_one_chat().await {
                 Ok(true) => {}
@@ -266,7 +262,7 @@ impl PushIntentDrain {
         .map(|_| ())
     }
 
-    /// Go's `sharedpush.ResolveDevices`: unrevoked devices of one user, token
+    /// Unrevoked devices of one user, token
     /// decrypted in SQL; unreadable rows are skipped (counted, never logged
     /// with contents), empty tokens are dropped.
     async fn resolve_devices(&self, user: i64) -> Result<Vec<Device>, String> {
@@ -308,7 +304,7 @@ impl PushIntentDrain {
     }
 
     /// Dispatch to every device; a device whose provider is not configured is
-    /// skipped, not an error (Go's `evalSends`).
+    /// skipped without an error.
     async fn eval_sends(&self, devices: &[Device], payload: &[u8]) -> Outcome {
         let mut outcome = Outcome::default();
         let mut providers = self.providers.lock().await;
@@ -425,7 +421,7 @@ impl PushIntentDrain {
     }
 
     /// The rich mail-push JSON and the recipient user; `None` when the message
-    /// or mailbox no longer exists. Go marshals a map, so keys are sorted.
+    /// or mailbox no longer exists.
     async fn build_payload(
         &self,
         mailbox: i64,
@@ -460,18 +456,15 @@ impl PushIntentDrain {
         let Some(user) = row.get::<_, Option<i64>>(5) else {
             return Ok(None);
         };
-        let mut out = String::from("{\"actions\":[\"archive\",\"reply\"],\"mailbox\":");
-        json_string(&mut out, &email);
-        out.push_str(",\"messageId\":");
-        json_string(&mut out, &rfc_id);
-        out.push_str(",\"sender\":{\"email\":");
-        json_string(&mut out, &from_addr);
-        out.push_str(",\"name\":");
-        json_string(&mut out, &from_name);
-        out.push_str("},\"subject\":");
-        json_string(&mut out, &subject);
-        out.push_str(",\"type\":\"mail\"}");
-        Ok(Some((out, user)))
+        let payload = serde_json::json!({
+            "actions":["archive","reply"],
+            "mailbox":email,
+            "messageId":rfc_id,
+            "sender":{"email":from_addr,"name":from_name},
+            "subject":subject,
+            "type":"mail",
+        });
+        Ok(Some((payload.to_string(), user)))
     }
 
     // ---- chat leg --------------------------------------------------------
@@ -705,7 +698,7 @@ impl PushIntentDrain {
             return Ok(15);
         };
         let raw: Option<String> = row.get(0);
-        // Go's strconv.Atoi on the trimmed text; non-positive is refused.
+        // The configured window must be a positive integer.
         match raw.unwrap_or_default().trim().parse::<i32>() {
             Ok(minutes) if minutes > 0 => Ok(minutes),
             _ => Err("guest-digest: invalid digest window".into()),
@@ -715,7 +708,7 @@ impl PushIntentDrain {
     /// A transaction-scoped advisory lock covers status lookup through render,
     /// queue and stamp. The transaction deliberately spans the object-store
     /// write so the `outbound_queue` insert and the stamp commit together; the
-    /// 30 s timeout bounds that network-I/O tradeoff (Go parity).
+    /// 30 s timeout bounds that network-I/O tradeoff.
     async fn process_guest_digest(
         &self,
         digest: &GuestDigest,
@@ -989,18 +982,18 @@ impl PushIntentDrain {
                         "You were mentioned in #{} by {}: {}",
                         row.get::<_, String>(0),
                         row.get::<_, String>(1),
-                        go_quote(&row.get::<_, String>(2))
+                        serde_json::Value::String(row.get(2))
                     ))
                 } else {
                     Ok(format!(
                         "New message from {}: {}",
                         row.get::<_, String>(0),
-                        go_quote(&row.get::<_, String>(1))
+                        serde_json::Value::String(row.get(1))
                     ))
                 }
             }
             "meeting_invite" => {
-                let Some(meeting) = go_parse_positive(reference) else {
+                let Some(meeting) = positive_id(reference) else {
                     return Ok(String::new());
                 };
                 let rows = tx
@@ -1063,22 +1056,24 @@ fn chat_channel_name(meta: &ChatMeta, roster: &[(i64, String)], recipient: i64) 
     }
 }
 
-/// No message body (payload privacy); `dedupeTag` is per channel. Keys sorted
-/// like Go's map marshal.
+/// Only routing metadata is sent to the device. Exclude message text and
+/// use a separate deduplication tag for each channel.
 fn chat_payload(meta: &ChatMeta, channel_name: &str, mention: bool) -> String {
-    let mut out = format!("{{\"channelId\":{},\"channelName\":", meta.channel);
-    json_string(&mut out, channel_name);
-    out.push_str(&format!(
-        ",\"dedupeTag\":\"chat-{}\",\"mention\":{mention},\"messageId\":{},\"sender\":",
-        meta.channel, meta.message
-    ));
-    json_string(&mut out, &meta.sender_name);
-    out.push_str(&format!(",\"seq\":{},\"type\":\"chat\"}}", meta.seq));
-    out
+    serde_json::json!({
+        "channelId":meta.channel,
+        "channelName":channel_name,
+        "dedupeTag":format!("chat-{}",meta.channel),
+        "mention":mention,
+        "messageId":meta.message,
+        "sender":meta.sender_name,
+        "seq":meta.seq,
+        "type":"chat",
+    })
+    .to_string()
 }
 
-/// Go's `strconv.ParseInt(s, 10, 64)` restricted to positive results.
-fn go_parse_positive(value: &str) -> Option<i64> {
+/// Guest references use positive, decimal identifiers.
+fn positive_id(value: &str) -> Option<i64> {
     let digits = value.strip_prefix('+').unwrap_or(value);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1088,70 +1083,8 @@ fn go_parse_positive(value: &str) -> Option<i64> {
 
 fn parse_chat_ref(reference: &str) -> Option<(i64, i64)> {
     let (channel, message) = reference.split_once(':')?;
-    Some((go_parse_positive(channel)?, go_parse_positive(message)?))
+    Some((positive_id(channel)?, positive_id(message)?))
 }
-
-// ---- Go-compatible text encoders --------------------------------------------
-
-/// `encoding/json` string encoding with HTML escaping on (the default).
-fn json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
-            }
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// `fmt`'s `%q` (strconv.Quote). Printability follows `unicode.IsPrint`
-/// closely: controls, non-ASCII spaces and common format characters escape.
-fn go_quote(value: &str) -> String {
-    let mut out = String::from("\"");
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if c == ' ' || (c.is_ascii() && !c.is_ascii_control()) => out.push(c),
-            c if is_print(c) => out.push(c),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn is_print(c: char) -> bool {
-    !(c.is_control()
-        || c.is_whitespace()
-        || matches!(c as u32,
-            0xad | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb
-            | 0xe000..=0xf8ff | 0xfffe | 0xffff))
-}
-
-// ---- system mail (frozen Go `notify.SendSystemMail`) ----------------------
 
 fn single_address(value: &str) -> bool {
     if value.contains(['\r', '\n']) {
@@ -1186,7 +1119,7 @@ fn message_nanos() -> Option<u64> {
 }
 
 /// Render the single-part quoted-printable RFC 5322 message. Invalid input is
-/// an error (Go's `validateSystemMailInput`).
+/// an error.
 fn build_system_mime(
     from_addr: &str,
     from_name: &str,

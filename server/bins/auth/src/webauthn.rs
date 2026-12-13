@@ -12,7 +12,7 @@ impl AuthServer {
                 Response::builder()
                     .status(200)
                     .header("content-type", "application/json"),
-                body(setjoin_http_wire::go_escape(&raw)),
+                body(raw),
             ),
             Err(_) => Self::failure(500, "database error", req.uri().path()),
         };
@@ -84,13 +84,6 @@ impl AuthServer {
                     &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
-            }
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure)) => {
-                Self::failure(
-                    400,
-                    &format!("failed: {}", webauthn::statement_error(&failure)),
-                    &path,
-                )
             }
             _ => Self::failure(400, "failed: database error", &path),
         }
@@ -177,10 +170,10 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid request body", &path),
         };
-        let dpop_jwk = ingress::typed_fields(&raw, &[("dpop_jwk", ingress::Field::Object)])
-            .ok()
-            .and_then(|mut m| m.remove("dpop_jwk"))
-            .filter(Value::is_object);
+        let dpop_jwk = match ingress::typed_fields(&raw, &[("dpop_jwk", ingress::Field::Object)]) {
+            Ok(mut fields) => fields.remove("dpop_jwk").filter(Value::is_object),
+            Err(_) => return Self::failure(400, "invalid JSON", &path),
+        };
         let dpop_jkt = match self.resolve_dpop_cnf(dpop_jwk.as_ref(), &path).await {
             Ok(jkt) => jkt,
             Err(reply) => return reply,
@@ -510,13 +503,7 @@ impl AuthServer {
                                     if secure { " Secure;" } else { "" }
                                 ),
                             ),
-                        body(
-                            v.options
-                                .unwrap_or_default()
-                                .replace('&', "\\u0026")
-                                .replace('<', "\\u003c")
-                                .replace('>', "\\u003e"),
-                        ),
+                        body(v.options.unwrap_or_default()),
                     )
                 }
                 Some("bound") => Self::json(200, json!({"status":"bound"})),
@@ -538,14 +525,7 @@ impl AuthServer {
                     Self::totp_reauth(&path)
                 }
                 Some("revoked") => Self::totp_reauth(&path),
-                Some("webauthn_error") => Self::failure(
-                    500,
-                    &format!(
-                        "webauthn error: {}",
-                        v.outcome["detail"].as_str().unwrap_or("internal error")
-                    ),
-                    &path,
-                ),
+                Some("webauthn_error") => Self::failure(500, "database error", &path),
                 _ => Self::failure(500, "internal error", &path),
             },
             setjoin_pg::CommandOutcome::Unknown { operation } => {
@@ -764,14 +744,7 @@ impl AuthServer {
                 Some("missing") => {
                     Self::failure(400, "credential not found or already revoked", &path)
                 }
-                Some("update_error") => Self::failure(
-                    500,
-                    &format!(
-                        "failed: {}",
-                        v["detail"].as_str().unwrap_or("database error")
-                    ),
-                    &path,
-                ),
+                Some("update_error") => Self::failure(500, "database error", &path),
                 Some("revoked") => Self::totp_reauth(&path),
                 Some("reauth_gate" | "proving_factor") => {
                     let detail = if v["status"] == "proving_factor" {

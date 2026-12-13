@@ -1,43 +1,18 @@
-//! F08 slice `jobs-storage` (#301) oracle: a table-driven runner over the shared
-//! Platform harness. Each case names one request, its persona, its seed rows and the
-//! table whose rows are the observed effect. Record mode runs frozen Go behind the front
-//! door; replay serves the same request from Rust with no Go upstream.
-use super::{admin_token, masked, pin_load_values, record, SERIAL};
+//! Native HTTP, worker, database and object-store checks for jobs and storage.
+//! Every request runs in a dedicated clone. Verify each retry independently.
+use super::{admin_token, commands, Effects, SERIAL};
+use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
-use serde_json::{json, Value};
+use serde_json::json;
+use serde_json::Value;
 use setjoin_admin_adapters::platform_jobs::PlatformJobsRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::check;
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::{Body, TrustedProxies};
 use setjoin_pg::AppPool;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-struct Probe {
-    inner: PlatformJobsRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-    cancel_only: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let changed =
-            self.changed_status && (!self.cancel_only || r.uri().path().ends_with("/cancel"));
-        let future = self.inner.handle(r, c);
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 /// One request and what it must observe.
 pub struct Case {
@@ -48,89 +23,116 @@ pub struct Case {
     pub query: String,
     pub perm: &'static str,
     pub body: String,
-    pub headers: Vec<(&'static str, String)>,
-    /// SQL executed (as the owner) before the request, after Go has started.
+    /// Arrange the queue, scan or migration rows in this clone.
     pub seed: Vec<String>,
     /// SQL executed afterwards on every path.
     pub cleanup: Vec<String>,
     /// SQL returning one `jsonb::text` row per observed effect row.
     pub effects: &'static str,
     pub table: &'static str,
-    pub channels: Vec<&'static str>,
-    pub status: u16,
-    /// `(from, to)` text substitutions applied to the response body before comparing.
-    pub replace: Vec<(String, String)>,
-    /// Extra access-token claims (`acr`, `amr`, `iat`).
-    pub claims: Value,
 }
 
 fn specs(action: &str, label: &str, user: i64, mailbox: i64) -> Option<Case> {
-    let base = |method, pattern, perm, status| Case {
+    let base = |method, pattern, perm| Case {
         method,
         pattern,
         fill: vec![],
         query: String::new(),
         perm,
         body: String::new(),
-        headers: vec![],
         seed: vec![WIPE.into()],
         cleanup: vec![WIPE.into()],
-        effects: COUNTS,
+        effects: SNAPSHOT,
         table: "queues",
-        channels: vec![],
-        status,
-        replace: vec![],
-        claims: json!({}),
     };
     let mut c = match action {
-        "jobs-summary" => base("GET", "/admin/jobs/summary/{queue}", "queue.read", 200),
-        "jobs-list" => base("GET", "/admin/jobs/{queue}", "queue.read", 200),
-        "jobs-journal-retry" => base("POST", "/admin/jobs/journal/{id}/retry", "queue.write", 204),
-        "jobs-bulk-detail" => base("GET", "/admin/jobs/bulk_role/{id}", "roles.manage", 200),
-        "jobs-bulk-retry" => base(
-            "POST",
-            "/admin/jobs/bulk_role/{id}/retry",
-            "roles.manage",
-            204,
-        ),
+        "jobs-summary" => base("GET", "/admin/jobs/summary/{queue}", "queue.read"),
+        "jobs-list" => base("GET", "/admin/jobs/{queue}", "queue.read"),
+        "jobs-journal-retry" => base("POST", "/admin/jobs/journal/{id}/retry", "queue.write"),
+        "jobs-bulk-detail" => base("GET", "/admin/jobs/bulk_role/{id}", "roles.manage"),
+        "jobs-bulk-retry" => base("POST", "/admin/jobs/bulk_role/{id}/retry", "roles.manage"),
         "storage-migration-cancel" => base(
             "POST",
             "/admin/storage/migrate/{id}/cancel",
             "system.config",
-            200,
         ),
-        "storage-migration-start" => base("POST", "/admin/storage/migrate", "system.config", 202),
-        "storage-dr-start" => base("POST", "/admin/storage/dr-scan", "system.config", 202),
+        "storage-migration-start" => base("POST", "/admin/storage/migrate", "system.config"),
+        "storage-dr-start" => base("POST", "/admin/storage/dr-scan", "system.config"),
         "storage-reconcile" => base(
             "POST",
             "/admin/storage/dr-scan/{id}/reconcile",
             "system.config",
-            200,
         ),
-        "storage-status" => base("GET", "/admin/storage/status", "domains.read", 200),
-        "storage-dr-list" => base("GET", "/admin/storage/dr-scan", "domains.read", 200),
-        "storage-dr-get" => base("GET", "/admin/storage/dr-scan/{id}", "reports.read", 200),
-        "storage-migrate-list" => base("GET", "/admin/storage/migrate", "mail.pipeline", 200),
-        "storage-migrate-get" => base("GET", "/admin/storage/migrate/{id}", "mail.security", 200),
+        "storage-status" => base("GET", "/admin/storage/status", "domains.read"),
+        "storage-dr-list" => base("GET", "/admin/storage/dr-scan", "domains.read"),
+        "storage-dr-get" => base("GET", "/admin/storage/dr-scan/{id}", "reports.read"),
+        "storage-migrate-list" => base("GET", "/admin/storage/migrate", "mail.pipeline"),
+        "storage-migrate-get" => base("GET", "/admin/storage/migrate/{id}", "mail.security"),
         _ => return None,
     };
     queues(&mut c, action, label, user, mailbox);
     storage(&mut c, action, label);
-    if action == "storage-status" && label == "cluster-error" {
-        c.status = 503;
-    }
-    if label == "denied" {
-        c.status = 403;
-    }
     if label == "ignored-query" {
         c.query = "?limit=-1&q=%00&x=%zz".into();
+    }
+
+    if label == "failed-detail" {
+        c.seed
+            .push("ALTER TABLE bulk_role_jobs RENAME TO unavailable_bulk_jobs".into());
+        c.cleanup.insert(
+            0,
+            "ALTER TABLE unavailable_bulk_jobs RENAME TO bulk_role_jobs".into(),
+        );
+        c.effects = "SELECT to_jsonb(t)::text FROM unavailable_bulk_jobs t ORDER BY id";
+    }
+    if label == "failed-audit" {
+        c.seed.push("ALTER TABLE admin_audit_log ADD CONSTRAINT reject_bulk_retry CHECK (action <> 'bulk_role_job_retry') NOT VALID".into());
+        c.cleanup.insert(
+            0,
+            "ALTER TABLE admin_audit_log DROP CONSTRAINT reject_bulk_retry".into(),
+        );
+    }
+    if label == "failed-migration-read" {
+        c.seed
+            .push("ALTER TABLE storage_migrations RENAME TO unavailable_migrations".into());
+        c.cleanup.insert(
+            0,
+            "ALTER TABLE unavailable_migrations RENAME TO storage_migrations".into(),
+        );
+        c.effects = "SELECT to_jsonb(t)::text FROM unavailable_migrations t ORDER BY id";
+    }
+    if label == "failed-scan-row" {
+        // A later result has a NULL required value. Do not silently drop that row.
+        c.seed.push("ALTER TABLE storage_dr_scans ALTER COLUMN started_at DROP NOT NULL; UPDATE storage_dr_scans SET started_at=NULL WHERE id=9401".into());
+    }
+    if label == "bad-key" {
+        c.seed.push("ALTER TABLE public.blobs RENAME TO test_jobs_blobs; CREATE VIEW public.blobs AS SELECT nullif(sha256,repeat('c',64)) AS sha256,minio_ref,size_bytes,content_type,created_at FROM public.test_jobs_blobs ORDER BY sha256; GRANT SELECT ON public.blobs TO setjoin_app,setjoin_worker".into());
+        c.cleanup.insert(
+            0,
+            "DROP VIEW public.blobs; ALTER TABLE public.test_jobs_blobs RENAME TO blobs".into(),
+        );
+    }
+    if label == "aged" {
+        c.seed.push("UPDATE blobs SET created_at=now()-interval '49 hours' WHERE sha256=repeat('c',64); UPDATE blob_gc_state SET last_touched_at=now()-interval '49 hours' WHERE blob_sha256=repeat('c',64)".into());
+    }
+    if label == "repeated-limit" {
+        c.query = "?limit=1&limit=20".into();
+    }
+    if label == "repeated-target" {
+        c.query = "?target=posix&target=oss".into();
     }
     Some(c)
 }
 
 /// Every queue table is emptied around a case (the database is private to this ticket).
 const WIPE: &str = "DELETE FROM journal_queue; DELETE FROM outbound_queue; DELETE FROM scheduled_actions; DELETE FROM bulk_role_jobs; DELETE FROM storage_dr_scans; DELETE FROM storage_migrations";
-const COUNTS: &str = "SELECT jsonb_build_object('journal',(SELECT count(*) FROM journal_queue),'outbound',(SELECT count(*) FROM outbound_queue),'scheduled',(SELECT count(*) FROM scheduled_actions),'bulk',(SELECT count(*) FROM bulk_role_jobs),'scans',(SELECT count(*) FROM storage_dr_scans),'migrations',(SELECT count(*) FROM storage_migrations))::text";
+const SNAPSHOT: &str = "SELECT jsonb_build_object(
+'journal',(SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY id),'[]') FROM journal_queue AS q),
+'outbound',(SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY id),'[]') FROM outbound_queue AS q),
+'scheduled',(SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY id),'[]') FROM scheduled_actions AS q),
+'bulk_role',(SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY id),'[]') FROM bulk_role_jobs AS q),
+'scans',(SELECT count(*) FROM storage_dr_scans),
+'migrations',(SELECT count(*) FROM storage_migrations))::text";
 
 fn journal_rows(mailbox: i64, rows: &[(i64, &str, i32, &str, &str)]) -> String {
     let values: Vec<String> = rows
@@ -183,8 +185,6 @@ fn queues(c: &mut Case, action: &str, label: &str, user: i64, mailbox: i64) {
         (9333,'assign',9,{user},'{{5,6}}','done',2,2,'[{{\"user\":5,\"ok\":true}},{{\"user\":6,\"ok\":true}}]'::jsonb,NULL,'2026-10-01T10:03:00Z','2026-10-01T10:03:00Z'),\
         (9334,'assign',10,{user},'{{7,8}}','error',2,1,'[{{\"user\":7,\"ok\":true}}]'::jsonb,'worker <crashed> & stopped','2026-10-01T10:04:00Z','2026-10-01T10:04:00Z')"
     );
-    c.cleanup
-        .push("DELETE FROM admin_audit_log WHERE action='bulk_role_job_retry' AND false".into());
     let all = |c: &mut Case| {
         c.seed.push(journal.clone());
         c.seed.push(outbound.to_string());
@@ -213,9 +213,6 @@ fn queues(c: &mut Case, action: &str, label: &str, user: i64, mailbox: i64) {
                     .push("DELETE FROM scheduled_actions WHERE action_kind = 'dsn'".into());
             }
             c.fill = vec![queue_label(label).into()];
-            if label == "unknown" {
-                c.status = 400;
-            }
             if action == "jobs-list" {
                 match label {
                     "attention" => c.query = "?status=attention".into(),
@@ -243,11 +240,6 @@ fn queues(c: &mut Case, action: &str, label: &str, user: i64, mailbox: i64) {
                 "bad-id" => "abc".into(),
                 _ => "9304".into(),
             }];
-            c.status = match label {
-                "not-dead" | "missing" | "repeat" => 404,
-                "bad-id" => 400,
-                _ => 204,
-            };
         }
         "jobs-bulk-detail" | "jobs-bulk-retry" => {
             c.effects = "SELECT jsonb_build_object('id',id,'status',status,'error',error,'processed',processed,'results',results)::text FROM bulk_role_jobs ORDER BY id";
@@ -260,14 +252,6 @@ fn queues(c: &mut Case, action: &str, label: &str, user: i64, mailbox: i64) {
                 "queued" => "9331".into(),
                 _ => "9334".into(),
             }];
-            let detail = action == "jobs-bulk-detail";
-            c.status = match (detail, label) {
-                (_, "bad-id") => 400,
-                (true, "missing") => 404,
-                (false, "not-error" | "missing" | "repeat" | "queued") => 409,
-                (true, _) => 200,
-                (false, _) => 204,
-            };
         }
         _ => {}
     }
@@ -292,21 +276,17 @@ fn storage(c: &mut Case, action: &str, label: &str) {
         match label {
             "bad-id" => {
                 c.fill = vec!["abc".into()];
-                c.status = 400;
             }
             "missing" => {
                 c.fill = vec!["9999".into()];
-                c.status = 404;
             }
             "running" => {
                 c.seed
                     .push("UPDATE storage_dr_scans SET status='running'".into());
-                c.status = 409;
             }
             "bad-details" => {
                 c.seed
                     .push("UPDATE storage_dr_scans SET details='[42]'::jsonb".into());
-                c.status = 500;
             }
             "null-details" => {
                 c.seed
@@ -331,26 +311,19 @@ fn storage(c: &mut Case, action: &str, label: &str) {
         let sha = setjoin_backup::digest(b"blob");
         c.seed.push(format!("DELETE FROM chat_link_previews WHERE url_hash='plat3-mig-{sha}'; DELETE FROM blobs WHERE sha256='{sha}'; INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type) VALUES('{sha}','mailblobs/{sha}',4,'text/plain'); INSERT INTO chat_link_previews(url_hash,url,status,image_blob_sha256) VALUES('plat3-mig-{sha}','https://plat3.test/{sha}','ok','{sha}')"));
         c.cleanup.push(format!("DELETE FROM chat_link_previews WHERE url_hash='plat3-mig-{sha}'; DELETE FROM blobs WHERE sha256='{sha}'"));
-        if action == "storage-migration-cancel" && label == "drain-timeout" {
-            c.status = 503;
-        }
         if action == "storage-migration-start" {
             match label {
                 "no-target" => {
                     c.query = String::new();
-                    c.status = 400;
                 }
                 "same-target" => {
                     c.query = "?target=s3".into();
-                    c.status = 400;
                 }
                 "unknown-target" => {
                     c.query = "?target=other%3Cdriver%3E".into();
-                    c.status = 500;
                 }
                 "invalid-utf8-target" => {
                     c.query = "?target=%FF".into();
-                    c.status = 500;
                 }
                 "backup-s3" | "backup-s3-http-io" | "backup-s3-env-region" => {
                     c.query = "?target=backup_s3".into()
@@ -365,24 +338,13 @@ fn storage(c: &mut Case, action: &str, label: &str) {
                 _ => "backfill",
             };
             c.seed.push(format!("INSERT INTO storage_migrations(id,source_driver,target_driver,status) VALUES(9700,'s3','posix','{state}')"));
-            c.status = match label {
-                "denied" => 403,
-                "bad-id" => 400,
-                "missing" => 404,
-                _ => 409,
-            };
+
             if label == "bad-id" {
                 c.fill = vec!["abc".into()];
             }
             if label == "missing" {
                 c.fill = vec!["9999".into()];
             }
-        }
-        if label == "native-closed" {
-            c.status = 503;
-        }
-        if action == "storage-migration-cancel" && label == "repeat" {
-            c.status = 409;
         }
         c.table = "storage_migrations";
         c.effects="SELECT jsonb_build_object('id',id,'source',source_driver,'target',target_driver,'status',status,'total',total_blobs,'migrated',migrated,'last',last_key,'error',error_message,'started',started_at IS NOT NULL,'completed',completed_at IS NOT NULL)::text FROM storage_migrations ORDER BY id";
@@ -398,14 +360,13 @@ fn storage(c: &mut Case, action: &str, label: &str) {
                 .push("DELETE FROM blobs WHERE sha256=repeat('c',64)".into());
         }
         if label == "cursor-error" {
-            c.seed.push("ALTER TABLE public.blobs RENAME TO gofree_plat3b_blobs; CREATE FUNCTION public.gofree_plat3b_scan_key(text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$BEGIN IF $1=repeat('c',64) THEN RAISE EXCEPTION 'late storage catalog cursor failure'; END IF; RETURN $1; END$$; CREATE VIEW public.blobs AS SELECT public.gofree_plat3b_scan_key(b.sha256) AS sha256,b.minio_ref,b.size_bytes,b.content_type,b.created_at FROM public.gofree_plat3b_blobs b ORDER BY b.sha256; GRANT SELECT ON public.blobs TO setjoin_app,setjoin_worker".into());
-            c.cleanup.insert(0,"DO $$BEGIN IF to_regclass('public.gofree_plat3b_blobs') IS NOT NULL THEN DROP VIEW IF EXISTS public.blobs; ALTER TABLE public.gofree_plat3b_blobs RENAME TO blobs; END IF; END$$; DROP FUNCTION IF EXISTS public.gofree_plat3b_scan_key(text)".into());
+            c.seed.push("ALTER TABLE public.blobs RENAME TO test_jobs_blobs; CREATE FUNCTION public.test_jobs_scan_key(text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$BEGIN IF $1=repeat('c',64) THEN RAISE EXCEPTION 'late storage catalog cursor failure'; END IF; RETURN $1; END$$; CREATE VIEW public.blobs AS SELECT public.test_jobs_scan_key(b.sha256) AS sha256,b.minio_ref,b.size_bytes,b.content_type,b.created_at FROM public.test_jobs_blobs b ORDER BY b.sha256; GRANT SELECT ON public.blobs TO setjoin_app,setjoin_worker".into());
+            c.cleanup.insert(0,"DO $$BEGIN IF to_regclass('public.test_jobs_blobs') IS NOT NULL THEN DROP VIEW IF EXISTS public.blobs; ALTER TABLE public.test_jobs_blobs RENAME TO blobs; END IF; END$$; DROP FUNCTION IF EXISTS public.test_jobs_scan_key(text)".into());
         }
 
         if label == "insert-error" {
-            c.seed.push("CREATE FUNCTION public.gofree_plat3b_scan_refuse() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'storage scan insert refused'; END$$; CREATE TRIGGER gofree_plat3b_scan_refuse BEFORE INSERT ON storage_dr_scans FOR EACH ROW EXECUTE FUNCTION public.gofree_plat3b_scan_refuse()".into());
-            c.cleanup.push("DROP TRIGGER IF EXISTS gofree_plat3b_scan_refuse ON storage_dr_scans; DROP FUNCTION IF EXISTS public.gofree_plat3b_scan_refuse()".into());
-            c.status = 500;
+            c.seed.push("CREATE FUNCTION public.test_jobs_scan_refuse() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'storage scan insert refused'; END$$; CREATE TRIGGER test_jobs_scan_refuse BEFORE INSERT ON storage_dr_scans FOR EACH ROW EXECUTE FUNCTION public.test_jobs_scan_refuse()".into());
+            c.cleanup.push("DROP TRIGGER IF EXISTS test_jobs_scan_refuse ON storage_dr_scans; DROP FUNCTION IF EXISTS public.test_jobs_scan_refuse()".into());
         }
         c.table = "storage_dr_scans";
         c.effects = "SELECT jsonb_build_object('id',id,'status',status,'total',total_scanned,'orphaned',orphaned_count,'missing',missing_count,'drift',refcount_drift_count,'reimported',reimported_count,'details',details,'completed',completed_at IS NOT NULL)::text FROM storage_dr_scans ORDER BY id";
@@ -418,9 +379,9 @@ fn storage(c: &mut Case, action: &str, label: &str) {
             let details = "'[{\"sha256\":\"aa\",\"issue\":\"orphaned\",\"size\":12345},{\"sha256\":\"bb\",\"issue\":\"missing\"},{\"sha256\":\"cc\",\"issue\":\"refcount_drift\",\"refCountExpected\":3,\"refCountActual\":1.5e300},{\"sha256\":\"<d>&\",\"issue\":\"orphaned\",\"size\":9007199254740993}]'::jsonb";
             let rows: Vec<String> = match label {
                 "empty" | "denied" if action == "storage-dr-list" => vec![],
-                "null-details" => vec![format!("(9401,'completed',3,0,0,0,NULL,'2026-10-01T10:00:00Z','2026-10-01T10:05:00Z',0)")],
-                "odd-details" => vec![format!("(9401,'completed',3,0,0,0,'[1,null,\"x\",{{\"b\":2,\"a\":[1,2.50,true]}},[3]]'::jsonb,'2026-10-01T10:00:00Z','2026-10-01T10:05:00.123456Z',0)")],
-                "object-details" => vec![format!("(9401,'completed',3,0,0,0,'{{\"not\":\"a list\"}}'::jsonb,'2026-10-01T10:00:00Z',NULL,0)")],
+                "null-details" => vec!["(9401,'completed',3,0,0,0,NULL,'2026-10-01T10:00:00Z','2026-10-01T10:05:00Z',0)".to_owned()],
+                "odd-details" => vec!["(9401,'completed',3,0,0,0,'[1,null,\"x\",{\"b\":2,\"a\":[1,2.50,true]},[3]]'::jsonb,'2026-10-01T10:00:00Z','2026-10-01T10:05:00.123456Z',0)".to_owned()],
+                "object-details" => vec!["(9401,'completed',3,0,0,0,'{\"not\":\"a list\"}'::jsonb,'2026-10-01T10:00:00Z',NULL,0)".to_owned()],
                 _ => vec![
                     format!("(9401,'completed',1500,2,1,1,{details},'2026-10-01T10:00:00Z','2026-10-01T10:05:00Z',1)"),
                     "(9402,'running',20,0,0,0,'[]'::jsonb,'2026-10-02T10:00:00.5Z',NULL,0)".into(),
@@ -438,12 +399,6 @@ fn storage(c: &mut Case, action: &str, label: &str) {
                     "failed" => "9403".into(),
                     _ => "9401".into(),
                 }];
-                c.status = match label {
-                    "missing" => 404,
-                    "bad-id" => 400,
-                    "denied" => 403,
-                    _ => 200,
-                };
             }
         }
         _ => {
@@ -474,111 +429,19 @@ fn storage(c: &mut Case, action: &str, label: &str) {
                     "null-started" => "9501".into(),
                     _ => "9501".into(),
                 }];
-                c.status = match label {
-                    "missing" | "null-started" => 404,
-                    "bad-id" => 400,
-                    "denied" => 403,
-                    _ => 200,
-                };
             }
         }
     }
 }
-
-/// Replace run-time ISO timestamps in a document with `<timestamp>`; the fixed `2026-10-0x`
-/// seeds stay readable.
-fn scrub_times(text: &str) -> String {
-    let b = text.as_bytes();
-    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
-    let mut out = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        let shaped = i + 19 <= b.len()
-            && (0..4).all(|k| digit(i + k))
-            && b[i + 4] == b'-'
-            && digit(i + 5)
-            && digit(i + 6)
-            && b[i + 7] == b'-'
-            && digit(i + 8)
-            && digit(i + 9)
-            && b[i + 10] == b'T'
-            && digit(i + 11)
-            && digit(i + 12)
-            && b[i + 13] == b':'
-            && digit(i + 14)
-            && digit(i + 15)
-            && b[i + 16] == b':'
-            && digit(i + 17)
-            && digit(i + 18);
-        if !shaped {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let mut end = i + 19;
-        if b.get(end) == Some(&b'.') {
-            end += 1;
-            while digit(end) {
-                end += 1;
-            }
-        }
-        if b.get(end) == Some(&b'Z') {
-            end += 1;
-        } else if matches!(b.get(end), Some(b'+' | b'-'))
-            && digit(end + 1)
-            && digit(end + 2)
-            && b.get(end + 3) == Some(&b':')
-        {
-            end += 6;
-        }
-        if text[i..].starts_with("2026-10-0") {
-            out.push_str(&text[i..end]);
-        } else {
-            out.push_str("<timestamp>");
-        }
-        i = end;
-    }
-    out
-}
-
-pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
     let Some(db) = Db::for_case("plat3-http") else {
-        return Ok(());
+        return Err("dedicated jobs database required".into());
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "plat3-admin").await?;
     let b = fixture::account(&owner, "plat3-other").await?;
     let case = specs(action, label, a.user, a.mailbox).ok_or("unknown jobs-storage action")?;
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        out = out.replace(
-            &format!("\"actor_id\":{}", a.user),
-            "\"actor_id\":\"<admin>\"",
-        );
-        scrub_times(&out)
-    };
     let sent_body = case.body.clone();
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
@@ -606,7 +469,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    let users: Vec<(i64, &str)> = vec![(a.user, "<admin>"), (b.user, "<other>")];
     let migration_target = if matches!(
         action,
         "storage-migration-start" | "storage-migration-cancel"
@@ -664,7 +526,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     let credential=auth.split_whitespace().flat_map(|s|s.split(',')).find_map(|s|s.strip_prefix("Credential=")).unwrap_or("");
                     let fields=credential.split('/').collect::<Vec<_>>();
                     if !auth.starts_with("OSS4-HMAC-SHA256 ")||fields.len()!=5||fields[0]!="test-access"||fields[3]!="oss"||fields[4]!="aliyun_v4_request" {
-                        peer_errors.lock().unwrap().push(format!("invalid OSS credential scope: {auth}"));
+                        peer_errors.lock().unwrap().push("invalid OSS scope".to_owned());
                     } else {
                         peer_wire.lock().unwrap().push(json!({"operation":"get","path":r.uri().path(),"credential_scope":format!("test-access/<date>/{}/oss/aliyun_v4_request",fields[2])}));
                     }
@@ -738,16 +600,16 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             let xml = if r.uri().query().is_some_and(|q| q.contains("location")) {
                 "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LocationConstraint>"
             } else {
-                "<ListAllMyBucketsResult><Owner><ID>storage-oracle</ID></Owner><Buckets><Bucket><Name>mail</Name><CreationDate>2026-10-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"
+                "<ListAllMyBucketsResult><Owner><ID>storage-fixture</ID></Owner><Buckets><Bucket><Name>mail</Name><CreationDate>2026-10-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"
             };
             Response::new(common::full(xml))
         }}).await;
         let master = if action == "storage-status" {
-            let recording = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-            let bind = if recording { "127.0.0.1:9333" } else { "127.0.0.1:0" };
+
+   let bind="127.0.0.1:0";
             let listener = tokio::net::TcpListener::bind(bind).await?;
             let addr = listener.local_addr()?;
-            let mode=match label {"multi"=>1,"cluster-error"=>2,"dir-error"=>3,"new-topology"=>4,"http-error-json"=>5,_=>0};
+            let mode=match label {"multi"=>1,"cluster-error"=>2,"dir-error"=>3,"new-topology"=>4,"http-error-json"=>5,"bad-node"=>6,"null-cluster"=>7,"modern"=>8,_=>0};
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((socket, _)) = listener.accept().await else { break };
@@ -756,9 +618,15 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                             if mode==2&&r.uri().path()=="/cluster/status"||mode==3&&r.uri().path()=="/dir/status" {
                                 return Ok::<_,std::convert::Infallible>(Response::new(common::full("not JSON")));
                             }
-                            let body = if r.uri().path() == "/cluster/status" {
+                            let body = if mode==7&&r.uri().path()=="/cluster/status" {
+                    "null"
+                }else if r.uri().path() == "/cluster/status" {
                                 r#"{"IsLeader":true,"Leader":"node:9333"}"#
-                            } else if mode==1 {
+                            } else if mode==8 {
+                    r#"{"Version":"3.99","Topology":{"DataCenters":[{"Id":"dc1","Racks":[{"Id":"rack1","DataNodes":[{"Url":"node:8080","Free":7,"Max":10,"Volumes":2}]}]}]}}"#
+                } else if mode==6 {
+                    r#"{"Version":"3.99","Topology":{"dc1":{"rack1":{"DataNodes":[{"Url":"node:8080","Free":7,"Max":10,"Volumes":[]},false]}}}}"#
+                } else if mode==1 {
                                 r#"{"Version":"3.99","Topology":{"dc-b":{"rack-z":{"DataNodes":[{"Url":"z:8080","Free":3,"Max":5,"Volumes":[1]}]},"rack-a":{"DataNodes":[{"Url":"a:8080","Free":7,"Max":9,"Volumes":[]}]}},"dc-a":{"rack-c":{"DataNodes":[{"Url":"c:8080","Free":2,"Max":4,"Volumes":[1,2]}]}}}}"#
                             } else if mode==4 {
                                 r#"{"Version":"3.99","Topology":{"dc":{"DataCenters":[{"Id":"new-dc"}]}}}"#
@@ -773,17 +641,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             });
             Some((addr, task))
         } else { None };
-        let mut extra_env=vec![];
-        if let Some(target)=&migration_target {
-            extra_env.push(("--volume",format!("{}:/gofree-plat3b-target",target.0.display())));
-            extra_env.push(("--workdir","/gofree-plat3b-target".into()));
-            extra_env.push(("STORAGE_ACCESS_KEY","test-access".into()));
-            extra_env.push(("STORAGE_SECRET_KEY","test-secret".into()));
-            extra_env.push(("STORAGE_ENDPOINT",format!("http://{s3}")));
-            if label=="backup-s3-env-region"{extra_env.push(("AWS_REGION","us-west-2".into()));}
-        }
-        let go = common::go_oracle::start_named_with_env(&db,s3,"gofree-plat3-http",&extra_env).await?;
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
@@ -812,11 +669,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             Ok::<_,String>(Arc::new(if let Some(config)=migration_config {runtime.with_migration_config(config)}else{runtime}))
         }.map_err(|e| e.to_string())?);
         *runtime_to_stop.lock().unwrap() = storage_runtime.clone();
-        let adapter = Probe {
-            inner: PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, storage: storage_runtime, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
-            cancel_only: action=="storage-migration-cancel",
-        };
+let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, storage: storage_runtime, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() };
         crate::common::assert_admin_routes(8, &["/admin/jobs", "/admin/storage"], 14);
         let gateway = Gateway::new(
             Config {
@@ -829,268 +682,243 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
-        if label=="cursor-error" {
-            if let Ok(ledger)=std::env::var("GOFREE_RESOURCE_LEDGER") {
-                use std::io::Write;
-                writeln!(std::fs::OpenOptions::new().append(true).open(ledger)?,"Planned own-DB cursor fixture: temporary public.blobs view, gofree_plat3b_blobs rename and gofree_plat3b_scan_key function; restored before fixture deletion")?;
+
+   let verdict=async{
+            for statement in &case.seed {
+                owner.batch_execute(statement).await?;
             }
-        }
-        for statement in &case.seed {
-            owner.batch_execute(statement).await?;
-        }
-        capture.store(matches!(label,"one-run"|"backup-s3-http-io"|"backup-s3-env-region"|"oss-scope"),std::sync::atomic::Ordering::SeqCst);
-        let mut concrete = case.pattern.to_owned();
-        for value in &case.fill {
-            let open = concrete.find('{').ok_or("no placeholder left")?;
-            let close = concrete[open..].find('}').ok_or("unclosed placeholder")? + open;
-            concrete.replace_range(open..=close, value);
-        }
-        if action=="storage-migration-cancel"&&matches!(label,"success"|"scoped"|"repeat"|"drain-timeout") {
-            // #539: starting a migration needs an organization-wide grant. The scoped case
-            // borrows one only for the fixture start; it is gone before the cancel is observed.
-            let fixture_role = format!("plat3-fixture-{}", a.user);
-            if label=="scoped" {
-                owner.execute("INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)", &[&fixture_role, &vec!["system.config"]]).await?;
-                owner.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2", &[&a.user, &fixture_role]).await?;
+            capture.store(
+                matches!(
+                    label,
+                    "one-run" | "backup-s3-http-io" | "backup-s3-env-region" | "oss-scope"
+                ),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            let mut concrete = case.pattern.to_owned();
+            for value in &case.fill {
+                let open = concrete.find('{').ok_or("no placeholder left")?;
+                let close = concrete[open..].find('}').ok_or("unclosed placeholder")? + open;
+                concrete.replace_range(open..=close, value);
             }
-            let started=common::send(address,Request::post("/api/admin/storage/migrate?target=posix")
-                .header("host","mail.test").header("origin","http://mail.test")
-                .header("authorization",format!("Bearer {}",admin_token(a.user)))
-                .body(common::full(""))?).await;
-            if label=="scoped" {
-                owner.execute("DELETE FROM admin_role_assignments WHERE role_group_id IN (SELECT id FROM admin_role_groups WHERE name=$1)", &[&fixture_role]).await?;
-                owner.execute("DELETE FROM admin_role_groups WHERE name=$1", &[&fixture_role]).await?;
-            }
-            if started.status()!=202 {return Err("cancel fixture could not start migration".into());}
-            let _=common::body_bytes(started).await;
-            if let Some(blocked)=&blocked_target {
-                tokio::time::timeout(std::time::Duration::from_secs(20),async {
-                    loop {
-                        let ready=if let Some(go)=&go {go.has_open_file(&blocked.container_path)?}else{blocked.reader_present()?};
-                        if ready {return Ok::<_,BoxError>(());}
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                }).await.map_err(|_|"migration did not open blocked target")??;
-            } else {
-            tokio::time::timeout(std::time::Duration::from_secs(15),async {
-                while !source_waiting.load(std::sync::atomic::Ordering::SeqCst) {tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
-            }).await.map_err(|_|"migration did not reach source I/O")?;
-            }
-        }
-        if label=="native-closed" {
-            if recording{return Err("native lifecycle regression is not a Go recording".into());}
-            let runtime={runtime_to_stop.lock().unwrap().clone()};
-            runtime.unwrap().shutdown().await;
-        }
-        if label=="orphan" {
-            let runtime={runtime_to_stop.lock().unwrap().clone()};
-            if let Some(runtime)=runtime{runtime.recover().await;}
-        }
-        let effects = async |c: &tokio_postgres::Client| -> Result<Value, BoxError> {
-            Ok(json!(super::rows(c, case.effects).await?))
-        };
-        if label == "repeat" {
-            let uri = format!("/api{concrete}{}", case.query);
-            let mut request = Request::builder()
-                .method(case.method)
-                .uri(uri)
-                .header("host", "mail.test")
-                .header("origin", "http://mail.test")
-                .header("content-type", "application/json")
-                .header("x-request-id", "gofree-plat3-oracle")
-                .header("authorization", format!("Bearer {}", admin_token(a.user)));
-            for (name, value) in &case.headers {
-                request = request.header(*name, value.as_str());
-            }
-            let first = common::send(address, request.body(common::full(sent_body.clone()))?).await;
-            let first_status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && !(200..300).contains(&first_status) {
-                return Err(format!("initial {action}: {first_status} {data:?}").into());
-            }
-        }
-        if action=="storage-migration-start" && label=="repeat" { wait_migrations(&owner).await?; }
-        if action == "storage-dr-start" && label == "repeat" {
-            wait_scans(&owner).await?;
-        }
-        let before = effects(&owner).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut listeners = vec![];
-        for channel in &case.channels {
-            listeners.push((*channel, db.listen(channel).await?));
-        }
-        let uri = format!("/api{concrete}{}", case.query);
-        let build = || -> Result<Request<Body>, BoxError> {
-            let mut request = Request::builder()
-                .method(case.method)
-                .uri(uri.clone())
-                .header("host", "mail.test")
-                .header("origin", "http://mail.test")
-                .header("content-type", "application/json")
-                .header("x-request-id", "gofree-plat3-oracle")
-                .header("authorization", format!("Bearer {}", admin_token(a.user)));
-            for (name, value) in &case.headers {
-                request = request.header(*name, value.as_str());
-            }
-            Ok(request.body(common::full(sent_body.clone()))?)
-        };
-        let response = common::send(address, build()?).await;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let cancel_phase=if let Some(blocked)=&blocked_target {
-            let rows=super::rows(&owner,case.effects).await?;
-            let in_flight=if let Some(go)=&go {go.has_open_file(&blocked.container_path)?}else{blocked.reader_present()?};
-            blocked.release()?;
-            wait_migrations(&owner).await?;
-            Some(json!({"rows":rows,"in_flight":in_flight}))
-        }else{None};
-        // The scoped cancel is refused, so the migration keeps running and copies the blob as soon
-        // as the held source is released. The recorded state is the one before that release;
-        // reading the directory after it races the copy.
-        let held_target = if action=="storage-migration-cancel" && label=="scoped" { migration_target.as_ref().map(|t| t.snapshot()).transpose()? } else { None };
-        if action=="storage-migration-cancel" {source_release.notify_waiters();}
-        if action=="storage-migration-start" && status==202 { wait_migrations(&owner).await?; }
-        if action == "storage-dr-start" && status == 202 { wait_scans(&owner).await?; }
-        let after = effects(&owner).await?;
-        let mut audit: Vec<Value> = owner
-            .query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last])
-            .await?
-            .iter()
-            .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
-            .collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) {
-                return Err("invalid audit id".into());
-            }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) {
-                    row[key] = json!("<checksum>");
+            if action == "storage-migration-cancel"
+                && matches!(label, "success" | "scoped" | "repeat" | "drain-timeout")
+            {
+                // #539: starting a migration needs an organization-wide grant. The scoped case
+                // borrows one only for the fixture start; it is gone before the cancel is observed.
+                let fixture_role = format!("plat3-fixture-{}", a.user);
+                if label == "scoped" {
+                    owner.execute("INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)", &[&fixture_role, &vec!["system.config"]]).await?;
+                    owner.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2", &[&a.user, &fixture_role]).await?;
+                }
+                let started = common::send(
+                    address,
+                    Request::post("/api/admin/storage/migrate?target=posix")
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header("authorization", format!("Bearer {}", admin_token(a.user)))
+                        .body(common::full(""))?,
+                )
+                .await;
+                if label == "scoped" {
+                    owner.execute("DELETE FROM admin_role_assignments WHERE role_group_id IN (SELECT id FROM admin_role_groups WHERE name=$1)", &[&fixture_role]).await?;
+                    owner
+                        .execute(
+                            "DELETE FROM admin_role_groups WHERE name=$1",
+                            &[&fixture_role],
+                        )
+                        .await?;
+                }
+                if started.status() != 202 {
+                    return Err("cancel fixture could not start migration".into());
+                }
+                let _ = common::body_bytes(started).await;
+                if let Some(blocked) = &blocked_target {
+                    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                        loop {
+                            let ready = blocked.reader_present()?;
+                            if ready {
+                                return Ok::<_, BoxError>(());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| "migration did not open blocked target")??;
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                        while !source_waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| "migration did not reach source I/O")?;
                 }
             }
-            *row = masked(row.clone(), &users, &names)?;
-        }
-        let mut notify = vec![];
-        for (channel, listener) in &mut listeners {
-            for event in listener.drain(&owner).await? {
-                let payload = serde_json::from_str::<Value>(&event).unwrap_or(json!(event));
-                notify.push(json!({"channel":channel,"payload":masked(payload, &users, &names)?}));
+            if label == "native-closed" {
+                let runtime = { runtime_to_stop.lock().unwrap().clone() };
+                runtime.unwrap().shutdown().await;
             }
-        }
-        if recording && case.status != 0 && status != case.status {
-            return Err(format!("Go {action}/{label}: expected {}, got {status}: {raw}", case.status).into());
-        }
-        let mut text = names(&raw);
-        for (from, to) in &case.replace {
-            text = text.replace(from.as_str(), to);
-        }
-        text = pin_load_values(&text);
-        if let Some(date) = headers.get_mut("date") {
-            *date = json!(["<timestamp>"]);
-        }
-        if let Some(length) = headers.get_mut("content-length") {
-            *length = json!([text.len().to_string()]);
-        }
-        let (before, after) = (masked(before, &users, &names)?, masked(after, &users, &names)?);
-        let effects = json!([{"table":case.table,"before":before,"after":after}]);
-        let mut req = json!({"method":case.method,"path":case.pattern,"external_path":format!("/api{concrete}")});
-        if !case.body.is_empty() {
-            req["body"] = json!(names(&case.body));
-        }
-        if !case.query.is_empty() {
-            req["query"] = json!(case.query);
-        }
-        if !wire_errors.lock().unwrap().is_empty(){return Err(format!("invalid S3 authentication: {:?}",wire_errors.lock().unwrap()).into());}
-        let mut observation = json!({"request":req,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if let Some(target)=&migration_target {
-            // The cancelled copy drops its staged write (which removes the `.tmp-*` file) just
-            // after the status flips, so let that finish before the directory is read; a file
-            // that is never removed still fails the comparison.
-            for _ in 0..200 {
-                if held_target.is_some() || !target.has_staged_temp() {break;}
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if label == "orphan" {
+                let runtime = { runtime_to_stop.lock().unwrap().clone() };
+                if let Some(runtime) = runtime {
+                    runtime.recover().await;
+                }
             }
-            observation["target_objects"]=match held_target { Some(held) => held, None => target.snapshot()? };
-        }
-        if let Some(phase)=cancel_phase {observation["cancel_phase"]=phase;}
-        if matches!(label,"one-run"|"backup-s3-http-io"|"backup-s3-env-region"|"oss-scope") {observation["outbound"]=json!(*wire.lock().unwrap());}
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+            let effects = async |c: &tokio_postgres::Client| -> Result<Value, BoxError> {
+                Ok(json!(super::rows(c, case.effects).await?))
+            };
+            let uri = format!("/api{concrete}{}", case.query);
+            let build = || -> Result<Request<Body>, BoxError> {
+                let request = Request::builder()
+                    .method(case.method)
+                    .uri(uri.clone())
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {}", admin_token(a.user)));
+                Ok(request.body(common::full(sent_body.clone()))?)
+            };
+
+            for turn in 0..=usize::from(label == "repeat") {
+                let prior = commands(&owner).await?;
+                let before = effects(&owner).await?;
+                let started = admin::Window::open(&db, &owner).await?;
+                let response = common::send(address, build()?).await;
+                let reply = admin::Reply::read(response).await?;
+                let status = reply.status;
+                let cancel_phase = if let Some(blocked) = &blocked_target {
+                    let rows = super::rows(&owner, case.effects).await?;
+                    let in_flight = blocked.reader_present()?;
+                    blocked.release()?;
+                    wait_migrations(&owner).await?;
+                    Some(json!({"rows":rows,"in_flight":in_flight}))
+                } else {
+                    None
+                };
+                // Keep the copy paused while observing a rejected cancel. Resume and verify it afterwards.
+                let held_target = if action == "storage-migration-cancel" && label == "scoped" {
+                    migration_target
+                        .as_ref()
+                        .map(|t| t.snapshot())
+                        .transpose()?
+                } else {
+                    None
+                };
+                if action == "storage-migration-cancel" && label != "scoped" {
+                    source_release.notify_waiters();
+                }
+                if action == "storage-migration-start" && status == 202 {
+                    wait_migrations(&owner).await?;
+                }
+                if action == "storage-dr-start" && status == 202 {
+                    wait_scans(&owner).await?;
+                }
+                let after = effects(&owner).await?;
+
+                let observed = started.collect().await?;
+                if !wire_errors.lock().unwrap().is_empty() {
+                    return Err("invalid signed object exchange".into());
+                }
+                let objects = if let Some(target) = &migration_target {
+                    for _ in 0..200 {
+                        if held_target.is_some() || !target.has_staged_temp() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+
+                    Some(match held_target {
+                        Some(v) => v,
+                        None => target.snapshot()?,
+                    })
+                } else {
+                    None
+                };
+                let calls = std::mem::take(&mut *wire.lock().expect("object requests"));
+                let mut expected = Effects::default();
+                let mut state = before;
+                let test = JobCheck {
+                    action,
+                    label,
+                    path: &concrete,
+                    case: &case,
+                    actor: a.user,
+                    window: &observed,
+                    reply: &reply,
+                    repeat: turn > 0,
+                    objects,
+                    cancel_phase,
+                    calls,
+                };
+                if label == "denied" || label == "scoped" && action.starts_with("storage-") {
+                    reply.problem(&check::problem(403, "", "Forbidden"))?;
+                    let permission = match action {
+                        "jobs-list" | "jobs-summary" => {
+                            "domains.read|queue.read|reports.read|mail.pipeline|mail.security"
+                        }
+                        _ if action.starts_with("storage-") && case.method == "GET" => {
+                            "domains.read|queue.read|reports.read|mail.pipeline|mail.security"
+                        }
+                        _ => case.perm,
+                    };
+                    let suffix = if label == "scoped" {
+                        " (organization-wide grant required)"
+                    } else {
+                        ""
+                    };
+                    expected.denied(&concrete, &format!("{permission}{suffix}"));
+                } else if case.query.contains("%zz") || label == "invalid-utf8-target" {
+                    reply.problem(&check::problem(400, "", "invalid URL encoding"))?;
+                } else if action.starts_with("jobs-") {
+                    test.queue(&mut state, &mut expected).await?;
+                } else if matches!(
+                    action,
+                    "storage-dr-get" | "storage-dr-list" | "storage-migrate-get" | "storage-migrate-list"
+                ) {
+                    test.history().await?;
+                } else {
+                    test.storage(&mut state, &mut expected).await?;
+                }
+                check::same(case.table, &state, &after)?;
+                observed.verify(&expected.audit, &expected.alerts)?;
+                let now = commands(&owner).await?;
+                let mut added: Vec<_> = now
+                    .iter()
+                    .filter(|(id, _)| !prior.contains_key(*id))
+                    .map(|(_, cmd)| cmd.as_str())
+                    .collect();
+                added.sort();
+                expected.commands.sort();
+                if expected.commands != added || prior.iter().any(|(id, cmd)| now.get(id) != Some(cmd)) {
+                    return Err(format!("wanted receipts {:?}, got {added:?}", expected.commands).into());
+                }
+                test.io()?;
+                if action == "storage-migration-cancel" && label == "scoped" {
+                    source_release.notify_waiters();
+                    wait_migrations(&owner).await?;
+                    let continued = effects(&owner).await?;
+                    if continued[0]["status"] != "cutover" || continued[0]["migrated"] != 1 {
+                        return Err("restricted cancel interrupted the original job".into());
+                    }
+                }
+            }
+            let metrics = common::send(
+                address,
+                Request::get("/_gateway/metrics").body(common::full(""))?,
+            )
+            .await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             if !setjoin_conformance::active_metrics(&metrics) {
                 return Err(format!("invalid host metrics {metrics}").into());
             }
-        }
-        server.abort();
-        if label=="native-closed" {
-            if status!=503||before!=after||serde_json::from_str::<Value>(&raw)?["detail"]!="migration admission is closed — service shutdown in progress" {
-                return Err(format!("closed admission accepted work: {observation}").into());
-            }
-            eprintln!("NATIVE-CHECK: storage migration closed admission");
-            return Ok(());
-        }
-        if let Some((_, task)) = master { task.abort(); }
-        let stem = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/platform/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{stem}.json"));
-        let row_file = dir.join(format!("{stem}-row-effects.json"));
-        let route_name = format!("{} {}", case.method, case.pattern);
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            let document=json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation});
-            if action=="storage-status"&&label=="multi"&&std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-                let mut expected:Value=serde_json::from_slice(&std::fs::read(&file)?)?;
-                let mut actual=document;
-                order_review(&mut expected["observation"])?;
-                order_review(&mut actual["observation"])?;
-                golden::compare(&expected,&actual)?;
-            } else {record(&file,&document)?;}
-            if case.method == "POST" {
-                record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-            }
-        } else {
-            // A baseline pinned in platform/divergences.json is an owner-approved security fix:
-            // it replays against the reviewed expectation under platform/security/.
-            let mut expected: Value = if common::is_pinned(&file) {
-                common::golden_doc(&file, "observation", &observation)
-            } else {
-                serde_json::from_slice(&std::fs::read(&file)?)?
-            };
-            if let Some(body) = expected["observation"]["response"]["body"].as_str() {
-                expected["observation"]["response"]["body"] = json!(pin_load_values(body));
-            }
-            if action=="storage-status"&&label=="multi" {
-                order_review(&mut expected["observation"])?;
-                order_review(&mut observation)?;
-            }
-            super::normalize_storage_v289_effects(action, &mut expected["observation"]["effects"]);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") {
-                    return Err(format!("mutant failed outside response status: {error}").into());
-                }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            compared?;
-            if case.method == "POST" {
-                let mut expected: Value = if common::is_pinned(&row_file) {
-                    common::golden_doc(&row_file, "effects", &observation["effects"])
-                } else {
-                    serde_json::from_slice(&std::fs::read(row_file)?)?
-                };
-                super::normalize_storage_v289_effects(action, &mut expected["effects"]);
-                golden::compare(&expected["effects"], &observation["effects"])?;
-            }
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
-        Ok::<_, BoxError>(())
+
+            Ok::<_, BoxError>(())
+        }.await;
+  server.abort();
+  let _=server.await;
+  if let Some((_,task))=master{task.abort();let _=task.await;}
+  verdict
     }
     .await;
     source_release.notify_waiters();
@@ -1145,11 +973,9 @@ struct MigrationTarget(std::path::PathBuf);
 impl MigrationTarget {
     fn new(user: i64) -> Result<Self, BoxError> {
         use std::os::unix::fs::DirBuilderExt;
-        let path = std::env::temp_dir().join(format!(
-            "gofree-plat3b-target-{}-{user}",
-            std::process::id()
-        ));
-        if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
+        let path =
+            std::env::temp_dir().join(format!("setjoin-jobs-target-{}-{user}", std::process::id()));
+        if let Ok(ledger) = std::env::var("SETJOIN_TEST_RESOURCE_LEDGER") {
             use std::io::Write;
             writeln!(
                 std::fs::OpenOptions::new().append(true).open(ledger)?,
@@ -1226,18 +1052,15 @@ async fn wait_migrations(owner: &tokio_postgres::Client) -> Result<(), BoxError>
 
 struct BlockedTarget {
     path: std::path::PathBuf,
-    container_path: String,
     anchor: std::sync::Mutex<Option<std::fs::File>>,
 }
 impl BlockedTarget {
     fn new(target: &MigrationTarget) -> Result<Self, BoxError> {
-        use std::os::unix::process::CommandExt;
         let key = setjoin_backup::digest(b"blob");
         let root = target.0.join("mailblobs").join(&key[..2]);
         std::fs::create_dir_all(&root)?;
         let path = root.join(&key);
         let status = std::process::Command::new("mkfifo")
-            .arg0("gofree-plat3b-mkfifo")
             .args(["-m", "600"])
             .arg(&path)
             .status()?;
@@ -1250,7 +1073,6 @@ impl BlockedTarget {
             .open(&path)?;
         Ok(Self {
             path,
-            container_path: format!("/gofree-plat3b-target/mailblobs/{}/{key}", &key[..2]),
             anchor: std::sync::Mutex::new(Some(anchor)),
         })
     }
@@ -1275,38 +1097,460 @@ impl Drop for BlockedTarget {
     }
 }
 
-fn order_review(observation: &mut Value) -> Result<(), BoxError> {
-    let review: Value = serde_json::from_str(include_str!(
-        "../../../../tests/conformance/platform/storage-order-review.json"
-    ))?;
-    if review["reviewed"] != true
-        || review["route"] != "GET /admin/storage/status"
-        || review["case"] != "multi"
-    {
-        return Err("storage topology order comparison has no reviewed authority".into());
+struct JobCheck<'a> {
+    action: &'a str,
+    label: &'a str,
+    path: &'a str,
+    case: &'a Case,
+    actor: i64,
+    window: &'a admin::Window<'a>,
+    reply: &'a admin::Reply,
+    repeat: bool,
+    objects: Option<Value>,
+    cancel_phase: Option<Value>,
+    calls: Vec<Value>,
+}
+impl JobCheck<'_> {
+    fn error(&self, status: u16, detail: &str) -> Result<(), BoxError> {
+        self.reply
+            .problem(&check::problem(status, self.path, detail))
     }
-    let raw = observation["response"]["body"]
-        .as_str()
-        .ok_or("missing status body")?;
-    let mut body: Value = serde_json::from_str(raw)?;
-    if format!("{}\n", setjoin_platform::config::go_any(&body)) != raw {
-        return Err("status JSON encoding changed beyond array ordering".into());
-    }
-    let topology = body["topology"]
-        .as_array_mut()
-        .ok_or("missing topology entries")?;
-    for center in topology.iter_mut() {
-        center["racks"]
+
+    async fn queue(&self, state: &mut Value, e: &mut Effects) -> Result<(), BoxError> {
+        let action = self.action;
+        let label = self.label;
+        match label {
+            "unknown" => return self.error(400, "unknown queue"),
+            "bad-id" => return self.error(400, "invalid job id"),
+            "bad-limit" | "huge-limit" | "bad-status" | "repeated-limit" => {
+                return self.error(400, "invalid jobs filter")
+            }
+            "failed-audit" | "failed-detail" => return self.error(500, "database error"),
+            _ => {}
+        }
+        if matches!(action, "jobs-summary" | "jobs-list") {
+            let queue = self.case.fill[0].as_str();
+            let rows = state[0][queue].as_array().ok_or("queue snapshot")?;
+            let mut jobs = vec![];
+            let mut counts = json!({"active":0,"dead":0,"done":0,"failed":0,"total":rows.len()});
+            for row in rows {
+                let status = row["status"].as_str().ok_or("queue status")?;
+                let kind = match status {
+                    "dead" => "dead",
+                    "failed" | "bounced" | "error" => "failed",
+                    "delivered" | "done" => "done",
+                    "pending" | "deferred" | "queued" | "processing" | "running" | "enqueued"
+                    | "sending" => "active",
+                    _ => return Err("unclassified job".into()),
+                };
+                counts[kind] = json!(counts[kind].as_u64().ok_or("queue count")? + 1);
+                let id = row["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| row["id"].to_string());
+                let (title, attempt, queued, error) = match queue {
+                    "bulk_role" => (
+                        format!(
+                            "{} role #{} ×{}",
+                            row["op"].as_str().ok_or("job operation")?,
+                            row["role_id"],
+                            row["total"]
+                        ),
+                        json!(0),
+                        &row["created_at"],
+                        &row["error"],
+                    ),
+                    "scheduled" => (
+                        row["action_kind"].as_str().ok_or("action")?.to_owned(),
+                        row["attempts"].clone(),
+                        &row["created_at"],
+                        &row["last_error"],
+                    ),
+                    _ => (
+                        row["message_id"].as_str().ok_or("message")?.to_owned(),
+                        row["attempt_count"].clone(),
+                        &row["queued_at"],
+                        &row["last_error"],
+                    ),
+                };
+                jobs.push(json!({"queue":queue,"id":id,"status":status,"normalized":kind,"label":title,"attemptCount":attempt,
+               "queuedAt":queued,"nextAttemptAt":row["next_attempt_at"],"lastError":error}));
+            }
+            if action == "jobs-summary" {
+                return self.reply.expect(200, &counts);
+            }
+            jobs.retain(|job| match label {
+                "attention" => job["normalized"] == "dead" || job["normalized"] == "failed",
+                "active" | "done" => job["normalized"] == label,
+                _ => true,
+            });
+            if label == "attention" {
+                jobs.sort_by_key(|v| (v["normalized"] != "dead", v["queuedAt"].to_string()));
+            } else {
+                jobs.sort_by_key(|v| std::cmp::Reverse(v["queuedAt"].to_string()));
+            }
+            if label == "page" {
+                jobs = jobs.into_iter().skip(1).take(2).collect();
+            }
+            return self.reply.expect(200, &Value::Array(jobs));
+        }
+        let id = self.case.fill[0].parse::<i64>()?;
+        if action == "jobs-bulk-detail" {
+            if label == "missing" {
+                return self.error(404, "job not found");
+            }
+            let row: String = self
+                .window
+                .db
+                .query_one(
+                    "SELECT to_jsonb(j)::text FROM bulk_role_jobs j WHERE id=$1",
+                    &[&id],
+                )
+                .await?
+                .get(0);
+            let job: Value = serde_json::from_str(&row)?;
+            if job["actor_id"] != self.actor {
+                return Err("job actor mismatch".into());
+            }
+            return self.reply.expect(200, &job);
+        }
+        let row = state
             .as_array_mut()
-            .ok_or("missing racks")?
-            .sort_by_key(Value::to_string);
+            .ok_or("rows")?
+            .iter_mut()
+            .find(|v| v["id"] == id);
+        if action == "jobs-journal-retry" {
+            e.commands.push("jobs.journal_retry");
+            if self.repeat || matches!(label, "not-dead" | "missing") {
+                return self.error(404, "row not found or not dead-lettered");
+            }
+            let row = row.ok_or("journal job")?;
+            if row["status"] != "dead" {
+                return Err("expected dead letter".into());
+            }
+            row["status"] = json!("deferred");
+            row["rescheduled"] = json!(true);
+        } else {
+            if self.repeat || matches!(label, "not-error" | "queued" | "missing") {
+                return self.error(409, "job not found or not in error state");
+            }
+            // The reducer rolls no-op retries back without a receipt.
+            e.commands.push("jobs.bulk_role_retry");
+            let row = row.ok_or("bulk job")?;
+            if row["status"] != "error" {
+                return Err("expected failed job".into());
+            }
+            row["status"] = json!("queued");
+            row["error"] = Value::Null;
+            let mut audit = admin::audit(self.actor, "bulk_role_job_retry", "bulk_role_job", id);
+            audit["ip"] = json!("127.0.0.1");
+            audit["notes"] = json!("");
+            e.audit.push(audit);
+        }
+        self.reply.empty(204)
     }
-    topology.sort_by_key(Value::to_string);
-    body["volumes"]
-        .as_array_mut()
-        .ok_or("missing volumes")?
-        .sort_by_key(Value::to_string);
-    observation["response"]["body"] =
-        json!(format!("{}\n", setjoin_platform::config::go_any(&body)));
-    Ok(())
+
+    async fn history(&self) -> Result<(), BoxError> {
+        let list = self.action.ends_with("-list");
+        let scans = self.action.starts_with("storage-dr-");
+        let kind = if scans { "scan" } else { "migration" };
+        if self.label == "bad-id" {
+            return self.error(400, &format!("invalid {kind} id"));
+        }
+        if matches!(
+            self.label,
+            "failed-scan-row" | "failed-migration-read" | "object-details" | "odd-details"
+        ) {
+            return self.error(500, "database error");
+        }
+        if self.label == "missing" {
+            return self.error(404, &format!("{kind} not found"));
+        }
+        let query = if scans {
+            "SELECT to_jsonb(t)::text FROM storage_dr_scans t ORDER BY id DESC"
+        } else {
+            "SELECT to_jsonb(t)::text FROM storage_migrations t ORDER BY id DESC"
+        };
+        let selected = if list {
+            None
+        } else {
+            Some(self.case.fill[0].parse::<i64>()?)
+        };
+        let date = |field: &Value| {
+            field.as_str().map_or(Value::Null, |s| {
+                json!(format!("{}Z", s.trim_end_matches("+00:00")))
+            })
+        };
+        let mut items = vec![];
+        for r in self.window.db.query(query, &[]).await? {
+            let row: Value = serde_json::from_str(r.get::<_, &str>(0))?;
+            if selected.is_some_and(|id| row["id"] != id) {
+                continue;
+            }
+            let mut item = json!({"id":row["id"],"status":row["status"]});
+            if scans {
+                item["startedAt"] = date(&row["started_at"]);
+                if !list || !row["completed_at"].is_null() {
+                    item["completedAt"] = date(&row["completed_at"]);
+                }
+                for (source, target) in [
+                    ("total_scanned", "totalScanned"),
+                    ("orphaned_count", "orphanedCount"),
+                    ("missing_count", "missingCount"),
+                    ("refcount_drift_count", "refcountDriftCount"),
+                    ("reimported_count", "reimportedCount"),
+                ] {
+                    item[target] = row[source].clone();
+                }
+                if !list {
+                    item["details"] = row["details"].clone();
+                }
+            } else {
+                let total = row["total_blobs"].as_i64().unwrap_or_default();
+                let migrated = row["migrated"].as_i64().unwrap_or_default();
+                item["started"] = date(&row["started_at"]);
+                item["total"] = json!(total);
+                item["migrated"] = json!(migrated);
+                if total > 0 {
+                    item["progress_pct"] = json!(migrated as f64 * 100.0 / total as f64);
+                }
+                if !row["completed_at"].is_null() {
+                    item["completed"] = date(&row["completed_at"]);
+                }
+                if list {
+                    item["source"] = row["source_driver"].clone();
+                    item["target"] = row["target_driver"].clone();
+                } else if !row["last_key"].is_null() {
+                    item["last_key"] = row["last_key"].clone();
+                }
+            }
+            items.push(item);
+        }
+        let wanted = if list {
+            Value::Array(items)
+        } else {
+            items.pop().ok_or("test row missing")?
+        };
+        self.reply.expect(200, &wanted)
+    }
+
+    async fn storage(&self, state: &mut Value, e: &mut Effects) -> Result<(), BoxError> {
+        let label = self.label;
+        match self.action {
+            "storage-status" => self.status(),
+            "storage-dr-start" => {
+                if label == "insert-error" {
+                    return self.error(500, "database error");
+                }
+                let id = 9600 + i64::from(self.repeat);
+                self.reply.expect(202, &json!({"id":id}))?;
+                e.commands.push("storage.scan_start");
+                // The preview keeps b live. A fresh unreferenced c has a 48-hour GC grace period.
+                let aged = label == "aged";
+                let mut report = if matches!(label, "list-error" | "cursor-error" | "bad-key") {
+                    json!({"id":id,"completed":true,"status":"failed","details":[],
+                     "total":0,"orphaned":0,"missing":0,"drift":0,"reimported":0})
+                } else {
+                    json!({"id":id,"completed":true,"status":"completed",
+                    "total":2,"orphaned":1,"missing":1,"drift":usize::from(aged),"reimported":0,
+                    "details":[
+                        {"issue":"orphaned","sha256":"a".repeat(64),"size":4},
+                        {"issue":"missing","sha256":"c".repeat(64)}
+                    ]})
+                };
+                if aged {
+                    report["details"].as_array_mut().ok_or("missing scan issues")?.push(json!({"issue":"refcount_drift","refCountActual":1,"refCountExpected":0,"sha256":"c".repeat(64)}));
+                }
+                state
+                    .as_array_mut()
+                    .ok_or("invalid scan baseline")?
+                    .push(report);
+                Ok(())
+            }
+            "storage-reconcile" => {
+                match label {
+                    "bad-id" => return self.error(400, "invalid scan id"),
+                    "missing" => return self.error(404, "scan not found"),
+                    "running" => {
+                        let mut problem = check::problem(
+                            409,
+                            self.path,
+                            "scan must be completed before reconcile",
+                        );
+                        problem["type"] = json!("https://setjoin.com/errors/conflict");
+                        return self.reply.problem(&problem);
+                    }
+                    "bad-details" => return self.error(500, "invalid scan details"),
+                    _ => {}
+                }
+                let imports = usize::from(label != "null-details" && !self.repeat);
+                if label != "null-details" {
+                    e.commands.push("storage.reactivate_blob_v2");
+                    if imports > 0 {
+                        e.commands.push("storage.reimport_blob");
+                        let sha = "a".repeat(64);
+                        state[0]["blobs"] = json!([{"ref":format!("mailblobs/{sha}"),"sha":sha,"size":4,"type":"text/plain"}]);
+                    }
+                }
+                e.commands.push("storage.reconcile_count");
+                state[0]["scans"][0]["reimported"] = json!(imports);
+                self.reply.expect(200, &json!({"reimported":imports}))
+            }
+            "storage-migration-start" => {
+                let target = match label {
+                    "no-target" | "same-target" => {
+                        return self
+                            .error(400, "target provider required and must differ from current")
+                    }
+                    "unknown-target" => return self.error(400, "unknown storage provider"),
+                    "repeated-target" => return self.error(400, "invalid migration target"),
+                    "native-closed" => {
+                        return self.error(
+                            503,
+                            "migration admission is closed — service shutdown in progress",
+                        )
+                    }
+                    "backup-s3" | "backup-s3-http-io" | "backup-s3-env-region" => "s3",
+                    "oss" | "oss-scope" => "oss",
+                    _ => "posix",
+                };
+                let id = 9700 + i64::from(self.repeat);
+                self.reply
+                    .expect(202, &json!({"id":id,"status":"started"}))?;
+                e.commands.push("storage.migration_start");
+                // The legacy location and a hash mismatch both fail after admission.
+                let failed = matches!(label, "success" | "corrupt-source");
+                state
+                    .as_array_mut()
+                    .ok_or("invalid migration baseline")?
+                    .push(json!({
+                        "id":id,"source":"s3","target":target,"total":1,"last":null,"error":null,
+                        "started":true,"completed":failed,"migrated":usize::from(!failed),
+                        "status":if failed{"failed"}else{"cutover"}
+                    }));
+                Ok(())
+            }
+            "storage-migration-cancel" => {
+                match label {
+            "bad-id"=>return self.error(400,"invalid migration id"),
+            "missing"=>return self.error(404,"migration not found"),
+            "failed-migration-read"=>return self.error(500,"database error"),
+            "terminal"|"cutover"=>return self.cancel_conflict(if label=="terminal"{"completed"}else{"cutover"}),
+            "repeat" if self.repeat=>return self.cancel_conflict("cancelled"),
+            "orphan"=>return self.error(409,"migration: no live run for this migration in this process: migration 9700 (row status \"backfill\")"),
+            "drain-timeout"=>{
+                self.error(503,"migration: cancel drain deadline expired — worker still running")?;
+                check::same("blocked migration",&json!({"in_flight":true,"rows":state}),self.cancel_phase.as_ref().ok_or("missing cancellation phase")?)?;
+            },
+            _=>self.reply.expect(200,&json!({"status":"cancelled"}))?
+         }
+                if state[0]["status"] != "backfill"
+                    || state[0]["completed"] != false
+                    || state[0]["migrated"] != 0
+                {
+                    return Err(
+                        "cancel must interrupt the live copy before progress is committed".into(),
+                    );
+                }
+                state[0]["status"] = json!("cancelled");
+                state[0]["completed"] = json!(true);
+                Ok(())
+            }
+            _ => Err("unregistered storage action".into()),
+        }
+    }
+    fn cancel_conflict(&self, status: &str) -> Result<(), BoxError> {
+        self.error(
+            409,
+            &format!("migration: not in a cancellable state: migration 9700 is {status:?}"),
+        )
+    }
+    fn status(&self) -> Result<(), BoxError> {
+        if matches!(
+            self.label,
+            "http-error-json"
+                | "dir-error"
+                | "cluster-error"
+                | "bucket-denied"
+                | "bad-node"
+                | "null-cluster"
+        ) {
+            return self.error(
+                503,
+                "Could not reach object storage. The storage service may be restarting.",
+            );
+        }
+        let mut dcs = vec![];
+        let mut volumes = vec![];
+        // Build expectations from the configured services, independent of the two
+        // supported SeaweedFS document shapes. Map order is immaterial (#459).
+        let nodes: &[(&str, &str, &str, u64, u64, u64)] = match self.label {
+            "multi" => &[
+                ("dc-a", "rack-c", "c", 2, 2, 4),
+                ("dc-b", "rack-a", "a", 0, 7, 9),
+                ("dc-b", "rack-z", "z", 1, 3, 5),
+            ],
+            "new-topology" => {
+                dcs.push(json!({"name":"new-dc","racks":[]}));
+                &[]
+            }
+            _ => &[("dc1", "rack1", "node", 2, 7, 10)],
+        };
+        let mut centers = std::collections::BTreeMap::new();
+        for &(dc, rack, node, n, free, max) in nodes {
+            centers
+                .entry(dc)
+                .or_insert_with(Vec::new)
+                .push(json!({"name":rack,"nodes":1}));
+            volumes.push(json!({"url":format!("{node}:8080"),"volumes":n,"free":free,"max":max}));
+        }
+        for (name, racks) in centers {
+            dcs.push(json!({"name":name,"racks":racks}));
+        }
+        let want = json!({"mode":"distributed","version":"3.99","isLeader":true,"leader":"node:9333","buckets":{"count":1},
+      "topology":dcs,"volumes":(!volumes.is_empty()).then_some(volumes)});
+        self.reply.expect(200, &want)
+    }
+
+    fn io(&self) -> Result<(), BoxError> {
+        let sha = setjoin_backup::digest(b"blob");
+        let file = json!({"bytes":"blob","key":sha,"mode":0o600});
+        let path = format!("/mailblobs/{sha}");
+        let target = match (self.action, self.label) {
+            ("storage-migration-start", "transfer" | "repeat" | "repair" | "skip" | "one-run") => {
+                Some(json!([file]))
+            }
+            ("storage-migration-cancel", "drain-timeout") => {
+                Some(json!([{"key":sha,"kind":"fifo","mode":0o600}]))
+            }
+            ("storage-migration-start" | "storage-migration-cancel", _) => Some(json!([])),
+            _ => None,
+        };
+        check::same("destination files", &json!(target), &json!(self.objects))?;
+        if self.cancel_phase.is_some() && self.label != "drain-timeout" {
+            return Err("unexpected blocked migration".into());
+        }
+        let signed = |op: &str| {
+            let mut call = json!({"operation":op,"path":path,"signature_valid":true});
+            if self.label == "backup-s3-env-region" {
+                call["credential_scope"] = json!("test-access/<date>/us-east-1/s3/aws4_request");
+            }
+            call
+        };
+        let expected = match (self.action, self.label) {
+            ("storage-dr-start", "one-run") => {
+                json!([{"operation":"list","path":"/mailblobs","signature_valid":true}])
+            }
+            ("storage-migration-start", "one-run") => json!([signed("get")]),
+            ("storage-migration-start", "backup-s3-http-io" | "backup-s3-env-region") => {
+                json!([signed("get"), signed("get"), signed("put"), signed("get")])
+            }
+            ("storage-migration-start", "oss-scope") => {
+                json!([{"operation":"get","path":path,"credential_scope":"test-access/<date>//oss/aliyun_v4_request"}])
+            }
+            _ => json!([]),
+        };
+        check::same("object operations", &expected, &json!(self.calls))?;
+        Ok(())
+    }
 }

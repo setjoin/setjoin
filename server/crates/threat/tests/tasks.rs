@@ -3,7 +3,7 @@ use setjoin_threat::RuntimeTasks;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn cleanup_tick_replays_frozen_go_survivors() {
+async fn cleanup_honors_rotation_grace_and_refresh_lifetime() {
     let _serial = SERIAL.lock().await;
     let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN (REQUIRE_DB lane)");
     let (db, driver) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
@@ -16,83 +16,130 @@ async fn cleanup_tick_replays_frozen_go_survivors() {
     db.batch_execute(include_str!("../oracle/seed.sql"))
         .await
         .unwrap();
-    RuntimeTasks::new(&dsn)
-        .unwrap()
-        .cleanup_tick()
-        .await
-        .unwrap();
-    let actual:Vec<String>=db.query("SELECT 'oauth:'||encode(token_hash,'hex') AS k FROM oauth_tokens WHERE user_id=9420011 UNION ALL SELECT id FROM oidc_tokens WHERE user_id=9420011 ORDER BY k",&[]).await.unwrap().iter().map(|r|r.get(0)).collect();
-    let expected: Vec<String> = serde_json::from_str(
-        &std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/oracle/cleanup-go.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    db.batch_execute(include_str!("../oracle/cleanup.sql"))
-        .await
-        .unwrap();
-    assert_eq!(actual, expected);
-    drop(db);
-    driver.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn feed_tick_replays_fake_endpoint_and_keeps_last_snapshot_on_empty() {
-    setjoin_tls::install_default_provider();
-    let _serial = SERIAL.lock().await;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
-    let (db, driver) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    let driver = tokio::spawn(driver);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/drop/drop.txt", listener.local_addr().unwrap());
-    let peer = tokio::spawn(async move {
-        let mut requests = vec![];
-        for response in ["; comment\n198.51.100.0/24 ; SBL1\n2001:db8::/32 other\n198.51.100.0/24 ; duplicate\nnot-a-cidr\n", "; empty feed leaves previous snapshot\n"] {
-   let(mut socket,_)=listener.accept().await.unwrap();let mut bytes=vec![];
-   while !bytes.ends_with(b"\r\n\r\n") {let mut b=[0;1];assert_eq!(socket.read(&mut b).await.unwrap(),1);bytes.extend_from_slice(&b)}
-   let req=String::from_utf8(bytes).unwrap();let path=req.split_whitespace().nth(1).unwrap();requests.push(format!("GET https://www.spamhaus.org{path}"));
-   socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
-  }
-        requests
-    });
-    db.batch_execute("DELETE FROM threat_feed_blocks")
-        .await
-        .unwrap();
-    let runtime = RuntimeTasks::new(&dsn).unwrap();
-    let mut snapshots = vec![];
+    let runtime =
+        RuntimeTasks::new(&std::env::var("DB_WORKER_DSN").expect("DB_WORKER_DSN")).unwrap();
+    // seed.sql puts refresh 1 outside the 60s rotation grace, 2 inside and 3
+    // unrotated. OIDC clients keep expired access during refresh or revoke grace.
     for _ in 0..2 {
-        runtime.feed_tick(&url).await.unwrap();
-        snapshots.push(
-            db.query(
-                "SELECT cidr::text||'|'||source FROM threat_feed_blocks ORDER BY cidr::text",
+        runtime.cleanup_tick().await.unwrap();
+        let oauth: Vec<Vec<u8>> = db
+            .query(
+                "SELECT token_hash FROM oauth_tokens WHERE user_id=9420011 ORDER BY token_hash",
                 &[],
             )
             .await
             .unwrap()
             .iter()
-            .map(|r| r.get::<_, String>(0))
-            .collect::<Vec<_>>(),
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(oauth, [[0x42, 0, 2], [0x42, 0, 3]]);
+        let oidc: Vec<String> = db
+            .query(
+                "SELECT id FROM oidc_tokens WHERE user_id=9420011 ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            oidc,
+            [
+                "authrt-live-access",
+                "authrt-live-refresh",
+                "authrt-recent-revoke"
+            ]
         );
     }
-    let actual = serde_json::json!({"requests":peer.await.unwrap(),"snapshots":snapshots});
-    db.batch_execute("DELETE FROM threat_feed_blocks")
+    db.batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
         .unwrap();
-    assert_eq!(
-        actual,
-        serde_json::from_str::<serde_json::Value>(include_str!("../oracle/feed-go.json")).unwrap()
-    );
     drop(db);
     driver.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
+async fn feed_refresh_rejects_failed_or_malformed_downloads_and_keeps_last_snapshot() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _serial = SERIAL.lock().await;
+    let owner = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
+    let worker = std::env::var("DB_WORKER_DSN").expect("DB_WORKER_DSN");
+    let (db, driver) = tokio_postgres::connect(&owner, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/drop/drop.txt", listener.local_addr().unwrap());
+    // An error document and an invalid UTF-8 body both include a parseable
+    // prefix. Neither is a replacement feed, even when the prefix is valid.
+    let downloads = [
+        ("200 OK", b"; comment\n198.51.100.0/24 ; SBL1\n2001:db8::/32 other\n198.51.100.0/24 ; duplicate\nnot-a-cidr\n".as_slice()),
+        ("200 OK", b"; empty feed leaves previous snapshot\n"),
+        ("206 Partial Content", b"203.0.113.0/24\n"),
+        ("503 Service Unavailable", b"203.0.113.0/24\n"),
+        ("200 OK", b"203.0.113.0/24\n; malformed \xf0\x90\x80\n"),
+    ];
+    let peer = tokio::spawn(async move {
+        for (status, body) in downloads {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+                assert!(bytes.len() < 8192);
+            }
+            let req = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(req.lines().next(), Some("GET /drop/drop.txt HTTP/1.1"));
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+    });
+    db.batch_execute("DELETE FROM threat_feed_blocks")
+        .await
+        .unwrap();
+    let runtime = RuntimeTasks::new(&worker).unwrap();
+    for (i, (status, _)) in downloads.iter().enumerate() {
+        let result = runtime.feed_tick(&url).await;
+        let rows: Vec<_> = db
+            .query(
+                "SELECT cidr::text, source FROM threat_feed_blocks ORDER BY cidr::text",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect();
+        assert_eq!(result.is_ok(), i < 2, "download {i}, {status}: {result:?}");
+        assert_eq!(
+            rows,
+            [
+                ("198.51.100.0/24".to_owned(), "spamhaus-drop".to_owned()),
+                ("2001:db8::/32".to_owned(), "spamhaus-drop".to_owned()),
+            ],
+            "download {i}, {status}"
+        );
+    }
+    peer.await.unwrap();
+    db.batch_execute("DELETE FROM threat_feed_blocks")
+        .await
+        .unwrap();
+    drop(db);
+    driver.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn listeners_apply_notifications_and_reconcile_after_disconnect() {
     let _serial = SERIAL.lock().await;
     use setjoin_threat::{Config, ConnectionMeta, Gate, Watchers};
     let dsn = std::env::var("TEST_DB_DSN").unwrap();
@@ -139,26 +186,27 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
         protocol: "imap".into(),
         ..Default::default()
     };
-    let pre = |d: setjoin_threat::Decision| {
-        format!(
-            "{}|{}",
-            if d.action == setjoin_threat::ThreatAction::Allow {
-                "proceed"
-            } else {
-                "reject"
-            },
-            d.reason
-        )
-    };
-    let mut observations = vec![pre(gate.decide(&meta, true).await)];
+    use setjoin_threat::ThreatAction::{Allow, Reject};
+    let initial = gate.decide(&meta, true).await;
+    assert_eq!((initial.action, initial.reason.as_str()), (Allow, ""));
+    // The payload deliberately disagrees with the table. Re-read on a
+    // notification and on reconnection, including when an event was missed.
     db.batch_execute(r#"UPDATE feature_toggles SET enabled=true WHERE key='feature.threat_feed'; SELECT pg_notify('config_changed','{"key":"feature.threat_feed","enabled":false}')"#).await.unwrap();
-    for expected in ["reject|threat_blocked", "proceed|"] {
-        if expected == "proceed|" {
-            db.batch_execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-authrt-rust-flags'; UPDATE feature_toggles SET enabled=false WHERE key='feature.threat_feed'").await.unwrap();
+    for expected in [(Reject, "threat_blocked"), (Allow, "")] {
+        if expected.0 == Allow {
+            let terminated = db.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-authrt-rust-flags'", &[]).await.unwrap();
+            assert_eq!(terminated.len(), 1);
+            assert!(terminated[0].get::<_, bool>(0));
+            db.batch_execute(
+                "UPDATE feature_toggles SET enabled=false WHERE key='feature.threat_feed'",
+            )
+            .await
+            .unwrap();
         }
         tokio::time::timeout(std::time::Duration::from_secs(12), async {
             loop {
-                if pre(gate.decide(&meta, true).await) == expected {
+                let current = gate.decide(&meta, true).await;
+                if (current.action, current.reason.as_str()) == expected {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await
@@ -166,7 +214,8 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
         })
         .await
         .unwrap();
-        observations.push(pre(gate.decide(&meta, true).await));
+        let confirmed = gate.decide(&meta, true).await;
+        assert_eq!((confirmed.action, confirmed.reason.as_str()), expected);
     }
     let meta = ConnectionMeta {
         source_ip: "192.0.2.43".into(),
@@ -174,21 +223,11 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
         protocol: "imap".into(),
         ..Default::default()
     };
-    let post = |(a, r): (setjoin_threat::ThreatAction, String)| {
-        format!(
-            "{}|{r}",
-            if a == setjoin_threat::ThreatAction::Allow {
-                "proceed"
-            } else {
-                "reject"
-            }
-        )
-    };
-    observations.push(post(gate.post_auth(&meta).await));
+    assert_eq!(gate.post_auth(&meta).await, (Allow, String::new()));
     db.batch_execute(r#"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-authrt-rust-policy'; INSERT INTO conditional_access_policies(id,name,priority,state,scope_type,scope_target,conditions,actions) VALUES(9420421,'authrt-listeners',9421,'on','user','9420011','{}','{"action":"block"}')"#).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(12), async {
         loop {
-            if post(gate.post_auth(&meta).await) == "reject|conditional_access_blocked" {
+            if gate.post_auth(&meta).await == (Reject, "conditional_access_blocked".to_owned()) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await
@@ -196,7 +235,10 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
     })
     .await
     .unwrap();
-    observations.push(post(gate.post_auth(&meta).await));
+    assert_eq!(
+        gate.post_auth(&meta).await,
+        (Reject, "conditional_access_blocked".to_owned())
+    );
     drop(watchers);
     db.execute(
         "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.threat_feed'",
@@ -205,21 +247,12 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
     .await
     .unwrap();
     db.batch_execute("DELETE FROM threat_feed_blocks WHERE source='authrt-listeners'; DELETE FROM conditional_access_policies WHERE id=9420421").await.unwrap();
-    let expected: Vec<String> = serde_json::from_str(
-        &std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/oracle/listeners-go.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(observations, expected);
     drop(db);
     driver.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn denylist_tick_replays_go_positive_matches_and_failure_retention() {
+async fn denylist_scopes_revocations_retains_snapshot_on_failure_and_refreshes() {
     let _serial = SERIAL.lock().await;
     use setjoin_threat::AuthDenylist;
     let dsn = std::env::var("TEST_DB_DSN").unwrap();
@@ -243,43 +276,35 @@ async fn denylist_tick_replays_go_positive_matches_and_failure_retention() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos() as i128;
-    let probe = || {
-        vec![
-            cache.contains(9420011, now, "authrt-jti", ""),
-            cache.contains(9420011, now, "", "authrt-family"),
-            cache.contains(9420011, now - 7200_000_000_000, "", ""),
-            cache.contains(9420011, now, "other", "other"),
-            cache.contains(9420099, now, "authrt-jti", "authrt-family"),
-        ]
+    let check = |revoked| {
+        assert_eq!(cache.contains(9420011, now, "authrt-jti", ""), revoked);
+        assert_eq!(cache.contains(9420011, now, "", "authrt-family"), revoked);
+        assert_eq!(
+            cache.contains(9420011, now - 7_200_000_000_000, "", ""),
+            revoked
+        );
+        assert!(!cache.contains(9420011, now, "other", "other"));
+        assert!(!cache.contains(9420099, now, "authrt-jti", "authrt-family"));
     };
-    let mut actual = vec![probe()];
+    check(true);
     let unavailable =
         setjoin_pg::WorkerPool::from_dsn("host=127.0.0.1 port=1 connect_timeout=1", 2).unwrap();
     assert!(cache.refresh(&unavailable).await.is_err());
-    actual.push(probe());
+    check(true);
     db.execute("DELETE FROM session_revocations WHERE user_id=9420011", &[])
         .await
         .unwrap();
     cache.refresh(&worker).await.unwrap();
-    actual.push(probe());
+    check(false);
     db.batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
         .unwrap();
-    let expected: Vec<Vec<bool>> = serde_json::from_str(
-        &std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/oracle/denylist-go.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(actual, expected);
     drop(db);
     driver.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn feed_transport_replays_go_gzip_and_request_headers() {
+async fn feed_requests_gzip_and_decodes_the_reply() {
     setjoin_tls::install_default_provider();
     let _serial = SERIAL.lock().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -309,10 +334,7 @@ async fn feed_transport_replays_go_gzip_and_request_headers() {
     db.execute("DELETE FROM threat_feed_blocks", &[])
         .await
         .unwrap();
-    let result = RuntimeTasks::new(&dsn)
-        .unwrap()
-        .feed_tick(&endpoint)
-        .await;
+    let result = RuntimeTasks::new(&dsn).unwrap().feed_tick(&endpoint).await;
     let blocks: Vec<String> = db
         .query(
             "SELECT cidr::text||'|'||source FROM threat_feed_blocks ORDER BY cidr::text",
@@ -334,22 +356,20 @@ async fn feed_transport_replays_go_gzip_and_request_headers() {
             })
             .unwrap_or_default()
     };
-    let actual = serde_json::json!({"request_line":request.lines().next().unwrap().trim_end_matches(" HTTP/1.1"),"user_agent":header("user-agent"),"accept_encoding":header("accept-encoding"),"blocks":blocks});
     db.execute("DELETE FROM threat_feed_blocks", &[])
         .await
         .unwrap();
     drop(db);
     driver.await.unwrap().unwrap();
     assert!(result.is_ok(), "gzip feed failed: {result:?}");
-    assert_eq!(
-        actual,
-        serde_json::from_str::<serde_json::Value>(include_str!("../oracle/feed-transport-go.json"))
-            .unwrap()
-    );
+    assert_eq!(request.lines().next(), Some("GET /drop/drop.txt HTTP/1.1"));
+    assert_eq!(header("user-agent"), "Setjoin-Threat-Feed/1.0");
+    assert_eq!(header("accept-encoding"), "gzip");
+    assert_eq!(blocks, ["198.51.100.0/24|spamhaus-drop"]);
 }
 
 #[tokio::test]
-async fn ip_rule_lookup_uses_go_three_second_query_budget() {
+async fn ip_rule_lookup_uses_three_second_query_budget() {
     let _serial = SERIAL.lock().await;
     use setjoin_threat::{Config, ConnectionMeta, Gate, ThreatAction};
     use std::time::{Duration, Instant};
@@ -404,7 +424,7 @@ async fn ip_rule_lookup_uses_go_three_second_query_budget() {
     driver.await.unwrap().unwrap();
     assert!(
         decision.is_ok(),
-        "IP rule lookup exceeded Go's three-second budget"
+        "IP rule lookup exceeded the three-second budget"
     );
     assert!(
         elapsed >= Duration::from_secs(2),
@@ -447,8 +467,10 @@ async fn ip_allow_rule_short_circuits_geo_lockout_rate_and_feed() {
     )
     .await
     .unwrap();
-    let mut config = Config::default();
-    config.block_countries = vec!["XX".into()];
+    let mut config = Config {
+        block_countries: vec!["XX".into()],
+        ..Config::default()
+    };
     for key in [
         "threat_feed",
         "geo_block",
@@ -688,7 +710,6 @@ async fn feed_tick_and_reducer_skip_invalid_cidrs_without_aborting_or_wiping() {
     drop(db);
     driver.await.unwrap().unwrap();
 }
-
 
 #[tokio::test]
 async fn threat_watchers_with_listen_hub_receives_flag_policy_and_group_events() {

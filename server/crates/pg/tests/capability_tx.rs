@@ -764,6 +764,71 @@ async fn replay_timeout_is_local_and_can_only_shorten_a_read_deadline() {
 }
 
 #[tokio::test]
+async fn late_row_error_rejects_entire_interactive_and_pipelined_read() {
+    use setjoin_pg::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
+
+    let Some(fx) = setup_fixture("late_row_error").await else {
+        return;
+    };
+    let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
+    let first = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        MailboxId::new(fx.mailbox_a).unwrap(),
+        Generation(1),
+    );
+    let next = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_b).unwrap(),
+        MailboxId::new(fx.mailbox_b).unwrap(),
+        Generation(1),
+    );
+    // Force PostgreSQL to flush multiple result buffers before dividing by zero.
+    static LATE: SqlContract = SqlContract {
+        id: "test.late_row_error",
+        domain: "test",
+        sql: "SELECT 1 / (1025 - g) AS v, repeat('x', 128) AS payload FROM generate_series(1, 1025) g",
+        params: &[],
+        columns: &[
+            ColumnSpec::named("v", Type::INT4),
+            ColumnSpec::named("payload", Type::TEXT),
+        ],
+        scope: SqlScope::MailboxReadOnly,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    let mut tx = pool.begin_mailbox_read(&first).await.unwrap();
+    let error = tx.query_contract(&LATE, &[]).await.err();
+    assert_eq!(error.and_then(|e| e.sqlstate).as_deref(), Some("22012"));
+    drop(tx);
+
+    let before = pool
+        .run_mailbox_read_pipelined(&first, "SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()[0]
+        .get::<_, i32>(0);
+    let error = pool
+        .run_mailbox_read_contract(&first, &LATE, &[])
+        .await
+        .err();
+    assert_eq!(error.and_then(|e| e.sqlstate).as_deref(), Some("22012"));
+
+    let rows = pool
+        .run_mailbox_read_pipelined(
+            &next,
+            "SELECT pg_backend_pid(), current_setting('app.current_user_id')::bigint, \
+             current_setting('app.current_mailbox_id')::bigint",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, i32>(0), before, "clean rollback reused");
+    assert_eq!(rows[0].get::<_, i64>(1), fx.user_b);
+    assert_eq!(rows[0].get::<_, i64>(2), fx.mailbox_b);
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn mailbox_read_only_enforces_25006_and_supports_divergent_actor_owner() {
     let Some(fx) = setup_fixture("mailbox_read_only_enforces_25006").await else {
         return;
@@ -2268,7 +2333,7 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
         OperationLookup::Committed
     );
 
-    // 3. query_iterated_contract on ReadOnly handles preserves partial rows on mid-stream error.
+    // 3. ReadOnly rejects the entire result if PostgreSQL fails on the third row.
     static ITER_MB: SqlContract = SqlContract {
         id: "test546a.iter_mb",
         domain: "test",
@@ -2280,16 +2345,9 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
         audit: SqlAuditPosture::Standard,
     };
     let mut ro = app_pool.begin_mailbox_read(&mb).await.unwrap();
-    let partial = ro.query_iterated_contract(&ITER_MB, &[]).await.unwrap();
-    assert_eq!(
-        partial
-            .iter()
-            .map(|r| r.get::<_, i32>(0))
-            .collect::<Vec<_>>(),
-        vec![1, 2],
-        "query_iterated_contract must retain rows delivered before mid-stream error"
-    );
-    ro.finish().await.unwrap();
+    let err = ro.query_contract(&ITER_MB, &[]).await.unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("22012"));
+    drop(ro);
 
     // 4. Encapsulated AdminWorkerPool: cross-tenant AdminSensitiveRead + PreAuthReadTx.
     let audit_ev = AuditEvent::new("test546a.cross_tenant_read", "message").unwrap();
@@ -2514,17 +2572,16 @@ async fn auth_db_from_pools_enforces_user_scoped_and_pre_auth_scopes() {
         rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
         audit: setjoin_pg::SqlAuditPosture::Standard,
     };
-    let partial = auth_db
-        .read_iterated_contract(&PRE_AUTH_ITER, &[])
+    let err = auth_db
+        .read_contract(&PRE_AUTH_ITER, &[])
         .await
-        .expect("AuthPreScope iterated read retains partial rows");
-    assert_eq!(
-        partial
-            .iter()
-            .map(|r| r.get::<_, i32>(0))
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
+        .unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("22012"));
+    let after = auth_db
+        .read_contract(&PRE_AUTH_QUERY, &[(&fx.user_a, Type::INT8)])
+        .await
+        .unwrap();
+    assert_eq!(after[0].get::<_, i64>(0), fx.user_a);
 
     // 4. Scope mismatches are refused fail-closed.
     assert!(
@@ -3220,12 +3277,12 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
     }
     rw.commit().await.expect("rw commit");
 
-    // 3. AdminWorkerPool & PreAuthReadTx iterated/protocol contracts
+    // 3. AdminWorkerPool & PreAuthReadTx read/protocol contracts
     let v: i64 = 77;
     let r1 = admin_keys
-        .run_worker_read_iterated_contract(&TEST_WORKER_BYPASS_SELECT, &[&v])
+        .run_worker_read_contract(&TEST_WORKER_BYPASS_SELECT, &[&v])
         .await
-        .expect("run_worker_read_iterated_contract");
+        .expect("run_worker_read_contract");
     assert_eq!(r1[0].get::<_, i64>(0), 77);
 
     let r2 = admin_keys
@@ -3240,24 +3297,24 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
 
     let mut pre = admin_keys.begin_pre_auth_read().await.expect("pre_auth_read");
     let r3 = pre
-        .query_iterated_contract(&TEST_AUTH_PRE_SELECT, &[&v])
+        .query_contract(&TEST_AUTH_PRE_SELECT, &[&v])
         .await
-        .expect("query_iterated_contract");
+        .expect("query_contract");
     assert_eq!(r3[0].get::<_, i64>(0), 77);
     pre.finish().await.expect("pre finish");
 
-    // 4. AuthDb iterated user-scoped reads and scope mismatch refusals
+    // 4. AuthDb user-scoped reads and scope mismatch refusals
     let auth_db = AuthDb::from_pools(app_keys, admin_keys);
     let actor = ActorId::new(fx.user_a).unwrap();
     let r4 = auth_db
-        .read_user_scoped_iterated_contract(actor, &TEST_USER_SCOPED_SELECT, &[(&v, Type::INT8)])
+        .read_user_scoped_contract(actor, &TEST_USER_SCOPED_SELECT, &[(&v, Type::INT8)])
         .await
-        .expect("auth_db user iterated");
+        .expect("auth_db user read");
     assert_eq!(r4[0].get::<_, i64>(0), 77);
     let r5 = auth_db
-        .read_user_scoped_iterated_contract(actor, &TEST_WORKER_BYPASS_SELECT, &[(&v, Type::INT8)])
+        .read_user_scoped_contract(actor, &TEST_WORKER_BYPASS_SELECT, &[(&v, Type::INT8)])
         .await
-        .expect("auth_db worker_bypass iterated");
+        .expect("auth_db worker_bypass read");
     assert_eq!(r5[0].get::<_, i64>(0), 77);
 
     let bad_cmd = auth_db
@@ -3350,9 +3407,18 @@ async fn protocol_command_rollback_and_scope_mismatches() {
     let zero: i32 = 0;
 
     // Scope mismatches on AdminWorkerPool
-    assert!(admin.run_worker_read_iterated_contract(&USER_ONLY, &[&v]).await.is_err());
-    assert!(admin.protocol_query_contract(&USER_ONLY, &[&v]).await.is_err());
-    assert!(admin.protocol_statement_contract(&USER_ONLY, &[&v]).await.is_err());
+    assert!(admin
+        .run_worker_read_contract(&USER_ONLY, &[&v])
+        .await
+        .is_err());
+    assert!(admin
+        .protocol_query_contract(&USER_ONLY, &[&v])
+        .await
+        .is_err());
+    assert!(admin
+        .protocol_statement_contract(&USER_ONLY, &[&v])
+        .await
+        .is_err());
 
     let auth_db = AuthDb::from_pools(app, admin);
     let actor = ActorId::new(fx.user_a).unwrap();
@@ -3361,7 +3427,7 @@ async fn protocol_command_rollback_and_scope_mismatches() {
         .await
         .is_err());
     assert!(auth_db
-        .read_user_scoped_iterated_contract(actor, &ADMIN_ONLY, &[(&v, Type::INT8)])
+        .read_user_scoped_contract(actor, &USER_ONLY, &[])
         .await
         .is_err());
 
@@ -3803,11 +3869,16 @@ async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
         .await;
     assert!(matches!(out_dec, CommandOutcome::RolledBack(Rejection::Body(_)) | CommandOutcome::RolledBack(Rejection::Statement(_))));
 
-    // 2. AdminWorkerPool::run_worker_read_contract, run_worker_read_iterated_contract, run_worker_proven_contract
-    let r1 = admin.run_worker_read_contract(&PROTO_OK, &[&v]).await.unwrap();
+    // 2. AdminWorkerPool reads, parameter mismatch and proven commands
+    let r1 = admin
+        .run_worker_read_contract(&PROTO_OK, &[&v])
+        .await
+        .unwrap();
     assert_eq!(r1[0].get::<_, i64>(0), 77);
-    let r2 = admin.run_worker_read_iterated_contract(&PROTO_OK, &[&v]).await.unwrap();
-    assert_eq!(r2[0].get::<_, i64>(0), 77);
+    assert!(admin
+        .run_worker_read_contract(&PROTO_OK, &[])
+        .await
+        .is_err());
 
     // run_worker_proven_contract: scope mismatch, param count mismatch in into_statement, and commit
     let wrong_proven = ProvenContract::new(&USER_OK).bind(v, Type::INT8);
@@ -3937,6 +4008,18 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
             .unwrap(),
         2
     );
+    w_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
+    let refused = pw_auth
+        .read_contract(&PROTO_INT_P4, &[(&two, Type::INT4)])
+        .await
+        .unwrap_err();
+    assert_eq!(refused.sqlstate.as_deref(), Some("40001"));
+    let retry = pw_auth
+        .read_contract(&PROTO_INT_P4, &[(&two, Type::INT4)])
+        .await
+        .unwrap();
+    assert_eq!(retry[0].get::<_, i32>(0), 2);
+
     let rcpt = ReceiptCommand {
         family: "test_p4",
         command: "commit_refused",

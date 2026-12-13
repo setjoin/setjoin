@@ -1,6 +1,24 @@
-//! Frozen-Go CalDAV HTTP oracle (#426). No Go upstream during replay.
+//! CalDAV through the mounted gateway and a real external client.
 mod caldav_oracle;
+pub mod calendar_mail_checks;
 mod common;
+mod dav_checks;
+mod dav_live;
+
+#[tokio::test]
+async fn incomplete_sync_returns_no_token() -> Result<(), common::BoxError> {
+    caldav_oracle::run("sync", "success", Some("read-delta")).await
+}
+
+#[tokio::test]
+async fn create_rolls_back_without_a_stored_etag() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "success", Some("missing-etag")).await
+}
+
+#[tokio::test]
+async fn update_rolls_back_without_a_stored_etag() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "update", Some("missing-etag")).await
+}
 
 #[tokio::test]
 async fn options_success() -> Result<(), common::BoxError> {
@@ -61,6 +79,142 @@ async fn get_recurring() -> Result<(), common::BoxError> {
 async fn get_fold() -> Result<(), common::BoxError> {
     caldav_oracle::run("get", "fold", None).await
 }
+
+macro_rules! read_failure {
+    ($name:ident, $route:literal, $label:literal, $fault:literal) => {
+        #[tokio::test]
+        async fn $name() -> Result<(), common::BoxError> {
+            caldav_oracle::run($route, $label, Some($fault)).await
+        }
+    };
+}
+
+read_failure!(
+    multiget_rejects_a_late_event_error,
+    "multiget",
+    "success",
+    "read-late"
+);
+read_failure!(
+    query_rejects_a_late_event_error,
+    "query",
+    "success",
+    "read-late"
+);
+read_failure!(
+    propfind_rejects_a_late_event_error,
+    "propfind",
+    "members",
+    "read-late"
+);
+read_failure!(
+    query_rejects_an_unloaded_event,
+    "query",
+    "success",
+    "read-unloaded"
+);
+read_failure!(
+    multiget_rejects_unloaded_attendees,
+    "multiget",
+    "success",
+    "read-attendees"
+);
+read_failure!(
+    propfind_rejects_unloaded_attendees,
+    "propfind",
+    "members",
+    "read-attendees"
+);
+read_failure!(
+    query_rejects_an_unloaded_title,
+    "query",
+    "success",
+    "read-title"
+);
+read_failure!(
+    get_rejects_a_broken_recurrence_id,
+    "get",
+    "recurring",
+    "read-recurrence"
+);
+read_failure!(
+    put_rejects_a_broken_recurrence_id_before_mutating,
+    "put",
+    "recurring",
+    "read-recurrence"
+);
+read_failure!(
+    get_rejects_unloaded_overrides,
+    "get",
+    "recurring",
+    "read-overrides"
+);
+read_failure!(
+    get_rejects_a_failed_event_lookup,
+    "get",
+    "success",
+    "read-event"
+);
+read_failure!(
+    put_rejects_a_failed_event_lookup,
+    "put",
+    "update",
+    "read-event"
+);
+read_failure!(
+    delete_rejects_a_failed_event_lookup,
+    "delete",
+    "success",
+    "read-event"
+);
+read_failure!(
+    propfind_rejects_a_failed_event_lookup,
+    "propfind",
+    "event",
+    "read-event"
+);
+read_failure!(
+    home_rejects_a_failed_calendar_list,
+    "propfind",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    query_rejects_a_failed_calendar_lookup,
+    "query",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    sync_rejects_a_failed_calendar_lookup,
+    "sync",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    freebusy_rejects_a_broken_interval_after_a_valid_one,
+    "freebusy",
+    "success",
+    "read-busy-interval"
+);
+read_failure!(
+    freebusy_rejects_failed_intervals,
+    "freebusy",
+    "success",
+    "read-busy"
+);
+read_failure!(
+    freebusy_rejects_a_failed_calendar_lookup,
+    "freebusy",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    propfind_rejects_a_failed_timezone_lookup,
+    "propfind",
+    "timezone-owned",
+    "read-timezone"
+);
 
 #[tokio::test]
 async fn report_query_success() -> Result<(), common::BoxError> {
@@ -228,6 +382,11 @@ async fn put_more_journal() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn put_rejects_journal_override_before_master_write() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "journal-override", None).await
+}
+
+#[tokio::test]
 async fn put_more_attendees() -> Result<(), common::BoxError> {
     caldav_oracle::run("put", "attendees", None).await
 }
@@ -343,6 +502,11 @@ async fn calendar_entitlement_denied() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn timezone_cache_discards_an_incomplete_refresh() -> Result<(), common::BoxError> {
+    caldav_oracle::run("propfind", "timezone-cache", Some("partial-catalog")).await
+}
+
+#[tokio::test]
 async fn timezone_cache_lifecycle() -> Result<(), common::BoxError> {
     caldav_oracle::run("propfind", "timezone-cache", None).await
 }
@@ -365,6 +529,21 @@ async fn mutants_reject_no_tenant_filter() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn mutants_reject_double_bump() -> Result<(), common::BoxError> {
     caldav_oracle::run("put", "success", Some("double-bump")).await
+}
+
+#[tokio::test]
+async fn put_create_reducer_rejection() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "success", Some("reject-item")).await
+}
+
+#[tokio::test]
+async fn put_update_reducer_rejection() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "update", Some("reject-item")).await
+}
+
+#[tokio::test]
+async fn delete_reducer_rejection() -> Result<(), common::BoxError> {
+    caldav_oracle::run("delete", "success", Some("reject-item")).await
 }
 
 #[tokio::test]
@@ -393,66 +572,6 @@ async fn entitlement_cross_tenant() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn entitlement_invalid_input() -> Result<(), common::BoxError> {
     caldav_oracle::run("entitlement", "invalid-input", None).await
-}
-
-#[tokio::test]
-async fn status_mutant_options() -> Result<(), common::BoxError> {
-    caldav_oracle::run("options", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_propfind() -> Result<(), common::BoxError> {
-    caldav_oracle::run("propfind", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_get() -> Result<(), common::BoxError> {
-    caldav_oracle::run("get", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_query() -> Result<(), common::BoxError> {
-    caldav_oracle::run("query", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_multiget() -> Result<(), common::BoxError> {
-    caldav_oracle::run("multiget", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_freebusy() -> Result<(), common::BoxError> {
-    caldav_oracle::run("freebusy", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_sync() -> Result<(), common::BoxError> {
-    caldav_oracle::run("sync", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_put() -> Result<(), common::BoxError> {
-    caldav_oracle::run("put", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_delete() -> Result<(), common::BoxError> {
-    caldav_oracle::run("delete", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_mkcalendar() -> Result<(), common::BoxError> {
-    caldav_oracle::run("mkcalendar", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_unsupported() -> Result<(), common::BoxError> {
-    caldav_oracle::run("unsupported", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_entitlement() -> Result<(), common::BoxError> {
-    caldav_oracle::run("entitlement", "denied", Some("status")).await
 }
 
 mod basic_tests {
@@ -899,16 +1018,16 @@ mod basic_tests {
             server.abort();
             let _ = server.await;
 
-            // Negotiate handled natively (401 with challenge, zero Go forwards when Kerberos disabled)
-            let go_hits = Arc::new(AtomicUsize::new(0));
-            let hits = go_hits.clone();
-            let go = common::fake_upstream(move |_| {
+            // Kerberos is disabled. Require the local challenge and no upstream call.
+            let upstream_hits = Arc::new(AtomicUsize::new(0));
+            let hits = upstream_hits.clone();
+            let upstream = common::fake_upstream(move |_| {
                 let hits = hits.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
                     Response::builder()
                         .status(218)
-                        .body(common::full("go-negotiate"))
+                        .body(common::full("unexpected upstream invocation"))
                         .unwrap()
                 }
             })
@@ -921,7 +1040,7 @@ mod basic_tests {
                 kerberos: None,
             };
             let route = fixture_route(&db, exec, keys, basic).await?;
-            let (addr, server) = spawn_gateway(Some(go), route).await?;
+            let (addr, server) = spawn_gateway(Some(upstream), route).await?;
             let (status, www, _) =
                 send_caldav(addr, "OPTIONS", Some("Negotiate YII="), None).await?;
             assert_eq!(status, 401);
@@ -929,7 +1048,7 @@ mod basic_tests {
                 www.as_deref(),
                 Some("Negotiate, Bearer realm=\"mailserver\"")
             );
-            assert_eq!(go_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
             assert!(threat.intercepts.lock().unwrap().is_empty());
             server.abort();
             let _ = server.await;

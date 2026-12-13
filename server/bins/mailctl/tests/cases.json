@@ -243,6 +243,11 @@
       "delete",
       "-y",
       "ada@example.test"
+    ],
+    "responses": [
+      {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      }
     ]
   },
   {
@@ -253,7 +258,12 @@
       "ada@example.test",
       "--new-password-stdin"
     ],
-    "stdin": "changed\n"
+    "stdin": "changed\n",
+    "responses": [
+      {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      }
+    ]
   },
   {
     "name": "user-quota-get",
@@ -715,6 +725,11 @@
       "--json",
       "-y",
       "ada@example.test"
+    ],
+    "responses": [
+      {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      }
     ]
   },
   {
@@ -725,6 +740,11 @@
       "--quiet",
       "-y",
       "ada@example.test"
+    ],
+    "responses": [
+      {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      }
     ]
   },
   {
@@ -736,7 +756,12 @@
       "ada@example.test",
       "--new-password-stdin"
     ],
-    "stdin": "changed\n"
+    "stdin": "changed\n",
+    "responses": [
+      {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      }
+    ]
   },
   {
     "name": "user-password-quiet",
@@ -747,7 +772,12 @@
       "ada@example.test",
       "--new-password-stdin"
     ],
-    "stdin": "changed\n"
+    "stdin": "changed\n",
+    "responses": [
+      {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      }
+    ]
   },
   {
     "name": "user-quota-get-json",
@@ -2679,6 +2709,9 @@
     "files": {},
     "responses": [
       {
+        "body": "[{\"id\":8,\"email\":\"ada@example.test\"}]"
+      },
+      {
         "body": "{\"id\":8}"
       }
     ]
@@ -3062,7 +3095,7 @@
     ]
   },
   {
-    "name": "json-html-escapes",
+    "name": "json-literal-unicode",
     "args": [
       "health",
       "check",
@@ -3077,7 +3110,7 @@
     ]
   },
   {
-    "name": "ignore-tail-json",
+    "name": "reject-trailing-json",
     "args": [
       "health",
       "check"

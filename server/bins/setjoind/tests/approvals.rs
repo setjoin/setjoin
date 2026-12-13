@@ -1,22 +1,10 @@
-//! Recorded frozen-Go HTTP requests replayed through the real front door.
-use crate::common;
-use hyper::{Request, Response};
-use serde_json::{json, Value};
-use setjoin_admin_adapters::approvals::ApprovalsRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::TrustedProxies;
-use setjoind::{Config, Gateway, RouteTable};
-use std::sync::Arc;
+//! Approval policies, decision handlers and committed governance effects.
+use crate::common::{self, admin_cases as admin};
+use hyper::Request;
+use serde_json::json;
+use setjoin_conformance::{fixture, harness::Db};
 
-/// Per-file serial guard (#362). Every case except the read-only list cases
-/// observes database state that is global by design, so parallel cases would
-/// see each other's effects: the `admin_audit_log` window (`id > max(id)`
-/// before the request), the `approval_created`/`approval_decided` NOTIFY
-/// channels, F10 `rust_operation_receipts` cleanup by before/after set
-/// difference, global `approval_policies` matching and priorities, and DDL
-/// fault triggers on the shared approval tables. The list cases read only
-/// their own requester's rows and stay parallel. The cargo workspace and the
-/// other test binaries keep their normal parallelism.
+// These tests own the global approval policy, audit and notification windows.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -24,9 +12,6 @@ async fn list_my_approvals_success() -> Result<(), common::BoxError> {
     run_list("success").await
 }
 async fn run_list(kind: &str) -> Result<(), common::BoxError> {
-    list_probe(kind, false).await
-}
-async fn list_probe(kind: &str, mutant: bool) -> Result<(), common::BoxError> {
     let Some(db) = Db::for_case("approvals-list") else {
         return Ok(());
     };
@@ -39,31 +24,56 @@ async fn list_probe(kind: &str, mutant: bool) -> Result<(), common::BoxError> {
         None
     };
     let result=async {
- let endpoint=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;
- let oracle=common::go_oracle::start_named(&db,endpoint,None,"gofree-appr1-http").await?;
- let recording=oracle.is_some();
- let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; ApprovalsRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec()} };
 
- let g=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(common::approval_probe::Probe{inner:adapter,changed_status:mutant}))?;
- let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;let server=tokio::spawn(g.serve(listener));
- let response=common::send(addr,Request::get(if kind=="invalid"{"/api/me/approvals?limit=bad&user_id=forged"}else{"/api/me/approvals"}).header("host","mail.test").header("x-request-id","gofree-appr1-oracle").header("authorization",format!("Bearer {}",common::recovery_token(stranger.as_ref().map(|s|s.user).unwrap_or(a.user)))).body(common::full(""))?).await;
- let status=response.status().as_u16();
- let mut headers=serde_json::Map::new();
- for name in response.headers().keys(){let values=response.headers().get_all(name).iter().map(|v|v.to_str().map(str::to_string)).collect::<Result<Vec<_>,_>>()?;headers.insert(name.as_str().to_string(),json!(values));}
- let body=String::from_utf8(common::body_bytes(response).await.to_vec())?;
- if status != 200 && !mutant { return Err(format!("approval list: {status}: {body}").into()); }
- let parsed:Value=serde_json::from_str(&body)?;
- if (kind=="foreign" && parsed!=json!({"pendingForMe":[],"myRequests":[]})) || (kind!="foreign"&&(parsed["myRequests"][0]["id"]!=id || parsed["myRequests"][0]["requesterUserId"]!=a.user)) {return Err("list failed to return authenticated fixture".into());}
- let body=body.replace(&format!("\"id\":{id}"),"\"id\":\"<request>\"").replace(&format!("\"requesterUserId\":{}",a.user),"\"requesterUserId\":\"<actor>\"").replace(&format!("\"approverRef\":{}",a.user),"\"approverRef\":\"<actor>\"");
- if let Some(date)=headers.get_mut("date"){if date[0].as_str().is_none_or(|s|jiff::fmt::rfc2822::parse(s).is_err()){return Err("invalid HTTP Date".into());}*date=json!(["<timestamp>"]);}
- if headers.contains_key("content-length"){headers.insert("content-length".into(),json!([body.len().to_string()]));}
- let mut observed=json!({"request":{"method":"GET","path":"/me/approvals","external_path":"/api/me/approvals","query":if kind=="invalid"{"limit=bad&user_id=forged"}else{""}},"response":{"status":status,"headers":headers,"body":body},"effects":[],"audit":[],"notify":[]});
- if kind=="success"{observed["request"].as_object_mut().unwrap().remove("query");}
- if !recording{common::approval_probe::no_go(addr).await?;}
- server.abort();
- let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/approvals/goldens/list-{kind}.json"));
- if recording {golden::record(&path,&json!({"format":1,"route":"GET /me/approvals","case":kind,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observed}))?;}else{let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;golden::compare(&expected["observation"],&observed)?;eprintln!("GOLDEN-REPLAY: GET /me/approvals :: {kind}");}
- Ok::<_,common::BoxError>(())
+        let (addr, server) = common::approval_admin::serve(&db).await?;
+        let before = owner
+            .query_one(
+                "SELECT to_jsonb(a)::text FROM approval_requests a WHERE id=$1",
+                &[&id],
+            )
+            .await?
+            .get::<_, String>(0);
+        let response = common::send(
+            addr,
+            Request::get(if kind == "invalid" {
+                "/api/me/approvals?limit=bad&user_id=forged"
+            } else {
+                "/api/me/approvals"
+            })
+            .header("host", "mail.test")
+            .header("x-request-id", admin::REQUEST)
+            .header(
+                "authorization",
+                format!(
+                    "Bearer {}",
+                    common::recovery_token(stranger.as_ref().map(|s| s.user).unwrap_or(a.user))
+                ),
+            )
+            .body(common::full(""))?,
+        )
+        .await;
+
+        let list = if stranger.is_some() {
+            json!([])
+        } else {
+            json!([{"id":id,"consumerType":"hr.leave","subject":"Leave <one>","status":"pending",
+           "requesterUserId":a.user,"approverKind":"user","approverRef":a.user,"createdAt":"2026-10-01T12:00:00Z",
+           "expiresAt":"2099-11-01T12:00:00Z","payload":{"reason":"trip"}}])
+        };
+        let reply = admin::Reply::read(response).await?;
+        reply.expect(200, &json!({"myRequests":list,"pendingForMe":[]}))?;
+        let after = owner
+            .query_one(
+                "SELECT to_jsonb(a)::text FROM approval_requests a WHERE id=$1",
+                &[&id],
+            )
+            .await?
+            .get::<_, String>(0);
+        if before != after {
+            return Err("listing changed the approval".into());
+        }
+        server.abort();
+        Ok::<_, common::BoxError>(())
  }.await;
     owner
         .execute("DELETE FROM approval_requests WHERE id=$1", &[&id])
@@ -124,19 +134,19 @@ async fn decision_requires_approve_or_deny() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn decision_accepts_go_case_insensitive_fields() -> Result<(), common::BoxError> {
+async fn decision_rejects_mixed_case_fields() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "folded-fields").await
 }
 
 #[tokio::test]
-async fn null_decision_body_matches_go() -> Result<(), common::BoxError> {
+async fn null_decision_body_is_invalid() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "null-body").await
 }
 
 #[tokio::test]
-async fn duplicate_decision_and_null_match_go() -> Result<(), common::BoxError> {
+async fn duplicate_decisions_are_invalid() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "duplicates").await
 }
@@ -154,7 +164,7 @@ async fn decision_requires_one_json_object() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn unicode_decision_key_folding_matches_go() -> Result<(), common::BoxError> {
+async fn decision_rejects_unicode_key_aliases() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "unicode-fold").await
 }
@@ -185,7 +195,7 @@ async fn ungoverned_admin_cannot_list_policies() -> Result<(), common::BoxError>
 }
 
 #[tokio::test]
-async fn policies_reject_go_unlisted_consumer_filter() -> Result<(), common::BoxError> {
+async fn policies_reject_unlisted_consumer_filter() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approval_admin::policies_list_case("invalid").await
 }
@@ -209,8 +219,7 @@ async fn policy_creation_requires_object_conditions() -> Result<(), common::BoxE
 }
 
 #[tokio::test]
-async fn repeated_policy_creation_preserves_go_new_policy_semantics() -> Result<(), common::BoxError>
-{
+async fn repeated_policy_creation_allocates_distinct_priorities() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approval_admin::policies_case("create", "repeat").await
 }
@@ -312,7 +321,7 @@ async fn email_post_records_bound_approver_decision() -> Result<(), common::BoxE
 }
 
 #[tokio::test]
-async fn approval_notification_matches_frozen_go_tick() -> Result<(), common::BoxError> {
+async fn notification_delivery_updates_recipient_state() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approval_notify::run().await
 }
@@ -379,168 +388,6 @@ async fn list_foreign() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn list_invalid() -> Result<(), common::BoxError> {
     run_list("invalid").await
-}
-
-#[tokio::test]
-async fn list_rejects_changed_status() -> Result<(), common::BoxError> {
-    common::approval_probe::rejected(list_probe("success", true).await, "GET /me/approvals")
-}
-
-#[tokio::test]
-async fn cancel_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approvals::request_probe("cancel", "success", true).await,
-        "POST /me/approvals/{id}/cancel",
-    )
-}
-
-#[tokio::test]
-async fn decide_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approvals::request_probe("decide", "success", true).await,
-        "POST /me/approvals/{id}/decide",
-    )
-}
-
-#[tokio::test]
-async fn email_get_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approvals::request_probe("email-get", "success", true).await,
-        "GET /approvals/email/{token}",
-    )
-}
-
-#[tokio::test]
-async fn email_post_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approvals::request_probe("email-post", "success", true).await,
-        "POST /approvals/email/{token}",
-    )
-}
-
-#[tokio::test]
-async fn submit_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_submit::probe("success-qualified", true).await,
-        "POST /me/approvals/hr",
-    )
-}
-
-#[tokio::test]
-async fn policy_list_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_admin::policies_probe("list", "success", true).await,
-        "GET /admin/approval-policies",
-    )
-}
-
-#[tokio::test]
-async fn policy_create_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_admin::policies_probe("create", "success", true).await,
-        "POST /admin/approval-policies",
-    )
-}
-
-#[tokio::test]
-async fn policy_update_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_admin::policies_probe("update", "success", true).await,
-        "PUT /admin/approval-policies/{id}",
-    )
-}
-
-#[tokio::test]
-async fn policy_delete_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_admin::policies_probe("delete", "success", true).await,
-        "DELETE /admin/approval-policies/{id}",
-    )
-}
-
-#[tokio::test]
-async fn policy_reorder_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_admin::policies_probe("reorder", "success-qualified", true).await,
-        "POST /admin/approval-policies/reorder",
-    )
-}
-
-#[tokio::test]
-async fn policy_audit_rejects_changed_status() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_probe::rejected(
-        common::approval_admin::policies_probe("audit", "success", true).await,
-        "GET /admin/approval-requests/audit",
-    )
-}
-
-#[tokio::test]
-async fn cancel_rejects_no_audit() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    let error = common::approvals::request_fault("cancel", "success", false, Some("no-audit"))
-        .await
-        .expect_err("family mutant survived")
-        .to_string();
-    if !error.contains("/audit/") {
-        return Err(format!("wrong mutant failure: {error}").into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /me/approvals/{{id}}/cancel :: no-audit");
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancel_rejects_no_notify() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    let error = common::approvals::request_fault("cancel", "success", false, Some("no-notify"))
-        .await
-        .expect_err("family mutant survived")
-        .to_string();
-    if !error.contains("/notify/") {
-        return Err(format!("wrong mutant failure: {error}").into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /me/approvals/{{id}}/cancel :: no-notify");
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancel_rejects_no_tenant_filter() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approvals::request_fault("cancel", "foreign", false, Some("owner-baseline")).await?;
-    let error =
-        common::approvals::request_fault("cancel", "foreign", false, Some("no-tenant-filter"))
-            .await
-            .expect_err("family mutant survived")
-            .to_string();
-    if !error.contains("/response/status") {
-        return Err(format!("wrong mutant failure: {error}").into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /me/approvals/{{id}}/cancel :: no-tenant-filter");
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancel_rejects_double_bump() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    let error = common::approvals::request_fault("cancel", "success", false, Some("double-bump"))
-        .await
-        .expect_err("family mutant survived")
-        .to_string();
-    if !error.contains("/effects/") {
-        return Err(format!("wrong mutant failure: {error}").into());
-    }
-    eprintln!("MUTANT-REJECTED: POST /me/approvals/{{id}}/cancel :: double-bump");
-    Ok(())
 }
 
 #[tokio::test]
@@ -622,7 +469,7 @@ async fn notify_malformed() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn notify_fractional_expiry_uses_go_unix_seconds() -> Result<(), common::BoxError> {
+async fn notify_fractional_expiry_uses_unix_seconds() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approval_notify::run_case("fractional-expiry").await
 }
@@ -634,13 +481,13 @@ async fn policy_creation_priority_collision_is_conflict() -> Result<(), common::
 }
 
 #[tokio::test]
-async fn email_signature_accepts_go_crlf() -> Result<(), common::BoxError> {
+async fn email_signature_rejects_crlf() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("email-get", "signature-crlf").await
 }
 
 #[tokio::test]
-async fn email_signature_accepts_go_noncanonical_pad_bits() -> Result<(), common::BoxError> {
+async fn email_signature_rejects_noncanonical_pad_bits() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("email-get", "signature-pad-bits").await
 }
@@ -700,7 +547,45 @@ async fn decision_projects_bz256() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn notify_rbac_skip_uses_go_field_folding() -> Result<(), common::BoxError> {
+async fn malformed_notification_fields_skip_delivery() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approval_notify::run_case("folded-rbac").await
+}
+
+#[tokio::test]
+async fn policies_require_complete_typed_requests() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    for action in ["create", "update", "reorder"] {
+        for case in ["trailing", "duplicate", "unknown", "other-operation"] {
+            common::approval_admin::policies_case(action, case).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hr_submission_rejects_identity_fields() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    common::approval_submit::run("claimed-identity").await
+}
+
+#[test]
+fn notification_checks_reject_swapped_or_missing_actions() {
+    use common::approval_notify::check_notification;
+    let approve = "https://mail.test/approvals/email/approved";
+    let deny = "https://mail.test/approvals/email/denied";
+    let message = |links: &str| {
+        format!("<h2>Approval Request</h2><p>Leave &lt;notify&gt;</p>{links}<p>This approval request expires Sun, 01 Nov 2099 12:00:00 UTC.</p>")
+    };
+    let buttons = |yes: &str, no: &str| {
+        message(&format!(
+            r#"<a href="{yes}">Approve</a> <a href="{no}">Deny</a>"#
+        ))
+    };
+    assert!(check_notification(&buttons(approve, deny), approve, deny).is_ok());
+    assert!(check_notification(&buttons(deny, approve), approve, deny).is_err());
+    let plain = message(&format!("Approve {approve} Deny {deny}"));
+    assert!(check_notification(&plain, approve, deny).is_err());
+    let extra = buttons(approve, deny) + r#"<a href="/other">Approve</a>"#;
+    assert!(check_notification(&extra, approve, deny).is_err());
 }

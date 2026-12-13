@@ -17,30 +17,34 @@ operation-ID generation fails, before starting a command.
 
 ## Contract
 
+A subscription refresh replaces the last imported snapshot only for a complete
+UTF-8 calendar with balanced component boundaries. A valid empty calendar clears
+previous events. Malformed bytes, an HTML response and truncated components
+preserve existing rows and record a failed attempt. See the `subscription_sync`
+gateway target for both scheduled refresh and immediate refresh.
+
 - Authenticated routes act for the verified token's user and primary mailbox only;
   request fields name targets (`id`, calendar ids) and never grant authority.
   Ownership sits in the same statement as every write (R3).
 - A booking page field rejected by a database CHECK constraint returns HTTP 400 through the owner write route.
-- Reducers keep the logic. Owner page writes call Go's own `booking_page_upsert` /
-  `booking_page_delete` in one receipted statement (Go's whole transaction is that
-  one call). The public routes call `booking_page_public_get`, `booking_slots`,
-  `booking_create`, `booking_confirm` and `booking_cancel` as one autocommit
-  statement on the worker credential, like Go's pool: the reducers self-scope by
-  slug and token hash (`feature.booking_pages` OFF, an unknown slug and a disabled
-  page all answer the same bare 404).
+- Owner page writes call `booking_page_upsert` or `booking_page_delete` in
+  a receipted statement. Public booking reducers self-scope by slug or token
+  hash on the worker credential. Disabled, unknown and unavailable pages
+  return the same 404 Problem.
 - Subscribe and unsubscribe use canonical calendar reducers
   (`calendar_subscription_create` / `calendar_subscription_delete` in
   `sql/reducers/calendar_subscriptions.sql`): create inserts the mirrored
   calendar and `calendar_subscriptions` row atomically; delete locks
   mailbox → calendar in canonical order before deleting the owned subscription
   calendar (#205, #481).
-- Free/busy calls `calendar_free_busy_multi` on the request credential without a
-  tenant GUC with the caller's primary mailbox, resolving email from
-  `calendars.mailbox_id` (#205). Go mounted it only while
-  `feature.caldav` is on and behind the calendar entitlement; when `feature.caldav`
-  is off (or its lookup fails) the adapter returns Go's unregistered 404, and an
-  entitlement denial returns Go's 403 plus `audit_app_blocked`.
-- Mail: the verification link, owner heads-up and the confirm iMIP invite are
+- Free/busy requires the caller's primary mailbox and calendar authority.
+  `calendar_free_busy_multi` resolves requested calendar owners by mailbox.
+  An unavailable or disabled `feature.caldav` returns a 404 Problem. Entitlement
+  denial returns 403 and calls `audit_app_blocked`. Both this endpoint and
+  booking use the shared RFC 3339 parser. A malformed timestamp, including a
+  decimal comma, returns a 400 Problem before any business write. Free/busy
+  requires increasing bounds no more than 366 days apart.
+- The verification link, owner heads-up and the confirm iMIP invite are
   built in `src/booking_mail.rs`, stored as content-addressed objects and
   queued with one plain `INSERT` on the worker credential. Confirm sends them
   detached from the request. Public booking rejects unparseable addresses (`400
@@ -63,175 +67,140 @@ operation-ID generation fails, before starting a command.
   gateway installs only when that worker runs in Rust; without it the route still
   commits the subscription row and returns 201 without an immediate worker kick.
 - The `calendar-subscription-sync` worker (`src/worker/subscription_sync.rs`,
-  parser in `setjoin-calendar-format`) ports Go's `calendarsync.Worker`: 15 min + up to 3 min jitter, claim 20
-  due rows (`FOR UPDATE SKIP LOCKED`, stamped in the claim), conditional GET, 5
+  parser in `setjoin-calendar-format`) runs every 15 minutes with up to
+  3 minutes of jitter. It claims 20
+  due rows (`FOR UPDATE SKIP LOCKED`, stamped in the claim), uses conditional GET, 5
   redirects each re-validated, 5 MiB cap, reducer plus bookkeeping in one
   transaction. The fetch is SSRF-safe: a resolver that returns public addresses
   only, a literal-address check per hop, no proxy, every failure the one text
   `couldn't reach that URL`. Starts only with `RUST_WORKERS_ON=calendar-subscription-sync`
   with the workers subsystem selected. Zones come from the host
-  zoneinfo through `tz-rs`, like Go without embedded tzdata. Divergence: no
+  zoneinfo through `tz-rs`. No
   `Accept-Encoding: gzip` is sent.
-- The `booking-expiry` worker (`src/worker/booking_expiry.rs`) runs Go's one statement
+- The `booking-expiry` worker (`src/worker/booking_expiry.rs`) runs
   `SELECT booking_expire_due()` every ten minutes on the worker credential; it
   starts only with `RUST_WORKERS_ON=booking-expiry`.
 
 ## Contacts slice (`contacts`, #297)
 
-- Routes: `/api/contacts/import/*` and `/api/contacts/export/*` (two `*` inventory
-  entries, five commands: `csv-preview`, `csv-import`, `vcf-import`, `csv-export`,
-  `vcf-export`). Go dispatches on the path suffix; anything else under the subtree
-  is the bare 404 after auth. Adapter `src/http/contacts.rs`; Go's
-  `encoding/csv` reader/writer, column mapping and row-to-vCard projection are in
-  `src/http/contacts_csv.rs`, vCard parse/split/serialize in `src/http/contacts_vcard.rs`; statements
-  in `src/contacts.rs` of this crate.
-- The `contacts` entitlement check runs locally (403 plus `audit_app_blocked`
-  on denial or lookup failure). The address-book gate (`mailboxes.user_id` = verified user) is a
-  separate read as in Go; the verified owner mailbox is then in every write's WHERE.
-- Every row is one autocommit reducer call (`rust_contacts_import_write`/`_remove`)
-  on the request credential with no tenant GUC and no receipt, like Go's pool:
-  partial imports and per-row error text (`row N: ERROR: ... (SQLSTATE ...)`) are
-  Go's. The change journal's best-effort write is therefore skipped under forced
-  RLS exactly as in Go (imported rows never reach `Contact/changes`; recorded).
-- `notify_contact_state` runs once after an import that wrote a row, errors ignored.
-- Limits: cells/files with invalid UTF-8 are converted lossily (Go would hand the
-  bytes to PostgreSQL, which rejects them); multipart parsing is `multer`'s.
+- `src/http/contacts.rs` dispatches `csv-preview`, `csv-import`, `vcf-import`,
+  `csv-export` and `vcf-export` under `/api/contacts/import/*` and
+  `/api/contacts/export/*`. CSV mapping and projection live in
+  `src/http/contacts_csv.rs`. The vCard parser and serializer live in
+  `src/http/contacts_vcard.rs`. Statements live in `src/contacts.rs`.
+- The contacts entitlement gate checks every operation. Denial or a failed
+  lookup produces 403 and `audit_app_blocked`. Reads verify address-book
+  ownership. Each write repeats the verified mailbox predicate.
+- Validate multipart fields and uploaded CSV or vCard text as UTF-8 before
+  mutation. Require unique field names and a single file. Mapping uses exact
+  property names and integer indexes. Each import row runs independently.
+  A row failure produces a generic import error. Accepted rows have contact
+  journal entries. `notify_contact_state` runs once after a nonempty import
+  and bumps the address book state.
 
-## Oracle
+## Verification
 
-`cargo test -p setjoind --test suite_calendar_mail -- calendar::` replays frozen-Go recordings
-(`tests/conformance/calendar/goldens`) with real HTTP, SQL, object-store and NOTIFY
-observations and no Go upstream; record with `GOFREE_RECORD_GO_BINARY` and
-`GOFREE_GO_SOURCE`. The workers have `--test booking_expiry` (seed plus one tick of
-Go's real `Sweeper.Run` through an overlay) and `--test subscription_sync` (real
-`calendarsync.Worker` ticks against a feed fixture, `GOFREE_RECORD_SYNC=1` to
-record). The `booking_expiry_startup::` and `subscription_sync_startup::`
-checks run in `--test suite_misc`.
-Case list and Go quirks: [CASES.md](../../../tests/conformance/calendar/CASES.md).
-Replay contacts with `cargo test -p setjoind --test suite_calendar_mail -- contacts::`.
-The goldens live in
-`tests/conformance/contacts/goldens`, cases in [CASES.md](../../../tests/conformance/contacts/CASES.md).
+Run `cargo test --locked -p setjoind --test suite_calendar_mail -- calendar::`
+and use the `contacts::` filter for import and export. Use the assigned
+disposable database and isolated test pools. Tests send real requests,
+including initial and repeated operations. They check responses, both
+accounts' full rows, state, journal, audit, notifications, object-store
+requests and queued mail where applicable. Booking inputs use a future
+Monday. Assertions bind that date to the returned slots, stored appointments
+and rendered messages.
 
-Calendar oracle fixture-day normalization (#446 validation): requests use a future
-Monday; request metadata applies the same `<D>` normalization as responses, rows
-and mail. Replay and Go verification normalize the historical request-metadata anchor
-`2026-11-16` in memory; immutable recordings and every other byte stay checked.
+Worker tests cover booking expiry and subscription sync against an isolated
+feed. `booking_expiry_startup::` and `subscription_sync_startup::` run in
+`--test suite_misc`.
 
 ## CalDAV HTTP slice (#426)
 
-CalDAV and CardDAV share mount matching, decoded paths, response headers and
-body errors in `src/http/dav_wire.rs`. The native CalDAV adapter is `src/http/caldav/mod.rs`, using direct `hyper::Method`
-dispatch (`OPTIONS`, `PROPFIND`, `REPORT`, `MKCALENDAR`, etc., replacing
-`dav-server` in `#449`) and frozen-Go wire semantics. The whole `/caldav/` dav inventory entry is
-ON; all methods have native dispatch. Qualification lives in `--test caldav`;
-[recording contract](../../../tests/conformance/caldav/README.md). DAV roots stay pinned
-outside `/api` even for ON entries; the original generic LocalRust fallback
-incorrectly overrode that exception. Basic auth is handled natively via
-`DavBasicAuth` + `authorize_basic_member` (#355a); `Negotiate` proof is handled
-natively via `DavBasicAuth::authenticate_negotiate` (#355b, zero Go hops).
+`src/http/dav_wire.rs` shares DAV mount matching, decoded paths, response
+headers, body errors and collection deltas. `/caldav/` and `/carddav/` live outside `/api`.
+`src/http/caldav/mod.rs` dispatches by HTTP method. DAV uses `DavBasicAuth`,
+`authorize_basic_member` and `DavBasicAuth::authenticate_negotiate` with
+terminal session admission. Each request uses verified user authority.
+Calendar entitlement denial produces 403 and a best-effort audit.
 
-CAL4 isolates stored timezone definitions by calendar ID and TZID (#512).
-A matching TZID in another calendar cannot supply this calendar's definition.
-The foreign-calendar replay checks that boundary.
+GET selects the owned master. Detached occurrences share its URI.
+`src/http/caldav/ical.rs` renders VEVENT, VTODO and stored VJOURNAL, including
+all-day values, timezone data, folded UTF-8 and detached occurrences.
+The projection includes organizer, attendees and VTODO priority, completion
+and due fields when present. REPORT accepts calendar-query and
+calendar-multiget for owned masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
+Free/busy returns VFREEBUSY for the owned target under the caller's primary
+mailbox. The complete interval list must decode before rendering. Foreign
+targets return an empty multistatus for free/busy.
 
-GET's first qualified resource case selects the owned master row (detached
-occurrences never own a URI). The iCalendar serializer lives in
-`src/http/caldav/ical.rs`; generated DTSTAMP is normalized, while all
-other bytes and the wire Content-Length are checked. The GET corpus additionally records VEVENT/VTODO/VJOURNAL, all-day values,
-IANA timezone output, UTF-8 line folding, and detached-occurrence resources.
-Calendar-owned overrides are selected with the same verified user predicate.
-Go omits organizer/attendees and VTODO priority/completion/due fields; Rust
-retains that projection.
+GET, PROPFIND and REPORT require complete results. A failed calendar,
+event, attendee, detached occurrence, timezone or free/busy read returns
+a 500 Problem with the request ID and no event, multistatus or sync token.
+A missing event still returns 404 on GET. Multiget ignores missing hrefs.
+Sync accepts only a complete change set from the selected mailbox.
 
-REPORT uses `src/http/caldav/report.rs`: strict namespace/root decoding follows Go's
-substring dispatch. Calendar-query filters owned masters; sync-collection calls
-`caldav_changes` with its verified collection-owner mailbox GUC. Free/busy calls
-`calendar_free_busy` with the caller's primary mailbox and owned target. Go's
-ambiguous email projection then suppresses all free/busy principals, so Rust
-preserves the empty multistatus. Standard calendar-multiget is rejected with
-400 because Go decodes it into the calendar-query root type. Both behaviors
-are immutable recorded parity, not accepted divergences.
+PROPFIND lists up to 500 masters unless Depth is `0`. A resource path selects
+the master and its overrides. Malformed XML uses allprop. Foreign collections
+and resources return an empty multistatus. OPTIONS ignores body and target
+ownership. XML input is limited to 1 MiB and iCalendar input to 10 MiB. Problem
+responses for oversized bodies use the stripped DAV path and negotiated
+language. The tests send the complete oversized bodies.
 
-PROPFIND on a calendar lists up to 500 master resources unless Depth is exactly
-`0`; a resource path returns that master alone, with detached overrides in its
-calendar-data. Event properties retain Go's empty successful property block for
-zero content length and missing resourcetype. Malformed PROPFIND XML uses allprop;
-foreign collections/resources produce an empty multistatus. OPTIONS ignores its
-body and target ownership, as recorded from Go.
+PUT accepts the advertised VEVENT and VTODO components. A VJOURNAL or other
+parsed, unsupported component returns 403 with the DAV
+`supported-calendar-component` precondition before any reducer call.
+Recurrence parsing rejects comma RECURRENCE-ID and takes the first VALUE/TZID
+parameter. A date-only VTODO uses the all-day projection.
 
-PUT-create calls `jmap_calendar_event_set_create` with the verified user/email
-and a collection ownership predicate in the same publishing statement. It uses
-the user transaction executor with a F17 receipt, retaining Go's absent mailbox
-GUC (and missing CalendarEvent journal rows); an uncertain COMMIT returns 503
-with X-Operation-ID. Infrastructure receipts are excluded from domain-effect
-snapshots. The basic create oracle binds generated IDs and ETags to the owned
-rows, using a high event sequence floor to avoid literal-digit collisions.
-PUT updates and occurrence reconciliation use Go's canonical reducers and
-independent user-scoped transactions; normal reducer refusals in occurrence
-reconciliation remain best effort. Unknown commits always return uncertainty.
-After occurrence reconciliation both creates and updates read the stored
-master ETag (#302). Shared `setjoin-calendar-format` adds attendee/occurrence fields
-without adding them to subscription JSON. DELETE uses `jmap_calendar_event_set_destroy` with the same actor-bound
-transaction/receipt and ownership check. `MKCALENDAR` accepts one collection
-directly under the calendar home. It requires mailbox mutation authority
-and records the `caldav-mkcalendar` receipt with `caldav_create_calendar`.
-Success returns 201 and a `Location` for the new ID. Nested paths return 403.
-Unsupported scheduling POST and HEAD return Go's bare 405; all advertised
-methods have recorded floors. No HTTP CalDAV path in Go enqueues iMIP mail;
-Rust preserves the empty queue and the unsupported scheduling POST response.
+PUT and DELETE use the canonical `jmap_calendar_event_set_*` reducers.
+The publication statement checks collection ownership. The transaction uses
+user scope and an F17 receipt. With no mailbox GUC, `journal_op` skips the
+mailbox journal. Calendar state and notifications still advance. A committed
+command must explicitly acknowledge the requested master ID or creation key,
+with no per-item failure. Rejection or missing accounting returns a 500
+Problem. No failed master request reconciles detached occurrences. Occurrence
+patches remain independent best-effort writes. PUT loads existing detached
+occurrences and validates each recurrence ID before changing a series.
+Each master or occurrence transaction reads the owned master ETag before
+COMMIT. A failed version read rolls back that transaction. Uncertain COMMIT returns 503 and `X-Operation-ID`.
 
-Input qualification retains Go's 1 MiB XML / 10 MiB calendar limits, stripped
-DAV paths and negotiated language on problem replies. Generated oversize inputs
-are represented in recordings by length plus SHA-256, while the full bodies
-are sent. Encoded route-prefix rejection mirrors Go's raw-path StripPrefix
-behavior. Recurrence parsing rejects comma RECURRENCE-ID and takes the first
-VALUE/TZID parameter; date-only VTODO input keeps Go's all-day projection.
+`MKCALENDAR` creates one collection directly under the calendar home. It
+requires mailbox mutation authority and records the `caldav-mkcalendar`
+receipt with `caldav_create_calendar`. Success returns 201 and `Location`.
+Nested paths return 403. Scheduling POST and HEAD return 405. CalDAV writes
+leave the outbound mail queue unchanged.
 
-CalDAV opts into shared terminal session admission and uses the verified user
-proof so active mailbox-less guests do not acquire invented mailbox authority.
-`check_user_app_entitlement(user,'calendar')` fails closed before every method;
-a denial mirrors Go's 403 and independent best-effort `audit_write` routine row.
-The denial oracle forces full audit policy, checks actor/IP/action, validates the
-checksum format, and masks its generated digest and timestamp.
+`CalDavRoute::new` warms the process-local timezone cache. Calendar ID and
+TZID jointly identify each definition. Only the request pool reads it under
+verified ownership. The shared hub or direct listener receives
+`timezone_changed`, replaces the catalog and clears old entries. Shutdown
+or last-owner drop stops the task. A failed or incomplete catalog refresh
+invalidates cached entries so requests use the verified owner's database view.
+Tests cover stale reads before notification, normal and incomplete refreshes
+and isolation of a matching TZID in another calendar.
 
-`CalDavRoute::new` warms the process-local cache. The gateway listens for
-`timezone_changed` through the shared hub or its direct listener. Only the
-request pool reads definitions. Reload replaces the catalog and clears old
-entries. Cache misses fetch `owned_timezone` under the verified user and
-calendar. The lifecycle recording checks stale reads before notification and
-refreshed bytes afterward. Shutdown or last-owner drop stops the owned task.
+`dav::lookup_operation` takes the actor/operation lock and checks the
+actor-hashed F17 receipt with fresh enabled-user authority and the expected
+Create, Update, Occurrence or Delete category. Real transport cuts before and
+after COMMIT require a 503 with operation ID, check both users and verify the
+exact durable result without replaying the write.
 
-`dav::lookup_operation` accepts a fresh verified user context and a code-owned
-Create/Update/Occurrence/Delete category. It takes the publisher's actor/operation
-lock and checks the actor-hashed F17 receipt under current enabled identity.
-`recovery_before_commit` / `recovery_after_commit` cut the real transport at the
-COMMIT boundary, require a 503 with operation ID, distinguish absent/committed
-under fresh authority, deny another actor, and compare committed effects with
-the single-create Go recording. Neither path replays the write.
-
-`real_client_sessions` captures two actual python-caldav 3.7.0 sessions: principal
-discovery and configured-calendar CRUD. Permanent replay sends the recorded
-requests through the front door, binds owned resource IDs/versioned ETags, checks
-each HTTP observation plus final effects/NOTIFY, and requires total Go proxies
-zero. Python is needed only for recording; see the CalDAV conformance README.
-
-Production startup snapshots `feature.caldav` to install the route, warms its
-cache before accepting connections, and subscribes to timezone changes.
-`executable_client_sessions` replays the same immutable client transcript against
-the actual gateway executable with shared admission, bundled ON inventory and
-no Go mail upstream; all bytes, effects and zero total proxies must match.
-The catalog covers each method/REPORT command, standalone row-effect artifacts
-extracted from the immutable write observations, twelve status mutants and F17's
-CalDAV audit/notification mutants. The disabled entitlement floors deliberately
-record successful enforcement (403), including foreign and malformed requests.
+The [live CalDAV tests](../../../tests/conformance/caldav/README.md) include
+python-caldav through both the gateway and production executable. They check
+the complete XML response, iCalendar bytes, generated DTSTAMP within the
+request interval, actual framing, receipts, effects and audit. The executable
+installs the route from `feature.caldav`, warms the cache and subscribes to
+timezone changes. Database fault controls exercise per-item rejections,
+missing audit or notifications, and duplicate state increments.
 
 ## CardDAV HTTP slice (#427)
 
-Child DOX: [CardDAV contract](carddav.DOX.md) — native HTTP methods, personal
-contacts and GAL authority, serialization, journal effects and qualification.
+The [CardDAV contract](carddav.DOX.md) covers personal contacts, directory
+visibility, serialization, transaction accounting and live-client tests.
 
-## Security fixes (#512, owner-approved 2026-11-05)
-- Subscription cap (#423): `subscription_count(exec, actor)` counts in the caller's user scope, so it sees its rows under the RLS-bound credential (Go counted on the unscoped pool, saw 0). Mutant `subscription-cap-unscoped`.
-- CalDAV timezone cache (#426/#512): keyed by (calendar, TZID); `timezone_catalog` returns the calendar id. Mutant `caldav-tz-global-key` (golden `propfind-timezone-foreign` re-baselined).
-- GAL (#427/#512): `gal_users` shows a manager's name only when the manager is itself in `directory_visible_users` for the caller. Mutant `gal-manager-disclosed`.
-- Tests: `bins/setjoind/tests/secfix6.rs`, `scripts/dev/test-secfix6-mutants.py`.
+## Ownership checks (#512)
+
+- `subscription_count(exec, actor)` counts rows under the caller's user scope.
+- `timezone_catalog` returns a calendar ID for the composite cache key.
+- `gal_users` exposes a manager's name only when `directory_visible_users`
+  includes that manager for the verified caller.
+- Coverage includes `bins/setjoind/tests/secfix6.rs`, `caldav` and `carddav`.

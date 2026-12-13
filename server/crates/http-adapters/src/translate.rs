@@ -2,13 +2,13 @@
 //! Called by `ChatBRoute` after its feature, entitlement and authentication
 //! chain, which is the chain Go's chat mount applies before the handler.
 //! Mirrors `mailserver/internal/chat/translate.go`.
+use setjoin_http_wire::json_string;
 use crate::assist::{feature_on, typed_problem};
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::Authorized;
 use setjoin_pg::AppPool;
 use setjoin_static::assist as logic;
-use setjoin_static::wellknown::go_json_string;
 
 pub(crate) async fn serve(
     exec: &AppPool,
@@ -37,7 +37,7 @@ pub(crate) async fn serve(
             .await
             .map_err(|_| ())?;
         let fields = crate::chat_channels::decode_fields(&bytes)?;
-        crate::chat_channels::text_field(&fields, "TARGETLOCALE")
+        crate::chat_channels::text_field(&fields, "targetLocale")
     }
     .await;
     let Ok(locale) = locale else {
@@ -109,8 +109,8 @@ pub(crate) async fn serve(
         Some(true) => {
             let after = format!(
                 "{{\"provider\":{},\"targetLocale\":{}}}",
-                go_json_string(&config.model),
-                go_json_string(&locale)
+                json_string(&config.model),
+                json_string(&locale)
             );
             match setjoin_chat::members::translate_egress(
                 &factory, &user, channel, message, &after, nonce,
@@ -150,7 +150,7 @@ pub(crate) async fn serve(
     };
     match logic::complete(&config, &request).await {
         Ok(content) => crate::jmap::reply::response(
-            format!("{{\"translated\":{}}}\n", go_json_string(&content)),
+            format!("{{\"translated\":{}}}\n", json_string(&content)),
             c.identity.proto,
             id,
         ),

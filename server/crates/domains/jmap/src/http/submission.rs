@@ -187,15 +187,7 @@ pub(crate) fn classify_call(
                             Ok(Some(raw))
                         }
                     }
-                    value => {
-                        let kind = match value {
-                            Value::Array(_) => "array",
-                            Value::String(_) => "string",
-                            Value::Bool(_) => "bool",
-                            _ => "number",
-                        };
-                        Err(format!("json: cannot unmarshal {kind} into Go value of type map[string]json.RawMessage"))
-                    }
+                    _ => Err("create must be a JSON object".to_owned()),
                 },
             };
             Arguments::Set(create)

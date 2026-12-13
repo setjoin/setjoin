@@ -1,67 +1,47 @@
 //! Thin OP HTTP adapter. The profile/store live in the Identity domain.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use setjoin_http_wire::html_escape;
+use setjoin_identity::issuance::form;
 use setjoin_identity::oidc;
-pub(super) fn form_error(raw: &str) -> Option<String> {
-    for part in raw.split('&') {
-        if part.contains(';') {
-            return Some("invalid semicolon separator in query".into());
-        }
-        let bytes = part.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                if i + 2 >= bytes.len()
-                    || !bytes[i + 1].is_ascii_hexdigit()
-                    || !bytes[i + 2].is_ascii_hexdigit()
-                {
-                    return Some(format!(
-                        "invalid URL escape {:?}",
-                        String::from_utf8_lossy(&bytes[i..bytes.len().min(i + 3)])
-                    ));
-                }
-                i += 3;
-            } else {
-                i += 1;
+use std::collections::BTreeMap;
+
+async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut fields = form(req.uri().query().unwrap_or("").as_bytes())?;
+    if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH)
+        && req
+            .headers()
+            .get("content-type")
+            .and_then(|s| s.to_str().ok())
+            .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
+    {
+        let raw = setjoin_http_wire::input::read_body(req, 1 << 20)
+            .await
+            .map_err(|_| "invalid request body")?;
+        for (key, value) in form(&raw)? {
+            if fields.insert(key, value).is_some() {
+                return Err("duplicate parameter");
             }
         }
     }
-    None
+    Ok(fields)
 }
-use setjoin_http_wire::html_escape;
-pub(super) fn valid_form(raw: &str) -> String {
-    raw.split('&')
-        .filter(|part| form_error(part).is_none())
-        .collect::<Vec<_>>()
-        .join("&")
-}
+
 fn basic(req: &Request<Body>) -> Result<Option<(String, String)>, ()> {
-    let parsed = (|| {
-        let auth = req.headers().get("authorization")?.to_str().ok()?;
-        let (scheme, value) = auth.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("Basic") {
-            return None;
-        }
-        let raw = STANDARD.decode(value).ok()?;
-        let text = String::from_utf8(raw).unwrap_or_else(|_| "\0:".into());
-        let (id, secret) = text.split_once(':')?;
-        Some((id.to_owned(), secret.to_owned()))
-    })();
-    let Some((id, secret)) = parsed else {
+    let Some(header) = req.headers().get("authorization") else {
         return Ok(None);
     };
-    if form_error(&id.replace(';', "%3B")).is_some()
-        || form_error(&secret.replace(';', "%3B")).is_some()
-    {
-        return Err(());
-    }
-    let decode = |s: &str| {
-        percent_encoding::percent_decode_str(&s.replace('+', " "))
-            .decode_utf8()
-            .map(|s| s.into_owned())
-            .map_err(|_| ())
+    let Some((scheme, value)) = header.to_str().map_err(|_| ())?.split_once(' ') else {
+        return Ok(None);
     };
-    Ok(Some((decode(&id)?, decode(&secret)?)))
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return Ok(None);
+    }
+    let raw = STANDARD.decode(value).map_err(|_| ())?;
+    let text = std::str::from_utf8(&raw).map_err(|_| ())?;
+    let (id, secret) = text.split_once(':').ok_or(())?;
+    let decode = setjoin_http_wire::query::decode_query_component_strict;
+    Ok(Some((decode(id)?, decode(secret)?)))
 }
 
 impl AuthServer {
@@ -97,9 +77,7 @@ impl AuthServer {
     /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
     /// responses, errors included, must never be cached.
     fn oidc_finish(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
-        if req.uri().path() == "/oauth/token"
-            && !setjoin_identity::mutants::on("oidc-token-cacheable")
-        {
+        if req.uri().path() == "/oauth/token" {
             reply.headers_mut().insert(
                 "cache-control",
                 hyper::header::HeaderValue::from_static("no-store"),
@@ -140,78 +118,38 @@ impl AuthServer {
         let reply = boxed(|| self.oidc_oauth_admitted(req)).await;
         self.threat_tail(admitted, reply).await
     }
-    async fn oidc_oauth_admitted(&self, req: Request<Body>) -> Response<Body> {
+    async fn oidc_oauth_admitted(&self, mut req: Request<Body>) -> Response<Body> {
         let method = req.method().clone();
-        let raw_query = req.uri().query().unwrap_or("").to_owned();
-        let url_fields = oidc::form_last(&valid_form(&raw_query));
-        let mut form_failure = form_error(&raw_query);
-        let mut dispatch_grant = setjoin_identity::issuance::query(&valid_form(&raw_query))
-            .get("grant_type")
-            .cloned();
-        let mut fields = std::collections::BTreeMap::new();
-        let (parts, input) = req.into_parts();
-        let raw = input
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        if matches!(method, Method::POST | Method::PUT | Method::PATCH)
-            && parts
-                .headers
-                .get("content-type")
-                .and_then(|s| s.to_str().ok())
-                .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
-        {
-            let input = String::from_utf8_lossy(&raw);
-            if let Some(error) = form_error(&input) {
-                form_failure = Some(error);
-            }
-            if let Some(grant) =
-                setjoin_identity::issuance::query(&valid_form(&input)).get("grant_type")
-            {
-                dispatch_grant = Some(grant.clone());
-            }
-            fields.extend(oidc::form_last(&valid_form(&input)));
-        }
-        fields.extend(url_fields);
-        let req = Request::from_parts(parts, body(raw));
-        if let Some(error) = form_failure.filter(|_| {
-            req.uri().path() != "/oauth/token"
-                && !(req.uri().path() == "/userinfo"
-                    && req
-                        .headers()
-                        .get("authorization")
-                        .and_then(|h| h.to_str().ok())
-                        .is_some_and(|h| {
-                            h.get(..7)
-                                .is_some_and(|p| p.eq_ignore_ascii_case("Bearer "))
-                        }))
-        }) {
-            let reply = match req.uri().path() {
-                "/userinfo" => Self::oidc_plain(401, "access token missing"),
-                "/oauth/introspect" => Self::oidc_plain(
-                    401,
-                    &format!(
+        let mut fields = match request_form(&mut req).await {
+            Ok(fields) => fields,
+            Err(error) => {
+                let reply = match req.uri().path() {
+                    "/userinfo" => Self::oidc_plain(401, "access token missing"),
+                    "/oauth/introspect" => Self::oidc_plain(
+                        401,
+                        &format!(
                         "ErrorType=invalid_request Description=cannot parse form Parent={error}"
                     ),
-                ),
-                "/end_session" => Self::oidc_plain(
-                    500,
-                    &format!(
+                    ),
+                    "/end_session" => Self::oidc_plain(
+                        500,
+                        &format!(
                         "ErrorType=invalid_request Description=error parsing form Parent={error}"
                     ),
-                ),
-                "/revoke" => Self::oidc_error(oidc::OAuthError::new(
-                    "invalid_request",
-                    "unable to parse request",
-                )),
-                _ => Self::oidc_error(oidc::OAuthError::new(
-                    "invalid_request",
-                    "error parsing form",
-                )),
-            };
-            return self.oidc_finish(&req, reply);
-        }
+                    ),
+                    "/revoke" => Self::oidc_error(oidc::OAuthError::new(
+                        "invalid_request",
+                        "unable to parse request",
+                    )),
+                    _ => Self::oidc_error(oidc::OAuthError::new(
+                        "invalid_request",
+                        "error parsing form",
+                    )),
+                };
+                return self.oidc_finish(&req, reply);
+            }
+        };
+        let dispatch_grant = fields.get("grant_type").cloned();
         let credentials = match if req.uri().path() == "/revoke"
             || req.uri().path() == "/oauth/introspect"
             || (req.uri().path() == "/oauth/token"
@@ -442,40 +380,38 @@ impl AuthServer {
             Ok(staged) => staged,
             Err(reply) => return reply,
         };
-        let bypass = (staged.method() == &Method::OPTIONS
-            && setjoin_identity::mutants::on("oidc-callback-options-bypass"))
-            || setjoin_identity::mutants::on("oidc-callback-anonymous");
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
             Err(reply) => return reply,
         };
-        let reply = boxed(|| self.oidc_callback_admitted(req, bypass)).await;
+        let reply = boxed(|| self.oidc_callback_admitted(req)).await;
         self.threat_tail(admitted, reply).await
     }
-    async fn oidc_callback_admitted(&self, req: Request<Body>, bypass: bool) -> Response<Body> {
+    async fn oidc_callback_admitted(&self, req: Request<Body>) -> Response<Body> {
         // Owner-approved security fix 2026-11-05 (#523): the callback mints the
         // code for the browser session that completed the request, never for an
         // anonymous or foreign caller holding only the request id.
         // Only a real CORS preflight (answered above) is sessionless; any other
         // method, OPTIONS included, must present the bound user's session.
-        let session = if bypass {
-            None
-        } else {
-            match self.totp_session(&req) {
-                Ok(s) => Some(s),
-                Err(r) => return r,
-            }
+        let session = match self.totp_session(&req) {
+            Ok(s) => s,
+            Err(r) => return r,
         };
-        let fields = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Ok(fields) = form(req.uri().query().unwrap_or("").as_bytes()) else {
+            return self.oidc_cors(
+                &req,
+                Self::oidc_plain(400, "invalid authorization callback"),
+            );
+        };
         let id = fields.get("id").map(String::as_str).unwrap_or("");
         let reply=async {
             if id.is_empty(){return Self::oidc_plain(400,"auth request callback is missing id");}
             let request=match oidc::request(&self.auth_db,id).await {
                 Ok(Some(r))=>r,
-                Ok(None)=>return Self::oidc_plain(400,"auth request not found: no rows in result set"),
+                Ok(None)=>return Self::oidc_plain(400,"auth request not found"),
                 Err(_)=>return Self::oidc_plain(400,"auth request not found"),
             };
-            if let Some(session)=&session{if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found: no rows in result set");}}
+            if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found");}
             if !request.done(){return Self::oidc_callback_error(req.method(),&request,"interaction_required","Unfortunately, the user may be not logged in and/or additional interaction is required.");}
             if let Err(error)=oidc::client(&self.auth_db,request.client()).await{return Self::oidc_callback_error(req.method(),&request,"server_error",&error);}
             let Some(cipher) = self.oidc_cipher.as_ref() else {
@@ -579,15 +515,15 @@ impl AuthServer {
             format!("op-complete|{}|{anchor}|{id}", session.user())
         };
         let invalid = || Self::failure(400, "Invalid authorization request", "");
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Ok(query) = form(req.uri().query().unwrap_or("").as_bytes()) else {
+            return invalid();
+        };
         if browse {
             let id = query.get("id").map(String::as_str).unwrap_or("");
             if id.is_empty() || id.len() > 256 {
                 return invalid();
             }
-            if setjoin_identity::mutants::on("oidc-complete-get-bind") {
-                return self.oidc_bind(&method, &session, id).await;
-            }
+
             let pending = match oidc::request(&self.auth_db, id).await {
                 Ok(Some(r)) if r.user().is_none() && !r.done() => r,
                 _ => return invalid(),
@@ -620,9 +556,9 @@ impl AuthServer {
                 }),
             );
         }
-        let skip = setjoin_identity::mutants::on("oidc-complete-no-csrf");
+
         let (headers, scheme) = Self::csrf_context(&req);
-        if !skip && !setjoin_authz::csrf::allows(&headers, scheme) {
+        if !setjoin_authz::csrf::allows(&headers, scheme) {
             return finish_response(
                 Response::builder()
                     .status(403)
@@ -641,13 +577,18 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return invalid(),
         };
-        let form = oidc::form_last(&String::from_utf8_lossy(&raw));
+        let Ok(form) = form(&raw) else {
+            return invalid();
+        };
+        if form.keys().any(|name| query.contains_key(name)) {
+            return invalid();
+        }
         let id = form.get("id").map(String::as_str).unwrap_or("");
         if id.is_empty() || id.len() > 256 {
             return invalid();
         }
         let token = form.get("csrf").map(String::as_str).unwrap_or("");
-        if !skip && !cipher.csrf_valid(&binding(id), token) {
+        if !cipher.csrf_valid(&binding(id), token) {
             return finish_response(
                 Response::builder()
                     .status(403)
@@ -775,45 +716,24 @@ impl AuthServer {
         let reply = boxed(|| self.oidc_authorize_admitted(req)).await;
         self.threat_tail(admitted, reply).await
     }
-    async fn oidc_authorize_admitted(&self, req: Request<Body>) -> Response<Body> {
+    async fn oidc_authorize_admitted(&self, mut req: Request<Body>) -> Response<Body> {
         let method = req.method().clone();
-        let raw_query = req.uri().query().unwrap_or("").to_owned();
-        let url_fields = oidc::form_last(&valid_form(&raw_query));
-        let mut form_failure = form_error(&raw_query);
-        let mut dispatch_grant = setjoin_identity::issuance::query(&valid_form(&raw_query))
-            .get("grant_type")
-            .cloned();
-        let mut fields = std::collections::BTreeMap::new();
-        let (parts, input) = req.into_parts();
-        let raw = input
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
-        if matches!(method, Method::POST | Method::PUT | Method::PATCH)
-            && parts
-                .headers
-                .get("content-type")
-                .and_then(|s| s.to_str().ok())
-                .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
-        {
-            let input = String::from_utf8_lossy(&raw);
-            if let Some(error) = form_error(&input) {
-                form_failure = Some(error);
+        let fields = match request_form(&mut req).await {
+            Ok(fields) => fields,
+            Err(error) => {
+                return self.oidc_cors(
+                    &req,
+                    Self::oidc_plain(
+                        400,
+                        &format!(
+                        "ErrorType=invalid_request Description=cannot parse form Parent={error}"
+                    ),
+                    ),
+                )
             }
-            if let Some(grant) =
-                setjoin_identity::issuance::query(&valid_form(&input)).get("grant_type")
-            {
-                dispatch_grant = Some(grant.clone());
-            }
-            fields.extend(oidc::form_last(&valid_form(&input)));
-        }
-        fields.extend(url_fields);
-        let req = Request::from_parts(parts, body(raw));
+        };
         let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or("");
-        let _ = dispatch_grant;
         let reply=async {
-            if let Some(error)=form_failure{return Self::oidc_plain(400,&format!("ErrorType=invalid_request Description=cannot parse form Parent={error}"));}
             let max_age=match fields.get("max_age"){
                 None=>None,
                 Some(v)=>match v.parse::<u64>().ok().and_then(|n|i64::try_from(n).ok()){
@@ -836,7 +756,7 @@ impl AuthServer {
                 return Self::oidc_redirect(&method,&oidc::query_response(get("redirect_uri"),&[("error",kind),("error_description",description),("state",get("state"))],get("response_mode")=="fragment" || (get("response_mode").is_empty() && matches!(get("response_type"),"id_token"|"id_token token"))));
             }
             // OAuth 2.1 (#523): a confidential client without a PKCE challenge would only get an unredeemable code.
-            if !client.public&&get("code_challenge").is_empty()&&!setjoin_identity::mutants::on("oidc-confidential-authorize-no-pkce"){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
+            if !client.public&&get("code_challenge").is_empty(){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
             if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().and_then(|k|k.verify(get("id_token_hint"))).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
             if !get("request").is_empty(){return fail("request_not_supported","");}
             // #306: prompt=none must never redirect to an interactive login/consent handoff.
@@ -861,5 +781,26 @@ impl AuthServer {
             }
         }.await;
         self.oidc_cors(&req, reply)
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::form;
+
+    #[test]
+    fn oidc_rejects_invalid_encoded_utf8_and_duplicate_parameters() {
+        for raw in [
+            "id=%ff",
+            "c%F0%9F%92=1",
+            "state=ok&%73tate=different",
+            "id=%2",
+        ] {
+            assert!(form(raw.as_bytes()).is_err(), "{raw}");
+        }
+        assert!(form(b"id=\xf0\x9f\x92").is_err());
+        let fields = form(b"id=%E9%9B%AA&state=x+y").unwrap();
+        assert_eq!(fields["id"], "雪");
+        assert_eq!(fields["state"], "x y");
     }
 }

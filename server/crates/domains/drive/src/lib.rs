@@ -156,8 +156,8 @@ async fn admin_read_json(
     values: &[&(dyn ToSql + Sync)],
 ) -> Result<Value, StatementFailure> {
     let mut tx = factory.begin_admin_read(proof).await?;
-    let rows = tx.query_iterated_contract(contract, values).await?;
-    let _ = tx.finish().await;
+    let rows = tx.query_contract(contract, values).await?;
+    tx.finish().await?;
     decode_json_rows(&rows)
 }
 
@@ -271,13 +271,9 @@ pub async fn oversight(
     user: i64,
 ) -> Result<Option<Value>, StatementFailure> {
     let domain = proof.enforced_domain_scope().unwrap_or(0);
-    let rows = match factory
+    let rows = factory
         .run_admin_read_contract(proof, &sql::ADMIN_OVERSIGHT_USER, &[&user, &domain])
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return Ok(None),
-    };
+        .await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };

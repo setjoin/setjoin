@@ -36,9 +36,10 @@ proptest! {
         rt.block_on(async {
             let mut slice: &[u8] = &raw;
             let mut reader = BufReader::new(&mut slice);
-            if let Ok(Line::Bytes(line)) = command(&mut reader).await {
+            if let Ok(Line::Command(line)) = command(&mut reader).await {
                 assert!(line.len() <= 4096);
-                assert!(!line.contains(&b'\n'));
+                assert!(!line.contains(['\r','\n','\0']));
+                assert!(raw.starts_with(format!("{line}\r\n").as_bytes()));
             }
             let mut slice2: &[u8] = &raw;
             let mut reader2 = BufReader::new(&mut slice2);
@@ -65,7 +66,7 @@ proptest! {
         let mut wire = Vec::new();
         for line in &lines {
             expected.extend_from_slice(line.as_bytes());
-            expected.push(b'\n');
+            expected.extend_from_slice(b"\r\n");
             if line.starts_with('.') {
                 wire.push(b'.');
             }

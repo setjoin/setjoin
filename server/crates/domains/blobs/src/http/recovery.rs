@@ -139,33 +139,10 @@ pub async fn handle_recovery(
         let Some(artifact) = recovery_uuid(raw_artifact) else {
             return problem(400, "invalid recovery identifier", scheme, &request_id);
         };
-        let mut bytes = Vec::new();
-        let mut oversized = false;
-        while let Some(frame) = req.body_mut().frame().await {
-            let Ok(frame) = frame else {
-                return problem(400, "invalid recovery request", scheme, &request_id);
-            };
-            if let Some(data) = frame.data_ref() {
-                let remaining = (1 << 20usize) - bytes.len();
-                bytes.extend_from_slice(&data[..data.len().min(remaining)]);
-                if data.len() > remaining {
-                    oversized = true;
-                    break;
-                }
-            }
-        }
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        let Ok(value) = ForkRequest::deserialize(&mut decoder) else {
-            return problem(400, "invalid recovery request", scheme, &request_id);
+        let value = match read_command::<ForkRequest>(&mut req).await {
+            Ok(value) => value,
+            Err(detail) => return problem(400, detail, scheme, &request_id),
         };
-        if oversized || decoder.end().is_err() {
-            return problem(
-                400,
-                "recovery request must contain exactly one JSON object",
-                scheme,
-                &request_id,
-            );
-        }
         let Some(device) = recovery_uuid(&value.device_id) else {
             return problem(400, "invalid recovery device id", scheme, &request_id);
         };
@@ -294,7 +271,7 @@ async fn try_commit(
             "replayed": true
         });
         return setjoin_http_wire::response::json_response(
-            setjoin_http_wire::go_json(&value),
+            setjoin_http_wire::json_line(&value),
             StatusCode::OK,
             scheme,
             &request_id,
@@ -392,7 +369,7 @@ async fn try_commit(
                 Ok(mut value) => {
                     value["objectRef"] = meta.digest.into();
                     setjoin_http_wire::response::json_response(
-                        setjoin_http_wire::go_json(&value),
+                        setjoin_http_wire::json_line(&value),
                         StatusCode::OK,
                         scheme,
                         &request_id,
@@ -610,39 +587,23 @@ pub(crate) fn rejection_response(
     )
 }
 
-#[derive(Default)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ForkRequest {
     device_id: String,
 }
 
-impl<'de> Deserialize<'de> for ForkRequest {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = ForkRequest;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a recovery fork request")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(ForkRequest::default())
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut fields: M,
-            ) -> Result<Self::Value, M::Error> {
-                let mut result = ForkRequest::default();
-                while let Some(name) = fields.next_key::<String>()? {
-                    if !name.eq_ignore_ascii_case("deviceId") {
-                        return Err(serde::de::Error::unknown_field(&name, &["deviceId"]));
-                    }
-                    if let Some(value) = fields.next_value::<Option<String>>()? {
-                        result.device_id = value;
-                    }
-                }
-                Ok(result)
-            }
+pub(super) async fn read_command<T: serde::de::DeserializeOwned>(
+    req: &mut Request<Body>,
+) -> Result<T, &'static str> {
+    use setjoin_http_wire::input::{read_bounded_json, JsonBodyError, Object};
+
+    match read_bounded_json::<Object<T>>(req, 1 << 20).await {
+        Ok(Object(command)) => Ok(command),
+        Err(JsonBodyError::Trailing) => {
+            Err("recovery request must contain exactly one JSON object")
         }
-        decoder.deserialize_any(Fields)
+        Err(JsonBodyError::Invalid | JsonBodyError::TooLarge) => Err("invalid recovery request"),
     }
 }
 

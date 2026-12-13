@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Author IMAP LIST/STATUS/EXPUNGE/CLOSE/CREATE/DELETE/RENAME/COPY/MOVE/APPEND/IDLE
-stimuli (#345). Stimuli only: the Go recorder (listener_oracle_session_record_test.go)
-fills `response` and `effects`. Same step grammar as messages_cases.py."""
+"""Author folder and message transfer requests, APPEND literals and IDLE."""
 import json
 from pathlib import Path
 
@@ -9,12 +7,12 @@ ROOT = Path(__file__).resolve().parent
 TOKENS = {u: f"imap3-app-token-{u}" for u in ("alice", "bob", "dave", "erin")}
 
 
-def step(request, until, **extra):
-    return dict(request=request, until=until, **extra)
+def step(request, **extra):
+    return dict(request=request, **extra)
 
 
 def cmd(tag, text):
-    return step(f"{tag} {text}\r\n", tag)
+    return step(f"{tag} {text}\r\n")
 
 
 def login(tag="l1", user="alice"):
@@ -32,7 +30,7 @@ def sql(text):
 def append(tag, head, data):
     """APPEND with a synchronising literal: wait for the continuation, send the data."""
     size = len(data.encode())
-    return [step(f"{tag} APPEND {head} {{{size}}}\r\n", "+"), step(data + "\r\n", tag)]
+    return [step(f"{tag} APPEND {head} {{{size}}}\r\n"), step(data + "\r\n")]
 
 
 def on(conn, steps):
@@ -195,7 +193,7 @@ def build():
         cmd("g09", "FETCH 1:* (UID)"), cmd("g10", "COPY 1 Label"), select("Project", "g11"), cmd("g12", "FETCH 1:* (UID)"),
         cmd("g13", "UID COPY 1:* Dup"), cmd("g14", "UID MOVE 1:* Reports"), select("Reports", "g15"), cmd("g16", "UID FETCH 1:* (UID)"),
     ]))
-    s.append(run("copy-move-null-uid-fails-command", [
+    s.append(run("copy-move-with-null-message-uid", [
         login(), select(),
         sql("INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,body_text,size_bytes,thread_id,imap_uid,raw_ref,received_at) "
             "VALUES (9345199,9345021,0,'<mid-null@imap3.test>','null uid','x@example.com','[]','[]','b',1,'t99',NULL,'imap3/99','2025-03-07 13:23:33+00');"
@@ -216,9 +214,9 @@ def build():
         cmd("q01", "APPEND Inbox {0}"), cmd("q02", "APPEND Inbox {-1}"), cmd("q03", "APPEND Inbox {x}"), cmd("q04", "APPEND Inbox {50000001}"),
         cmd("q05", "APPEND Inbox {5+}"), cmd("q06", "APPEND Inbox"), cmd("q07", "APPEND"), cmd("q08", "APPEND {5}"),
         *append("q09", "( )", "12345"), cmd("q10", "APPEND Inbox 5}"), cmd("q11", "APPEND Inbox {}"),
-        step("q12 APPEND Inbox {1}{2}\r\n", "+"), step("hi\r\n", "q12"),
-        step("q13 APPEND Inbox {+5}\r\n", "+"), step("hello\r\n", "q13"),
-        step("q14 APPEND Inbox {05}\r\n", "+"), step("hello\r\n", "q14"),
+        step("q12 APPEND Inbox {1}{2}\r\n"), step("hi\r\n"),
+        step("q13 APPEND Inbox {+5}\r\n"), step("hello\r\n"),
+        step("q14 APPEND Inbox {05}\r\n"), step("hello\r\n"),
         cmd("r01", "STATUS Inbox (MESSAGES UNSEEN UIDNEXT)"), cmd("r02", "STATUS Project (MESSAGES)"), cmd("r03", "STATUS Dup (MESSAGES)"),
         cmd("r04", "SELECT Inbox"), cmd("r05", "FETCH 1:6"), cmd("r06", "SEARCH ALL"),
         cmd("r07", "EXAMINE Inbox"), *[cmd("r08", "APPEND Inbox {3}")],
@@ -239,20 +237,20 @@ def build():
         select(tag="m4"), cmd("m5", "FETCH 1:6 (UID)"), cmd("m6", "UID SEARCH ALL"), cmd("m7", "STATUS Inbox (UIDNEXT MESSAGES)"),
     ]))
     s.append(run("idle-forms", [
-        cmd("i00", "IDLE"), login(), cmd("i01", "IDLE"), step("DONE\r\n", "i01"), cmd("i02", "NOOP"),
-        select(), cmd("i03", "IDLE"), step("NOOP\r\n", "none"), step("done\r\n", "none"), step("  DONE  \r\n", "i03"),
-        cmd("i04", "IDLE"), step("DONE extra\r\n", "none"), step("\r\n", "none"), step("DONE\r\n", "i04"),
-        step("i05 IDLE\r\nDONE\r\ni06 NOOP\r\n", "i06"), step("i07 IDLE\r\nDONE\r\nDONE\r\ni08 NOOP\r\n", "i08"),
-        cmd("i09", "idle"), step("DONE\r\n", "i09"), cmd("i10", "UNSELECT"), cmd("i11", "IDLE"), step("DONE\r\n", "i11"),
-        cmd("i12", "IDLE extra args"), step("DONE\r\n", "i12"), cmd("i13", "EXAMINE Inbox"), cmd("i14", "IDLE"), step("DONE\r\n", "i14"),
+        cmd("i00", "IDLE"), login(), cmd("i01", "IDLE"), step("DONE\r\n"), cmd("i02", "NOOP"),
+        select(), cmd("i03", "IDLE"), step("NOOP\r\n"), step("done\r\n"), step("  DONE  \r\n"),
+        cmd("i04", "IDLE"), step("DONE extra\r\n"), step("\r\n"), step("DONE\r\n"),
+        step("i05 IDLE\r\nDONE\r\ni06 NOOP\r\n"), step("i07 IDLE\r\nDONE\r\nDONE\r\ni08 NOOP\r\n"),
+        cmd("i09", "idle"), step("DONE\r\n"), cmd("i10", "UNSELECT"), cmd("i11", "IDLE"), step("DONE\r\n"),
+        cmd("i12", "IDLE extra args"), step("DONE\r\n"), cmd("i13", "EXAMINE Inbox"), cmd("i14", "IDLE"), step("DONE\r\n"),
         cmd("i15", "STORE 1 +FLAGS (\\Seen)"),
-        cmd("i16", "IDLE"), step("a" * 65536 + "\r\n", "none"), step("i17 NOOP\r\n", "i17"),
+        cmd("i16", "IDLE"), step("a" * 65536 + "\r\n"), step("i17 NOOP\r\n"),
     ]))
     s.append(run("idle-eof-ends-session", [
-        login(), select(), cmd("j1", "IDLE"), step("DONE\r\nj2 LOGOUT\r\n", "j2"), step("", "eof"),
+        login(), select(), cmd("j1", "IDLE"), step("DONE\r\nj2 LOGOUT\r\n"), step(""),
     ]))
     s.append(run("idle-line-limit", [
-        login(), cmd("k1", "IDLE"), step("a" * 70000 + "\r\n", "none"), step("k3 NOOP\r\n", "k3"),
+        login(), cmd("k1", "IDLE"), step("a" * 70000 + "\r\n"), step("k3 NOOP\r\n"),
     ]))
     for user, mb in (("alice", 9345021), ("dave", 9345023), ("erin", 9345024)):
         s.append(run(f"list-all-parented-{user}", [
@@ -273,17 +271,17 @@ def build():
         login(), sql("UPDATE tags SET imap_expose=FALSE WHERE mailbox_id=9345021"), cmd("o01", "LIST"), cmd("o02", "STATUS Inbox (MESSAGES)"),
         cmd("o03", "SELECT Inbox"), cmd("o04", "CREATE Back"), cmd("o05", "LIST"),
     ]))
-    # Go panics (recovered by handleConn, which closes the socket without a reply).
-    s.append(run("append-panic-shapes-close-connection", [
-        login(), step("p1 APPEND 5}\r\n", "eof"),
+    # Reversed parentheses and missing literal delimiters must receive BAD.
+    s.append(run("append-missing-literal-opener", [
+        login(), step("p1 APPEND 5}\r\n"),
     ]))
-    s.append(run("append-paren-order-panic-after-literal", [
-        login(), step("p1 APPEND Inbox ) ( {3}\r\n", "+"), step("abc\r\n", "eof"),
+    s.append(run("append-reversed-flag-parentheses", [
+        login(), step("p1 APPEND Inbox ) ( {3}\r\n"), step("abc\r\n"),
     ]))
     s.append(run("append-short-literal-then-eof", [
-        login(), step("p1 APPEND Inbox {10}\r\n", "+"), step("abc", "eof", shutdown=True),
+        login(), step("p1 APPEND Inbox {10}\r\n"), step("abc", shutdown=True),
     ]))
-    s.append(run("serverbug-gone-and-unknown", [
+    s.append(run("unsupported-commands", [
         login(), cmd("u1", "FOO"), cmd("u2", "XYZZY a b"), cmd("u3", "UID FOO 1"), cmd("u4", "UID"), cmd("u5", "CHECK"),
         cmd("u6", "GETQUOTA Inbox"), cmd("u7", "SORT (DATE) UTF-8 ALL"), cmd("u8", "THREAD REFERENCES UTF-8 ALL"),
         cmd("u9", "EXPUNGE"), cmd("ua", "CLOSE"), cmd("ub", "UNSELECT"), cmd("uc", "UID EXPUNGE 1"), cmd("ud", "COMPRESS DEFLATE"),

@@ -889,37 +889,7 @@ fn egress_info(pairs: &Pairs) -> Result<EgressInfo, ()> {
     })
 }
 
-/// `google/uuid.Parse`: canonical, `urn:uuid:` prefixed, braced or 32 plain
-/// hex digits. Returns the canonical lower-case form.
-pub fn parse_uuid(raw: &str) -> Option<String> {
-    let hex = match raw.len() {
-        36 => raw,
-        45 => raw.strip_prefix("urn:uuid:")?,
-        38 => raw.strip_prefix('{')?.strip_suffix('}')?,
-        32 => {
-            return raw.bytes().all(|b| b.is_ascii_hexdigit()).then(|| {
-                let l = raw.to_ascii_lowercase();
-                format!(
-                    "{}-{}-{}-{}-{}",
-                    &l[..8],
-                    &l[8..12],
-                    &l[12..16],
-                    &l[16..20],
-                    &l[20..]
-                )
-            })
-        }
-        _ => return None,
-    };
-    let b = hex.as_bytes();
-    if b.len() != 36 || [8, 13, 18, 23].iter().any(|i| b[*i] != b'-') {
-        return None;
-    }
-    hex.bytes()
-        .enumerate()
-        .all(|(i, c)| [8, 13, 18, 23].contains(&i) || c.is_ascii_hexdigit())
-        .then(|| hex.to_ascii_lowercase())
-}
+pub use setjoin_contracts::ids::parse_uuid;
 
 fn names(v: &Value, list: &str, field: &str) -> Vec<String> {
     v.get(list)

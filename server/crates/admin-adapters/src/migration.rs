@@ -4,18 +4,15 @@
 //! `requireMailPerm` (reads) or `requireMailPipeline` (writes and the consent
 //! start), then `requireOrgWideSurface`, from the live governed grants.
 use crate::admin_identity_input::query;
-use crate::mailboxes::{
-    bare, body, json_body, segment, segment_path, unknown_outcome, worker_write_contract,
-};
+use crate::mailboxes::{json_body, segment, segment_path, unknown_outcome, worker_write_contract};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, PrincipalError, TxFactory, UserPrincipal};
 use setjoin_authz::token::KeySource;
+use setjoin_http_wire::input::Object;
 use setjoin_mailboxes::migration as db;
 use setjoin_mailboxes::private_policy;
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
-use std::fmt;
 use std::sync::Arc;
 
 pub struct MigrationRoute<K: KeySource + 'static> {
@@ -44,21 +41,9 @@ pub fn public_host_usable(host: &str) -> bool {
 /// query-escaped and `redirect_uri` is built from the configured public host, never from the
 /// client-supplied `Host` header (frozen Go concatenated the stored client id unescaped and
 /// trusted the Host header, so a poisoned Host steered the consent to an attacker's host).
-pub fn consent_url(
-    auth_base: &str,
-    client_id: &str,
-    public_host: &str,
-    request_host: &str,
-    token: &str,
-) -> String {
-    let restored = setjoin_contracts::mutants::on("m365-consent-untrusted");
-    let host = if restored { request_host } else { public_host };
-    let client = if restored {
-        client_id.to_owned()
-    } else {
-        query_escape(client_id)
-    };
-    let redirect = format!("https://{host}/admin/migration/m365/callback");
+pub fn consent_url(auth_base: &str, client_id: &str, public_host: &str, token: &str) -> String {
+    let client = query_escape(client_id);
+    let redirect = format!("https://{public_host}/admin/migration/m365/callback");
     format!(
         "{auth_base}/organizations/adminconsent?client_id={client}&redirect_uri={}&state={}",
         query_escape(&redirect),
@@ -160,55 +145,77 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
         .map(|(_, _, action)| *action)
 }
 
-body!(ImapBody {
-    host: String = "host",
-    port: i64 = "port",
-    tls_mode: String = "tls_mode",
-    private_hosts: Vec<Option<String>> = "private_hosts",
-    private_cidrs: Vec<Option<String>> = "private_cidrs"
-});
-body!(EwsBody {
-    url: String = "serverurl",
-    username: String = "username",
-    password: String = "password",
-    auth_mode: String = "authmode",
-    insecure: bool = "insecureskipverify",
-    private_hosts: Vec<Option<String>> = "privatehosts",
-    private_cidrs: Vec<Option<String>> = "privatecidrs"
-});
-body!(StartTarget {
-    source_email: String = "source_email",
-    target_email: String = "target_email",
-    password: String = "password"
-});
-body!(StartBody {
-    source_type: String = "source_type",
-    auth_mode: String = "auth_mode",
-    targets: Vec<StartTarget> = "targets",
-    imap_host: String = "imap_host",
-    imap_port: i64 = "imap_port",
-    imap_ssl: Option<bool> = "imap_ssl",
-    ews_url: String = "ews_url",
-    ews_username: String = "ews_username",
-    ews_password: String = "ews_password"
-});
-body!(TestBody {
-    source_type: String = "source_type",
-    host: String = "host",
-    port: i64 = "port",
-    ssl: Option<bool> = "ssl",
-    url: String = "url",
-    username: String = "username",
-    password: String = "password"
-});
-body!(M365Body {
-    client_id: String = "client_id",
-    client_secret: String = "client_secret",
-    tenant_id: String = "tenant_id",
-    cloud: String = "cloud",
-    source_email: String = "source_email",
-    source_user_id: String = "source_user_id"
-});
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ImapBody {
+    host: String,
+    port: i64,
+    tls_mode: String,
+    private_hosts: Vec<Option<String>>,
+    private_cidrs: Vec<Option<String>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EwsBody {
+    #[serde(rename = "serverURL")]
+    url: String,
+    username: String,
+    password: String,
+    #[serde(rename = "authMode")]
+    auth_mode: String,
+    #[serde(rename = "insecureSkipVerify")]
+    insecure: bool,
+    #[serde(rename = "privateHosts")]
+    private_hosts: Vec<Option<String>>,
+    #[serde(rename = "privateCIDRs")]
+    private_cidrs: Vec<Option<String>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StartTarget {
+    source_email: String,
+    target_email: String,
+    password: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StartBody {
+    source_type: String,
+    auth_mode: String,
+    targets: Vec<Object<StartTarget>>,
+    imap_host: String,
+    imap_port: i64,
+    imap_ssl: Option<bool>,
+    ews_url: String,
+    ews_username: String,
+    ews_password: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TestBody {
+    source_type: String,
+    host: String,
+    port: i64,
+    ssl: Option<bool>,
+    url: String,
+    username: String,
+    password: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct M365Body {
+    client_id: String,
+    client_secret: String,
+    tenant_id: String,
+    cloud: String,
+    source_email: String,
+    source_user_id: String,
+}
 
 fn flat(items: Vec<Option<String>>) -> Vec<String> {
     items.into_iter().map(Option::unwrap_or_default).collect()
@@ -271,7 +278,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
         let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let Some(auth) = setjoin_authz::authorize_request(
                 &exec,
@@ -282,16 +289,16 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
             )
             .await
             else {
-                return bare(401, "Unauthorized", &c, "");
+                return c.problem(401, "Unauthorized", "");
             };
             let worker_pool_exec = runner.as_ref().map(|r| &r.worker).unwrap_or(&worker);
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let path = r.uri().path().to_owned();
             let go_path = segment_path(&path);
@@ -303,7 +310,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 match factory.mint_admin_from_authorized(&auth, &client_ip).await {
                     Ok(admin) => Some(admin),
                     Err(PrincipalError::Unavailable(_)) => {
-                        return bare(503, "service unavailable", &c, "");
+                        return c.problem(503, "service unavailable", "");
                     }
                     Err(_) => None,
                 }
@@ -322,7 +329,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             // `requireOrgWideSurface`: a domain-scoped principal is refused, audited.
             let scope = admin.enforced_domain_scope().unwrap_or(0);
@@ -333,7 +340,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     &factory, &user, &go_path, &detail, operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let head = r.method() == Method::HEAD;
             let reply = |body: String| {
@@ -349,7 +356,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 }
                 response
             };
-            let problem = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let problem = |status: u16, detail: &str| c.problem(status, detail, &id);
             let status_only = |status: u16| {
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
@@ -592,7 +599,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 }
                 Action::Cancel | Action::Retry | Action::Pause | Action::Resume => {
                     let Some(runner) = &runner else {
-                        return bare(503, "service unavailable", &c, "");
+                        return c.problem(503, "service unavailable", "");
                     };
                     let Ok(job) = job_id() else {
                         return problem(400, "invalid job id");
@@ -654,9 +661,9 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 }
                 Action::TestConnection => {
                     let Some(runner) = &runner else {
-                        return bare(503, "service unavailable", &c, "");
+                        return c.problem(503, "service unavailable", "");
                     };
-                    let Ok(body) = buffered::<TestBody>(&mut r).await else {
+                    let Ok(body) = json_body::<TestBody>(&mut r).await else {
                         return problem(400, "invalid JSON body");
                     };
                     match body.source_type.as_str() {
@@ -758,9 +765,9 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 }
                 Action::Start => {
                     let Some(runner) = &runner else {
-                        return bare(503, "service unavailable", &c, "");
+                        return c.problem(503, "service unavailable", "");
                     };
-                    let Ok(body) = buffered::<StartBody>(&mut r).await else {
+                    let Ok(body) = json_body::<StartBody>(&mut r).await else {
                         return problem(400, "invalid JSON body");
                     };
                     start(&factory, &proof, runner, body, operation, &problem, &c, &id).await
@@ -782,9 +789,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     // Owner-approved security fix #531 (2026-11-06): with HOSTNAME unset, empty or
                     // "localhost" the consent redirect would be https://localhost (frozen Go
                     // trusted the request Host instead); refuse rather than steer the consent.
-                    if !public_host_usable(&public_host)
-                        && !setjoin_contracts::mutants::on("m365-connect-localhost")
-                    {
+                    if !public_host_usable(&public_host) {
                         return text_error(503, "public hostname is not configured", &c, &id);
                     }
                     let cloud = match query(r.uri(), "cloud").unwrap_or_default().as_str() {
@@ -829,15 +834,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         .chain(b.iter())
                         .map(|x| format!("{x:02x}"))
                         .collect();
-                    let host = r
-                        .headers()
-                        .get("host")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned)
-                        .or_else(|| r.uri().authority().map(|a| a.to_string()))
-                        .unwrap_or_default();
-                    let consent =
-                        consent_url(auth_base, &cfg.client_id, &public_host, &host, &token);
+                    let consent = consent_url(auth_base, &cfg.client_id, &public_host, &token);
                     // hexEscapeNonASCII
                     let mut location = String::new();
                     for b in consent.bytes() {
@@ -860,7 +857,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         hyper::header::HeaderValue::from_str(&cookie),
                     ) else {
                         // A value the header writer would have rewritten: let Go answer.
-                        return bare(503, "service unavailable", &c, "");
+                        return c.problem(503, "service unavailable", "");
                     };
                     match db::mint_consent(&factory, &user, &token, &cloud, 600, operation).await {
                         CommandOutcome::Committed(()) => {}
@@ -925,7 +922,7 @@ async fn save(
     .await
     {
         CommandOutcome::Committed(_) => None,
-        CommandOutcome::RolledBack(_) => Some(bare(500, "save failed", c, id)),
+        CommandOutcome::RolledBack(_) => Some(c.problem(500, "save failed", id)),
         CommandOutcome::Unknown { operation } => Some(unknown_outcome(operation, c, id)),
     }
 }
@@ -979,7 +976,7 @@ async fn start(
     if body
         .targets
         .iter()
-        .any(|t| t.source_email.is_empty() || t.target_email.is_empty())
+        .any(|Object(t)| t.source_email.is_empty() || t.target_email.is_empty())
     {
         return problem(400, "every target needs source_email and target_email");
     }
@@ -995,7 +992,7 @@ async fn start(
     };
     let mut ids: Vec<i64> = vec![];
     let mut first_error = String::new();
-    for (index, target) in body.targets.iter().enumerate() {
+    for (index, Object(target)) in body.targets.iter().enumerate() {
         let mut config = serde_json::json!({
             "use_global_auth": use_global,
             "source_type": body.source_type,
@@ -1097,34 +1094,6 @@ async fn start(
     );
     *response.status_mut() = hyper::StatusCode::CREATED;
     response
-}
-
-/// The first value of a JSON body, read the way Go's decoder does, with the bytes put
-/// back so the request can still be forwarded untouched.
-async fn buffered<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > (1usize << 20).saturating_sub(bytes.len()) {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let parsed = match serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<T>()
-        .next()
-    {
-        Some(Ok(value)) => Ok(value),
-        _ => Err(()),
-    };
-    *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(bytes))
-        .map_err(|never| -> crate::BoxError { match never {} })
-        .boxed();
-    parsed
 }
 
 #[allow(clippy::too_many_arguments)]

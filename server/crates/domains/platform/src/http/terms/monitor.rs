@@ -1,31 +1,51 @@
-//! Group `monitor`: `GET /admin/monitor/live` and `GET /admin/reports/summary`, both
-//! behind `requireMailPerm` and read-only. Go answers a failed summary with a minimal
-//! problem; the live counters never fail.
+//! Live counters and periodic reports require one unambiguous selector.
 use super::super::Body;
 use super::{Action, Env};
-use hyper::Request;
-use hyper::Response;
+use crate::monitor;
+use hyper::{Request, Response};
+use setjoin_http_wire::response::status_problem;
 
 pub(super) async fn run(what: Action, r: Request<Body>, e: &Env<'_>) -> Response<Body> {
-    match what {
+    let (pairs, invalid) = setjoin_http_wire::query::parse_query(r.uri().query());
+    let error = |detail| status_problem(400, detail, e.c.scheme, e.id);
+    let result = match what {
         Action::MonitorLive => {
-            let sections = setjoin_http_wire::query::query_param(r.uri().query(), "sections")
-                .unwrap_or_default();
-            let goroutines = tokio::runtime::Handle::current()
+            let mut fields = pairs.iter().filter(|(key, _)| key == "sections");
+            let sections = match fields.next().map(|(_, v)| v.as_str()) {
+                None | Some("") => monitor::SECTIONS.to_vec(),
+                Some(raw) => raw.split(',').collect(),
+            };
+            if invalid
+                || fields.next().is_some()
+                || sections.len() > monitor::SECTIONS.len()
+                || sections.iter().enumerate().any(|(i, name)| {
+                    !monitor::SECTIONS.contains(name) || sections[..i].contains(name)
+                })
+            {
+                return error("invalid monitor sections");
+            }
+            let tasks = tokio::runtime::Handle::current()
                 .metrics()
                 .num_alive_tasks() as u64;
-            let body = crate::monitor::live(e.factory, e.admin, &sections, goroutines).await;
-            e.reply(body, 200)
+            monitor::live(e.factory, e.admin, &sections, tasks).await
         }
         _ => {
-            let raw =
-                setjoin_http_wire::query::query_param(r.uri().query(), "days").unwrap_or_default();
-            let days = crate::monitor::days(&raw);
-            let period = if raw.is_empty() { "7" } else { raw.as_str() };
-            match crate::monitor::summary(e.factory, e.admin, period, days).await {
-                Ok(body) => e.reply(body, 200),
-                Err(_) => e.bare(500, "database error"),
-            }
+            let mut fields = pairs.iter().filter(|(key, _)| key == "days");
+            let days = match fields.next().map(|(_, v)| v.as_str()) {
+                None => Some(7),
+                Some(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.parse::<i64>().ok().filter(|n| (1..=90).contains(n))
+                }
+                _ => None,
+            };
+            let Some(days) = days.filter(|_| !invalid && fields.next().is_none()) else {
+                return error("days must be a single integer from 1 to 90");
+            };
+            monitor::summary(e.factory, e.admin, days).await
         }
+    };
+    match result {
+        Ok(body) => e.reply(body, 200),
+        Err(_) => status_problem(500, "database error", e.c.scheme, e.id),
     }
 }

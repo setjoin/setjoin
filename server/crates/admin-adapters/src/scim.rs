@@ -1,11 +1,9 @@
 //! F02 SCIM 2.0 provisioning adapter (#375): the twelve root-pinned `/scim/v2/*`
-//! routes. Authentication is Go's SCIM bearer check (SHA-256 indexed lookup then a
-//! bcrypt compare, with the legacy scan fallback); every statement is fenced by
-//! the verified token's source and generation. Frozen Go's rate limit, CSRF and
-//! guest belt run in the gateway edge before this adapter.
+//! routes. Authenticate with an indexed SHA-256 lookup followed by bcrypt.
+//! Scope requests to the verified source and fence writes by generation.
+//! The gateway applies rate limiting, CSRF and guest checks first.
 use crate::directory_sync_input as input;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::Value;
 use setjoin_authz::token::KeySource;
@@ -14,7 +12,7 @@ use setjoin_directory_sync::scim::{
     wire::{self, CONTENT_TYPE},
     Token,
 };
-use setjoin_pg::{AppPool, WorkerPool};
+use setjoin_pg::{AppPool, Row, StatementFailure, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -22,9 +20,9 @@ use std::sync::Arc;
 const BODY_LIMIT: usize = 1 << 20;
 
 pub struct ScimRoute<K: KeySource + 'static> {
-    /// Request-pool credential (token and group statements, as Go's `pool`).
+    /// Request pool for the gateway session check.
     pub exec: AppPool,
-    /// Worker credential (identity-link reads and reducers, as Go's `workerPool`).
+    /// Worker pool for SCIM token, user and group operations.
     pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
@@ -109,7 +107,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 /// `r.PathValue("id")`: the unescaped fourth segment.
 fn path_id(path: &str) -> String {
     let segment = path.split('/').nth(4).unwrap_or("");
-    crate::guests_input::go_utf8(&crate::routes::unescape(segment))
+    setjoin_http_wire::query::path_text(segment)
 }
 
 impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
@@ -128,7 +126,6 @@ impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let route = Handler {
-            exec: self.exec.clone(),
             worker: self.worker.clone(),
             authserver_url: self.authserver_url.clone(),
             internal_key: self.internal_key.clone(),
@@ -139,7 +136,6 @@ impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
 }
 
 struct Handler {
-    exec: AppPool,
     worker: WorkerPool,
     authserver_url: String,
     internal_key: String,
@@ -336,8 +332,9 @@ impl Handler {
             return out.error(400, "Invalid user ID", "invalidValue");
         };
         match scim_get_user(&self.worker, token.fence.source_id, user).await {
-            Some(row) => out.json(200, scim::user_resource(&row).json()),
-            None => out.error(404, &format!("User {id} not found"), "invalidValue"),
+            Ok(Some(row)) => out.json(200, scim::user_resource(&row).json()),
+            Ok(None) => out.error(404, &format!("User {id} not found"), "invalidValue"),
+            Err(_) => out.error(500, "Query failed", ""),
         }
     }
 
@@ -409,14 +406,17 @@ impl Handler {
         if req.user_name.is_empty() {
             return out.error(400, "userName is required", "invalidValue");
         }
-        let Some(external) =
-            scim_source_subject(&self.worker, token.fence.source_id, path_id).await
-        else {
-            return out.error(
-                404,
-                &format!("User {id_text} is not managed by this SCIM source"),
-                "invalidValue",
-            );
+        let external = match scim_source_subject(&self.worker, token.fence.source_id, path_id).await
+        {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return out.error(
+                    404,
+                    &format!("User {id_text} is not managed by this SCIM source"),
+                    "invalidValue",
+                )
+            }
+            Err(_) => return out.error(500, "Query failed", ""),
         };
         if !req.external_id.is_empty() && req.external_id != external {
             return out.error(
@@ -473,15 +473,18 @@ impl Handler {
             Ok(ops) => ops,
             Err(bad) => return bad.reply(out),
         };
-        let Some((mut current, external)) =
-            scim_user_for_patch(&self.worker, token.fence.source_id, id, &now()).await
-        else {
-            return out.error(
-                404,
-                &format!("User {id_text} is not managed by this SCIM source"),
-                "invalidValue",
-            );
-        };
+        let (mut current, external) =
+            match scim_user_for_patch(&self.worker, token.fence.source_id, id, &now()).await {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    return out.error(
+                        404,
+                        &format!("User {id_text} is not managed by this SCIM source"),
+                        "invalidValue",
+                    )
+                }
+                Err(_) => return out.error(500, "Query failed", ""),
+            };
         let touched = match patch::apply_user(&mut current, &ops) {
             Ok(touched) => touched,
             Err(e) => return out.http(&e),
@@ -513,15 +516,18 @@ impl Handler {
         let Some(id) = scim::go_parse_int(id_text) else {
             return out.error(400, "Invalid user ID", "invalidValue");
         };
-        let Some((mut current, external)) =
-            scim_user_for_patch(&self.worker, token.fence.source_id, id, &now()).await
-        else {
-            return out.error(
-                404,
-                &format!("User {id_text} is not managed by this SCIM source"),
-                "invalidValue",
-            );
-        };
+        let (mut current, external) =
+            match scim_user_for_patch(&self.worker, token.fence.source_id, id, &now()).await {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    return out.error(
+                        404,
+                        &format!("User {id_text} is not managed by this SCIM source"),
+                        "invalidValue",
+                    )
+                }
+                Err(_) => return out.error(500, "Query failed", ""),
+            };
         if token.deletion_policy == "hard" {
             return out.error(
                 409,
@@ -622,7 +628,9 @@ impl Handler {
         };
         let mut resources = vec![];
         for row in &rows {
-            let members = scim_group_members(&self.worker, source, row.id).await;
+            let Ok(members) = scim_group_members(&self.worker, source, row.id).await else {
+                return out.error(500, "Query failed", "");
+            };
             resources.push(scim::group_resource(row, &row.id.to_string(), members).json());
         }
         out.json(200, wire::list_json(total, start, &resources))
@@ -635,7 +643,9 @@ impl Handler {
         };
         match scim_get_group(&self.worker, source, id).await {
             Ok(Some(row)) => {
-                let members = scim_group_members(&self.worker, source, id).await;
+                let Ok(members) = scim_group_members(&self.worker, source, id).await else {
+                    return out.error(500, "Query failed", "");
+                };
                 let canonical = row.id.to_string();
                 out.json(200, scim::group_resource(&row, &canonical, members).json())
             }
@@ -648,10 +658,7 @@ impl Handler {
     /// `user_identity_links`, so they run on the worker credential (frozen Go ran them on the
     /// request pool, which fails under the RLS-bound application role).
     fn member_pool(&self) -> Result<&WorkerPool, ()> {
-        if setjoin_contracts::mutants::on("scim-members-request-pool") {
-            let _ = &self.exec;
-            Err(())
-        } else {
+        {
             Ok(&self.worker)
         }
     }
@@ -684,11 +691,14 @@ impl Handler {
             Ok(id) => id,
             Err(status) => return out.error(status, "Failed to create group", ""),
         };
+        let Ok(members) = scim_group_members(&self.worker, token.fence.source_id, id).await else {
+            return out.error(500, "Query failed", "");
+        };
         let group = wire::Group {
             id: id.to_string(),
             external_id: req.external_id,
             display_name: req.display_name,
-            members: scim_group_members(&self.worker, token.fence.source_id, id).await,
+            members,
             meta: Some(wire::Meta {
                 resource_type: "Group".into(),
                 location: format!("/scim/v2/Groups/{id}"),
@@ -709,8 +719,9 @@ impl Handler {
             return out.error(400, "Invalid group ID", "invalidValue");
         };
         let external = match scim_group_external_id(&self.worker, token.fence.source_id, id).await {
-            Some(e) if !e.is_empty() => e,
-            _ => return out.error(404, &format!("Group {id_text} not found"), "invalidValue"),
+            Ok(Some(e)) if !e.is_empty() => e,
+            Ok(_) => return out.error(404, &format!("Group {id_text} not found"), "invalidValue"),
+            Err(_) => return out.error(500, "Query failed", ""),
         };
         let ops = match body(r)
             .await
@@ -818,6 +829,11 @@ async fn scim_list_users(
 ) -> Result<scim::Listed, scim::ListError> {
     use setjoin_directory_sync::sql;
     let query_err = |_| scim::ListError::Query;
+    let decode = |rows: &[Row]| {
+        rows.iter()
+            .map(|row| scim::user_row(row).ok_or(scim::ListError::Query))
+            .collect::<Result<Vec<_>, _>>()
+    };
     match page {
         scim::Page::Filter(node, start, count) => {
             let fp = scim::resolve_filter(&node)?;
@@ -849,7 +865,7 @@ async fn scim_list_users(
             .await
             .map_err(query_err)?;
             Ok(scim::Listed {
-                rows: rows.iter().filter_map(scim::user_row).collect(),
+                rows: decode(&rows)?,
                 total,
             })
         }
@@ -865,7 +881,7 @@ async fn scim_list_users(
             .await
             .map_err(query_err)?;
             Ok(scim::Listed {
-                rows: rows.iter().filter_map(scim::user_row).collect(),
+                rows: decode(&rows)?,
                 total: 0,
             })
         }
@@ -887,33 +903,53 @@ async fn scim_list_users(
             .await
             .map_err(query_err)?;
             Ok(scim::Listed {
-                rows: rows.iter().filter_map(scim::user_row).collect(),
+                rows: decode(&rows)?,
                 total,
             })
         }
     }
 }
 
-async fn scim_get_user(worker: &WorkerPool, source: i64, id: i64) -> Option<scim::UserRow> {
+/// A missing resource is distinct from an unreadable response.
+fn decode_optional<T>(
+    rows: &[Row],
+    decode: impl FnOnce(&Row) -> Option<T>,
+) -> Result<Option<T>, StatementFailure> {
+    match rows {
+        [] => Ok(None),
+        [row] => decode(row)
+            .map(Some)
+            .ok_or_else(|| scim_failure("invalid SCIM row")),
+        _ => Err(scim_failure("ambiguous SCIM resource")),
+    }
+}
+
+async fn scim_get_user(
+    worker: &WorkerPool,
+    source: i64,
+    id: i64,
+) -> Result<Option<scim::UserRow>, StatementFailure> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_USER_GET,
         &[&source, &id],
     )
-    .await
-    .ok()?;
-    rows.first().and_then(scim::user_row)
+    .await?;
+    decode_optional(&rows, scim::user_row)
 }
 
-async fn scim_source_subject(worker: &WorkerPool, source: i64, user: i64) -> Option<String> {
+async fn scim_source_subject(
+    worker: &WorkerPool,
+    source: i64,
+    user: i64,
+) -> Result<Option<String>, StatementFailure> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_SOURCE_SUBJECT,
         &[&source, &user],
     )
-    .await
-    .ok()?;
-    rows.first()?.try_get(0).ok()
+    .await?;
+    decode_optional(&rows, |row| row.try_get(0).ok())
 }
 
 async fn scim_user_for_patch(
@@ -921,16 +957,14 @@ async fn scim_user_for_patch(
     source: i64,
     user: i64,
     now: &str,
-) -> Option<(wire::User, String)> {
+) -> Result<Option<(wire::User, String)>, StatementFailure> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_USER_FOR_PATCH,
         &[&source, &user],
     )
-    .await
-    .ok()?;
-    rows.first()
-        .and_then(|row| scim::decode_patch_row(row, user, now))
+    .await?;
+    decode_optional(&rows, |row| scim::decode_patch_row(row, user, now))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -994,7 +1028,9 @@ async fn scim_list_groups(
         &[&source, &count, &offset],
     )
     .await?;
-    Ok(rows.iter().filter_map(scim::group_row).collect())
+    rows.iter()
+        .map(|row| scim::group_row(row).ok_or_else(|| scim_failure("group")))
+        .collect()
 }
 
 async fn scim_get_group(
@@ -1008,31 +1044,37 @@ async fn scim_get_group(
         &[&id, &source],
     )
     .await?;
-    Ok(rows.first().and_then(scim::group_row))
+    decode_optional(&rows, scim::group_row)
 }
 
-async fn scim_group_members(worker: &WorkerPool, source: i64, group: i64) -> Vec<wire::Member> {
-    let Ok(rows) = worker_query(
+async fn scim_group_members(
+    worker: &WorkerPool,
+    source: i64,
+    group: i64,
+) -> Result<Vec<wire::Member>, setjoin_pg::StatementFailure> {
+    let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_GROUP_MEMBERS,
         &[&group, &source],
     )
-    .await
-    else {
-        return vec![];
-    };
-    rows.iter().filter_map(scim::group_member_row).collect()
+    .await?;
+    rows.iter()
+        .map(|row| scim::group_member_row(row).ok_or_else(|| scim_failure("group member")))
+        .collect()
 }
 
-async fn scim_group_external_id(worker: &WorkerPool, source: i64, id: i64) -> Option<String> {
+async fn scim_group_external_id(
+    worker: &WorkerPool,
+    source: i64,
+    id: i64,
+) -> Result<Option<String>, StatementFailure> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_GROUP_EXTERNAL_ID,
         &[&id, &source],
     )
-    .await
-    .ok()?;
-    rows.first()?.try_get(0).ok()
+    .await?;
+    decode_optional(&rows, |row| row.try_get(0).ok())
 }
 
 async fn scim_create_group(
@@ -1329,32 +1371,15 @@ impl Bad {
     }
 }
 
-/// `json.NewDecoder(http.MaxBytesReader(w, r.Body, 1 MiB)).Decode(v)`: the first
-/// JSON value, 413 only when the limit is reached before it is complete.
 async fn body(r: &mut Request<Body>) -> Result<Value, Bad> {
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut exceeded = false;
-    while let Some(frame) = r.body_mut().frame().await {
-        let Ok(frame) = frame else {
-            return Err(Bad::Syntax);
-        };
-        if let Ok(data) = frame.into_data() {
-            let room = BODY_LIMIT - bytes.len();
-            if data.len() > room {
-                bytes.extend_from_slice(&data[..room]);
-                exceeded = true;
-                break;
+    let bytes = setjoin_http_wire::input::read_body(r, BODY_LIMIT)
+        .await
+        .map_err(|status| {
+            if status == 413 {
+                Bad::TooLarge
+            } else {
+                Bad::Syntax
             }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    match serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<Value>()
-        .next()
-    {
-        Some(Ok(value)) => Ok(value),
-        Some(Err(e)) if e.is_eof() && exceeded => Err(Bad::TooLarge),
-        _ => Err(Bad::Syntax),
-    }
+        })?;
+    setjoin_http_wire::input::parse_json(&bytes).map_err(|_| Bad::Syntax)
 }

@@ -1,14 +1,12 @@
 //! F01 slice `user-lifecycle` HTTP adapter: create, update, delete, password reset,
 //! CSV import, secure-account, sign-in history and app-password revocation. See the
-//! crate DOX for the contract. Create, update and delete run on the worker
-//! credential (the webhook publication reducers are worker-only and the delete
-//! cascade is a cross-tenant write); every other route runs under the verified actor.
+//! crate DOX for the contract. Create, update, delete and individual import rows
+//! use worker transactions after checking the actor's live grants.
 //!
-//! Webhook delivery: with the publication outbox off Go hands the event to its
-//! in-process dispatcher after the commit; Rust does the same through the shared
-//! `webhook::Dispatcher` (#302). When the reducer queued the publication (outbox on)
-//! nothing is dispatched here.
+//! Create, update and delete use the shared `webhook::Dispatcher` after commit
+//! unless the reducer already queued the publication in the outbox.
 use crate::admin_identity_input as input;
+use crate::problems::{problem, reducer};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_admin_identity::lifecycle as db;
@@ -77,15 +75,11 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
+    setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }
 
 const GUEST_REFUSED: &str =
@@ -158,7 +152,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
         let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -167,13 +161,13 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -200,7 +194,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             if !admin_principal.allows_any(required) {
                 let _ = setjoin_admin_identity::console_denied(
@@ -211,7 +205,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let scope = admin_principal.enforced_domain_scope().unwrap_or(0);
             if admin_principal.refused_for_scope(required) {
@@ -228,7 +222,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let Ok(admin_proof) = admin_principal.require_any_permission(required) else {
                 let _ = setjoin_admin_identity::console_denied(
@@ -239,14 +233,14 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let actor_id = actor.user_id();
             let reply =
                 |body: String| crate::jmap::reply::response(body, c.identity.proto, id.clone());
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let database = || full(500, "database error");
-            let plain = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let plain = |status: u16, detail: &str| c.problem(status, detail, &id);
             let status_only = |status: u16| {
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
@@ -260,7 +254,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                 response
             };
             let unknown = |operation| {
-                let mut response = bare(503, "operation outcome unknown", &c, &id);
+                let mut response = c.problem(503, "operation outcome unknown", &id);
                 response.headers_mut().insert(
                     "x-operation-id",
                     setjoin_pg::operation_hex(operation)
@@ -664,7 +658,7 @@ async fn create(
     }
 }
 
-/// Go's `ParseMultipartForm` + `FormFile("file")` over the capped body.
+/// Read the first file named `file` and validate the entire bounded multipart body.
 async fn csv_file(r: &mut Request<Body>) -> Result<Option<Vec<u8>>, ()> {
     use http_body_util::BodyExt;
     const CAP: usize = 10 << 20;
@@ -712,7 +706,7 @@ async fn import(
     full: &(dyn Fn(u16, &str) -> Response<Body> + Sync),
     _c: &RequestContext,
 ) -> Response<Body> {
-    use crate::admin_users_csv::{parse_bool, Reader, Record};
+    use setjoin_contracts::csv::{parse_bool, Reader, Record};
     let Ok(file) = csv_file(r).await else {
         return full(400, "invalid multipart form");
     };
@@ -737,12 +731,11 @@ async fn import(
     let mut created = 0u64;
     let mut failed: Vec<String> = Vec::new();
     let mut row = 1u64;
-    let quote = |t: &str| serde_json::to_string(t).expect("string");
     let fail = |failed: &mut Vec<String>, row: u64, email: &str, message: &str| {
         failed.push(format!(
             "{{\"row\":{row},\"email\":{},\"error\":{}}}",
-            quote(email),
-            quote(message)
+            setjoin_http_wire::json_string(email),
+            setjoin_http_wire::json_string(message)
         ));
     };
     let actor_id = actor.user_id();
@@ -908,98 +901,5 @@ async fn import(
     } else {
         format!("[{}]", failed.join(","))
     };
-    reply(
-        setjoin_admin_identity::go_escape(&format!(
-            "{{\"created\":{created},\"failed\":{failed}}}"
-        )) + "\n",
-    )
-}
-
-fn render(
-    status: u16,
-    body: String,
-    language: bool,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = code;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    if language {
-        r.headers_mut().insert(
-            "content-language",
-            hyper::header::HeaderValue::from_static("en"),
-        );
-    }
-    r
-}
-fn title(status: u16) -> &'static str {
-    crate::problem::title(status)
-}
-fn quote(text: &str) -> String {
-    serde_json::to_string(text).expect("string")
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-            quote(title(status)),
-            quote(detail)
-        ),
-        false,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with a bare status and detail.
-fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}}}",
-            quote(title(status)),
-            quote(detail),
-            quote(path)
-        ),
-        true,
-        c,
-        id,
-    )
-}
-/// Go's `reducererr.WriteClassified` for a known reducer code.
-fn reducer(
-    status: u16,
-    code: &str,
-    detail: &str,
-    remediation: &str,
-    path: &str,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"https://setjoin.com/problems/reducer/{}\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{},\"remediation\":{},\"code\":{},\"retryable\":false}}",
-            code.to_ascii_lowercase(),
-            quote(title(status)),
-            quote(detail),
-            quote(path),
-            quote(remediation),
-            quote(code)
-        ),
-        true,
-        c,
-        id,
-    )
+    reply(format!("{{\"created\":{created},\"failed\":{failed}}}") + "\n")
 }

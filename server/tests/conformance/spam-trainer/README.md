@@ -1,49 +1,38 @@
-# Spam trainer oracle (#451)
+# Spam model and worker tests
 
-Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
+`messages.json` holds the original RFC message inputs as base64 to preserve
+line endings and invalid UTF-8. The seven sender weights reuse one offer. Each
+of the other eight inputs has one user. The tests in
+[mail-security](../../../crates/domains/mail-security/tests/spam_model.rs)
+supply the expected feature tokens, user keys and label sequences. They check
+the initial score, every subsequent score and every byte of the saved model.
 
-The frozen source is pinned in each JSON recording. `model-*-before.gz` and
-`model-*-after.gz` contain entire sealed `SPM1`/`FTR2` blobs; gzip is only a
-storage encoding. `models.json` and `compat.json` supply 15 raw-message examples, user keys, training
-sequences and IEEE probability bits. The model test compares every byte.
-Native Rust/libm `exp` failed this oracle; the Go amd64 FMA evaluation order
-matches it without a tolerance and is used on every Rust architecture.
+[The sparse reference](reference.rs) constructs SPM1 and FTR2 records from
+those explicit tokens, including otherwise empty weight tables. It derives the
+exponential polynomial from factorials with the file format's binary64
+rounding order. It shares no tokenizer, scoring, training or serialization code
+with the server. No weight tolerance applies.
 
-`tick-*.json` records the persisted row and signed S3 GET observations after
-one production collector flush; `tick-*.gz` retains every persisted byte.
-The warm and fence cases start from `tick-cold.gz`, recorded from Go. Times
-are compared as changed/unchanged, not normalized weights. S3 observations
-retain method, URI, body, credential scope and an independently verified
-SigV4 proof; date, host port, user agent and client-specific signed-header
-selection are transport details. The fake S3 changes the row before sending
-the raw message in fence cases. No mocked model or store is used.
+The [trainer test](../../../bins/setjoind/tests/spam_trainer_recorded.rs)
+uses the same reference to seed warm models, prepare invalid inputs and
+verify all 27 collector scenarios. It sends real signed S3 requests to a local
+receiver that checks signatures and changes rows during five concurrent-save
+cases. The 101-message case uses identical messages and labels to keep the
+expected bytes independent of collector iteration order. The worker must
+retain the last message for its second flush and count all 101 messages.
 
-Go's collector iterates maps in unspecified order. Cases use one event per
-user, or identical raw messages/labels for the 101-message carryover case,
-so the expected model is independent of that ordering. The latter executes
-two flushes and must retain the 101st event after the 100-event first flush.
+The [startup test](../../../bins/setjoind/tests/spam_trainer_startup.rs)
+launches `setjoind --subsystems=workers` with `RUST_WORKERS_ON=spam-trainer`.
+It uses a dedicated direct connection for notifications, terminates the test
+listener to exercise reconnection and rejects writes by any role except
+`setjoin_worker`.
 
-Replay (assigned disposable DB, all required DSNs and `REQUIRE_DB=1`):
+From `server/`, use the
+[disposable database lane](../../../../docs/guides/VERIFICATION_COMMANDS.md)
+for the worker and process tests.
 
 ```sh
-cargo test --locked -p setjoin-mail-security --test spam_model -- --test-threads=1
-cargo test --locked -p setjoind --test suite_serial_drain -- spam_trainer_recorded:: --test-threads=1
-cargo test --locked -p setjoind --test suite_misc -- spam_trainer_startup:: --test-threads=1
+cargo nextest run --locked --profile lane -p setjoin-mail-security --test suite_misc -E 'test(spam_model)'
+cargo nextest run --locked --profile lane -p setjoind --test suite_serial_drain -E 'test(spam_trainer_recorded)'
+cargo nextest run --locked --profile lane -p setjoind --test suite_misc -E 'test(spam_trainer_startup)'
 ```
-
-Recording-only overlays are `drain/spam_model_test.go.txt` and
-`drain/spam_trainer_tick_test.go.txt`; they never change shipped Go.
-The tick recorder is selected by `GOFREE_RECORD_SPAM=1` and
-`GOFREE_GO_SOURCE=<frozen commit>`, through `drain_oracle::GoTick` in the CI
-image with the shared module cache. Set `GOFREE_ORACLE_CONTAINER_PREFIX` to
-the task's owned prefix. Existing recordings are never overwritten.
-The fixed fixture user/mailbox IDs differ, and normal fixture cleanup removes
-all rows and messages created by the case. Run this target serially. To append new recordings, use recording-only
-`GOFREE_SPAM_ONLY=case,case`; normal replay always checks all 27 cases.
-The statistics case preserves all three existing classification counters.
-S3 cases include 206, refused 204, invalid dates and Go's lenient legacy date.
-
-`compat-*.gz` includes all Go 15.0 lowercase mappings, a character introduced
-after Go's Unicode version, and net/url escape/userinfo/IPv6/port quirks.
-`drain/spam_model_compat_test.go.txt` records those public-model examples and
-emits the frozen Unicode tables; it never alters an existing recording.

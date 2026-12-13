@@ -5,7 +5,7 @@ mod delivery;
 mod framing;
 pub mod inbound;
 pub mod mail_auth;
-mod mutants;
+mod message;
 pub mod outbound;
 mod reducer_reply;
 pub mod smime;
@@ -136,7 +136,7 @@ impl Server {
         self.tls = Some(tls);
         self
     }
-    /// Production TLS (#501, #559): Go cipher/curve policy backed by
+    /// Production TLS (#501, #559) uses the shared cipher/curve policy and
     /// `setjoin_tls::ReloadingPem`, so a renewed certificate is served on new
     /// handshakes without a restart while retaining the last-known-good pair
     /// on transient/corrupt writes.
@@ -163,8 +163,7 @@ impl Server {
         Ok(self)
     }
     /// Per-session feature flags (`feature_toggles`): greylisting, mail
-    /// authentication and the delivery GUCs follow the live registry like Go's
-    /// `toggles.IsEnabled` instead of a startup snapshot.
+    /// authentication and delivery settings follow the live registry.
     pub fn with_flags(mut self, flags: Arc<dyn submission::Flags>) -> Self {
         self.flags = Some(flags);
         self
@@ -243,9 +242,8 @@ impl Server {
         self.inbound.initialize(self.flags.as_deref()).await;
         let mut sessions = tokio::task::JoinSet::new();
         let slots = Arc::new(tokio::sync::Semaphore::new(self.max_connections));
-        // Refusals run beside the accept loop with their own bounds (security fix
-        // 2026-11-05, #488: Go awaited an implicit-TLS handshake for a refused client
-        // inline, so one stalled client froze every later accept).
+        // Bound refused sessions separately. A stalled TLS handshake must
+        // never block subsequent admissions (#488).
         let refusals = Arc::new(tokio::sync::Semaphore::new(REFUSALS));
         let mut owned = std::collections::HashMap::new();
         loop {
@@ -322,7 +320,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
     let mut io = BufReader::new(stream);
     io.get_mut().write_all(b"220 mailserver ESMTP\r\n").await?;
     let mut phase = Phase::Greeting;
-    let mut from = Vec::new();
+    let mut from = String::new();
     let mut spf = "none";
     let mut helo = String::new();
     let mut bytes_received: i64 = 0;
@@ -345,21 +343,22 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                             .await?;
                         continue;
                     }
-                    framing::Line::Bytes(line) => line,
+                    framing::Line::Invalid => {
+                        io.get_mut()
+                            .write_all(b"500 5.5.2 Invalid command line\r\n")
+                            .await?;
+                        continue;
+                    }
+                    framing::Line::Command(line) => line,
                 },
             };
-        let raw_arg = line
-            .iter()
-            .position(|&c| c == b' ')
-            .map(|i| &line[i + 1..])
-            .unwrap_or(&[]);
-        let line = String::from_utf8_lossy(&line);
         let (token, arg) = line.split_once(' ').unwrap_or((&line, ""));
-        // smtp-proto accepts a broader whitespace boundary than frozen Go's
-        // strings.Cut(line," "). Only adopt its command when that boundary agrees.
+        let raw_arg = arg.as_bytes();
+        // Dispatch parsed requests only at an SMTP space boundary. Reply to
+        // bad arguments in the active transaction state.
         let wire = format!("{line}\r\n");
         let parsed = smtp_proto::Request::parse(&mut wire.as_bytes().iter());
-        let upper = token.to_uppercase();
+        let upper = token.to_ascii_uppercase();
         let command = parsed
             .as_ref()
             .ok()
@@ -410,10 +409,15 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "530 5.7.0 Must issue STARTTLS first\r\n"
                 } else if phase != Phase::Ehlo {
                     "503 Send EHLO/HELO first\r\n"
-                } else if !arg.to_uppercase().starts_with("FROM:") {
+                } else if !arg.to_ascii_uppercase().starts_with("FROM:") {
                     "501 Syntax error\r\n"
                 } else {
-                    from = setjoin_mime::extract_addr(&raw_arg[5..]);
+                    let Ok(address) = String::from_utf8(setjoin_mime::extract_addr(&raw_arg[5..]))
+                    else {
+                        io.get_mut().write_all(b"501 Syntax error\r\n").await?;
+                        continue;
+                    };
+                    from = address;
                     recipients.clear();
                     spf = if let Some(auth) = &eff.auth {
                         auth.mail_from(&from, &helo, &ip).await
@@ -421,13 +425,12 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         "none"
                     };
                     phase = Phase::Mail;
-                    let from_str = String::from_utf8_lossy(&from);
                     admission::update(
                         &server,
                         session_id,
                         "mail_from",
                         Some(&helo),
-                        Some(&from_str),
+                        Some(&from),
                         &recipients,
                         upgraded,
                         Some(spf),
@@ -438,7 +441,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                 }
             }
             "RCPT" => {
-                if !arg.to_uppercase().starts_with("TO:") {
+                if !arg.to_ascii_uppercase().starts_with("TO:") {
                     "501 Syntax error\r\n"
                 } else if phase != Phase::Mail && phase != Phase::Rcpt {
                     "503 Bad sequence of commands\r\n"
@@ -453,8 +456,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         "452 Too many recipients\r\n"
                     } else if let Some(recipient) = recipient {
                         let known = recipient_exists(&server, &recipient).await;
-                        if known == Lookup::Failed && !mutants::on("smtp-lookup-failure-permanent")
-                        {
+                        if known == Lookup::Failed {
                             // A lookup outage must be retried, never bounced (#488).
                             "451 4.3.0 Temporary lookup failure, please try again later\r\n"
                         } else if known != Lookup::Found {
@@ -471,13 +473,12 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                             "450 Greylisted — please retry in a few minutes\r\n"
                         } else {
                             recipients.push(recipient);
-                            let from_str = String::from_utf8_lossy(&from);
                             admission::update(
                                 &server,
                                 session_id,
                                 "rcpt_to",
                                 Some(&helo),
-                                Some(&from_str),
+                                Some(&from),
                                 &recipients,
                                 upgraded,
                                 Some(spf),
@@ -494,19 +495,17 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
             "DATA" => {
                 if phase != Phase::Rcpt {
                     "503 Need MAIL and RCPT before DATA\r\n"
-                } else if recipients.is_empty() && !mutants::on("smtp-data-without-recipients") {
-                    // Every RCPT was refused: nothing can be delivered, so never
-                    // open DATA (frozen Go then answered 250 for a dropped message).
+                } else if recipients.is_empty() {
+                    // No recipients accepted. Do not enter DATA.
                     "554 5.5.1 No valid recipients\r\n"
                 } else {
                     phase = Phase::Data;
-                    let from_str = String::from_utf8_lossy(&from).into_owned();
                     admission::update(
                         &server,
                         session_id,
                         "data",
                         Some(&helo),
-                        Some(&from_str),
+                        Some(&from),
                         &recipients,
                         upgraded,
                         Some(spf),
@@ -711,11 +710,6 @@ async fn refuse(
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     reply: &'static [u8],
 ) {
-    if mutants::on("smtp-inline-refusal") {
-        // Frozen Go: the refusal (and its TLS handshake) ran in the accept loop.
-        let _ = reject(socket, tls, reply).await;
-        return;
-    }
     let Ok(permit) = refusals.clone().try_acquire_owned() else {
         return;
     };
@@ -744,15 +738,12 @@ async fn greylisted(
     enabled: bool,
     db: Option<&setjoin_pg::WorkerPool>,
     ip: &str,
-    from: &[u8],
+    from: &str,
     to: &str,
 ) -> bool {
     if !enabled {
         return false;
     }
-    let Ok(from) = std::str::from_utf8(from) else {
-        return false;
-    };
     let Some(db) = db else {
         return false;
     };

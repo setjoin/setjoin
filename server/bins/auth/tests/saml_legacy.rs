@@ -1,36 +1,33 @@
-//! Existing Go RSA1024 SP key custody; no key generation/rotation in production.
-#[allow(unused_imports)]
-use crate::common;
-include!("saml_oracle/harness.rs");
-#[path = "saml_oracle/flows.rs"]
-mod flows;
+//! Existing SP signing keys remain usable without regeneration.
+use crate::saml::*;
+
 #[tokio::test]
-async fn existing_go_legacy_rsa_key_keeps_working() {
-    let _serial = SERIAL.lock().await;
-    let env = flows::Env::start(false).await.unwrap();
+async fn existing_legacy_rsa_key_keeps_working(){
+    let _serial=SERIAL.lock().await;
+    let env=flows::Env::start(false).await.unwrap();
+    let mut cfg=flows::config().unwrap();
+    cfg.saml_cert_file=service::corpus().join("legacy-sp-cert.pem").display().to_string();
+    cfg.saml_key_file=service::corpus().join("legacy-sp-key.pem").display().to_string();
+    let db=Db::for_case("IDFED3-legacy").expect("assigned DB required");
+    let exec=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).unwrap();
+    let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await.unwrap())).await;
+    let gw=gateway(auth.addr,false).await;
     let result=async{
-        let mut cfg=flows::config()?;
-        cfg.saml_cert_file=corpus().join("legacy-sp-cert.pem").display().to_string();
-        cfg.saml_key_file=corpus().join("legacy-sp-key.pem").display().to_string();
-        let exec=setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?,4).map_err(|e|e.0)?;
-        let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?),false).await;let gw=gateway(auth.addr,None).await;
-        let response=request(if env.recording{env.gw.addr}else{gw.addr},"GET","/auth/saml/idfed3/login",String::new(),&[]).await;
-        let session=request(if env.recording{env.gw.addr}else{gw.addr},"GET","/auth/saml/idfed3/login",String::new(),&[("cookie",&format!("token={}",include_str!("../../../tests/conformance/identity-saml/legacy-session.jwt").trim()))]).await;
-        let metrics=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await;
-        gw.close().await;auth.close().await;let response=response?;let session=session?;
-        if !env.recording&&!setjoin_conformance::active_metrics(&metrics?.2){return Err("invalid host metrics".into());}
-        if response.0!=302{return Err(format!("legacy SP key refused: {} {}",response.0,response.2).into());}
-        let normalized=flows::normalize_for(response,include_bytes!("../../../tests/conformance/identity-saml/legacy-sp-public.der"),include_bytes!("../../../tests/conformance/identity-saml/legacy-sp-cert.pem"),true)?;
-        let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/saml/{idp}/login","case":"legacy-rsa1024","observation":{"request":{"method":"GET","path":"/auth/saml/idfed3/login"},"response":normalized,"effects":[],"audit":[],"notify":[]}});
-        let path=corpus().join("legacy-rsa1024.json");
-        if env.recording&&!path.exists(){setjoin_conformance::golden::record(&path,&actual)?;}
-        setjoin_conformance::golden::compare(&flows::expected_for(&path,&actual)?,&actual)?;
-        let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/saml/{idp}/login","case":"legacy-rsa1024-session","observation":{"request":{"method":"GET","path":"/auth/saml/idfed3/login","cookie":"_existing_legacy_sp_session"},"response":{"status":session.0,"headers":session.1,"body":session.2},"effects":[],"audit":[],"notify":[]}});
-        let path=corpus().join("legacy-rsa1024-session.json");
-        if env.recording&&!path.exists(){setjoin_conformance::golden::record(&path,&actual)?;}
-        setjoin_conformance::golden::compare(&serde_json::from_slice(&std::fs::read(path)?)?,&actual)?;
+        let watch=observation::Watch::start(&env,&[]).await?;
+        let reply=request(gw.addr,"GET",flows::LOGIN,String::new(),&[]).await?;
+        tracking::login(reply,watch.started,flows::ENTITY,flows::LOGIN,false,true)?;
+        watch.unchanged(&env).await?;
+        let watch=observation::Watch::start(&env,&[]).await?;
+        let cookie=format!("token={}",include_str!("../../../tests/conformance/identity-saml/legacy-session.jwt").trim());
+        let reply=request(gw.addr,"GET",flows::LOGIN,String::new(),&[("cookie",&cookie)]).await?;
+        verify(flows::LOGIN,reply,tracking::session("GET",None))?;
+        watch.unchanged(&env).await?;
+        let metrics=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;
+        if !setjoin_conformance::active_metrics(&metrics.2){return Err("invalid gateway metrics".into())}
         Ok::<(),Err>(())
     }.await;
+    gw.close().await;
+    auth.close().await;
     env.close().await.unwrap();
     result.unwrap();
 }

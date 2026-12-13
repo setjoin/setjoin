@@ -19,55 +19,66 @@ clock reading, a counter or a free port is unique per nextest process (one proce
 test) and shares nothing; a file that starts containers but shows neither is the
 conservative resource `docker-unverified`, shared by all such files and by every fixed-name
 file (an unresolved name could equal a fixed one). Uniqueness evidence must sit in the call that
-builds the name (`format!`/f-string), not merely somewhere in the file. Splitting this way
-moved ~50 mostly record-against-Go binaries out of the one serial group; daemon load and
-host-network ephemeral-port picks are the residual risk the lane accepts.
+builds the name (`format!`/f-string), not merely somewhere in the file. Fixed names in shared fixtures carry the same constraints as those in a test body.
 
 Usage: server-rust-lane-groups.py [--root server-rust] [--list] > groups.toml
 """
+
 import argparse
 import json
 import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
-ADDR = r'(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[::1?\]|::)'
+ADDR = r"(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[::1?\]|::)"
 PORT_RES = [
     # "127.0.0.77:53" literals, also consts
     re.compile(r'"' + ADDR + r':([1-9][0-9]{1,4})"'),
     # bind(("127.0.0.1", 7890)) / SocketAddr::from(([127,0,0,1], 7890)) / ("host", 7890)
     re.compile(r'\(\s*"?' + ADDR + r'"?\s*,\s*([1-9][0-9]{2,4})\s*\)'),
-    re.compile(r'\[[0-9, ]+\]\s*,\s*([1-9][0-9]{2,4})\s*\)'),
+    re.compile(r"\[[0-9, ]+\]\s*,\s*([1-9][0-9]{2,4})\s*\)"),
     # bind("[::]:5071")
     re.compile(r'bind\(\s*"[^"]*:([1-9][0-9]{1,4})"'),
     # const FOO_PORT: u16 = 7880
-    re.compile(r'\b(?:const|static)\s+[A-Z_]*PORT[A-Z_]*\s*:\s*u16\s*=\s*([1-9][0-9]{3,4})\b'),
+    re.compile(
+        r"\b(?:const|static)\s+[A-Z_]*PORT[A-Z_]*\s*:\s*u16\s*=\s*([1-9][0-9]{3,4})\b"
+    ),
 ]
 TMP_RES = [
-    re.compile(r'(/tmp/gofree[A-Za-z0-9_.-]*[A-Za-z0-9_.])(?![A-Za-z0-9_.X-]*X{6})'),
+    re.compile(
+        r"(/tmp/(?:setjoin|gofree)[A-Za-z0-9_.-]*[A-Za-z0-9_.])(?![A-Za-z0-9_.X-]*X{6})"
+    ),
     re.compile(r'temp_dir\(\)\s*\.join\("([^"]*)"\)'),
     # fixed host paths in the checkout: result/evidence dirs, per-task tool dirs, build outputs
-    re.compile(r'(test-results/gofree-[A-Za-z0-9_.-]*[A-Za-z0-9_])(?![A-Za-z0-9_.{*-])'),
-    re.compile(r'(target/gofree-[A-Za-z0-9_.-]*[A-Za-z0-9_])(?![A-Za-z0-9_.{*-])'),
+    re.compile(
+        r"(test-results/(?:setjoin|gofree)-[A-Za-z0-9_.-]*[A-Za-z0-9_])(?![A-Za-z0-9_.{*-])"
+    ),
+    re.compile(
+        r"(target/(?:setjoin|gofree)-[A-Za-z0-9_.-]*[A-Za-z0-9_])(?![A-Za-z0-9_.{*-])"
+    ),
     re.compile(r'CARGO_TARGET_TMPDIR"\)\)?\s*\.join\("([^"{}]+)"\)'),
-    # `go build -o out` / `go test -c -o out`: a fixed output file is one shared artifact
+    # A fixed output filename is one shared artifact.
     re.compile(r'"-o"\s*,\s*"([^"{}]+)"'),
-    re.compile(r'\bgo\s+(?:build|test)\b[^"\n]*?\s-o\s+([^\s"{}$]+)'),
 ]
 SIMPLE = {
-    "shm": re.compile(r'/dev/shm|GOFREE_AIRGAP_FIXTURE_ROOT'),
-    "pebble": re.compile(r'PEBBLE_BIN'),
+    "shm": re.compile(r"/dev/shm|GOFREE_AIRGAP_FIXTURE_ROOT"),
+    "pebble": re.compile(r"PEBBLE_BIN"),
 }
 DOCKER = re.compile(r'"docker"|Command::new\("docker')
 # the argument after `--name` (container) or `-t` (image tag): captured up to the next top-level
 # comma/bracket by `arg_after`
-NAME_FLAG = re.compile(r'"(?:--name|-t)"(?:\.into\(\)|\.to_string\(\)|\.to_owned\(\))?\s*,\s*')
+NAME_FLAG = re.compile(
+    r'"(?:--name|-t)"(?:\.into\(\)|\.to_string\(\)|\.to_owned\(\))?\s*,\s*'
+)
 # Per-process uniqueness evidence in the expression that builds one name: a pid, or a clock
 # reading / uuid. A counter (`fetch_add`, COUNTER, NEXT) only repeats within one process, so it
 # counts only together with one of those.
-PID = re.compile(r'process::id\(\)|os\.getpid\(\)|\{pid\}|\$\$')
-CLOCK = re.compile(r'SystemTime|as_nanos|Instant::now|Uuid::|uuid4|time\.time\(\)|time_ns\(\)')
+PID = re.compile(r"process::id\(\)|os\.getpid\(\)|\{pid\}|\$\$")
+CLOCK = re.compile(
+    r"SystemTime|as_nanos|Instant::now|Uuid::|uuid4|time\.time\(\)|time_ns\(\)"
+)
 
 
 def arg_after(text, pos):
@@ -96,12 +107,31 @@ def arg_after(text, pos):
 
 def assigned(text, ident, before=None):
     """Right-hand sides assigned to `ident` (`let name = ...;`, `name = f"..."`) as (start, rhs)."""
-    rx = re.compile(r'\b' + re.escape(ident) + r'\s*(?::[^=;,(){}]+)?=\s*([^;]{0,500})(?:;|\n\s*\n)', re.S)
-    return [(m.start(), m.group(1)) for m in rx.finditer(text) if before is None or m.start() < before]
+    rx = re.compile(
+        r"\b"
+        + re.escape(ident)
+        + r"\s*(?::[^=;,(){}]+)?=\s*([^;]{0,500})(?:;|\n\s*\n)",
+        re.DOTALL,
+    )
+    return [
+        (m.start(), m.group(1))
+        for m in rx.finditer(text)
+        if before is None or m.start() < before
+    ]
 
 
 IDENT = re.compile(r'\{([A-Za-z_]\w*)\}|(?<![\w."\'])([A-Za-z_]\w*)\b(?!\s*[(:!])')
-SKIP = {"format", "self", "mut", "let", "into", "to_string", "to_owned", "as_str", "clone"}
+SKIP = {
+    "format",
+    "self",
+    "mut",
+    "let",
+    "into",
+    "to_string",
+    "to_owned",
+    "as_str",
+    "clone",
+}
 
 
 def expression_unique(expr, text, at, depth=0):
@@ -119,7 +149,9 @@ def expression_unique(expr, text, at, depth=0):
             binds = assigned(text, ident, before=at)
             if binds:
                 start, rhs = binds[-1]
-                if rhs.strip() != expr and expression_unique(rhs, text, start, depth + 1):
+                if rhs.strip() != expr and expression_unique(
+                    rhs, text, start, depth + 1
+                ):
                     return True
     return False
 
@@ -128,7 +160,9 @@ def docker_names(text):
     """(literal fixed names, True when every non-literal name carries per-process evidence)."""
     literal, verified = [], True
     # a `--name` the matcher cannot read (`.arg("--name").arg(..)`) is unverified, not ignored
-    if len(re.findall(r'"--name"', text)) > len([m for m in NAME_FLAG.finditer(text) if m.group(0).startswith('"--name"')]):
+    if len(re.findall(r'"--name"', text)) > len(
+        [m for m in NAME_FLAG.finditer(text) if m.group(0).startswith('"--name"')]
+    ):
         verified = False
     for m in NAME_FLAG.finditer(text):
         expr = arg_after(text, m.end())
@@ -140,16 +174,22 @@ def docker_names(text):
         elif not expression_unique(expr, text, m.start()):
             # an image tag that is a helper's parameter: its origin is the `Image(format!(..))`
             # constructors the tests build, each of which must carry the evidence
-            ctors = re.findall(r'Image\(\s*format!\(([^;]*?)\)\s*\)', text)
-            if not (m.group(0).startswith('"-t"') and re.fullmatch(r'&?[A-Za-z_]\w*', expr)
-                    and not assigned(text, expr.lstrip("&"), before=m.start()) and ctors
-                    and all(PID.search(c) or CLOCK.search(c) for c in ctors)):
+            ctors = re.findall(r"Image\(\s*format!\(([^;]*?)\)\s*\)", text)
+            if not (
+                m.group(0).startswith('"-t"')
+                and re.fullmatch(r"&?[A-Za-z_]\w*", expr)
+                and not assigned(text, expr.lstrip("&"), before=m.start())
+                and ctors
+                and all(PID.search(c) or CLOCK.search(c) for c in ctors)
+            ):
                 verified = False
     return literal, verified
 
 
-SCRIPT = re.compile(r'([A-Za-z0-9_.-]+\.(?:py|sh))\b')
-MOD = re.compile(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub(?:\([a-z]+\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;')
+SCRIPT = re.compile(r"([A-Za-z0-9_.-]+\.(?:py|sh))\b")
+MOD = re.compile(
+    r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub(?:\([a-z]+\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;'
+)
 
 
 def sources(entry):
@@ -160,7 +200,7 @@ def sources(entry):
         if path in seen or not os.path.isfile(path):
             continue
         seen.add(path)
-        text = open(path, errors="replace").read()
+        text = Path(path).read_text(errors="replace")
         base, name = os.path.dirname(path), os.path.basename(path)
         root_like = name in ("mod.rs", "lib.rs", "main.rs") or path == entry
         moddir = base if root_like else os.path.join(base, name[:-3])
@@ -168,7 +208,10 @@ def sources(entry):
             if rel:
                 todo.append(os.path.normpath(os.path.join(base, rel)))
             else:
-                todo += [os.path.join(moddir, mod + ".rs"), os.path.join(moddir, mod, "mod.rs")]
+                todo += [
+                    os.path.join(moddir, mod + ".rs"),
+                    os.path.join(moddir, mod, "mod.rs"),
+                ]
     return seen
 
 
@@ -176,7 +219,7 @@ def with_scripts(paths, index):
     """Python/shell helpers a Rust test names (`foo.py`) run in the same process tree."""
     out = set(paths)
     for path in paths:
-        for name in SCRIPT.findall(open(path, errors="replace").read()):
+        for name in SCRIPT.findall(Path(path).read_text(errors="replace")):
             out |= index.get(name, set())
     return out
 
@@ -190,12 +233,12 @@ def binary_id(pkg, kind, name):
 def resources_of(paths):
     found = set()
     for path in paths:
-        text = open(path, errors="replace").read()
+        text = Path(path).read_text(errors="replace")
         for label, rx in SIMPLE.items():
             if rx.search(text):
                 found.add(label)
-        # the shared `common/` helpers start docker only when recording against Go
-        if DOCKER.search(text) and "/tests/common/" not in path:
+        # Include shared helpers even when the binary starts its peers indirectly.
+        if DOCKER.search(text):
             literal, verified = docker_names(text)
             for name in literal:
                 found.add("docker-name:" + "-".join(name.split("-")[:2]))
@@ -232,12 +275,31 @@ def components(hits):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server"))
-    ap.add_argument("--list", action="store_true", help="print the groups instead of TOML")
+    ap.add_argument(
+        "--root",
+        default=os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", "server"
+        ),
+    )
+    ap.add_argument(
+        "--list", action="store_true", help="print the groups instead of TOML"
+    )
     args = ap.parse_args()
-    meta = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
-        cwd=args.root, text=True))
+    meta = json.loads(
+        subprocess.check_output(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1",
+            ],
+            cwd=args.root,
+            text=True,
+        )
+    )
     index = {}
     for dirpath, dirs, files in os.walk(args.root):
         dirs[:] = [d for d in dirs if d not in ("target", ".git", "node_modules")]
@@ -257,7 +319,9 @@ def main():
     if args.list:
         for i, group in enumerate(groups):
             res = sorted(set().union(*(hits[k] for k in group)))
-            print(f"group host-{i:02d} binaries={len(group)} resources={','.join(res)[:200]}")
+            print(
+                f"group host-{i:02d} binaries={len(group)} resources={','.join(res)[:200]}"
+            )
             for key in group:
                 print(f"   {key} {','.join(sorted(hits[key]))[:160]}")
         return 0

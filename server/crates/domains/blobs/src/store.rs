@@ -476,8 +476,9 @@ impl S3Store {
         }
         Ok(response.to_vec())
     }
-    /// Cached unfurl assets use a fresh object GET, never the mail download
-    /// cache or ServeContent/range behavior. Go's fetch path bounds images.
+    /// Chat uses a fresh GET for every preview, including HEAD. Return bytes
+    /// only when the complete object has arrived, so a read failure can
+    /// still become an HTTP problem before the response headers are sent.
     pub async fn unfurl_image(&self, key: &str) -> Result<Vec<u8>, String> {
         let bucket = self.bucket().await?;
         use futures_util::StreamExt;
@@ -490,12 +491,9 @@ impl S3Store {
         }
         let mut copied = Vec::new();
         while let Some(chunk) = response.bytes.next().await {
-            match chunk {
-                Ok(bytes) => copied.extend_from_slice(&bytes),
-                Err(_) => break,
-            }
+            let bytes = chunk.map_err(|e| e.to_string())?;
+            copied.extend_from_slice(&bytes);
         }
-        // Go ignores io.Copy's error after forwarding its successfully read prefix.
         Ok(copied)
     }
 
@@ -2396,9 +2394,8 @@ impl S3Store {
     }
 }
 
-/// MinIO's three Go `time.Parse` layouts for S3 `Last-Modified`: variable/space-padded
-/// day, two/four digit year, optional fractional seconds (`.` or `,`), and literal `GMT`
-/// (with weekday tolerance matching Go `time.Parse`, #320).
+/// Some S3 implementations use a one-digit hour or two-digit year and
+/// fractional seconds. Validate that dialect here, leaving the HTTP parser strict.
 pub fn valid_s3_object_date(value: &str) -> bool {
     let parts: Vec<_> = value.split(' ').filter(|s| !s.is_empty()).collect();
     if parts.len() != 6
@@ -2421,9 +2418,22 @@ pub fn valid_s3_object_date(value: &str) -> bool {
     if parts[3].len() == 2 {
         year += if year >= 69 { 1900 } else { 2000 };
     }
+    let mut time = parts[4];
+    if let Some((whole, fraction)) = time.split_once(['.', ',']) {
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        time = whole;
+    }
+    let Some((hour, rest)) = time.split_once(':') else {
+        return false;
+    };
+    if !(1..=2).contains(&hour.len()) || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
     let canonical = format!(
-        "{} {day:02} {} {year:04} {} GMT",
-        parts[0], parts[2], parts[4]
+        "{} {day:02} {} {year:04} {hour:0>2}:{rest} GMT",
+        parts[0], parts[2]
     );
     setjoin_mime::parse_http_time(canonical.as_bytes()).is_some()
 }
@@ -3734,8 +3744,8 @@ mod tests {
             "Mon, 02 Nov 2026 00:00:00 GMT",
             "Mon, 2 Nov 2026 00:00:00 GMT",
             "Mon,  2 Nov 2026 00:00:00 GMT",
-            "Tue, 2 Nov 26 0:00:00,123 GMT",
-            "Tue,  2 Nov 26 15:04:05.999999 GMT",
+            "Mon, 2 Nov 26 0:00:00,123 GMT",
+            "Mon,  2 Nov 26 15:04:05.999999 GMT",
             "Fri, 31 Dec 99 23:59:59 GMT",
         ] {
             assert!(super::valid_s3_object_date(ok), "should accept {ok}");
@@ -3746,6 +3756,13 @@ mod tests {
             "Mon, 02 Nov 2026 00:00:00 UTC",
             "Mon, 32 Nov 2026 00:00:00 GMT",
             "Mon, 02 Nov 2026 25:00:00 GMT",
+            "Tue, 2 Nov 26 0:00:00,123 GMT",
+            "Mon, 2 Nov 26 00:00:00. GMT",
+            "Mon, 2 Nov 26 00:00:00,12x GMT",
+            "Mon, 2 Nov 26 00:00:00.1.1 GMT",
+            "Mon, 2 Nov 26 0:0:00.000 GMT",
+            "Mon, 2 Nov 26 +1:00:00.000 GMT",
+            "Mon, 2 Nov 26 25:00:00.999 GMT",
         ] {
             assert!(!super::valid_s3_object_date(bad), "should reject {bad}");
         }
@@ -3785,7 +3802,7 @@ mod tests {
                         } else if path.ends_with("/legacy-date") {
                             Response::builder()
                                 .status(200)
-                                .header("Last-Modified", "Tue, 2 Nov 26 0:00:00,123 GMT")
+                                .header("Last-Modified", "Mon, 2 Nov 26 0:00:00,123 GMT")
                                 .body(Full::new(Bytes::from_static(b"From: a@b.test\r\n\r\nhi")))
                                 .unwrap()
                         } else if path.ends_with("/bad-date") {

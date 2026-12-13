@@ -1,7 +1,4 @@
-//! F13 sub-router-a peripherals for the oracle: a fake LiveKit/Egress twirp
-//! endpoint that records every call frozen Go (protobuf) or Rust (JSON) makes,
-//! plus the LiveKit HS256 token helpers the tests sign and decode with.
-#![allow(dead_code)]
+//! Loopback peers for LiveKit, Egress and caption requests.
 use super::common;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64},
@@ -86,6 +83,16 @@ pub fn decode_tokens(value: &mut Value) {
     }
 }
 
+// LiveKit's RoomParticipantIdentity message. The dynamic HTTP peer uses
+// Twirp JSON, while the lifecycle worker uses Twirp protobuf.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RoomParticipantIdentity {
+    #[prost(string, tag = "1")]
+    room: String,
+    #[prost(string, tag = "2")]
+    identity: String,
+}
+
 #[derive(Clone)]
 pub struct Fake {
     pub addr: SocketAddr,
@@ -124,11 +131,17 @@ impl Fake {
             let (calls, fail, code) = (c2.clone(), f2.clone(), k2.clone());
             async move {
                 let path = req.uri().path().to_owned();
-                let protobuf = req
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.contains("protobuf"));
+                let json_request = req.method() == hyper::Method::POST
+                    && req
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|v| v == "application/json");
+                let removal = req.method() == hyper::Method::POST
+                    && path == "/twirp/livekit.RoomService/RemoveParticipant"
+                    && req
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|v| v == "application/protobuf");
                 let auth = req
                     .headers()
                     .get("authorization")
@@ -146,7 +159,7 @@ impl Fake {
                         | "StopEgress"
                         | "StartRoomCompositeEgress"
                 );
-                if recorded {
+                {
                     let grant = match auth.as_deref().and_then(|t| verify(t, SECRET)) {
                         Some(claims) => {
                             assert_eq!(claims["iss"], KEY, "peripheral token issuer");
@@ -154,32 +167,16 @@ impl Fake {
                         }
                         None => json!("invalid-token"),
                     };
-                    let decoded = if protobuf {
-                        proto_body(&method, &body)
+                    let decoded: Value = if removal {
+                        use prost::Message;
+                        let target = RoomParticipantIdentity::decode(body.clone())
+                            .expect("valid removal request");
+                        json!({"room":target.room,"identity":target.identity})
+                    } else if json_request && path == format!("/twirp/{service}/{method}") {
+                        serde_json::from_slice(&body).unwrap_or(Value::Null)
                     } else {
-                        let mut v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                        if let Value::Object(o) = &mut v {
-                            o.retain(|_, v| {
-                                !matches!(v, Value::Number(n) if n.as_i64() == Some(0))
-                                    && v.as_str() != Some("")
-                            });
-                        }
-                        v
+                        Value::Null
                     };
-                    let mut decoded = decoded;
-                    // The sink's secret is a test credential, not a lobby secret:
-                    // keep it visible to the oracle under its own name.
-                    if let Some(files) =
-                        decoded.get_mut("fileOutputs").and_then(Value::as_array_mut)
-                    {
-                        for file in files {
-                            if let Some(s3) = file.get_mut("s3").and_then(Value::as_object_mut) {
-                                if let Some(secret) = s3.remove("secret") {
-                                    s3.insert("secretKey".into(), secret);
-                                }
-                            }
-                        }
-                    }
                     calls.lock().unwrap().push(json!({
                         "service": service, "method": method, "grant": grant, "body": decoded,
                     }));
@@ -197,33 +194,23 @@ impl Fake {
                         ))
                         .unwrap();
                 }
-                if method == "StartRoomCompositeEgress" {
-                    // EgressInfo{egress_id = 1}
-                    return if protobuf {
-                        let mut info = vec![0x0a, FAKE_EGRESS.len() as u8];
-                        info.extend_from_slice(FAKE_EGRESS.as_bytes());
-                        builder
-                            .header("content-type", "application/protobuf")
-                            .body(common::full(info))
-                            .unwrap()
-                    } else {
-                        builder
-                            .header("content-type", "application/json")
-                            .body(common::full(json!({"egressId":FAKE_EGRESS}).to_string()))
-                            .unwrap()
-                    };
-                }
-                if protobuf {
-                    builder
+                if removal {
+                    // The success message has no fields. An empty protobuf
+                    // message is distinct from a JSON object on this transport.
+                    return builder
                         .header("content-type", "application/protobuf")
                         .body(common::full(""))
-                        .unwrap()
-                } else {
-                    builder
-                        .header("content-type", "application/json")
-                        .body(common::full("{}"))
-                        .unwrap()
+                        .unwrap();
                 }
+                let result = if method == "StartRoomCompositeEgress" {
+                    json!({"egressId":FAKE_EGRESS})
+                } else {
+                    json!({})
+                };
+                builder
+                    .header("content-type", "application/json")
+                    .body(common::full(result.to_string()))
+                    .unwrap()
             }
         })
         .await;
@@ -234,136 +221,6 @@ impl Fake {
             code,
         }
     }
-}
-
-fn varint(b: &[u8], i: &mut usize) -> u64 {
-    let (mut v, mut shift) = (0u64, 0);
-    while *i < b.len() {
-        let byte = b[*i];
-        *i += 1;
-        v |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    v
-}
-
-/// The fields of the four mutating requests, zero values omitted as protobuf
-/// (and protojson) omit them.
-fn proto_body(method: &str, b: &[u8]) -> Value {
-    if method == "StartRoomCompositeEgress" {
-        return message(b, ROOM_COMPOSITE);
-    }
-    let names: &[(u64, &str)] = match method {
-        "CreateRoom" => &[(1, "name"), (2, "emptyTimeout"), (10, "departureTimeout")],
-        "DeleteRoom" => &[(1, "room")],
-        "RemoveParticipant" => &[(1, "room"), (2, "identity")],
-        "StopEgress" => &[(1, "egressId")],
-        _ => &[],
-    };
-    let mut out = serde_json::Map::new();
-    let mut i = 0;
-    while i < b.len() {
-        let tag = varint(b, &mut i);
-        let (field, wire) = (tag >> 3, tag & 7);
-        let value = match wire {
-            0 => json!(varint(b, &mut i)),
-            2 => {
-                let n = varint(b, &mut i) as usize;
-                let s = String::from_utf8_lossy(&b[i..i + n]).into_owned();
-                i += n;
-                json!(s)
-            }
-            _ => return json!("unsupported-wire-type"),
-        };
-        if let Some((_, name)) = names.iter().find(|(f, _)| *f == field) {
-            if value != json!(0) && value != json!("") {
-                out.insert((*name).into(), value);
-            }
-        }
-    }
-    Value::Object(out)
-}
-
-/// A message schema: field number, JSON name, and how to render the value.
-enum Kind {
-    Text,
-    Flag,
-    /// Enum with its names by number.
-    Enum(&'static [&'static str]),
-    Message(&'static [(u64, &'static str, Kind)]),
-}
-const S3: &[(u64, &str, Kind)] = &[
-    (1, "accessKey", Kind::Text),
-    (2, "secret", Kind::Text),
-    (3, "region", Kind::Text),
-    (4, "endpoint", Kind::Text),
-    (5, "bucket", Kind::Text),
-    (6, "forcePathStyle", Kind::Flag),
-];
-const FILE_OUTPUT: &[(u64, &str, Kind)] = &[
-    (
-        1,
-        "fileType",
-        Kind::Enum(&["DEFAULT_FILETYPE", "MP4", "OGG", "MP3"]),
-    ),
-    (2, "filepath", Kind::Text),
-    (3, "s3", Kind::Message(S3)),
-];
-const ROOM_COMPOSITE: &[(u64, &str, Kind)] = &[
-    (1, "roomName", Kind::Text),
-    (2, "layout", Kind::Text),
-    (11, "fileOutputs", Kind::Message(FILE_OUTPUT)),
-];
-
-/// Decodes a protobuf message into protojson-shaped JSON; every field the
-/// schema does not name is reported by number so a drift cannot hide.
-fn message(b: &[u8], schema: &[(u64, &str, Kind)]) -> Value {
-    let mut out = serde_json::Map::new();
-    let mut i = 0;
-    while i < b.len() {
-        let tag = varint(b, &mut i);
-        let (field, wire) = (tag >> 3, tag & 7);
-        let raw = match wire {
-            0 => Err(varint(b, &mut i)),
-            2 => {
-                let n = varint(b, &mut i) as usize;
-                let bytes = &b[i..i + n];
-                i += n;
-                Ok(bytes)
-            }
-            _ => return json!("unsupported-wire-type"),
-        };
-        let Some((_, name, kind)) = schema.iter().find(|(f, _, _)| *f == field) else {
-            out.insert(format!("unknown-field-{field}"), json!(true));
-            continue;
-        };
-        let value = match (kind, raw) {
-            (Kind::Text, Ok(bytes)) => json!(String::from_utf8_lossy(bytes)),
-            (Kind::Flag, Err(v)) => json!(v != 0),
-            (Kind::Enum(names), Err(v)) => json!(names.get(v as usize).copied().unwrap_or("?")),
-            (Kind::Message(inner), Ok(bytes)) => message(bytes, inner),
-            _ => json!("wire-type-mismatch"),
-        };
-        let zero =
-            value == json!("") || value == json!(false) || value == json!("DEFAULT_FILETYPE");
-        if zero {
-            continue;
-        }
-        // Repeated message fields collect into arrays.
-        if matches!(kind, Kind::Message(_)) && *name == "fileOutputs" {
-            out.entry(name.to_string())
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .unwrap()
-                .push(value);
-        } else {
-            out.insert(name.to_string(), value);
-        }
-    }
-    Value::Object(out)
 }
 
 /// A fake ASR bot control API: records every call with its bearer token and

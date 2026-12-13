@@ -1,6 +1,6 @@
 name: server-rust lane
 
-# The Go-free Rust server lane on GitHub-hosted runners (no self-hosted runner anywhere).
+# The native Rust server lane on GitHub-hosted runners (no self-hosted runner anywhere).
 # STAGE 2 of the merge-queue rollout (stage 1 kept `pull_request` here): the FULL lane runs on the
 # merge queue's merge-group commit, and on workflow_dispatch. Every queue entry gets its own run.
 # Merge-queue batching (only with repo variable LANE_QUEUE_BATCHING=1 and the ruleset on HEADGREEN):
@@ -22,7 +22,7 @@ name: server-rust lane
 # on the batch. Apply only with the merge-queue ruleset active.
 # What main does (the plan job's `mode` output; the queue already tested what lands on main):
 #   push to main     mode=cache  CACHE REFRESH ONLY: build saves the instrumented cargo cache, no
-#                                test, coverage, replay or guard job runs; the run is NOT a test pass
+#                                test, coverage or guard job runs; the run is NOT a test pass
 #   schedule 02:30   mode=full   the FULL lane plus coverage, the backstop (also saves caches); mode=skip
 #                                (green, summary says why) when main had no commit in the last 26 hours
 #   merge_group, workflow_dispatch   mode=full, unchanged (a queue entry whose queue role is `gone` is mode=gone
@@ -36,11 +36,9 @@ name: server-rust lane
 #   roots           static guards, cargo-deny, doc tests, bench-mark-read
 #   pgtap           all sql/tests/*.pg suites on the lane Postgres
 #   guards          every scripts/check-*.sh structural/security guard via run-guards.sh, self-tests first
-#   shard 1..N      route-aligned shard k/N (lane-shard-plan.py): nextest tests + JUnit replay/mutant verification
-#                   + single-pass coverage profile capture & llvm-cov verification, each shard its own VM and Postgres
-#   aggregate       the required check: every job green AND every test, replay, mutant and
-#                   coverage entry ran exactly once (scripts/ci/merge-lane-shards.py)
-# workflow_dispatch keeps the debug inputs: filter or adequacy_only runs ONE job, never a lane result.
+#   shard 1..N      native nextest selectors from the unfiltered build list, with per-test sparse LLVM profiles
+#   aggregate       require every planned selector once in its assigned shard and validate per-shard coverage
+# A manual filter dispatch runs one debug job and cannot satisfy a merge-queue lane.
 # Fork pull requests get a read-only token and no secrets (the lane needs none: the Postgres
 # password is generated per job) and never save a cache; only runs on main (push, schedule, dispatch) save caches.
 on:
@@ -59,12 +57,6 @@ on:
         default: '4'
       filter:
         description: Debug only - nextest filterset; one job, never a lane result
-        default: ''
-      adequacy_only:
-        description: Debug only - adequacy stages (replays, coverage or replays,coverage); one job, never a lane result
-        default: ''
-      adequacy_entries:
-        description: With adequacy_only - comma-separated route entries (empty = all)
         default: ''
 
 permissions:
@@ -85,6 +77,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   LANE_JOBS: ${{ inputs.jobs || '4' }}
+  LANE_SOURCE_SHA: ${{ github.sha }}
   GOFREE_AIRGAP_FIXTURE_ROOT: /dev/shm
 
 jobs:
@@ -169,27 +162,27 @@ jobs:
           echo "event=$EVENT mode=$mode"
       - id: plan
         env:
-          DEBUG: ${{ inputs.filter }}${{ inputs.adequacy_only }}
+          DEBUG: ${{ inputs.filter }}
           SHARDS: ${{ inputs.shards || '8' }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
           import json, os
-          n = max(1, min(12, int(os.environ["SHARDS"])))
+          n = int(os.environ["SHARDS"])
+          if not 1 <= n <= 12:
+              raise SystemExit("shards must be in 1..12")
           print("debug=" + ("true" if os.environ["DEBUG"] else "false"))
           print(f"shards={json.dumps(list(range(1, n + 1)))}\nshard_count={n}")
           PY
 
   debug:
     needs: plan
-    if: needs.plan.outputs.debug == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.debug == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 330
     env:
       LANE_JOB_TAG: debug
-      LANE_QUICK: ${{ inputs.filter && '1' || '' }}
+      LANE_QUICK: '1'
       LANE_NEXTEST_FILTER: ${{ inputs.filter }}
-      LANE_ADEQUACY_ONLY: ${{ inputs.adequacy_only }}
-      LANE_ADEQUACY_ENTRIES: ${{ inputs.adequacy_entries }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/lane-setup
@@ -205,8 +198,8 @@ jobs:
         run: |
           {
             echo "### server-rust lane (debug)"
-            echo "- **DEBUG run, not a lane result**: filter \`${LANE_NEXTEST_FILTER:0:300}\`, adequacy stages \`${LANE_ADEQUACY_ONLY}\`, entries \`${LANE_ADEQUACY_ENTRIES:0:300}\`"
-            { grep -E '^(✓|✗)|^replay summary|^coverage summary|Summary \[' lane-artifacts/lane.log | tail -30 | sed 's/^/- `/; s/$/`/'; } || true
+            echo "- **DEBUG run, not a lane result**: filter \`${LANE_NEXTEST_FILTER:0:300}\`"
+            { grep -E '^(✓|✗)|Summary \[' lane-artifacts/lane.log | tail -30 | sed 's/^/- `/; s/$/`/'; } || true
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
@@ -240,10 +233,12 @@ jobs:
           LLVM_PROFILE_FILE="$RUNNER_TEMP/build-profiles/%p-%m.profraw" \
             bash scripts/ci/lane-container.sh bash -c 'set -euo pipefail; cd server
               cargo nextest archive --workspace --locked --archive-file "$LANE_BUILD/lane-tests.tar.zst"
-              cargo nextest list --workspace --locked --message-format json >"$LANE_ARTIFACT_DIR/lane-list.json"'
+              cargo nextest list --workspace --locked --message-format json >"$LANE_ARTIFACT_DIR/lane-list.json"
+              cd ..
+              python3 scripts/ci/precheck-integration.py verify-list "$LANE_ARTIFACT_DIR/lane-list.json"'
           ls -la "$LANE_BUILD/lane-tests.tar.zst"
-          # an ignored test is red, as in run_root (the shards cannot see it: filtered runs count as skipped)
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); bad=[f"{b}::{t}" for b,s in d["rust-suites"].items() for t,c in s["testcases"].items() if c.get("ignored")]; print("\n".join(bad)); sys.exit(f"{len(bad)} ignored test(s)" if bad else 0)' lane-artifacts/lane-list.json
+          python3 scripts/ci/lane-shard-plan.py --validate \
+            --lane-list lane-artifacts/lane-list.json --shards "${{ needs.plan.outputs.shard_count }}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: lane-archive
@@ -272,7 +267,7 @@ jobs:
           workspaces: server -> ../../../../lane-build/target
           shared-key: lane
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Static guards, cargo-deny, bench-mark-read, doc tests, SAML ACS mutants
+      - name: Static guards, cargo-deny, bench-mark-read, doc tests, native archive smoke
         run: bash scripts/ci/lane-container.sh bash scripts/ci/server-rust-parallel-lane.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
@@ -388,7 +383,7 @@ jobs:
       - name: Install cargo-deny for the Rust workspace policy
         run: |
           set -euo pipefail
-          rustup component add llvm-tools # check-server-rust's coverage-report self-test needs llvm-profdata/llvm-cov
+          rustup component add llvm-tools # the native coverage self-test needs llvm-profdata/llvm-cov
           TOOLS="$HOME/.local/setjoin-ci-tools"
           mkdir -p "$TOOLS"
           cid="$(docker create "$LANE_IMAGE")"
@@ -420,7 +415,7 @@ jobs:
           echo "DB_WORKER_DSN=postgres://setjoin_worker:${WORKER_PW}@127.0.0.1:${LANE_PG_PORT}/${DB_NAME}?sslmode=disable" >> "$GITHUB_ENV"
       - name: Run every guard (self-test first)
         # check-server-rust.sh runs its static stage only (family isolation, cargo-deny, policy tests): the
-        # workspace, roots and adequacy stages belong to the build, roots and shard jobs of this lane.
+        # workspace and roots stages belong to the build, roots and shard jobs of this lane.
         env:
           SERVER_RUST_STAGES: static
           RUN_GUARDS_JOBS: '4'
@@ -430,7 +425,7 @@ jobs:
 
   shard:
     needs: [plan, build]
-    if: needs.plan.outputs.mode == 'full'
+    if: needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -439,10 +434,8 @@ jobs:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
       LANE_JOB_TAG: shard-${{ matrix.shard }}
-      LANE_COVERAGE: '1'
-      LANE_ADEQUACY_VERIFY_JUNIT: '1'
-      SERVER_RUST_STAGES: workspace,adequacy
-      LANE_ADEQUACY_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}
+      SERVER_RUST_STAGES: workspace
+      LANE_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}
       LLVM_PROFILE_FILE: /dev/null
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -455,26 +448,18 @@ jobs:
         with:
           name: lane-list
           path: ${{ runner.temp }}/list
-      - name: Shard ${{ matrix.shard }} (route-aligned nextest, JUnit replays, and single-pass coverage)
+      - name: Shard ${{ matrix.shard }} (nextest, JUnit and LLVM coverage)
         run: |
           set -euo pipefail
           PLAN_DIR="$LANE_BUILD/shard-plan"
-          PROF_DIR="$LANE_BUILD/coverage-profiles"
-          SHARD_COV_DIR="$LANE_BUILD/shard-coverage-profiles"
-          mkdir -p "$PLAN_DIR" "$PROF_DIR" "$SHARD_COV_DIR"
-          python3 scripts/ci/lane-binaries.py "$RUNNER_TEMP/list/lane-list.json" >"$LANE_ARTIFACT_DIR/binaries.json"
-          python3 scripts/ci/lane-shard-plan.py --root "$PWD" \
-            --lane-list "$RUNNER_TEMP/list/lane-list.json" \
-            --shard "$LANE_ADEQUACY_SHARD" \
-            --out-dir "$PLAN_DIR"
+          export LANE_LIST="$RUNNER_TEMP/list/lane-list.json"
+          python3 scripts/ci/lane-binaries.py "$LANE_LIST" >"$LANE_ARTIFACT_DIR/binaries.json"
+          python3 scripts/ci/lane-shard-plan.py --lane-list "$LANE_LIST" \
+            --shard "$LANE_SHARD" --out-dir "$PLAN_DIR"
           SERVER_RUST_NEXTEST_ARCHIVE="$RUNNER_TEMP/archive/lane-tests.tar.zst" \
           SERVER_RUST_NEXTEST_EXTRACT_TO="$LANE_BUILD" \
           SERVER_RUST_NEXTEST_FILTER_FILE="$PLAN_DIR/shard-filter.toml" \
-          LANE_ADEQUACY_BINARIES="$LANE_ARTIFACT_DIR/binaries.json" \
-          LANE_COVERAGE_MAP="$PLAN_DIR/coverage-cases.tsv" \
-          LANE_COVERAGE_PROF_DIR="$PROF_DIR" \
-          LANE_SHARD_COVERAGE_PROF_DIR="$SHARD_COV_DIR" \
-          LANE_COVERAGE_SHARD_ENTRIES="$PLAN_DIR/shard-coverage-entries.json" \
+          LANE_SHARD_COVERAGE_PROF_DIR="$LANE_BUILD/shard-coverage-profiles" \
             bash scripts/ci/lane-container.sh bash scripts/ci/server-rust-parallel-lane.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
@@ -483,8 +468,8 @@ jobs:
           path: lane-artifacts/
           retention-days: 14
 
-  # The required check. Red unless every job is green and the merge finds every test, replay,
-  # mutant and coverage entry run exactly once (a skipped job is never a pass).
+  # The required check. Red unless every job is green and the merge finds every test exactly once
+  # in its assigned shard with complete coverage (a skipped job is never a pass).
   # Only mode=full (merge_group, workflow_dispatch, nightly with news) is a test pass. A push to main
   # (mode=cache) is green when the cache jobs are, and a quiet nightly (mode=skip) when plan is; both say
   # so in the step summary. merge_group and workflow_dispatch are red unless plan chose mode=full, so a
@@ -512,7 +497,7 @@ jobs:
         run: |
           if [ "$MODE" = cache ]; then
             echo "### server-rust lane: cache refresh only, no tests" >> "$GITHUB_STEP_SUMMARY"
-            echo "A push to main only rebuilds and saves the instrumented cargo cache (build). No test, replay, coverage or guard job ran: this is **not** a test pass. The merge queue tested this commit before it landed; the nightly full lane is the backstop." >> "$GITHUB_STEP_SUMMARY"
+            echo "A push to main only rebuilds and saves the instrumented cargo cache (build). No test, coverage or guard job ran: this is **not** a test pass. The merge queue tested this commit before it landed; the nightly full lane is the backstop." >> "$GITHUB_STEP_SUMMARY"
           elif [ "$MODE" = skip ]; then
             echo "### server-rust lane: nightly skipped" >> "$GITHUB_STEP_SUMMARY"
             echo "No commit landed on main in the last 26 hours, so no full lane was due. Nothing ran: this is **not** a test pass." >> "$GITHUB_STEP_SUMMARY"
@@ -531,15 +516,16 @@ jobs:
           name: lane-list
           path: results/lane-list
       - name: Merge the shards
+        id: verified
         if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full' && needs.build.result == 'success'
         env:
           SHARDS: ${{ needs.plan.outputs.shard_count }}
         run: |
           set -o pipefail
           python3 scripts/ci/merge-lane-shards.py --list results/lane-list/lane-list.json --results results \
-            --shards "$SHARDS" --coverage-shards 0 --verify-rust-coverage | tee -a "$GITHUB_STEP_SUMMARY"
+            --shards "$SHARDS" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Rust changed-line coverage gate (90% standard, 95% critical)
-        if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full' && needs.build.result == 'success' && needs.shard.result == 'success'
+        if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full' && needs.build.result == 'success' && needs.shard.result == 'success' && steps.verified.outcome == 'success'
         env:
           COVERAGE_BASE: ${{ github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
           RUST_COVERAGE_MODE: ${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}

@@ -1,11 +1,8 @@
 //! DMARC policy discovery, alignment, deterministic sampling and best-effort
 //! report accounting. Owner-approved security fixes 2026-11-05 (#492, #493):
-//! the organizational domain comes from the public-suffix list (frozen Go used the
-//! last two labels, so `a.example.co.uk` aligned with every `*.co.uk`), omitted
-//! `adkim`/`aspf` are relaxed (RFC 7489 §6.3; Go defaulted to strict), the
-//! subdomain policy `sp=` governs a subdomain whose policy was found at the
-//! organizational domain, and several DMARC records at one name are not
-//! concatenated: RFC 7489 §6.6.3 says discovery then ends without a policy.
+//! The organizational domain follows the public suffix list. Omitted alignment
+//! settings are relaxed. The organizational policy's sp= applies to subdomains.
+//! Multiple DMARC records end discovery without a policy (RFC 7489 §6.6.3).
 use super::{DkimVerification, Dns, DnsError, DnsType};
 use mail_auth::{
     common::parse::TxtRecordParser,
@@ -51,24 +48,11 @@ impl Default for Outcome {
 /// Organizational (registrable) domain by the public-suffix list. A name that is
 /// itself a public suffix has no registrable parent and stands for itself.
 fn org(domain: &str) -> &str {
-    if crate::mutants::on("dmarc-org-last-two-labels") {
-        // Frozen Go: the last two labels, ignoring the public-suffix list.
-        return domain
-            .match_indices('.')
-            .rev()
-            .nth(1)
-            .map_or(domain, |(i, _)| &domain[i + 1..]);
-    }
     psl::domain_str(domain.trim_end_matches('.')).unwrap_or(domain)
 }
 fn aligned(child: &str, parent: &str, mode: &Alignment) -> bool {
     let (child, parent) = (child.to_lowercase(), parent.to_lowercase());
-    let strict = if crate::mutants::on("dmarc-default-strict") {
-        // Frozen Go treated an omitted tag as strict; only the parsed tag differs.
-        true
-    } else {
-        *mode == Alignment::Strict
-    };
+    let strict = *mode == Alignment::Strict;
     if strict {
         child == parent
     } else {
@@ -107,16 +91,11 @@ async fn lookup(dns: &dyn Dns, domain: &str) -> Option<Record> {
             }
         };
         let mut candidates = txt.iter().filter(|v| v.starts_with("v=DMARC1"));
-        let value = if crate::mutants::on("dmarc-concatenate-records") {
-            // Frozen Go joined every v=DMARC1 string into one record.
-            candidates.map(String::as_str).collect::<String>()
-        } else {
-            match (candidates.next(), candidates.next()) {
-                (Some(only), None) => only.clone(),
-                // Several records (or none): policy discovery ends here.
-                (Some(_), Some(_)) => return None,
-                _ => continue,
-            }
+        let value = match (candidates.next(), candidates.next()) {
+            (Some(only), None) => only.clone(),
+            // Several records (or none): policy discovery ends here.
+            (Some(_), Some(_)) => return None,
+            _ => continue,
         };
         if value.trim().is_empty() {
             continue;
@@ -125,14 +104,11 @@ async fn lookup(dns: &dyn Dns, domain: &str) -> Option<Record> {
             continue;
         };
         let subdomain = candidate != domain;
-        let mut policy = if subdomain && parsed.sp != Policy::Unspecified {
+        let policy = if subdomain && parsed.sp != Policy::Unspecified {
             parsed.sp
         } else {
             parsed.p
         };
-        if crate::mutants::on("dmarc-ignore-subdomain-policy") {
-            policy = parsed.p;
-        }
         return Some(Record {
             policy: if policy == Policy::Unspecified {
                 Policy::None
@@ -157,8 +133,7 @@ pub(crate) async fn check(
     spf_domain: &str,
     dkim: &DkimVerification,
 ) -> Outcome {
-    // Preserve Go's ordering: TrimPrefix before lower-casing, and do not strip
-    // the trailing dot from the domain passed to alignment or sampling.
+    // Keep any trailing domain dot for alignment and sampling.
     let domain = from_domain
         .strip_prefix('@')
         .unwrap_or(from_domain)
@@ -206,7 +181,7 @@ async fn report(db: &WorkerPool, domain: &str, result: &str, rec: &Record) {
         i32::from(result == "temperror"),
         i32::from(result == "permerror"),
     ];
-    // Go performs this independent, one-statement write before delivery. It is
+    // This independent, one-statement write precedes delivery. It is
     // intentionally not rolled back when policy rejects or storage later fails.
     let now = jiff::Timestamp::now();
     let start_date = now.to_zoned(jiff::tz::TimeZone::UTC).date();

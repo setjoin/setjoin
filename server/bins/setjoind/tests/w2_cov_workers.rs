@@ -9,17 +9,30 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Method, Request};
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::json;
+use setjoin_admin_adapters::{agent::AgentRoute, platform_storage};
 use setjoin_authz::policy_gate::{GateCredential, GateRequest, GuestAllowlist, ProtocolSurface};
 use setjoin_authz::policy_runtime::{PolicyRuntime, PolicyRuntimeConfig};
 use setjoin_authz::token::KeySource;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::{admin_job_workers::{BulkRoleJobs, EapJobs, IdentityOperations, IdentityTransitions}, blob_gc::{effective_mode, BlobGcWorker, GcMode}, dmarc_report::DmarcReport, drive_workers::{DriveMaintenance, DrivePreview}, push_drain::PushIntentDrain, recovery_worker::S3Store, secevents::SecurityEventDelivery, tls_rpt::TlsRptReport};
-use setjoin_admin_adapters::{agent::AgentRoute, platform_storage};
-use setjoin_http_adapters::{dav_auth::DavBasicAuth, jmap::{
+use setjoin_http_adapters::{
+    dav_auth::DavBasicAuth,
+    jmap::{
         presence::PresenceRoute, push::WebSocketRoute, sse::EventSourceRoute, JmapCommands,
         JmapRoute, JmapServices,
-    }, ClientIdentity, Intercept, RequestContext};
+    },
+    ClientIdentity, Intercept, RequestContext,
+};
 use setjoin_pg::{Timeouts, WorkerPool};
+use setjoin_worker_adapters::{
+    admin_job_workers::{BulkRoleJobs, EapJobs, IdentityOperations, IdentityTransitions},
+    blob_gc::{effective_mode, BlobGcWorker, GcMode},
+    dmarc_report::DmarcReport,
+    drive_workers::{DriveMaintenance, DrivePreview},
+    push_drain::PushIntentDrain,
+    recovery_worker::S3Store,
+    secevents::SecurityEventDelivery,
+    tls_rpt::TlsRptReport,
+};
 
 #[derive(Clone)]
 struct TestKeys {
@@ -532,7 +545,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         .unwrap()
         .map(|r| r.get(0));
     owner.execute("INSERT INTO feature_toggles(key, enabled) VALUES ('feature.chat', true) ON CONFLICT (key) DO UPDATE SET enabled = true", &[]).await.unwrap();
-    let pres_route = PresenceRoute::new(jmap_cmds.clone(),Default::default());
+    let pres_route = PresenceRoute::new(jmap_cmds.clone(), Default::default());
     let req_pres_nochat = Request::builder()
         .method(Method::GET)
         .uri(format!("/api/chat/presence?ids={}", alice.user))
@@ -802,13 +815,11 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         let bulk = BulkRoleJobs {
             db: clone_worker.clone(),
         };
-        let _ = bulk.reclaim().await;
         let _ = bulk.process_job_by_id(999_999_999).await;
         let _ = bulk.process_once().await;
         let _ = bulk.tick().await;
 
         let eap = EapJobs::new(clone_worker.clone());
-        let _ = eap.reclaim().await;
         let _ = eap.process_job_by_id(999_999_999).await;
         let _ = eap.tick().await;
 
@@ -974,7 +985,8 @@ Connection: close
         PushIntentDrain::new(app_as_worker.clone(), providers2, None)
             .tick()
             .await;
-        let app_nd = setjoin_worker_adapters::notify_drain::NotifyIntentDrain::new(app_as_worker.clone());
+        let app_nd =
+            setjoin_worker_adapters::notify_drain::NotifyIntentDrain::new(app_as_worker.clone());
         let _ = app_nd.drain_once().await;
         let _ = app_nd.prune_stale_once().await;
         DriveMaintenance::new(app_as_worker.clone(), mock_store.clone(), true)
@@ -996,9 +1008,12 @@ Connection: close
         SecurityEventDelivery::new(app_as_worker.clone(), None)
             .tick(&sec_rx)
             .await;
-        let _ = setjoin_worker_adapters::recovery_worker::RecoveryCleanup::new(app_as_worker, mock_store)
-            .tick()
-            .await;
+        let _ = setjoin_worker_adapters::recovery_worker::RecoveryCleanup::new(
+            app_as_worker,
+            mock_store,
+        )
+        .tick()
+        .await;
         s3_srv.abort();
         clone_owner
             .execute(

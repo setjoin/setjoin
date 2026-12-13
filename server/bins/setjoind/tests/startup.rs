@@ -90,6 +90,7 @@ async fn executable_serves_compiled_routes_with_both_selector_forms() {
 fn executable_prints_version_without_configuration() {
     let output = Command::new(env!("CARGO_BIN_EXE_setjoind"))
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .arg("--version")
         .output()
         .unwrap();
@@ -182,10 +183,7 @@ async fn executable_enforces_core_budget_without_go_upstreams() {
     }
     let response = send(addr, Request::post("/auth/login").body(full("{}")).unwrap()).await;
     assert_eq!(response.status(), hyper::StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
 }
 
 #[tokio::test]
@@ -250,10 +248,7 @@ async fn executable_honors_route_budget_overrides_on_the_served_paths() {
             hyper::StatusCode::TOO_MANY_REQUESTS,
             "{method} {path}"
         );
-        assert_eq!(
-            &body_bytes(response).await[..],
-            include_bytes!("golden/go-rate-limited.json")
-        );
+        common::problem_bytes::rate_limited(response).await;
     }
 }
 
@@ -444,6 +439,7 @@ fn activation_rejects_missing_listener_and_multiple_descriptors() {
     for count in ["1", "2"] {
         let output = Command::new("bash")
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .env("LISTEN_FDS", count)
             .arg("-c")
             .arg("export LISTEN_PID=$$; exec -a gofree-t13-gateway \"$1\" --subsystems=http")

@@ -215,21 +215,23 @@
 
 	async function importConfig(file: File) {
 		const text = await file.text();
-		let config: unknown;
-		try { config = JSON.parse(text); } catch {
+		// Check syntax locally but send the original text. Reserializing it
+		// rounds large integers and discards duplicate properties.
+		try { JSON.parse(text); } catch {
 			importResult = 'Invalid JSON file';
 			return;
 		}
-		const res = await adminFetch('/admin/system/config/import', {
+		const res = await adminFetch('/admin/system/config/import?format=export', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(config),
+			body: text,
 		});
 		if (!res.ok) {
 			importResult = 'Import failed: ' + await res.text();
 			return;
 		}
-		importResult = 'Configuration imported successfully';
+		const { imported, skipped } = await res.json();
+		importResult = `Imported ${imported} settings, skipped ${skipped}.`;
 	}
 
 	function enableHA() {

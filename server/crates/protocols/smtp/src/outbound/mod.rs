@@ -1,4 +1,4 @@
-//! Queue transport on the worker credential. See DOX.md for Go's failure cuts.
+//! Queue transport on the worker credential. See DOX.md for recovery boundaries.
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::json;
 use setjoin_pg::{Type, WorkerPool};
@@ -15,7 +15,7 @@ pub trait RawSource: Send + Sync {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>>;
 }
 /// Forwarded link preparation runs after raw loading and before DKIM. A failed
-/// transform retains the original bytes, matching frozen Go's fail-safe rule.
+/// transform retains the original bytes.
 pub trait ForwardTransform: Send + Sync {
     fn apply(&self, raw: &[u8]) -> Result<Vec<u8>, String>;
 }
@@ -167,7 +167,7 @@ impl OutboundWorker {
         }
     }
     /// Startup requires an authoritative feature snapshot; cache preload itself
-    /// is best-effort, as Go's InitMTASTSCache is.
+    /// is best-effort.
     pub async fn initialize_transport(&self) -> Result<(), String> {
         if let Some(security) = &self.transport {
             security.refresh().await?;
@@ -280,8 +280,7 @@ impl OutboundWorker {
             session.rearm(self.timeouts);
             // A pooled session serves a DANE destination only if a TLSA record matched
             // its chain when it was established AND the current records still match
-            // it (security fix 2026-11-05, #500: Go labelled every TLS session
-            // DANE-validated, even one that never matched a record).
+            // it (#500).
             let dane_ok = !dane_required
                 || (session.tls
                     && session.dane
@@ -423,7 +422,7 @@ impl OutboundWorker {
         }
         error.map_or(Ok(()), Err)
     }
-    /// Go's ticker has no eager first pass. Saturation blocks dispatch before
+    /// Wait for the first scheduled tick. Saturation blocks dispatch before
     /// another batch is selected, preserving its twenty-delivery bound.
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) {
         let worker = Arc::new(self);

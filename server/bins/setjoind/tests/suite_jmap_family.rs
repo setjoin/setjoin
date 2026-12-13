@@ -2,8 +2,11 @@
 
 #[allow(dead_code, unused_imports)]
 pub mod common;
+pub mod jmap_checks; // precheck: cases
+pub mod jmap_effects; // precheck: cases
 #[allow(dead_code, unused_imports)]
-pub mod jmap_family_oracle;
+pub mod jmap_family_oracle; // precheck: cases
+pub mod jmap_mail;
 
 #[path = "jmap_family_369.rs"]
 mod jmap_family_369;

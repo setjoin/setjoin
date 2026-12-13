@@ -5,7 +5,10 @@
 //! `teardown` removes whatever is left and puts the stash back. `auth_attempts` rows are relative
 //! to the run time (a partition for their month is created on demand); the other tables hold
 //! fixed 2026-10-0x times. A `view` label is `<view>-<variant>`.
-use super::{Req, Seed};
+use super::{
+    checks::{csv_record, new_id, rows, unique, utc, utc_seconds, Case, Effects, Reply},
+    Req, Seed,
+};
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
@@ -46,25 +49,6 @@ fn split(label: &str) -> (&str, &str) {
     ("", label)
 }
 
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    let (_, variant) = split(label);
-    match (action, variant) {
-        (_, "denied") => Some(403),
-        // A domain-scoped principal is refused the org-wide-only audit surface.
-        ("view" | "ip-list", "scoped") => Some(403),
-        ("view", "unknown" | "unknown-escaped") => Some(404),
-        ("view", "bad-since" | "bad-utf8" | "huge-offset") => Some(500),
-        ("view", _) | ("ip-list", _) => Some(200),
-        ("ip-create", l) if l.starts_with("success") || l == "repeat" || l == "scoped" => Some(201),
-        ("ip-create", "bad-expires" | "empty-expires") => Some(500),
-        ("ip-create", _) => Some(400),
-        ("ip-delete", "missing" | "empty" | "repeat") => Some(404),
-        ("ip-delete", "bad-id" | "zero-id" | "negative-id" | "huge-id") => Some(400),
-        ("ip-delete", _) => Some(204),
-        _ => None,
-    }
-}
-
 pub async fn seed(
     owner: &tokio_postgres::Client,
     a: &Account,
@@ -101,20 +85,11 @@ pub async fn seed(
              END LOOP; END $$;",
         )
         .await?;
-    // Rule ids are masked wherever `/{id}` appears in a path; keep them well clear of the small
-    // numbers a CIDR prefix length or an octet could spell.
-    owner
-        .execute(
-            "SELECT setval('ip_rules_id_seq', $1)",
-            &[&(2_000_000 + a.user * 10)],
-        )
-        .await?;
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
     let (_, variant) = split(label);
     if variant != "empty" {
         // Distinct outcomes, addresses and counts keep every sort deterministic.
-        let attempts: [(&str, &str, &str, &str, Option<&str>, Option<&str>, &str); 6] = [
+        let attempts = [
             (
                 "203.0.113.7",
                 "alice@x.test",
@@ -276,7 +251,7 @@ pub async fn seed(
                 )
                 .await?;
         }
-        let rules: [(&str, &str, &str, Option<&str>, &str, Option<i64>); 4] = [
+        let rules = [
             (
                 "10.0.0.0/8",
                 "block",
@@ -320,25 +295,39 @@ pub async fn seed(
                 .get(0);
             let key: &'static str = ["r1", "r2", "r3", "r4"][n];
             vars.insert(key, id);
-            names.push(("id", id, format!("<{key}>")));
-            names.push(("target_id", id, format!("<{key}>")));
         }
     }
-    // The ids a create will take (the sequence is not shared with anything else in the case).
-    let next: i64 = owner
-        .query_one("SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM ip_rules_id_seq", &[])
-        .await?
-        .get(0);
-    for (n, label) in ["<new>", "<new2>"].into_iter().enumerate() {
-        names.push(("id", next + n as i64, label.into()));
-        names.push(("target_id", next + n as i64, label.into()));
-    }
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        names.push(("createdBy", account.user, format!("<{who}>")));
-        names.push(("created_by", account.user, format!("<{who}>")));
-    }
+    // Infinite dates are legal PostgreSQL values with no timestamp text.
+    // Place one after valid rows to exercise complete-result guarantees.
+    match label {
+        "lockouts-incomplete" => owner
+            .execute(
+                "UPDATE auth_lockouts SET locked_until='-infinity' WHERE lockout_key='user:bob<&>'",
+                &[],
+            )
+            .await?,
+        "feed-blocks-incomplete" => owner
+            .execute(
+                "UPDATE threat_feed_blocks SET added_at='-infinity' WHERE cidr='2001:db8:1::/48'",
+                &[],
+            )
+            .await?,
+        "rate-counters-incomplete" => {
+            owner
+                .execute(
+                    "UPDATE rate_limit_counters SET window_start='-infinity' WHERE count=1",
+                    &[],
+                )
+                .await?
+        }
+        _ => 0,
+    };
     let _ = action;
-    Ok(Seed { stash, names, vars })
+    Ok(Seed {
+        stash,
+        directory: None,
+        vars,
+    })
 }
 
 /// Removes whatever the case left in the threat tables and restores the stash.
@@ -432,6 +421,7 @@ fn create_body(variant: &str) -> String {
         "success-case-keys" => r#"{"CIDR":"192.0.2.128/25","Action":"allow","DESCRIPTION":"folded","ExpiresAt":"2100-02-03T04:05:06+02:00"}"#.into(),
         "success-trailing" => r#"{"cidr":"192.0.2.0/26","action":"block","description":"trailing"} trailing text"#.into(),
         "success-v4mapped" => rule("::ffff:192.0.2.1/128", "block", "mapped"),
+        "duplicate-field"=>r#"{"cidr":"192.0.2.0/25","action":"block","action":"allow","description":"duplicate"}"#.into(),
         "invalid-json" => "{".into(),
         "empty-body" => String::new(),
         "array-body" => "[]".into(),
@@ -470,9 +460,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     let mut req = Req {
         path: pattern.to_owned(),
         query: String::new(),
-        recorded_query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         headers: vec![],
     };
     match action {
@@ -500,7 +488,6 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         }
         "ip-create" => {
             req.body = create_body(variant);
-            req.recorded_body = req.body.clone();
         }
         "ip-delete" => {
             let id = match variant {
@@ -526,62 +513,338 @@ pub async fn snapshot(
     _b: &Account,
     _seed: &Seed,
 ) -> Result<Value, BoxError> {
-    let text: String = owner
-        .query_one(
-            "SELECT jsonb_build_object('ip_rules',(SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY r.id),'[]'::jsonb) FROM ip_rules r),\
-             'attempts',(SELECT count(*) FROM auth_attempts),'lockouts',(SELECT count(*) FROM auth_lockouts),\
-             'feed_blocks',(SELECT count(*) FROM threat_feed_blocks))::text",
-            &[],
-        )
-        .await?
-        .get(0);
-    Ok(serde_json::from_str(&text)?)
+    Ok(json!({
+        "ip_rules":super::rows(owner,"SELECT (to_jsonb(r)||jsonb_build_object('cidr',r.cidr::text))::text FROM ip_rules r ORDER BY id").await?,
+        "attempts":super::rows(owner,"SELECT to_jsonb(a)::text FROM auth_attempts a ORDER BY id").await?,
+        "lockouts":super::rows(owner,"SELECT to_jsonb(l)::text FROM auth_lockouts l ORDER BY updated_at DESC").await?,
+        // Ask the fixture database for local collation (the punctuation in
+        // a source name can move between en_US and C locales).
+        "source_order":super::rows(owner,"SELECT to_jsonb(f.source)::text FROM threat_feed_blocks f ORDER BY source").await?,
+        "feed-blocks":super::rows(owner,"SELECT to_jsonb(f)::text FROM threat_feed_blocks f ORDER BY cidr").await?,
+        "rate-counters":super::rows(owner,"SELECT to_jsonb(r)::text FROM rate_limit_counters r ORDER BY window_start DESC").await?,
+    }))
 }
 
-/// The shared masks, then this slice's: the scoped admin's domain id inside the audited denial
-/// text, and the day stamp of a CSV download's file name.
-pub fn mask_text(text: &str, scoped_domain: &str) -> String {
-    let mut out = text.replace(
-        &format!("domain={scoped_domain})"),
-        "domain=<other-domain>)",
-    );
-    // A rule id the shared masks cannot see: percent-encoded `+id` in a path, and the id in
-    // Go's 404 text.
-    for (head, tail, label) in [("%2B", "", "<id>"), ("ip_rule ", " not found", "<id>")] {
-        let mut rest = out.as_str();
-        let mut done = String::new();
-        while let Some(at) = rest.find(head) {
-            let digits = rest[at + head.len()..]
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
-            let end = at + head.len() + digits;
-            if digits > 0 && rest[end..].starts_with(tail) {
-                done.push_str(&rest[..at + head.len()]);
-                done.push_str(label);
+fn typed(status: u16, path: &str, kind: &str, detail: &str) -> Reply {
+    let mut problem = setjoin_conformance::check::problem(status, path, detail);
+    problem["type"] = json!(format!("https://setjoin.com/errors/{kind}"));
+    Reply::json(status, problem).header("content-language", "en")
+}
+
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let path = &case.req.path;
+    let (view, variant) = split(case.label);
+    if case.label == "denied"
+        || (case.label == "scoped" && matches!(case.action, "view" | "ip-list"))
+    {
+        return Ok(case.denied(
+            effects,
+            if matches!(case.action, "ip-create" | "ip-delete") {
+                "security.write"
             } else {
-                done.push_str(&rest[..end]);
+                "audit.read"
+            },
+        ));
+    }
+    if matches!(variant, "ignored-query" | "bad-utf8") {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
+    }
+    if matches!(
+        variant,
+        "incomplete" | "bad-since" | "huge-offset" | "bad-expires" | "empty-expires"
+    ) {
+        return Ok(typed(
+            500,
+            path,
+            "internal-error",
+            "An unexpected error occurred. Please try again.",
+        ));
+    }
+    match case.action {
+        "view" if matches!(variant, "unknown" | "unknown-escaped") => {
+            let name = if variant == "unknown" {
+                "bogus"
+            } else {
+                "<b>&x"
+            };
+            Ok(typed(404,&format!("/admin/threat/{name}"),"not-found",
+                &format!("Unknown threat view: {name}. Valid views: attempts, lockouts, feed-blocks, rate-counters.")))
+        }
+        "view" => report(case, view, variant),
+        "ip-list" => rules(case),
+        "ip-create" => create(case, effects),
+        "ip-delete" => delete(case, effects),
+        _ => Err(format!("unknown report {view}/{variant}").into()),
+    }
+}
+
+fn page(variant: &str, rule: bool) -> (usize, usize) {
+    match variant {
+        "limit" => (2, 0),
+        "offset" if rule => (2, 1),
+        "offset" => (2, 2),
+        "csv-limit" => (2, 1),
+        "big-limit" => (500, 0),
+        _ => (100, 0),
+    }
+}
+
+// The fixture assigns each column distinct values. Refer to its pre-request
+// row positions so the expected matches and ordering are independent of the
+// service's sorting and filtering code.
+fn selected<'a>(before: &'a Value, view: &str, variant: &str) -> Result<Vec<&'a Value>, BoxError> {
+    let data = rows(&before[view])?;
+    let indexes: &[usize] = match (view, variant) {
+        (_, "empty" | "query-none") => &[],
+        ("attempts", "sort") => &[4, 5, 3, 0, 1, 2],
+        ("attempts", "sort-desc") => &[3, 1, 4, 2, 5, 0],
+        ("attempts", "query") => &[0],
+        ("attempts", "query-address") => &[0, 1],
+        ("attempts", "since" | "since-days") => &[4],
+        ("attempts", "csv-sorted") => &[5, 0, 2, 3],
+        ("attempts", _) => &[4, 5, 0, 1, 2, 3],
+        ("lockouts", "sort") => &[3, 4, 1, 0, 2],
+        ("lockouts", "sort-desc") => &[0, 1, 2, 3, 4],
+        ("lockouts", "query") => &[1],
+        ("lockouts", _) => &[2, 0, 1, 3, 4],
+        ("feed-blocks", "sort" | "sort-desc") => {
+            let mut ordered = rows(&before["source_order"])?
+                .iter()
+                .map(|source| unique(&before[view], "source", source))
+                .collect::<Result<Vec<_>, _>>()?;
+            if variant == "sort-desc" {
+                ordered.reverse();
             }
-            rest = &rest[end..];
+            return Ok(ordered);
         }
-        done.push_str(rest);
-        out = done;
-    }
-    for key in [
-        "threat-attempts-",
-        "threat-lockouts-",
-        "threat-feed-blocks-",
-        "threat-rate-counters-",
-    ] {
-        while let Some(at) = out.find(key).filter(|at| {
-            let digits = &out[at + key.len()..];
-            digits.len() >= 12
-                && digits.as_bytes()[..8].iter().all(u8::is_ascii_digit)
-                && digits[8..].starts_with(".csv")
-        }) {
-            let start = at + key.len();
-            out.replace_range(start..start + 8, "<date>");
+        ("feed-blocks", "query") => &[0],
+        ("feed-blocks", "query-address") => &[2],
+        ("feed-blocks", _) => &[0, 1, 2, 3],
+        ("rate-counters", "sort") => &[4, 3, 2, 1, 0],
+        ("rate-counters", "sort-desc") => &[1, 2, 3, 4, 0],
+        ("rate-counters", "query") => &[0],
+        ("rate-counters", _) => &[2, 0, 3, 1, 4],
+        _ => return Err(format!("unknown view {view}").into()),
+    };
+    indexes
+        .iter()
+        .map(|&i| {
+            data.get(i)
+                .ok_or_else(|| format!("missing {view} fixture row {i}").into())
+        })
+        .collect()
+}
+
+fn report(case: &Case<'_>, view: &str, variant: &str) -> Result<Reply, BoxError> {
+    let fields: &[(&str, &str)] = match view {
+        "attempts" => &[
+            ("source_ip", "sourceIp"),
+            ("target_username", "targetUsername"),
+            ("protocol", "protocol"),
+            ("outcome", "outcome"),
+            ("failure_reason", "failureReason"),
+            ("geo_country", "geoCountry"),
+            ("occurred_at", "occurredAt"),
+        ],
+        "lockouts" => &[
+            ("lockout_key", "lockoutKey"),
+            ("failed_count", "failedCount"),
+            ("locked_until", "lockedUntil"),
+            ("escalation_level", "escalationLevel"),
+            ("updated_at", "updatedAt"),
+        ],
+        "feed-blocks" => &[
+            ("cidr", "cidr"),
+            ("source", "source"),
+            ("added_at", "addedAt"),
+        ],
+        "rate-counters" => &[
+            ("key", "key"),
+            ("count", "count"),
+            ("window_start", "windowStart"),
+            ("blocked_until", "blockedUntil"),
+        ],
+        _ => return Err("unknown report".into()),
+    };
+    let selected = selected(case.before, view, variant)?;
+    let total = selected.len();
+    let (limit, offset) = page(variant, false);
+    let export = matches!(variant, "csv" | "csv-limit" | "csv-sorted");
+    let mut document = csv_record(fields.iter().map(|(name, _)| name));
+    let mut items = Vec::new();
+    for row in selected.iter().skip(offset).take(limit) {
+        let mut item = json!({});
+        let mut cells = Vec::new();
+        for &(field, name) in fields {
+            let value = &row[field];
+            let (json, cell) = match field {
+                "blocked_until" if value.is_null() => (Value::Null, "<nil>".to_owned()),
+                "occurred_at" | "locked_until" | "updated_at" | "added_at" | "window_start"
+                | "blocked_until" => {
+                    let time = utc(value)?;
+                    (
+                        json!(time),
+                        time.replace('T', " ").replace('Z', " +0000 UTC"),
+                    )
+                }
+                "failure_reason" | "geo_country" if value.is_null() => (json!(""), String::new()),
+                _ if value.is_number() => (value.clone(), value.to_string()),
+                _ => (
+                    value.clone(),
+                    value.as_str().ok_or("missing report text")?.to_owned(),
+                ),
+            };
+            item[name] = json;
+            cells.push(cell);
         }
+        document.push_str(&csv_record(cells));
+        items.push(item);
     }
-    out
+    if export {
+        let day = case
+            .start
+            .to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%Y%m%d")
+            .to_string();
+        return Ok(Reply::csv(document, &format!("threat-{view}-{day}.csv")));
+    }
+    Ok(Reply::json(
+        200,
+        json!({"limit":limit,"offset":offset,"rows":items,"total":total}),
+    ))
+}
+
+fn rules(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let rules = rows(&case.before["ip_rules"])?;
+    let (limit, offset) = page(case.label, true);
+    let mut result = vec![];
+    for row in rules.iter().skip(offset).take(limit) {
+        let expires = (!row["expires_at"].is_null())
+            .then(|| utc_seconds(&row["expires_at"]))
+            .transpose()?;
+        result.push(json!({
+            "id":row["id"],"action":row["action"],"cidr":row["cidr"],"description":row["description"],
+            "createdAt":utc_seconds(&row["created_at"])?,"createdBy":row["created_by"],"expiresAt":expires
+        }));
+    }
+    Ok(Reply::json(
+        200,
+        json!({"limit":limit,"offset":offset,"rows":result,"total":rules.len()}),
+    ))
+}
+
+fn rule_audit(case: &Case<'_>, action: &str, id: i64, before: Value) -> Value {
+    json!({"user_id":case.a.user,"ip":"127.0.0.1","action":action,"target_type":"ip_rule","target_id":id,
+           "before_state":before,"after_state":null,"notes":""})
+}
+
+fn create(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let bad = |message: &str| Reply::at(400, &case.req.path, message);
+    if matches!(
+        case.label,
+        "success-extra-fields"
+            | "success-case-keys"
+            | "success-trailing"
+            | "invalid-json"
+            | "empty-body"
+            | "array-body"
+            | "null-body"
+            | "wrong-type"
+            | "wrong-type-expires"
+            | "duplicate-field"
+    ) {
+        return Ok(bad(
+            "request body must be JSON with cidr, action, and description fields",
+        ));
+    }
+    let input: Value = serde_json::from_str(&case.req.body)?;
+    // Public validation details identify the field without reflecting raw input.
+    if case.label.starts_with("bad-cidr-") {
+        let detail = match case.label {
+            "bad-cidr-empty" | "bad-cidr-nomask" => "CIDR must include a prefix length",
+            "bad-cidr-bits" => "IPv4 prefix length must be between 0 and 32",
+            "bad-cidr-v6-bits" => "IPv6 prefix length must be between 0 and 128",
+            "bad-cidr-bits-text" | "bad-cidr-bits-zero-pad" => {
+                "CIDR prefix length must be decimal without leading zeros"
+            }
+            "bad-cidr-zone"
+            | "bad-cidr-text"
+            | "bad-cidr-octet"
+            | "bad-cidr-short"
+            | "bad-cidr-leading-zero"
+            | "bad-cidr-unicode"
+            | "bad-cidr-control"
+            | "bad-cidr-v6"
+            | "bad-cidr-embedded" => "CIDR must contain a valid IP address",
+            _ => return Err("unrecognized CIDR case".into()),
+        };
+        return Ok(bad(detail));
+    }
+    if case.label.starts_with("bad-action") {
+        return Ok(bad(&format!(
+            "action must be 'allow' or 'block', got {}",
+            input["action"]
+        )));
+    }
+    if case.label == "no-description" {
+        return Ok(bad("description is required"));
+    }
+
+    let records = rows(&case.after["ip_rules"])?;
+    let prior = &case.before["ip_rules"];
+    let inserted = records.last().ok_or("missing inserted IP rule")?;
+    let id = new_id(inserted, prior)?;
+    let expires = (case.label == "success-expires").then_some("2100-01-01T00:00:00+00:00");
+    effects.rows["ip_rules"].as_array_mut().ok_or("missing IP rules")?.push(json!({
+        "id":id,"cidr":input["cidr"], "action":input["action"],"description":input["description"],
+        "created_by":case.a.user,"created_at":case.generated(&inserted["created_at"])?,"expires_at":expires
+    }));
+    effects.audit = Some(rule_audit(
+        case,
+        "ip_rule_create",
+        id,
+        json!({
+            "cidr":input["cidr"], "action_value":input["action"],"description":input["description"]
+        }),
+    ));
+    effects.receipt = Some("threat.ip_rule.create");
+    Ok(Reply::json(201, json!({"id":id})))
+}
+
+fn delete(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let id = match case.label {
+        "bad-id" | "zero-id" | "negative-id" | "huge-id" => {
+            return Ok(Reply::at(
+                400,
+                &case.req.path,
+                "id must be a positive integer",
+            ))
+        }
+        "missing" | "empty" => 999999999,
+        "plus-id" => case.seed.vars["r2"],
+        "success-v6" => case.seed.vars["r3"],
+        _ => case.seed.vars["r1"],
+    };
+    if case.repeat || matches!(case.label, "missing" | "empty") {
+        return Ok(typed(
+            404,
+            &case.req.path,
+            "not-found",
+            &format!("ip_rule {id} not found"),
+        ));
+    }
+    // The audited reducer rolls a no-op back before receipt creation.
+    effects.receipt = Some("threat.ip_rule.delete");
+    let target = unique(&case.before["ip_rules"], "id", &json!(id))?;
+    effects.audit = Some(rule_audit(
+        case,
+        "ip_rule_delete",
+        id,
+        json!({"cidr":target["cidr"],"action_value":target["action"]}),
+    ));
+    effects.rows["ip_rules"]
+        .as_array_mut()
+        .ok_or("missing IP rules")?
+        .retain(|r| r["id"] != id);
+    Ok(Reply::empty(204))
 }
