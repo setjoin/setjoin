@@ -904,17 +904,27 @@ async fn run_case(
             .unwrap()
     };
     for d in case.dels {
-        let body = format!(
-            r#"{{"specversion":"1.0","id":"{0}","source":"mailserver/test","type":"user.updated","time":"2026-10-01T10:00:00Z","datacontenttype":"application/json","data":{{"user_id":7,"note":"café <b> & more"}}}}"#,
-            d.event
-        );
-        owner
-            .execute(
-                "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status,next_attempt_at,lease_owner,lease_expires_at) \
-                 VALUES($1,$2,'user.updated',$3::text::jsonb,$4,$5,now()+($6::bigint*interval '1 second'),CASE WHEN $7::bigint IS NULL THEN NULL ELSE gen_random_uuid() END,CASE WHEN $7::bigint IS NULL THEN NULL ELSE now()+($7::bigint*interval '1 second') END)",
-                &[&id_of(d.sub), &d.event, &body, &d.attempt, &d.status, &d.due, &d.lease],
-            )
-            .await?;
+        if case.worker == "publication" {
+            owner
+                .execute(
+                    "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status,next_attempt_at,lease_owner,lease_expires_at) \
+                     VALUES($1,$2,'user.updated',jsonb_build_object('specversion','1.0','id',$2::text,'source','mailserver/test','type','user.updated','time','2026-10-01T10:00:00Z'::timestamptz,'data','{\"user_id\":7,\"note\":\"caf\\u00e9 <b>\"}'::jsonb),$3,$4,now()+($5::bigint*interval '1 second'),CASE WHEN $6::bigint IS NULL THEN NULL ELSE gen_random_uuid() END,CASE WHEN $6::bigint IS NULL THEN NULL ELSE now()+($6::bigint*interval '1 second') END)",
+                    &[&id_of(d.sub), &d.event, &d.attempt, &d.status, &d.due, &d.lease],
+                )
+                .await?;
+        } else {
+            let body = format!(
+                r#"{{"specversion":"1.0","id":"{0}","source":"mailserver/test","type":"user.updated","time":"2026-10-01T10:00:00Z","datacontenttype":"application/json","data":{{"user_id":7,"note":"café <b> & more"}}}}"#,
+                d.event
+            );
+            owner
+                .execute(
+                    "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status,next_attempt_at,lease_owner,lease_expires_at) \
+                     VALUES($1,$2,'user.updated',$3::text::jsonb,$4,$5,now()+($6::bigint*interval '1 second'),CASE WHEN $7::bigint IS NULL THEN NULL ELSE gen_random_uuid() END,CASE WHEN $7::bigint IS NULL THEN NULL ELSE now()+($7::bigint*interval '1 second') END)",
+                    &[&id_of(d.sub), &d.event, &body, &d.attempt, &d.status, &d.due, &d.lease],
+                )
+                .await?;
+        }
     }
     for p in case.pubs {
         let mailbox: Option<i64> = (p.audience == "mailbox").then_some(a.mailbox);
