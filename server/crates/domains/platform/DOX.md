@@ -21,11 +21,9 @@ measurements under their declared field names. Unknown fields, duplicate keys
 and trailing input fail decoding. The gateway manages connections and supervised task lifetimes.
 `cargo test -p setjoin-platform --test domain_seams` checks the public
 interfaces. `suite_serial_platform` and `suite_serial_drain` in
-`setjoind` replay the recorded HTTP and worker effects.
+`setjoind` check live HTTP and worker effects.
 
-## Slice map (all 121 F08 inventory entries, exactly one slice each)
-
-Guard: `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint`.
+## Slice map
 
 | Slice | Routes | State |
 | --- | --- | --- |
@@ -189,17 +187,17 @@ scheme and destination checks (#240).
   audit at each attempt. In isolated tests, rotation must preserve the exact
   previous value, including on a second call. Never log returned values.
 
-## Oracle
+## Verification
 
-`tests/platform_oracle/mod.rs` is the shared harness: personas are governed role groups, the
-Go oracle runs behind the front door in record mode, goldens live in
-`tests/conformance/platform/goldens/`, faults are real triggers (no-audit, no-notify,
-double-bump) or planted rows (no-tenant-filter). Catalog entries are regenerated from the
-test files by the notes' `plat1/catalog.py` and `plat1b/catalog.py`; group 1b's per-action
-requests, seeds and recorded tables live in `tests/platform_oracle/b.rs`. Goldens replay byte
-for byte after masking run-specific values, except the reviewed Go map-derived storage
-topology ordering in `storage-order-review.json` (#459); that comparator only sorts the
-listed arrays and retains the raw Go response.
+The [gateway fixture](../../../bins/setjoind/tests/platform_oracle/mod.rs)
+seeds governed role groups and disposable accounts. Use
+[suite_serial_platform](../../../bins/setjoind/tests/suite_serial_platform.rs)
+for live requests through the mounted routes. Compare the complete reply,
+both accounts' rows, operation receipts, audit and notifications with the
+seed and the requested change. Check generated identifiers against their
+source records and verify refusal and recovery on the same listener.
+The [security checks](updates-security.DOX.md) cover deployment and airgap
+scope, input handling, remote command fencing and rollback floors.
 
 ## Slice `updates-deploy` (#300)
 
@@ -250,11 +248,11 @@ The separate [storage operations](storage.DOX.md) require an organization-wide
   body. Writes are one receipted statement. Updater codes BZ242-BZ251 classify like
   `reducererr.WriteClassified`; any other fault is the fixed 500. `requireReason` reads
   `audit_policy.reason_required_areas` for `system` and writes the durable
-  `sensitive_action.reason_missing` row before its 400. The body decoder mirrors
-  one object up to 64 KiB with exact fields, RFC 3339 times and strict UUIDs. `preview` success is recorded with a seeded release; challenge and
-  intent success need the preview digest of a live run and are recorded only as the reducer's
-  refusals (no signed catalog is seeded). `challenges/complete` ports Go's
-  `VerifyFreshAAL2` over the verified token (`acr` aal2, `jti`, `iat` within 5 min, `mfa`
+  `sensitive_action.reason_missing` row before its 400. Read one object
+  up to 64 KiB with exact fields, RFC 3339 times and strict UUIDs.
+  `platform_upgrades` checks preview and rejection paths. Challenges
+  and intents bind to the digest of a live preview. `challenges/complete`
+  verifies fresh AAL2 over the token (`acr` aal2, `jti`, `iat` within 5 min, `mfa`
   marker, two known factors, at most 16 distinct `amr`) and the SHA-256 session and factor
   bindings, so it needs no new token plumbing.
 
@@ -352,7 +350,12 @@ request. Root and alias routes follow `scripts/api-pinned-prefixes.txt`.
 The local S3 fixture records the bytes sent by the branding handler.
 
 ## Security fix (#456, owner-approved 2026-11-05)
-`updates::summary` and `updates::devices` take `reach` (the caller's user id when it is domain scoped, else 0) and count only devices of users it reaches (`admin_can_reach_perm` with `SYSTEM_CONSOLE`); Go listed every tenant's devices. Mutant `updates-devices-unscoped`; test `secfix6.rs::update_devices_are_confined_to_the_callers_reach`. Upgrade intents are system objects, not tenant data, and stay readable by any `system.upgrade` holder.
+`updates::summary` and `updates::devices` take `reach` (caller user id
+for a scoped grant, otherwise 0). Count only devices within reach through
+`admin_can_reach_perm` and `SYSTEM_CONSOLE`. Use `suite_misc` group
+`secfix6::update_devices_are_confined_to_the_callers_reach`.
+Upgrade intents are system objects and stay readable by any
+`system.upgrade` holder.
 
 ## Recovery administration (#455)
 
@@ -362,11 +365,10 @@ and local feature cache.
 The worker credential executes the existing recovery reducers; the verified token supplies
 its actor. Storage/continuity readiness comes from the same F16 startup configuration;
 `feature.client_recovery_ingest` also gates the handler. Permission middleware runs first.
-The incident list preserves Go's limit, cursor and status validation, raw JSONB bytes, and
-BZ003's historic send-as problem detail. Its five HTTP oracle cases live in
-`tests/platform_recovery_admin.rs` through the existing Platform harness (success, invalid
-limit, scoped denial, populated filtering and status mutant). These adapters are native and qualified by the individually selectable
-`platform_qualification` HTTP floors. All 35 updates-deploy registrations are ON.
+The incident list validates limit, cursor and status. Map BZ003 to
+`access denied`. Check success, invalid limits, scoped denial and
+populated filtering in `platform_recovery_admin`. `platform_qualification`
+covers the mounted recovery, deployment and airgap routes.
 
 The native read adapter also serves continuity signals and incident artifacts using their
 worker-only reducers. Validate identifiers with `contracts::ids::parse_uuid` and
@@ -374,14 +376,13 @@ reject nil where required. Arbitrary wrapper bytes are invalid.
 All updates-deploy requests use native Rust adapters.
 
 
-Approval and closure are native writes through the same adapter. Go's reason-policy
-middleware runs before readiness; the handler then decodes one strict 1 MiB JSON object,
-validates the path/reason and calls one existing worker reducer through `upgrades::write`.
-The actor comes only from verified auth; a commit with unknown outcome uses the shared
-non-success response. Closure recordings include the active upload's abortion, the
-incident row, core audit and `mail_recovery_incident_changed`; repeated calls preserve
-Go's replay result and unchanged effects. The harness observes extra tables separately
-and normalizes user and mailbox identities using distinct currencies. The HTTP oracle checks the committed rows, audit and notifications for each write.
+Approval and closure run through the same adapter. Check reason policy
+before readiness, decode one strict 1 MiB object and validate the path
+and reason before calling the worker reducer through `upgrades::write`.
+Derive the actor from verified auth. An uncertain commit returns 503 with
+the operation ID. Check the aborted active upload, incident row, core
+audit and `mail_recovery_incident_changed` on closure. Repeated requests
+must preserve the committed result without duplicate effects.
 
 Incident opening uses `mail_recovery_incident_open` with canonical mailbox
 scope and evidence, bounded expiry and the existing fresh two-factor AAL2 check. SHA-256
@@ -400,18 +401,16 @@ harness verifies newly generated message/audit references before normalizing the
 preexisting fixture identities derive from BEFORE rows, and tied membership rows sort
 canonically. For each observed message before and after acceptance,
 `reply_parent_id`, `reply_parent_received_at` and `submission_handed_off`
-must be present and NULL. The harness checks them before comparing all
-legacy fields with the immutable recordings. Quota baseline is the fixture's two
-accounted ten-byte messages, matching Go's startup refresh.
+must be present and NULL. Check all other fields against the seeded
+rows and operation. Two ten-byte messages establish the quota baseline.
 
 Recovery readiness now includes a process-local feature snapshot. Startup subscribes on
 `DB_DIRECT_DSN` before loading; each `config_changed` hint and reconnect reloads the
 worker's authoritative row (notification payloads never supply values). A failed reload
-closes admission; connection loss retains the last snapshot until reconciliation, as Go.
-The listener stops on adapter shutdown or last-owner drop and runs alongside Go's local
-cache until Go deletion. Recovery HTTP tests include disabled intake,
-silent notification loss, invalid cursor/status and a 4 KiB chunked list response (the
-shared JMAP response helper already owns Go's 2 KiB framing threshold).
+closes admission. Connection loss retains the last snapshot until
+reconciliation. The listener stops on adapter shutdown or when its last
+owner drops. Recovery HTTP tests include disabled intake, silent
+notification loss, invalid cursor or status and large list responses.
 
 ## Airgap updates (#455)
 
@@ -421,67 +420,52 @@ foundation `release-format` for purpose-separated Ed25519 verification. Missing 
 leave an empty readable store; malformed roots disable the store. Sidecars enter the
 servable map only after signed metadata matches every persisted target field. Authenticated
 expired sidecars still raise the per-slug rollback floor. Consumption checks expiry again.
-The public appcast uses Go struct field order and HTML escaping; HEAD is Go's plain 405.
-`tests/platform_airgap.rs` records/replays a real independent ring-signed sidecar and byte
-fixture, scoped/public access and invalid method, plus a status mutant and unchanged disk
-snapshots. All three airgap routes are ON after their recorded qualification passes.
+The public appcast rejects HEAD with 405. The file adapter resolves only
+the admitted slug and filename, rechecks expiry and supports conditional
+requests, HEAD and single and multipart ranges. Stream at most 64 KiB per
+frame. Dropping the body closes the file.
 
-The native public file adapter resolves only the currently admitted slug/filename and
-rechecks signed expiry. It preserves Go's download headers, conditional requests and
-single/multipart byte ranges, streaming at most 64 KiB per frame. Gateway transport
-helpers supply the existing Go validator/date/range grammar; dropping the body closes
-the file. The five-test airgap suite includes nine file recordings (public scoped access,
-missing target, range/error, 304, HEAD, expired and tampered sidecars) and both status
-mutants. A separate HEAD recording checks the original Content-Length=19; the older
-invalid-method fixture retains its immutable normalized length.
-
-The native upload adapter requires live `system.upgrade` (Go permits a scoped holder),
-reads at most 100 MiB of multipart data through multer, and preserves query-value
-precedence, first file/value selection and Go's validation order. The store stages a
+Upload requires an organization-wide `system.upgrade` grant. Read at most
+100 MiB of multipart data. Query values take precedence. The store stages a
 0600 file, syncs it, proves size/hash and the offline signature, then holds its write lock
 while checking the per-slug version floor, 20 GiB quota and 10% filesystem reserve
 (safe rustix). Atomic rename publishes bytes and a synced 0640 sidecar; replaced filenames
-are removed and the newest three targets per platform retained. The in-memory floor
-survives pruning; restart rebuilds only from surviving sidecars, mirroring Go's known
-persistence defect. Sidecar-publication failure removes the new destination, matching Go.
-Seven HTTP tests pass over all three airgap routes, including twelve upload recordings,
-per-route status mutants, disk snapshots, signature/hash/rollback/refusal cases and a
-fresh frozen-Go verification run. No archive extraction or database mutation is involved.
+are removed and the newest three targets per platform retained. Persist
+the [rollback floor](updates-security.DOX.md) before exposing the upload.
+Restore the prior bundle if sidecar publication fails. `platform_airgap`
+checks an independently signed sidecar, response headers, file bytes,
+ranges, invalid inputs, scoped refusal, signatures, hashes and filesystem
+effects. Upload involves no archive extraction or database mutation.
 
 ## Deploy wizard (#455)
 
 `deploy::Wizard` restores `deployment_steps` through the worker credential at process
-startup and owns a process-local status snapshot. `system.upgrade` gates the HTTP read;
-Go permits scoped holders and ignores its query input. Restored running steps render as
-failed; any nonempty persisted output/error is replaced with Go's withheld-detail note.
-Restore does not mutate the stored rows or recover node credentials/start time. The
-five frozen-Go status cases cover restoration, empty state, scope, ignored invalid query
-and permission denial, plus the native status mutant.
-
+startup and owns a process-local status snapshot. Require organization-wide
+`system.upgrade` for status, start and cancel. Restored running steps render
+as failed. Suppress persisted output and error detail. Restore leaves stored
+rows unchanged and cannot recover node credentials or the start time.
+`platform_deploy` covers restored and empty status, invalid requests and
+permission checks.
 
 The native start/cancel adapter owns an asynchronous run beyond the HTTP response.
 Reset cancels and drains for ten seconds; unconfirmed remote termination fences future
-runs for the lifetime of the process. Dropping/shutting down the adapter cancels its run.
-The status projection never emits inline credentials. The existing one-statement worker
-upsert carries the verified actor; Go's `ok` status violates the table CHECK and is
-intentionally ignored, so successful progress remains process-local. No schema changes.
+runs across restarts through `deploy_remote_fence`. Shutdown cancels the
+active run. Status omits inline credentials. Worker writes carry the
+verified actor and persist successful steps as `done`.
 
 `deploy/ssh.rs` uses russh with an exact pinned OpenSSH public key or host certificate.
 Certificate algorithms are offered before bare keys, and failover known_hosts carries the
 same canonical configured pin. RSA private signing
 uses OpenSSL; ssh-key's RSA feature supplies public decoding/verification only. Seven
-stages use the frozen command strings and the three verbatim deployment assets in
+stages use the reviewed command strings and three deployment assets in
 `deploy/assets/`. The credentials callback re-reads the original operator configuration
 layers for each SeaweedFS configuration step without publishing a config reload.
 `tests/platform_oracle/deploy.rs` owns three SSH peers, checks the authenticated key,
 records commands without executing them, and can hold a command for cancellation/fence
-observations. Go recordings include full success, malformed key/nodes, scope and denial,
-and cancel during an active command, idle cancel, ignored body and fenced restart.
-All three deployment routes are ON. The 46-case `platform_qualification` target names
-success, scoped/cross-tenant and invalid-input floors for all thirteen #455 routes, plus
-repeated mutators. Replays check responses and native metrics.
-Each route also has a changed-status mutant; recovery open/close/accept plant real
-notification suppression and prove that the immutable effect oracle rejects it.
+observations. Check success, malformed nodes or keys, denied access,
+active and idle cancellation and fenced restart. Filter
+`suite_serial_platform` by `platform_qualification::` for individual
+success, cross-tenant, invalid-input and repeated mutation checks.
 
 Deployment requests must be one UTF-8 object within 1 MiB, with exactly
 three named node objects. Reject duplicate fields, positional arrays and
@@ -491,28 +475,23 @@ full and serialize status with ordinary JSON. Signed release bytes keep their
 own format.
 The RSA peer case authenticates only the public half of the checked-in 2048-bit
 `tests/conformance/platform/ssh/client-rsa.pem` test key, generated with OpenSSL. It runs
-all seven stages through Go and Rust; production RSA private operations stay in OpenSSL.
-Recovery transaction faults use the real PostgreSQL wire: each of open, approve, close
-and accept loses COMMIT before transmission and after PostgreSQL commits. HTTP remains
-503 with the operation ID; a fresh receipt lookup resolves the outcome without replay.
-Committed row/audit/notification effects match the Go success recording exactly; aborted
-transactions retain the seed and publish no audit or notifications. Every proxy is joined
-or aborted on cleanup.
+all seven stages through the test peers. Production RSA private operations
+stay in OpenSSL.
+
+Recovery tests interrupt open, approve, close and accept before sending
+COMMIT and after PostgreSQL commits. HTTP returns 503 with the operation ID.
+A fresh receipt lookup resolves the outcome. Check business rows, audit
+and notifications on commit. Aborted transactions leave the seed and
+publish no audit or notifications. Clean up each proxy on exit.
 Late statement failures are injected immediately before each reducer's final success
 return, after its writes/audit/notify. All four routes must return500 and leave the seed,
 audit, notification streams and durable receipts unchanged. The harness restores and
 byte-checks the exact original function definition on cleanup; production SQL is unchanged.
-Airgap fixtures accept `GOFREE_AIRGAP_FIXTURE_ROOT` as their temporary parent on shared
-hosts. Both Go and Rust use the same real filesystem; every fixture has an owned nonce
-path, resource-ledger entry and Drop cleanup. Product paths, quota/free-space checks and
-immutable expectations remain the same.
-The legacy recovery-set and restore-proof UUIDs are authored fixture inputs and stay
-exact in effects, audit and notifications; the generated-UUID mask excludes only those
-two fixed values. A changed relationship therefore still fails the recorded oracle.
-Recovery-context replay validates the actual HTTP `schemaVersion` against the live
-`schema_migrations` maximum before projecting that environment value in comparison views.
-The projection applies symmetrically to immutable old recordings and Go verification;
-request/recovery-set schema fields stay exact. A real HTTP response mutant changes the
-version and must fail the independent DB binding before normalization.
+Airgap fixtures accept `GOFREE_AIRGAP_FIXTURE_ROOT` as the temporary
+parent. Each case owns its directory and cleanup. Recovery-set and
+restore-proof UUIDs come from explicit fixture inputs. Verify their exact
+relationships in rows, audit and notifications. The [upgrade checks](../../../bins/setjoind/tests/platform_oracle/updates/upgrades.rs)
+compare response `schemaVersion` to the live `schema_migrations` maximum.
+Keep the request and recovery-set schema fields exact.
 
 Storage execution additions (#459): [storage contract](storage.DOX.md).

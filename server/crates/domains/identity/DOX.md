@@ -21,8 +21,8 @@ recovery, password including the history depth, session, push delivery, identity
 client/grant/token consumers, RP provider configuration/account/link/secret, login, issuance,
 self_service, impersonation) use the same form, and `rows[0]` is gone from those files. Their row
 and column decode failures fail closed: an error reply or refusal, never no-MFA, no-risk,
-not-common, not-found or a permissive default. Query errors fail closed too (#454, security
-divergences from frozen Go's fail-open):
+not-common, not-found or a permissive default. Query failures also
+fail closed (#454).
 WebAuthn `factors()` (a missing row included), every `risk()` with its `feature.user_risk`
 lookup (also when the flag is off), and the change-password common-password check refuse before
 any token is signed or stored. MFA completions read the risk from the pending token before the
@@ -69,33 +69,27 @@ never authority. No blind retry.
 Auth-event log, `rust_identity_signin_record`, and sessions insertion remain
 separate best-effort statements/transactions exactly as Go's HTTP tail. Known
 sign-ins set a transaction-local user GUC; failed attempts derive known identity
-from the enabled credential lookup, or store NULL for an unresolved principal.
-No hashing upgrade occurs in Go's password-login verifier. Guest/CA
-completion retains named owner handoffs; native TOTP, backup and push completion
+See [Auth](../../../bins/auth/DOX.md) for guest and conditional access
+checks and for TOTP, backup and push completion.
 are described in `bins/auth/DOX.md`.
 
-Checks: auth HTTP oracle; `sql/tests/rust_identity_login.pg`.
+Check `sql/tests/rust_identity_login.pg` and the
+[live login cases](../../../tests/conformance/identity-login/README.md).
 
 ## F21 slice census (#331)
 
-The inventory guard's `identity_slice` is the checked ownership map, including
-both front-door aliases and real auth registrations. `login` (#331) owns login,
-password policy, first-party JWKS, health and ready. `sessions-refresh` (#332)
-owns refresh/logout/me/session-token and forgot-password. #337 assigns the
-existing password-change registration to `connectors-a` below.
-`token-issuance` (#333) owns the remaining first-party public/internal/device/
-guest/terms endpoints and the chain listener; `gateway * /auth/admin/` is ON natively in
-`crates/admin-adapters/src/auth_admin.rs` (#365), and gateway `/terms/{pending,accept}` aliases are ON
-via `rust-auth` (#363). MFA uses the three slices below; OIDC/SAML,
-identity-links and the OIDC discovery wrapper use the three federation slices below (#339–#341).
-The census includes mailserver `/auth/me/*` aliases; their original Go provenance
-is retained for #333's closing audit rather than silently removed or enabled.
+The [Auth library](../../../bins/auth/DOX.md) serves login, password
+policy, JWKS, health, readiness, logout, refresh, session recovery,
+credentials, MFA, federation, device and internal token operations.
+The [admin adapter](../../admin-adapters/src/auth_admin.rs) handles
+`/auth/admin/`. Gateway aliases include pending terms and acceptance.
+See [self-service](SELF_SERVICE.md) for the host's `/auth/me/*` routes.
 
-Go resolves guest CA context even with CA policies disabled, before force-
-password/MFA token issuance. Its lookup failure is 503. The later mint admission
-checks transition first, then guest type (separate 500 projections); a blocked
-transition stops before the second lookup. Native tests inject both lookup
-failures separately. Guest completion itself stays with #406.
+Resolve guest CA context before force-password or MFA issuance even
+with policies disabled. A lookup failure returns 503. Mint admission
+checks the transition before the guest type. A blocked transition
+stops before the second lookup. A failed account-type read returns 500.
+Test the two failures separately.
 
 ## Token issuance slice (#333)
 
@@ -134,14 +128,12 @@ verified service capability. Unknown COMMIT never reports success.
 `impersonation` accepts only sealed SessionProof and resolves the live governed
 users.impersonate grant, then derives the current actor/target tiers. The
 minted 15-minute access credential carries act and never admin/family authority.
-The direct Go mount ignores the grant's domain scope; the recorded scoped-grant
-foreign-target case pins that security bug under ARCH-029. Audit writes remain
-Go's separate best-effort single statements; no extra transaction is invented.
+Scope the target to the granting assignments' domains. Audit writes are
+separate best-effort statements.
 
-`bootstrap::Proof` mirrors device.RequireUserAuth's explicit access-Bearer
-signature seam. It supplies the device owner and cannot be constructed from a
-request identity field. Go does not run its full revocation/DPoP funnel at this
-bootstrap seam. Registration calls `rust_identity_device_register` with the
+`bootstrap::Proof` supplies the verified device owner. Registration rejects
+revoked credentials and checks DPoP on bound tokens. It calls
+`rust_identity_device_register` with the
 transaction-local verified user. The existing secret codec seals the random
 32-byte trust root under the startup JWT master; repeats preserve its envelope
 and return no plaintext. A checked event INSERT shares the transaction.
@@ -154,19 +146,18 @@ claims choose the owner or encryption key. Unknown COMMIT never returns 204.
 
 ## Native Drive mirror (#333 scope amendment)
 
-`drive_token::Issuer` is the frozen gateway's narrow HS256 signing exception,
+`drive_token::Issuer` is the gateway’s scoped HS256 signing exception,
 using ring HMAC and the dedicated mailserver-drive-native-1 kid. Its input is a
 sealed shared proof; uid/email/account, JTI and family are inherited. Output is
 access + scp=drive, capped at twelve hours and source expiry. Device-bound
-sources are refused. No sub/nbf/admin/act/cnf/device/policy claims or fresh JTI
-are added. The mint writes no database row, rotates no key and creates no new
+sources are refused. Preserve a source `act` claim. Add no sub, nbf, admin,
+cnf, device or policy claims or fresh JTI. The mint writes no database row,
+rotates no key and creates no new
 session. Gateway transport is in crates/http-adapters/src/drive_native.rs.
 
-#333's [closing audit](../../../tests/conformance/identity-token/CLOSING-AUDIT.md)
-records the exact unfinished prerequisite shapes and 25 mailserver-local
-self-service registrations now assigned to IDLOGIN4 by the orchestrator. #332
-sessions and credential writes are included by the integration merge; MFA and
-federation retain their named owners.
+See [token checks](../../../tests/conformance/identity-token/README.md)
+for discovery, client proof, revocation, impersonation and device ownership.
+
 ## Established sessions (#332)
 
 `session::Session` is sealed by shared ES256/SM2 verification (Drive-native HS256 scoped separately, `#758`); request
@@ -177,7 +168,7 @@ or rotation. Bound access-token admission is native in `bins/auth` (#352).
 
 Logout calls the existing `revoke_user_sessions` boundary, including audit,
 critical-event notify, OAuth/runtime/possession cleanup. Unknown COMMIT returns
-503 and `X-Operation-ID`, never success. No cookie is cleared by frozen logout.
+503 and `X-Operation-ID`. Logout does not clear the cookie.
 
 Refresh uses `rust_identity_refresh` for the person/row fences, admission,
 linear grace-window rotation, integrity containment and reuse/disable revocation.
@@ -185,31 +176,31 @@ Its first call produces a proposal. Rust signs only that proposal; the publishin
 call derives it again under the same locks and compares the complete principal,
 email/admin/guest, parent hash and family before any write. A changed proposal
 retries without publishing. The transport waits for explicit COMMIT before
-returning credentials. Go's independent best-effort auth-event log remains
-independent; refresh adds neither a browser cookie nor a sessions row.
+returning credentials. The best-effort auth-event log is independent.
+Refresh adds neither a browser cookie nor a sessions row.
 
 The refresh publishing reducer records only opaque `rust_operation_receipts`
 metadata from the infrastructure's transaction-local operation ID. Unknown
-returns Go's 401 problem bytes plus `X-Operation-ID`. A fresh signed refresh
-proof and the same operation lock can look up the marker; disabled/revoked
-authority cannot turn into a false absence. The independent auth event is
-written before COMMIT, on another pool lease, as frozen Go does.
+returns 401 with `X-Operation-ID`. A fresh signed refresh proof and the
+same operation lock can look up the marker. Disabled or revoked authority
+cannot turn into a false absence. The independent auth event is written
+before COMMIT on another pool lease.
 
 ## Credential writes (#332)
 
-`password::change` validates Go's policy/common-password/email/history checks,
+`password::change` validates policy, common-password, email and history checks,
 then builds a credential-version/history proposal outside SQL. The reducer takes
 the local identity fence, rechecks both under row lock, updates credential and
 history, and calls the existing all-session revocation reducer atomically.
-History failures preserve Go's revocation-failed projection; the exception
+History failures use the revocation-failed projection. The exception
 subtransaction rolls back every credential and revocation effect.
 
 `password::reset` accepts only the sealed password-reset JWT principal. Its
 single-use marker is a separate committed statement BEFORE user/policy/fence
-checks, exactly as Go. The credential+revocation transaction deliberately leaves
-must_change_password and history unchanged. Policy/admin reads are server-side;
-request user/mailbox fields never supply authority. The authenticated change
-uses the verified JWT email as frozen Go does; reset uses its verified uid.
+checks. The credential and revocation transaction leaves
+`must_change_password` and history unchanged. Both change and reset
+select the user by verified uid (#490). A stale email claim or a request
+identity field cannot select another user's row.
 Both writes store opaque Rust outcome metadata in the publishing transaction.
 
 Token SessionProof is constructed only from #332's verified Session after the
@@ -219,32 +210,27 @@ read. Terms, impersonation and WebPush retain their own downstream authority.
 
 ## MFA slice ownership (#334–#336)
 
-The checked `identity_slice` inventory map divides MFA into `mfa-totp` (#334,
-seven auth registrations plus the front-door subtree), `mfa-webauthn` (#335),
-and `mfa-push-possession` (#336, including recovery codes and all possession
-issuers, including their WebAuthn proof arms). TOTP consumes the existing
-possession-grant format; its issuers remain with #336. Detailed TOTP contract:
-[TOTP.md](TOTP.md). Qualified shapes have no return-to-Go switch.
+TOTP (#334), WebAuthn (#335) and push and possession (#336) use separate
+admission and proof types. TOTP consumes the possession grants issued
+by #336, including the WebAuthn path.
 
 ## TOTP transaction qualification (#334)
 
-The seven TOTP auth registrations and the gateway subtree default ON after the
-frozen-Go HTTP/effect corpus. Authenticated factor work consumes a session-bound
-proof; login/bootstrap work consumes a signed pending principal. Request identity
-fields never select an owner. Multi-statement transitions remain reducers under
-person/users fences through audited Rust code verification. Independent Go tails
-stay independent, including the bootstrap tail before COMMIT. No new workers.
-Actor-bound commit receipts permit fresh-authority outcome lookup and never
-recover credentials or authorize replay. Default-inventory, route-status mutant,
-proof/lockout/replay, statement-fault and wire-COMMIT cases cover this slice;
-[transaction details and parity caveats](TOTP.md) supplement this contract.
+Authenticated factor work consumes a session-bound proof. Login and
+bootstrap consume a signed pending principal. The verified actor supplies
+ownership. Hold the person and user locks through verification. Independent
+audit and login effects keep their transaction boundaries, including the
+bootstrap tail before COMMIT. Actor-bound receipts support outcome lookup
+under fresh authority without returning credentials or replaying writes.
+See [TOTP transactions and tests](TOTP.md) for lockout, counter claims,
+pending revocation and statement and COMMIT failures.
 
 ## Push and possession (#336)
 
 `push` derives the startup VAPID public key with unmodified RustCrypto P-256.
-The public HTTP discovery ignores caller credentials and malformed unused input,
-as frozen Go does. It changes no session, signing key or identity state. HTTP and
-recording details: [push oracle](../../../tests/conformance/identity-push/README.md).
+Public discovery ignores caller credentials and malformed unused input.
+It changes no session, signing key or identity state. See the
+[push tests](../../../tests/conformance/identity-push/README.md).
 
 Password grant issuance takes the sealed access-session principal. Person and
 user fences, durable revocation, cohort and lock checks precede password proof;
@@ -367,12 +353,12 @@ one random secret; pending scope binds the original token hash and returns only
 granted:true. Issuance adds no factor generation, credential update, audit or
 notify. Later statement errors restore the ceremony and prior grant.
 
-Owner-approved security fix 2026-11-05: pending MFA mint rechecks durable
-revocation under the identity fence. Login assertion completion atomically
-claims a hash-only WebAuthn challenge and checks the live owned key/counter;
-see WEBAUTHN.md and the immutable, hash-pinned security divergence expectations.
-Passkey-first push is native #336 through sealed LoginProof, retaining hwk AMR
-and frozen Go's empty challenge session binding and independent counter commit.
+Pending MFA mint rechecks durable revocation under the identity fence.
+Login assertion completion atomically claims a hash-only WebAuthn
+challenge and checks the live owned key and counter. See
+[WebAuthn](WEBAUTHN.md). Passkey-first push uses the sealed `LoginProof`,
+retains hwk AMR and binds the challenge to the initiating pending token.
+The counter claim commits independently of final credential issuance.
 
 All #336 publishing commands use the existing actor-bound commit receipt seam.
 The code-owned `totp::Operation` categories also enumerate password/TOTP grants,
@@ -384,21 +370,12 @@ commands and proves atomic effects, no output, and actor-only recovery.
 
 ## Directory connector census (#337, #338)
 
-Frozen authserver has no connector CRUD, test, health or password-verification
-HTTP registrations. Its only reachable connector call site is the best-effort
-tail of `PUT /auth/password` (`authserver/internal/handlers/auth.go:1245`).
-The inventory assigns that registration to `connectors-a`; its existing local
-password reducer, session admission and recorded #332 transaction cuts remain
-the authority. Login/reset retain their original slices: neither calls a
-connector. Directory administration and sync belong to F01/F02, not F21.
+`PUT /auth/password` is the connector call site. Its local credential
+history and revocation transaction runs first, including for users marked
+`sync_source=ad`. Login and reset do not call a connector. Directory
+administration and sync belong to F01 and F02.
 
-| Slice | Ticket | Reachable routes and behavior |
-| --- | --- | --- |
-| `connectors-a` | #337 | `PUT /auth/password`: local credential/history/revocation transaction, including users marked `sync_source=ad` with an AD GUID. |
-| `connectors-b` | #338 | No additional HTTP registration. AD factory/LDAPS methods and manager API are dormant library surfaces in authserver. |
-
-`main.go:822–826` originally registered AD and local factories without warming
-AD. Wave 8B (`#301`) wires AD password write-back in `setjoin-auth` / `setjoind`
+Wave 8B (#301) wires AD password write-back in `setjoin-auth` and `setjoind`
 (enabled when `AD_SYNC_ENABLED=true` / YAML `ad.sync_enabled`): `password::ad_writeback_target`
 (`PASSWORD_AD_TARGET`, `SqlScope::UserScoped`, R1) resolves `(sync_source, ad_object_guid)`
 for the verified session user after `password::change` commits, and `setjoin-directory-sync`'s
@@ -407,24 +384,19 @@ for the verified session user after `password::change` commits, and `setjoin-dir
 (errors are logged and `PUT /auth/password` still returns `204`). When `AD_SYNC_ENABLED` is
 `false` (the default), no directory I/O runs.
 
-The #337 HTTP/effect recordings extend `identity-login` with
-`password-connector-*`. Cross-tenant input cannot select a target; ownership
-comes from the verified session. SSRF on connector endpoints is inapplicable
-because no such endpoints exist; endpoint-looking JSON fields are ignored.
-No signing material, sessions, worker ownership or transaction shape changes.
-See the [recording contract](../../../tests/conformance/identity-login/README.md#directory-connector-slice-a-337).
-
-Directory connectors closeout (#338): [complete AD/local reachability audit,
-criterion applicability and verification](CONNECTORS.md). Slice B adds no live
-route, worker, database write or outbound-I/O contract; slice A's sole route is ON.
+Use `suite_auth_catalog` group `oracle::password_connector_` to check
+success, invalid input, cross-tenant attempts and repeats. The verified
+session selects the target. The [login tests](../../../tests/conformance/identity-login/README.md)
+and [connector contract](CONNECTORS.md) describe the shared transaction
+boundary and available registrations.
 
 ## Owner-approved security fixes (SECFIX3, #509, 2026-11-05)
 
-Dummy-hash login in the profile's own algorithm (`login::dummy_hash`, #487), uid-keyed password change (#490), domain-scoped impersonation and
-`act` on the derived Drive token (#495), android-safetynet attestation is refused outright (#504; its x5c leaf
-was never anchored and Google shut the API down; the frozen verifier survives only behind the
-`oracle-mutants` feature). Synthetic SafetyNet fixtures: `tests/fixtures/safetynet`. Mutants:
-`scripts/dev/test-secfix3-mutants.py`.
+Use the profile’s dummy login hash (#487) and the verified uid for
+password change (#490). Constrain impersonation by domain and keep `act`
+on derived Drive tokens (#495). Reject Android SafetyNet attestation
+(#504). Check [Auth regressions](../../../bins/auth/tests/secfix3.rs) in
+`setjoin-auth` target `suite_misc`.
 
 ## Federation slice map (#339–#341)
 
@@ -442,8 +414,8 @@ OIDC OP profile and key custody (#339): [OIDC.md](OIDC.md).
 
 OIDC relying-party configuration, transport and custody (#340): [RP.md](RP.md).
 
-SAML SP profile, encrypted registry and frozen middleware boundaries (#341): [SAML.md](SAML.md).
-Verified SAML ACS, the one non-parity feature here (#546, owner decision on #534): [ACS.md](ACS.md).
+SAML SP profile, encrypted registry and middleware boundaries (#341) are in [SAML.md](SAML.md).
+The verified SAML ACS (#546, owner decision on #534) is described in [ACS.md](ACS.md).
 
 ## Mailserver self-service (#494)
 
@@ -465,9 +437,9 @@ write and commit remain under the 2 s `Timeouts::statement` bound, #383) and one
 token-bound `rust_guest_invite_accept_finish` write (receipted). Internal 500s
 log `StatementFailure` sqlstate and message without parameters or secrets (#383). Passwords over 72 bytes or containing NUL are never bound (flags). Deadline/failure: 500 after
 acknowledged rollback or discarded connection, zero partial writes; lost COMMIT:
-500 plus X-Operation-ID. No notify (frozen Go emits none). `readiness` reports
+500 plus `X-Operation-ID`. No notification is sent. `readiness` reports
 BYPASSRLS/reducer posture.
-Owner-approved security divergence from frozen Go (#347) blocks common and
+The #347 password checks block common and
 recently used passwords with the change-password messages. Accept records the
 new hash in password history in the same transaction as guest activation.
 
@@ -477,8 +449,8 @@ new hash in password history in the same transaction as guest activation.
 `mdm_effective_policy` evaluator; `checkin` runs `rust_device_checkin` through
 `run_protocol_tx_contract` (empty user/mailbox GUCs as in Go, explicit bounded
 COMMIT, zero `rust_operation_receipts` writes, #473, via `AuthDb` #546e);
-`EVENT_CAP` is the owner-approved 100-event bound; `Effective::version` is frozen
-Go's FNV-1a content hash (the ETag).
+`EVENT_CAP` limits each check-in to 100 events. `Effective::version` uses
+an FNV-1a content hash for the ETag.
 
 ## Wave 1.8 Phase `546d` pool separation & `V288` `FORCE RLS` (#546)
 

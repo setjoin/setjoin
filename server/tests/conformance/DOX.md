@@ -9,6 +9,19 @@ unique match and `same` to compare the full result. Subscribe before sending,
 check the audit window and notifications after each call, and release the
 fixture on failure. See the [admin user cases](../../bins/setjoind/tests/admin_identity.rs).
 
+## Suite declarations and child processes
+
+CI compares each suite's declared test modules with the groups in the
+compiled test list. By default private modules contain cases and public
+modules are shared helpers. Use `// precheck: cases` or `// precheck: helper`
+on a declaration when its visibility serves a different purpose.
+
+For a process fixture, follow `.env_clear()` with
+`.envs(setjoin_conformance::coverage_env())`, including on direct CLI calls.
+The [helper](src/lib.rs) forwards only the coverage lane's per-process
+`LLVM_PROFILE_FILE`. `OwnedChild::spawn` and `CommandBootExt` handle this
+centrally. Supply the fixture's own settings separately.
+
 ## Live inputs
 
 The [gateway](../../bins/setjoind/tests/) and [Auth](../../bins/auth/tests/)

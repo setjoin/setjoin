@@ -2,7 +2,7 @@
 
 `setjoin_authz::policy_runtime::PolicyRuntime` + `PolicyGate` + `http_gate::PolicyGateHttpAdapter`
 are installed once by `runtime/routes.rs` (via `RouteTable::with_policy_gate`) and
-checked before every locally dispatched frozen-Go `requireAuth` route (`http_gate::protected`).
+checked on protected routes selected by `http_gate::protected`.
 The route middleware inventory defines coverage; public SPA and auth routes stay outside.
 Adapters still own credential/resource authorization. Terminal authentication and guest admission are
 enforced in the same `PolicyGate` pipeline (`#406`, `#679`). On `/caldav/`, `/carddav/`, and
@@ -17,7 +17,7 @@ are exempt from CSRF and still run the runtime gates on protected routes, includ
 when fetch metadata identifies a cross-site request (#413). `runtime_access_failures`
 covers cross-site GET refusals for lockdown and device trust.
 
-Order matches Go: signed device compliance, device revocation, conditional-access lockdown,
+Check signed device compliance, device revocation, conditional-access lockdown,
 positive session revocation (even CAE OFF), then CAE cold-cache refusal, DPoP, sign-in frequency
 and policy re-evaluation. Break-glass bypasses policy and lockdown only in their respective
 places. Lockdown is active only with conditional_access and a nonempty break-glass exclusion.
@@ -35,20 +35,20 @@ attachment transfers, and JMAP WS/SSE.
 
 Subscribed `conditional_access`, `group_membership_changed`, `device_policy`, and `session_revoke`
 listeners are acquired before initialization, invalidate on NOTIFY and again after reconnect
-(subscribe first to close event gaps). Cache errors preserve Go's startup fail mode and
+(subscribe first to close event gaps). Cache errors preserve the startup fail mode and
 last-good break-glass. Raw metadata has a 30 s TTL; user memberships 60 s. Shutdown signals and
 joins `PolicyRuntime` tasks cleanly.
 
-All runtime problem/map bodies are built in `setjoin_http_wire::problem`, including Go's machine titles,
-sorted map keys, empty remediation and newline. Device denial maps keep Go's JSON media type.
+Use the shared [Problem Details](../../../docs/standards/API_ERROR_SHAPE.md)
+for HTTP denials. Preserve typed remediation fields and applicable headers.
 DPoP uses the external path without query; device HMAC verifies the external request URI
 path+query without stripping `/api` (`#281`).
 
-Verification and recorded effects: [AUTHZGATES corpus](../../tests/conformance/authzgates/README.md).
-`ca_remaining` proves 28 ON-gate cases (including NOTIFY), seven simulator cases and two
-mutants, zero upstream metrics, exact headers/bodies/audit/rows. Transition oracles now use
-the real CAE flag and request credential; their old private toggle view is removed.
-`jmap_db` checks the native central chain independently of pilot route toggles.
+Use `setjoind` target `suite_admin` group [ca_remaining](tests/ca_remaining.rs)
+for simulator results, policy changes and notifications. In `suite_misc`,
+[jmap_db](tests/jmap_db.rs) checks the central chain and
+[runtime_access_failures](tests/runtime_access_failures.rs) exercises
+failed lookups and refusal before dispatch.
 
 Attachment runtime proofs use `ProtocolSurface::AttachmentTransfer` (`token::attachment`
 HS256 kid/scope and HKDF verification) on `GET`/`HEAD` `/mail-attachment/*` (including `/api/`).
@@ -61,13 +61,12 @@ Flag lookup precedes proof selection. A presented credential that cannot produce
 runtime proof is refused locally with 401 when any runtime gate flag is enabled;
 unsupported credentials cannot silently bypass a gate. Guest-status and flag read
 errors refuse locally with 503, using the shared `Problem` struct encoder.
-These refusals never dispatch the adapter or add a Go fallback. HTTP fault/control
-coverage is `runtime_access_failures`; gated attachment recordings and the skipped-gate
-mutant live in `attachment_transfer` and are described in the corpus README above.
+These refusals never dispatch the adapter. Check gated attachment access
+and refusal effects in `suite_blobs` group [attachment_transfer](tests/attachment_transfer.rs).
 
 The enabled device branch calls `DeviceCache::revoked_enabled` using the flag already
 read for this request. It must not query the toggle again: a later read failure could
 otherwise erase the authoritative ON decision. The shared cache still uses `AdminWorkerPool`
-and Go's cold/stale behavior. `runtime_access_failures` injects a flag source
+and its cold and stale cache rules. `runtime_access_failures` injects a flag source
 that succeeds once then errors, seeds a real revoked fingerprint, and checks the HTTP
 refusal. Existing callers that need to resolve their own toggle retain `revoked`.

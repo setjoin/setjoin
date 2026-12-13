@@ -101,7 +101,7 @@ This doc owns everything under `sql/`:
 - `messages_default` / `message_tags_default` catch-all partitions exist for safety.
 - Per-user isolation (R4) requires authenticated ownership predicates in reducers and gateway queries, plus fail-closed native FORCE RLS on scoped tables. `scripts/guards/check-account-scope.sh` checks reducer use of mailbox scope. The ownership manifest, RLS guards and live matrix verify table coverage. See [database security](../docs/standards/DATABASE_SECURITY.md).
 - Triggers follow naming convention `trg_<table>_<action>` / `trg_<function>`.
-- **FORCE-RLS scope-helper recipe** — [ARCH-018](../../docs/adr/ARCH-018-force-rls-scope-helper-recipe.md) is the canonical write-up (used 8×: `drive_member_role`/`drive_space_owner`/`drive_has_admin_perm`/`drive_user_can_write_regular`, `chat_member_role`, `meeting_member_role`, `chat_hold_active`, `meeting_attendee_role`). A policy on FORCE-RLS table `T` may never subquery `T` (or a table whose policy re-enters `T`) as the invoker — that's `infinite recursion detected in policy`. Resolve it through a `SECURITY DEFINER STABLE` helper owned by `setjoin_worker` (`apply_worker_ownership()`), **always** pinning `SET search_path = pg_catalog, public` (the SECURITY DEFINER search_path escalation foot-gun). The ADR's 8-row table is the reference for which liveness filter (`left_at`/`banned_at`/none) each helper applies and why; do not add a ninth helper (Pillar C) without reading it first. **Arch review #A3/#A6 (2026-07-16):** `drive_user_can_write_regular` (V135) shipped inlining all 3 `drive_member_role` arms verbatim, VOLATILE, app-only EXECUTE, per an undiagnosed "nested DEFINER call silently returns no rows" workaround claim — re-investigated and root-caused as a red herring (the real, reproduced failure is PostgreSQL's `INSERT ... ON CONFLICT` anti-oracle requiring the tentative row to satisfy the table's SELECT policy too, orthogonal to nesting; see the ADR's row-8 postmortem). Now delegates to `drive_member_role`, normalized (STABLE, `apply_worker_ownership` trio). **All 8 bodies now live in `reducers/*.sql`** (`drive_scope_helper.sql`, `chat_scope_helper.sql`, `meeting_scope_helper.sql`), not scattered across migrations — the historical migrations (V114/V119/V120/V125/V126/V127/V129/V133/V135) keep only their original CREATE as a record; reducer reload's fixed-point `CREATE OR REPLACE` wins, so a future pin/logic fix belongs in the reducer source and a forward migration for upgrades.
+- **FORCE-RLS scope-helper recipe** — [ARCH-018](../docs/adr/ARCH-018-force-rls-scope-helper-recipe.md) is the canonical write-up (used 8×: `drive_member_role`/`drive_space_owner`/`drive_has_admin_perm`/`drive_user_can_write_regular`, `chat_member_role`, `meeting_member_role`, `chat_hold_active`, `meeting_attendee_role`). A policy on FORCE-RLS table `T` may never subquery `T` (or a table whose policy re-enters `T`) as the invoker — that's `infinite recursion detected in policy`. Resolve it through a `SECURITY DEFINER STABLE` helper owned by `setjoin_worker` (`apply_worker_ownership()`), **always** pinning `SET search_path = pg_catalog, public` (the SECURITY DEFINER search_path escalation foot-gun). The ADR's 8-row table is the reference for which liveness filter (`left_at`/`banned_at`/none) each helper applies and why; do not add a ninth helper (Pillar C) without reading it first. **Arch review #A3/#A6 (2026-07-16):** `drive_user_can_write_regular` (V135) shipped inlining all 3 `drive_member_role` arms verbatim, VOLATILE, app-only EXECUTE, per an undiagnosed "nested DEFINER call silently returns no rows" workaround claim — re-investigated and root-caused as a red herring (the real, reproduced failure is PostgreSQL's `INSERT ... ON CONFLICT` anti-oracle requiring the tentative row to satisfy the table's SELECT policy too, orthogonal to nesting; see the ADR's row-8 postmortem). Now delegates to `drive_member_role`, normalized (STABLE, `apply_worker_ownership` trio). **All 8 bodies now live in `reducers/*.sql`** (`drive_scope_helper.sql`, `chat_scope_helper.sql`, `meeting_scope_helper.sql`), not scattered across migrations — the historical migrations (V114/V119/V120/V125/V126/V127/V129/V133/V135) keep only their original CREATE as a record; reducer reload's fixed-point `CREATE OR REPLACE` wins, so a future pin/logic fix belongs in the reducer source and a forward migration for upgrades.
 - **Chat/meet authorize-preamble seam (arch review #A9)** — `chat_require_role(p_channel_id, p_user_id, VARIADIC p_min_roles)` (`reducers/chat_require_role.sql`) and `meeting_require_authority(p_meeting_id, p_user_id)` (`reducers/meeting_require_authority.sql`) single-home the "fetch this user's role, raise BZ163/BZ186 if absent (or, for chat, not one of the required roles)" idiom that was hand-rolled at ~15 chat sites and 13 meet sites. Both return the role (ARCH-018 §5 shape, though neither is an ARCH-018 scope helper — they're app-layer authorize code called BY reducers, same invoker-rights posture as the inline code they replace, never referenced from a policy body) so a caller needing a STRICTER check (e.g. `meeting_set_role`/`meeting_end`'s host-only gate on top of the host/cohost floor) captures the return and compares further. Deliberately NOT swept: sites where the role fetch is FUSED into a larger JOIN pulling other required columns in the same statement (would cost a second round-trip or a second helper), sites reusing the BZ code for a genuinely different predicate (chat_channel.sql's org-default-leave HINT, meeting_create.sql's chat-membership check, meeting_join.sql's banned-participant check), and chat_channel.sql's BZ161 owner/admin-required sites (a different code family, out of this pass's scope) — see each helper file's header comment for the precise boundary.
 - **RLS DENIAL vs ALLOW coverage (arch review #A4)** — two orthogonal machine guards over `FORCE ROW LEVEL SECURITY` tables, neither subsumes the other. `scripts/guards/check-rls-denial.sh` + `scripts/guards/rls-denial-allowlist.txt` prove a FORCE'd table's policy DENIES a foreign tenant's row (a two-tenant pgTAP case under `SET LOCAL ROLE setjoin_app`). `scripts/guards/check-rls-allow.sh` + `scripts/guards/rls-allow-allowlist.txt` prove the MIRROR: that the table's own reducer writer's LEGITIMATE write actually SUCCEEDS under the same constrained role — a table can ship a policy that denies everyone (including its owner) and the denial guard alone would call that a pass. This is not hypothetical: both V125 (`meetings` shipped SELECT-only — `meeting_create` 500'd live) and V135 (the `drive_chunks` INSERT WITH CHECK denied every chat-derived member) were exactly this shape, and both escaped the full pgTAP suite until a live VM caught them. The allow guard computes its required set live (FORCE'd ∩ has-a-reducer-writer ∩ has-a-write-capable-policy) — nothing to hand-maintain when a table has no legitimate app-role write path (worker/BYPASSRLS-only, e.g. `user_risk`/`session_activity`). New proofs live in `sql/tests/rls_allow_backfill.pg` (never edit `rls_meet.pg`/`rls_chat.pg`/`rls_drive.pg` for this — those are reducer-owner-maintained; add new files). Building the ALLOW backfill found a REAL latent flip-blocker of the same shape, left PENDING rather than faked: `hr_request_create` (SECURITY INVOKER) reads the admin-only-RLS'd `approval_policies` table to match a policy, so a non-admin employee — its only realistic caller — silently gets no match and a NULL return the moment native-RLS goes live on the app pool; see the `hr_expense_receipts` row in `rls-allow-allowlist.txt` for the full account.
 - **Audit-chain hand-clone parity (arch review #A7)** — `reducers/chat_access_audit.sql` is a hand-transcribed clone of `reducers/drive_access_audit.sql` (writer + verifier, both files), differing only in five documented tokens (table, scope column, action-catalog fn, BZ code, advisory-lock prefix) plus the bare domain word in the RAISE EXCEPTION text. `scripts/guards/check-audit-chain-parity.sh` byte-normalizes both sides (strip comments/whitespace, substitute the documented tokens) and fails if the two clone pairs diverge beyond that — the next pillar's audit-chain clone #3 (Pillar C) inherits this guard for free by matching the same shape, or extends the substitution set with a comment explaining the new legitimate difference. `reducers/audit_write.sql` (the `admin_audit_log` "global" chain, trigger-based — `trg_admin_audit_checksum`) is a structurally different mechanism and deliberately out of this guard's scope, not an oversight.
@@ -1763,7 +1763,13 @@ a clean slate, and re-invite as reuse of the original guest user id.
 
 **Static seam guard (`scripts/guards/check-account-scope.sh`, wired into `scripts/test.sh`; self-tested by `scripts/guards/check-account-scope-selftest.sh`).** A fast, greppy, comment-stripped guard that fails CI on a NEW bug in any of these classes: **A** `user_id = p_mailbox_id` ownership predicate; **B** a new `p_account_id` parameter; **C** a mailbox id matched against the `users` table; **D** a coincident-id (`mailbox.id == user_id`) pgTAP fixture; **E** an open-coded `UPDATE <mailboxes|calendars|addressbooks|contact_groups|tasks> SET jmap_*_state` + `pg_notify` outside the seam owners (the state-bump seam bypass — broadened in Wave 3 from `mailboxes`-only to all five state-bearing tables, so calendar/contact bumps are no longer invisible); **F** a `pg_notify` channel keyed by a user id + the `ws/handler.go` mailbox-id assertion (above); **G** a `(u|users).email = …` single-address person-lookup in a calendar reducer (must use `resolve_identity` — ADR-004); **H** (POSITIVE — ARCH-006) a reducer that DECLARES the account slot (`p_mailbox_id`/`p_account_id`) but never REFERENCES it in the body (the accept-but-ignore R1 bug — an unused account slot scopes nothing). The self-test injects one deliberate violation per class into a temp tree and asserts each is caught, so a guard that stops firing fails CI before its "clean" verdict is trusted. **Check H is the POSITIVE half that makes the deferred-RLS posture fail-closed-at-CI (ARCH-006); its honest bound is "param-is-USED", not "every-statement-scoped" — the finer per-statement gap stays on the negative A/C checks + review.** Check E permits the seam owners `notify_state_change.sql` / `notify_calendar_state.sql` / `notify_contact_state.sql`, the self-bumping `jmap_mailbox.sql` / `reminders_actions.sql`, and the bump primitives `utils.sql`/`utils_tags.sql` (`scheduled_action_remind.sql` left the allowlist in Wave 3 — it now routes through `bump_reminder_state`).
 
-**Gateway per-user-ownership guard (`scripts/check-gateway-ownership.sh`, wired into `scripts/test.sh`; self-tested by `scripts/check-gateway-ownership-selftest.sh`; ARCH-006).** The POSITIVE counterpart over the raw GATEWAY query surface (the ~172 user-data-table-touching backtick SQL literals in `mailserver/internal` Go — IMAP/SMTP/CalDAV/CardDAV/JMAP/admin — that the reducer guard never sees). It extracts each backtick SQL literal (tab/newline-collapsed so a multi-line literal is one record), keeps the ones that touch a user-data table (excluding pure `SELECT fn($1,…)` reducer calls), and FAILS CI on any that carries NO scoping token (`mailbox_id`/`user_id`/`account_id`/`domain_id`, or an FK-collection handle `tag_id`/`folder_id`/`calendar_id`/`addressbook_id` that is mailbox-owned one hop away) AND is not on the reason-commented allowlist (admin reports/eDiscovery, org-wide GAL per ADR-004, the SMTP delivery path, SCIM provisioning, delegate-RSVP resolution). 147 of the 172 pass via a token; 25 are allowlisted. **HONEST BOUND:** it asserts a token is PRESENT, not that it is BOUND to the authenticated user's value (R2's job) — and it cannot see through Go string-concatenation of a WHERE (those are allowlisted). Native RLS (deferred — `plans/archive/2026-06-18-native-rls-backstop.md`) is what finally makes this fail-closed at runtime.
+**Gateway ownership.** Require authenticated ownership predicates and
+verify the applicable PostgreSQL policies under `setjoin_app`. The
+[table manifest guard](../scripts/guards/check-table-ownership-manifest.sh)
+checks classification, domain access and scope. The
+[Rust SQL contract guard](../scripts/guards/check-rust-sql-contracts.sh)
+checks static catalog coverage and verifies contracts with the assigned
+application and worker roles. See [R1–R4](../docs/standards/DATABASE_SECURITY.md).
 
 **Identity-predicate definition guard (`scripts/guards/check-identity-predicate.sh`, wired into `scripts/test.sh`; self-tested by `scripts/guards/check-identity-predicate-selftest.sh`; shared/identity plan 2026-06-18 → Concern B).** The "which person is this address?" matching rule (`users.email` ∪ `aliases.email` ∪ `users.ad_upn`, case-folded, enabled-only) lives in TWO **co-evolving twins** — `reducers/resolve_identity.sql` and `authserver`'s `connector.go:ResolveIdentitySQL` — because their *projection* differs (3 columns vs the full Identity row) but their *predicate* MUST agree (drift = split-brain identity: auth resolves a person the mailserver can't). This is a **definition guard** (compares the rule TEXT, not result-set samples): it extracts the WHERE predicate from each twin, normalizes away the cosmetic differences (`$1`⇄`p_address` → `:ADDR`; the mailboxes alias `m`⇄`mb` → `MB`; whitespace; the reducer-only `IS NOT NULL` null-guard), and asserts the two are EQUAL — failing CI the instant they diverge (a 4th OR branch, a changed case-fold, a different join). The self-test proves both ends: an injected REAL divergence FIRES, while a cosmetic-only difference still PASSES (so it's not a blind string compare). A guard firing on an *intended* rule change is the documented trigger to merge the union into a single `resolvable_identity` view (the plan's view-now fork).
 
@@ -1905,18 +1911,16 @@ DEFAULT 5000)` (`reducers/prune_rust_operation_receipts.sql`) using
 `cron_retention_days('rust_operation_receipts_retain_days', 30)` and
 `ORDER BY committed_at, operation_id LIMIT p_batch_size` over PK `operation_id`.
 Receipt insertion commits with the command; Rust-only receipt rows are excluded
-from golden business-effect comparisons. See the [executor contract](../../server/crates/pg/DOX.md#rust-operation-receipts-257265).
+from golden business-effect comparisons. See the [executor contract](../server/crates/pg/DOX.md#rust-operation-receipts-257265).
 
 ## Rust approval policy data transactions
 
-F10's `rust_approval_policy_create` (#269) reproduces Go's priority read plus
-insert under authenticated user scope, with a live manage predicate in each
-statement. Policies are global admin resources. It publishes no notification,
-bumps no mailbox state and writes no audit: frozen Go commits the data before
-its separate best-effort policy audit. The Rust adapter preserves that boundary
-per the port's parity rule. Canonical reducer reload installs it before route
-qualification; no table or seed changes are introduced. Public pgTAP and HTTP
-recordings cover app/owner denial and data/audit effects.
+F10's `rust_approval_policy_create` (#269) reads priority and inserts under
+authenticated user scope, checking live management authority in each
+statement. Policies are global admin resources. The data transaction
+adds no notification, mailbox state bump or audit. The adapter writes a
+separate best-effort policy audit. Check app and owner denial, data and
+audit effects with pgTAP and the HTTP cases.
 The companion `rust_approval_policy_update`, `rust_approval_policy_delete` and
 `rust_approval_policy_reorder` retain nullable patches, referenced-row failures
 and Go's negative/positive reorder passes. Every mutation includes the live
@@ -1973,7 +1977,7 @@ receipt. Data and audit commit together (Go audits separately, best effort). SoD
 reads `feature_toggles`, the permission-class map is a caller parameter, and
 `admin_protection_check` errors propagate so the adapter can audit the denial after the
 rollback. No table, grant or seed changes; Go keeps its original calls (follow-up: retire
-them). Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-roles-278).
+them). Server contract: [Admin identity DOX](../server/crates/domains/admin-identity/DOX.md#roles-and-access-governance-278281).
 `tests/rust_admin_role.pg` covers authority fence order, scope confinement and rollback.
 
 ### Rust admin scope-set transactions (#279)
@@ -1986,7 +1990,7 @@ Duplicate names raise 23505 (adapter answers 409); the in-use RESTRICT trigger's
 is caught inside delete for Go's grant-count message. Data and audit commit together (Go
 audits in a second autocommit). Edge validation (JSON, required fields) stays in Rust, as
 in Go. No table, grant or seed changes; Go keeps its calls (follow-up: retire them).
-Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-scope-sets-279).
+Server contract: [Admin identity DOX](../server/crates/domains/admin-identity/DOX.md#roles-and-access-governance-278281).
 `tests/rust_admin_scope_set.pg` covers audit atomicity, reach refusals and idempotence.
 
 Owner-approved security fix 2026-11-05 (#384, #510): each scope-set reducer derives the
@@ -2019,7 +2023,7 @@ self/descendant parent moves, and int4 `sortOrder` bounds before any subtree pat
 refusal or SQL error never leaves rewritten paths behind (#184). `rust_admin_eap_reorder` uses a
 two-phase priority update inside one transaction so swapping two enabled policies succeeds without
 colliding on `eap_priority_unique_idx` (#184). No table, grant or seed changes. Server contract:
-[Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-org-policies-372-all-16-on).
+[Admin identity DOX](../server/crates/domains/admin-identity/DOX.md#departments-and-email-address-policy-372).
 `tests/rust_admin_org_policies.pg` covers paths, refusals, atomic rollback and enabled-policy swaps.
 
 ### Rust MDM policy transactions (#310)
@@ -2031,7 +2035,7 @@ reorder (per-id UPDATE loop). Both are invoker-rights with the caller's actor GU
 so own-device transitions succeed under `setjoin_app`, while `rust_device_enroll_transition_admin` computes
 `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer for `AdminWriteTx` admin transitions (#217/#435).
 `tests/rust_device_enroll_transition.pg` and `tests/rust_mdm_policy.pg` cover both wrappers, refusals, delete, and
-reorder. Server contract: [Devices DOX](../../server/crates/domains/devices/DOX.md).
+reorder. Server contract: [Devices DOX](../server/crates/domains/devices/DOX.md).
 
 ### Rust admin group-mapping update (#369)
 
@@ -2041,7 +2045,7 @@ SAML update (404 when unknown idp; #180) or OIDC `jsonb ||` merge (preserving >2
 float64 loss; #180), and `sso_admin_role_grant_authority` refresh (replacing legacy V244
 `authorized_by: null` entries with `p_actor` on save). Returns `{status,detail}` (204 on success)
 and writes nothing on any other status. Covered by `tests/rust_admin_group_mappings_put.pg`.
-Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-idv2-sources-369-all-26-on).
+Server contract: [Admin identity DOX](../server/crates/domains/admin-identity/DOX.md#identity-sources-and-jobs-369).
 ### Rust admin user-lifecycle transactions (#282)
 
 `rust_admin_user_create|update|delete` own worker-pool user lifecycle transactions
@@ -2058,17 +2062,17 @@ audit. `rust_admin_user_secure` revokes OAuth families and sessions then calls `
 transaction); `rust_admin_user_sign_ins` sets `app.current_user_id` to the target for the forced-RLS
 `login_events` read; both repeat the domain gate inside the statement (R1/R3). Password reset and
 CSV rows call the existing `admin_reset_password` and `provision_account`. Server contract:
-[Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-user-lifecycle-282).
+[Admin identity DOX](../server/crates/domains/admin-identity/DOX.md#user-administration-277-282).
 `tests/rust_admin_user_lifecycle.pg` covers statuses, rollback and the RLS read.
 
 ### Rust Guests transaction wrappers (#272)
 
-`rust_guest_profile_save` preserves Go's profile mutation followed by its
-representation read in one transaction. Both calls use the authenticated actor;
-canonical reducers couple live permission and domain reach. It adds no state or
-publish effect. HTTP response/row/audit replay and `tests/rust_guest_profile_save.pg`
-cover the wrapper. Go keeps its original calls. F11 contracts and recording
-instructions: [Guests DOX](../../server/crates/domains/guests/DOX.md).
+`rust_guest_profile_save` writes the profile and reads its representation
+in one transaction. Both calls use the authenticated actor. Canonical
+reducers check live permission and domain reach. No state or publish
+effect is added. See [Guests](../server/crates/domains/guests/DOX.md),
+`tests/rust_guest_profile_save.pg` and the `setjoind` target `suite_admin`
+group `guests` for response, row and audit checks.
 
 `rust_guest_status` preserves Go's authority fence and permission-bearing target
 prelock before `guest_set_status`. The false result is Go's plain target 404 and
@@ -2174,7 +2178,7 @@ errors exactly as Go only logs them. Each takes the admin's domain scope and rep
 write (R3); the adapter still answers Go's 403/404 from its own pre-read. Mailbox create and
 update stay single receipted statements in Rust. No table, grant or seed changes; Go keeps its
 inline SQL (follow-up: retire it). Server contract:
-[Mailboxes DOX](../../server/crates/domains/mailboxes/DOX.md).
+[Mailboxes DOX](../server/crates/domains/mailboxes/DOX.md).
 `tests/rust_admin_mailbox.pg` covers scope fences, the swallowed tag failure and cascade order.
 
 `calendar_subscription_create` / `calendar_subscription_delete` (`reducers/calendar_subscriptions.sql`, folded from `rust_calendar_subscribe`/`rust_calendar_unsubscribe` in #205) own the webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
@@ -2188,7 +2192,7 @@ transactions with invoker rights and the verified admin actor GUC.
 `rust_mam_global_policy_set` serializes per key in `ORDER BY hashtext(key), key`
 order with `pg_advisory_xact_lock` and UPDATE-then-INSERT so `device_id IS NULL`
 global keys update in place without duplicating rows (#217). Checked
-notification remains a separate transaction. Contract and oracle: [Devices DOX](../../server/crates/domains/devices/DOX.md).
+notification remains a separate transaction. See the [device contract and tests](../server/crates/domains/devices/DOX.md).
 
 `rust_mam_device_policy_set` mirrors the per-device map transaction with the live
 domain reach in each UPSERT. BZ081 rolls the entire map back when the device has
@@ -2199,8 +2203,8 @@ left scope. Evidence insertion and notification follow in separate transactions.
 `rust_compliance_case_close` combines active-case close and mandatory audit in
 one transaction: audit failures roll back the close and return 500 (#218).
 Organization-wide permission admission happens at the gateway; the actor comes
-only from verified auth. Public HTTP/effect oracle:
-`server/bins/setjoind/tests/compliance_recorded.rs`; SQL checks: `tests/rust_compliance.pg`.
+only from verified auth. Check `suite_chat` group `compliance_routes`
+and `tests/rust_compliance.pg`.
 
 `rust_compliance_message_hold` combines the held-flag UPDATE and mandatory
 hold/release audit on the explicit worker credential; UPDATE or audit failures
@@ -2228,9 +2232,9 @@ invoker while preserving the caller's `app.current_user_id` GUC under FORCE RLS
 #222). `rust_offline_command_admin` restricts actions to `approve/deny/revoke/wipe`
 and computes `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer
 for `AdminWriteTx` admin transitions (#222/#440). Actor/mailbox come from sealed
-auth. SQL boundary verification: `tests/rust_offline_command.pg`; HTTP/effect
-oracle: gateway `tests/offline.rs`. Toggle mutation commits data, core audit,
-and `caps:offline` notify atomically; a notify SQL error aborts all three.
+auth. Use `tests/rust_offline_command.pg` and gateway `suite_calendar_mail`
+group `offline`. The retired admin enable endpoint returns 410 on writes.
+See the [offline contract](../server/crates/domains/devices/DOX.md#slice-offline-312).
 
 ### Rust Chat compliance (#291)
 
@@ -2260,9 +2264,9 @@ an ambiguous COMMIT result.
 Each takes the verified actor/domain authority, carries the domain predicate in
 its mutation, and commits returning-row audit images atomically. Updates also lock
 the scoped pre-image. Global policies are visible but immutable to domain admins;
-global grants may target a request-selected domain, as Go allows. Bodies are
-canonical in `reducers/rust_compliance_retention_*.sql`; HTTP/effect qualification
-is `server/bins/setjoind/tests/retention_audit_recorded.rs`.
+global grants may target a request-selected domain. See
+`reducers/rust_compliance_retention_*.sql` and `suite_chat` group
+`retention_audit`.
 
 `rust_compliance_log_retention_set` (#290) preserves Go's four ordered config
 upserts atomically; existing system_config triggers own their config_changed
@@ -2274,29 +2278,35 @@ failures so failed prunes roll back and return 500 (#219).
 `rust_compliance_audit_policy_set` (#290/#437) owns the global policy update and
 verified-actor core audit atomically; audit failure rolls back the policy change.
 
-Ownership and transaction checks for these six #290 reducers are
-`tests/rust_retention_audit.pg` (20 pgTAP checks), alongside the recorded front-door
-HTTP/effect oracle. Existing content_purge_messages is reused unchanged.
+Use `tests/rust_retention_audit.pg` and `suite_chat` group `retention_audit`
+for ownership, transaction and HTTP checks on these six #290 reducers.
+The existing `content_purge_messages` is reused unchanged.
 
 ### Rust conditional access transactions (#313)
 
-`rust_ca_policy_save` (`rust_ca_policy.sql`) is frozen Go's admin policy create/update
-transaction: `ca_policy_upsert`, then `set_session_control` when the request carried a
-session_control value (a BZ098 rolls the upsert back), in one transaction. The two existing
-reducers keep their own audit rows and `ca_notify_policy_change`; the wrapper only fixes their
-order. The other policy writes call the existing `ca_policy_soft_delete|restore|
-restore_from_audit|reorder|promote` reducers unchanged. No table, grant or seed changes.
-Server contract: `server/crates/domains/conditional-access/DOX.md`.
+`rust_ca_policy_save` (`rust_ca_policy.sql`) calls `ca_policy_upsert`
+and optionally `set_session_control` in one transaction. BZ098 rolls the
+upsert back. Each reducer owns its audit and `ca_notify_policy_change`.
+Soft deletion, restoration, restoration from audit, reordering and
+promotion call their existing reducers.
+
+`ca_named_location_set` writes `cidrs` to `ip_ranges` and replaces both
+range and country arrays. Deletion sets `deleted_at`. Restore can fail
+when an active row already owns the name. `ca_auth_strength_set` writes
+`combinations` to `requirement`. Built-in changes raise BZ094. A custom
+delete leaves the row unchanged, audits `ca_auth_strength_delete_noop`
+and notifies. See [conditional access](../server/crates/domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
+for HTTP fields and tests.
 
 ### Rust JMAP Mailbox batch (#316)
 
-`reducers/jmap_mailbox_set_batch.sql` preserves frozen Go `dispatchSet`'s
-create → update → destroy transaction and right-biased result merge. The
+`reducers/jmap_mailbox_set_batch.sql` applies create, update and destroy
+in one transaction and uses a right-biased result merge. The
 verified mailbox is passed to every existing reducer; empty objects still
 invoke their phase, absent/empty destroy does not. Infrastructure errors roll
 back all phases. No audit row or additional state bump is introduced.
 `tests/jmap_mailbox_set_batch.pg` checks atomic rollback and foreign folder writes;
-the Rust HTTP oracle checks recorded committed rows and tag-channel notifications.
+the gateway tests check committed rows and tag-channel notifications.
 
 ## Rust JMAP native discovery (#316)
 
@@ -2310,18 +2320,18 @@ Gateway coverage is in `tests/jmap_other.rs`.
 
 `reducers/jmap_identity_set_batch.sql` applies the same three-phase wrapper to
 Identity/set: alias edits and users.updated_at commit with all phases, or all
-roll back. Gateway's `identity_set_database_fault` cancels the final phase and
-compares the absent alias/user effects against Go. The frozen Go bypass for
-both batch wrappers is documented for the orchestrator's follow-up.
+roll back. Gateway `suite_serial_mailsec_jmap` case
+`jmap_other::identity_set_database_fault` cancels the final phase and
+checks that alias and user state remain unchanged.
 
 ### Rust identity password login (#112)
 
-`rust_identity_login_mint` wraps frozen Go's local authentication fence,
+`rust_identity_login_mint` wraps the local authentication fence,
 credential-version check and refresh-anchor insertion in one transaction.
-`rust_identity_signin_record` preserves its separate best-effort, user-scoped
-login-event transaction. Neither adds a state bump or notify absent from Go.
-Details: [identity contract](../../server/crates/domains/identity/DOX.md).
-Verification: `tests/rust_identity_login.pg` and the frozen-Go HTTP/effect oracle.
+`rust_identity_signin_record` keeps the separate best-effort, user-scoped
+login-event transaction. Neither adds a state bump or notification.
+See the [identity contract](../server/crates/domains/identity/DOX.md),
+`tests/rust_identity_login.pg` and the [login cases](../server/tests/conformance/identity-login/README.md).
 
 ### Rust identity device bootstrap (#333)
 
@@ -2329,7 +2339,7 @@ Verification: `tests/rust_identity_login.pg` and the frozen-Go HTTP/effect oracl
 user-scoped upsert and checked registration event in one call. Metadata repeats
 preserve the stored encrypted secret; only first creation returns created=true.
 No schema/seed changes. `tests/rust_identity_device_register.pg` checks ownership,
-repeat behavior and event-failure rollback; Rust HTTP recordings verify complete
+repeat behavior and event-failure rollback. The HTTP tests verify complete
 rows and decrypt the envelope against the secret returned to its proven owner.
 
 ### Rust device check-in (#341, #345)
@@ -2340,9 +2350,9 @@ running `mdm_effective_policy` before any write, at most 100 request-ordered
 `mdm_checkin_event_append` calls (NULL aborts; the cap is an owner-approved
 security fix), and an R3-scoped `UPDATE public.devices SET last_seen = now()
 WHERE id = p_device_id` so the proven device's `last_seen` advances under
-`setjoin_app` FORCE RLS (#345; approved divergence from frozen Go, recorded in
-`server/tests/conformance/identity-device/divergences.json`). Atomic where Go
-committed per event (fault-only). `tests/rust_device_checkin.pg` covers definer
+`setjoin_app` FORCE RLS (#345). The whole event batch commits atomically.
+See the [device cases](../server/tests/conformance/identity-device/README.md).
+`tests/rust_device_checkin.pg` covers definer
 posture/ownership/ACL, layering, ordering, R1–R3 `last_seen` isolation, cap,
 wipe, abort (verifying failed check-ins leave `last_seen` untouched), and the
 accepted revoked-mid-flight residual.
@@ -2376,12 +2386,12 @@ proves both modes, isolation, audit, notify and opaque receipt effects.
 
 ### Rust TOTP transactions (#334)
 
-`rust_identity_totp_remove` owns frozen Go's removal transaction. Its verified
+`rust_identity_totp_remove` owns the factor removal transaction. Its verified
 user/session and presented proof hash constrain consumption in the same predicate;
 the person/users fences serialize factor work. Wipe, generation and success audit
 commit together, with no mailbox state/notify added. Refusals preserve the proof.
 The auth transport owns separate best-effort refusal audits and explicit COMMIT.
-Tests: `tests/rust_identity_totp_remove.pg` and the front-door MFA HTTP corpus.
+Check `tests/rust_identity_totp_remove.pg` and the [MFA cases](../server/tests/conformance/identity-mfa/README.md).
 The shared TOTP cycle uses a fenced read through Rust's audited HMAC followed
 by `rust_identity_totp_cycle` inside the same user-scoped transaction. The
 reducer owns all replay/counter/lock writes; no user-data mutation runs in Rust
@@ -2404,9 +2414,9 @@ Password-login bootstrap publication uses `rust_identity_mfa_bootstrap_grant`:
 current proved hash and local person fence, cohort read, and C2/C3 grant replacement
 share one commit. C1 receives no password grant. Its pgTAP proves stale credential
 refusal and owned token/JTI binding. The ordinary TOTP challenge has no DB write.
-TOTP grant-binding statement failures retain the Go gate's generic500 projection,
-while staging failures retain `totp setup failed`; the HTTP fault recordings
-exercise both rollback paths in session and bootstrap setup.
+TOTP grant-binding statement failures return a generic 500. Staging
+failures return `totp setup failed`. The HTTP fault tests check both
+rollback paths in session and bootstrap setup.
 
 ### Rust possession issuance (#336)
 
@@ -2513,23 +2523,22 @@ legacy signed Go login cookies lack expiry, so claims persist until user cascade
 serializes the counter and single-use challenge claim, and updates both atomically.
 Zero counters remain valid only with a new challenge. The separate MFA mint
 rechecks durable pending-token revocation under the existing identity fence.
-These are owner-approved security fix 2026-11-05 divergences; original Go records
-remain immutable. Tests: `rust_identity_webauthn_login_claim.pg` and auth HTTP
-security expectations/bug-restoring mutants. No worker or mailbox notification.
+These owner-approved fixes of 2026-11-05 add no worker or mailbox
+notification. Check `tests/rust_identity_webauthn_login_claim.pg` and
+the [WebAuthn cases](../server/tests/conformance/identity-webauthn/README.md).
 
 ### TOTP time-step claims (#336)
 
 V278 adds `totp_counter_claims` (one row per user: factor-key SHA-256 and highest
 accepted counter) with FORCE RLS on `app.current_user_id`, owned by `setjoin_owner`.
-Frozen Go only stamps a rolling 30-second `last_totp_used_at`, so a still-valid code
-is accepted again after 31 seconds. `rust_identity_totp_cycle` now takes the
-Rust-verified counter and factor hash, refuses a counter at or below the claim for
+Alongside the 30-second `last_totp_used_at` check, `rust_identity_totp_cycle`
+takes the Rust-verified counter and factor hash, refuses a counter at or below the claim for
 the same factor (a new factor starts fresh), and without a claim refuses counters at or
 below the last-use step plus one, then upserts the claim under the user row lock in
 the same transaction as the cycle. Confirm/bootstrap-confirm seed the claim.
-Unbound proofs raise 22023. Owner-approved security fix 2026-11-05 (#498); Go
-baselines stay immutable. Tests: `rust_identity_totp_counter.pg` and the
-`mfa_oracle` elapsed/rolling security expectations with bug-restoring mutants.
+Unbound proofs raise 22023. For #498 (2026-11-05) check
+`tests/rust_identity_totp_counter.pg` and `suite_auth_catalog` group
+`mfa_oracle` for elapsed and rolling-window replay.
 
 ### Boot config-secret batch (#415)
 
@@ -2538,8 +2547,8 @@ baselines stay immutable. Tests: `rust_identity_totp_counter.pg` and the
 candidate before calling it; connector and named-key transactions stay separate.
 Org-wide configuration, invoker privileges, no role switch or new audit/notify.
 The database seam in `tests/boot_config_secret_apply.pg` proves batch rollback and
-flag-only preservation; the [boot oracle](../../server/crates/boot/DOX.md)
-compares frozen-Go boot effects and decrypts the fixture ciphertexts.
+flag-only preservation. The [boot tests](../server/crates/boot/DOX.md)
+check startup effects and decrypt fixture ciphertexts.
 
 `rust_identity_refresh` (rotation grace refuses a revoked/expired rotated parent, #490) and
 `rust_identity_password_write` (credential row keyed on the signed uid, never the signed email,
@@ -2571,7 +2580,14 @@ GUC and the user/client predicates in every statement; `oidc_tokens` has no RLS 
 `bins/auth/tests/oidc_secfix7.rs`.
 Both reducers take `pg_advisory_xact_lock(hashtextextended('oidc-family:'||family,0))` before touching the family, so a concurrent rotation's successor cannot survive a reuse revocation. `rust_identity_oidc_consume` now also takes `p_client_id` (V279 drops the old 2-argument overload). 
 
-#525 (owner-approved 2026-11-05): the credential-keyed reads of `oidc_tokens` are the worker-owned DEFINER reducers of `rust_identity_oidc_lookup.sql` (`_refresh_anchor(hash)`, `_token_owner(id)`, `_revoke_target(hash,id,client)`): each derives the user from the presented credential and returns only what the token endpoint needs; the caller then repeats that user as scope. Tests: `tests/rust_identity_oidc_lookup.pg`. FORCE RLS (`oidc_tokens_self` on `app.current_user_id`, owner `setjoin_owner`) is STAGED in `staged/oidc_tokens_force_rls.sql` + `staged/oidc_tokens_rls.pg`, not loaded: the default install runs frozen authserverd as `setjoin_app` (NOBYPASSRLS), whose OP token store never sets the user GUC, so the policy would break its token insert, lookups and GC. The Go-deletion ticket (DELETE) applies it once authserverd is gone.
+The worker-owned DEFINER reducers of `rust_identity_oidc_lookup.sql`
+(#525) read `oidc_tokens` using the presented credential. The refresh
+anchor, token owner and revocation target lookups return only what the
+token endpoint needs. The caller repeats the derived user as scope.
+[V288](dbschema/V288__wave18c_root_auth_force_rls.sql) enables and forces
+RLS. `oidc_tokens_app_all` checks `app.current_user_id` for both reads
+and writes. See `tests/rust_identity_oidc_lookup.pg` and the
+[provider contract](../server/crates/domains/identity/OIDC.md).
 
 ### Device, quarantine and Exchange scope (#511)
 
@@ -2618,7 +2634,7 @@ take a caller-chosen job id, so their ACL is the `security_event_enqueue` form (
 `setjoin_worker`, EXECUTE only to the worker), not `apply_worker_ownership` (which grants
 `setjoin_app`). pgTAP asserts it; the runner already uses the worker credential.
 Verification: `tests/rust_migration_apply_aux_object.pg`; full provider contract:
-[`MICROSOFT.md`](../../server/crates/domains/mailboxes/MICROSOFT.md).
+[`MICROSOFT.md`](../server/crates/domains/mailboxes/MICROSOFT.md).
 
 ## Rust SAML link begin (#341)
 
@@ -2676,7 +2692,7 @@ block rolls back all changes before returning a fixed delete/promote phase;
 the Rust decoder rejects a failure phase and rolls back its outer receipt too.
 No SQL detail, extra audit, state bump or notification is introduced. The
 transaction's public ownership/rollback contract is tested by
-`tests/rust_identity_smime_cert_delete.pg` and frozen-Go HTTP/effect replays.
+`tests/rust_identity_smime_cert_delete.pg` and `suite_admin` group `identity_self_service`.
 
 `rust_identity_smime_cert_default` checks the chosen certificate against the
 verified user and updates only that user's flags. Lookup/update exceptions roll
@@ -2698,7 +2714,7 @@ the app denial after its broad compatibility grant. The Rust
 listener acknowledges only after COMMIT; rejected/deferred outcomes roll back.
 `tests/rust_smtp_inbound_security.pg` checks ACL, recipient-derived scope, tag/audit/
 state effects and rollback on a forced quarantine failure. Toggle-ON TCP/outbound
-peer recordings are in the [SMTP pipeline](../../server/crates/protocols/smtp/src/inbound/DOX.md).
+peer tests are in the [SMTP pipeline](../server/crates/protocols/smtp/src/inbound/DOX.md).
 
 
 ## Rust SMTP iMIP transactions (#526)
@@ -2710,7 +2726,7 @@ from that attendee and the rate charge follows only a match; apply re-proves own
 under recipient mailbox+UID+authenticated organizer before the original reducer.
 These cross-tenant transport functions belong only to `setjoin_worker`, including
 after role provisioning. No schema change. Proof: `tests/rust_smtp_imip.pg` and
-SMTP `enabled_imip_*` recorded socket/DB/notification replays.
+`setjoin-smtp` target `suite_misc` group `session::imip` for socket, row and notification checks.
 
 Deploy wizard fence (#542, owner-approved security fix 2026-11-05): V280 adds
 `deploy_remote_fence`, a Rust-only singleton row (`id boolean` PK, `fenced_at`,

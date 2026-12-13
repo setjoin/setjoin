@@ -37,5 +37,9 @@ Wave 3.3 (`#558`): Mandatory PG ACL re-authorization wired into gateway Mail/Cha
 ## Verification
 
 - Unit tests: `cargo test --locked --offline -p setjoin-search --lib`
-- Live-DB integration tests (`REQUIRE_DB=1`): `cargo test --locked --offline -p setjoin-search --test two_tier_db --test extraction_indexing_db --test reauth_ediscovery_ha_db`, `cargo test --locked --offline -p setjoind --test suite_misc search_worker_db::`, and `cargo test --locked --offline -p setjoin-mailctl --test search_cli_db`
+- With a disposable database and `REQUIRE_DB=1`, run
+  `cargo test --locked --offline -p setjoin-search --test suite_misc`
+  for `two_tier_db`, `extraction_indexing_db` and `reauth_ediscovery_ha_db`.
+  Check the worker with `cargo test --locked --offline -p setjoind --test suite_misc -- search_worker_db::`
+  and the CLI with `cargo test --locked --offline -p setjoin-mailctl --test suite_misc -- search_cli_db::`.
 - Migrations & RLS denial proofs: `V297__search_two_tier_optional_pg_bigm.sql` (`V297__search_two_tier.pg`), `V298__search_extraction_cache_and_outbox.sql` (`V298__search_extraction.pg`), and `V299__search_ediscovery_purge_and_ha_leader.sql` (`V299__search_ediscovery_purge_ha.pg`)

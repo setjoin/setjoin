@@ -173,9 +173,15 @@ when the assignment override is NULL. Only a grant with neither is
 organization-wide. Every Exchange reducer shares that function. See
 `bins/setjoind/tests/secfix5.rs`.
 
-Security (#424/#430, owner-approved 2026-11-05): `mailbox_purge_execute` needs the cancel reach (requester, `users.delete` over the requester, or the superadmin role; a foreign request answers like a missing one, BZ311); the M365 consent URL (`migration::consent_url`) escapes the client id and builds `redirect_uri` from the configured `HOSTNAME`, never the Host header. Mutants `sql:purge-execute-no-reach`, `m365-consent-untrusted`.
+For purge execution (#424), require the requester, `users.delete` reach
+over the requester or the superadmin role. Foreign and missing requests
+both return BZ311. Build the M365 consent URL (#430) from the configured
+`HOSTNAME` and an escaped client ID. Check `suite_misc` case
+`secfix6::m365_consent_url_is_built_from_trusted_inputs`.
 
-Security (#531 F2, owner-approved 2026-11-06): `GET /admin/migration/m365/connect` answers 503 `public hostname is not configured` when `HOSTNAME` is unset, empty or `localhost` (`migration::public_host_usable`), before any config read; `main.rs` no longer defaults it to `localhost`. Mutant `m365-connect-localhost`.
+`GET /admin/migration/m365/connect` (#531 F2) returns 503 `public hostname
+is not configured` before reading config if `HOSTNAME` is absent, empty
+or `localhost`. Check `suite_misc` case `secfix8::m365_connect_needs_a_real_public_host`.
 
 Job runner (#431) and Exchange replacement (#294): [RUNNER_EXCHANGE.md](RUNNER_EXCHANGE.md).
 

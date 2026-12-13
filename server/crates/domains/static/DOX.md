@@ -1,108 +1,65 @@
 # Static, health, metrics and Assist (F22 + F20, #271)
 
-`setjoin-static` holds the documents and decisions behind the public surface
-and the AI-assist route; it depends only on foundation crates (`setjoin-pg`) and
-no other family. HTTP framing, the Go listener-chain headers (security headers,
-the `Cache-Control` policy table, `X-Request-Id`) and routing are the gateway
-adapters `crates/http-adapters/src/surface.rs` (F22), `assist.rs` (F20) and `translate.rs`
-(Chat's translate route, deferred here by #268). Frozen Go is the oracle (ARCH-029).
+`setjoin-static` owns public documents, website validation, health, metrics,
+discovery and Assist logic. The gateway supplies routing, authentication
+and HTTP headers through [surface](../../http-adapters/src/surface.rs),
+[Assist](../../http-adapters/src/assist.rs) and
+[translation](../../http-adapters/src/translate.rs).
 
-## Routes (26 ON by default, kill switch returns each to Go)
+## Routes
 
-F22: `/api/openapi.{yaml,json}`, `/api/docs`, `/api/redoc.standalone.js`,
-`/api/logo.svg`, `/api/fonts/*` (2), `/api/openapi.full.{yaml,json}`,
-`/downloads`, `/downloads/{platform}`, `/downloads/asset/{asset}`,
-`/favicon.ico`, `/health`, `/ready`, `/metrics`, `/.well-known/{setjoin,
-autoconfig/mail/config-v1.1.xml,caldav,carddav}`, `/api/cert-hint`,
-`/api/discover`, `POST /telemetry`. F20: `POST /assist/complete`, `/assist/stream`.
-F12: `POST /chat/messages/{id}/translate`. Go mounts `/telemetry` and `/assist/*`
-under `/api` (not pinned prefixes); `inventory.rs` therefore dispatches them as
-`/api/...` and a bare mutation is Go's 308 alias.
+- Serve the public and full OpenAPI documents at `/api/openapi.{yaml,json}`
+  and `/api/openapi.full.{yaml,json}`. Other assets include `/api/docs`,
+  `/api/redoc.standalone.js`, `/api/logo.svg`, two `/api/fonts/` files,
+  `/favicon.ico` and `/downloads/asset/{asset}`. `/downloads` and
+  `/downloads/{platform}` accept GET and return 405 for HEAD.
+- The listener serves `/health`, `/ready`, `/metrics`, `/api/cert-hint`,
+  `/api/discover` and `/.well-known/` entries for Setjoin, autoconfig,
+  CalDAV and CardDAV.
+- POST routes are `/api/telemetry`, `/api/assist/complete`,
+  `/api/assist/stream` and `/api/chat/messages/{id}/translate`.
 
-The structural F22 entries `* /` (SPA fallback) and `* /api/` (API mount)
-transfer with #416 in the gateway catch-all adapter; see the [gateway
-contract](../../../bins/setjoind/DOX.md#catch-all-mux-and-spa-416).
+The [gateway catch-all](../../../bins/setjoind/DOX.md#catch-all-mux-and-spa-416)
+owns the SPA fallback and API mount.
 
-## Answered in Rust, forwarded to Go
+## Admission and output
 
-Native answers: every static document, downloads, device-proof telemetry,
-discovery, ready, health (including errors and configured live probes), cert hint (always `none`: the front door
-never receives a client certificate, and Go behind a TLS-terminating proxy
-never did), the three assist problems/success, translate. Requests no longer forward
-directly from `surface.rs`; only unmigrated admission refusal classes forward through
-centralized `deny::answer`:
+The gateway resolves the configuration file and environment before serving
+requests. The startup snapshot supplies the website, downloads, favicon
+and autoconfig settings. DAV redirects follow their request-time flags.
+With a redirect disabled, the root handler serves the configured SPA or 404.
 
-- Shared security-policy shapes still owned by #349–#352. Configured legacy JWTs,
-  ordinary authentication denials and full-spec permission denials are native
-  through shared admission (#188). Full-spec reads resolve active governed grants
-  for signed admins; non-admin signed grants preserve Go's semantics, including
-  domain-scoped `system.config`. Console denials write the exact durable audit.
-- Full OpenAPI spec (`Kind::FullYaml | Kind::FullJson`) admits via `deny::admit_console`
-  (`Scope::Member`, omitting redundant role pre-reads so console `system.config` denials own their
-  403/audit path) and delegates refusals (such as `AlternativeCredential`) to `deny::answer`.
-- `/health` with SFU/egress/ASR sidecars configured (`LIVEKIT_*`, `ASR_URL`) when the gate has
-  no probe runner (the gateway always supplies one: #457); `Outcome::Defer` fails closed with 503.
-  An `error` row is served natively (503) and raises `system.health_alert` through
-  `HealthGate::with_alerts` on the ok-to-error transition.
-- Configuration is resolved by the gateway's YAML/environment loader (#414).
-  Well-known, autoconfig, downloads and favicon use that startup snapshot and
-  do not forward because `SETJOIN_CONFIG` is present.
-The #416 catch-all handles ServeMux clean-path redirects before adapter dispatch.
+Use console admission with `system.config` for the full OpenAPI documents.
+Recheck active governed grants for signed admins and retain applicable
+signed grants for other members. Denials write the console audit. Update
+both JSON and YAML when the contract changes. Check headers, byte lengths
+and SHA-256 digests of the documents served over HTTP.
 
-Gateway process environment mirrors the names Go's koanf environment layer
-applies: `NETWORK_MODE`, `WEBSITE_DIR`, `CRYPTO_ALGORITHM_PROFILE`, `IMAP_TLS_ADDR`
-(default `:993`; a present empty value disables it) and Go's direct
-`METRICS_TOKEN`, `METRICS_ALLOW_UNAUTHENTICATED`. `auth.login_field` and the
-domain hint have no default key, so Go's environment layer ignores their
-variables. Go also never decodes the file values into Config, so both stay
-empty; Rust reports `email` and no hint (recorded by #414).
+`/metrics` checks `METRICS_TOKEN` or `METRICS_ALLOW_UNAUTHENTICATED`.
+Traffic and runtime counters describe the current process. The identity
+and work-queue gauges come from SQL. `/api/cert-hint` returns `none`.
 
-## Parity facts worth knowing
+## Assist and translation
 
-- `HEAD /downloads` and `HEAD /downloads/{platform}` return Go's 405 (the
-  handlers refuse every method but GET inside the handler).
-- `/metrics` answers with the Go metric names and help text; process counters
-  come from the front door (`served_stats.rs`), identity gauges from the same
-  SQL as Go's collector. Go's TCP/TLS/per-method families depend on Go mail
-  protocols and are omitted; the SMTP queue gauge is a constant 0 in Go too.
-  `/metrics` therefore reports the front door's traffic, not Go's. Accepted
-  divergence: values are per process.
-- The public and full OpenAPI assets each ship JSON and YAML. Update both
-  representations when a contract changes. Gateway static-response replay pins
-  each document's length and SHA-256 alongside the original response headers.
-- Assist JSON decoding reuses the Chat decoder (Go field folding, null and
-  duplicate-key rules, one invalid byte per U+FFFD). Provider calls use
-  `reqwest` (rustls, system roots, 30 s, 1 MiB response cap) like Go's client.
-- Translate keeps Go's order: id, body, locale (422), assist toggle (503),
-  thread read through `chat_thread_list` (membership), config, the
-  `translate.egress` audit before any egress (only while `feature.chat_compliance`
-  is ON, via `members::translate_egress`), provider.
+Completion accepts one JSON object up to 1 MiB. Provide a nonempty
+`messages` array of objects with `role` (`system`, `user` or `assistant`)
+and nonempty `content`. `locale` and `context` are optional. Message content
+and context together may use at most 512 KiB. Reject unknown or repeated
+keys, invalid UTF-8 and trailing values before looking up a provider.
+Streaming returns 501. V311 retired `feature.assist`.
 
-## Writes, ownership, divergences
+Translation checks the message ID and body, requires `targetLocale` (422
+when empty) and verifies thread access for the authenticated user before
+loading provider settings. When `feature.chat_compliance` is on,
+`members::translate_egress` writes `translate.egress` through the
+`chat_access_audit` reducer before sending text. Access and attribution
+come from the verified actor and the selected message.
 
-The `translate.egress` audit is one call of the
-existing `chat_access_audit` reducer through `members::translate_egress` (a
-receipted F12 command whose actor and mailbox come from the verified token; the
-oracle shows Go's identical audit row and pre-egress ordering). Telemetry insert and device-proof effects are native (#417, below). Request bodies and
-paths never supply an actor; the only caller-chosen identifier is the translate
-message id, read through `chat_thread_list(actor, id)` for membership.
+Both paths open EK01 values with `setjoin-config-secret` using
+`identity.deployment_id` and the startup keyring, including retiring
+versions. Plaintext is readable. A missing key or damaged envelope
+returns 503 before provider contact. Provider responses are limited to 1 MiB.
 
-Accepted divergences: (1) `/metrics` values are per process (front-door traffic,
-Rust RSS for memory, task count for goroutines) and Go's mail-protocol families
-are absent; the recordings blur only those process counters. (2) caldav/carddav
-redirects follow the toggle at request time, Go at its startup. No other
-divergence is recorded; HEAD answers, 405s, redirects and Go's `ServeMux` path
-cleaning are covered by recordings. `static_native` checks the compiled routes
-and verifies that static requests never reach a remote identity service.
-
-## Oracle
-
-`bins/setjoind/tests/static_recorded.rs` replays frozen-Go recordings
-([ledger](../../../tests/conformance/static1/README.md)) plus route/status mutants and
-the two family mutants (`autoconfig_oracle_rejects_missing_domain_filter`,
-`assist_oracle_rejects_missing_authentication`). Cases the adapters hand to Go
-replay against a fake upstream serving the recorded Go answer and must forward
-exactly once; native cases must never reach Go.
 
 ## Webmail representations and catch-all (#416)
 
@@ -111,84 +68,48 @@ static cache policy. `WEBSITE_DIR` must contain a build-matched
 `static-representations.v1.json` and `_app/version.json`. Every identity and
 sidecar is hash/size verified before serving; undeclared files/sidecars,
 symlinks, parent paths, duplicate identities, wrong build IDs and misbound or
-non-saving sidecars refuse startup, as frozen Go does. This directory contains
+non-saving sidecars refuse startup. This directory contains
 operator release assets, never tenant uploads.
 
 The gateway's `catchall.rs` and `catchall/static_file.rs` preserve the root/API
-mux boundary, SPA fallback, asset misses, Go's 307 clean/slash redirects and
+mux boundary, SPA fallback, asset misses, 307 clean/slash redirects and
 bare mutation 308 aliases. The file responder streams at most 64 KiB per
-read, selects identity/gzip/Brotli by Go's quality rules, forces identity for
+read, selects identity/gzip/Brotli by encoding quality, forces identity for
 Range, and preserves representation-specific SHA-256 ETags, Last-Modified,
 HEAD, conditional requests, single and multipart ranges. Cache policy uses
 the original decoded request path before the resolved representation, including
-Go's long-lived SPA-shell cache quirk under `/chat/unfurl/image/`.
+the long-lived SPA-shell cache quirk under `/chat/unfurl/image/`.
 
-The public first-boot predicate is Go's global `COUNT(*) FROM users`: only
+The public first-boot predicate is the global `COUNT(*) FROM users`: only
 GET/HEAD `/` uses the aggregate to redirect to `/setup`; no identity row is
 returned, and read failure serves the page normally. All other authenticated
 reads take the verified user through the shared admission context. No catch-all
 request writes application data, audit rows, state or notifications.
 
-`SETJOIN_CONFIG` is resolved before the async runtime starts (#414); root
-fallback requests use the same validated startup website directory. Identity checks the shared foundation cannot
-prove remain with Go until #112–#114; entitlement denials retain Go's existing
-audit behavior. Neither case is silently answered with an invented denial.
-
-The six structural entries are ON, with inventory and global rollback.
-`catchall_recorded` replays archived HTTP responses and checks native metrics.
-`catchall_startup` verifies executable wiring, listener settings, valid-build
-serving and invalid-build refusal. Recording,
-normalization and catalog regeneration: [catch-all oracle](../../../tests/conformance/catchall/README.md).
-
-Full-spec parity (#188): `authz-defer/full-spec.json` records raw denied problems,
-complete business audit fields, and SHA-256 of successful YAML/JSON bytes under
-missing, stale signed, signed member, scoped member and active governed grants.
-Native replay has no Go upstream and requires zero proxy attempts.
-
-## Sealed Assist configuration (#417)
-
-Assist and translate open value-detected EK01 envelopes through the foundation
-`setjoin-config-secret` codec, using `identity.deployment_id` and the resolved
-startup keyring environment (including retiring versions). Plaintext remains
-readable. Unavailable keys, corrupt ciphertext and non-string plaintext produce
-Go's native 503 and never reach the provider or Go. JSON null preserves Go's
-empty-string result. Only code-owned config keys are read; no request supplies
-key material, deployment identity or an envelope to decrypt. The HTTP/provider
-recordings are `static_recorded::{assist_sealed_key,translate_sealed_key}`.
-
-DAV redirects with their feature OFF use the same root mux as an absent Go
-registration (404 or the validated website SPA), never a Go fallback. Main
-shares its startup catch-all snapshot with `SurfaceRoute::fallback`. The
-existing request-time toggle divergence remains unchanged. Native replays
-`caldav_disabled` and `carddav_disabled` use the original Go recordings with
-no upstream configured.
+The gateway uses the validated startup directory for root requests and
+`SurfaceRoute::fallback`. Its startup tests check listener settings and
+refuse an invalid build.
 
 ## Device telemetry (#417)
 
-Telemetry preserves the OFF state’s empty 204, the 64 KiB body limit, proof
-before admission and ten reports per device per hour. Read one complete
-JSON object and match exact keys. Return the shared Problem Details shape.
-The
-proof signs the inner `/telemetry` URI after `/api` stripping, including query.
-The shared verifier consumes each deployment-wide nonce once before attribution.
-The legacy secret reseal is best effort and precedes HMAC comparison, as in Go.
+With the feature off, return an empty 204. Otherwise read one complete
+object up to 64 KiB with exact keys. Verify the device proof over the
+inner `/telemetry` URI including the query. The shared verifier consumes a
+deployment-wide nonce once. A legacy secret reseal is best effort and
+precedes the HMAC comparison. After verification, admit at most ten
+reports per device per hour in this process.
 
-`telemetry::insert` accepts only sealed `VerifiedDevice` authority. It performs
-one INSERT on `DB_WORKER_DSN` (fallback `DB_DSN`), because telemetry's FORCE-RLS
-posture denies ordinary app reads/writes. No request supplies a user/mailbox GUC
-or insert identity. Go's credential migration, nonce reducer and report insert
-are separate commits; combining them would change failed-insert/replay behavior.
-Reports add no audit, state bump or notify in Go. No worker is introduced.
-
-The `static_recorded` device-proof branch compares normalized complete report,
-nonce and credential rows. Replay leaves Go unset. Recording restores the entire
-`system_config` snapshot, including deployment ID and boot-migrated connector
-secrets; restoring the ID alone leaves envelopes bound to the wrong AAD.
+The [adapter](../../http-adapters/src/telemetry.rs) inserts one report
+using the sealed `VerifiedDevice` identity and a worker pool from
+`DB_WORKER_DSN`. Missing worker access fails the insert. Credential
+migration, nonce consumption and the report write commit separately.
+A failed insert does not restore a consumed nonce. Reports add no audit,
+state bump or notification.
 
 ## Discovery and live health (#417)
 
 `gateway::discovery` uses the system DNS resolver (Hickory) for SRV then MX,
-with Go's priority/weight ordering, a public-IP-only HTTPS dialer, verified TLS,
+with priority/weight ordering, a public-IP-only HTTPS dialer, verified TLS,
 no redirects, five-second requests and a 64 KiB decoded document cap. Literal
 IP targets, including URL-normalized numeric aliases, pass the same SSRF policy.
 Successful results alone enter the five-minute, 1024-entry process cache;
@@ -196,17 +117,26 @@ expired entries are pruned and the earliest expiry is evicted at capacity.
 No application rows, audit events or notifications are written by discovery.
 The optional transport mapping is a test seam; main uses the system resolver.
 
-`static2_discovery` records real frozen-Go DNS queries and certificate-verified
-HTTPS exchanges. Private targets must make zero TCP connections. The ledger
-includes SRV, MX, failure bodies and cache reuse. Recording instructions and
-normalizations: [static leftovers](../../../tests/conformance/static2/README.md).
-`static2_health` exercises the actual LiveKit/Egress/ASR probe adapters through
-public HTTP; each service's failure must produce Go's aggregate 503.
+The health gate reads history, updates its in-memory previous status and
+dispatches webhooks separately. An OK-to-error transition raises
+`system.health_alert` once. Failures of live SFU, egress or ASR probes
+contribute to the aggregate 503 without generating a history alert.
 
-Frozen health is not a reducer transaction: its SELECT, in-memory previous-status
-update and webhook dispatcher are separate. Preserve that boundary (ARCH-029).
-`health_alerts_recorded::health_alerts_on_ok_to_error_transitions` seeds history,
-sends a native `/health` request without Go, and compares the existing Go oracle's
-signed webhook payloads and durable delivery rows, including no repeat alert for
-persistent errors. Live probes affect the verdict but never generate history
-alerts. No background worker or ownership transfer is added by this ticket.
+## Verification
+
+Run the affected `setjoind` test groups against a disposable database.
+
+- [suite_static_misc](../../../bins/setjoind/tests/suite_static_misc.rs)
+  covers configured assets and headers, range and cache behavior, API
+  aliases, telemetry and credential rows, and real probe adapters.
+  `static_assets` includes `assist_sealed_key`, `translate_sealed_key`
+  and `assist_rejects_invalid_envelopes_before_provider_lookup`.
+- [suite_misc](../../../bins/setjoind/tests/suite_misc.rs) includes
+  `static_native`, `catchall_startup` and `authz_defer_recorded` for route
+  coverage, startup, grant checks and denial effects.
+- `suite_serial_platform` runs [static2_discovery](../../../bins/setjoind/tests/static2_discovery.rs)
+  with DNS and certificate-verified HTTPS peers. Check SRV, MX, cache
+  reuse and refusal of private targets before dialing.
+- `suite_serial_drain` runs [health_alerts_recorded](../../../bins/setjoind/tests/health_alerts_recorded.rs)
+  against the live listener. Check signed webhook payloads and durable
+  delivery rows on a transition, a repeat and a failed live probe.

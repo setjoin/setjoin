@@ -125,7 +125,7 @@ untrusted text into a shell command.
 
 ## Error handling
 
-Parse RFC 7807 fields and the BZ code; never match human prose.
+Use [RFC 9457 fields](../standards/API_ERROR_SHAPE.md) and the BZ code for decisions. Human-readable details can change.
 
 | Code | Automation action |
 |---|---|

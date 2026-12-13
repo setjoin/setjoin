@@ -24,13 +24,12 @@ All 31 F02 inventory entries belong to exactly one of four slices.
 
 ## Authority
 
-Permissions and domain scope are resolved live per request from governed
-`admin_role_assignments` (Go's `permissions.ResolveAuthority`) for signed admin
-tokens; non-admin tokens keep their signed claims, as Go's chain does. Reads
-need any of `users.read|identity.write|access.policy_read|access.policy_write`,
-writes need `identity.write`; a denial writes Go's `console.denied` audit row
-and answers Go's bare problem document. Unmirrored security gates, a failed
-authority read or a missing token forward the untouched request to Go.
+Resolve permissions and domain scope from current `admin_role_assignments`
+for signed administrators. Other tokens keep their signed claims. Reads
+require `users.read`, `identity.write`, `access.policy_read` or
+`access.policy_write`. Writes require `identity.write`. A permission denial
+writes `console.denied` and returns a [problem](../../http-wire/DOX.md).
+The host handles missing credentials and authority failures locally.
 Domain scope 0 is global. Sync log is global-only (scoped admins get `[]`).
 
 ## Writes
@@ -70,12 +69,12 @@ LDAP and AD sections below for the network and scheduled worker tests.
 
 ## SCIM (#375)
 
-Adapter `crates/admin-adapters/src/scim.rs`, logic in `src/scim/` (`wire` JSON in Go's field
-order/`omitempty`/HTML escaping and Go decode rules, `filter`, `patch`, `status` the
-BZ-to-HTTP table from `reducererr`, `mod` statements). The gateway edge runs Go's order
-first: per-IP `SCIM_RATE_LIMIT`, CSRF, guest belt (`admits_member` admits only a bearer
-that is not a verifiable session JWT). Startup YAML/environment configuration
-pins registration (#414); a disabled SCIM route uses Go's root-mux fallback (404 or the configured SPA).
+The [SCIM adapter](../../admin-adapters/src/scim.rs) calls `src/scim/` for
+wire objects, filters, patches and BZ-to-HTTP status mapping. Validate the
+complete UTF-8 JSON document and preserve SCIM's own error format.
+Registration depends on startup configuration. Enabled routes use the
+`SCIM_RATE_LIMIT` bucket and reject verified member credentials at the
+guest gate. Disabled paths fall back to the root mux.
 
 Authentication uses indexed lookup: `Bearer ` prefix (case-sensitive), SHA-256 hex lookup via
 `scim_token_lookup` (`token_lookup_hash`) then bcrypt verify (`#758` retired the unindexed
@@ -95,8 +94,7 @@ An empty membership list requires a successful read of zero members.
 
 Welcome mail (POST /Users) and session revocation (`POST $SCIM_AUTHSERVER_URL/auth/scim/disable`
 with `INTERNAL_API_KEY`, default URL `http://localhost:8443`) are spawned after the
-response, as Go's goroutines; both are best effort. Rust calls the `deliver` reducer with
-Go's arguments and the same idempotency sentinel.
+response. Both are best effort. Welcome mail uses the `deliver` reducer.
 
 The SCIM implementation includes the corrections in #172.
 Empty list pages always marshal `"Resources":[]`; invalid or foreign `syncToken`

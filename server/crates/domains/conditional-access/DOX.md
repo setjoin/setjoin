@@ -10,8 +10,8 @@ strings and bodies name targets and never grant authority.
 
 | Slice | Routes | State |
 | --- | --- | --- |
-| `policies` (#313, `src/policies.rs`) | 8: `GET|POST /admin/conditional-access/policies`, `PUT|DELETE .../policies/{id}`, `POST .../policies/{id}/restore|promote`, `POST .../policies/restore-from-audit|reorder` | ON |
-| `remaining` (#314; `locations`, `strengths`, `console`, `exchange`, `risk`, `cmd`) | 27: resolve-principals, break-glass, signin-log, sessions (revoke, log), named-locations (5), auth-strengths (4), templates (2), why-lookup, `policies/{id}/impact`, simulate, coverage, doctor, export/import/diff, `/admin/user-risk` (2); plus the user-risk cron | 27 ON |
+| `policies` (#313, `src/policies.rs`) | List and create at `/admin/conditional-access/policies`. Update, delete, restore and promote by ID. Restore from audit and reorder at the collection. | ON |
+| `remaining` (#314) | Principal resolution, break-glass, sign-in and session logs, revocation, locations, strengths, templates, why-lookup, impact, simulation, coverage, doctor, export, import, comparison and user risk | ON |
 
 Every route mounts at `/api`. Reads need `access.policy_read` and writes
 need `access.policy_write`. Record denied requests in `console.denied` and
@@ -58,21 +58,31 @@ grant combination, AAL and remediation.
 ## Console, reports and risk (#314, #760)
 
 `crates/admin-adapters/src/conditional_access_more.rs` serves the console.
-Named locations, strengths, break-glass accounts, revocations, templates
-and imports use receipted reducer commands.
+Location, strength and break-glass operations require organization-wide
+policy grants. The same scope applies to simulation, why-lookup, coverage,
+templates, doctor and principal resolution. Locations, strengths,
+break-glass accounts, revocations, templates and imports use receipted
+reducer commands.
 
 - `GET .../named-locations` returns `ip_ranges`, `countries` and `is_trusted`.
   With `include_deleted=1`, active and deleted rows can share names. Sort
-  by name then ID. POST and PUT take `cidrs`, `countries`, `is_trusted`,
-  `name` and `description`. Preserve countries and description when editing
-  only the ranges. The export uses `cidrs` and `trusted`.
+  by name then ID. POST and PUT require `name`. Send `cidrs`, `countries`,
+  `is_trusted` and `description`. PUT replaces the arrays, so send the
+  existing countries and description when changing only the ranges.
+  DELETE marks a location deleted. Use
+  `POST .../named-locations/{id}/restore` to restore it. The export uses
+  `cidrs` and `trusted`.
 - `GET .../auth-strengths-list` returns method combinations in `requirement`.
-  POST and PUT to `.../auth-strengths` and `.../auth-strengths/{id}` accept
-  `combinations` as an array of method lists. Creation requires `slug` and
-  `name`. On PUT, an omitted or null `combinations` preserves the current
-  requirement and `[]` clears it. A custom strength DELETE currently records
-  the audit and returns 204 while retaining the row. Check the list again
-  before reporting removal.
+  POST to `.../auth-strengths`. PUT and DELETE use `.../auth-strengths/{id}`.
+  Write `combinations` as an array of method lists. Creation requires `slug`
+  and `name` and defaults `min_acr` to `aal1`. On PUT, empty `slug`, `name`
+  or `min_acr` values preserve the stored fields. Omitted or null
+  `combinations` preserves the requirement and `[]` clears it. Export uses
+  `combinations`.
+  A built-in strength rejects PUT and DELETE with 400 (BZ094). For a custom
+  strength, [the reducer](../../../../sql/reducers/ca_auth_strength_set.sql)
+  records `ca_auth_strength_delete_noop` and notifies listeners. DELETE
+  returns 204 and retains the row. Refresh the list before reporting removal.
 
 Import and comparison require a list of policy objects. Empty lists are
 valid. Do not include database diagnostics in rejection responses.
@@ -100,9 +110,11 @@ uncached simulator. It preserves first enforcing match, report-only continuation
 exclusion precedence, condition order and `first_failed` diagnostics. Named locations use
 parsed IP networks; time windows use IANA zones (unknown zones fall back to UTC). Grant
 combination preserves `all`/`one`, unknown-grant denial, AAL/strength checks, device-bound
-approval and typed terms/risk remediation. Run `cargo test -p setjoin-conditional-access --test evaluation`.
-`bins/setjoind/tests/policy_store.rs` (`setjoind`) checks
-real request-credential reads, invalidation and cold failure modes.
+approval and typed terms/risk remediation. Run
+`cargo test -p setjoin-conditional-access --test suite_misc -- evaluation`
+for the evaluator and the [independent cases](../../../tests/conformance/authzgates/evaluation-cases.json).
+In `setjoind` target `suite_misc`, [policy_store](../../../bins/setjoind/tests/policy_store.rs)
+checks request-credential reads, invalidation and cold failures.
 
 `policy::eval::Engine` owns raw policy/location/strength metadata (30 s), independent
 membership snapshots (60 s), startup `ca_fail_mode` and last successful break-glass IDs.
