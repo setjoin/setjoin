@@ -329,15 +329,15 @@ async fn setup_fault(
         .await?;
     match fault {
         "notify-error" => {
-            owner.batch_execute(&format!("CREATE FUNCTION {schema}.pg_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $f$
+            owner.batch_execute(&format!("CREATE FUNCTION {schema}.app_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $f$
                     BEGIN
                         IF p_channel='device_policy' THEN
                             PERFORM nextval('{schema}.hits');
                             RAISE EXCEPTION 'fixture notification rejected';
                         END IF;
-                        PERFORM pg_catalog.pg_notify(p_channel,p_payload);
+                        PERFORM public.app_notify(p_channel,p_payload);
                     END $f$")).await?;
-            bind_fault(owner, schema, "rust_mam_notify", "pg_catalog.pg_notify").await?;
+            bind_fault(owner, schema, "rust_mam_notify", "public.app_notify").await?;
             bind_fault(owner, schema, reducer(action)?, "public.rust_mam_notify").await?;
         }
         "policy-error" | "event-error" => {
@@ -654,17 +654,17 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     r#"{{"device_id":{device},"version":{version},"action":"{event}"}}"#
                 ));
             }
-            let events = policy_events.drain_raw(&owner).await?;
+            let events = policy_events.drain(&owner).await?;
             check::same(
                 "device policy notifications",
                 &json!(alerts),
                 &json!(events),
             )?;
-            // A queued copy would publish a duplicate after the direct NOTIFY.
+            // Direct NOTIFY bypasses app_notify / notify_intents and must remain absent.
             check::same(
-                "additional device policy notifications",
+                "direct device policy notifications",
                 &json!([]),
-                &json!(policy_events.drain(&owner).await?),
+                &json!(policy_events.drain_raw(&owner).await?),
             )?;
             check::same(
                 "access notifications",

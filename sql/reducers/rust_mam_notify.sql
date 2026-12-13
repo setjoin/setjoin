@@ -10,7 +10,7 @@ BEGIN
         RAISE EXCEPTION 'MAM write required' USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
     END IF;
     BEGIN
-        PERFORM pg_catalog.pg_notify('device_policy',
+        PERFORM public.app_notify('device_policy',
             format('{"device_id":%s,"version":%s,"action":%s}', p_device_id, p_version, to_json(p_action)));
     EXCEPTION WHEN OTHERS THEN
         RAISE EXCEPTION 'MAM policy notification failed'

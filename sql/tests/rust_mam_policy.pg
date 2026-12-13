@@ -104,7 +104,7 @@ $$;
 DO $$
 BEGIN
     EXECUTE replace(pg_get_functiondef('public.rust_mam_notify(bigint,bigint,text)'::regprocedure),
-                    'pg_catalog.pg_notify(', 'pg_temp.reject_mam_notify(');
+                    'public.app_notify(', 'pg_temp.reject_mam_notify(');
 END;
 $$;
 SELECT throws_ok($$SELECT rust_mam_global_policy_set('{"global_fault":"x"}')$$,
