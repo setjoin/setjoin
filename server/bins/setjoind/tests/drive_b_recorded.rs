@@ -940,6 +940,11 @@ async fn put_version_waits_for_branch_checkout() -> Result<(), BoxError> {
     run("put_version", "branch_checkout").await
 }
 
+#[tokio::test]
+async fn put_version_retries_soft_checkout_on_original_ref() -> Result<(), BoxError> {
+    run("put_version", "branch_retry").await
+}
+
 /// Start the save after the other editor has escalated their checkout, but
 /// before that transaction commits. Release it only when the save is waiting.
 async fn during_checkout(
@@ -1833,14 +1838,14 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             .await?;
         }
         let mut checkout_branch = None;
-        if route == "put_version" && matches!(case, "locked" | "branch_checkout") {
+        if route == "put_version" && matches!(case, "locked" | "branch_checkout" | "branch_retry") {
             let other = &foreign;
             c.execute(
                 "INSERT INTO drive_space_members(space_id,user_id,role,granted_by) VALUES($1,$2,'editor',$3)",
                 &[&s.space, &other.user, &s.account.user],
             )
             .await?;
-            if case == "branch_checkout" {
+            if matches!(case, "branch_checkout" | "branch_retry") {
                 let branch: i64 = c
                     .query_one(
                         "SELECT drive_branch_create($1,$2,'Checked out',$3)",
@@ -2088,7 +2093,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             .get(0);
         let before = observation::snapshot(&c, &s, other).await?;
         assert_eq!(rows(&before, "other_mailboxes")?.len(), 1);
-        if matches!(case, "locked" | "branch_checkout") {
+        if matches!(case, "locked" | "branch_checkout" | "branch_retry") {
             let [lock] = rows(&before, "file_locks")? else {
                 return Err("expected a single lock before the save".into());
             };
@@ -2160,7 +2165,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         }
         let mut baseline = before;
         let mut cursor = None::<String>;
-        let attempts = if matches!(case, "repeat" | "audit_repeat") {
+        let attempts = if matches!(case, "repeat" | "audit_repeat" | "branch_retry") {
             2
         } else if matches!((route, case), ("history", "page") | ("content", "framing")) {
             3
@@ -2196,7 +2201,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             }
             let start = clock(&c).await?;
             let request = capture(addr, method, &target, &credential, &wire, &headers);
-            let response = if let Some(branch) = checkout_branch {
+            let escalation = checkout_branch.filter(|_| case == "branch_checkout");
+            let response = if let Some(branch) = escalation {
                 during_checkout(&db, foreign.user, s.node, branch, request).await?
             } else {
                 request.await?

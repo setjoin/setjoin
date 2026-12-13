@@ -15,7 +15,7 @@ impl VersionRequest<'_> {
         push(
             &mut e.wanted,
             "branches",
-            json!({"id":branch,"file_node_id":node,"space_id":space,"name":"Review","head_version_id":version,"forked_from_version_id":version,"status":"open","auto_created":false,"created_by":user,"resolved_by":null,"resolved_at":null,"created_at":at}),
+            json!({"id":branch,"file_node_id":node,"space_id":space,"name":"Review","head_version_id":version,"forked_from_version_id":version,"status":"open","auto_created":false,"conflict_source_branch_id":null,"conflict_base_omitted":null,"created_by":user,"resolved_by":null,"resolved_at":null,"created_at":at}),
         )?;
         e.audit(
             space,
@@ -192,6 +192,45 @@ impl VersionRequest<'_> {
         e.change(space, node, "update")?;
         Ok(json!({"verb":verb,"headVersionId":head,"newNodeId":new_node}))
     }
+    fn automatic_branch(
+        &self,
+        e: &mut Effects<'_>,
+        version: i64,
+        at: &Value,
+    ) -> Result<i64, BoxError> {
+        let node = self.seed.node;
+        let space = self.seed.space;
+        let owner = self.owner();
+        let original = one(&e.wanted, "branches", |b| b["name"] == "Checked out")?["id"]
+            .as_i64()
+            .ok_or("missing source ref")?;
+        let branch = new_id(&e.wanted, e.actual, "branches")?;
+        let name = format!("web {}", &utc(at)?[..10]);
+        push(
+            &mut e.wanted,
+            "branches",
+            json!({
+                "id":branch, "file_node_id":node, "space_id":space,
+                "name":name, "head_version_id":version, "forked_from_version_id":self.seed.version,
+                "status":"open", "auto_created":true, "created_by":owner,
+                "resolved_by":null, "resolved_at":null, "created_at":at,
+                "conflict_source_branch_id":original, "conflict_base_omitted":false,
+            }),
+        )?;
+        e.audit_with_notes(
+            space,
+            owner,
+            "branch.create",
+            ("branch", branch),
+            (
+                Value::Null,
+                json!({"name":name,"fileNodeId":node,"auto":true}),
+            ),
+            json!("auto"),
+        )?;
+        Ok(branch)
+    }
+
     fn append_version(&self, e: &mut Effects<'_>, node: i64, at: &Value) -> Result<i64, BoxError> {
         let space = self.seed.space;
         let owner = self.owner();
@@ -201,6 +240,11 @@ impl VersionRequest<'_> {
         let merge = self.route == "resolve_branch";
         let put = self.route == "put_version";
         let content = if put { "b" } else { "a" }.repeat(64);
+        let branch = if self.case == "branch_retry" {
+            Some(self.automatic_branch(e, version, at)?)
+        } else {
+            None
+        };
         let device = merge.then_some("resolve");
         let note = merge.then_some(if self.case == "adopt" {
             "merge: Fixture branch"
@@ -212,7 +256,7 @@ impl VersionRequest<'_> {
         push(
             &mut e.wanted,
             "versions",
-            json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":base,"conflict_of":null,"content_sha256":content,"size_bytes":10,"chunk_size":4194304,"content_type":mime,"author_user_id":owner,"device_label":device,"note":note,"preview_sha256":null,"preview_status":"none","created_at":at,"merged_from_version_id":source,"branch_id":null}),
+            json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":base,"conflict_of":branch.map(|_|self.seed.version),"content_sha256":content,"size_bytes":10,"chunk_size":4194304,"content_type":mime,"author_user_id":owner,"device_label":device,"note":note,"preview_sha256":null,"preview_status":"none","created_at":at,"merged_from_version_id":source,"branch_id":branch}),
         )?;
         let mut link = one(&e.wanted, "version_chunks", |r| {
             r["version_id"] == self.seed.version
@@ -223,7 +267,9 @@ impl VersionRequest<'_> {
         push(&mut e.wanted, "version_chunks", link)?;
         let chunk = &mut e.wanted["chunks"][0];
         chunk["ref_count"] = json!(chunk["ref_count"].as_i64().unwrap() + 1);
-        e.wanted["files"][file]["head_version_id"] = json!(version);
+        if branch.is_none() {
+            e.wanted["files"][file]["head_version_id"] = json!(version);
+        }
         let current = e.wanted["spaces"][0]["used_bytes"]
             .as_i64()
             .ok_or("missing quota")?;
@@ -239,7 +285,7 @@ impl VersionRequest<'_> {
                 "version.create",
                 ("version", version),
                 Value::Null,
-                json!({"fileNodeId":node,"sha256":content,"size":10,"conflict":false,"branchId":null}),
+                json!({"fileNodeId":node,"sha256":content,"size":10,"conflict":branch.is_some(),"branchId":branch}),
             )?;
             e.change(space, node, "update")?;
         }
@@ -295,6 +341,13 @@ impl VersionRequest<'_> {
             }
             version
         };
+        if self.case == "branch_retry" {
+            let branch = one(&e.wanted, "branches", |b| b["auto_created"] == true)?;
+            return Ok(json!({
+                "versionId":version, "conflict":true, "branchId":branch["id"],
+                "headVersionId":self.seed.version, "wormPending":false,
+            }));
+        }
         Ok(
             json!({"versionId":version,"conflict":false,"branchId":null,"headVersionId":version,"wormPending":pending}),
         )
