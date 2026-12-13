@@ -58,7 +58,11 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
         for (label, schema, expected_needle) in [
             ("behind", behind_schema.as_str(), "behind"),
             ("ahead", ahead_schema.as_str(), "ahead"),
-            ("missing interior migration", damaged_schema.as_str(), "incomplete or invalid schema ledger"),
+            (
+                "missing interior migration",
+                damaged_schema.as_str(),
+                "incomplete or invalid schema ledger",
+            ),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let cfg_path = common::temp_config_file(tmp.path());
