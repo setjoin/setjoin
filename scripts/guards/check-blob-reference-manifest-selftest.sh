@@ -13,7 +13,7 @@ echo "==> check-blob-reference-manifest selftest"
 # 1. Run Python unit & mutant suite (covers pristine HEAD + all 5 invariants + comment stripping).
 python3 "$SCRIPT_DIR/test-blob-reference-manifest.py"
 
-# 2. Shell-level grep -qF verification on synthetic fixtures for every invariant + planted symbol.
+# 2. Shell-level literal checks on synthetic fixtures for every invariant + planted symbol.
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -89,12 +89,13 @@ assert_mutant() {
     echo "FAIL [$label]: mutant unexpectedly passed" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$out" | grep -qF "$expected_code"; then
+  # Match in Bash. An early grep -q exit can give the writer SIGPIPE under pipefail.
+  if [[ "$out" != *"$expected_code"* ]]; then
     echo "FAIL [$label]: expected code '$expected_code' missing in output:" >&2
     printf '%s\n' "$out" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$out" | grep -qF "$expected_symbol"; then
+  if [[ "$out" != *"$expected_symbol"* ]]; then
     echo "FAIL [$label]: expected symbol '$expected_symbol' missing in output:" >&2
     printf '%s\n' "$out" >&2
     exit 1
