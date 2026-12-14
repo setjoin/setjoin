@@ -13,7 +13,7 @@ Owns Electron desktop shell and shared client Rust crates; webmail remains the s
   - [Key files](DOX.md#key-files)
 - [Features / Capabilities](DOX.md#features--capabilities)
   - [Desktop — Electron (Chromium), the sole desktop shell (`clients/desktop/electron/`)](DOX.md#desktop--electron-chromium-the-sole-desktop-shell-clientsdesktopelectron)
-    - [Electron security hardening (decided 2026-06-23 — [ARCH-013](../docs/adr/ARCH-013-chromium-desktop-runtime-electron.md) decision 4)](DOX.md#electron-security-hardening-decided-2026-06-23--arch-013docsadrarch-013-chromium-desktop-runtime-electronmd-decision-4)
+    - [Electron security hardening (decided 2026-06-23 — ARCH-013 decision 4)](DOX.md#electron-security-hardening-decided-2026-06-23--arch-013-decision-4)
   - [Shared Rust Crates](DOX.md#shared-rust-crates)
     - [`capability-session` (`clients/rust/capability-session/`)](DOX.md#capability-session-clientsrustcapability-session)
     - [`guard-core` (`clients/rust/guard-core/`)](DOX.md#guard-core-clientsrustguard-core)
