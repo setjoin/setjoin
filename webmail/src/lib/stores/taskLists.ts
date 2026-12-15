@@ -22,13 +22,20 @@ export const activeView = writable<TasksView>({ kind: 'personal' });
 export const assignedTasks = writable<AssignedTask[]>([]);
 export const listTasks = writable<Task[]>([]);
 export const listState = writable<string>('0');
+export const listLoadError = writable<{ listId: string; cause: unknown } | null>(null);
 
 export function reset(): void {
+	listsLoadSeq += 1;
+	viewLoadSeq += 1;
+	for (const [listId, seq] of listLoadSeq) {
+		listLoadSeq.set(listId, seq + 1);
+	}
 	taskLists.set([]);
 	activeView.set({ kind: 'personal' });
 	assignedTasks.set([]);
 	listTasks.set([]);
 	listState.set('0');
+	listLoadError.set(null);
 }
 
 let listsLoadSeq = 0;
@@ -36,6 +43,37 @@ export async function loadLists(): Promise<void> {
 	const seq = ++listsLoadSeq;
 	const lists = await taskListGet();
 	if (seq === listsLoadSeq) taskLists.set(lists);
+}
+
+const listLoadSeq = new Map<string, number>();
+
+function nextListLoadSeq(listId: string): number {
+	const seq = (listLoadSeq.get(listId) ?? 0) + 1;
+	listLoadSeq.set(listId, seq);
+	return seq;
+}
+
+async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boolean): Promise<boolean> {
+	const listSeq = nextListLoadSeq(listId);
+	try {
+		const result = await taskListTasks(listId);
+		const view = get(activeView);
+		if (
+			!isViewCurrent() ||
+			listLoadSeq.get(listId) !== listSeq ||
+			view.kind !== 'list' ||
+			view.listId !== listId
+		) {
+			return false;
+		}
+		listTasks.set(result.list);
+		listState.set(result.state);
+		if (get(listLoadError)?.listId === listId) listLoadError.set(null);
+		return true;
+	} catch (err) {
+		if (isViewCurrent() && listLoadSeq.get(listId) === listSeq) throw err;
+		return false;
+	}
 }
 
 let viewLoadSeq = 0;
@@ -46,17 +84,29 @@ export async function loadActiveView(): Promise<void> {
 		const rows = await taskAssignedGet();
 		if (seq === viewLoadSeq) assignedTasks.set(rows);
 	} else if (v.kind === 'list') {
-		const r = await taskListTasks(v.listId);
-		if (seq === viewLoadSeq) {
-			listTasks.set(r.list);
-			listState.set(r.state);
-		}
+		const listId = v.listId;
+		await fetchAndPublishListTasks(listId, () => {
+			const current = get(activeView);
+			return seq === viewLoadSeq && current.kind === 'list' && current.listId === listId;
+		});
 	}
+}
+
+function runBackgroundActiveViewLoad(): void {
+	const v = get(activeView);
+	const expectedListId = v.kind === 'list' ? v.listId : null;
+	void loadActiveView().catch((err) => {
+		if (!expectedListId) return;
+		const current = get(activeView);
+		if (current.kind === 'list' && current.listId === expectedListId) {
+			listLoadError.set({ listId: expectedListId, cause: err });
+		}
+	});
 }
 
 export function setActiveView(v: TasksView): void {
 	activeView.set(v);
-	void loadActiveView();
+	runBackgroundActiveViewLoad();
 }
 
 export async function createTaskList(name: string, color?: string | null): Promise<string | undefined> {
@@ -105,19 +155,9 @@ export async function deleteListTask(listId: string, id: string, refresh = true)
 	if (refresh) await loadActiveView();
 }
 
-const targetLoadSeq = new Map<string, number>();
-
 /** Refresh one captured list target without retargeting to the currently active view. */
-export async function refreshListTaskTarget(listId: string): Promise<void> {
-	const seq = (targetLoadSeq.get(listId) ?? 0) + 1;
-	targetLoadSeq.set(listId, seq);
-	const result = await taskListTasks(listId);
-	if (targetLoadSeq.get(listId) !== seq) return;
-	const view = get(activeView);
-	if (view.kind === 'list' && view.listId === listId) {
-		listTasks.set(result.list);
-		listState.set(result.state);
-	}
+export async function refreshListTaskTarget(listId: string): Promise<boolean> {
+	return fetchAndPublishListTasks(listId, () => true);
 }
 
 /** Optimistic status update with rollback on failure — the assigned-to-me
@@ -145,7 +185,7 @@ export async function setAssignedStatus(taskId: string, status: string): Promise
 export function onTaskListPush(listId: string | null): void {
 	const v = get(activeView);
 	if (v.kind === 'assigned' || (v.kind === 'list' && (listId === null || v.listId === listId))) {
-		void loadActiveView();
+		runBackgroundActiveViewLoad();
 	}
-	void loadLists();
+	void loadLists().catch(() => {});
 }

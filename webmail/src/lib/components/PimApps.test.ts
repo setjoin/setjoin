@@ -76,6 +76,7 @@ vi.mock('$lib/stores/tasks', () => ({
 	searchText: mockStore(''),
 	statusFilter: mockStore(null),
 	loadTasks: vi.fn(),
+	fetchTasks: vi.fn(async () => []),
 	createTask: vi.fn(),
 	updateTask: vi.fn(),
 	deleteTask: vi.fn(),

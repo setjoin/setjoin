@@ -23,11 +23,11 @@
 		sendMeetingUpdate, proposeNewTime, importEvents
 	} from '$lib/stores/calendar';
 	import { calendarEvents as eventsStore } from '$lib/stores/calendarEvents.svelte';
-	import { CalendarActionStore } from '$lib/stores/calendarActionStore.svelte';
+	import { CalendarActionStore, type CalendarActionHost } from '$lib/stores/calendarActionStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { calendarSubscriptions, formatSyncedAgo } from '$lib/stores/calendarSubscriptions.svelte';
-	import { tasks as taskStore, loadTasks, priorityColor } from '$lib/stores/tasks';
+	import { fetchTasks, priorityColor } from '$lib/stores/tasks';
 	import { parseError } from '$lib/errors';
 	import type { CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task } from '$lib/types/jmap';
 	import { effectiveCaps } from '$lib/stores/session';
@@ -66,9 +66,23 @@
 	let error = $state('');
 	// Mutation orchestration (create/update/delete, RSVP, drag-commit, occurrence
 	// scope — with the saving/deleting/responding flags and the drag rollbacks)
-	// lives in CalendarActionStore; this component keeps presentation, drag
-	// geometry, dialog copy, and form state. eventsStore is the reactive events bag.
-	const actionStore = new CalendarActionStore(eventsStore);
+	// lives in CalendarActionStore; this component owns visible-range refresh
+	// coordination (events + due tasks) via CalendarActionHost.
+	const actionHost: CalendarActionHost = {
+		reload: () => refreshEvents(),
+		patchEventTimes: (id, start, end, guard) => {
+			// A failed write may outlive the view. Only reconcile the exact cached
+			// preview. A reload, reset or a different occurrence invalidates it.
+			if (!alive && (
+				guard?.expectedVersion === undefined ||
+				guard.occurrenceToken === undefined ||
+				guard.expectedStart === undefined ||
+				guard.expectedEnd === undefined
+			)) return;
+			eventsStore.patchEventTimes(id, start, end, guard);
+		}
+	};
+	const actionStore = new CalendarActionStore(actionHost);
 	// Propose-new-time (iTIP COUNTER) dialog
 	let showProposeModal = $state(false);
 	let proposing = $state(false);
@@ -200,6 +214,10 @@
 		mode: 'move' | 'resize';
 		evStart: Date;
 		evEnd: Date;
+		currentStart: string;
+		currentEnd: string;
+		baseVersion: number;
+		occurrenceToken?: symbol;
 		grabMinute: number;         // pointer's minute-from-midnight at grab
 		colEl: HTMLElement;         // the .day-column the drag started in (vertical geometry source)
 		captureEl: HTMLElement;     // the .timed-event holding pointer capture (for release)
@@ -235,18 +253,26 @@
 	let schedulingEndDate = $state('');
 
 	let mounted = $state(false);
+	let calendarTasks = $state<Task[]>([]);
+	let loadedTaskRangeKey = '';
+	let refreshError = $state('');
+	let alive = true;
+	let refreshSeq = 0;
 	let offCalendarSync: (() => void) | null = null;
 
 	onMount(async () => {
 		try {
 			await loadCalendars();
+			if (!alive) return;
 			await loadIdentities();
+			if (!alive) return;
 			calendarSubscriptions.load().catch(() => {}); // best-effort; sidebar just shows nothing subscribed on failure
 			try {
 				delegations = await listDelegations();
 			} catch {
 				delegations = [];
 			}
+			if (!alive) return;
 			// Wave 2.8 (#555): route Calendar wakeups, reconnect catch-up, and
 			// session fencing through SyncCoordinator (handles both canonical
 			// SyncWakeup frames and legacy StateChange pushes).
@@ -257,7 +283,9 @@
 					dataTypes: ['Calendar', 'CalendarEvent'],
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async () => {
+						if (!alive) return;
 						await refreshEvents();
+						if (!alive) return;
 						// Re-fetch subscription status too — a webcal sync (async first
 						// fetch, or the worker's periodic tick) pushes on the same
 						// calendar channel.
@@ -266,15 +294,19 @@
 				}),
 			);
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) {
+				error = parseError(e).message;
+			}
 		} finally {
 			// Flip mounted last so the $effect performs the single initial
 			// event load (and every subsequent date/view change reload).
-			mounted = true;
+			if (alive) mounted = true;
 		}
 	});
 
 	onDestroy(() => {
+		alive = false;
+		refreshSeq += 1;
 		offCalendarSync?.();
 		offCalendarSync = null;
 		// Drop any in-flight drag listeners if we unmount mid-gesture.
@@ -283,14 +315,39 @@
 	});
 
 	async function refreshEvents() {
+		if (!alive) return;
+		const seq = ++refreshSeq;
+		refreshError = '';
+		let expectedEventSeq: number | undefined;
+		const isCurrent = () =>
+			alive &&
+			seq === refreshSeq &&
+			(expectedEventSeq === undefined || eventsStore.loadSeq === expectedEventSeq);
 		try {
 			const range = getViewRange($selectedDate, $viewMode);
-			await eventsStore.load(range.start, range.end);
+			const rangeKey = `${range.start.toISOString()}..${range.end.toISOString()}`;
+			if (rangeKey !== loadedTaskRangeKey) {
+				calendarTasks = [];
+				loadedTaskRangeKey = '';
+			}
+			const loadPromise = eventsStore.load(range.start, range.end, { isActive: () => alive });
+			expectedEventSeq = eventsStore.loadSeq;
+			await loadPromise;
+			if (!isCurrent()) return;
 			// QoL #16 — surface task due dates on the calendar grid; reuses the
-			// same view-range fetch pattern as events.
-			await loadTasks({ afterDue: range.start.toISOString(), beforeDue: range.end.toISOString() });
+			// same view-range fetch pattern as events without writing Tasks' store.
+			const dueTasks = await fetchTasks(
+				{ afterDue: range.start.toISOString(), beforeDue: range.end.toISOString() },
+				isCurrent
+			);
+			if (!isCurrent()) return;
+			calendarTasks = dueTasks;
+			loadedTaskRangeKey = rangeKey;
+			refreshError = '';
 		} catch (e) {
-			error = parseError(e).message;
+			if (isCurrent()) {
+				refreshError = parseError(e).message;
+			}
 		}
 	}
 
@@ -414,7 +471,7 @@
 	// from the grid (matches Outlook/To-Do: completed items don't clutter the calendar).
 	const tasksByDay = $derived.by(() => {
 		const map = new Map<string, Task[]>();
-		for (const task of $taskStore) {
+		for (const task of calendarTasks) {
 			if (!task.dueAt) continue;
 			if (task.status === 'completed' || task.status === 'cancelled') continue;
 			const day = localDayKey(new Date(task.dueAt));
@@ -625,6 +682,14 @@
 
 	function startDrag(e: PointerEvent, ev: CalendarEvent, mode: 'move' | 'resize') {
 		if (ev.isAllDay || isEventReadOnly(ev)) return;
+		if (
+			actionStore.isDragBusy(
+				ev.id,
+				eventsStore.occurrenceToken?.(ev),
+				eventsStore.dataVersion,
+				Boolean(ev.recurrenceRule)
+			)
+		) return;
 		const el = e.currentTarget as HTMLElement;
 		const colEl = el.closest('.day-column') as HTMLElement | null;
 		const btn = el.closest('.timed-event') as HTMLElement | null;
@@ -635,6 +700,10 @@
 			id: ev.id, mode,
 			evStart: new Date(ev.start),
 			evEnd: new Date(ev.end || ev.start),
+			currentStart: ev.start,
+			currentEnd: ev.end || ev.start,
+			baseVersion: eventsStore.dataVersion,
+			occurrenceToken: eventsStore.occurrenceToken?.(ev),
 			grabMinute: colMinute(colEl, e.clientY),
 			colEl, captureEl: btn, pointerId: e.pointerId,
 			moved: false, startX: e.clientX, startY: e.clientY
@@ -675,7 +744,19 @@
 			newEnd = new Date(newStart.getTime() + (d.evEnd.getTime() - d.evStart.getTime()));
 		}
 		// Optimistic drag preview — the grid paints the move immediately.
-		eventsStore.patchEventTimes(d.id, newStart.toISOString(), newEnd.toISOString());
+		const nextStart = newStart.toISOString();
+		const nextEnd = newEnd.toISOString();
+		if (
+			eventsStore.patchEventTimes(d.id, nextStart, nextEnd, {
+				expectedStart: d.currentStart,
+				expectedEnd: d.currentEnd,
+				expectedVersion: d.baseVersion,
+				occurrenceToken: d.occurrenceToken
+			}) !== false
+		) {
+			d.currentStart = nextStart;
+			d.currentEnd = nextEnd;
+		}
 	}
 
 	function onDragEnd() {
@@ -687,10 +768,25 @@
 		drag = null;
 		if (!d.moved) return;                        // a plain click → onEventClick opens the detail modal
 		justDragged = true;
-		const ev = eventsStore.events.find((x) => x.id === d.id);
+		if (eventsStore.dataVersion !== d.baseVersion) return;
+		const ev = eventsStore.events.find(
+			(x) =>
+				x.id === d.id &&
+				x.start === d.currentStart &&
+				(x.end ?? x.start) === d.currentEnd &&
+				(!d.occurrenceToken || !eventsStore.occurrenceToken || eventsStore.occurrenceToken(x) === d.occurrenceToken)
+		);
 		if (!ev) return;
 		// Pre-drag times: the rollback + recurrence-id source for the commit/scope paths.
-		const snapshot = { id: d.id, start: d.evStart.toISOString(), end: d.evEnd.toISOString() };
+		const snapshot = {
+			id: d.id,
+			start: d.evStart.toISOString(),
+			end: d.evEnd.toISOString(),
+			expectedStart: d.currentStart,
+			expectedEnd: d.currentEnd,
+			expectedVersion: d.baseVersion,
+			occurrenceToken: d.occurrenceToken
+		};
 		commitDragPatch(ev, { start: ev.start, end: ev.end }, snapshot);
 	}
 
@@ -701,13 +797,21 @@
 	async function commitDragPatch(
 		ev: CalendarEvent,
 		patch: Partial<CalendarEvent>,
-		snapshot: { id: string; start: string; end: string }
+		snapshot: {
+			id: string;
+			start: string;
+			end: string;
+			expectedStart?: string;
+			expectedEnd?: string;
+			expectedVersion?: number;
+			occurrenceToken?: symbol;
+		}
 	) {
 		try {
 			const res = await actionStore.dispatch({ type: 'dragCommit', event: ev, patch, snapshot });
-			if (res && typeof res === 'object' && res.scopeRequired) showScopePrompt = true;
+			if (alive && res && typeof res === 'object' && res.scopeRequired) showScopePrompt = true;
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) error = parseError(e).message;
 		}
 	}
 
@@ -796,12 +900,12 @@
 					await updateEvent(editingEvent.id, { isMeeting: false } as Partial<CalendarEvent>);
 				}
 			}
-			closeModal();
+			if (alive) closeModal();
 		} catch (e) {
 			// INVARIANT (e): a notCreated/notUpdated item-level rejection throws in
 			// stores/calendar.ts (assertSetApplied) and lands here — the banner shows
 			// and the editor stays open. Never a silent close over rejected data.
-			error = parseError(e).message;
+			if (alive) error = parseError(e).message;
 		}
 	}
 
@@ -814,9 +918,9 @@
 			// and its recurrence-id is the PRE-drag start; the form builder only runs on
 			// the edit-form entry path (invariants b + c live in CalendarActionStore).
 			await actionStore.dispatch({ type: 'applyScope', scope, eventData: buildEventData });
-			closeModal();
+			if (alive) closeModal();
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) error = parseError(e).message;
 		}
 	}
 
@@ -825,11 +929,11 @@
 		error = '';
 		try {
 			const res = await actionStore.dispatch({ type: 'delete', event: editingEvent });
-			if (res && typeof res === 'object' && res.scopeRequired) { showScopePrompt = true; return; }
-			closeModal();
+			if (alive && res && typeof res === 'object' && res.scopeRequired) { showScopePrompt = true; return; }
+			if (alive) closeModal();
 		} catch (e) {
 			// INVARIANT (e): notDestroyed → throw → banner, dialog stays open.
-			error = parseError(e).message;
+			if (alive) error = parseError(e).message;
 		}
 	}
 
@@ -1170,7 +1274,7 @@
 		.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime()));
 
 	// QoL #16 — tasks due on/after the agenda's start date, done/cancelled hidden.
-	let agendaTasks = $derived($taskStore
+	let agendaTasks = $derived(calendarTasks
 		.filter((task) => task.dueAt && new Date(task.dueAt) >= new Date($selectedDate))
 		.filter((task) => task.status !== 'completed' && task.status !== 'cancelled')
 		.sort((a, b) => new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime()));
@@ -1180,8 +1284,8 @@
 	));
 </script>
 
-{#if error}
-	<div class="cal-error">{error}</div>
+{#if error || refreshError}
+	<div class="cal-error">{error || refreshError}</div>
 {/if}
 
 <PimShell title="Calendar">
