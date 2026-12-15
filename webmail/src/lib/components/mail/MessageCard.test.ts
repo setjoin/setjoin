@@ -6,6 +6,21 @@ import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
 import { addressBooks } from '$lib/stores/contacts';
 
+const { loadAddressBooksSpy } = vi.hoisted(() => ({
+	loadAddressBooksSpy: vi.fn(),
+}));
+
+vi.mock('$lib/stores/contacts', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('$lib/stores/contacts')>();
+	return {
+		...actual,
+		loadAddressBooks: (...args: Parameters<typeof actual.loadAddressBooks>) => {
+			loadAddressBooksSpy(...args);
+			return actual.loadAddressBooks(...args);
+		},
+	};
+});
+
 // U3 Item A: tracker-image detection + count + load-but-strip banner.
 
 function makeEmail(bodyHTML: string): Email {
@@ -37,6 +52,7 @@ function setExternalLabels(enabled: boolean) {
 beforeEach(() => {
 	jmapSession.set(null);
 	addressBooks.set([]);
+	loadAddressBooksSpy.mockClear();
 });
 
 afterEach(() => {
@@ -279,4 +295,89 @@ describe('MessageCard vCard attachment import', () => {
 		const form = importCall?.[1]?.body as FormData;
 		expect(form.get('addressBookId')).toBe('ab-1');
 	});
+});
+
+describe('MessageCard concurrent vCard import with empty address-book cache', () => {
+	for (const first of [0, 1]) {
+		it(`imports both vCards when AddressBook/get returns ${first ? 'B then A' : 'A then B'}`, async () => {
+			const resolvers: Array<() => void> = [];
+			const imports: string[] = [];
+			const json = (v: unknown) =>
+				new Response(JSON.stringify(v), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+					const u =
+						typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+					if (u.startsWith('/api/settings/trusted-senders')) return json([]);
+					if (u.startsWith('/jmap/download/')) {
+						return new Response('BEGIN:VCARD\nVERSION:3.0\nFN:Sample\nEND:VCARD', {
+							status: 200,
+							headers: { 'content-type': 'text/vcard' },
+						});
+					}
+					if (u === '/api/contacts/import/vcf') {
+						const form = init?.body as FormData;
+						imports.push((form.get('file') as File).name + '@' + String(form.get('addressBookId')));
+						return json({ imported: 1 });
+					}
+					if (init?.body && typeof init.body === 'string') {
+						const c = JSON.parse(init.body).methodCalls?.[0];
+						if (c?.[0] === 'AddressBook/get') {
+							await new Promise<void>((res) => resolvers.push(res));
+							return json({
+								methodResponses: [
+									[c[0], { list: [{ id: 'ab-1', name: 'Personal', isDefault: true }] }, c[2]],
+								],
+							});
+						}
+					}
+					throw new Error(`Unexpected request ${u}`);
+				}),
+			);
+
+			for (const id of ['A', 'B']) {
+				const email: Email = {
+					...makeEmail('<p>Contact</p>'),
+					id,
+					attachments: [{ blobId: `blob-${id}`, type: 'text/vcard', name: `${id}.vcf`, size: 64 }],
+				};
+				render(MessageCard, {
+					email,
+					accountId: 'acc-1',
+					expanded: true,
+					onToggle: noop,
+					onReply: noop,
+					onForward: noop,
+				});
+			}
+
+			const buttons = screen.getAllByRole('button', { name: /add to contacts/i });
+			expect(buttons).toHaveLength(2);
+			await fireEvent.click(buttons[0]);
+			await waitFor(() => expect(resolvers.length).toBe(1));
+			await fireEvent.click(buttons[1]);
+			await waitFor(() => expect(loadAddressBooksSpy).toHaveBeenCalledTimes(2));
+			expect(imports).toEqual([]);
+
+			const resolverCount = resolvers.length;
+			if (resolverCount === 1) {
+				expect(buttons.every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+				resolvers[0]();
+			} else {
+				expect(resolverCount).toBe(2);
+				const expectedFirst = first === 0 ? 'A.vcf@ab-1' : 'B.vcf@ab-1';
+				resolvers[first]();
+				await waitFor(() => expect(imports).toEqual([expectedFirst]));
+				resolvers[1 - first]();
+			}
+
+			await waitFor(() => expect(buttons.every((b) => !(b as HTMLButtonElement).disabled)).toBe(true));
+			expect(imports.sort()).toEqual(['A.vcf@ab-1', 'B.vcf@ab-1']);
+			expect(resolvers).toHaveLength(resolverCount);
+		});
+	}
 });

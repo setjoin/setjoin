@@ -8,6 +8,7 @@ export const searchText = writable<string>('');
 export const statusFilter = writable<string | null>(null);
 
 export function reset() {
+	tasksLoadSeq += 1;
 	tasks.set([]);
 	viewMode.set('kanban');
 	searchText.set('');
@@ -19,13 +20,44 @@ export function reset() {
 // resolving last overwrites fresh results with stale ones.
 let tasksLoadSeq = 0;
 
-export async function loadTasks(filter?: Record<string, unknown>): Promise<void> {
-	const seq = ++tasksLoadSeq;
+/**
+ * Fetch tasks for an arbitrary filter (e.g. Calendar due-date range) without
+ * writing the Tasks view's shared `tasks` store. When `isCurrent` is supplied
+ * and returns false after any await, the fetch aborts before issuing `Task/get`
+ * or returning stale results.
+ */
+export interface LoadTasksOptions {
+	isCurrent?: () => boolean;
+	signal?: AbortSignal;
+}
+
+export async function fetchTasks(
+	filter?: Record<string, unknown>,
+	isCurrent?: () => boolean
+): Promise<Task[]> {
+	if (isCurrent && !isCurrent()) return [];
 	await loadSession();
+	if (isCurrent && !isCurrent()) return [];
 	const f = filter || {};
 	const ids = await taskQuery(f, 500);
+	if (isCurrent && !isCurrent()) return [];
 	const list = ids && ids.length > 0 ? (await taskGet(ids)) || [] : [];
-	if (seq !== tasksLoadSeq) return; // superseded by a newer load
+	if (isCurrent && !isCurrent()) return [];
+	return list;
+}
+
+export async function loadTasks(
+	filter?: Record<string, unknown>,
+	opts?: LoadTasksOptions
+): Promise<void> {
+	const seq = ++tasksLoadSeq;
+	const stillCurrent = () =>
+		seq === tasksLoadSeq &&
+		!opts?.signal?.aborted &&
+		(opts?.isCurrent ? opts.isCurrent() : true);
+	if (!stillCurrent()) return;
+	const list = await fetchTasks(filter, stillCurrent);
+	if (!stillCurrent()) return; // superseded by a newer load, aborted, or caller unmounted
 	tasks.set(list);
 }
 

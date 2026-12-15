@@ -52,9 +52,14 @@ export const visibleCalendars = derived(
 
 export const visibleCalendarIds = derived(visibleCalendars, ($cals) => $cals.map((c) => c.id));
 
+let calendarsLoadSeq = 0;
+
 export async function loadCalendars(): Promise<void> {
+	const seq = ++calendarsLoadSeq;
 	await loadSession();
+	if (seq !== calendarsLoadSeq) return;
 	const list = await calendarGet();
+	if (seq !== calendarsLoadSeq) return;
 	calendars.set(list || []);
 	if (list && list.length > 0) {
 		const stored =
@@ -68,6 +73,8 @@ export async function loadCalendars(): Promise<void> {
 }
 
 export function reset() {
+	calendarsLoadSeq += 1;
+	identitiesLoadSeq += 1;
 	calendars.set([]);
 	calendarEvents.reset();
 	selectedDate.set(new Date());
@@ -77,13 +84,20 @@ export function reset() {
 	sharedOwners.set([]);
 }
 
+let identitiesLoadSeq = 0;
+
 export async function loadIdentities(): Promise<void> {
+	const seq = ++identitiesLoadSeq;
 	await loadSession();
+	if (seq !== identitiesLoadSeq) return;
 	try {
 		const idents = await identityGet();
+		if (seq !== identitiesLoadSeq) return;
 		identities.set(idents || []);
 	} catch {
-		identities.set([]);
+		if (seq === identitiesLoadSeq) {
+			identities.set([]);
+		}
 	}
 }
 

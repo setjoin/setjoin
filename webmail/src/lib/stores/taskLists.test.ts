@@ -26,6 +26,7 @@ import {
 	assignedTasks,
 	listTasks,
 	listState,
+	listLoadError,
 	reset,
 	loadLists,
 	loadActiveView,
@@ -131,7 +132,7 @@ describe('captured-list action seam', () => {
 		listTasks.set([taskRow('current')]);
 		activeView.set({ kind: 'personal' });
 		taskListTasks.mockResolvedValue({ state: '9', list: [taskRow('hidden-list')] });
-		await refreshListTaskTarget('L1');
+		await expect(refreshListTaskTarget('L1')).resolves.toBe(false);
 		expect(taskListTasks).toHaveBeenCalledWith('L1');
 		expect(get(listTasks).map((task) => task.id)).toEqual(['current']);
 	});
@@ -139,9 +140,123 @@ describe('captured-list action seam', () => {
 	it('applies a captured refresh when that list is still current', async () => {
 		activeView.set({ kind: 'list', listId: 'L1' });
 		taskListTasks.mockResolvedValue({ state: '9', list: [taskRow('fresh')] });
-		await refreshListTaskTarget('L1');
+		await expect(refreshListTaskTarget('L1')).resolves.toBe(true);
 		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh']);
 		expect(get(listState)).toBe('9');
+	});
+
+	it('discards an older loadActiveView push when a newer refreshListTaskTarget supersedes it', async () => {
+		let releasePush!: (v: { state: string; list: Task[] }) => void;
+		let rejectTargeted!: (err: Error) => void;
+		taskListTasks
+			.mockImplementationOnce(() => new Promise((res) => { releasePush = res; }))
+			.mockImplementationOnce(() => new Promise((_, rej) => { rejectTargeted = rej; }));
+
+		activeView.set({ kind: 'list', listId: 'L1' });
+		listTasks.set([taskRow('current')]);
+		const olderPush = loadActiveView();
+		const newerTargeted = refreshListTaskTarget('L1');
+
+		rejectTargeted(new Error('targeted refresh failed'));
+		await expect(newerTargeted).rejects.toThrow('targeted refresh failed');
+
+		releasePush({ state: '1', list: [taskRow('stale-push')] });
+		await olderPush;
+		expect(get(listTasks).map((task) => task.id)).toEqual(['current']);
+	});
+
+	it('discards an older refreshListTaskTarget when a newer loadActiveView resolves', async () => {
+		let releaseTargeted!: (v: { state: string; list: Task[] }) => void;
+		taskListTasks
+			.mockImplementationOnce(() => new Promise((res) => { releaseTargeted = res; }))
+			.mockResolvedValueOnce({ state: '8', list: [taskRow('newer-push')] });
+
+		activeView.set({ kind: 'list', listId: 'L1' });
+		const olderTargeted = refreshListTaskTarget('L1');
+		const newerPush = loadActiveView();
+
+		await newerPush;
+		expect(get(listTasks).map((task) => task.id)).toEqual(['newer-push']);
+
+		releaseTargeted({ state: '3', list: [taskRow('stale-targeted')] });
+		await expect(olderTargeted).resolves.toBe(false);
+		expect(get(listTasks).map((task) => task.id)).toEqual(['newer-push']);
+	});
+
+	it('returns false for superseded refreshListTaskTarget and surfaces only current onTaskListPush failures', async () => {
+		let releaseTargeted!: (v: { state: string; list: Task[] }) => void;
+		let rejectNewerPush!: (err: Error) => void;
+		taskListTasks
+			.mockImplementationOnce(() => new Promise((res) => { releaseTargeted = res; }))
+			.mockImplementationOnce(() => new Promise((_, rej) => { rejectNewerPush = rej; }));
+
+		activeView.set({ kind: 'list', listId: 'L1' });
+		listTasks.set([taskRow('current')]);
+
+		const targeted = refreshListTaskTarget('L1');
+		onTaskListPush('L1');
+
+		releaseTargeted({ state: '4', list: [taskRow('superseded-targeted')] });
+		await expect(targeted).resolves.toBe(false);
+		expect(get(listTasks).map((task) => task.id)).toEqual(['current']);
+
+		rejectNewerPush(new Error('push refresh failed'));
+		await new Promise<void>((r) => setTimeout(r, 0));
+		expect(get(listLoadError)?.listId).toBe('L1');
+		expect((get(listLoadError)?.cause as Error).message).toBe('push refresh failed');
+
+		// Superseded push rejection must not overwrite newer data or set listLoadError.
+		let rejectStalePush!: (err: Error) => void;
+		taskListTasks
+			.mockImplementationOnce(() => new Promise((_, rej) => { rejectStalePush = rej; }))
+			.mockResolvedValueOnce({ state: '10', list: [taskRow('fresh-targeted')] });
+
+		onTaskListPush('L1');
+		await expect(refreshListTaskTarget('L1')).resolves.toBe(true);
+		expect(get(listLoadError)).toBeNull();
+		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh-targeted']);
+
+		rejectStalePush(new Error('stale push failed'));
+		await new Promise<void>((r) => setTimeout(r, 0));
+		expect(get(listLoadError)).toBeNull();
+		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh-targeted']);
+	});
+
+	it('reset() invalidates in-flight loadLists, loadActiveView, and refreshListTaskTarget responses and rejections', async () => {
+		let resolveLists!: (v: TaskList[]) => void;
+		let resolveAssigned!: (v: AssignedTask[]) => void;
+		let resolveListView!: (v: { state: string; list: Task[] }) => void;
+		let rejectTargeted!: (err: Error) => void;
+
+		taskListGet.mockImplementationOnce(() => new Promise((res) => { resolveLists = res; }));
+		taskAssignedGet.mockImplementationOnce(() => new Promise((res) => { resolveAssigned = res; }));
+		taskListTasks
+			.mockImplementationOnce(() => new Promise((res) => { resolveListView = res; }))
+			.mockImplementationOnce(() => new Promise((_, rej) => { rejectTargeted = rej; }));
+
+		const listsP = loadLists();
+		activeView.set({ kind: 'assigned' });
+		const assignedP = loadActiveView();
+		activeView.set({ kind: 'list', listId: 'L1' });
+		const listViewP = loadActiveView();
+		const targetedP = refreshListTaskTarget('L1');
+
+		reset();
+
+		resolveLists([listRow('L-stale')]);
+		resolveAssigned([assignedRow('a-stale')]);
+		resolveListView({ state: '7', list: [taskRow('stale-view')] });
+		rejectTargeted(new Error('stale-targeted-error'));
+
+		await listsP;
+		await assignedP;
+		await listViewP;
+		await expect(targetedP).resolves.toBe(false);
+
+		expect(get(taskLists)).toEqual([]);
+		expect(get(assignedTasks)).toEqual([]);
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listLoadError)).toBeNull();
 	});
 });
 

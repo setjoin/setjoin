@@ -1,5 +1,20 @@
-import { describe, it, expect } from 'vitest';
-import { computeReorderSortOrder } from './tasks';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { get } from 'svelte/store';
+
+const loadSession = vi.fn<() => Promise<Record<string, unknown>>>(async () => ({}));
+const taskQuery = vi.fn();
+const taskGet = vi.fn();
+const taskSet = vi.fn();
+
+vi.mock('$lib/jmap/client', () => ({
+	loadSession: () => loadSession(),
+	taskQuery: (...a: unknown[]) => taskQuery(...a),
+	taskGet: (...a: unknown[]) => taskGet(...a),
+	taskSet: (...a: unknown[]) => taskSet(...a),
+}));
+
+import { computeReorderSortOrder, fetchTasks, loadTasks, reset, tasks } from './tasks';
+import type { Task } from '$lib/types/jmap';
 
 // QoL #20: the drag/reorder fractional-key math, unit-tested without DragEvents.
 describe('computeReorderSortOrder', () => {
@@ -24,5 +39,95 @@ describe('computeReorderSortOrder', () => {
 		const mid = computeReorderSortOrder(1, 2);
 		expect(mid).toBeGreaterThan(1);
 		expect(mid).toBeLessThan(2);
+	});
+});
+
+describe('fetchTasks and loadTasks isolation', () => {
+	const mkTask = (id: string): Task => ({ id, title: id, status: 'needs-action', priority: 0 });
+
+	beforeEach(() => {
+		reset();
+		loadSession.mockReset().mockResolvedValue({});
+		taskQuery.mockReset().mockResolvedValue([]);
+		taskGet.mockReset().mockResolvedValue([]);
+		taskSet.mockReset().mockResolvedValue({});
+	});
+
+	it('fetchTasks returns queried tasks without mutating the shared tasks store', async () => {
+		tasks.set([mkTask('board-1')]);
+		taskQuery.mockResolvedValueOnce(['cal-1']);
+		taskGet.mockResolvedValueOnce([mkTask('cal-1')]);
+
+		const res = await fetchTasks({ afterDue: '2026-07-01', beforeDue: '2026-08-01' });
+
+		expect(res.map((t) => t.id)).toEqual(['cal-1']);
+		expect(get(tasks).map((t) => t.id)).toEqual(['board-1']);
+	});
+
+	it('fetchTasks stops before taskGet when isCurrent becomes false', async () => {
+		let releaseQuery!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseQuery = res; }));
+		let current = true;
+
+		const p = fetchTasks({ text: 'board' }, () => current);
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		current = false;
+		releaseQuery(['t1']);
+
+		expect(await p).toEqual([]);
+		expect(taskGet).not.toHaveBeenCalled();
+	});
+
+	it('loadTasks drops superseded responses and reset invalidates in-flight loads', async () => {
+		let releaseA!: (ids: string[]) => void;
+		taskQuery
+			.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseA = res; }))
+			.mockResolvedValueOnce(['fresh']);
+		taskGet.mockImplementation(async (ids: string[]) => ids.map((id) => mkTask(id)));
+
+		const a = loadTasks({ text: 'old' });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		const b = loadTasks({ text: 'fresh' });
+		await b;
+		expect(get(tasks).map((t) => t.id)).toEqual(['fresh']);
+
+		releaseA(['old']);
+		await a;
+		expect(get(tasks).map((t) => t.id)).toEqual(['fresh']);
+
+		let releaseC!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseC = res; }));
+		const c = loadTasks({ text: 'reset-me' });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(3));
+		reset();
+		releaseC(['stale-after-reset']);
+		await c;
+		expect(get(tasks)).toEqual([]);
+	});
+
+	it('loadTasks aborts before Task/get and skips store mutation when signal aborts or isCurrent becomes false', async () => {
+		let releaseBySignal!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseBySignal = res; }));
+		const controller = new AbortController();
+		tasks.set([mkTask('existing')]);
+
+		const pSignal = loadTasks({ text: 'reconnect' }, { signal: controller.signal });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		controller.abort();
+		releaseBySignal(['stale-signal']);
+		await pSignal;
+		expect(taskGet).not.toHaveBeenCalled();
+		expect(get(tasks).map((t) => t.id)).toEqual(['existing']);
+
+		let releaseByPredicate!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseByPredicate = res; }));
+		let active = true;
+		const pPred = loadTasks({ text: 'reconnect-2' }, { isCurrent: () => active });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(2));
+		active = false;
+		releaseByPredicate(['stale-predicate']);
+		await pPred;
+		expect(taskGet).not.toHaveBeenCalled();
+		expect(get(tasks).map((t) => t.id)).toEqual(['existing']);
 	});
 });

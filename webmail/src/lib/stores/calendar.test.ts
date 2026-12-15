@@ -37,6 +37,9 @@ import {
 	listResources,
 	sendMeetingUpdate,
 	calendars,
+	identities,
+	loadCalendars,
+	loadIdentities,
 	reset
 } from './calendar';
 import { calendarEvents } from './calendarEvents.svelte';
@@ -116,5 +119,38 @@ describe('calendar store — A3 actions', () => {
 	it('sendMeetingUpdate calls calendarEventSendUpdate with the eventId', async () => {
 		await sendMeetingUpdate('evt1');
 		expect(client.calendarEventSendUpdate).toHaveBeenCalledWith('evt1');
+	});
+
+	it('loadCalendars and loadIdentities drop stale out-of-order responses and respect reset()', async () => {
+		let releaseCalA!: (list: Array<{ id: string; name: string }>) => void;
+		let releaseCalB!: (list: Array<{ id: string; name: string }>) => void;
+		vi.mocked(client.calendarGet)
+			.mockImplementationOnce(() => new Promise((res) => { releaseCalA = res as typeof releaseCalA; }))
+			.mockImplementationOnce(() => new Promise((res) => { releaseCalB = res as typeof releaseCalB; }));
+
+		const calA = loadCalendars();
+		await vi.waitFor(() => expect(client.calendarGet).toHaveBeenCalledTimes(1));
+		const calB = loadCalendars();
+		await vi.waitFor(() => expect(client.calendarGet).toHaveBeenCalledTimes(2));
+
+		releaseCalB([{ id: 'cal-fresh', name: 'Fresh' }]);
+		await calB;
+		expect(get(calendars).map((c) => c.id)).toEqual(['cal-fresh']);
+
+		releaseCalA([{ id: 'cal-stale', name: 'Stale' }]);
+		await calA;
+		expect(get(calendars).map((c) => c.id)).toEqual(['cal-fresh']);
+
+		// reset() invalidates pending loadIdentities() too.
+		let releaseIdents!: (list: Array<{ id: string; email: string; name: string }>) => void;
+		vi.mocked(client.identityGet).mockImplementationOnce(
+			() => new Promise((res) => { releaseIdents = res as typeof releaseIdents; })
+		);
+		const identLoad = loadIdentities();
+		await vi.waitFor(() => expect(client.identityGet).toHaveBeenCalledTimes(1));
+		reset();
+		releaseIdents([{ id: 'id-stale', email: 'stale@x.test', name: 'Stale' }]);
+		await identLoad;
+		expect(get(identities)).toEqual([]);
 	});
 });
