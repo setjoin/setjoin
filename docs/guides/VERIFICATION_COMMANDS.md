@@ -38,7 +38,7 @@ configuration error is an evidence failure, not a clean result.
 - Portable rewind after successful A/B provisioning and updater rehearsal: `RUN_PREFIX=<same> REWIND_ATTEMPT=<new> bash scripts/deploy/transactional-upgrade-rehearsal.sh rewind`.
 - Structural guards: `bash scripts/run-guards-selftest.sh && bash scripts/run-guards.sh --known-red scripts/guards-known-red.txt` (the lane's `guards` job; plain `run-guards.sh` treats every red guard as failure)
 - pgTAP suites: `bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt -h HOST -p PORT -U USER -d DB` (the lane's `pgtap` job; suites listed in `scripts/pgtap-known-red.txt` run and warn, and a listed suite that passes fails the ratchet)
-- Hot-context guard: `bash scripts/guards/check-agent-context-budget.sh` and `bash scripts/guards/check-agent-docs.sh`
+- Hot-context guard: `bash scripts/guards/check-agent-context-budget.sh` and `bash scripts/guards/check-agent-docs.sh` (see [Agent and DOX link verification](#agent-and-dox-link-verification))
 - Rust server, front-door inventory and oracle adequacy: `bash scripts/guards/check-server-rust.sh`
   (runs golden floor, per-route replay/coverage, and mutant checks against `server/`;
   Rust's `llvm-tools` component is required. With no DB the dynamic
@@ -74,4 +74,23 @@ transport contract.
 
 Reducer loading is deterministic fixed-point iteration. It retries forward references until no new file succeeds, then fails loudly with every survivor named. Do not restore `-- deps:` parsing or a manual two-pass wrapper.
 
+## Agent and DOX link verification
+
+`bash scripts/guards/check-agent-docs.sh` runs `check-agent-context-budget.sh` and then `scripts/guards/check-agent-docs.py` offline against two coverage tiers:
+
+- **Mandatory tier (never baselined):** active `AGENTS.md` / `*/AGENTS.md` rails, `CONTRIBUTING.md`, `docs/agents/*.md`, `docs/guides/TASK_EXECUTION_AND_CLEANUP.md`, `docs/guides/VERIFICATION_COMMANDS.md`, and incoming links targeting `AGENTS.md#<anchor>` from live Markdown. Any missing target or unresolved GitHub heading anchor fails immediately.
+- **Expanded DOX tier (regression-baselined):** active `DOX.md` / `*.DOX.md` documents plus incoming links targeting `DOX.md`, `*.DOX.md`, or bare `AGENTS.md` from live Markdown. Pre-existing issues present at the comparison commit are reported separately without masking newly introduced errors (including replacing an old failure with a new one or duplicating a pre-existing failure); pass `--show-preexisting` to list them or `--no-base` for strict zero-debt checking.
+
+Links inside inline code, fenced code blocks, external URI schemes, `retired-docs:` citations, `docs/archive/`, `handover*`, and generated/dependency trees are excluded.
+
+Comparison base selection (in priority order):
+1. `--no-base` (disables baseline comparison; every expanded failure fails).
+2. Explicit `--base <rev>` or `CHECK_AGENT_DOCS_BASE=<rev>`.
+3. Auto-detected `git merge-base <cand> HEAD` across `LANE_QC_BASE=<rev>`, `origin/$GITHUB_BASE_REF`, `$GITHUB_BASE_REF` (from `GITHUB_BASE_REF=<branch>`), `origin/main`, and `main` (which matches CI workflows that check out with `fetch-depth: 0` and run `scripts/ci/quick-check.sh` or `scripts/run-guards.sh`).
+
+If no comparison commit resolves (missing ref, shallow clone without `main`, or unborn `HEAD`), the check fails explicitly instead of passing silently.
+
+Windows vs. Linux execution notes:
+- Local links must use POSIX `/` separators; backslashes fail on all platforms, and case mismatches fail even on case-insensitive Windows NTFS filesystems to match Linux CI.
+- On Windows, run guards from Git Bash (`C:\Program Files\Git\bin\bash.exe`). `check-agent-docs.sh` resolves `python3`, `python`, or `py -3` (`>= 3.9`) so the Windows Store `python3.exe` alias does not block execution; unmodified sibling guards that invoke bare `python3` require a real `python3` binary earlier in `PATH`.
 

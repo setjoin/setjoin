@@ -64,7 +64,7 @@ flags until a separate rollout decision.
 
 - Confirm every newly referenced path exists.
 - Run `git diff --check`.
-- Run `bash scripts/guards/check-agent-docs.sh` when changing hot agent/TODO context.
+- Run `bash scripts/guards/check-agent-docs.sh` when changing hot agent/DOX context or moving/renaming docs (see [Agent and DOX link verification](guides/VERIFICATION_COMMANDS.md#agent-and-dox-link-verification)).
 - When changing reducer-error documentation, cross-check codes against `sql/` and the Rust reducer-error mapper (`server/bins/gateway/src/jmap/family/reducer_error.rs`).
 
 ## Child DOX Index
