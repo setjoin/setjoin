@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(19);
+SELECT plan(27);
 
 SELECT mk_account('v337-a') AS mb, mk_account('v337-b') AS mb_b \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
@@ -35,6 +35,44 @@ SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id 
     WHERE mt.message_id = :dual_msg AND mt.received_at = :'dual_rec'::timestamptz
       AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
     'Inbox', 'rule_apply_action moves to the exact same folder as rule_hides_message');
+
+-- Same-batch preview vs execution parity for folder-only and role-only move_to.
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT is((public.rule_personal_replay(:mb,
+    '[{"field":"subject","op":"equals","value":"Dual key"}]'::jsonb,
+    '[{"type":"move_to","params":{"folder":"Trash"}}]'::jsonb)->>'matchCount')::int,
+    1, 'personal replay matches dual_msg for folder=Trash move_to');
+SELECT is((public.rule_personal_replay(:mb,
+    '[{"field":"subject","op":"equals","value":"Dual key"}]'::jsonb,
+    '[{"type":"move_to","params":{"role":"Trash"}}]'::jsonb)->>'matchCount')::int,
+    1, 'personal replay matches dual_msg for role=Trash move_to');
+RESET ROLE;
+SELECT ok(public.rule_hides_message('[{"type":"move_to","params":{"folder":"Trash"}}]'::jsonb)
+    AND public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+        '{"type":"move_to","params":{"folder":"Trash"}}'::jsonb, :dual_rule, true),
+    'folder=Trash hides in preview and applies move_to');
+SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+    WHERE mt.message_id = :dual_msg AND mt.received_at = :'dual_rec'::timestamptz
+      AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
+    'Trash', 'folder=Trash execution moves to Trash matching hiding preview');
+SELECT ok(NOT public.rule_hides_message('[{"type":"move_to","params":{"role":"Inbox"}}]'::jsonb)
+    AND public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+        '{"type":"move_to","params":{"role":"Inbox"}}'::jsonb, :dual_rule, true),
+    'role=Inbox does not hide in preview and applies move_to');
+SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+    WHERE mt.message_id = :dual_msg AND mt.received_at = :'dual_rec'::timestamptz
+      AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
+    'Inbox', 'role=Inbox non-hiding preview matches Inbox execution destination');
+SELECT ok(public.rule_hides_message('[{"type":"move_to","params":{"role":"Trash"}}]'::jsonb)
+    AND public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+        '{"type":"move_to","params":{"role":"Trash"}}'::jsonb, :dual_rule, true),
+    'role=Trash hides in preview and applies move_to');
+SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+    WHERE mt.message_id = :dual_msg AND mt.received_at = :'dual_rec'::timestamptz
+      AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
+    'Trash', 'role=Trash hiding preview matches Trash execution destination');
 
 -- P4: admin_transport_replay handles mixed numeric and ordinary subjects safely.
 INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, subject, raw_ref, received_at)

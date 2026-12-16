@@ -39,7 +39,10 @@ def fixture(tmp, maintenance=False):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
-    h["ACTIVATION_LIB"] = Path(sys.argv[2]).resolve()
+    activation_lib_copy = tmp / "lib-activation.py"
+    shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
+    activation_lib_copy.chmod(0o644)
+    h["ACTIVATION_LIB"] = activation_lib_copy
     for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
         h[key] = tmp / key
         h[key].mkdir()
@@ -172,7 +175,7 @@ def fixture(tmp, maintenance=False):
         peer.line = line
         peer.stdin = peer.stdout = peer
         peer.fileno = lambda: 42
-        with patch.object(h["select"], "select", return_value=([peer], [], [])), \
+        with patch.object(h["activation_lib"]().select, "select", return_value=([peer], [], [])), \
              patch.object(os, "read", side_effect=lambda fd, n: peer.line[:n]):
             yield peer
         if bad == "ack":
@@ -328,7 +331,10 @@ def bootstrap_adoption(tmp):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
-    h["ACTIVATION_LIB"] = Path(sys.argv[2]).resolve()
+    activation_lib_copy = tmp / "lib-activation.py"
+    shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
+    activation_lib_copy.chmod(0o644)
+    h["ACTIVATION_LIB"] = activation_lib_copy
     for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
         h[key] = tmp / key
         h[key].mkdir()
@@ -450,7 +456,7 @@ def bootstrap_adoption(tmp):
         peer.line = json.dumps(plan).encode() + b"\n"
         peer.stdin = peer.stdout = peer
         peer.fileno = lambda: 42
-        with patch.object(h["select"], "select", return_value=([peer], [], [])), \
+        with patch.object(h["activation_lib"]().select, "select", return_value=([peer], [], [])), \
              patch.object(os, "read", side_effect=lambda fd, n: peer.line[:n]):
             yield peer
 
@@ -519,7 +525,10 @@ def pre_v336_legacy_control(tmp):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
-    h["ACTIVATION_LIB"] = Path(sys.argv[2]).resolve()
+    activation_lib_copy = tmp / "lib-activation.py"
+    shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
+    activation_lib_copy.chmod(0o644)
+    h["ACTIVATION_LIB"] = activation_lib_copy
     for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
         h[key] = tmp / key
         h[key].mkdir()
@@ -552,24 +561,26 @@ def pre_v336_legacy_control(tmp):
         p.write_bytes(body)
         p.chmod(0o755 if rel in ("mailctl", "setjoind") else 0o644)
     h["point"]("current", legacy_active)
-    leg_tree = sha(b"legacy-tree-335")
+    leg_tree = h["tree_hash"](h["inventory"](legacy_active))
 
     pkg = h["PACKAGES"] / f"2027.8.1-{arch}"
     pkg.mkdir()
+    pkg_files = []
     for rel, body in (("mailctl", b"2027.8.1"), ("setjoind", b"2027.8.1"), ("webmail/index.html", b"new")):
         p = pkg / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(body)
-        p.chmod(0o755 if rel in ("mailctl", "setjoind") else 0o644)
+        mode = 0o755 if rel in ("mailctl", "setjoind") else 0o644
+        p.chmod(mode)
+        pkg_files.append({"path": rel, "size": len(body), "mode": f"{mode:04o}", "sha256": sha(body)})
     manifest_doc = dict(format="setjoin.release.v1", version="2027.8.1", arch=arch, channel="community",
-                        schemaFloor=335, schemaVersion=336,
-                        expiresAt="2027-01-01T00:00:00Z", treeSha256=sha(b"r1"),
-                        files=[{"path": "mailctl", "sha256": sha(b"2027.8.1")},
-                               {"path": "setjoind", "sha256": sha(b"2027.8.1")},
-                               {"path": "webmail/index.html", "sha256": sha(b"new")}],
-                        migrations={},
+                        sourceCommit="1" * 40, webmailBuildId="web",
+                        publishedAt="2026-01-01T00:00:00Z", expiresAt="2099-01-01T00:00:00Z",
+                        minimumFreeBytes=0, schemaFloor=335, schemaVersion=336,
+                        treeSha256=sha(b"r1"), files=pkg_files, migrations={},
                         legacySources=[{"sourceReleaseId": "2027.7.0-legacy", "schemaVersion": 335, "treeSha256": leg_tree}],
-                        advisory={"status": "current", "publishedAt": "2027-01-01T00:00:00Z", "expiresAt": "2027-01-01T00:00:00Z"})
+                        advisory={"channel": "community", "latestVersion": "2027.8.1",
+                                  "publishedAt": "2026-01-01T00:00:00Z", "expiresAt": "2099-01-01T00:00:00Z"})
     raw = json.dumps(manifest_doc).encode()
     (pkg / "release.json").write_bytes(raw)
     manifest_doc["manifestSha256"] = sha(raw)
@@ -608,7 +619,7 @@ def pre_v336_legacy_control(tmp):
                     "current": host["current"], "expected": host["expected"],
                     "requiresRecoveryPoint": host["required"],
                     "recoverySetId": proof if host["required"] else None,
-                    "expiresAt": "2027-01-01T00:00:00Z" if host["required"] else None,
+                    "expiresAt": "2027-01-01T01:00:00Z" if host["required"] else None,
                 }).encode() + b"\n")
             @property
             def stdin(self):
@@ -629,11 +640,14 @@ def pre_v336_legacy_control(tmp):
         yield Child()
 
     def ctl(*args, timeout=0):
+        if args[0] == "is-enabled":
+            return "enabled"
         if args[0] == "stop":
             host["pid"] = 0
         elif args[0] in ("start", "restart"):
             host["pid"] = 22
             host["release"] = dest
+        return ""
 
     h.update(ctl=ctl, owner=owner, running=lambda: host["pid"],
              executable=lambda pid, path: pid and host["release"] == path,

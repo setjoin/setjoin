@@ -515,3 +515,130 @@ async fn dlp_replacement_requires_authority_and_a_complete_unambiguous_list() {
     session.replace_patterns("[]", 200).await;
     assert_eq!(session.patterns().await, json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_policy_replay_exact_counts_and_hurt_overlap_dedup() {
+    let _guard = common::AGENT_E2E_LOCK.lock().await;
+    let PolicyServer {
+        session,
+        db,
+        actor,
+        role,
+        _server,
+        _tmp,
+    } = start_policy_server("replay802hurt@org802.test").await;
+    db.execute(
+        "UPDATE admin_role_groups SET permissions = ARRAY['mail.pipeline','mail.security'] WHERE id = $1",
+        &[&role],
+    )
+    .await
+    .unwrap();
+    let mb: i64 = db
+        .query_one("SELECT public.mk_account('replay-hurt-802')", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let user_id: i64 = db
+        .query_one("SELECT user_id FROM public.mailboxes WHERE id = $1", &[&mb])
+        .await
+        .unwrap()
+        .get(0);
+    let token = format!("hurt802-{mb}");
+    let trusted_sender = format!("trusted-{mb}@org802.test");
+    let overlap_sender = format!("overlap-{mb}@org802.test");
+    let rescued_sender = format!("rescued-{mb}@org802.test");
+
+    db.execute(
+        "INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES ($1, $2, 'safe'), ($1, $3, 'safe') ON CONFLICT DO NOTHING",
+        &[&user_id, &trusted_sender, &overlap_sender],
+    )
+    .await
+    .unwrap();
+
+    // 1. Ordinary (0 signals), 2. marked, 3. replied, 4. trusted, 5. rescued, 6. all 4 signals overlapped.
+    for (suffix, from_addr, flagged, answered) in [
+        ("ordinary", "ordinary@org802.test", false, false),
+        ("marked", "marked@org802.test", true, false),
+        ("replied", "replied@org802.test", false, true),
+        ("trusted", trusted_sender.as_str(), false, false),
+        ("rescued", rescued_sender.as_str(), false, false),
+        ("overlap", overlap_sender.as_str(), true, true),
+    ] {
+        let msg_key = format!("<{token}-{suffix}@org802.test>");
+        let subj = format!("{token} {suffix}");
+        let row = db
+            .query_one(
+                "INSERT INTO public.messages(mailbox_id, folder_id, message_id, subject, from_addr, thread_id, raw_ref, body_text, is_flagged, is_answered, received_at)
+                 VALUES ($1, get_tag_id('Inbox', $1), $2, $3, $4, $5, 'raw', $6, $7, $8, now())
+                 RETURNING id, received_at",
+                &[&mb, &msg_key, &subj, &from_addr, &format!("{token}-{suffix}"), &format!("private-{token}"), &flagged, &answered],
+            )
+            .await
+            .unwrap();
+        if matches!(suffix, "rescued" | "overlap") {
+            let mid: i64 = row.get(0);
+            db.execute(
+                "INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
+                 SELECT mailbox_id, id, received_at, 999998, now(), 'inbox', public.rule_sender_hash(mailbox_id, from_addr)
+                   FROM public.messages WHERE mailbox_id = $1 AND id = $2",
+                &[&mb, &mid],
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    let transport = json!({
+        "conditions": [{"field": "subject", "op": "contains", "value": token}],
+        "actions": [{"type": "archive"}]
+    });
+    let tr_resp = session.post(TRANSPORT, &transport, 200).await;
+    assert_eq!(tr_resp["matchCount"], 6);
+    assert_eq!(tr_resp["hurtCount"], 5);
+    assert_eq!(
+        tr_resp["hurtBreakdown"],
+        json!({"replied": 2, "marked": 2, "trusted": 2, "rescued": 2})
+    );
+
+    let dlp = json!({
+        "regexPatterns": [format!("{token} ")],
+        "keywords": [],
+        "minConfidence": 0.7,
+        "blockedFileTypes": [],
+        "maxAttachmentSize": 0,
+        "action": "block"
+    });
+    let dlp_resp = session.post(DLP, &dlp, 200).await;
+    assert_eq!(dlp_resp["matchCount"], 6);
+    assert_eq!(dlp_resp["hurtCount"], 5);
+    assert_eq!(
+        dlp_resp["hurtBreakdown"],
+        json!({"replied": 2, "marked": 2, "trusted": 2, "rescued": 2})
+    );
+    assert_eq!(
+        dlp_resp["reasons"],
+        json!([{"reasonKind": "regex", "matchCount": 6, "hurtCount": 5}])
+    );
+
+    db.execute(
+        "DELETE FROM public.admin_role_assignments WHERE user_id = $1 AND role_group_id = $2",
+        &[&actor, &role],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "DELETE FROM public.rule_applications WHERE mailbox_id = $1",
+        &[&mb],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "DELETE FROM public.user_sender_list WHERE user_id = $1",
+        &[&user_id],
+    )
+    .await
+    .unwrap();
+    db.execute("DELETE FROM public.messages WHERE mailbox_id = $1", &[&mb])
+        .await
+        .unwrap();
+}

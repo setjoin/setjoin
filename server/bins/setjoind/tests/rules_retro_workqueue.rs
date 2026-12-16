@@ -250,3 +250,523 @@ async fn two_workers_fence_chunks_reclaim_and_replay() -> Result<(), BoxError> {
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+#[tokio::test]
+async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
+) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("rules-cap-concurrency") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "cap-conc").await?;
+    let b = fixture::account(&owner, "cap-notify-fail").await?;
+    let mut created_admin_rules = Vec::<i64>::new();
+    let trigger_name = format!("trg_fail_rule_bell_{}", b.mailbox);
+    let fn_name = format!("public.fail_rule_bell_{}", b.mailbox);
+
+    let result = std::panic::AssertUnwindSafe(async {
+        owner
+            .execute(
+                "INSERT INTO public.rules (mailbox_id, name)
+                 SELECT $1, 'pad-' || g FROM generate_series(1, 99) AS g",
+                &[&a.mailbox],
+            )
+            .await?;
+
+        let mb_audit_before: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = $1 AND action = 'rule.create'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        let rule_seq_before: i64 = owner
+            .query_one(
+                "SELECT COALESCE((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = $1 AND datatype = 'Rule'), 0)",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        let bell_payload = format!("mailbox:{}:0:Rule", a.mailbox);
+        let bells_before: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.notify_intents WHERE channel = 'sync' AND payload = $1",
+                &[&bell_payload],
+            )
+            .await?
+            .get(0);
+
+        let c1 = db.connect().await?;
+        let c2 = db.connect().await?;
+        let c3 = db.connect().await?;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+        let b1 = barrier.clone();
+        let (mb1, u1) = (a.mailbox, a.user);
+        let f1 = async move {
+            b1.wait().await;
+            c1.query_one(
+                "SELECT public.rule_personal_create($1, $2, 'race-personal', true, 0, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)::text",
+                &[&mb1, &u1],
+            )
+            .await
+            .map(|r| r.get::<_, String>(0))
+        };
+
+        let b2 = barrier.clone();
+        let (mb2, u2) = (a.mailbox, a.user);
+        let f2 = async move {
+            b2.wait().await;
+            c2.query_one(
+                "SELECT public.rule_config_create($1, $2, 'race-admin', true, 0, 'server', false, '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)::text",
+                &[&u2, &mb2],
+            )
+            .await
+            .map(|r| r.get::<_, String>(0))
+        };
+
+        let b3 = barrier;
+        let (mb3, u3) = (a.mailbox, a.user);
+        let f3 = async move {
+            b3.wait().await;
+            c3.query_one(
+                "SELECT public.rule_config_forwarding_save($1, $2, NULL, NULL, 'race100@example.test', true)",
+                &[&u3, &mb3],
+            )
+            .await
+            .map(|r| r.get::<_, String>(0))
+        };
+
+        let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+        let mut successes = Vec::new();
+        let mut cap_errors = Vec::new();
+        for (idx, res) in [(1, r1), (2, r2), (3, r3)] {
+            match res {
+                Ok(id) => {
+                    let parsed: i64 = id.parse()?;
+                    if idx != 1 {
+                        created_admin_rules.push(parsed);
+                    }
+                    successes.push((idx, parsed));
+                }
+                Err(err) => {
+                    let db_err = err.as_db_error().ok_or("expected db error on cap race")?;
+                    assert_eq!(db_err.code().code(), "23514", "unexpected sqlstate: {db_err:?}");
+                    assert!(
+                        db_err.message().contains("rule limit reached for this mailbox"),
+                        "unexpected cap message: {}",
+                        db_err.message()
+                    );
+                    cap_errors.push(idx);
+                }
+            }
+        }
+        assert_eq!(successes.len(), 1, "expected exactly 1 winner, got {successes:?}");
+        assert_eq!(cap_errors.len(), 2, "expected 2 cap rejections, got {cap_errors:?}");
+
+        let rules_after: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.rules WHERE mailbox_id = $1 AND NOT is_transport_rule",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        assert_eq!(rules_after, 100);
+        let mb_audit_after: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = $1 AND action = 'rule.create'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        assert_eq!(mb_audit_after, mb_audit_before + 1);
+        let rule_seq_after: i64 = owner
+            .query_one(
+                "SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = $1 AND datatype = 'Rule'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        assert_eq!(rule_seq_after, rule_seq_before + 1);
+        let bells_after: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.notify_intents WHERE channel = 'sync' AND payload = $1",
+                &[&bell_payload],
+            )
+            .await?
+            .get(0);
+        assert_eq!(bells_after, bells_before + 1);
+
+        // Notification write failure rolls back all three entrypoints atomically.
+        let b_rules_before: i64 = owner
+            .query_one("SELECT count(*) FROM public.rules WHERE mailbox_id = $1", &[&b.mailbox])
+            .await?
+            .get(0);
+        let b_mb_audit_before: i64 = owner
+            .query_one("SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = $1", &[&b.mailbox])
+            .await?
+            .get(0);
+        let b_admin_audit_before: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.admin_audit_log WHERE user_id = $1 AND action = 'rule_config_create'",
+                &[&b.user],
+            )
+            .await?
+            .get(0);
+        let b_seq_before: i64 = owner
+            .query_one(
+                "SELECT COALESCE((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = $1 AND datatype = 'Rule'), 0)",
+                &[&b.mailbox],
+            )
+            .await?
+            .get(0);
+        let b_bell_payload = format!("mailbox:{}:0:Rule", b.mailbox);
+
+        owner
+            .batch_execute(&format!(
+                "CREATE FUNCTION {fn_name}() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'injected notify_intents failure'; END $$;
+                 CREATE TRIGGER {trigger_name} BEFORE INSERT ON public.notify_intents
+                 FOR EACH ROW WHEN (NEW.channel = 'sync' AND NEW.payload = '{b_bell_payload}')
+                 EXECUTE FUNCTION {fn_name}();"
+            ))
+            .await?;
+
+        let err_p = owner
+            .query_one(
+                "SELECT public.rule_personal_create($1, $2, 'nf-personal', true, 0, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)",
+                &[&b.mailbox, &b.user],
+            )
+            .await
+            .unwrap_err();
+        let msg_p = err_p.as_db_error().ok_or("expected db error")?.message().to_owned();
+        assert!(msg_p.contains("injected notify_intents failure"), "got: {msg_p}");
+
+        let err_a = owner
+            .query_one(
+                "SELECT public.rule_config_create($1, $2, 'nf-admin', true, 0, 'server', false, '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)",
+                &[&b.user, &b.mailbox],
+            )
+            .await
+            .unwrap_err();
+        let msg_a = err_a.as_db_error().ok_or("expected db error")?.message().to_owned();
+        assert!(msg_a.contains("injected notify_intents failure"), "got: {msg_a}");
+
+        let err_f = owner
+            .query_one(
+                "SELECT public.rule_config_forwarding_save($1, $2, NULL, NULL, 'nf@example.test', true)",
+                &[&b.user, &b.mailbox],
+            )
+            .await
+            .unwrap_err();
+        let msg_f = err_f.as_db_error().ok_or("expected db error")?.message().to_owned();
+        assert!(msg_f.contains("injected notify_intents failure"), "got: {msg_f}");
+
+        assert_eq!(
+            owner
+                .query_one("SELECT count(*) FROM public.rules WHERE mailbox_id = $1", &[&b.mailbox])
+                .await?
+                .get::<_, i64>(0),
+            b_rules_before
+        );
+        assert_eq!(
+            owner
+                .query_one("SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = $1", &[&b.mailbox])
+                .await?
+                .get::<_, i64>(0),
+            b_mb_audit_before
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.admin_audit_log WHERE user_id = $1 AND action = 'rule_config_create'",
+                    &[&b.user],
+                )
+                .await?
+                .get::<_, i64>(0),
+            b_admin_audit_before
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT COALESCE((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = $1 AND datatype = 'Rule'), 0)",
+                    &[&b.mailbox],
+                )
+                .await?
+                .get::<_, i64>(0),
+            b_seq_before
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.notify_intents WHERE channel = 'sync' AND payload = $1",
+                    &[&b_bell_payload],
+                )
+                .await?
+                .get::<_, i64>(0),
+            0
+        );
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = owner
+        .batch_execute(&format!(
+            "DROP TRIGGER IF EXISTS {trigger_name} ON public.notify_intents;
+             DROP FUNCTION IF EXISTS {fn_name}();"
+        ))
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2)",
+            &[
+                &format!("mailbox:{}:0:Rule", a.mailbox),
+                &format!("mailbox:{}:0:Rule", b.mailbox),
+            ],
+        )
+        .await;
+    if !created_admin_rules.is_empty() {
+        let _ = owner
+            .execute(
+                "DELETE FROM public.admin_audit_log WHERE target_type = 'rule' AND target_id = ANY($1)",
+                &[&created_admin_rules],
+            )
+            .await;
+    }
+    let _ = fixture::remove(&owner, &a).await;
+    let _ = fixture::remove(&owner, &b).await;
+    match result {
+        Ok(res) => res,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
+async fn real_chunked_sweep_mid_chunk_failure_retry_preserves_cursor_dedup_and_timeout(
+) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("rules-retro-midchunk") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "retro-midchunk").await?;
+    let worker = WorkerSupervisor::boot(
+        SupervisorConfig::new(db.worker_dsn()).with_node_id("rules-retro-midchunk"),
+    )
+    .await?;
+    let seq_name = format!("public.retro_midchunk_seq_{}", a.mailbox);
+    let fn_name = format!("public.fail_retro_midchunk_{}", a.mailbox);
+    let trg_name = format!("trg_fail_retro_midchunk_{}", a.mailbox);
+    let mut sweeps = Vec::new();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        owner
+            .execute(
+                "WITH ins AS (
+                     INSERT INTO public.messages (mailbox_id, folder_id, message_id, subject, from_addr, thread_id, raw_ref, received_at)
+                     SELECT $1, $2, '<midchunk-' || g || '@test>', 'midchunk-target', 'sender@midchunk.test',
+                            'midchunk-' || g, 'raw-midchunk-' || g, now() - (g || ' seconds')::interval
+                       FROM generate_series(1, 250) AS g
+                     RETURNING id, received_at
+                 )
+                 INSERT INTO public.message_tags (message_id, received_at, tag_id, added_by, is_primary)
+                 SELECT id, received_at, $2, 'delivery', true FROM ins",
+                &[&a.mailbox, &a.inbox],
+            )
+            .await?;
+        let rule_id: i64 = owner
+            .query_one(
+                "INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)
+                 VALUES ($1, 'midchunk-flag-archive', true,
+                         '[{\"field\":\"subject\",\"op\":\"equals\",\"value\":\"midchunk-target\"}]'::jsonb,
+                         '[{\"type\":\"flag\"},{\"type\":\"archive\"}]'::jsonb)
+                 RETURNING id",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+
+        let sweep = enqueue(&owner, a.mailbox, Some(rule_id)).await?;
+        sweeps.push(sweep.clone());
+        assert_eq!(progress(&owner, &sweep).await?, ("pending".into(), 0, 252));
+
+        owner
+            .batch_execute(&format!(
+                "CREATE SEQUENCE {seq_name};
+                 CREATE FUNCTION {fn_name}() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF nextval('{seq_name}') >= 5 THEN
+                         RAISE EXCEPTION 'injected mid-chunk transient error';
+                     END IF;
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER {trg_name} BEFORE INSERT ON public.mailbox_audit_log
+                 FOR EACH ROW WHEN (NEW.mailbox_id = {} AND NEW.action = 'rule.match')
+                 EXECUTE FUNCTION {fn_name}();",
+                a.mailbox
+            ))
+            .await?;
+
+        assert!(RulesRetroWorker.drain_once(worker.ctx()).await?);
+        let item_row = owner
+            .query_one(
+                "SELECT id, status, attempts FROM public.work_items WHERE kind = $1 AND payload->>'sweep_id' = $2",
+                &[&KIND, &sweep],
+            )
+            .await?;
+        let item_id: i64 = item_row.get(0);
+        assert_eq!(item_row.get::<_, String>(1), "pending");
+        assert_eq!(item_row.get::<_, i32>(2), 1);
+
+        let sweep_after_fail = owner
+            .query_one(
+                "SELECT status, processed, next_chunk_seq, cursor_received_at IS NULL, cursor_message_id IS NULL
+                   FROM public.rules_retro_sweeps WHERE id = $1::text::uuid",
+                &[&sweep],
+            )
+            .await?;
+        assert_eq!(sweep_after_fail.get::<_, String>(0), "pending");
+        assert_eq!(sweep_after_fail.get::<_, i64>(1), 0);
+        assert_eq!(sweep_after_fail.get::<_, i32>(2), 0);
+        assert!(sweep_after_fail.get::<_, bool>(3));
+        assert!(sweep_after_fail.get::<_, bool>(4));
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.rule_applications WHERE mailbox_id = $1 AND rule_id = $2",
+                    &[&a.mailbox, &rule_id],
+                )
+                .await?
+                .get::<_, i64>(0),
+            0
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.messages WHERE mailbox_id = $1 AND is_flagged",
+                    &[&a.mailbox],
+                )
+                .await?
+                .get::<_, i64>(0),
+            0
+        );
+
+        owner
+            .batch_execute(&format!(
+                "DROP TRIGGER {trg_name} ON public.mailbox_audit_log;
+                 DROP FUNCTION {fn_name}();
+                 DROP SEQUENCE {seq_name};"
+            ))
+            .await?;
+        owner
+            .execute(
+                "UPDATE public.work_items SET run_at = now() WHERE id = $1",
+                &[&item_id],
+            )
+            .await?;
+
+        assert!(RulesRetroWorker.drain_once(worker.ctx()).await?);
+        assert_eq!(progress(&owner, &sweep).await?, ("processing".into(), 200, 252));
+
+        // Execute chunk 2 inside a session carrying an explicit caller timeout and verify
+        // rules_retro_execute_chunk does not clobber caller statement_timeout.
+        let chunk2 = claim(&worker).await?;
+        let mut sess = db.connect().await?;
+        sess.batch_execute("SET statement_timeout = '4321ms'").await?;
+        {
+            let tx = sess.transaction().await?;
+            tx.batch_execute("SET LOCAL ROLE setjoin_worker").await?;
+            tx.batch_execute("SET LOCAL statement_timeout = '20000ms'").await?;
+            let status: String = tx
+                .query_one(
+                    EXECUTE,
+                    &[
+                        &chunk2.id,
+                        &i64::from(chunk2.claim_generation),
+                        &worker.ctx().node_id,
+                    ],
+                )
+                .await?
+                .get(0);
+            assert_eq!(status, "done");
+            tx.commit().await?;
+        }
+        let preserved: String = sess.query_one("SHOW statement_timeout", &[]).await?.get(0);
+        assert_eq!(preserved, "4321ms");
+        sess.batch_execute("RESET statement_timeout").await?;
+        assert_eq!(progress(&owner, &sweep).await?, ("done".into(), 252, 252));
+
+        let dedup = owner
+            .query_one(
+                "SELECT count(*), count(DISTINCT message_id) FROM public.rule_applications WHERE mailbox_id = $1 AND rule_id = $2",
+                &[&a.mailbox, &rule_id],
+            )
+            .await?;
+        assert_eq!(dedup.get::<_, i64>(0), 250);
+        assert_eq!(dedup.get::<_, i64>(1), 250);
+        let audit_dedup = owner
+            .query_one(
+                "SELECT count(*), count(*) FILTER (WHERE (details->>'rule_id')::bigint = $2)
+                   FROM public.mailbox_audit_log WHERE mailbox_id = $1 AND action = 'rule.match'",
+                &[&a.mailbox, &rule_id],
+            )
+            .await?;
+        assert_eq!(audit_dedup.get::<_, i64>(0), 250);
+        assert_eq!(audit_dedup.get::<_, i64>(1), 250);
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.messages WHERE mailbox_id = $1 AND is_flagged",
+                    &[&a.mailbox],
+                )
+                .await?
+                .get::<_, i64>(0),
+            250
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.message_tags mt
+                      JOIN public.messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
+                     WHERE m.mailbox_id = $1 AND m.subject = 'midchunk-target' AND mt.tag_id = $2",
+                    &[&a.mailbox, &a.inbox],
+                )
+                .await?
+                .get::<_, i64>(0),
+            0
+        );
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = owner
+        .batch_execute(&format!(
+            "DROP TRIGGER IF EXISTS {trg_name} ON public.mailbox_audit_log;
+             DROP FUNCTION IF EXISTS {fn_name}();
+             DROP SEQUENCE IF EXISTS {seq_name};"
+        ))
+        .await;
+    for table in ["work_items", "work_dead_letters"] {
+        let _ = owner
+            .execute(
+                &format!(
+                    "DELETE FROM public.{table} WHERE kind = $1 AND payload->>'sweep_id' = ANY($2)"
+                ),
+                &[&KIND, &sweeps],
+            )
+            .await;
+    }
+    let _ = owner
+        .execute(
+            "DELETE FROM public.message_trace WHERE message_id LIKE '<midchunk-%@test>'",
+            &[],
+        )
+        .await;
+    let _ = fixture::remove(&owner, &a).await;
+    worker.shutdown().await?;
+    match result {
+        Ok(res) => res,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}

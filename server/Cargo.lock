@@ -5600,6 +5600,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "jiff",
+ "proptest",
  "reqwest",
  "ring",
  "serde",
@@ -6220,6 +6221,7 @@ dependencies = [
  "mailparse",
  "num-bigint 0.4.6",
  "pbkdf2 0.12.2",
+ "proptest",
  "reqwest",
  "ring",
  "rpassword",
