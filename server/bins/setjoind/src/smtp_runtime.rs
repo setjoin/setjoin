@@ -520,6 +520,13 @@ async fn watch_smtp_switch<F: std::future::Future<Output = ()>>(
     }
 }
 
+fn inbound_batch_warning(inbound_count: usize) -> Option<&'static str> {
+    (inbound_count > 0).then_some(
+        "SMTP warning: inbound FTRL batching INCREASES MEMORY FOOTPRINT when ML scoring is active. \
+         Each inbound connection can retain up to 50 user models until the batch ends.",
+    )
+}
+
 impl SmtpRuntime {
     /// Multiplex `session_revoke` onto a shared [`setjoin_pg::ListenHub`] (#543).
     pub fn with_listen_hub(mut self, hub: setjoin_pg::ListenHub) -> Self {
@@ -551,6 +558,9 @@ impl SmtpRuntime {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
                 }
             }
+        }
+        if let Some(warning) = inbound_batch_warning(self.inbound.len()) {
+            eprintln!("{warning}");
         }
         let mut tasks = tokio::task::JoinSet::new();
         {
@@ -694,6 +704,22 @@ mod tests {
             inbound_config(&env(&[("JWT_SECRET", "x".repeat(40).as_str())]), cache()).unwrap();
         assert!(master.links.is_none());
         assert!(inbound_config(&env(&[("SMTP_LINK_PROTECT_KEY", "short")]), cache()).is_err());
+    }
+
+    #[test]
+    fn inbound_batch_warning_is_absent_without_inbound_listeners() {
+        // A submission socket is separate from the inbound listener collection.
+        assert_eq!(inbound_batch_warning(0), None);
+    }
+
+    #[test]
+    fn inbound_batch_warning_is_single_for_one_or_two_listeners() {
+        for count in [1, 2] {
+            assert_eq!(
+                inbound_batch_warning(count),
+                Some("SMTP warning: inbound FTRL batching INCREASES MEMORY FOOTPRINT when ML scoring is active. Each inbound connection can retain up to 50 user models until the batch ends.")
+            );
+        }
     }
 
     #[test]

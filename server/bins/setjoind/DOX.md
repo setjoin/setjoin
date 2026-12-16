@@ -883,6 +883,10 @@ DAV, Drive Basic auth, IMAP and SMTP. Policies use its live `feature_toggles`
 snapshot. Configure `SMTP_INBOUND_MAX_CONNS`,
 `SMTP_SUBMISSION_MAX_CONNS`, `SMTP_PER_USER_MAX_CONNS`, `SMTP_INBOUND_TLS_ENFORCE`,
 `SMTP_TLS_CERT_FILE`/`SMTP_TLS_KEY_FILE` or TLS_CERT/TLS_KEY, and the derived link-protect keys; no master secret, so HS256 auth/device/attachment secrets stay unset and the /link-protect click route and forward un-rewrite use the derived keys). Submission revocation reuses `SessionDenylist::attach_protocol`.
+After startup checks, a runtime with one or both inbound sockets writes one
+FTRL memory warning to stderr before spawning listener tasks. Submission alone
+does not trigger it. When `feature.ml_spam` is active, each inbound connection
+can retain up to 50 user models in its [scoring batch](../../crates/spam/DOX.md).
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
 OIDC OP completion POST (#523, owner-approved security fix 2026-11-05):
 The native auth listener registers both `GET /auth/oidc/op/complete` and

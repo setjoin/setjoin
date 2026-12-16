@@ -11,9 +11,11 @@ import hmac
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -21,10 +23,14 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 
-from systemd_fixture import registered, render
+from systemd_fixture import registered, render, show
 
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE = ROOT / "server/crates/protocols/smtp/oracle"
+FTRL_WARNING = (
+    "SMTP warning: inbound FTRL batching INCREASES MEMORY FOOTPRINT when ML scoring is active. "
+    "Each inbound connection can retain up to 50 user models until the batch ends."
+)
 
 
 def run(*args, **kw):
@@ -53,15 +59,22 @@ class Store(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_HEAD(self):
-        body = self.server.blobs.get(self.path)
+        with self.server.lock:
+            # The startup probe checks the bucket itself before any SMTP PUT.
+            if self.path == "/mailblobs/":
+                self.server.bucket_heads += 1
+                body = b""
+            else:
+                body = self.server.blobs.get(self.path)
         self.send_response(200 if body is not None else 404)
         self.send_header("Content-Length", str(len(body or b"")))
         self.end_headers()
 
     def do_PUT(self):
-        self.server.blobs[self.path] = self.rfile.read(
-            int(self.headers["Content-Length"])
-        )
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with self.server.lock:
+            self.server.puts.append(self.path)
+            self.server.blobs[self.path] = body
         self.send_response(200)
         self.end_headers()
 
@@ -279,7 +292,60 @@ def compare_effects(dsn, case, data, expected):
     }
 
 
-def verify(binary):
+def reset_store(store):
+    with store.lock:
+        store.bucket_heads = 0
+        store.puts = []
+        store.blobs = {}
+
+
+def check_store(store, raw):
+    with store.lock:
+        bucket_heads = store.bucket_heads
+        puts = tuple(store.puts)
+        blobs = store.blobs.copy()
+    path = f"/mailblobs/{blob_key(raw)}"
+    assert bucket_heads >= 1
+    assert puts == (path,)
+    assert blobs == {path: raw}
+
+
+def check_smtps(port, fixture):
+    context = ssl.create_default_context(cafile=fixture / "ca.pem")
+    with (
+        socket.create_connection(("127.0.0.1", port), timeout=10) as stream,
+        context.wrap_socket(stream, server_hostname="localhost") as secure,
+        secure.makefile("rb") as reader,
+    ):
+        assert reader.readline(512) == b"220 mailserver ESMTP\r\n"
+        secure.sendall(b"QUIT\r\n")
+        assert reader.readline(512) == b"221 Bye\r\n"
+
+
+def check_startup_warning(service, invocation, pid):
+    subprocess.run(["journalctl", "--sync"], check=True, timeout=30)
+    logs = subprocess.run(
+        [
+            "journalctl",
+            "--no-pager",
+            "-o",
+            "cat",
+            f"_SYSTEMD_INVOCATION_ID={invocation}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout
+    assert show(service, "InvocationID") == invocation
+    assert int(show(service, "MainPID")) == pid
+    assert logs.count("INCREASES MEMORY FOOTPRINT") == 1, (
+        "missing or duplicate startup FTRL batch warning"
+    )
+    assert logs.splitlines().count(FTRL_WARNING) == 1
+
+
+def verify_variant(binary, implicit_tls, invocations):
     os.umask(0o077)
     dsn = os.environ["TEST_DB_DSN"]
     app_dsn = os.environ["DB_APP_DSN"]
@@ -300,6 +366,7 @@ def verify(binary):
         peer(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Clam)) as clam,
         peer(socketserver.UDPServer(("127.26.5.26", 53), DNS)),
     ):
+        store.lock = threading.Lock()
         directory = Path(path)
         directory.chmod(0o755)
         executable = directory / "setjoind"
@@ -315,11 +382,14 @@ def verify(binary):
             shutil.copyfile(fixture / original, directory / target)
             (directory / target).chmod(0o644)
         reservations = []
-        for _ in range(3):
+        for _ in range(4 if implicit_tls else 3):
             sock = socket.socket()
             sock.bind(("127.0.0.1", 0))
             reservations.append(sock)
-        http_port, smtp, submission = [s.getsockname()[1] for s in reservations]
+        ports = [s.getsockname()[1] for s in reservations]
+        assert len(set(ports)) == len(ports)
+        http_port, smtp, submission = ports[:3]
+        smtps_addr = f"127.0.0.1:{ports[3]}" if implicit_tls else ""
         config = directory / "config.env"
         config.write_text(
             f"DB_ENCRYPTION_KEY={'22' * 32}\nAUDIT_HMAC_KEY={'33' * 32}\n"
@@ -330,7 +400,7 @@ def verify(binary):
             "IMAP_ADDR=\nIMAP_TLS_ADDR=\n"
             f"SMTP_INBOUND_ADDR=127.0.0.1:{smtp}\n"
             f"SMTP_SUBMISSION_ADDR=127.0.0.1:{submission}\n"
-            "SMTP_INBOUND_TLS_ADDR=\n"
+            f"SMTP_INBOUND_TLS_ADDR={smtps_addr}\n"
             f"CLAMAV_ADDR=127.0.0.1:{clam.server_address[1]}\n"
             "SANDBOX_FAIL_MODE=\n"
             "JWT_SECRET=smtp6-joint-secret-32-bytes-minimum\n"
@@ -344,12 +414,17 @@ def verify(binary):
         credentials.write_text(f"DB_WORKER_DSN={worker_dsn}\n")
         credentials.chmod(0o600)
         units = render(directory, "http,protocols,workers", http_port, smtp=True)
+        incoming = [f"{directory.name}-smtp.socket"]
+        if implicit_tls:
+            incoming.append(f"{directory.name}-smtps.socket")
         assert set(units) == {
             service,
             f"{directory.name}.socket",
-            f"{directory.name}-smtp.socket",
+            *incoming,
             f"{directory.name}-submission.socket",
         }
+        for unit in incoming:
+            assert f"Service={service}" in units[unit].splitlines()
         units[service] += (
             f"\n[Service]\nBindReadOnlyPaths={resolver}:/etc/resolv.conf\n"
         )
@@ -366,6 +441,7 @@ def verify(binary):
                     if case.get("setup_sql"):
                         sql(dsn, case["setup_sql"])
                     flags = dict(case["mail_auth"])
+                    flags.pop("feature.spam_model_batch_load", None)
                     flags["feature.smtp_inbound"] = True
                     flags["feature.smtp_submission"] = True
                     # Pin the exercised runtime branches even when a feature
@@ -388,11 +464,30 @@ def verify(binary):
                         f"INSERT INTO feature_toggles(key,enabled) VALUES {values} "
                         "ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
                     )
+                    assert (
+                        sql(
+                            dsn,
+                            "SELECT NOT EXISTS (SELECT 1 FROM feature_toggles "
+                            "WHERE key='feature.spam_model_batch_load')",
+                        )
+                        == "t"
+                    )
                     baseline = observe(dsn, "observe.sql")
-                    store.blobs = {}
+                    assert show(service, "ActiveState") == "inactive"
+                    reset_store(store)
                     clam.scans = []
                     clam.reply = case["pipeline"]["clam_reply"]
                     run("systemctl", "start" if generation == 0 else "restart", service)
+                    invocation = show(service, "InvocationID")
+                    assert re.fullmatch(r"[0-9a-f]{32}", invocation)
+                    assert int(invocation, 16) and invocation not in invocations
+                    invocations.add(invocation)
+                    pid = int(show(service, "MainPID"))
+                    assert pid > 0
+                    for unit in incoming:
+                        assert show(unit, "ActiveState") == "active"
+                    if implicit_tls:
+                        check_smtps(ports[3], fixture)
                     with socket.create_connection(
                         ("127.0.0.1", smtp), timeout=20
                     ) as connection:
@@ -400,11 +495,9 @@ def verify(binary):
                         with connection.makefile("rb") as reader:
                             raw = exchange(connection, reader, case)
                     assert clam.scans == [raw]
-                    assert store.blobs == {f"/mailblobs/{blob_key(raw)}": raw}
+                    check_store(store, raw)
                     compare_effects(dsn, case, raw, baseline)
-                    pid = int(
-                        run("systemctl", "show", service, "-p", "MainPID", "--value")
-                    )
+                    assert int(show(service, "MainPID")) == pid
                     status = dict(
                         line.split(":", 1)
                         for line in Path(f"/proc/{pid}/status").read_text().splitlines()
@@ -420,13 +513,7 @@ def verify(binary):
                         assert connection.recv(4096).startswith(
                             b"220 mailserver ESMTP submission ready"
                         )
-                    if generation == 0:
-                        logs = run(
-                            "journalctl", "-u", service, "--no-pager", "-o", "cat"
-                        )
-                        assert "INCREASES MEMORY FOOTPRINT" in logs, (
-                            "missing startup FTRL batch warning"
-                        )
+                    check_startup_warning(service, invocation, pid)
                     print(
                         "SYSTEMD-SMTP-PASS",
                         case["name"],
@@ -458,6 +545,14 @@ def verify(binary):
                     (ORACLE / "cleanup.sql").read_text()
                     + f"DELETE FROM feature_toggles WHERE NOT ({quote(previous)}::jsonb ? key); UPDATE feature_toggles f SET enabled=(v.value)::boolean FROM jsonb_each_text({quote(previous)}::jsonb) v WHERE f.key=v.key;",
                 )
+    print("SYSTEMD-SMTP-VARIANT-PASS inbound", len(incoming), flush=True)
+
+
+def verify(binary):
+    invocations = set()
+    for implicit_tls in (False, True):
+        verify_variant(binary, implicit_tls, invocations)
+    assert len(invocations) == 4
     print(
         "SMTP systemd: PASS (default rendered sockets, protocol transcripts, capability-empty service, restart)"
     )
