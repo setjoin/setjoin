@@ -9,6 +9,8 @@ CREATE OR REPLACE FUNCTION rule_config_delete(
 ) RETURNS BOOLEAN AS $$
 DECLARE
     v_before jsonb;
+    v_mailbox_id bigint;
+    v_is_transport boolean;
 BEGIN
     DELETE FROM public.rules
      WHERE id = p_rule_id
@@ -18,9 +20,11 @@ BEGIN
           ))
          OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
        )
-    RETURNING jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+    RETURNING mailbox_id,
+              is_transport_rule,
+              jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
                                  'is_transport_rule', is_transport_rule)
-      INTO v_before;
+      INTO v_mailbox_id, v_is_transport, v_before;
 
     IF NOT FOUND THEN
         RETURN FALSE;
@@ -30,6 +34,10 @@ BEGIN
     PERFORM audit_write(
         p_actor, 'rule_config_delete', 'rule', p_rule_id,
         v_before, NULL, NULL, NULL, 'core');
+
+    IF NOT COALESCE(v_is_transport, FALSE) AND v_mailbox_id IS NOT NULL THEN
+        PERFORM public.rule_personal_changed(v_mailbox_id, p_actor, 'rule.delete', p_rule_id);
+    END IF;
 
     RETURN TRUE;
 END;

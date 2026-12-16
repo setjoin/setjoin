@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(27);
+SELECT plan(39);
 
 SELECT mk_account('v337-a') AS mb, mk_account('v337-b') AS mb_b \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
@@ -12,9 +12,15 @@ SELECT throws_ok(
 SELECT throws_ok(
     $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{}}]'::jsonb, false)$$,
     '22P02', 'move_to requires exactly one of folder or role', 'validation rejects move_to with neither selector');
-SELECT lives_ok(
+SELECT throws_ok(
     $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"folder":"Archive"}}]'::jsonb, true)$$,
-    'validation accepts move_to with folder only');
+    '22P02', 'use the archive action instead of move_to Archive', 'validation rejects move_to with folder Archive');
+SELECT throws_ok(
+    $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"role":"Archive"}}]'::jsonb, true)$$,
+    '22P02', 'use the archive action instead of move_to Archive', 'validation rejects move_to with role Archive');
+SELECT lives_ok(
+    $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"folder":"Trash"}}]'::jsonb, true)$$,
+    'validation accepts move_to with folder Trash');
 SELECT lives_ok(
     $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"role":"Inbox"}}]'::jsonb, true)$$,
     'validation accepts move_to with role only');
@@ -74,6 +80,28 @@ SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id 
       AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
     'Trash', 'role=Trash hiding preview matches Trash execution destination');
 
+-- Missing destination parity: non-existent move_to tag neither warns in personal replay nor moves mail out of Inbox.
+SELECT ok(public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+    '{"type":"move_to","params":{"role":"Inbox"}}'::jsonb, :dual_rule, true)
+    AND public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+    '{"type":"flag"}'::jsonb, :dual_rule, true),
+    'reset dual_msg to flagged Inbox before missing-destination replay parity');
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT is((public.rule_personal_replay(:mb,
+    '[{"field":"subject","op":"equals","value":"Dual key"}]'::jsonb,
+    '[{"type":"move_to","params":{"folder":"NoSuchFolder"}}]'::jsonb)->>'hurtCount')::int,
+    0, 'personal replay does not warn when move_to destination tag is absent');
+RESET ROLE;
+SELECT is(public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+    '{"type":"move_to","params":{"folder":"NoSuchFolder"}}'::jsonb, :dual_rule, true),
+    false, 'rule_apply_action returns false for missing move_to destination');
+SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+    WHERE mt.message_id = :dual_msg AND mt.received_at = :'dual_rec'::timestamptz
+      AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
+    'Inbox', 'missing destination leaves flagged message in Inbox matching zero hurtCount');
+
 -- P4: admin_transport_replay handles mixed numeric and ordinary subjects safely.
 INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, subject, raw_ref, received_at)
 VALUES (:mb, :inbox, '<v337-num@test>', 'sender@test', 'v337-num', '250', 'raw/v337-num', now()),
@@ -115,6 +143,21 @@ SELECT public.rule_config_create(:actor, NULL, 'v337-transport-convert', false, 
 SELECT throws_ok(
     format($$SELECT public.rule_config_update(%s, %s, %s, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)$$, :actor, :tr_conv, :mb),
     '23514', 'rule limit reached for this mailbox', 'converting transport rule into full mailbox respects 100-rule cap');
+
+-- P2-05: admin deletion of a mailbox-bound personal rule emits rule.delete owner sync and audit while transport delete stays admin-only.
+SELECT (SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule') AS del_seq_before \gset
+SELECT ok(public.rule_config_delete(:actor, :'fw_rule'::bigint),
+    'rule_config_delete removes mailbox-bound personal rule');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = :mb AND action = 'rule.delete' AND (details->>'rule_id')::bigint = :'fw_rule'::bigint),
+    1::bigint, 'rule_config_delete writes mailbox_audit_log rule.delete for personal rule');
+SELECT is((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule'),
+    :del_seq_before + 1::bigint, 'rule_config_delete bumps Rule entity state for personal rule');
+SELECT ok(public.rule_config_delete(:actor, :tr_conv),
+    'rule_config_delete removes transport rule');
+SELECT is((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule'),
+    :del_seq_before + 1::bigint, 'deleting transport rule does not bump mailbox Rule state');
+SELECT is((SELECT count(*) FROM public.admin_audit_log WHERE user_id = :actor AND action = 'rule_config_delete' AND target_id = :tr_conv),
+    1::bigint, 'deleting transport rule records admin_audit_log row');
 
 -- P1: WorkQueue sweep propagates unexpected action/attribution errors while still skipping invalid per-message numeric casts.
 INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)

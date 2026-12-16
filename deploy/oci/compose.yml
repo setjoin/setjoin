@@ -82,3 +82,35 @@ services:
       - /etc/setjoin/oci/backup/mailctl:/var/lib/setjoin/.mailctl:ro
       - /etc/setjoin/oci/backup/recovery:/run/recovery:ro
       - /etc/setjoin/oci/backup/proofs:/run/proofs:ro
+
+  legacy-backup:
+    profiles: ["legacy-backup"]
+    image: ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}
+    user: "setjoin:setjoin"
+    entrypoint: ["/candidate/mailctl"]
+    network_mode: host
+    restart: "no"
+    tty: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: /etc/setjoin/oci/recovery-store.env
+        required: false
+      - path: /etc/setjoin/oci/backup/backup.env
+        required: false
+    environment:
+      SETJOIN_CONTROL_SOCKET: /run/setjoin/control.sock
+      BACKUP_ACCESS_KEY_FILE: /run/recovery/access
+      BACKUP_SECRET_KEY_FILE: /run/recovery/secret
+      RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
+      DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /run/setjoin:/run/setjoin:rw
+      - /etc/setjoin/release-roots.json:/etc/setjoin/release-roots.json:ro
+      - /etc/setjoin/oci/backup/mailctl:/var/lib/setjoin/.mailctl:ro
+      - /etc/setjoin/oci/backup/recovery:/run/recovery:ro
+      - /etc/setjoin/oci/backup/proofs:/run/proofs:ro

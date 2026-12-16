@@ -268,6 +268,82 @@ record_state() {
     receipt_manifest "$destination" > "$destination/receipt"
 }
 
+preserve_legacy_control_projection() {
+    local source_env="$1" prior_env="$2" rendered="$3"
+    [ -f "$prior_env" ] && [ ! -L "$prior_env" ] || return 0
+    python3 - "$source_env" "$prior_env" "$rendered" <<'PY'
+import sys
+from pathlib import Path
+
+source_path, prior_path, rendered_path = (Path(p) for p in sys.argv[1:4])
+
+def read_env_map(path: Path) -> dict[str, str]:
+    out = {}
+    if not path.is_file() or path.is_symlink():
+        return out
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+def unquote(val: str) -> tuple[str, str]:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1], val[0]
+    return val, '"'
+
+prior = read_env_map(prior_path)
+prior_workers_raw, _ = unquote(prior.get("RUST_WORKERS_ON", ""))
+prior_workers = [w.strip() for w in prior_workers_raw.split(",") if w.strip()]
+has_setup_control = "setup-control" in prior_workers
+prior_socket_raw = prior.get("SETJOIN_CONTROL_SOCKET", "")
+prior_socket, _ = unquote(prior_socket_raw)
+if not has_setup_control and not prior_socket:
+    sys.exit(0)
+
+source = read_env_map(source_path)
+source_socket, _ = unquote(source.get("SETJOIN_CONTROL_SOCKET", ""))
+lines = rendered_path.read_text(encoding="utf-8").splitlines()
+out = []
+saw_workers = False
+saw_socket = False
+changed = False
+
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and line.startswith("RUST_WORKERS_ON="):
+        saw_workers = True
+        if has_setup_control:
+            val, quote = unquote(line.split("=", 1)[1].strip())
+            workers = [w.strip() for w in val.split(",") if w.strip()]
+            if "setup-control" not in workers:
+                workers.append("setup-control")
+                out.append(f"RUST_WORKERS_ON={quote}{','.join(workers)}{quote}")
+                changed = True
+                continue
+    elif stripped and not stripped.startswith("#") and line.startswith("SETJOIN_CONTROL_SOCKET="):
+        saw_socket = True
+        if prior_socket and not source_socket:
+            val, _ = unquote(line.split("=", 1)[1].strip())
+            if not val:
+                out.append(f"SETJOIN_CONTROL_SOCKET={prior_socket_raw}")
+                changed = True
+                continue
+    out.append(line)
+
+if has_setup_control and not saw_workers:
+    out.append('RUST_WORKERS_ON="setup-control"')
+    changed = True
+if prior_socket and not source_socket and not saw_socket:
+    out.append(f"SETJOIN_CONTROL_SOCKET={prior_socket_raw}")
+    changed = True
+if changed:
+    rendered_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+}
+
 stage_refresh() {
     local next="$1" CONFIG_ENV="$1/source" name
     mkdir "$next" "$next/config" "$next/units"
@@ -287,6 +363,7 @@ stage_refresh() {
     cache=$(tls_import_cache_dir "$CONFIG_ENV")
     validate_tls_cache_target "$cache"
     render_setjoind_env "$next/config/setjoind.env"
+    preserve_legacy_control_projection "$CONFIG_ENV" "$SETJOIND_ENV" "$next/config/setjoind.env"
     render_setjoind_auth_env "$next/config/setjoind-auth.env" "$CONFIG_ENV" "$DB_CRED_FILE"
     # Adopt older installations without editing the operator's source. The
     # private projection is already included in refresh receipts and rollback.

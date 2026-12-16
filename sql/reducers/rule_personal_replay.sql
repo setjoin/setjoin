@@ -22,7 +22,20 @@ BEGIN
 
     PERFORM public.rule_validate_conditions(p_conditions, true);
     PERFORM public.rule_validate_actions(p_actions, true);
-    v_hiding := public.rule_hides_message(p_actions);
+    SELECT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(p_actions) a
+         WHERE a->>'type' IN ('archive','delete','discard','mute_thread')
+            OR (
+                a->>'type' = 'move_to'
+                AND COALESCE(NULLIF(a->'params'->>'folder', ''), NULLIF(a->'params'->>'role', ''))
+                    IS DISTINCT FROM 'Inbox'
+                AND EXISTS (
+                    SELECT 1 FROM public.tags t
+                     WHERE t.mailbox_id = p_mailbox_id
+                       AND t.name = COALESCE(NULLIF(a->'params'->>'folder', ''), NULLIF(a->'params'->>'role', ''))
+                )
+            )
+    ) INTO v_hiding;
     v_filter_protected := p_conditions @? '$.** ? (@.field == "protected")';
     v_body := p_conditions @? '$.** ? (@.field == "body")';
 

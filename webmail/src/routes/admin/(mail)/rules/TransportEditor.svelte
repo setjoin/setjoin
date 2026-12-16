@@ -10,11 +10,12 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { createTransportRule, type TransportDraft } from '$lib/admin/policy-replay';
 
-	let { rule, close, saved, onBusyChange }: {
+	let { rule, close, saved, onBusyChange, disabled = false }: {
 		rule: AdminRule | null;
 		close: () => void;
 		saved: () => Promise<void>;
 		onBusyChange?: (busy: boolean) => void;
+		disabled?: boolean;
 	} = $props();
 	const initial = untrack(() => rule);
 	let name = $state(initial?.name ?? '');
@@ -59,7 +60,7 @@
 
 	async function save(event: SubmitEvent) {
 		event.preventDefault();
-		if (!draft || !name.trim() || saving) return;
+		if (!draft || !name.trim() || saving || disabled) return;
 		saving = true;
 		failed = false;
 		try {
@@ -79,8 +80,8 @@
 
 <Card title={t(initial ? 'policyReplay.editRule' : 'policyReplay.newRule')}>
 	{#snippet children()}
-		<form class="editor" onsubmit={save} oninput={() => { if (!saving) { dirty = true; failed = false; } }}>
-			<fieldset class="editor" disabled={saving}>
+		<form class="editor" onsubmit={save} oninput={() => { if (!saving && !disabled) { dirty = true; failed = false; } }}>
+			<fieldset class="editor" disabled={saving || disabled}>
 				<Input label={t('policyReplay.name')} required maxlength={200} bind:value={name} />
 				{#if custom}
 					<p>{t('policyReplay.jsonHint')}</p>
@@ -103,8 +104,8 @@
 				{#if !initial}<p>{t('policyReplay.newDisabled')}</p>{/if}
 				{#if failed}<p role="alert">{t('policyReplay.saveFailed')}</p>{/if}
 				<div>
-					<Button type="submit" size="sm" disabled={!draft || !name.trim() || saving}>{t('rules.save')}</Button>
-					<Button type="button" variant="ghost" size="sm" onclick={close} disabled={saving}>{t('common.cancel')}</Button>
+					<Button type="submit" size="sm" disabled={!draft || !name.trim() || saving || disabled}>{t('rules.save')}</Button>
+					<Button type="button" variant="ghost" size="sm" onclick={close} disabled={saving || disabled}>{t('common.cancel')}</Button>
 				</div>
 			</fieldset>
 		</form>

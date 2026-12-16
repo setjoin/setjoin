@@ -122,6 +122,9 @@ BEGIN
                 IF (v_params ? 'folder') = (v_params ? 'role') THEN
                     RAISE invalid_text_representation USING MESSAGE = 'move_to requires exactly one of folder or role';
                 END IF;
+                IF lower(btrim(COALESCE(v_params->>'folder', v_params->>'role', ''))) = 'archive' THEN
+                    RAISE invalid_text_representation USING MESSAGE = 'use the archive action instead of move_to Archive';
+                END IF;
             WHEN 'forward_to', 'redirect', 'bcc' THEN
                 v_keys := ARRAY['address'];
                 IF NOT COALESCE(public.rule_forwarding_address_valid(v_params->'address'), false)

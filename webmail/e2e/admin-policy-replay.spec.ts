@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Page } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
 import { test, expect } from './fixtures/test';
 import { apiToken, loginAsAdmin, psql } from './helpers';
 
@@ -11,33 +11,61 @@ async function replay(page: Page, path: string) {
 	return response;
 }
 
+async function setEmail(
+	request: APIRequestContext, token: string, accountId: string, changes: Record<string, unknown>
+) {
+	const res = await request.post('/jmap', {
+		headers: { Authorization: `Bearer ${token}` },
+		data: {
+			using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
+			methodCalls: [['Email/set', { accountId, ...changes }, 'set']]
+		}
+	});
+	expect(res.status()).toBe(200);
+	const { methodResponses } = await res.json();
+	expect(methodResponses[0][0]).toBe('Email/set');
+	return methodResponses[0][1] as { updated?: Record<string, unknown>; destroyed?: string[] };
+}
+
 test.describe('Unsaved mail policy previews @admin', () => {
-	test('transport preview, explicit save and unsaved edit', async ({ page }) => {
+	test('transport preview, explicit save and unsaved edit', async ({ page, workerUser, request }) => {
 		const token = `AdminHurt802-${randomUUID()}`;
 		const name = `Replay ${randomUUID()}`;
 		const subject = `${token} target`;
-		const rowMb = psql(`SELECT id || ',' || user_id || ',' || email FROM public.mailboxes WHERE email = 'alice@test.local' AND is_primary`);
+		const workerToken = await apiToken(request, workerUser.email, workerUser.password);
+		const rowMb = psql(`SELECT id || ',' || user_id || ',' || email FROM public.mailboxes WHERE email = '${workerUser.email}' AND is_primary`);
 		const [mailbox, userId, email] = rowMb.split(',');
 		expect(mailbox).toMatch(/^\d+$/);
 		expect(userId).toMatch(/^\d+$/);
 		const trustedSender = `trusted-${token}@sender.test`;
 		const overlapSender = `overlap-${token}@sender.test`;
 		const rescuedSender = `rescued-${token}@sender.test`;
-		const deliverMsg = (suffix: string, sender: string) => psql(`SELECT deliver('${token}-${suffix}', '<${token}-${suffix}@test.local>', '${sender}',
-			'Sender', '${email}', '[]', '[]', '[]', '${subject} ${suffix}', NULL, NULL, 'private-${token}',
-			NULL, 200, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)`);
 		let ruleId: number | undefined;
 		const ids: string[] = [];
+		const deliverMsg = (suffix: string, sender: string) => {
+			const id = psql(`SELECT deliver('${token}-${suffix}', '<${token}-${suffix}@test.local>', '${sender}',
+				'Sender', '${email}', '[]', '[]', '[]', '${subject} ${suffix}', NULL, NULL, 'private-${token}',
+				NULL, 200, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)`);
+			expect(id).toMatch(/^\d+$/);
+			ids.push(id);
+			return id;
+		};
 		try {
 			const ordinaryId = deliverMsg('ordinary', 'ordinary@sender.test');
 			const markedId = deliverMsg('marked', 'marked@sender.test');
 			const repliedId = deliverMsg('replied', 'replied@sender.test');
-			const trustedId = deliverMsg('trusted', trustedSender);
+			deliverMsg('trusted', trustedSender);
 			const rescuedId = deliverMsg('rescued', rescuedSender);
 			const overlapId = deliverMsg('overlap', overlapSender);
-			ids.push(ordinaryId, markedId, repliedId, trustedId, rescuedId, overlapId);
 
-			psql(`UPDATE public.messages SET is_flagged = true WHERE mailbox_id = ${mailbox} AND id IN (${markedId}, ${overlapId})`);
+			expect(ordinaryId).toMatch(/^\d+$/);
+			const flagged = await setEmail(request, workerToken, mailbox, {
+				update: {
+					[markedId]: { 'keywords/$flagged': true },
+					[overlapId]: { 'keywords/$flagged': true }
+				}
+			});
+			expect(Object.keys(flagged.updated ?? {})).toEqual([markedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
 			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe'), (${userId}, '${overlapSender}', 'safe') ON CONFLICT DO NOTHING`);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
@@ -94,13 +122,19 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			}
 			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender IN ('${trustedSender}', '${overlapSender}')`);
 			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
-			psql(`DELETE FROM public.messages WHERE mailbox_id = ${mailbox} AND id IN (${ids.join(',') || '0'})`);
+			if (ids.length) {
+				for (const phase of ['trash', 'destroy']) {
+					const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
+					expect(deleted.destroyed, phase).toEqual(expect.arrayContaining(ids));
+				}
+			}
 		}
 	});
 
-	test('DLP preview returns counts only, reflects edits and leaves patterns alone', async ({ page, request }) => {
+	test('DLP preview returns counts only, reflects edits and leaves patterns alone', async ({ page, workerUser, request }) => {
 		const token = `DlpHurt802-${randomUUID()}`;
-		const rowMb = psql(`SELECT id || ',' || user_id || ',' || email FROM public.mailboxes WHERE email = 'alice@test.local' AND is_primary`);
+		const workerToken = await apiToken(request, workerUser.email, workerUser.password);
+		const rowMb = psql(`SELECT id || ',' || user_id || ',' || email FROM public.mailboxes WHERE email = '${workerUser.email}' AND is_primary`);
 		const [mailbox, userId, email] = rowMb.split(',');
 		expect(mailbox).toMatch(/^\d+$/);
 		expect(userId).toMatch(/^\d+$/);
@@ -108,19 +142,30 @@ test.describe('Unsaved mail policy previews @admin', () => {
 		const overlapSender = `overlap-${token}@sender.test`;
 		const rescuedSender = `rescued-${token}@sender.test`;
 		const ids: string[] = [];
-		const deliverMsg = (suffix: string, sender: string) => psql(`SELECT deliver('${token}-${suffix}', '<${token}-${suffix}@test.local>', '${sender}',
-			'Sender', '${email}', '[]', '[]', '[]', '${token} subj ${suffix}', NULL, NULL, 'private-${token} body [1-3]',
-			NULL, 200, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)`);
+		const deliverMsg = (suffix: string, sender: string) => {
+			const id = psql(`SELECT deliver('${token}-${suffix}', '<${token}-${suffix}@test.local>', '${sender}',
+				'Sender', '${email}', '[]', '[]', '[]', '${token} subj ${suffix}', NULL, NULL, 'private-${token} body [1-3]',
+				NULL, 200, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)`);
+			expect(id).toMatch(/^\d+$/);
+			ids.push(id);
+			return id;
+		};
 		try {
 			const ordinaryId = deliverMsg('ordinary', 'ordinary@sender.test');
 			const markedId = deliverMsg('marked', 'marked@sender.test');
 			const repliedId = deliverMsg('replied', 'replied@sender.test');
-			const trustedId = deliverMsg('trusted', trustedSender);
+			deliverMsg('trusted', trustedSender);
 			const rescuedId = deliverMsg('rescued', rescuedSender);
 			const overlapId = deliverMsg('overlap', overlapSender);
-			ids.push(ordinaryId, markedId, repliedId, trustedId, rescuedId, overlapId);
 
-			psql(`UPDATE public.messages SET is_flagged = true WHERE mailbox_id = ${mailbox} AND id IN (${markedId}, ${overlapId})`);
+			expect(ordinaryId).toMatch(/^\d+$/);
+			const flagged = await setEmail(request, workerToken, mailbox, {
+				update: {
+					[markedId]: { 'keywords/$flagged': true },
+					[overlapId]: { 'keywords/$flagged': true }
+				}
+			});
+			expect(Object.keys(flagged.updated ?? {})).toEqual([markedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
 			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe'), (${userId}, '${overlapSender}', 'safe') ON CONFLICT DO NOTHING`);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
@@ -180,7 +225,12 @@ test.describe('Unsaved mail policy previews @admin', () => {
 		} finally {
 			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender IN ('${trustedSender}', '${overlapSender}')`);
 			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
-			psql(`DELETE FROM public.messages WHERE mailbox_id = ${mailbox} AND id IN (${ids.join(',') || '0'})`);
+			if (ids.length) {
+				for (const phase of ['trash', 'destroy']) {
+					const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
+					expect(deleted.destroyed, phase).toEqual(expect.arrayContaining(ids));
+				}
+			}
 		}
 	});
 });

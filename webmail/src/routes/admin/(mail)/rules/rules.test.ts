@@ -545,4 +545,81 @@ describe('admin mail rules and DLP workflows', () => {
 			unmount();
 		}
 	});
+
+	it('restores confirmed Switch aria-checked state after a rejected 4xx DLP table toggle (P2-09)', async () => {
+		const { container } = await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+		await waitFor(() => expect(screen.getByText('Credit card')).toBeInTheDocument());
+		const toggle = () => container.querySelector('input[role="switch"]') as HTMLInputElement;
+		expect(toggle()).toHaveAttribute('aria-checked', 'true');
+		api.fetch.mockRejectedValueOnce(Object.assign(new Error('invalid policy'), { status: 422 }));
+		await fireEvent.click(toggle());
+		expect(await screen.findByRole('alert')).toHaveTextContent('The pattern could not be saved.');
+		await waitFor(() => expect(toggle()).toHaveAttribute('aria-checked', 'true'));
+	});
+
+	it('blocks TransportEditor save when rule toggle or delete starts first (P2-10)', async () => {
+		let finishToggle!: () => void;
+		let resolveRefresh1!: (value: ReturnType<typeof listResponse>) => void;
+		let resolveRefresh2!: (value: ReturnType<typeof listResponse>) => void;
+		const ruleRow = {
+			id: 9, name: 'Initial rule', isTransportRule: true, runOn: 'server', priority: 17, enabled: true,
+			conditions: [{ field: 'subject', op: 'contains', value: 'SecretNotice' }], actions: [{ type: 'flag' }]
+		};
+		api.list
+			.mockResolvedValueOnce(listResponse([ruleRow]))
+			.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh1 = resolve; }))
+			.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh2 = resolve; }));
+		api.update.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishToggle = () => resolve({}); }));
+
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit transport rule' }));
+		await fireEvent.input(screen.getByLabelText('Rule name'), { target: { value: 'Edited transport' } });
+
+		const rowSwitch = screen.getByRole('switch');
+		await fireEvent.click(rowSwitch);
+		await waitFor(() => expect(api.update).toHaveBeenCalledWith(9, { enabled: false }));
+		expect(screen.getByRole('button', { name: 'Save rule' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+		expect(api.update).toHaveBeenCalledTimes(1);
+
+		finishToggle();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		resolveRefresh1(listResponse([{ ...ruleRow, enabled: false }]));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled());
+
+		let finishDelete!: () => void;
+		api.remove.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishDelete = () => resolve({}); }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(9));
+		expect(screen.getByRole('button', { name: 'Save rule' })).toBeDisabled();
+		finishDelete();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+		resolveRefresh2(listResponse([]));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled());
+	});
+
+	it('discards out-of-order stale adminForwardingList responses (P2-10)', async () => {
+		let resolveInitial!: (value: ReturnType<typeof listResponse>) => void;
+		const freshRule = {
+			id: 41, name: 'Fresh transport rule', isTransportRule: true, runOn: 'server', priority: 1, enabled: false,
+			conditions: [{ field: 'subject', op: 'contains', value: 'Fresh' }], actions: [{ type: 'flag' }]
+		};
+		api.list
+			.mockImplementationOnce(() => new Promise(resolve => { resolveInitial = resolve; }))
+			.mockResolvedValueOnce(listResponse([freshRule]));
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ id: 41 }, { status: 201 })));
+
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await fireEvent.click(await screen.findByRole('button', { name: 'New transport rule' }));
+		await fireEvent.input(screen.getByLabelText('Rule name'), { target: { value: 'Fresh transport rule' } });
+		await fireEvent.input(screen.getByLabelText('Match text'), { target: { value: 'Fresh' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+		expect(await screen.findByText('Fresh transport rule')).toBeInTheDocument();
+		resolveInitial(listResponse([]));
+		await Promise.resolve();
+		expect(screen.getByText('Fresh transport rule')).toBeInTheDocument();
+	});
 });

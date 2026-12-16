@@ -54,6 +54,7 @@ test.describe('Personal rule preview @user-parallel', () => {
 		const overlap = `${match} overlap`;
 		const ordinary = `${match} ordinary`;
 		const trustedSender = `trusted-${suffix}@sender.test`;
+		const overlapTrustedSender = `overlap-trusted-${suffix}@sender.test`;
 		const rescuedSender = `rescued-${suffix}@sender.test`;
 		const ids: string[] = [];
 		let ruleId: number | undefined;
@@ -63,7 +64,7 @@ test.describe('Personal rule preview @user-parallel', () => {
 			const trustedId = deliver(email, trusted, `e2e-trusted-${suffix}`, trustedSender);
 			const rescuedId = deliver(email, rescued, `e2e-rescued-${suffix}`, rescuedSender);
 			const rescuedFollowupId = deliver(email, rescuedFollowup, `e2e-rescued2-${suffix}`, rescuedSender);
-			const overlapId = deliver(email, overlap, `e2e-overlap-${suffix}`, trustedSender);
+			const overlapId = deliver(email, overlap, `e2e-overlap-${suffix}`, overlapTrustedSender);
 			const ordinaryId = deliver(email, ordinary, `e2e-ordinary-${suffix}`);
 			const protectedIds = [markedId, repliedId, trustedId, rescuedId, rescuedFollowupId, overlapId];
 			ids.push(...protectedIds, ordinaryId);
@@ -76,7 +77,7 @@ test.describe('Personal rule preview @user-parallel', () => {
 			});
 			expect(Object.keys(result.updated ?? {})).toEqual([markedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
-			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe') ON CONFLICT DO NOTHING`);
+			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe'), (${userId}, '${overlapTrustedSender}', 'safe') ON CONFLICT DO NOTHING`);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
 				SELECT ${mailbox}, id, received_at, 999999, now(), 'inbox', public.rule_sender_hash(${mailbox}, from_addr)
 				FROM public.messages WHERE mailbox_id = ${mailbox} AND id IN (${rescuedId}, ${overlapId})`);
@@ -95,7 +96,18 @@ test.describe('Personal rule preview @user-parallel', () => {
 			await page.getByRole('combobox', { name: 'Action', exact: true }).selectOption('archive');
 			const replay = await check;
 			expect(replay.status()).toBe(200);
-			expect(await replay.text()).not.toContain('private-766-body');
+			const replayBody = await replay.text();
+			expect(replayBody).not.toContain('private-766-body');
+			const replayJson = JSON.parse(replayBody) as {
+				hurtMatches: Array<{ subject: string; reasons: string[] }>;
+			};
+			const reasonsBySubject = new Map(replayJson.hurtMatches.map(item => [item.subject, item.reasons]));
+			expect(reasonsBySubject.get(marked)).toEqual(['marked']);
+			expect(reasonsBySubject.get(replied)).toEqual(['replied']);
+			expect(reasonsBySubject.get(trusted)).toEqual(['trusted']);
+			expect(reasonsBySubject.get(rescued)).toEqual(['rescued']);
+			expect(reasonsBySubject.get(rescuedFollowup)).toEqual(['rescued']);
+			expect(reasonsBySubject.get(overlap)).toEqual(['replied', 'marked', 'trusted', 'rescued']);
 			await expect(preview).toContainText('7 matches in');
 			await expect(preview).toContainText('6 protected messages would be hidden');
 			await expect(preview).toContainText('Flagged or pinned');
@@ -171,7 +183,7 @@ test.describe('Personal rule preview @user-parallel', () => {
 			expect(psql(`SELECT message_id FROM rule_applications WHERE mailbox_id=${mailbox}
 				AND rule_id=${ruleId} AND sweep_id='${actionId}'`)).toBe(ordinaryId);
 		} finally {
-			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender = '${trustedSender}'`);
+			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender IN ('${trustedSender}', '${overlapTrustedSender}')`);
 			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
 			if (ruleId) {
 				const deleted = await request.delete(`${rules}/${ruleId}`, {

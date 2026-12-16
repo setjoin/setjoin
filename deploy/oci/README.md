@@ -49,9 +49,13 @@ this topology. Provide a matching service UID and writable search directory.
   mounted read-only only during migration. When adopting a pre-V336
   installation in Compose, place the read-only `setjoin_worker` `DB_BACKUP_DSN`
   in a private `0600` `root:root` `/etc/setjoin/oci/legacy-backup.env` file loaded
-  only by `migrate`, then remove that file once the upgrade crosses V336
-  (`compose-upgrade.sh` fails closed if a pre-V336 adoption lacks a `0600`
-  `legacy-backup.env`). Provide root-only recovery files
+  only by `migrate`, and remove that file only after `compose-upgrade.sh` completes
+  confirmed activation (`package: idle`). For a pre-V336 source without a modern
+  package CLI, take the pre-upgrade recovery point with the authenticated
+  candidate profile (`--profile legacy-backup` invoking `/candidate/mailctl`
+  with its adjacent package manifest and `/etc/setjoin/release-roots.json`)
+  before running `compose-upgrade.sh` (which fails closed if a pre-V336
+  adoption in `staged`/`draining` lacks a `0600` `legacy-backup.env`). Provide root-only recovery files
   named `access`, `secret`, `hmac` and `encryption` under
   `/etc/setjoin/oci/recovery` for `migrate`. Keep `/etc/setjoin/oci/backup`
   separate for the `backup` profile service (which runs as `setjoin:setjoin` to
@@ -77,6 +81,9 @@ this topology. Provide a matching service UID and writable search directory.
 
 ```sh
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
+  backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"
+# For a pre-V336 source whose current CLI lacks candidate legacy admission:
+docker compose -f deploy/oci/compose.yml --profile legacy-backup run --rm legacy-backup \
   backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
   backup verify --json "$RECOVERY_SET_ID"

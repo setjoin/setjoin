@@ -39,10 +39,14 @@ def fixture(tmp, maintenance=False):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
-    activation_lib_copy = tmp / "lib-activation.py"
+    lib_dir = tmp / "lib"
+    lib_dir.mkdir()
+    (lib_dir / "unit-catalog.sh").write_text("# test catalog\n")
+    activation_lib_copy = lib_dir / "lib-activation.py"
     shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
     activation_lib_copy.chmod(0o644)
-    h["ACTIVATION_LIB"] = activation_lib_copy
+    h["CATALOG"] = str(lib_dir / "unit-catalog.sh")
+    h["ACTIVATION_LIB"] = None
     for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
         h[key] = tmp / key
         h[key].mkdir()
@@ -331,10 +335,14 @@ def bootstrap_adoption(tmp):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
-    activation_lib_copy = tmp / "lib-activation.py"
+    lib_dir = tmp / "lib"
+    lib_dir.mkdir()
+    (lib_dir / "unit-catalog.sh").write_text("# test catalog\n")
+    activation_lib_copy = lib_dir / "lib-activation.py"
     shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
     activation_lib_copy.chmod(0o644)
-    h["ACTIVATION_LIB"] = activation_lib_copy
+    h["CATALOG"] = str(lib_dir / "unit-catalog.sh")
+    h["ACTIVATION_LIB"] = None
     for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
         h[key] = tmp / key
         h[key].mkdir()
@@ -525,10 +533,14 @@ def pre_v336_legacy_control(tmp):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
-    activation_lib_copy = tmp / "lib-activation.py"
+    lib_dir = tmp / "lib"
+    lib_dir.mkdir()
+    (lib_dir / "unit-catalog.sh").write_text("# test catalog\n")
+    activation_lib_copy = lib_dir / "lib-activation.py"
     shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
     activation_lib_copy.chmod(0o644)
-    h["ACTIVATION_LIB"] = activation_lib_copy
+    h["CATALOG"] = str(lib_dir / "unit-catalog.sh")
+    h["ACTIVATION_LIB"] = None
     for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
         h[key] = tmp / key
         h[key].mkdir()
@@ -665,6 +677,27 @@ def pre_v336_legacy_control(tmp):
     assert (config / "setjoind.env").read_text() == env_text
     for other in ("setjoind-auth", "federation", "storage", "smtp", "tls"):
         assert (config / (other + ".env")).read_text() == "KEEP_ME=1\n"
+
+    # P1-02: Refreshing setjoind.env from legacy config.env must preserve setup-control and socket.
+    legacy_cfg = tmp / "refresh-config.env"
+    legacy_cfg.write_text("GATEWAY_LISTEN=127.0.0.1:8090\nRUST_WORKERS_ON=federation-residue-reap\n")
+    refreshed_env = tmp / "refreshed-setjoind.env"
+    repo_scripts = Path(sys.argv[1]).resolve().parent
+    refresh_script = (
+        f"set -euo pipefail\n"
+        f"source {json.dumps(str(repo_scripts / 'lib-livekit.sh'))}\n"
+        f"eval \"$(sed -n '/^preserve_legacy_control_projection()/,/^}}/p' {json.dumps(str(repo_scripts / 'upgrade.sh'))})\"\n"
+        f"CONFIG_ENV={json.dumps(str(legacy_cfg))}\n"
+        f"GATEWAY_LISTEN=127.0.0.1:8090\n"
+        f"GATEWAY_TRUSTED_PROXIES=127.0.0.1\n"
+        f"render_setjoind_env {json.dumps(str(refreshed_env))}\n"
+        f"preserve_legacy_control_projection \"$CONFIG_ENV\" {json.dumps(str(config / 'setjoind.env'))} {json.dumps(str(refreshed_env))}\n"
+    )
+    subprocess.run(["bash", "-c", refresh_script], check=True)
+    refreshed_text = refreshed_env.read_text()
+    assert "setup-control" in refreshed_text and "federation-residue-reap" in refreshed_text, refreshed_text
+    assert 'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"' in refreshed_text, refreshed_text
+    assert "setup-control" not in legacy_cfg.read_text()
 
 
 with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:

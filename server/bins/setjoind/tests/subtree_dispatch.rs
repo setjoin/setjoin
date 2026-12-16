@@ -178,6 +178,7 @@ async fn native_owners_keep_methods_and_special_paths_in_order() {
         ("POST", "/_gateway/healthz", 405, "", "method not allowed\n"),
         ("GET", "/_gateway/metrics", 200, "", ""),
         ("HEAD", "/_gateway/metrics", 200, "", ""),
+        ("POST", "/_gateway/metrics", 405, "", "method not allowed\n"),
         (
             "DELETE",
             "/_gateway/metrics",
@@ -379,4 +380,84 @@ async fn listener_ownership_precedes_generic_adapters_and_method_errors() {
         server.abort();
         let _ = server.await;
     }
+}
+
+#[tokio::test]
+async fn real_surface_metrics_head_and_method_errors_enforce_auth() {
+    let exec = common::patient_exec("postgres://setjoin_app@127.0.0.1:1/unused", 1).unwrap();
+    let mut cfg = setjoin_http_adapters::surface::SurfaceConfig::from_env();
+    cfg.metrics = setjoin_static::metrics::MetricsAuth::from_values("secret-metrics-token", "");
+    let surface = setjoin_http_adapters::surface::SurfaceRoute {
+        tx_factory: common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
+        discovery: None,
+        fallback: None,
+        exec,
+        worker: None,
+        keys: std::sync::Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+        config: std::sync::Arc::new(cfg),
+        health: std::sync::Arc::new(setjoin_static::health::HealthGate::new(false)),
+    };
+    let address = boot(RouteTable::default().with(surface)).await;
+
+    let denied_head = common::send(
+        address,
+        Request::builder()
+            .method("HEAD")
+            .uri("/metrics")
+            .body(common::full(""))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(denied_head.status().as_u16(), 401);
+    assert!(common::body_bytes(denied_head).await.is_empty());
+
+    let authed_head = common::send(
+        address,
+        Request::builder()
+            .method("HEAD")
+            .uri("/metrics")
+            .header("authorization", "Bearer secret-metrics-token")
+            .body(common::full(""))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(authed_head.status().as_u16(), 200);
+    assert!(common::body_bytes(authed_head).await.is_empty());
+
+    let authed_get = common::send(
+        address,
+        Request::builder()
+            .method("GET")
+            .uri("/metrics")
+            .header("authorization", "Bearer secret-metrics-token")
+            .body(common::full(""))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(authed_get.status().as_u16(), 200);
+    let get_body = String::from_utf8(common::body_bytes(authed_get).await.to_vec()).unwrap();
+    assert!(get_body.contains("gateway_requests_total"), "{get_body}");
+
+    let rejected_post = common::send(
+        address,
+        Request::builder()
+            .method("POST")
+            .uri("/metrics")
+            .body(common::full(""))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rejected_post.status().as_u16(), 405);
+    assert_eq!(
+        rejected_post
+            .headers()
+            .get("allow")
+            .and_then(|v| v.to_str().ok()),
+        Some("GET, HEAD")
+    );
+    assert_eq!(
+        common::body_bytes(rejected_post).await,
+        "method not allowed\n"
+    );
 }

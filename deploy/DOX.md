@@ -177,9 +177,9 @@ refresh and require matching WORM and storage values before activation.
 ## Package activation (#778)
 
 Install `scripts/setjoin-lifecycle.sh` as `/usr/local/sbin/setjoinctl` and
-`generated/unit-catalog.sh` and `scripts/package-postinstall.sh` under
-`/usr/local/lib/setjoin/`. Authenticate the delivery before running any
-candidate code. Use the explicit installer for a new host. The private
+`generated/unit-catalog.sh`, `scripts/package-postinstall.sh` and
+`scripts/lib-activation.py` under `/usr/local/lib/setjoin/`. Authenticate the
+delivery before running any candidate code. Use the explicit installer for a new host. The private
 Debian/RPM hook takes one fixed package path under `/usr/lib/setjoin/packages/`.
 Only `setjoinctl upgrade` consumes the independently staged target manually.
 The installer, hook, refresh and lifecycle mutations take a nonblocking

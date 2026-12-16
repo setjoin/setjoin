@@ -78,8 +78,30 @@ check_restore_guide() {
 
 check_activation_lib() {
   contains_all "$1" 'LIMIT = 16 * 1024' 'def receive(' 'def send(' 'def activation_lock(' \
-    'fcntl.flock(' 'O_NOFOLLOW' 'def activate_locked(' '"prepared"' '"continue"' \
-    '"schemaReady"' '"activated"' 'check_proof(' || return 1
+    'fcntl.flock(' 'O_NOFOLLOW' 'def activate_locked(' \
+    'recv(child, "prepared"' 'snd(child, "continue"' \
+    'recv(child, "schemaReady"' 'snd(child, "activated"' 'check_proof(' || return 1
+  python3 - "$1" <<'PY' || return 1
+import re
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(
+    r'def activate_locked\(.*?(?=^\S|\Z)',
+    src,
+    re.S | re.M,
+)
+if not m:
+    sys.exit("[upgrade-contract] missing activate_locked()")
+body = m.group(0)
+if not re.search(
+    r'pending\["phase"\] = "applying".*?check_proof\(plan\)\s+snd\(child, "continue", sha\)',
+    body,
+    re.S,
+):
+    sys.exit("[upgrade-contract] activate_locked missing final check_proof(plan) before continue")
+PY
 }
 
 check_hook() {
@@ -208,6 +230,15 @@ if [ "${1:-}" = "--self-test" ]; then
     sed "$edit" "$ACT_LIB" >"$tmp/lib-activation.py"
     if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted $edit in activation lib" >&2; exit 1; fi
   done
+  python3 - "$ACT_LIB" "$tmp/lib-activation.py" <<'PY'
+import re, sys
+from pathlib import Path
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+mutated, count = re.subn(r'check_proof\(plan\)(\s+snd\(child, "continue", sha\))', r'pass\1', src, count=1)
+assert count == 1, count
+Path(sys.argv[2]).write_text(mutated, encoding="utf-8")
+PY
+  if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted removed final check_proof(plan) in activation lib" >&2; exit 1; fi
   for edit in 's/legacy-backup\.env/other.env/' 's/lib-activation\.py/other.py/' 's/"upgrade"/"other"/'; do
     sed "$edit" "$OCI_SH" >"$tmp/compose-upgrade.sh"
     chmod +x "$tmp/compose-upgrade.sh"

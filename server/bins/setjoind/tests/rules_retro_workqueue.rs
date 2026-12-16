@@ -397,6 +397,74 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
             .get(0);
         assert_eq!(bells_after, bells_before + 1);
 
+        // P1-01: forwarding-vs-forwarding race at 99 rules must serialize without deadlock (40P01).
+        let c_fw = fixture::account(&owner, "cap-fw-race").await?;
+        owner
+            .execute(
+                "INSERT INTO public.rules (mailbox_id, name)
+                 SELECT $1, 'pad-fw-' || g FROM generate_series(1, 99) AS g",
+                &[&c_fw.mailbox],
+            )
+            .await?;
+        let cf1 = db.connect().await?;
+        let cf2 = db.connect().await?;
+        let fw_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let (b_f1, mb_f1, u_f1) = (fw_barrier.clone(), c_fw.mailbox, c_fw.user);
+        let fw1 = async move {
+            b_f1.wait().await;
+            cf1.query_one(
+                "SELECT public.rule_config_forwarding_save($1, $2, NULL, NULL, 'fw1@example.test', true)",
+                &[&u_f1, &mb_f1],
+            )
+            .await
+            .map(|r| r.get::<_, String>(0))
+        };
+        let (b_f2, mb_f2, u_f2) = (fw_barrier, c_fw.mailbox, c_fw.user);
+        let fw2 = async move {
+            b_f2.wait().await;
+            cf2.query_one(
+                "SELECT public.rule_config_forwarding_save($1, $2, NULL, NULL, 'fw2@example.test', true)",
+                &[&u_f2, &mb_f2],
+            )
+            .await
+            .map(|r| r.get::<_, String>(0))
+        };
+        let (fr1, fr2) = tokio::join!(fw1, fw2);
+        let mut fw_wins = 0usize;
+        let mut fw_caps = 0usize;
+        for res in [fr1, fr2] {
+            match res {
+                Ok(id) => {
+                    created_admin_rules.push(id.parse()?);
+                    fw_wins += 1;
+                }
+                Err(err) => {
+                    let db_err = err.as_db_error().ok_or("expected db error on forwarding cap race")?;
+                    assert_ne!(db_err.code().code(), "40P01", "forwarding race must not deadlock: {db_err:?}");
+                    assert_eq!(db_err.code().code(), "23514", "unexpected sqlstate: {db_err:?}");
+                    assert!(
+                        db_err.message().contains("rule limit reached for this mailbox"),
+                        "unexpected cap message: {}",
+                        db_err.message()
+                    );
+                    fw_caps += 1;
+                }
+            }
+        }
+        assert_eq!(fw_wins, 1, "expected exactly 1 forwarding race winner");
+        assert_eq!(fw_caps, 1, "expected exactly 1 forwarding cap rejection");
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM public.rules WHERE mailbox_id = $1 AND NOT is_transport_rule",
+                    &[&c_fw.mailbox],
+                )
+                .await?
+                .get::<_, i64>(0),
+            100
+        );
+        let _ = fixture::remove(&owner, &c_fw).await;
+
         // Notification write failure rolls back all three entrypoints atomically.
         let b_rules_before: i64 = owner
             .query_one("SELECT count(*) FROM public.rules WHERE mailbox_id = $1", &[&b.mailbox])
@@ -596,7 +664,7 @@ async fn real_chunked_sweep_mid_chunk_failure_retry_preserves_cursor_dedup_and_t
                  CREATE FUNCTION {fn_name}() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN
                      IF nextval('{seq_name}') >= 5 THEN
-                         RAISE EXCEPTION 'injected mid-chunk transient error';
+                         RAISE EXCEPTION 'injected mid-chunk transient error' USING ERRCODE = 'P0009';
                      END IF;
                      RETURN NEW;
                  END $$;
@@ -608,15 +676,25 @@ async fn real_chunked_sweep_mid_chunk_failure_retry_preserves_cursor_dedup_and_t
             .await?;
 
         assert!(RulesRetroWorker.drain_once(worker.ctx()).await?);
+        let seq_val: i64 = owner
+            .query_one(&format!("SELECT last_value FROM {seq_name}"), &[])
+            .await?
+            .get(0);
+        assert_eq!(seq_val, 5, "mid-chunk failure trigger must fire on the 5th match");
         let item_row = owner
             .query_one(
-                "SELECT id, status, attempts FROM public.work_items WHERE kind = $1 AND payload->>'sweep_id' = $2",
+                "SELECT id, status, attempts, last_error FROM public.work_items WHERE kind = $1 AND payload->>'sweep_id' = $2",
                 &[&KIND, &sweep],
             )
             .await?;
         let item_id: i64 = item_row.get(0);
         assert_eq!(item_row.get::<_, String>(1), "pending");
         assert_eq!(item_row.get::<_, i32>(2), 1);
+        let last_error = item_row.get::<_, Option<String>>(3).unwrap_or_default();
+        assert!(
+            last_error.contains("(P0009)"),
+            "unexpected work_items.last_error: {last_error}"
+        );
 
         let sweep_after_fail = owner
             .query_one(
@@ -689,6 +767,8 @@ async fn real_chunked_sweep_mid_chunk_failure_retry_preserves_cursor_dedup_and_t
                 .await?
                 .get(0);
             assert_eq!(status, "done");
+            let tx_timeout: String = tx.query_one("SHOW statement_timeout", &[]).await?.get(0);
+            assert_eq!(tx_timeout, "20s", "reducer must not overwrite transaction-local timeout");
             tx.commit().await?;
         }
         let preserved: String = sess.query_one("SHOW statement_timeout", &[]).await?.get(0);

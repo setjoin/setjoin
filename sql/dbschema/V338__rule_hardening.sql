@@ -899,6 +899,9 @@ BEGIN
                 IF (v_params ? 'folder') = (v_params ? 'role') THEN
                     RAISE invalid_text_representation USING MESSAGE = 'move_to requires exactly one of folder or role';
                 END IF;
+                IF lower(btrim(COALESCE(v_params->>'folder', v_params->>'role', ''))) = 'archive' THEN
+                    RAISE invalid_text_representation USING MESSAGE = 'use the archive action instead of move_to Archive';
+                END IF;
             WHEN 'forward_to', 'redirect', 'bcc' THEN
                 v_keys := ARRAY['address'];
                 IF NOT COALESCE(public.rule_forwarding_address_valid(v_params->'address'), false)
@@ -1567,6 +1570,212 @@ BEGIN
     RETURN true;
 END;
 $$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/rule_config_forwarding_save.sql
+-- Save the basic admin forwarding form using the existing audited configuration writers.
+CREATE OR REPLACE FUNCTION rule_config_forwarding_save(
+    p_actor BIGINT, p_mailbox_id BIGINT, p_rule_id BIGINT, p_observed_actions JSONB,
+    p_address TEXT, p_keep_original BOOLEAN
+) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_actions JSONB;
+    v_forward JSONB := jsonb_build_object('type', 'forward_to', 'params', jsonb_build_object('address', p_address));
+    v_discard JSONB := '{"type":"discard"}';
+    v_keep BOOLEAN;
+    v_reverse BOOLEAN := FALSE;
+BEGIN
+    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id AND user_id = p_actor AND is_primary FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN 'missing';
+    END IF;
+    IF NOT rule_forwarding_address_valid(to_jsonb(p_address)) OR p_keep_original IS NULL THEN
+        RETURN 'invalid';
+    END IF;
+    IF p_rule_id IS NOT NULL THEN
+        SELECT actions INTO v_actions FROM rules
+         WHERE id = p_rule_id AND mailbox_id = p_mailbox_id AND NOT is_transport_rule
+         FOR UPDATE;
+        IF NOT FOUND THEN
+            RETURN 'missing';
+        END IF;
+        v_keep := rule_forwarding_keep(v_actions);
+        IF v_keep IS NULL OR v_actions IS DISTINCT FROM p_observed_actions THEN
+            RETURN 'conflict';
+        END IF;
+        IF NOT v_keep THEN
+            v_reverse := v_actions->0->>'type' = 'discard';
+            v_discard := v_actions->(CASE WHEN v_reverse THEN 0 ELSE 1 END);
+        END IF;
+    END IF;
+
+    v_actions := CASE
+        WHEN p_keep_original THEN jsonb_build_array(v_forward)
+        WHEN v_reverse THEN jsonb_build_array(v_discard, v_forward)
+        ELSE jsonb_build_array(v_forward, v_discard)
+    END;
+    IF p_rule_id IS NULL THEN
+        RETURN rule_config_create(p_actor, p_mailbox_id, 'Forward incoming mail', TRUE, 0,
+            'server', FALSE, '[]', v_actions, FALSE)::text;
+    END IF;
+    IF rule_config_update(p_actor, p_rule_id, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, v_actions, NULL) THEN
+        RETURN p_rule_id::text;
+    END IF;
+    RETURN 'missing';
+END;
+$$;
+
+-- Source: sql/reducers/rule_config_delete.sql
+-- rule_config_delete.sql — mail-rule configuration delete (WP3: moved out of
+-- internal/user/rules.go's raw DELETE; actor containment stays IN the mutation
+-- (R3). Returns TRUE when a row was deleted, FALSE for "not found" (handler
+-- maps to 404, preserving the API outcome).
+
+CREATE OR REPLACE FUNCTION rule_config_delete(
+    p_actor   BIGINT,
+    p_rule_id BIGINT
+) RETURNS BOOLEAN AS $$
+DECLARE
+    v_before jsonb;
+    v_mailbox_id bigint;
+    v_is_transport boolean;
+BEGIN
+    DELETE FROM public.rules
+     WHERE id = p_rule_id
+       AND (
+         (NOT is_transport_rule AND mailbox_id IN (
+              SELECT id FROM public.mailboxes WHERE user_id = p_actor
+          ))
+         OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+       )
+    RETURNING mailbox_id,
+              is_transport_rule,
+              jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+                                 'is_transport_rule', is_transport_rule)
+      INTO v_mailbox_id, v_is_transport, v_before;
+
+    IF NOT FOUND THEN
+        RETURN FALSE;
+    END IF;
+
+    -- WP3 audit coverage: configuration deletion (core).
+    PERFORM audit_write(
+        p_actor, 'rule_config_delete', 'rule', p_rule_id,
+        v_before, NULL, NULL, NULL, 'core');
+
+    IF NOT COALESCE(v_is_transport, FALSE) AND v_mailbox_id IS NOT NULL THEN
+        PERFORM public.rule_personal_changed(v_mailbox_id, p_actor, 'rule.delete', p_rule_id);
+    END IF;
+
+    RETURN TRUE;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Source: sql/reducers/rule_personal_replay.sql
+-- Personal Settings operates on the signed-in owner's primary mailbox only.
+-- audit: READ_ONLY
+CREATE OR REPLACE FUNCTION public.rule_personal_replay(
+    p_mailbox_id bigint, p_conditions jsonb, p_actions jsonb
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_hiding boolean;
+    v_body boolean;
+    v_filter_protected boolean;
+    v_summary jsonb;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.mailboxes b
+         WHERE b.id = p_mailbox_id AND b.is_primary
+           AND b.user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint
+           AND b.id = NULLIF(current_setting('app.current_mailbox_id', true), '')::bigint
+    ) THEN
+        RAISE insufficient_privilege USING MESSAGE = 'primary mailbox required';
+    END IF;
+
+    PERFORM public.rule_validate_conditions(p_conditions, true);
+    PERFORM public.rule_validate_actions(p_actions, true);
+    SELECT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(p_actions) a
+         WHERE a->>'type' IN ('archive','delete','discard','mute_thread')
+            OR (
+                a->>'type' = 'move_to'
+                AND COALESCE(NULLIF(a->'params'->>'folder', ''), NULLIF(a->'params'->>'role', ''))
+                    IS DISTINCT FROM 'Inbox'
+                AND EXISTS (
+                    SELECT 1 FROM public.tags t
+                     WHERE t.mailbox_id = p_mailbox_id
+                       AND t.name = COALESCE(NULLIF(a->'params'->>'folder', ''), NULLIF(a->'params'->>'role', ''))
+                )
+            )
+    ) INTO v_hiding;
+    v_filter_protected := p_conditions @? '$.** ? (@.field == "protected")';
+    v_body := p_conditions @? '$.** ? (@.field == "body")';
+
+    WITH recent AS MATERIALIZED (
+        SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,
+               m.is_flagged, m.pinned_at, m.subject, m.list_id, m.to_addrs,
+               m.cc_addrs, m.spam_score, m.size_bytes, m.has_attachments,
+               CASE WHEN v_body THEN m.body_text END AS body_text
+          FROM public.messages m
+         WHERE m.mailbox_id = p_mailbox_id
+           AND m.received_at BETWEEN now() - interval '90 days' AND now()
+           AND NOT m.is_deleted
+           AND public.rule_replay_eligible(m.mailbox_id, m.id, m.received_at, m.is_draft,
+                                          m.scheduled_at, m.submission_handed_off)
+         ORDER BY m.received_at DESC, m.id DESC LIMIT 1000
+    ), candidates AS MATERIALIZED (
+        -- A normal program is evaluated once before the signal lookups. A
+        -- protected leaf needs the signals first and is evaluated only below.
+        SELECT m.* FROM recent m
+         WHERE CASE WHEN v_filter_protected THEN true ELSE public.rule_replay_match(m, p_conditions, false) END
+    ), trusted AS MATERIALIZED (
+        SELECT sender FROM public.rule_trusted_senders(p_mailbox_id,
+            ARRAY(SELECT DISTINCT from_addr FROM candidates))
+         WHERE v_hiding OR v_filter_protected
+    ), signals AS MATERIALIZED (
+        SELECT m.id, m.received_at, s.*
+          FROM candidates m
+          LEFT JOIN trusted t ON t.sender = lower(btrim(m.from_addr))
+         CROSS JOIN LATERAL public.rule_protection(p_mailbox_id, m.id, m.received_at,
+              m.thread_id, m.from_addr, m.is_flagged, m.pinned_at, t.sender IS NOT NULL) s
+         WHERE v_hiding OR v_filter_protected
+    ), hits AS MATERIALIZED (
+        SELECT m.id, m.received_at,
+               jsonb_build_object('messageId', m.id,
+                   'receivedAt', to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                   'fromAddr', left(m.from_addr, 320), 'subject', left(COALESCE(m.subject, ''), 998)) AS header,
+               array_remove(ARRAY[CASE WHEN s.replied THEN 'replied' END,
+                                  CASE WHEN s.marked THEN 'marked' END,
+                                  CASE WHEN s.trusted THEN 'trusted' END,
+                                  CASE WHEN s.rescued THEN 'rescued' END], NULL) AS reasons
+          FROM candidates m
+          LEFT JOIN signals s USING (id, received_at)
+         WHERE CASE WHEN v_filter_protected THEN public.rule_replay_match(m, p_conditions,
+                   s.replied OR s.marked OR s.trusted OR s.rescued)
+               ELSE true END
+    ), collisions AS MATERIALIZED (
+        SELECT * FROM hits WHERE v_hiding AND cardinality(reasons) > 0
+    )
+    SELECT jsonb_build_object(
+        'totalScanned', (SELECT count(*) FROM recent),
+        'matchCount', (SELECT count(*) FROM hits),
+        'sampleMatches', (SELECT COALESCE(jsonb_agg(h.header ORDER BY h.received_at DESC, h.id DESC), '[]')
+            FROM (SELECT * FROM hits ORDER BY received_at DESC, id DESC LIMIT 25) h),
+        'hurtCount', (SELECT count(*) FROM collisions),
+        'hurtMatches', (SELECT COALESCE(jsonb_agg(h.header || jsonb_build_object('reasons', h.reasons)
+            ORDER BY h.received_at DESC, h.id DESC), '[]')
+            FROM (SELECT * FROM collisions ORDER BY received_at DESC, id DESC LIMIT 25) h),
+        'suggestedException', CASE WHEN EXISTS (SELECT 1 FROM collisions)
+            THEN '{"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]}'::jsonb END)
+      INTO v_summary;
+    RETURN v_summary;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.rule_personal_replay(bigint,jsonb,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rule_personal_replay(bigint,jsonb,jsonb) TO setjoin_app;
 
 -- Source: sql/reducers/deliver_internal.sql
 -- deliver_group_vacation.sql: Phase 6 patches for deliver().

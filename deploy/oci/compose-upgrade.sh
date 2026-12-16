@@ -769,7 +769,7 @@ def activation_lock():
 
 
 def activate(data, pending, active, dest, legacy):
-    if legacy and pending["fromSchema"] < 336:
+    if legacy and pending["fromSchema"] < 336 and pending["phase"] in ("staged", "draining"):
         verify_legacy_backup_env()
     with activation_lock():
         _activate_locked(data, pending, active, dest, legacy)

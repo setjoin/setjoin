@@ -207,6 +207,18 @@ if rest[:3] == ["exec", "-T", "runtime"]:
         sys.exit(0)
     sys.exit(f"unhandled systemctl: {cmd}")
 
+if rest[:5] == ["--profile", "legacy-backup", "run", "--rm", "legacy-backup"]:
+    assert os.environ.get("CANDIDATE_SHA256"), "missing CANDIDATE_SHA256 for legacy-backup"
+    cmd = rest[5:]
+    assert cmd[:3] == ["backup", "create", "--pre-upgrade"], cmd
+    import datetime as dt
+    state["recovery_id"] = "a19779ed-541a-40db-8733-e3cbfe3e90ae"
+    state["recovery_expires"] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state["handoff_mode"] = "maintenance"
+    save()
+    print(json.dumps({"recoverySetId": state["recovery_id"], "expiresAt": state["recovery_expires"]}))
+    sys.exit(0)
+
 assert rest[:5] == ["--profile", "upgrade", "run", "--rm", "-T"] and "--no-deps" in rest, rest
 cand_dir = Path(os.environ["SETJOIN_OCI_TEST_CANDIDATE_MAP"]) / os.environ["CANDIDATE_SHA256"]
 assert cand_dir.is_dir(), f"missing candidate dir for {os.environ['CANDIDATE_SHA256']}"
@@ -780,24 +792,30 @@ dc_env = dict(os.environ, RUNTIME_SHA256="c" * 64, CANDIDATE_SHA256="d" * 64)
 for k in (*inherited_backup_keys, "DB_BACKUP_DSN"):
     dc_env.pop(k, None)
 rendered = sp.check_output(
-    [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "config", "--format", "json"],
+    [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "--profile", "legacy-backup", "config", "--format", "json"],
     env=dc_env,
     text=True,
 )
 cfg = json.loads(rendered)
-for svc in ("migrate", "backup"):
+for svc in ("migrate", "backup", "legacy-backup"):
     senv = cfg["services"][svc]["environment"]
     assert senv.get("BACKUP_ENDPOINT") == "https://s3.internal.test:9000", (svc, senv)
     assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
     assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
     assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
+assert cfg["services"]["legacy-backup"]["entrypoint"] == ["/candidate/mailctl"]
+assert cfg["services"]["legacy-backup"]["image"] == f"ghcr.io/setjoin/candidate@sha256:{'d' * 64}"
+assert cfg["services"]["legacy-backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090"
+assert "DB_OWNER_DSN" not in cfg["services"]["legacy-backup"].get("environment", {})
+assert "DB_BACKUP_DSN" not in cfg["services"]["legacy-backup"].get("environment", {})
 assert cfg["services"]["migrate"]["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/mailserver"
 assert "DB_BACKUP_DSN" not in cfg["services"]["runtime"].get("environment", {})
 assert "DB_BACKUP_DSN" not in cfg["services"]["backup"].get("environment", {})
 assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
 
-# Pre-V336 legacy adoption in Compose fails closed without a private 0600 legacy-backup.env,
-# and succeeds once supplied.
+# Pre-V336 legacy adoption in Compose requires candidate CLI recovery creation,
+# fails closed without a private 0600 legacy-backup.env before SQL commit,
+# succeeds once supplied, and allows interrupted resume after SQL commit without legacy-backup.env.
 legacy_rel = tmp / "opt/setjoin/releases/legacy-335"
 legacy_rel.mkdir(parents=True)
 legacy_files = (
@@ -831,8 +849,7 @@ sha_16, cand_16 = register_candidate(
 )
 s = json.loads(state_file.read_text())
 s.update(pid=109, running_release="legacy-335", db_schema=335, tree_sha=leg_tree, source_version="2027.7.0",
-         handoff_mode="maintenance", recovery_id="a19779ed-541a-40db-8733-e3cbfe3e90ae",
-         recovery_expires=fresh_exp)
+         handoff_mode="missing-proof", recovery_id=None, recovery_expires=None)
 state_file.write_text(json.dumps(s))
 missing_leg_env = compose_dir / "missing-legacy.env"
 res_missing = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
@@ -844,8 +861,81 @@ res_mode = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(
 assert "unqualified pre-package source" not in res_mode.stderr, res_mode.stderr
 assert "expected mode 0600" in res_mode.stderr, res_mode.stderr
 missing_leg_env.chmod(0o600)
+# Even with 0600 legacy-backup.env present, upgrade fails closed until candidate legacy-backup creates proof.
+run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+sp.run(
+    [
+        str(tmp / "bin/docker"),
+        "compose",
+        "-f",
+        str(compose_copy),
+        "--profile",
+        "legacy-backup",
+        "run",
+        "--rm",
+        "legacy-backup",
+        "backup",
+        "create",
+        "--pre-upgrade",
+        "--json",
+        "--reason",
+        "create pre-upgrade recovery point",
+    ],
+    env={**base_env, "CANDIDATE_SHA256": cand_16},
+    check=True,
+    stdout=sp.DEVNULL,
+)
 run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
 assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.4-{sha_16}"
+
+# P2-01: Interrupted resume after SQL commit ('applying', before symlink swap) succeeds even if legacy-backup.env is absent.
+sha_17, cand_17 = register_candidate(
+    "2027.12.5",
+    336,
+    legacy_sources=[{"sourceReleaseId": "2027.7.0", "schemaVersion": 335, "treeSha256": leg_tree}],
+)
+dest_17 = tmp / "opt/setjoin/releases" / f"2027.12.5-{sha_17}"
+for p in (tmp / "candidates/2027.12.5").rglob("*"):
+    rel = p.relative_to(tmp / "candidates/2027.12.5")
+    out = dest_17 / rel
+    if p.is_dir():
+        out.mkdir(parents=True, exist_ok=True)
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(p.read_bytes())
+        out.chmod(p.stat().st_mode & 0o777)
+cur_link.unlink()
+cur_link.symlink_to("releases/legacy-335")
+(tmp / "opt/setjoin/.package-pending").write_text(json.dumps({
+    "format": "setjoin.package-pending.v1",
+    "phase": "applying",
+    "fromReleaseId": "2027.7.0",
+    "fromSchema": 335,
+    "toReleaseId": "2027.12.5",
+    "manifestSha256": sha_17,
+    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
+}) + "\n")
+(tmp / "opt/setjoin/.package-pending").chmod(0o600)
+(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps({
+    "manifestSha256": sha_17,
+    "listeners": ["setjoind.socket", "setjoin-imap.socket"],
+}) + "\n")
+(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
+s = json.loads(state_file.read_text())
+s.update(
+    pid=0,
+    running_release="",
+    db_schema=336,
+    sockets={"setjoind.socket": False, "setjoin-imap.socket": False},
+    handoff_mode="resume-applying",
+    recovery_id=None,
+    recovery_expires=None,
+)
+state_file.write_text(json.dumps(s))
+missing_leg_env.unlink()
+run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.5-{sha_17}"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
 
 print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap, pre-V336 legacy-backup.env)")
 PY
