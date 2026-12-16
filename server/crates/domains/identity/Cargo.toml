@@ -75,6 +75,7 @@ path = "tests/suite_misc.rs"
 
 [dev-dependencies]
 proptest.workspace = true
+setjoin-conformance = { path = "../../../tests/conformance" }
 
 [lints]
 workspace = true

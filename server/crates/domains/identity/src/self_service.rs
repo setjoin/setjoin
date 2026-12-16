@@ -370,6 +370,10 @@ async fn migration_id(
     let rows = factory
         .run_user_read_contract(principal, statement, &[&user])
         .await?;
+    migration_identifier(&rows)
+}
+
+fn migration_identifier(rows: &[setjoin_pg::Row]) -> Result<Option<i64>, StatementFailure> {
     rows.first()
         .map(|row| {
             row.try_get(0).map_err(|_| StatementFailure {
@@ -605,6 +609,10 @@ pub async fn app_passwords(
         .query_contract(&sql::SELF_APP_PASSWORD_LIST, &[&user])
         .await?;
     tx.finish().await?;
+    app_password_metadata(&rows)
+}
+
+fn app_password_metadata(rows: &[setjoin_pg::Row]) -> Result<String, StatementFailure> {
     let bad = || StatementFailure {
         sqlstate: None,
         hint: None,
@@ -791,6 +799,44 @@ pub fn format_org_chart(managers: &str, reports: &str, user: &str) -> String {
     )
 }
 
+fn invalid_mailtip() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid mailtip row".into(),
+    }
+}
+
+fn external_warning(rows: &[setjoin_pg::Row]) -> Result<bool, StatementFailure> {
+    rows.first()
+        .ok_or_else(invalid_mailtip)?
+        .try_get(0)
+        .map_err(|_| invalid_mailtip())
+}
+
+fn local_domains(
+    rows: &[setjoin_pg::Row],
+) -> Result<std::collections::HashSet<String>, StatementFailure> {
+    rows.iter()
+        .map(|row| row.try_get(0).map_err(|_| invalid_mailtip()))
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct OutOfOffice {
+    email: String,
+    until: Option<String>,
+}
+
+fn out_of_office(rows: &[setjoin_pg::Row]) -> Result<Vec<OutOfOffice>, StatementFailure> {
+    let raw: String = rows
+        .first()
+        .ok_or_else(invalid_mailtip)?
+        .try_get(0)
+        .map_err(|_| invalid_mailtip())?;
+    serde_json::from_str(&raw).map_err(|_| invalid_mailtip())
+}
+
 /// Group warnings deterministically. A failed read must not hide a warning.
 pub async fn mailtips(
     factory: &TxFactory,
@@ -800,7 +846,7 @@ pub async fn mailtips(
     from: &str,
     delegate_send_as_allowed: bool,
 ) -> Result<String, StatementFailure> {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
     let mut warnings = Vec::new();
     if recipients.is_empty() && from.is_empty() {
         return Ok("{\"warnings\":[]}\n".into());
@@ -815,19 +861,12 @@ pub async fn mailtips(
     }
     if !clean.is_empty() {
         let user = principal.user().get();
-        let invalid = || StatementFailure {
-            sqlstate: None,
-            hint: None,
-            message: "invalid mailtip row".into(),
-        };
         let external = advisory_enabled(factory, "feature.external_sender_warn").await?
-            && factory
-                .run_user_read_contract(principal, &sql::SELF_SERVICE_L609, &[&user])
-                .await?
-                .first()
-                .ok_or_else(invalid)?
-                .try_get::<_, bool>(0)
-                .map_err(|_| invalid())?;
+            && external_warning(
+                &factory
+                    .run_user_read_contract(principal, &sql::SELF_SERVICE_L609, &[&user])
+                    .await?,
+            )?;
         if external {
             let mut groups = BTreeMap::<String, Vec<&str>>::new();
             for recipient in &clean {
@@ -840,12 +879,11 @@ pub async fn mailtips(
             }
             if !groups.is_empty() {
                 let names = groups.keys().cloned().collect::<Vec<_>>();
-                let local = factory
-                    .run_public_read_contract(&sql::SELF_SERVICE_L631, &[&names])
-                    .await?
-                    .iter()
-                    .map(|r| r.try_get::<_, String>(0).map_err(|_| invalid()))
-                    .collect::<Result<HashSet<_>, _>>()?;
+                let local = local_domains(
+                    &factory
+                        .run_public_read_contract(&sql::SELF_SERVICE_L631, &[&names])
+                        .await?,
+                )?;
                 for (domain, recipients) in groups {
                     if !local.contains(&domain) {
                         for recipient in recipients {
@@ -860,17 +898,7 @@ pub async fn mailtips(
             let rows = factory
                 .run_mailbox_read_contract(cap, &sql::SELF_SERVICE_L653, &[&mailbox, &emails])
                 .await?;
-            let raw = rows
-                .first()
-                .ok_or_else(invalid)?
-                .try_get::<_, String>(0)
-                .map_err(|_| invalid())?;
-            #[derive(serde::Deserialize)]
-            struct Ooo {
-                email: String,
-                until: Option<String>,
-            }
-            for row in serde_json::from_str::<Vec<Ooo>>(&raw).map_err(|_| invalid())? {
+            for row in out_of_office(&rows)? {
                 warnings.push(json!({"type":"ooo","recipient":row.email,"until":row.until}));
             }
         }
@@ -929,6 +957,137 @@ pub async fn read_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invalid_row(message: &str) -> StatementFailure {
+        StatementFailure {
+            sqlstate: None,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_result_rows_reject_partial_results() {
+        let Some(db) = setjoin_conformance::harness::Db::for_case("identity-row-projections")
+        else {
+            return;
+        };
+        let c = db.connect().await.unwrap();
+
+        // Constant projections only. The catalog fixes these types on a healthy database.
+        let text = c.query("SELECT 'local'::text", &[]).await.unwrap();
+        let number = c.query("SELECT 41::bigint", &[]).await.unwrap();
+        let null_text = c.query("SELECT NULL::text", &[]).await.unwrap();
+        assert_eq!(migration_identifier(&[]), Ok(None));
+        assert_eq!(migration_identifier(&number), Ok(Some(41)));
+        for rows in [&text, &c.query("SELECT NULL::bigint", &[]).await.unwrap()] {
+            assert_eq!(
+                migration_identifier(rows),
+                Err(invalid_row("invalid migration identifier"))
+            );
+        }
+
+        assert_eq!(app_password_metadata(&[]).unwrap(), "[]\n");
+        let rows = c
+            .query(
+                "SELECT id,name,created,used,expires FROM (VALUES
+              (7::bigint,'Laptop'::text,'created'::text,NULL::text,'expires'::text),
+              (8::bigint,'Phone'::text,'other'::text,'used'::text,NULL::text)
+             ) AS m(id,name,created,used,expires) ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&app_password_metadata(&rows).unwrap())
+                .unwrap(),
+            json!([{"id":7,"name":"Laptop","createdAt":"created","expiresAt":"expires"},
+                {"id":8,"name":"Phone","createdAt":"other","lastUsedAt":"used"}])
+        );
+        // A valid first row cannot mask a malformed item further down the list.
+        let mut pair = c
+            .query(
+                "SELECT 7::bigint, 'Laptop'::text, 'created'::text, NULL::text, 'expires'::text",
+                &[],
+            )
+            .await
+            .unwrap();
+        for projection in [
+            "SELECT '7'::text,'x','a',NULL::text,NULL::text",
+            "SELECT 7::bigint,1,'a',NULL::text,NULL::text",
+            "SELECT 7::bigint,'x',1,NULL::text,NULL::text",
+            "SELECT 7::bigint,'x','a',1,NULL::text",
+            "SELECT 7::bigint,'x','a',NULL::text,1",
+            "SELECT NULL::bigint,'x','a',NULL::text,NULL::text",
+            "SELECT 7::bigint,NULL::text,'a',NULL::text,NULL::text",
+            "SELECT 7::bigint,'x',NULL::text,NULL::text,NULL::text",
+        ] {
+            pair.push(c.query_one(projection, &[]).await.unwrap());
+            assert_eq!(
+                app_password_metadata(&pair),
+                Err(invalid_row("invalid app password row"))
+            );
+            pair.pop();
+        }
+
+        let preferences = c
+            .query(
+                "SELECT enabled FROM (VALUES (true),(false)) AS t(enabled) ORDER BY enabled",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(external_warning(&preferences), Ok(false));
+        assert_eq!(external_warning(&preferences[1..]), Ok(true));
+        let invalid = invalid_row("invalid mailtip row");
+        for rows in [
+            &[][..],
+            &number,
+            &c.query("SELECT NULL::boolean", &[]).await.unwrap(),
+        ] {
+            assert_eq!(external_warning(rows), Err(invalid.clone()));
+        }
+        let names = c
+            .query(
+                "VALUES ('first.test'::text), ('second.test'), ('first.test')",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            local_domains(&names).unwrap(),
+            std::collections::HashSet::from(["first.test".to_string(), "second.test".to_string()])
+        );
+        let broken = c
+            .query("VALUES ('local.test'::text), (NULL)", &[])
+            .await
+            .unwrap();
+        assert_eq!(local_domains(&broken), Err(invalid.clone()));
+        assert_eq!(local_domains(&number), Err(invalid.clone()));
+
+        let ooo = c.query(r#"SELECT '[{"email":"first","until":null},{"email":"second","until":"later"}]'::text"#,&[]).await.unwrap();
+        let entries = out_of_office(&ooo).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].email, "first");
+        assert_eq!(entries[0].until, None);
+        assert_eq!(entries[1].email, "second");
+        assert_eq!(entries[1].until.as_deref(), Some("later"));
+        for rows in [&[][..], &null_text, &number, &text] {
+            assert!(matches!(out_of_office(rows),Err(e) if e==invalid));
+        }
+        let bad_json = c
+            .query(r#"SELECT '[{"email":"first"},{}]'::text"#, &[])
+            .await
+            .unwrap();
+        assert!(matches!(out_of_office(&bad_json), Err(e) if e==invalid));
+
+        crate::identity_links::check_unlink_projection(&text, &number, &null_text);
+        let display = c
+            .query(r#"SELECT '{"status":"ready","sequence":3}'::text"#, &[])
+            .await
+            .unwrap();
+        crate::webauthn::check_mint_projection(&display, &text, &number, &null_text);
+    }
 
     fn self_signed_rsa() -> (Vec<u8>, Vec<u8>) {
         use openssl::{

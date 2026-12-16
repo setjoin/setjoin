@@ -52,9 +52,13 @@ cases in `guest_scope.rs` and `rp_faults.rs`, the `identity_model_*` cases in `r
   and are logged to stderr.
 - OIDC introspection reports an unreadable live-token lookup as inactive, the same reply as for
   an inactive token.
-- The self-service advisory compose switch `advisory_enabled` returns `Result<bool, StatementFailure>` (#458): `POST /auth/me/dlp-check` fails closed (`503`) on DB/decode faults (while the send reducer still enforces DLP independently in `send.sql` step 5a). `mailtips` remains advisory and maps `feature.external_sender_warn` read faults to `false`.
-- The self-service `external_sender_warning` preference read in `mailtips` answers false
-  on a read or decode fault.
+- The compose switch `advisory_enabled` defaults to enabled for an absent toggle.
+  A failed query or malformed result returns `StatementFailure`. The DLP preview
+  fails closed on these errors. [Outbound DLP](../../../../sql/reducers/send.sql)
+  remains independent of the preview.
+- Mailtips propagates failures when reading the external warning switch or
+  preference. A failed lookup cannot silently disable the warning. The HTTP
+  adapter reports a database error and returns no partial warning list.
 - `Session::me` fails closed (`503 profile lookup failed`) when delegate (`SESSION_L183`) or alias (`SESSION_L184`) queries error instead of defaulting to `[]` (#458).
 - `totp::secret_key` rejects empty decoded keys (#458), hardening `totp::code`, `totp::validate`, and `totp::counter_proof` together.
 
@@ -467,3 +471,13 @@ readers. OIDC browser, callback and token inputs reject duplicate names and
 malformed text. OIDC and WebAuthn errors omit database diagnostics. See the
 [self-service contract](SELF_SERVICE.md) for the documented migration aliases,
 certificate queries and advisory checks.
+
+## Database result decoding
+
+The identity library's `self_service::tests::typed_result_rows_reject_partial_results`
+test checks typed PostgreSQL results using constant projections in a disposable
+database. It checks the distinction between no migration and a malformed ID,
+all-or-nothing app password metadata and mailtips, and the text and JSON
+shapes of identity command results. No account or command is created.
+Keep its exact name in both complementary [nextest filters](../../../.config/nextest.toml)
+and the [archive smoke test](../../../../scripts/ci/test-lane-nextest.py).

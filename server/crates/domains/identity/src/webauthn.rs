@@ -910,16 +910,7 @@ impl LoginProof {
                 (&expiry, Type::INT8),
                 (&family, Type::TEXT),
             ],
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get::<_, String>(0).ok())
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .ok_or_else(|| StatementFailure {
-                        sqlstate: None,
-                        hint: None,
-                        message: "invalid mint result".into(),
-                    })
-            },
+            mint_result,
         )
         .await
     }
@@ -1756,5 +1747,39 @@ mod wave5b_tests {
         );
         let good_ed = serde_cbor_2::to_vec(&good_ed_val).unwrap();
         assert!(validate_cose_key(&good_ed_val, &good_ed));
+    }
+}
+
+fn mint_result(rows: &[setjoin_pg::Row]) -> Result<serde_json::Value, StatementFailure> {
+    rows.first()
+        .and_then(|r| r.try_get::<_, String>(0).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .ok_or_else(|| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid mint result".into(),
+        })
+}
+
+#[cfg(test)]
+pub(super) fn check_mint_projection(
+    valid: &[setjoin_pg::Row],
+    malformed: &[setjoin_pg::Row],
+    wrong_type: &[setjoin_pg::Row],
+    null: &[setjoin_pg::Row],
+) {
+    assert_eq!(
+        mint_result(valid).unwrap(),
+        serde_json::json!({"status":"ready","sequence":3})
+    );
+    for rows in [&[][..], malformed, wrong_type, null] {
+        assert_eq!(
+            mint_result(rows),
+            Err(StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "invalid mint result".into(),
+            })
+        );
     }
 }

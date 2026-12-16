@@ -393,6 +393,7 @@ requests get a read-only token and no secrets (the lane needs none); caches are 
   `DB_APP_DSN`, `DB_WORKER_DSN`, ...) from the base database to an isolated database for each test.
   The [lane profile](.config/nextest.toml) routes the three
   [notification listener tests](tests/conformance/DOX.md#notification-boundaries)
+  and the [identity result projection case](crates/domains/identity/DOX.md#database-result-decoding)
   through this wrapper by exact name. Other in-memory harness tests still run
   with the base database closed and without a private database.
   In parallel non-quick runs (`LANE_DB_POOL=1`, default), `scripts/ci/server-rust-parallel-lane.sh`

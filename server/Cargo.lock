@@ -6052,6 +6052,7 @@ dependencies = [
  "serde_json",
  "setjoin-authz",
  "setjoin-config-secret",
+ "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-http-wire",

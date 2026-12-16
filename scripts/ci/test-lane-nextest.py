@@ -134,7 +134,7 @@ class NativeLane(unittest.TestCase):
         # nextest resolves each exact binary ID in the real wrapper configuration.
         config = (server / ".config/nextest.toml").read_text()
         packages = set(re.findall(r"binary_id\(=([\w-]+)\)", config))
-        for package in packages | {"setjoin-conformance"}:
+        for package in packages | {"setjoin-conformance", "setjoin-identity"}:
             extra = server / "crates" / package
             (extra / "src").mkdir(parents=True)
             (extra / "src/lib.rs").touch()
@@ -159,6 +159,16 @@ class NativeLane(unittest.TestCase):
             )
             + f"#[test] fn {pure}() {{"
             + 'assert!(std::env::var_os("LANE_TEST_DB").is_none()); }\n} }\n'
+        )
+        identity_db = "typed_result_rows_reject_partial_results"
+        identity_pure = "smime_cert_key_pair_matching_accepts_pair_and_rejects_mismatch"
+        (server / "crates/setjoin-identity/src/lib.rs").write_text(
+            "mod self_service { mod tests {\n"
+            f"#[test] fn {identity_db}() {{"
+            'assert_ne!(std::env::var("LANE_TEST_DB").unwrap(), '
+            'std::env::var("LANE_BASE_DB").unwrap()); }\n'
+            f"#[test] fn {identity_pure}() {{"
+            'assert!(std::env::var_os("LANE_TEST_DB").is_none()); }\n} }\n'
         )
         (server / "Cargo.toml").write_text(
             '[workspace]\nresolver="2"\nmembers=["crates/*"]\n'
@@ -324,6 +334,8 @@ class NativeLane(unittest.TestCase):
             [
                 ("lane-smoke", "positive"),
                 ("lane-smoke", "negative"),
+                ("setjoin-identity", f"self_service::tests::{identity_db}"),
+                ("setjoin-identity", f"self_service::tests::{identity_pure}"),
                 ("lane-smoke::wire", "positive"),
                 ("lane-smoke::wire", "nested::negative"),
                 *[
