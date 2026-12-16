@@ -69,6 +69,16 @@ case!(retry_foreign, "retry", "foreign");
 case!(retry_denied, "retry", "denied");
 case!(retry_wrong_perm, "retry", "wrong-perm");
 case!(pause_running, "pause", "running");
+case!(
+    resume_after_committed_inbox_skips_the_finished_page,
+    "resume",
+    "after-inbox"
+);
+case!(
+    resume_while_fetch_is_pausing_finishes_the_same_job,
+    "resume",
+    "while-pausing"
+);
 case!(pause_missing, "pause", "missing");
 case!(pause_failed, "pause", "failed");
 case!(pause_invalid, "pause", "invalid");

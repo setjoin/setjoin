@@ -90,6 +90,8 @@ async fn run_inner(action: &str, label: &str, is_provider: bool) -> Result<(), B
     let owner = db.connect().await?;
     let p = if is_provider {
         plan::provider_plan(action, label)
+    } else if matches!(label, "after-inbox" | "while-pausing") {
+        plan::plan("start", "success")
     } else {
         plan::plan(action, label)
     };
@@ -247,7 +249,7 @@ async fn exercise(
         encryption_key: plan::root(),
         public_host: "mail.test".into(),
         runner: Some(Runner {
-            orchestrator,
+            orchestrator: orchestrator.clone(),
             worker,
         }),
     };
@@ -274,7 +276,10 @@ async fn exercise(
         action,
         label,
     };
-    let result = scenario.run(p).await;
+    let result = match label {
+        "after-inbox" | "while-pausing" => scenario.resume_import(p, &orchestrator).await,
+        _ => scenario.run(p).await,
+    };
     server.abort();
     result
 }
@@ -315,15 +320,73 @@ impl Scenario<'_> {
         Ok(())
     }
 
-    async fn step(
+    // The peer parks each FETCH. Releasing one permit advances exactly one
+    // folder, so the second request proves the first page was committed.
+    async fn resume_import(
+        &self,
+        start: &plan::Plan,
+        runner: &Orchestrator,
+    ) -> Result<(), BoxError> {
+        let gate = self.imap.hold_fetches();
+        let mut started = None;
+        self.step(start, Outcome::Stalled, &mut started).await?;
+        let id = started.ok_or("missing active import")?;
+        let window = state::Window::begin(self.db, self.owner, self.fx, self.s3).await?;
+        let paused = if self.label == "after-inbox" {
+            gate.notify_one();
+            self.wait(id, Outcome::Stalled).await?;
+            self.control("pause", id, Outcome::Paused).await?;
+            settle(self.owner, id, true).await?;
+            let mid = window.finish(self.owner, self.fx).await?;
+            let inbox = jobs::paused_inbox(&mid, id)?;
+            self.imap.release();
+            self.control("resume", id, Outcome::Running).await?;
+            Some(inbox)
+        } else {
+            // No yield between controls on this single-thread runtime. The
+            // resume has to outlive teardown of the old connector.
+            runner.pause_job(id)?;
+            runner.resume_job(id)?;
+            self.imap.release();
+            None
+        };
+        settle(self.owner, id, false).await?;
+        let mut changes = window.finish(self.owner, self.fx).await?;
+        if let Some(inbox) = paused {
+            check::same(
+                "committed inbox checkpoint",
+                &inbox,
+                &changes.next("checkpoints")?,
+            )?;
+        }
+        verify_imap(self.imap, self.action, self.label, Outcome::Running)?;
+        jobs::apply(
+            self.owner,
+            &mut changes,
+            self.fx,
+            id,
+            self.imap.address.port(),
+            self.label,
+            Outcome::Running,
+        )
+        .await?;
+        window.verify(self.owner, self.s3, changes).await
+    }
+
+    async fn control(&self, action: &str, id: i64, expected: Outcome) -> Result<(), BoxError> {
+        let (_, request) = self.request(&plan::plan(action, "running"), Some(id))?;
+        let response = common::send(self.address, request).await;
+        reply::verify(response, expected, false, Some(id)).await
+    }
+
+    fn request(
         &self,
         request: &plan::Plan,
-        outcome: Outcome,
-        started: &mut Option<i64>,
-    ) -> Result<(), BoxError> {
+        started: Option<i64>,
+    ) -> Result<(String, Request<common::TestBody>), BoxError> {
         let port = self.imap.address.port();
-        let path = plan::fill(&request.path, self.fx, *started, port);
-        let mut body = plan::fill(&request.body, self.fx, *started, port);
+        let path = plan::fill(&request.path, self.fx, started, port);
+        let mut body = plan::fill(&request.body, self.fx, started, port);
         if matches!(self.label, "at-limit" | "over-limit") {
             let length = (1 << 20) + usize::from(self.label == "over-limit");
             body.push_str(&" ".repeat(length - body.len()));
@@ -342,8 +405,19 @@ impl Scenario<'_> {
         if self.action == "callback" && self.label != "no-cookie" {
             builder = builder.header("cookie", "m365_oauth_state=fixture-state");
         }
+        Ok((path, builder.body(common::full(body))?))
+    }
+
+    async fn step(
+        &self,
+        request: &plan::Plan,
+        outcome: Outcome,
+        started: &mut Option<i64>,
+    ) -> Result<(), BoxError> {
+        let port = self.imap.address.port();
+        let (path, message) = self.request(request, *started)?;
         let window = state::Window::begin(self.db, self.owner, self.fx, self.s3).await?;
-        let response = common::send(self.address, builder.body(common::full(body))?).await;
+        let response = common::send(self.address, message).await;
         if outcome.creates_job() {
             let row = self
                 .owner
@@ -465,6 +539,9 @@ fn verify_imap(
         "UID FETCH 1:1 (RFC822 FLAGS)",
         "LOGOUT",
     ];
+    // The first session visited Sent, then stalled before receiving it.
+    // On reconnect INBOX is examined, but only Sent and Projects are fetched.
+    let continued;
     let want: &[&str] = match (action, label, result) {
         ("test-connection", "success" | "repeat" | "at-limit", Probe) => &["LOGOUT"],
         ("test-connection", "login", Probe) => &["LOGIN", r#"LIST "" "*""#, "LOGOUT"],
@@ -472,6 +549,11 @@ fn verify_imap(
             &["LOGIN"]
         }
         (_, _, Stalled) => &full[..4],
+        ("resume", "after-inbox", Running) => {
+            continued = [&full[4..6], &full[..3], &full[4..]].concat();
+            &continued
+        }
+        ("resume", "while-pausing", Running) => &full,
         ("retry" | "resume", "running", _) => &full[4..],
         ("start", "success" | "repeat" | "multi", Scheduled)
         | (_, "pending" | "paused" | "repeat" | "upload-compound-success", Continue) => &full,

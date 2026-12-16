@@ -6,13 +6,14 @@ use crate::fixture as office_fixture;
 use crate::office_provider;
 use crate::office_s3;
 use futures_util::FutureExt;
-use hyper::{Request, Response};
+use hyper::{body::Bytes, Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::check;
 use setjoin_conformance::harness::Db;
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 macro_rules! case {
     ($name:ident,$route:literal,$case:literal) => {
@@ -73,6 +74,24 @@ case!(put_file_cross_tenant, "put", "foreign");
 case!(put_file_invalid_input, "put", "invalid");
 case!(put_file_repeat, "put", "repeat");
 case!(put_file_acl_mode, "put", "acl");
+case!(saved_document_streams_just_over_buffer, "put", "stream");
+case!(two_chunk_save_replays_one_version, "put", "split");
+
+// Office saves use 4 MiB chunks. Use different bytes on each side of the
+// boundary so a swapped or repeated chunk cannot pass the readback check.
+const CHUNK: usize = 4 << 20;
+
+fn document(case: &str) -> Bytes {
+    match case {
+        "stream" => Bytes::from(vec![b'a'; 2049]),
+        "split" => {
+            let mut data: Vec<u8> = (0..=255).cycle().take(CHUNK).collect();
+            data.extend_from_slice(b"last seventeen!!!");
+            data.into()
+        }
+        _ => Bytes::from_static(b"Office1 save"),
+    }
+}
 
 async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
     let _serial = office_fixture::SERIAL.lock().await;
@@ -184,9 +203,18 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
         }
         let io = Arc::new(Mutex::new(Vec::<Value>::new()));
         let observed = io.clone();
-        let tampered = case == "tampered";
+        let original = Bytes::from_static(b"0123456789");
+        let initial = format!("/mailblobs/drive/g/{}", digest(&original));
+        let original = if case == "tampered" {
+            Bytes::from_static(b"xxxxxxxxxx")
+        } else {
+            original
+        };
+        let objects = Arc::new(Mutex::new(BTreeMap::from([(initial, original)])));
+        let store = objects.clone();
         let s3 = common::fake_upstream(move |r| {
             let observed = observed.clone();
+            let store = store.clone();
             async move {
                 if r.uri().query() == Some("location=") {
                     return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"));
@@ -207,6 +235,13 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                         .push(json!({"method":method.as_str(),"key":uri,"copy_source":copy_source,"content_type":content_type,"body":signed["body"],"signature_valid":true}));
                 }
                 if method == hyper::Method::PUT {
+                    let mut objects = store.lock().unwrap();
+                    let object = if copy {
+                        objects[&format!("/{copy_source}")].clone()
+                    } else {
+                        bytes
+                    };
+                    objects.insert(uri, object);
                     return Response::builder()
                         .header("etag", "\"office1\"")
                         .body(common::full(if copy {
@@ -217,19 +252,19 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                         .unwrap();
                 }
                 if method == hyper::Method::DELETE {
+                    store.lock().unwrap().remove(&uri);
                     return Response::builder().status(204).body(common::full("")).unwrap();
                 }
+                let content = store.lock().unwrap()[&uri].clone();
                 Response::builder()
-                    .header("content-length", "10")
+                    .header("content-length", content.len())
                     .header("content-type", "application/octet-stream")
                     .header("last-modified", "Sat, 31 Oct 2026 00:00:00 GMT")
                     .header("etag", "\"office1\"")
                     .body(common::full(if method == hyper::Method::HEAD {
-                        ""
-                    } else if tampered {
-                        "xxxxxxxxxx"
+                        Bytes::new()
                     } else {
-                        "0123456789"
+                        content
                     }))
                     .unwrap()
             }
@@ -315,9 +350,10 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             "office1-wopi"
         };
         let path = pattern.replace("{id}", &target);
+        let data = document(case);
         let count = if case == "lock-operations" {
             4
-        } else if matches!(case, "repeat" | "proof-cache" | "unicode-header") {
+        } else if matches!(case, "repeat" | "split" | "proof-cache" | "unicode-header") {
             2
         } else {
             1
@@ -346,8 +382,10 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 .header("host", "mail.test")
                 .header("x-request-id", request_id)
                 .header("x-wopi-override", override_value)
-                .header("x-wopi-lock", lock_value)
-                .header("x-setjoin-operation-key", "office1-save");
+                .header("x-wopi-lock", lock_value);
+            if case != "stream" {
+                request = request.header("x-setjoin-operation-key", "office1-save");
+            }
             if case == "lock-operations" && index == 1 {
                 request = request.header("x-wopi-oldlock", "Office1-锁🔒");
             }
@@ -367,9 +405,9 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             let response = common::send(
                 address,
                 request.body(common::full(if route == "put" {
-                    "Office1 save"
+                    data.clone()
                 } else {
-                    ""
+                    Bytes::new()
                 }))?,
             )
             .await;
@@ -403,37 +441,39 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             };
             let observed = std::mem::take(&mut *io.lock().unwrap());
             if problem.is_none() && route == "put" {
-                let sha = digest(b"Office1 save");
-                let key = observed
-                    .first()
-                    .and_then(|event| event["key"].as_str())
-                    .ok_or("missing staged upload")?;
-                let suffix = key
-                    .strip_prefix("/mailblobs/tmp/upload/")
-                    .ok_or("unexpected staging path")?;
-                assert!(
-                    suffix.len() == 32
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                );
-                assert!(temps.insert(key.to_string()), "stage keys must be unique");
-                let empty = json!({"sha256":digest(b""),"length":0});
-                storage.push(io_event(
-                    "PUT",
-                    key,
-                    "",
-                    "application/octet-stream",
-                    json!({"sha256":sha,"length":12}),
-                ));
-                storage.push(io_event(
-                    "PUT",
-                    &format!("/mailblobs/drive/g/{sha}"),
-                    key.trim_start_matches('/'),
-                    "",
-                    empty,
-                ));
-                storage.push(io_event("DELETE", key, "", "", json!("")));
+                for part in data.chunks(CHUNK) {
+                    let sha = digest(part);
+                    let key = observed
+                        .get(storage.len())
+                        .and_then(|event| event["key"].as_str())
+                        .ok_or("missing staged upload")?;
+                    let suffix = key
+                        .strip_prefix("/mailblobs/tmp/upload/")
+                        .ok_or("unexpected staging path")?;
+                    assert!(
+                        suffix.len() == 32
+                            && suffix
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    );
+                    assert!(temps.insert(key.to_string()), "stage keys must be unique");
+                    let empty = json!({"sha256":digest(b""),"length":0});
+                    storage.push(io_event(
+                        "PUT",
+                        key,
+                        "",
+                        "application/octet-stream",
+                        json!({"sha256":sha,"length":part.len()}),
+                    ));
+                    storage.push(io_event(
+                        "PUT",
+                        &format!("/mailblobs/drive/g/{sha}"),
+                        key.trim_start_matches('/'),
+                        "",
+                        empty,
+                    ));
+                    storage.push(io_event("DELETE", key, "", "", json!("")));
+                }
                 if case.starts_with("chunk-") {
                     let (status, detail) = match case {
                         "chunk-quota" => (507, "overQuota"),
@@ -524,7 +564,17 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                     }
                     "put" => {
                         let (version, body) = if index == 0 {
-                            let (version, event) = save(&mut wanted, &after, window, &seed)?;
+                            let key = if case == "stream" {
+                                let launch = seed.launch["launchId"].as_str().ok_or("launch ID")?;
+                                digest(
+                                    format!("{launch}:{}:{}", seed.version, digest(&data))
+                                        .as_bytes(),
+                                )
+                            } else {
+                                "office1-save".to_owned()
+                            };
+                            let (version, event) =
+                                save(&mut wanted, &after, window, &seed, &data, &key)?;
                             notice = json!([event]);
                             (
                                 version,
@@ -533,13 +583,22 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                         } else {
                             // Staging precedes idempotency lookup. A retry refreshes its claim,
                             // but the receipt must point at the single committed version.
-                            let claim = appended(&before, &after, "claims")?;
-                            let time = window.time(claim, "claimed_at")?;
-                            push(
-                                &mut wanted,
-                                "claims",
-                                json!({"scope_key":"g","sha256":digest(b"Office1 save"),"user_id":seed.account.user,"claimed_at":time}),
-                            )?;
+                            let mut hashes: Vec<_> = data.chunks(CHUNK).map(digest).collect();
+                            hashes.sort();
+                            let claims = checks::rows(&after, "claims")?;
+                            assert_eq!(
+                                claims.len(),
+                                hashes.len(),
+                                "one upload claim per retried chunk"
+                            );
+                            for (claim, sha) in claims.iter().zip(hashes) {
+                                let time = window.time(claim, "claimed_at")?;
+                                push(
+                                    &mut wanted,
+                                    "claims",
+                                    json!({"scope_key":"g","sha256":sha,"user_id":seed.account.user,"claimed_at":time}),
+                                )?;
+                            }
                             let version = before["receipts"][0]["result_version_id"]
                                 .as_i64()
                                 .ok_or("saved version")?;
@@ -588,6 +647,74 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             )?;
             assert!(provider_notices.drain(&c).await?.is_empty());
             before = after;
+        }
+        if matches!(case, "stream" | "split") {
+            let version = before["receipts"][0]["result_version_id"]
+                .as_i64()
+                .ok_or("saved version")?;
+            let reads: Vec<_> = data
+                .chunks(CHUNK)
+                .map(|part| {
+                    io_event(
+                        "GET",
+                        &format!("/mailblobs/drive/g/{}", digest(part)),
+                        "",
+                        "",
+                        json!(""),
+                    )
+                })
+                .collect();
+            for verb in ["GET", "HEAD"] {
+                let response = common::send(
+                    address,
+                    Request::builder()
+                        .method(verb)
+                        .uri(&external)
+                        .header("host", "mail.test")
+                        .header("x-request-id", request_id)
+                        .body(common::full(""))?,
+                )
+                .await;
+                assert_eq!(response.status(), 200);
+                check::header(
+                    response.headers(),
+                    "content-length",
+                    Some(&data.len().to_string()),
+                )?;
+                check::header(
+                    response.headers(),
+                    "content-type",
+                    Some("application/octet-stream"),
+                )?;
+                check::api_headers(
+                    response.headers(),
+                    request_id,
+                    &[("x-wopi-itemversion", &version.to_string())],
+                )?;
+                let body = common::body_bytes(response).await;
+                if verb == "HEAD" {
+                    assert!(body.is_empty());
+                } else {
+                    assert!(
+                        body == data,
+                        "saved document differs from the uploaded bytes"
+                    );
+                }
+                let requests = std::mem::take(&mut *io.lock().unwrap());
+                check::same("ordered readback", &json!(reads), &json!(requests))?;
+                check::same(
+                    "readback has no writes",
+                    &before,
+                    &office_fixture::snapshot(&c, &seed).await?,
+                )?;
+                assert!(notifications.drain(&c).await?.is_empty());
+                assert!(provider_notices.drain(&c).await?.is_empty());
+            }
+            assert!(objects
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|key| !key.starts_with("/mailblobs/tmp/")));
         }
         task.abort();
         let _ = task.await;
@@ -655,9 +782,11 @@ fn save(
     after: &Value,
     window: Window,
     seed: &office_fixture::Seed,
+    data: &[u8],
+    operation_key: &str,
 ) -> Result<(i64, Value), BoxError> {
-    let sha = digest(b"Office1 save");
-    let size = 12;
+    let sha = digest(data);
+    let size = data.len() as i64;
     let node = seed.node;
     let space = seed.space;
     let user = seed.account.user;
@@ -673,32 +802,36 @@ fn save(
     push(
         wanted,
         "receipts",
-        json!({"id":receipt["id"],"session_id":session,"space_id":space,"file_node_id":node,"provider_id":"office1","operation_key":"office1-save","expected_base_id":seed.version,"content_sha256":sha,"result_version_id":version,"result_branch_id":null,"response_class":"accepted","rejection_facts":{},"created_at":time}),
+        json!({"id":receipt["id"],"session_id":session,"space_id":space,"file_node_id":node,"provider_id":"office1","operation_key":operation_key,"expected_base_id":seed.version,"content_sha256":sha,"result_version_id":version,"result_branch_id":null,"response_class":"accepted","rejection_facts":{},"created_at":time}),
     )?;
     push(
         wanted,
         "versions",
         json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":seed.version,"conflict_of":null,"content_sha256":sha,"size_bytes":size,"chunk_size":4194304,"content_type":"application/octet-stream","author_user_id":user,"device_label":"office:office1","note":"Office save via office1","preview_sha256":null,"preview_status":"none","created_at":time,"merged_from_version_id":null,"branch_id":null}),
     )?;
-    push(
-        wanted,
-        "version_chunks",
-        json!({"version_id":version,"stream":"content","ordinal":0,"scope_key":"g","chunk_sha256":sha}),
-    )?;
-    let chunk = checks::rows(after, "chunks")?
-        .iter()
-        .find(|r| r["sha256"] == sha)
-        .ok_or("new chunk")?;
-    let staged = window.time(chunk, "created_at")?;
-    assert!(
-        staged.as_str().unwrap().parse::<jiff::Timestamp>()?
-            <= time.as_str().unwrap().parse::<jiff::Timestamp>()?
-    );
-    push(
-        wanted,
-        "chunks",
-        json!({"scope_key":"g","sha256":sha,"size_bytes":size,"ref_count":1,"storage_ref":format!("drive/g/{sha}"),"retain_until":null,"created_at":staged,"worm_applied_until":null,"worm_pending":false}),
-    )?;
+    for (ordinal, part) in data.chunks(CHUNK).enumerate() {
+        let sha = digest(part);
+        let size = part.len();
+        push(
+            wanted,
+            "version_chunks",
+            json!({"version_id":version,"stream":"content","ordinal":ordinal,"scope_key":"g","chunk_sha256":sha}),
+        )?;
+        let chunk = checks::rows(after, "chunks")?
+            .iter()
+            .find(|r| r["sha256"] == sha)
+            .ok_or("new chunk")?;
+        let staged = window.time(chunk, "created_at")?;
+        assert!(
+            staged.as_str().unwrap().parse::<jiff::Timestamp>()?
+                <= time.as_str().unwrap().parse::<jiff::Timestamp>()?
+        );
+        push(
+            wanted,
+            "chunks",
+            json!({"scope_key":"g","sha256":sha,"size_bytes":size,"ref_count":1,"storage_ref":format!("drive/g/{sha}"),"retain_until":null,"created_at":staged,"worm_applied_until":null,"worm_pending":false}),
+        )?;
+    }
     wanted["chunks"]
         .as_array_mut()
         .unwrap()

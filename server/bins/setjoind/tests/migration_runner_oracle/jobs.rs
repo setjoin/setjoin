@@ -51,6 +51,60 @@ async fn retained_config(
     Ok(json!(binary))
 }
 
+pub(super) fn paused_inbox(e: &Changes, id: i64) -> Result<Value, BoxError> {
+    let folder = &source_folders()[0];
+    let count = folder.messages.len();
+    let last = folder.messages.last().ok_or("empty inbox")?.uid;
+    let find = |state: &Value| -> Result<Value, BoxError> {
+        let job = state["jobs"]
+            .as_array()
+            .ok_or("missing jobs")?
+            .iter()
+            .find(|j| j["id"] == id)
+            .ok_or("missing import")?;
+        Ok(job.clone())
+    };
+    let mut expected = find(&e.expected)?;
+    expected["status"] = json!("paused");
+    expected["progress"]["connector"] = progress(count, 0, Some(&folder.name));
+    expected["resume_cursor"] = json!({"uids":{(folder.name.as_str()):last}});
+    let mut actual = find(&e.actual)?;
+    actual["resume_cursor"] = serde_json::from_str(
+        actual["resume_cursor"]
+            .as_str()
+            .ok_or("missing resume cursor")?,
+    )?;
+    check::same("paused import", &expected, &actual)?;
+    for table in ["messages", "objects", "operations"] {
+        let previous = e.expected[table]
+            .as_array()
+            .ok_or("missing initial rows")?
+            .len();
+        let current = e.actual[table]
+            .as_array()
+            .ok_or("missing paused rows")?
+            .len();
+        assert_eq!(
+            current,
+            previous + count,
+            "paused {table} must contain just the first page"
+        );
+    }
+    let checkpoint = e.next("checkpoints")?;
+    let committed_at = e.timestamp(&checkpoint["committed_at"])?;
+    let mut checkpoints = e.expected["checkpoints"].clone();
+    checkpoints
+        .as_array_mut()
+        .ok_or("missing checkpoints")?
+        .push(json!({
+            "job_id":id, "scope_key":folder.name, "cursor_kind":"imap_uid",
+            "cursor_value":{"uid":last,"uidValidity":folder.uid_validity},
+            "source_generation":1, "committed_count":count, "committed_at":committed_at
+        }));
+    check::same("paused checkpoints", &checkpoints, &e.actual["checkpoints"])?;
+    Ok(checkpoint)
+}
+
 pub async fn apply(
     c: &Client,
     e: &mut Changes,
@@ -156,6 +210,13 @@ pub async fn apply(
                     "Inbox",
                     1,
                 ),
+                "imap" if label == "after-inbox" => {
+                    // Connector progress counts this pass. Thread reconciliation
+                    // covers the whole import, including the committed inbox.
+                    let folders = source_folders();
+                    let total: usize = folders.iter().map(|f| f.messages.len()).sum();
+                    (total - folders[0].messages.len(), "Work/Projects", total)
+                }
                 _ => (5, "Work/Projects", 5),
             };
             want["progress"]["connector"] = progress(count, 0, Some(folder));

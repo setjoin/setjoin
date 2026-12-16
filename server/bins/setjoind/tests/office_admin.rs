@@ -55,6 +55,11 @@ case!(admin_qualify_success, "qualify", "success");
 case!(admin_qualify_cross_tenant, "qualify", "foreign");
 case!(admin_qualify_invalid_input, "qualify", "invalid");
 case!(admin_qualify_repeat, "qualify", "repeat");
+case!(
+    activate_qualified_build_then_refuse_stale_qualification,
+    "qualify",
+    "qualified-build"
+);
 case!(admin_activate_success, "activate", "success");
 case!(admin_activate_cross_tenant, "activate", "foreign");
 case!(admin_activate_invalid_input, "activate", "invalid");
@@ -190,12 +195,33 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             .get(0);
         let hash = format!("{:x}", Sha256::digest(&canonical));
         let mut calls = vec![];
-        let path = pattern.replace("{providerId}", "office1");
-        for index in 0..if case == "repeat" { 2 } else { 1 } {
+        let build = format!("sha256:{:x}", Sha256::digest(b"fixture build"));
+        let steps = match case {
+            "qualified-build" => {
+                body = json!({"expectedGeneration":2,"syntheticReceiptId":receipt,
+                              "routeRevision":7,"buildDigest":build})
+                .to_string();
+                vec!["qualify", "activate", "qualify"]
+            }
+            "repeat" => vec![route, route],
+            _ => vec![route],
+        };
+        for (index, route) in steps.into_iter().enumerate() {
+            let (path, payload) = if case == "qualified-build" && route == "activate" {
+                let selected = checks::uuid(&before["providers"][0]["active_qualification_id"])?;
+                assert_ne!(selected, seed.qualification);
+                (
+                    "/admin/office/providers/office1/activate".to_owned(),
+                    json!({"expectedGeneration":2,"qualificationId":selected,"scope":{}})
+                        .to_string(),
+                )
+            } else {
+                (pattern.replace("{providerId}", "office1"), body.clone())
+            };
             let start = checks::clock(&c).await?;
             let uri = format!(
                 "/api{}{}",
-                pattern.replace("{providerId}", "office1"),
+                path,
                 if route == "list" && case == "invalid" {
                     "?limit=not-an-integer"
                 } else {
@@ -218,7 +244,7 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                             office_fixture::token(seed.account.user, case != "signed-nonadmin")
                         ),
                     )
-                    .body(common::full(body.clone()))?,
+                    .body(common::full(payload))?,
             )
             .await;
             let window = Window {
@@ -275,7 +301,7 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 (_, "invalid" | "body-limit" | "late-type-error" | "mixed-case", _) => {
                     (400, check::problem(400, "", "invalid JSON body"))
                 }
-                ("configure" | "activate", "repeat", 1) => {
+                ("configure" | "activate", "repeat", 1) | ("qualify", "qualified-build", 2) => {
                     extra.push(("content-language", "en"));
                     let mut body = check::problem(409, &path, "stateMismatch");
                     body["type"] = json!("https://setjoin.com/problems/office/state-mismatch");
@@ -328,7 +354,11 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                         };
                         assert_ne!(id, seed.qualification);
                         let expires = window.expires(qualification, "expires_at", &time, 3600)?;
-                        let record = json!({"id":id,"provider_id":"office1","provider_generation":2,"config_sha256":old["config_sha256"],"status":"passed","profile":"existing-provider","checks":checks,"discovery_fingerprint":fingerprint,"build_digest":null,"route_revision":1,"synthetic_receipt_id":receipt,"created_by":user,"created_at":time,"expires_at":expires,"app_revision_id":null});
+                        let mut record = json!({"id":id,"provider_id":"office1","provider_generation":2,"config_sha256":old["config_sha256"],"status":"passed","profile":"existing-provider","checks":checks,"discovery_fingerprint":fingerprint,"build_digest":null,"route_revision":1,"synthetic_receipt_id":receipt,"created_by":user,"created_at":time,"expires_at":expires,"app_revision_id":null});
+                        if case == "qualified-build" {
+                            record["build_digest"] = json!(build);
+                            record["route_revision"] = json!(7);
+                        }
                         if index == 0 {
                             push(&mut wanted, "qualifications", record)?;
                         } else {
@@ -356,7 +386,11 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 }
                 ("activate", _, _) => {
                     let time = window.time(current, "updated_at")?;
-                    let id = &seed.qualification;
+                    let id = if case == "qualified-build" {
+                        checks::uuid(&old["active_qualification_id"])?
+                    } else {
+                        &seed.qualification
+                    };
                     patch(
                         &mut wanted["providers"][0],
                         json!({"generation":3,"enabled":true,"route_state":"active_for_scope","default_modes":{},"updated_at":time,"updated_by":user}),

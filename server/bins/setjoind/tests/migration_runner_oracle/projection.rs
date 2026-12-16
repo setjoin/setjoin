@@ -135,6 +135,13 @@ pub fn verify(
             ("Sent", 200, 5, 4),
             ("Work/Projects", 300, 1, 5),
         ] {
+            // The first page keeps its original checkpoint. Other scopes
+            // count objects committed since the resumed pass began.
+            let count = if label == "after-inbox" && folder != "INBOX" {
+                count - source_folders()[0].messages.len()
+            } else {
+                count
+            };
             checkpoint(
                 folder,
                 "imap_uid",
