@@ -326,3 +326,34 @@ pub fn reports() -> Element {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{escape, parse};
+
+    #[test]
+    fn dav_text_round_trips_metacharacters_and_normalizes_forbidden_controls() {
+        let escaped = escape("海 & < > \" '\t\n\r\u{1}");
+        assert_eq!(
+            escaped,
+            "海 &amp; &lt; &gt; &#34; &#39;&#x9;&#xA;&#xD;\u{fffd}"
+        );
+        let body = format!("<name>{escaped}<![CDATA[ <extra> ]]>&#x2605;</name>");
+        let parsed = parse(body.as_bytes()).unwrap();
+        assert_eq!(parsed.text, "海 & < > \" '\t\n\r\u{fffd} <extra> ★");
+        assert_eq!(parsed.ns, "");
+    }
+
+    #[test]
+    fn dav_parser_requires_a_complete_root_before_property_reads() {
+        for s in [
+            "text<name/>",
+            "&amp;<name/>",
+            "<![CDATA[outside]]><name/>",
+            "<name>missing end",
+            "<name>&unknown;</name>",
+        ] {
+            assert!(parse(s.as_bytes()).is_err(), "{s:?}");
+        }
+    }
+}

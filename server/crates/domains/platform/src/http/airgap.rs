@@ -334,3 +334,47 @@ pub async fn upload(
         Err(_) => plain(500, "internal server error", c, id),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{file_error, plain, RequestContext};
+    use http_body_util::BodyExt;
+    use std::io::{Error, ErrorKind};
+
+    #[tokio::test]
+    async fn file_errors_remove_stale_object_validators_and_preserve_request_identity() {
+        let ctx = RequestContext {
+            scheme: "https",
+            client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        };
+        for (kind, status, expected) in [
+            (ErrorKind::NotFound, 404, "404 page not found\n"),
+            (ErrorKind::PermissionDenied, 403, "403 Forbidden\n"),
+            (ErrorKind::UnexpectedEof, 500, "500 Internal Server Error\n"),
+        ] {
+            let mut response = plain(200, "stale", &ctx, "file-test");
+            let headers = [
+                ("etag", "\"old\""),
+                ("last-modified", "Thu, 01 Oct 2026 00:00:00 GMT"),
+                ("content-length", "256"),
+                ("content-encoding", "gzip"),
+            ];
+            for (key, value) in headers {
+                response.headers_mut().insert(key, value.parse().unwrap());
+            }
+            let result = file_error(response, Error::new(kind, "unreported path"));
+            assert_eq!(result.status(), status);
+            for (name, _) in headers {
+                assert!(!result.headers().contains_key(name), "{name}");
+            }
+            assert_eq!(result.headers()["cache-control"], "no-store");
+            assert_eq!(result.headers()["x-request-id"], "file-test");
+            assert_eq!(
+                result.headers()["content-type"],
+                "text/plain; charset=utf-8"
+            );
+            let bytes = result.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes, expected);
+        }
+    }
+}

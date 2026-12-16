@@ -1449,3 +1449,81 @@ pub async fn handle_authorized(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{api_mount_rejected, failure, StatementFailure};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+
+    #[tokio::test]
+    async fn unrecognized_meet_mount_stays_a_plain_not_found() {
+        let response = api_mount_rejected("https", "meet-mount".into());
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.headers()["x-request-id"], "meet-mount");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes, "404 page not found\n");
+    }
+
+    #[tokio::test]
+    async fn recording_and_breakout_problems_keep_specific_codes_and_statuses() {
+        let path = "/api/meet/room";
+        for (code, status, detail, slug) in [
+            ("BZ201", 422, "unprocessable", "breakout-invalid"),
+            ("BZ329", 409, "stateMismatch", "stateMismatch"),
+            ("BZ278", 409, "conflict", "semantic-recording-conflict"),
+            ("BZ279", 409, "conflict", "semantic-segment-conflict"),
+            ("BZ280", 409, "conflict", "sjrec-package-conflict"),
+            ("BZ281", 422, "unprocessable", "semantic-export-invalid"),
+            ("BZ284", 403, "forbidden", "local-package-not-admitted"),
+        ] {
+            let issue = StatementFailure {
+                sqlstate: Some(code.into()),
+                message: "internal-only".into(),
+                hint: None,
+            };
+            let reply = failure(&issue, path, "https", "meet-error".into(), "en");
+            assert_eq!(reply.status(), status);
+            assert_eq!(reply.headers()["content-language"], "en");
+            assert_eq!(reply.headers()["content-type"], "application/problem+json");
+            let raw = reply.into_body().collect().await.unwrap().to_bytes();
+            let doc: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                doc["type"],
+                format!("https://setjoin.com/problems/meet/{slug}")
+            );
+            assert_eq!(doc["code"], code);
+            assert_eq!(doc["instance"], path);
+            assert_eq!(doc["detail"], detail);
+            assert_eq!(doc["status"], status);
+            assert!(!doc.to_string().contains("internal-only"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unclassified_meet_errors_do_not_expose_database_messages() {
+        for (code, status, detail) in [
+            (Some("BZ215"), 403, "forbidden"),
+            (Some("XX000"), 500, "request failed"),
+            (None, 500, "request failed"),
+        ] {
+            let issue = StatementFailure {
+                sqlstate: code.map(str::to_owned),
+                message: "private database message".into(),
+                hint: Some("private hint".into()),
+            };
+            let reply = failure(&issue, "/meet", "https", "meet".into(), "en");
+            assert_eq!(reply.status(), status);
+            let raw = reply.into_body().collect().await.unwrap().to_bytes();
+            let doc: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(doc["type"], "about:blank");
+            assert_eq!(doc["detail"], detail);
+            assert!(doc.get("code").is_none());
+            assert!(!doc.to_string().contains("private"));
+        }
+    }
+}

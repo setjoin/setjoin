@@ -155,3 +155,22 @@ pub(super) async fn handle(
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{failure, json};
+
+    #[test]
+    fn contact_write_failures_distinguish_invalid_fields_from_a_missing_book() {
+        assert_eq!(failure(&json!({"type":"notFound"})), 404);
+        assert_eq!(
+            failure(&json!({"type":"invalidArguments","description":"missing first name"})),
+            400
+        );
+        assert_eq!(
+            failure(&json!({"type":"invalidArguments","description":"addressbook not found"})),
+            500
+        );
+        assert_eq!(failure(&json!({"type":"serverFail"})), 500);
+    }
+}

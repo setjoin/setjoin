@@ -436,4 +436,28 @@ mod tests {
         assert_eq!(components, ["VTODO"]);
         assert!(range.is_none());
     }
+
+    #[tokio::test]
+    async fn rejected_sync_cursor_has_a_dav_error_and_no_replacement_cursor() {
+        use hyper::body::Body as _;
+        let ctx = RequestContext {
+            scheme: "https",
+            client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        };
+        let response = invalid_token(&ctx, "calendar-sync".into());
+        assert_eq!(response.status(), 403);
+        assert_eq!(response.headers()["x-request-id"], "calendar-sync");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/xml; charset=utf-8"
+        );
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(frame) =
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+        {
+            bytes.extend_from_slice(&frame.unwrap().into_data().expect("DAV error body"));
+        }
+        assert_eq!(bytes, b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:valid-sync-token/></D:error>");
+    }
 }
