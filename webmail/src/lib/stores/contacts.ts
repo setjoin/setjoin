@@ -24,6 +24,10 @@ export const duplicates = writable<DuplicateCluster[]>([]);
 export const duplicateContacts = writable<Record<string, ContactCard>>({});
 
 export function reset() {
+	addressBooksLoadSeq += 1;
+	addressBooksCommittedSeq = addressBooksLoadSeq;
+	contactsLoadSeq += 1;
+	galSearchSeq += 1;
 	addressBooks.set([]);
 	contacts.set([]);
 	selectedAddressBookId.set(null);
@@ -35,17 +39,25 @@ export function reset() {
 	duplicateContacts.set({});
 }
 
-export async function loadAddressBooks(): Promise<void> {
+let addressBooksLoadSeq = 0;
+let addressBooksCommittedSeq = 0;
+
+export async function loadAddressBooks(opts?: { isActive?: () => boolean }): Promise<void> {
+	const seq = ++addressBooksLoadSeq;
 	const list = await addressBookGet();
+	if (opts?.isActive && !opts.isActive()) return;
+	if (seq <= addressBooksCommittedSeq) return; // a newer load or reset already committed
+	addressBooksCommittedSeq = seq;
 	addressBooks.set(list);
-	if (list.length > 0) {
-		selectedAddressBookId.update((id) => id || list[0].id);
-	}
+	selectedAddressBookId.update((id) =>
+		id && list.some((ab) => ab.id === id) ? id : (list[0]?.id ?? null)
+	);
 }
 
-// Monotonic load token — see CalendarEventsStore.load (stores/calendarEvents.svelte.ts): only the newest
-// of concurrently racing loads may write the store.
+// Monotonic load tokens — see CalendarEventsStore.load (stores/calendarEvents.svelte.ts): only the
+// newest of concurrently racing loads/searches may write the store.
 let contactsLoadSeq = 0;
+let galSearchSeq = 0;
 
 export async function loadContacts(abId: string | null, text = '', signal?: AbortSignal): Promise<void> {
 	if (!abId) return;
@@ -53,16 +65,18 @@ export async function loadContacts(abId: string | null, text = '', signal?: Abor
 	const filter = text ? { inAddressBook: abId, text } : { inAddressBook: abId };
 	const result = await contactQuery(filter, null, 0, 100, signal);
 	const list = result.ids && result.ids.length > 0 ? await contactGet(result.ids, undefined, signal) : [];
-	if (seq !== contactsLoadSeq) return; // superseded by a newer load
+	if (seq !== contactsLoadSeq || signal?.aborted) return; // superseded by a newer load or aborted
 	contacts.set(list);
 }
 
 export async function searchGAL(text: string, signal?: AbortSignal): Promise<void> {
+	const seq = ++galSearchSeq;
 	if (!text) {
 		galResults.set([]);
 		return;
 	}
 	const list = await galSearch(text, 50, signal);
+	if (seq !== galSearchSeq || signal?.aborted) return; // superseded by a newer search or aborted
 	galResults.set(list);
 }
 

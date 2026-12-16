@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { settled } from 'svelte';
 import TasksApp from './TasksApp.svelte';
 
 const h = vi.hoisted(() => {
@@ -15,7 +16,7 @@ const h = vi.hoisted(() => {
 	}
 	return {
 		tasks: store<unknown[]>([]), viewMode: store('list'), searchText: store(''), statusFilter: store<string | null>(null),
-		taskLists: store<unknown[]>([]), activeView: store<unknown>({ kind: 'personal' }), assignedTasks: store<unknown[]>([]), listTasks: store<unknown[]>([]),
+		taskLists: store<unknown[]>([]), activeView: store<unknown>({ kind: 'personal' }), assignedTasks: store<unknown[]>([]), listTasks: store<unknown[]>([]), listLoadError: store<{ listId: string; cause: unknown } | null>(null),
 		loadSession: vi.fn(), loadTasks: vi.fn(), createTask: vi.fn(), updateTask: vi.fn(), deleteTask: vi.fn(),
 		galSearch: vi.fn(), taskActivityList: vi.fn(), taskCommentCreate: vi.fn(), goto: vi.fn(), showToast: vi.fn(),
 		loadLists: vi.fn(), setActiveView: vi.fn(), createTaskList: vi.fn(), renameTaskList: vi.fn(), deleteTaskList: vi.fn(),
@@ -37,7 +38,7 @@ vi.mock('$lib/stores/tasks', () => ({
 }));
 
 vi.mock('$lib/stores/taskLists', () => ({
-	taskLists: h.taskLists, activeView: h.activeView, assignedTasks: h.assignedTasks, listTasks: h.listTasks,
+	taskLists: h.taskLists, activeView: h.activeView, assignedTasks: h.assignedTasks, listTasks: h.listTasks, listLoadError: h.listLoadError,
 	loadLists: h.loadLists, setActiveView: h.setActiveView, createTaskList: h.createTaskList, renameTaskList: h.renameTaskList,
 	deleteTaskList: h.deleteTaskList, createListTask: h.createListTask, updateListTask: h.updateListTask,
 	deleteListTask: h.deleteListTask, refreshListTaskTarget: h.refreshListTaskTarget,
@@ -60,7 +61,7 @@ const child = { id: '12', title: 'Notify support', status: 'completed', priority
 describe('TasksApp behavior', () => {
 	beforeEach(() => {
 		h.tasks.set([parent, child]); h.viewMode.set('list'); h.searchText.set(''); h.statusFilter.set(null);
-		h.taskLists.set([]); h.activeView.set({ kind: 'personal' }); h.assignedTasks.set([]); h.listTasks.set([]);
+		h.taskLists.set([]); h.activeView.set({ kind: 'personal' }); h.assignedTasks.set([]); h.listTasks.set([]); h.listLoadError.set(null);
 		for (const mock of Object.values(h)) if (typeof mock === 'function' && 'mockReset' in mock) (mock as ReturnType<typeof vi.fn>).mockReset();
 		h.loadSession.mockResolvedValue({ capabilities: {} }); h.loadTasks.mockResolvedValue(undefined); h.createTask.mockResolvedValue('13');
 		h.updateTask.mockResolvedValue(undefined); h.deleteTask.mockResolvedValue(undefined); h.galSearch.mockResolvedValue([]);
@@ -119,6 +120,65 @@ describe('TasksApp behavior', () => {
 		});
 		expect(h.createTask.mock.calls.at(-1)?.[0]).not.toHaveProperty('recurrenceRule');
 		expect(h.createTask.mock.calls.at(-1)?.[0]).not.toHaveProperty('linkedMessageId');
+	});
+
+	it.each([false, true])('isolates a pending personal refresh from a shared list (empty=%s)', async (empty) => {
+		h.viewMode.set('kanban');
+		h.tasks.set([parent]);
+		h.taskLists.set([{ id: 'team', name: 'Team Plan', role: 'owner', members: [] }]);
+		h.setActiveView.mockImplementation((view: unknown) => {
+			h.activeView.set(view);
+			h.listTasks.set(empty ? [] : [{ ...parent, id: 'shared-1', title: 'Team item' }]);
+		});
+		const view = render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		let release!: () => void;
+		h.loadTasks.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		await fireEvent.click(screen.getByText('Team Plan').closest('button')!);
+		expect(h.activeView.value).toEqual({ kind: 'list', listId: 'team' });
+		if (!empty) {
+			h.refreshListTaskTarget.mockRejectedValueOnce(new Error('Team refresh failed'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await screen.findByText('Team refresh failed');
+		}
+		const busy = view.container.querySelector('[aria-busy="true"]') !== null;
+		const emptyShown = screen.queryByText('No tasks. Create your first task.') !== null;
+		release();
+		await settled();
+		if (!empty) expect(screen.getByText('Team refresh failed')).toBeInTheDocument();
+		expect(emptyShown).toBe(empty);
+		expect(busy).toBe(false);
+	});
+
+	it('preserves newer shared-list refresh error when a superseded refresh settles and clears on newer publication', async () => {
+		const itemA = { ...parent, id: 'shared-a', title: 'Team item A' };
+		const itemB = { ...parent, id: 'shared-b', title: 'Team item B' };
+		h.viewMode.set('kanban');
+		h.activeView.set({ kind: 'list', listId: 'team' });
+		h.taskLists.set([{ id: 'team', name: 'Team Plan', role: 'owner', members: [] }]);
+		h.listTasks.set([itemA, itemB]);
+		render(TasksApp);
+
+		let resolveOlder!: () => void;
+		h.refreshListTaskTarget
+			.mockReturnValueOnce(new Promise<void>((resolve) => { resolveOlder = resolve; }))
+			.mockRejectedValueOnce(new Error('Newer team refresh failed'));
+
+		const startButtons = screen.getAllByRole('button', { name: 'Start' });
+		await fireEvent.click(startButtons[0]);
+		await fireEvent.click(startButtons[1]);
+		await screen.findByText('Newer team refresh failed');
+
+		resolveOlder();
+		await settled();
+		expect(screen.getByText('Newer team refresh failed')).toBeInTheDocument();
+
+		// Newer push / loadActiveView publication clears the resolved list error.
+		h.listTasks.set([itemA, { ...itemB, status: 'in-progress' }]);
+		await settled();
+		expect(screen.queryByText('Newer team refresh failed')).toBeNull();
 	});
 
 	it('keeps a stale shared-list completion scoped to its captured target', async () => {

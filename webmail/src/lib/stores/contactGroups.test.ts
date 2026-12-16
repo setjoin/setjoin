@@ -72,4 +72,35 @@ describe('contactGroups store', () => {
     const out = await expandGroup('1');
     expect(out[0].email).toBe('a@x.test');
   });
+
+  it('loadGroups drops stale out-of-order responses and resetGroups invalidates pending reads', async () => {
+    let releaseQueryA!: (res: { ids: string[] }) => void;
+    let releaseQueryB!: (res: { ids: string[] }) => void;
+    vi.mocked(client.contactGroupQuery)
+      .mockImplementationOnce(() => new Promise((res) => { releaseQueryA = res; }))
+      .mockImplementationOnce(() => new Promise((res) => { releaseQueryB = res; }));
+    vi.mocked(client.contactGroupGet).mockImplementation(async (ids: string[] = []) =>
+      ids.map((id) => ({ id, name: `Group-${id}`, memberCount: 0, members: [] }))
+    );
+
+    const loadA = loadGroups();
+    const loadB = loadGroups();
+    releaseQueryB({ ids: ['fresh'] });
+    await loadB;
+    expect(get(contactGroups).map((g) => g.id)).toEqual(['fresh']);
+
+    releaseQueryA({ ids: ['stale'] });
+    await loadA;
+    expect(get(contactGroups).map((g) => g.id)).toEqual(['fresh']);
+
+    let releaseQueryC!: (res: { ids: string[] }) => void;
+    vi.mocked(client.contactGroupQuery).mockImplementationOnce(
+      () => new Promise((res) => { releaseQueryC = res; })
+    );
+    const loadC = loadGroups();
+    resetGroups();
+    releaseQueryC({ ids: ['after-reset'] });
+    await loadC;
+    expect(get(contactGroups)).toEqual([]);
+  });
 });

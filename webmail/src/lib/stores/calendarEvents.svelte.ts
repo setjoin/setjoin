@@ -9,20 +9,55 @@
 import { calendarEventQuery, calendarEventGet } from '$lib/jmap/client';
 import type { CalendarEvent } from '$lib/types/jmap';
 
+export interface PatchEventTimesGuard {
+	expectedStart?: string;
+	expectedEnd?: string;
+	expectedVersion?: number;
+	occurrenceToken?: symbol;
+}
+
 export class CalendarEventsStore {
-	events = $state<CalendarEvent[]>([]);
+	events = $state.raw<CalendarEvent[]>([]);
 	loading = $state(false);
 
 	// Monotonic load token: concurrent loads (post-save refresh racing a push-triggered
 	// one) can resolve OUT OF ORDER, letting a query that STARTED pre-commit land last
 	// and overwrite the store with stale results. Only the newest load may write.
 	#loadSeq = 0;
+	#dataVersion = 0;
 	#lastRange: { start: Date; end: Date } | null = null;
+	#loadedRangeKey: string | null = null;
+	#lastIsActive: (() => boolean) | undefined = undefined;
+	#occurrenceTokens = new WeakMap<CalendarEvent, symbol>();
+
+	get loadSeq(): number {
+		return this.#loadSeq;
+	}
+
+	get dataVersion(): number {
+		return this.#dataVersion;
+	}
+
+	occurrenceToken(event: CalendarEvent): symbol {
+		let tok = this.#occurrenceTokens.get(event);
+		if (!tok) {
+			tok = Symbol('cal-occ');
+			this.#occurrenceTokens.set(event, tok);
+		}
+		return tok;
+	}
 
 	/** Load the events overlapping [startDate, endDate). Session must be loaded by the caller. */
-	async load(startDate: Date, endDate: Date): Promise<void> {
+	async load(startDate: Date, endDate: Date, opts?: { isActive?: () => boolean }): Promise<void> {
 		this.#lastRange = { start: startDate, end: endDate };
+		this.#lastIsActive = opts?.isActive;
+		const rangeKey = `${startDate.toISOString()}..${endDate.toISOString()}`;
 		const seq = ++this.#loadSeq;
+		const isCurrent = () => seq === this.#loadSeq && (opts?.isActive ? opts.isActive() : true);
+		if (this.#loadedRangeKey !== null && this.#loadedRangeKey !== rangeKey) {
+			this.events = [];
+			this.#loadedRangeKey = null;
+		}
 		this.loading = true;
 		try {
 			const filter = {
@@ -30,22 +65,65 @@ export class CalendarEventsStore {
 				before: endDate.toISOString()
 			};
 			const ids = await calendarEventQuery(filter, 500);
+			if (!isCurrent()) return; // superseded or caller unmounted
 			const list = ids && ids.length > 0 ? (await calendarEventGet(ids)) || [] : [];
-			if (seq !== this.#loadSeq) return; // superseded by a newer load
+			if (!isCurrent()) return; // superseded or caller unmounted
 			this.events = list;
+			this.#loadedRangeKey = rangeKey;
+			this.#dataVersion += 1;
+		} catch (err) {
+			if (!isCurrent()) return;
+			throw err;
 		} finally {
-			this.loading = false;
+			if (seq === this.#loadSeq) {
+				this.loading = false;
+			}
 		}
 	}
 
 	/** Re-run the last load range (post-mutation refresh; the view owns range changes). */
 	async reload(): Promise<void> {
-		if (this.#lastRange) await this.load(this.#lastRange.start, this.#lastRange.end);
+		if (this.#lastRange) {
+			await this.load(
+				this.#lastRange.start,
+				this.#lastRange.end,
+				this.#lastIsActive ? { isActive: this.#lastIsActive } : undefined
+			);
+		}
 	}
 
-	/** Patch one event's times in the grid (optimistic drag preview + the drag rollback paths). */
-	patchEventTimes(id: string, start: string, end: string): void {
-		this.events = this.events.map((x) => (x.id === id ? { ...x, start, end } : x));
+	/**
+	 * Patch one event's times in the grid (optimistic drag preview + the drag rollback paths).
+	 * When `guard` is supplied, matches the occurrence token (if given) and still-expected
+	 * dataVersion and current start/end instants so late failures cannot clobber newer data.
+	 */
+	patchEventTimes(id: string, start: string, end: string, guard?: PatchEventTimesGuard): boolean {
+		if (guard?.expectedVersion !== undefined && this.#dataVersion !== guard.expectedVersion) {
+			return false;
+		}
+		let patched = false;
+		this.events = this.events.map((x) => {
+			if (x.id !== id) return x;
+			if (!guard) {
+				patched = true;
+				const next = { ...x, start, end };
+				const tok = this.#occurrenceTokens.get(x);
+				if (tok) this.#occurrenceTokens.set(next, tok);
+				return next;
+			}
+			if (patched) return x;
+			if (guard.occurrenceToken !== undefined && this.#occurrenceTokens.get(x) !== guard.occurrenceToken) {
+				return x;
+			}
+			if (guard.expectedStart !== undefined && x.start !== guard.expectedStart) return x;
+			if (guard.expectedEnd !== undefined && (x.end ?? x.start) !== guard.expectedEnd) return x;
+			patched = true;
+			const next = { ...x, start, end };
+			const tok = this.#occurrenceTokens.get(x);
+			if (tok) this.#occurrenceTokens.set(next, tok);
+			return next;
+		});
+		return patched;
 	}
 
 	/** Merge another owner's shared events, deduped by id and tagged read-only. */
@@ -54,13 +132,19 @@ export class CalendarEventsStore {
 		const merged = shared
 			.filter((e) => !existing.has(e.id))
 			.map((e) => ({ ...e, isReadOnly: true }));
-		if (merged.length > 0) this.events = [...this.events, ...merged];
+		if (merged.length > 0) {
+			this.events = [...this.events, ...merged];
+		}
 	}
 
 	reset(): void {
 		this.#loadSeq++; // invalidate any in-flight load so it can't resurrect cleared events
+		this.#dataVersion++;
 		this.#lastRange = null;
+		this.#loadedRangeKey = null;
+		this.#lastIsActive = undefined;
 		this.events = [];
+		this.loading = false;
 	}
 }
 

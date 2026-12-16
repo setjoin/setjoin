@@ -12,16 +12,22 @@ import type { ContactGroup, ContactGroupMember, ExpandedRecipient } from '$lib/t
 export const contactGroups = writable<ContactGroup[]>([]);
 
 export function resetGroups(): void {
+	groupsLoadSeq += 1;
 	contactGroups.set([]);
 }
 
+let groupsLoadSeq = 0;
+
 export async function loadGroups(): Promise<void> {
+	const seq = ++groupsLoadSeq;
 	const { ids } = await contactGroupQuery();
+	if (seq !== groupsLoadSeq) return;
 	if (!ids.length) {
 		contactGroups.set([]);
 		return;
 	}
 	const list = await contactGroupGet(ids);
+	if (seq !== groupsLoadSeq) return;
 	contactGroups.set(list);
 }
 

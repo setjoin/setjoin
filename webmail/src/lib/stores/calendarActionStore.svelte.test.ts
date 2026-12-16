@@ -475,4 +475,256 @@ describe('CalendarActionStore.dispatch — cancelScope', () => {
 		expect(host.patchEventTimes).not.toHaveBeenCalled();
 		expect(store.scopePending).toBeNull();
 	});
+
+	it('forwards snapshot ownership guard on all three drag rollback paths when provided', async () => {
+		const occTok = Symbol('occ-1');
+		const guardedSnap: DragSnapshot = {
+			...SNAP,
+			expectedStart: MOVED.start,
+			expectedEnd: MOVED.end,
+			expectedVersion: 7,
+			occurrenceToken: occTok,
+		};
+		const expectedGuard = {
+			expectedStart: MOVED.start,
+			expectedEnd: MOVED.end,
+			expectedVersion: 7,
+			occurrenceToken: occTok,
+		};
+
+		// 1. Plain dragCommit failure
+		const host1 = makeHost();
+		const store1 = new CalendarActionStore(host1);
+		updateEvent.mockRejectedValueOnce(new Error('boom'));
+		await expect(
+			store1.dispatch({ type: 'dragCommit', event: ev('e1', MOVED), patch: { ...MOVED }, snapshot: guardedSnap }),
+		).rejects.toThrow('boom');
+		expect(host1.patchEventTimes).toHaveBeenCalledWith(SNAP.id, SNAP.start, SNAP.end, expectedGuard);
+
+		// 2. Recurring applyScope failure
+		const host2 = makeHost();
+		const store2 = new CalendarActionStore(host2);
+		updateOccurrence.mockRejectedValueOnce(new Error('rejected'));
+		await store2.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', { ...MOVED, recurrenceRule: 'FREQ=WEEKLY' }),
+			patch: { ...MOVED },
+			snapshot: guardedSnap,
+		});
+		await expect(
+			store2.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) }),
+		).rejects.toThrow('rejected');
+		expect(host2.patchEventTimes).toHaveBeenCalledWith(SNAP.id, SNAP.start, SNAP.end, expectedGuard);
+
+		// 3. cancelScope after recurring drag
+		const host3 = makeHost();
+		const store3 = new CalendarActionStore(host3);
+		await store3.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', { ...MOVED, recurrenceRule: 'FREQ=WEEKLY' }),
+			patch: { ...MOVED },
+			snapshot: guardedSnap,
+		});
+		await store3.dispatch({ type: 'cancelScope' });
+		expect(host3.patchEventTimes).toHaveBeenCalledWith(SNAP.id, SNAP.start, SNAP.end, expectedGuard);
+	});
+
+	it('overlapping failed drags roll back to last confirmed snapshot rather than intermediate uncommitted drag times', async () => {
+		const T11 = { start: '2026-07-06T11:00:00.000Z', end: '2026-07-06T12:00:00.000Z' };
+		const T12 = { start: '2026-07-06T12:00:00.000Z', end: '2026-07-06T13:00:00.000Z' };
+		let rejFirst!: (reason?: unknown) => void;
+		let rejSecond!: (reason?: unknown) => void;
+		updateEvent
+			.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejFirst = rej; }))
+			.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejSecond = rej; }));
+
+		const host = makeHost();
+		const store = new CalendarActionStore(host);
+		const occTok = Symbol('overlap-occ');
+
+		// Drag 1 (10 -> 11) and overlapping Drag 2 (11 -> 12), both in flight; reject in submission order.
+		const p1 = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', T11),
+			patch: { ...T11 },
+			snapshot: { ...SNAP, expectedStart: T11.start, expectedEnd: T11.end, expectedVersion: 1, occurrenceToken: occTok },
+		});
+		const p2 = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', T12),
+			patch: { ...T12 },
+			snapshot: { id: SNAP.id, ...T11, expectedStart: T12.start, expectedEnd: T12.end, expectedVersion: 1, occurrenceToken: occTok },
+		});
+
+		rejFirst(new Error('first failed'));
+		await expect(p1).rejects.toThrow('first failed');
+		expect(host.patchEventTimes).not.toHaveBeenCalled();
+
+		rejSecond(new Error('second failed'));
+		await expect(p2).rejects.toThrow('second failed');
+		expect(host.patchEventTimes).toHaveBeenCalledTimes(1);
+		expect(host.patchEventTimes).toHaveBeenCalledWith(SNAP.id, SNAP.start, SNAP.end, {
+			expectedStart: T12.start,
+			expectedEnd: T12.end,
+			expectedVersion: 1,
+			occurrenceToken: occTok,
+		});
+
+		// When Drag 1 succeeds (T11 confirmed) and overlapping Drag 2 (T12) fails, roll back to T11.
+		let resA!: () => void;
+		let rejB!: (reason?: unknown) => void;
+		updateEvent
+			.mockImplementationOnce(() => new Promise<void>((res) => { resA = res; }))
+			.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejB = rej; }));
+		const pA = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', T11),
+			patch: { ...T11 },
+			snapshot: { ...SNAP, expectedStart: T11.start, expectedEnd: T11.end, expectedVersion: 1, occurrenceToken: occTok },
+		});
+		const pB = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', T12),
+			patch: { ...T12 },
+			snapshot: { id: SNAP.id, ...T11, expectedStart: T12.start, expectedEnd: T12.end, expectedVersion: 1, occurrenceToken: occTok },
+		});
+		resA();
+		await pA;
+		rejB(new Error('second failed after first succeeded'));
+		await expect(pB).rejects.toThrow('second failed after first succeeded');
+		expect(host.patchEventTimes).toHaveBeenLastCalledWith(SNAP.id, T11.start, T11.end, {
+			expectedStart: T12.start,
+			expectedEnd: T12.end,
+			expectedVersion: 1,
+			occurrenceToken: occTok,
+		});
+
+		// Reverse settlement: Drag B fails first (restoring SNAP), then Drag A succeeds (reconciling grid to T11).
+		let resFirst!: () => void;
+		let rejRevSecond!: (reason?: unknown) => void;
+		updateEvent
+			.mockImplementationOnce(() => new Promise<void>((res) => { resFirst = res; }))
+			.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejRevSecond = rej; }));
+		expect(store.isDragBusy(SNAP.id, occTok)).toBe(false);
+		const pRev1 = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', T11),
+			patch: { ...T11 },
+			snapshot: { ...SNAP, expectedStart: T11.start, expectedEnd: T11.end, expectedVersion: 1, occurrenceToken: occTok },
+		});
+		const pRev2 = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', T12),
+			patch: { ...T12 },
+			snapshot: { id: SNAP.id, ...T11, expectedStart: T12.start, expectedEnd: T12.end, expectedVersion: 1, occurrenceToken: occTok },
+		});
+		expect(store.isDragBusy(SNAP.id, occTok)).toBe(true);
+		expect(store.isDragBusy('other-id')).toBe(false);
+
+		rejRevSecond(new Error('second rejected before first committed'));
+		await expect(pRev2).rejects.toThrow('second rejected before first committed');
+		expect(host.patchEventTimes).toHaveBeenLastCalledWith(SNAP.id, SNAP.start, SNAP.end, {
+			expectedStart: T12.start,
+			expectedEnd: T12.end,
+			expectedVersion: 1,
+			occurrenceToken: occTok,
+		});
+
+		resFirst();
+		await pRev1;
+		expect(host.patchEventTimes).toHaveBeenLastCalledWith(SNAP.id, T11.start, T11.end, {
+			expectedStart: SNAP.start,
+			expectedEnd: SNAP.end,
+			expectedVersion: 1,
+			occurrenceToken: occTok,
+		});
+		expect(store.isDragBusy(SNAP.id, occTok)).toBe(false);
+	});
+
+	it('isDragBusy protects recurring scopePending/applyScope and stays busy across dataVersion reloads', async () => {
+		const tokA = Symbol('occ-a');
+		const tokB = Symbol('occ-b');
+		const tokReloaded = Symbol('occ-reloaded');
+		const host = makeHost();
+		const store = new CalendarActionStore(host);
+
+		// 1. Same-range reload protection for plain drags while commit is in flight.
+		let resPlain!: () => void;
+		updateEvent.mockImplementationOnce(() => new Promise<void>((res) => { resPlain = res; }));
+		const pPlain = store.dispatch({
+			type: 'dragCommit',
+			event: ev('e1', MOVED),
+			patch: { ...MOVED },
+			snapshot: { ...SNAP, expectedStart: MOVED.start, expectedEnd: MOVED.end, expectedVersion: 1, occurrenceToken: tokA },
+		});
+		// Same dataVersion (1) keeps another occurrence token independent; newer dataVersion (2 after reload) stays busy by id.
+		expect(store.isDragBusy('e1', tokB, 1)).toBe(false);
+		expect(store.isDragBusy('e1', tokReloaded, 2)).toBe(true);
+		resPlain();
+		await pPlain;
+		expect(store.isDragBusy('e1', tokReloaded, 2)).toBe(false);
+
+		// 2. Recurring drag stays busy across scopePending AND in-flight applyScope, preventing scopePending overwrite.
+		let resOcc!: () => void;
+		updateOccurrence.mockImplementationOnce(() => new Promise<void>((res) => { resOcc = res; }));
+		const recurring = ev('rec-1', { ...MOVED, recurrenceRule: 'FREQ=WEEKLY' });
+		await store.dispatch({
+			type: 'dragCommit',
+			event: recurring,
+			patch: { ...MOVED },
+			snapshot: { id: 'rec-1', start: SNAP.start, end: SNAP.end, expectedStart: MOVED.start, expectedEnd: MOVED.end, expectedVersion: 3, occurrenceToken: tokA },
+		});
+		expect(store.isDragBusy('rec-1', tokA, 3, true)).toBe(true);
+		expect(store.isDragBusy('other-rec', tokB, 3, true)).toBe(true);
+		expect(store.isDragBusy('plain-2', tokB, 3, false)).toBe(false);
+
+		// Direct stray second recurring dragCommit while scopePending is occupied rolls back instead of overwriting.
+		const T12 = { start: '2026-07-07T12:00:00.000Z', end: '2026-07-07T13:00:00.000Z' };
+		await store.dispatch({
+			type: 'dragCommit',
+			event: ev('other-rec', { ...T12, recurrenceRule: 'FREQ=DAILY' }),
+			patch: { ...T12 },
+			snapshot: { id: 'other-rec', start: SNAP.start, end: SNAP.end, expectedStart: T12.start, expectedEnd: T12.end, expectedVersion: 3, occurrenceToken: tokB },
+		});
+		expect(store.scopePending?.event.id).toBe('rec-1');
+		expect(host.patchEventTimes).toHaveBeenLastCalledWith('other-rec', SNAP.start, SNAP.end, {
+			expectedStart: T12.start,
+			expectedEnd: T12.end,
+			expectedVersion: 3,
+			occurrenceToken: tokB,
+		});
+
+		let releaseReload!: () => void;
+		host.reload.mockImplementationOnce(() => new Promise<void>((res) => { releaseReload = res; }));
+		const applyP = store.dispatch({ type: 'applyScope', scope: 'this', eventData: () => ({}) });
+		expect(store.isDragBusy('rec-1', tokReloaded, 4, true)).toBe(true);
+		resOcc();
+		await vi.waitFor(() => {
+			expect(host.reload).toHaveBeenCalled();
+			expect(store.scopePending).toBeNull();
+		});
+		// During post-mutation reload, scopePending is already null but #applyingScopeDrag keeps recurring drags protected.
+		expect(store.isDragBusy('rec-1', tokReloaded, 4, true)).toBe(true);
+		expect(store.isDragBusy('other-rec', tokB, 4, true)).toBe(true);
+		expect(store.isDragBusy('plain-2', tokB, 4, false)).toBe(false);
+		const T13 = { start: '2026-07-07T13:00:00.000Z', end: '2026-07-07T14:00:00.000Z' };
+		const strayResult = await store.dispatch({
+			type: 'dragCommit',
+			event: ev('other-rec', { ...T13, recurrenceRule: 'FREQ=DAILY' }),
+			patch: { ...T13 },
+			snapshot: { id: 'other-rec', start: SNAP.start, end: SNAP.end, expectedStart: T13.start, expectedEnd: T13.end, expectedVersion: 4, occurrenceToken: tokB },
+		});
+		expect(strayResult).toBeNull();
+		expect(store.scopePending).toBeNull();
+		expect(host.patchEventTimes).toHaveBeenLastCalledWith('other-rec', SNAP.start, SNAP.end, {
+			expectedStart: T13.start,
+			expectedEnd: T13.end,
+			expectedVersion: 4,
+			occurrenceToken: tokB,
+		});
+		releaseReload();
+		await applyP;
+		expect(store.isDragBusy('rec-1', tokReloaded, 4, true)).toBe(false);
+		expect(store.isDragBusy('other-rec', tokB, 4, true)).toBe(false);
+	});
 });

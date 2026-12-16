@@ -105,21 +105,32 @@
 		avatar: ''
 	});
 
+	let alive = true;
+	let initialContactsLoaded = false;
+	let initEffectRan = false;
+	let dirtyDuringInit = false;
+	let refreshError = $state('');
 	let offContactsSync: (() => void) | null = null;
 
 	onMount(async () => {
 		try {
 			await loadSession();
+			if (!alive) return;
 			setDirectoryAccountId($selectedAddressBookId || '-1');
-			await loadAddressBooks();
+			await loadAddressBooks({ isActive: () => alive });
+			if (!alive) return;
 			await loadDirectory();
+			if (!alive) return;
 			try {
 				await loadGroups();
 			} catch {
 				// Groups are non-critical; a load failure shouldn't block the contacts UI.
 			}
+			if (!alive) return;
 			if ($selectedAddressBookId) {
+				dirtyDuringInit = false;
 				await refreshContacts();
+				if (!alive) return;
 			}
 			// Cross-tab/device reactivity via SyncCoordinator (#555): re-fetch on
 			// Contact SyncWakeup, legacy StateChange, and reconnect catch-up.
@@ -129,16 +140,34 @@
 					mailboxScopeId: 'primary',
 					dataTypes: ['Contact'],
 					debounceMs: PIM_DEBOUNCE_MS,
-					refresh: () => refreshContacts(),
+					refresh: () => {
+						if (!alive) return;
+						return refreshContacts();
+					},
 				}),
 			);
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) error = parseError(e).message;
+		} finally {
+			if (alive) {
+				initialContactsLoaded = true;
+				if (dirtyDuringInit) {
+					dirtyDuringInit = false;
+					void refreshContacts();
+				}
+			}
 		}
 	});
 
 	onDestroy(() => {
+		alive = false;
 		resetPhotoUpload();
+		abortController?.abort();
+		abortController = null;
+		if (searchTimeout) {
+			clearTimeout(searchTimeout);
+			searchTimeout = null;
+		}
 		offContactsSync?.();
 		offContactsSync = null;
 	});
@@ -201,9 +230,16 @@
 	}
 
 	async function refreshContacts() {
+		if (!alive) return;
+		if (searchTimeout) {
+			clearTimeout(searchTimeout);
+			searchTimeout = null;
+		}
 		abortController?.abort();
-		abortController = new AbortController();
-		const signal = abortController.signal;
+		const controller = new AbortController();
+		abortController = controller;
+		const signal = controller.signal;
+		refreshError = '';
 		loading = true;
 		try {
 			if ($isGAL) {
@@ -211,25 +247,59 @@
 			} else {
 				await loadContacts($selectedAddressBookId, $searchText, signal);
 			}
+			if (alive && abortController === controller) {
+				refreshError = '';
+			}
 		} catch (e) {
-			if ((e as Error).name !== 'AbortError') {
-				error = parseError(e).message;
+			if (
+				alive &&
+				abortController === controller &&
+				!dirtyDuringInit &&
+				(e as Error).name !== 'AbortError'
+			) {
+				refreshError = parseError(e).message;
 			}
 		} finally {
-			loading = false;
+			if (alive && abortController === controller) {
+				loading = false;
+			}
 		}
 	}
 
 	let searchTimeout: ReturnType<typeof setTimeout> | null = null;
+	let lastTrackedQuery = '';
 
 	$effect(() => {
-		clearTimeout(searchTimeout ?? undefined);
+		void $selectedAddressBookId;
+		const query = $searchText;
+		void $isGAL;
+		if (searchTimeout) {
+			clearTimeout(searchTimeout);
+			searchTimeout = null;
+		}
+		if (!initialContactsLoaded) {
+			if (initEffectRan) dirtyDuringInit = true;
+			initEffectRan = true;
+			lastTrackedQuery = query;
+			return;
+		}
+		const queryChanged = query !== lastTrackedQuery;
+		lastTrackedQuery = query;
+		if (!queryChanged) {
+			if (alive) void refreshContacts();
+			return;
+		}
 		searchTimeout = setTimeout(() => {
-			if ($selectedAddressBookId || $searchText || $isGAL) {
-				refreshContacts();
-			}
+			searchTimeout = null;
+			if (!alive) return;
+			void refreshContacts();
 		}, 300);
-		return () => clearTimeout(searchTimeout ?? undefined);
+		return () => {
+			if (searchTimeout) {
+				clearTimeout(searchTimeout);
+				searchTimeout = null;
+			}
+		};
 	});
 
 	function selectAddressBook(ab: { id: string; name: string }) {
@@ -243,11 +313,6 @@
 		clearGroupSelection();
 		showDuplicates = false;
 		isGAL.update((v) => !v);
-		if ($isGAL) {
-			searchGAL($searchText);
-		} else {
-			refreshContacts();
-		}
 	}
 
 	function openCreateModal() {
@@ -569,9 +634,10 @@
 
 	async function loadDirectory() {
 		try {
-			dirNodes = await directoryTree();
+			const nodes = await directoryTree();
+			if (alive) dirNodes = nodes;
 		} catch {
-			dirError = 'Failed to load directory. Please try again.';
+			if (alive) dirError = 'Failed to load directory. Please try again.';
 		}
 	}
 
@@ -586,8 +652,8 @@
 	}
 </script>
 
-{#if error}
-	<div class="contacts-error">{error}</div>
+{#if error || refreshError}
+	<div class="contacts-error">{error || refreshError}</div>
 {/if}
 
 <PimShell title="Contacts">

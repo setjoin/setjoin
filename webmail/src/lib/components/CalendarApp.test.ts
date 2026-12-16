@@ -8,6 +8,7 @@ import {
 	listResources
 } from '$lib/stores/calendar';
 import { selectedDate, viewMode } from '$lib/stores/calendar';
+import { fetchTasks } from '$lib/stores/tasks';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import { createMeeting } from '$lib/meet/api';
 import { jmapSession } from '$lib/stores/session';
@@ -70,20 +71,9 @@ vi.mock('$lib/stores/calendarEvents.svelte', () => ({
 	},
 }));
 
-// QoL #16 — task-due feed into the calendar grid. A minimal store literal (no
-// external import — vi.hoisted runs before module imports resolve) with the
-// same subscribe/set surface CalendarApp's `$taskStore` needs.
-const tasksStoreMock = vi.hoisted(() => {
-	let val: import('$lib/types/jmap').Task[] = [];
-	const subs = new Set<(v: import('$lib/types/jmap').Task[]) => void>();
-	return {
-		subscribe: (cb: (v: import('$lib/types/jmap').Task[]) => void) => { cb(val); subs.add(cb); return () => subs.delete(cb); },
-		set: (v: import('$lib/types/jmap').Task[]) => { val = v; for (const cb of subs) cb(v); },
-	};
-});
+// QoL #16 — task-due feed into the calendar grid.
 vi.mock('$lib/stores/tasks', () => ({
-	tasks: tasksStoreMock,
-	loadTasks: vi.fn(async () => {}),
+	fetchTasks: vi.fn(async () => []),
 	priorityColor: (p: number) => (p >= 9 ? 'var(--danger-fg)' : p >= 5 ? 'var(--warning-fg)' : 'var(--success-fg)'),
 }));
 
@@ -122,11 +112,11 @@ vi.mock('$lib/stores/calendarSubscriptions.svelte', () => ({
 describe('CalendarApp', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
 		selectedDate.set(new Date('2026-06-15'));
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
-		tasksStoreMock.set([]);
 		jmapSession.set({
 			effectiveCapabilities: {
 				apps: { calendar: true, meet: true },
@@ -160,9 +150,8 @@ describe('CalendarApp', () => {
 		expect(firstCell.getAttribute('tabindex')).toBe('0');
 	});
 
-	// QoL #16 — task due dates surfaced on the month grid.
 	it('renders a task-pill on the day the task is due, and only that day', async () => {
-		tasksStoreMock.set([
+		vi.mocked(fetchTasks).mockResolvedValue([
 			{
 				id: 't1',
 				title: 'File report',
@@ -174,9 +163,9 @@ describe('CalendarApp', () => {
 		const { container } = render(CalendarApp);
 		await vi.waitFor(() => {
 			expect(container.querySelectorAll('.month-cell').length).toBeGreaterThan(0);
+			expect(container.querySelectorAll('.task-pill').length).toBe(1);
 		});
 		const pills = container.querySelectorAll('.task-pill');
-		expect(pills.length).toBe(1);
 		expect(pills[0].textContent).toContain('File report');
 	});
 
@@ -553,7 +542,7 @@ describe('CalendarApp', () => {
 			{ id: 'timed', calendarId: 'cal1', title: 'Customer call', start: '2026-06-15T10:00:00', end: '2026-06-15T11:00:00', location: 'Online' },
 			{ id: 'all-day', calendarId: 'cal1', title: 'Offsite', start: '2026-06-16T00:00:00', end: '2026-06-17T00:00:00', isAllDay: true },
 		];
-		tasksStoreMock.set([{ id: 'task-1', title: 'Submit report', status: 'needs-action', priority: 5, dueAt: '2026-06-17T12:00:00' } as never]);
+		vi.mocked(fetchTasks).mockResolvedValue([{ id: 'task-1', title: 'Submit report', status: 'needs-action', priority: 5, dueAt: '2026-06-17T12:00:00' } as never]);
 		const { container } = render(CalendarApp);
 		await fireEvent.click(screen.getByRole('button', { name: 'Agenda' }));
 		await waitFor(() => expect(container.querySelectorAll('.agenda-item')).toHaveLength(3));

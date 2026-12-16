@@ -22,12 +22,19 @@ import {
 } from '$lib/stores/calendar';
 import type { CalendarEvent } from '$lib/types/jmap';
 
+export interface DragSnapshotGuard {
+	expectedStart?: string;
+	expectedEnd?: string;
+	expectedVersion?: number;
+	occurrenceToken?: symbol;
+}
+
 /** The slice of CalendarEventsStore this store needs (mirrors the inbox ActionHost). */
 export interface CalendarActionHost {
 	/** Re-run the current view-range load after a committed mutation. */
 	reload(): Promise<void>;
 	/** Patch one event's times in the visible grid (the three drag rollback paths). */
-	patchEventTimes(id: string, start: string, end: string): void;
+	patchEventTimes(id: string, start: string, end: string, guard?: DragSnapshotGuard): void;
 }
 
 /** Pre-drag times captured at drag start — the rollback AND recurrence-id source. */
@@ -35,6 +42,10 @@ export interface DragSnapshot {
 	id: string;
 	start: string;
 	end: string;
+	expectedStart?: string;
+	expectedEnd?: string;
+	expectedVersion?: number;
+	occurrenceToken?: symbol;
 }
 
 export type ApplyScope = 'this' | 'following' | 'series';
@@ -74,8 +85,31 @@ interface ScopePending {
 	snapshot: DragSnapshot | null;
 }
 
+interface PendingDragState {
+	key: symbol | string;
+	id: string;
+	token: symbol | undefined;
+	version: number | undefined;
+	confirmedStart: string;
+	confirmedEnd: string;
+	rolledBackStart: string | null;
+	rolledBackEnd: string | null;
+	latestSeq: number;
+	latestSucceededSeq: number;
+	inFlight: number;
+}
+
+interface PendingScopeDrag {
+	id: string;
+	token?: symbol;
+	version?: number;
+}
+
 export class CalendarActionStore {
 	#host: CalendarActionHost;
+	#dragSeq = 0;
+	#activeDrags: PendingDragState[] = [];
+	#applyingScopeDrag: PendingScopeDrag | null = null;
 
 	// INVARIANT (d) — re-entrancy boundary: `saving` is the store-owned guard and
 	// spans BOTH the editor save (create/update) AND applyScope, exactly like the
@@ -96,10 +130,15 @@ export class CalendarActionStore {
 	}
 
 	/**
-	 * Perform a calendar mutation. `dragCommit` on a recurring event returns
-	 * `{ scopeRequired: true }` (the view opens the occurrence-vs-series dialog);
-	 * everything else resolves `null`. Errors are rethrown so the view owns the
-	 * error banner.
+	 * Perform a calendar mutation. `create` resolves with the new event's ID (or
+	 * `null` if unavailable); `delete` on a recurring event resolves
+	 * `{ scopeRequired: true }`; `dragCommit` on a recurring event resolves
+	 * `{ scopeRequired: true }` when no pending recurring drag scope context
+	 * (`scopePending?.dragPatch` or `#applyingScopeDrag`) is active (the view opens
+	 * the occurrence-vs-series dialog), or defensively rolls back via
+	 * `patchEventTimes` and resolves `null` when a stray recurring `dragCommit`
+	 * arrives while one is active; all other actions resolve `null`. Errors are
+	 * rethrown so the view owns the error banner.
 	 */
 	async dispatch(action: CalendarAction): Promise<CalendarDispatchResult> {
 		switch (action.type) {
@@ -148,6 +187,7 @@ export class CalendarActionStore {
 			return (res?.created as unknown as Record<string, string> | undefined)?.k1 ?? null;
 		} finally {
 			this.saving = false;
+			this.#applyingScopeDrag = null;
 		}
 	}
 
@@ -161,6 +201,7 @@ export class CalendarActionStore {
 			return null;
 		} finally {
 			this.saving = false;
+			this.#applyingScopeDrag = null;
 		}
 	}
 
@@ -200,6 +241,74 @@ export class CalendarActionStore {
 	}
 
 	/**
+	 * Whether a drag commit or recurring-drag scope prompt/apply (including its
+	 * post-mutation reload) is active for this occurrence — matching by event `id`
+	 * across reloads (`currentVersion` mismatch) and by `occurrenceToken` on the
+	 * same version — or for any recurring drag while a pending recurring drag
+	 * scope context (`scopePending?.dragPatch` or `#applyingScopeDrag`) is active
+	 * (edit-form and delete prompts do not block recurring drags).
+	 */
+	isDragBusy(
+		id: string,
+		occurrenceToken?: symbol,
+		currentVersion?: number,
+		isRecurring = false
+	): boolean {
+		if (
+			this.#activeDrags.some(
+				(d) =>
+					d.inFlight > 0 &&
+					this.matchesPendingDrag(d.id, d.token, d.version, id, occurrenceToken, currentVersion)
+			)
+		) {
+			return true;
+		}
+		if (
+			this.scopePending?.dragPatch &&
+			(isRecurring ||
+				this.matchesPendingDrag(
+					this.scopePending.event.id,
+					this.scopePending.snapshot?.occurrenceToken,
+					this.scopePending.snapshot?.expectedVersion,
+					id,
+					occurrenceToken,
+					currentVersion
+				))
+		) {
+			return true;
+		}
+		if (
+			this.#applyingScopeDrag &&
+			(isRecurring ||
+				this.matchesPendingDrag(
+					this.#applyingScopeDrag.id,
+					this.#applyingScopeDrag.token,
+					this.#applyingScopeDrag.version,
+					id,
+					occurrenceToken,
+					currentVersion
+				))
+		) {
+			return true;
+		}
+		return false;
+	}
+
+	private matchesPendingDrag(
+		entryId: string,
+		entryToken: symbol | undefined,
+		entryVersion: number | undefined,
+		id: string,
+		occurrenceToken?: symbol,
+		currentVersion?: number
+	): boolean {
+		if (entryId !== id) return false;
+		if (occurrenceToken === undefined || entryToken === undefined) return true;
+		if (entryToken === occurrenceToken) return true;
+		return currentVersion !== undefined && entryVersion !== undefined && entryVersion !== currentVersion;
+	}
+
+	/**
 	 * Commit a finished drag (move/resize). A recurring event is NOT committed
 	 * here: its patch + pre-drag snapshot are stashed and the view is told to ask
 	 * occurrence-vs-series. A plain event commits directly; success does NOT
@@ -211,17 +320,82 @@ export class CalendarActionStore {
 		snapshot: DragSnapshot
 	): Promise<CalendarDispatchResult> {
 		if (event.recurrenceRule) {
+			if (this.scopePending?.dragPatch || this.#applyingScopeDrag) {
+				this.rollbackDrag(snapshot, patch);
+				return null;
+			}
 			this.scopePending = { event, intent: 'edit', dragPatch: patch, snapshot };
 			return { scopeRequired: true };
 		}
+		const key = snapshot.occurrenceToken ?? snapshot.id;
+		let entry = this.#activeDrags.find((d) => d.key === key && d.version === snapshot.expectedVersion);
+		if (!entry) {
+			entry = {
+				key,
+				id: snapshot.id,
+				token: snapshot.occurrenceToken,
+				version: snapshot.expectedVersion,
+				confirmedStart: snapshot.start,
+				confirmedEnd: snapshot.end,
+				rolledBackStart: null,
+				rolledBackEnd: null,
+				latestSeq: 0,
+				latestSucceededSeq: 0,
+				inFlight: 0
+			};
+			this.#activeDrags.push(entry);
+		}
+		const seq = ++this.#dragSeq;
+		entry.latestSeq = seq;
+		entry.inFlight += 1;
+		entry.rolledBackStart = null;
+		entry.rolledBackEnd = null;
 		try {
 			await updateEvent(event.id, patch);
+			if (seq > entry.latestSucceededSeq && patch.start && patch.end) {
+				const prevRolledStart = entry.rolledBackStart;
+				const prevRolledEnd = entry.rolledBackEnd;
+				entry.confirmedStart = patch.start;
+				entry.confirmedEnd = patch.end;
+				entry.latestSucceededSeq = seq;
+				if (prevRolledStart !== null && prevRolledEnd !== null) {
+					const hasGuard =
+						snapshot.expectedStart !== undefined ||
+						snapshot.expectedEnd !== undefined ||
+						snapshot.expectedVersion !== undefined ||
+						snapshot.occurrenceToken !== undefined;
+					if (hasGuard) {
+						this.#host.patchEventTimes(snapshot.id, patch.start, patch.end, {
+							expectedStart: prevRolledStart,
+							expectedEnd: prevRolledEnd,
+							expectedVersion: snapshot.expectedVersion,
+							occurrenceToken: snapshot.occurrenceToken
+						});
+					} else {
+						this.#host.patchEventTimes(snapshot.id, patch.start, patch.end);
+					}
+					entry.rolledBackStart = patch.start;
+					entry.rolledBackEnd = patch.end;
+				}
+			}
 		} catch (e) {
-			// INVARIANT (a) — drag rollback path 1 of 3: a failed drag commit restores
-			// the pre-drag times (dragSnapshot) so the visible grid isn't silently
-			// corrupted until the next refresh. Rethrown: the view owns the banner.
-			this.#host.patchEventTimes(snapshot.id, snapshot.start, snapshot.end);
+			// INVARIANT (a) — drag rollback path 1 of 3: only the latest overlapping
+			// drag restores the last server-confirmed times for that occurrence so an
+			// earlier rejection cannot revert to an uncommitted intermediate drag time.
+			if (seq === entry.latestSeq) {
+				this.rollbackDrag(
+					{ ...snapshot, start: entry.confirmedStart, end: entry.confirmedEnd },
+					patch
+				);
+				entry.rolledBackStart = entry.confirmedStart;
+				entry.rolledBackEnd = entry.confirmedEnd;
+			}
 			throw e;
+		} finally {
+			entry.inFlight -= 1;
+			if (entry.inFlight === 0) {
+				this.#activeDrags = this.#activeDrags.filter((d) => d !== entry);
+			}
 		}
 		return null;
 	}
@@ -232,6 +406,13 @@ export class CalendarActionStore {
 		this.saving = true;
 		const dragPatch = pending.dragPatch;
 		const snap = pending.snapshot;
+		if (dragPatch && snap) {
+			this.#applyingScopeDrag = {
+				id: snap.id,
+				token: snap.occurrenceToken,
+				version: snap.expectedVersion
+			};
+		}
 		try {
 			if (pending.intent === 'delete') {
 				// Delete-intent: 'this'/'following' exclude the occurrence (no patch —
@@ -270,12 +451,13 @@ export class CalendarActionStore {
 			// INVARIANT (a) — drag rollback path 2 of 3: a rejected scope-apply for a
 			// dragged occurrence restores the pre-drag times. Rethrown for the banner.
 			if (dragPatch && snap) {
-				this.#host.patchEventTimes(snap.id, snap.start, snap.end);
+				this.rollbackDrag(snap, dragPatch);
 			}
 			this.scopePending = null;
 			throw e;
 		} finally {
 			this.saving = false;
+			this.#applyingScopeDrag = null;
 		}
 	}
 
@@ -285,9 +467,26 @@ export class CalendarActionStore {
 		if (pending?.dragPatch && pending.snapshot) {
 			// INVARIANT (a) — drag rollback path 3 of 3: dismissing the recurring-scope
 			// dialog cancels the drag, restoring the pre-drag times.
-			const s = pending.snapshot;
-			this.#host.patchEventTimes(s.id, s.start, s.end);
+			this.rollbackDrag(pending.snapshot, pending.dragPatch);
 		}
 		return null;
+	}
+
+	private rollbackDrag(snapshot: DragSnapshot, dragPatch?: Partial<CalendarEvent> | null): void {
+		if (
+			snapshot.expectedStart !== undefined ||
+			snapshot.expectedEnd !== undefined ||
+			snapshot.expectedVersion !== undefined ||
+			snapshot.occurrenceToken !== undefined
+		) {
+			this.#host.patchEventTimes(snapshot.id, snapshot.start, snapshot.end, {
+				expectedStart: snapshot.expectedStart ?? dragPatch?.start,
+				expectedEnd: snapshot.expectedEnd ?? dragPatch?.end,
+				expectedVersion: snapshot.expectedVersion,
+				occurrenceToken: snapshot.occurrenceToken
+			});
+			return;
+		}
+		this.#host.patchEventTimes(snapshot.id, snapshot.start, snapshot.end);
 	}
 }

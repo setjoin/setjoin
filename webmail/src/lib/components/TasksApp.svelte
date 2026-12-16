@@ -22,7 +22,7 @@
 		formatDateShort, isOverdue, computeReorderSortOrder
 	} from '$lib/stores/tasks';
 	import {
-		taskLists, activeView, assignedTasks, listTasks,
+		taskLists, activeView, assignedTasks, listTasks, listLoadError,
 		loadLists, setActiveView, createTaskList, renameTaskList, deleteTaskList,
 		createListTask, updateListTask, deleteListTask, refreshListTaskTarget,
 		setAssignedStatus, onTaskListPush
@@ -36,8 +36,33 @@
 		type ActionTarget,
 	} from '$lib/tasks/actionCoordinator.svelte';
 
-	let loading = $state(false);
+	let personalLoading = $state(false);
+	const loading = $derived($activeView.kind === 'personal' && personalLoading);
 	let error = $state('');
+	let personalRefreshError = $state('');
+	let listRefreshError = $state.raw<{ listId: string; message: string } | null>(null);
+	const refreshError = $derived(
+		$activeView.kind === 'personal'
+			? personalRefreshError
+			: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
+				? listRefreshError.message
+				: ''
+	);
+
+	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown) {
+		if (!cause || !alive || !actionTargetEquals(target, currentActionTarget())) return;
+		const message = parseError(cause).message;
+		if (target.kind === 'personal') personalRefreshError = message;
+		else listRefreshError = { listId: target.listId, message };
+	}
+
+	const listRefreshSeqById: Record<string, number> = {};
+	function nextListRefreshSeq(listId: string): number {
+		const seq = (listRefreshSeqById[listId] ?? 0) + 1;
+		listRefreshSeqById[listId] = seq;
+		return seq;
+	}
+
 	let showModal = $state(false);
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
 	let editingTask = $state<Task | null>(null);
@@ -91,7 +116,24 @@
 	let commentTextarea = $state<HTMLTextAreaElement | null>(null);
 
 	let mounted = $state(false);
+	let alive = true;
+	let tasksRefreshSeq = 0;
 	let offTasksSync: (() => void) | null = null;
+	let listTasksInitialized = false;
+	let offListTasks: (() => void) | null = listTasks.subscribe(() => {
+		if (!listTasksInitialized) {
+			listTasksInitialized = true;
+			return;
+		}
+		if (!alive || $activeView.kind !== 'list') return;
+		const listId = $activeView.listId;
+		nextListRefreshSeq(listId);
+		if (listRefreshError?.listId === listId) listRefreshError = null;
+	});
+	let offListLoadError: (() => void) | null = listLoadError.subscribe((next) => {
+		if (!alive || !next) return;
+		listRefreshError = { listId: next.listId, message: parseError(next.cause).message };
+	});
 	const taskActions = new TasksActionCoordinator({
 		async create(target, data) {
 			return target.kind === 'list'
@@ -108,20 +150,35 @@
 		},
 		async refresh(target) {
 			if (target.kind === 'list') {
-				await refreshListTaskTarget(target.listId);
+				const seq = nextListRefreshSeq(target.listId);
+				let published = false;
+				try {
+					published = (await refreshListTaskTarget(target.listId)) === true;
+				} catch (e) {
+					if (!alive || listRefreshSeqById[target.listId] !== seq) return;
+					throw e;
+				}
+				if (
+					published &&
+					alive &&
+					listRefreshSeqById[target.listId] === seq &&
+					listRefreshError?.listId === target.listId &&
+					actionTargetEquals(target, currentActionTarget())
+				) {
+					listRefreshError = null;
+				}
 				return;
 			}
-			const filter: Record<string, unknown> = {};
-			if ($searchText) filter.text = $searchText;
-			if ($statusFilter) filter.status = $statusFilter;
-			await loadTasks(filter);
+			await runPersonalRefresh(undefined, true);
 		},
 	});
 
 	onMount(async () => {
 		try {
 			await loadSession();
+			if (!alive) return;
 			await loadLists();
+			if (!alive) return;
 			// Cross-tab/device reactivity via SyncCoordinator (#555): re-fetch on
 			// Task SyncWakeup, legacy StateChange, and reconnect catch-up.
 			offTasksSync = getWebmailSyncCoordinator('member').register(
@@ -130,24 +187,32 @@
 					mailboxScopeId: 'primary',
 					dataTypes: ['Task'],
 					debounceMs: PIM_DEBOUNCE_MS,
-					refresh: async () => {
-						await refreshTasks();
+					refresh: async (signal) => {
+						if (!alive || signal.aborted) return;
+						await refreshTasks(signal);
+						if (!alive || signal.aborted) return;
 						onTaskListPush(null);
 					},
 				}),
 			);
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) error = parseError(e).message;
 		} finally {
 			// Flip mounted last so the $effect performs the single initial
 			// task load (and every subsequent search/filter change reload).
-			mounted = true;
+			if (alive) mounted = true;
 		}
 	});
 
 	onDestroy(() => {
+		alive = false;
+		tasksRefreshSeq += 1;
 		offTasksSync?.();
 		offTasksSync = null;
+		offListTasks?.();
+		offListTasks = null;
+		offListLoadError?.();
+		offListLoadError = null;
 		if (assigneeTimer) clearTimeout(assigneeTimer);
 		if (mentionTimer) clearTimeout(mentionTimer);
 	});
@@ -287,18 +352,33 @@
 		...(recurrencePreset === 'CUSTOM' ? [{ value: 'CUSTOM', label: t('tasks.recurrence_custom') }] : [])
 	]);
 
-	async function refreshTasks() {
-		loading = true;
+	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false): Promise<void> {
+		if (!alive || signal?.aborted) return;
+		const seq = ++tasksRefreshSeq;
+		const isCurrent = () => alive && seq === tasksRefreshSeq && !signal?.aborted;
+		personalRefreshError = '';
+		personalLoading = true;
 		try {
 			const filter: Record<string, unknown> = {};
 			if ($searchText) filter.text = $searchText;
 			if ($statusFilter) filter.status = $statusFilter;
-			await loadTasks(filter);
+			await loadTasks(filter, { isCurrent, signal });
+			if (isCurrent()) {
+				personalRefreshError = '';
+			}
 		} catch (e) {
-			error = parseError(e).message;
+			if (!isCurrent() || (e as Error)?.name === 'AbortError') return;
+			if (rethrowIfCurrent) throw e;
+			personalRefreshError = parseError(e).message;
 		} finally {
-			loading = false;
+			if (alive && seq === tasksRefreshSeq) {
+				personalLoading = false;
+			}
 		}
+	}
+
+	function refreshTasks(signal?: AbortSignal): Promise<void> {
+		return runPersonalRefresh(signal, false);
 	}
 
 	$effect(() => {
@@ -505,7 +585,7 @@
 		}, { title: normalize(form.title), description: normalize(form.description) });
 		if (!result.valid) { formErrors = result.errors; return; }
 		try {
-			let refreshError: unknown | undefined;
+			let taskRefreshError: unknown | undefined;
 			const data: Partial<Task> = {
 				title: form.title,
 				description: form.description || undefined,
@@ -528,23 +608,25 @@
 				// Create path parses parentId as BIGINT with no NULLIF — omit when empty
 				// (an empty string would error); a present id nests the new subtask.
 				if (form.parentId) data.parentId = form.parentId;
-				refreshError = (await taskActions.create(target, data)).refreshError;
+				taskRefreshError = (await taskActions.create(target, data)).refreshError;
 			} else if (modalMode === 'edit' && editingTask) {
 				// Update path uses NULLIF(...,'') so a present '' clears the parent
 				// (back to top-level); the reducer rejects self/cross-tenant parents.
 				data.parentId = form.parentId;
-				refreshError = (await taskActions.update(target, editingTask.id, data)).refreshError;
+				taskRefreshError = (await taskActions.update(target, editingTask.id, data)).refreshError;
 			}
 			if (
+				alive &&
 				modalEpoch === operationEpoch &&
 				actionTargetEquals(target, currentActionTarget())
 			) {
 				closeModal();
-				if (refreshError) error = parseError(refreshError).message;
+				reportRefreshErrorIfCurrent(target, taskRefreshError);
 			}
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
 			if (
+				alive &&
 				modalEpoch === operationEpoch &&
 				actionTargetEquals(target, currentActionTarget())
 			) {
@@ -558,22 +640,26 @@
 	async function removeTask(task: Task) {
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, task.id)) return;
+		// The restore action belongs to this session, even after leaving Tasks.
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const sameSession = () => !coordinator.disposed && coordinator.sessionGeneration === generation;
 		try {
 			const completion = await taskActions.remove(target, task);
+			if (!sameSession()) return;
 			const recipe = completion.value;
-			if (completion.refreshError && actionTargetEquals(target, currentActionTarget())) {
-				error = parseError(completion.refreshError).message;
-			}
+			reportRefreshErrorIfCurrent(target, completion.refreshError);
 			showToast('Task deleted', {
 				actionLabel: 'Restore copy',
 				onAction: async () => {
+					if (!sameSession()) return;
 					try {
 						const restored = await taskActions.restoreCopy(recipe);
-						if (restored.refreshError && actionTargetEquals(recipe.target, currentActionTarget())) {
-							error = parseError(restored.refreshError).message;
-						}
+						if (!sameSession()) return;
+						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError);
 						showToast('Task copy restored', { variant: 'success' });
 					} catch (restoreError) {
+						if (!sameSession()) return;
 						showToast(parseError(restoreError).message, { variant: 'danger', durationMs: 8000 });
 						throw restoreError;
 					}
@@ -581,7 +667,7 @@
 			});
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
 		}
 	}
 
@@ -590,12 +676,10 @@
 		if (!target || taskActions.isTaskBusy(target, task.id)) return;
 		try {
 			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move');
-			if (completion.refreshError && actionTargetEquals(target, currentActionTarget())) {
-				error = parseError(completion.refreshError).message;
-			}
+			reportRefreshErrorIfCurrent(target, completion.refreshError);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
 		}
 	}
 
@@ -609,12 +693,10 @@
 		if (!target || taskActions.isTaskBusy(target, id)) return;
 		try {
 			const completion = await taskActions.update(target, id, patch, 'reorder');
-			if (completion.refreshError && actionTargetEquals(target, currentActionTarget())) {
-				error = parseError(completion.refreshError).message;
-			}
+			reportRefreshErrorIfCurrent(target, completion.refreshError);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
 		}
 	}
 
@@ -758,8 +840,8 @@
 	}
 </script>
 
-	{#if error}
-		<div class="error-banner" role="alert">{error}</div>
+	{#if error || refreshError}
+		<div class="error-banner" role="alert">{error || refreshError}</div>
 	{/if}
 
 	<PimShell title="Tasks">
@@ -898,7 +980,7 @@
 				<EmptyState title="No tasks. Create your first task." />
 			{:else if $viewMode === 'kanban'}
 				{@const grouped = groupByStatus(boardTasks)}
-				<div class="kanban">
+				<div class="kanban" aria-busy={loading}>
 					{#each statusColumns as status (status)}
 						<div
 							class="kanban-column"
@@ -961,7 +1043,7 @@
 					{/each}
 				</div>
 			{:else}
-				<div class="list-view">
+				<div class="list-view" aria-busy={loading}>
 					<table>
 						<thead>
 							<tr>
