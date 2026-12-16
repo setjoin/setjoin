@@ -57,17 +57,26 @@ present or same-sized object is not sufficient.
 
 1. Record the source and target PostgreSQL system identifiers using
    `SELECT system_identifier FROM pg_control_system();`; they must differ.
-2. Provision the standard Setjoin owner, worker and app roles on the
-   target, then restore the manifest-bound custom dump with `pg_restore`.
-3. Preserve the `encrypted` flag and give only the isolated services access to
+2. As the bootstrap administrator, run the complete [role provisioning
+   script](../../scripts/provision-roles.sql) in the empty target database.
+   Its default grants cover extensions created during restore. Configure
+   separate target logins for `setjoin_owner`, `setjoin_worker` and
+   `setjoin_app`. Assign the database to `setjoin_owner`.
+3. Restore the manifest-bound custom dump with `pg_restore --exit-on-error`,
+   retaining ownership and grants. Before starting services, run
+   `mailctl schema provision-roles --yes` with the target's direct owner
+   connection to reapply restrictions after PostgreSQL assigns default grants.
+   Run `mailctl schema preflight` and compare role memberships and privileges
+   with the source. Stop on any error or difference.
+4. Preserve the `encrypted` flag and give only the isolated services access to
    the protected configuration key. The [auth service](../../server/bins/auth/DOX.md#runtime)
    also needs the source installation's `JWT_SECRET` from the same cutoff to
    open the signing keys stored in PostgreSQL.
    `mailctl backup verify` does not test that decryption. If startup reports
    `open signing key`, stop and check the secret against the recovery point.
-4. Restore every manifest-bound blob into the isolated namespace. Do not point
+5. Restore every manifest-bound blob into the isolated namespace. Do not point
    the target at the production bucket, even read-only.
-5. Start the target in setup mode with outbound SMTP, push, webhooks,
+6. Start the target in setup mode with outbound SMTP, push, webhooks,
    federation, and public listeners disabled.
 
 ## Required proof checks
