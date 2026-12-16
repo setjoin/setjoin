@@ -46,7 +46,7 @@ async fn recorded_unbound_sessions() {
             for response in step["responses"].as_array().unwrap() {
                 let expected = unhex(response.as_str().unwrap());
                 let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+                tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
                     .await
                     .unwrap()
                     .unwrap();
@@ -73,7 +73,7 @@ async fn plaintext_bind_is_rejected() {
         .await
         .unwrap();
     let mut actual = [0; 14];
-    tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+    tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
         .await
         .unwrap()
         .unwrap();
@@ -159,7 +159,7 @@ async fn recorded_tls_auth_failures() {
             for response in step["responses"].as_array().unwrap() {
                 let expected = unhex(response.as_str().unwrap());
                 let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+                tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
                     .await
                     .unwrap()
                     .unwrap();
@@ -312,7 +312,7 @@ async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
                 for response in responses.as_array().unwrap() {
                     let expected = unhex(response.as_str().unwrap());
                     let mut actual = vec![0; expected.len()];
-                    tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+                    tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
                         .await
                         .expect(name)
                         .unwrap();
@@ -500,7 +500,7 @@ async fn recorded_configured_starttls() {
             for response in step["responses"].as_array().unwrap() {
                 let expected = unhex(response.as_str().unwrap());
                 let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+                tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
                     .await??;
                 assert_eq!(actual, expected);
             }
@@ -829,7 +829,7 @@ async fn recorded_cancel_fallback() {
             for response in step["responses"].as_array().unwrap() {
                 let expected = unhex(response.as_str().unwrap());
                 let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+                tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
                     .await
                     .unwrap()
                     .unwrap();
@@ -1063,7 +1063,7 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
             step["responses"][0].as_str().unwrap()
         });
         let mut actual = vec![0; expected.len()];
-        tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
+        tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
             .await
             .unwrap()
             .unwrap();

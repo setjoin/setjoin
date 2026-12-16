@@ -640,6 +640,33 @@ async fn lost_commit_case(cut: CommitCut) {
     let lookup = lookup_set_seen(&e.tx, &read_cap, operation).await;
     let snapshot = e.snapshot().await;
     let message = e.a.two_labels;
+    // Drop the proxied pool so PostgreSQL finishes rolling back the cut transaction
+    // before fixture::remove deletes from messages (prevents trg_messages_tag_size_delete E40P01).
+    drop(proxied_tx);
+    drop(proxied_exec);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let active: i64 = e
+                .owner
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND pid <> pg_backend_pid() \
+                       AND backend_type = 'client backend' \
+                       AND state <> 'idle'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for proxied client transactions to finish rollback before teardown");
     e.close().await;
 
     assert_eq!(stopped_at, cut);

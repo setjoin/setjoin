@@ -20,7 +20,37 @@ import tempfile
 import time
 
 FULL_JOBS = {"plan", "build", "roots", "pgtap", "guards", "shard"}
+GUARDS_ONLY_JOBS = {"plan", "guards"}
 CACHE_JOBS = {"plan", "build"}
+RUST_LANE_PATH_PREFIXES = (
+    "server/",
+    "api/",
+    "sql/",
+    "contracts/",
+    "config/",
+    "scripts/",
+    ".github/",
+    "deploy/",
+    "Cargo.",
+    "rust-toolchain",
+)
+RUST_LANE_EXACT_PATHS = {
+    "docs/standards/PUSH_APPROVAL_V1_GOLDEN.json",
+}
+
+
+def needs_rust_lane(changed_files):
+    """Return True when any path can affect Rust compilation, tests, SQL/pgTAP, or lane wiring.
+    Fail closed (True) when changed_files is None."""
+    if changed_files is None:
+        return True
+    for raw in changed_files:
+        path = raw.strip().removeprefix("./")
+        if not path:
+            continue
+        if path in RUST_LANE_EXACT_PATHS or path.startswith(RUST_LANE_PATH_PREFIXES):
+            return True
+    return False
 
 # Merge-queue batching. Worst case for one entry: SETTLE + CAP + the lane. No git or API call starts at or after CAP,
 # so the loop returns by CAP + QUEUE_POLL_WORST_IO_S at the latest (one ls-remote, init, fetch, cat-file, for-each-ref,
@@ -52,18 +82,20 @@ QUEUE_REF_PREFIX = "refs/heads/gh-readonly-queue/main/"
 QUEUE_RUN_WORKFLOW = "server-rust-lane.yml"
 
 
-def mode_for(event, commits=None, queue_role="head"):
-    """push refreshes caches only; the nightly runs the full lane only when main has news; a merge-queue entry
-    whose queue role is gone runs nothing (mode gone, never green); the rest is full.
-    An unreadable commit count never reaches here (the caller fails first), so it can not become skip."""
+def mode_for(event, commits=None, queue_role="head", rust_changed=True):
+    """push refreshes caches only; nightly runs full when main has news; merge_group with queue_role=gone
+    runs gone; merge_group touching only non-Rust/SQL/lane files runs guards-only; everything else runs full."""
     if event == "push":
         return "cache"
     if event == "schedule":
         if commits is None:
             raise ValueError("schedule needs the commit count")
         return "full" if commits > 0 else "skip"
-    if event == "merge_group" and queue_role == "gone":
-        return "gone"
+    if event == "merge_group":
+        if queue_role == "gone":
+            return "gone"
+        if not rust_changed:
+            return "guards-only"
     return "full"
 
 
@@ -74,17 +106,25 @@ def verdict(needs, event):
     plan = needs.get("plan", {})
     debug = plan.get("outputs", {}).get("debug") == "true"
     mode = plan.get("outputs", {}).get("mode", "")
-    allowed = {"push": {"cache"}, "schedule": {"full", "skip"}}.get(event, {"full"})
+    allowed = {
+        "push": {"cache"},
+        "schedule": {"full", "skip"},
+        "merge_group": {"full", "guards-only"},
+    }.get(event, {"full"})
     if mode not in allowed:
         return f"event {event} planned mode {mode!r}, allowed {sorted(allowed)}"
     if debug:
         required = {"plan", "debug"}
     elif mode == "full":
         required = FULL_JOBS
+    elif mode == "guards-only":
+        required = GUARDS_ONLY_JOBS
     elif mode == "cache":
         required = CACHE_JOBS
     else:
         required = {"plan"}
+    if event == "merge_group":
+        required = required | {"queue"}
     results = {name: job["result"] for name, job in needs.items()}
     print("debug" if debug else mode, "job results", results)
     bad = {n: r for n, r in results.items() if r in ("failure", "cancelled") or (n in required and r != "success")}
@@ -286,9 +326,27 @@ def queue_role_cli(env):
 
 
 def main(argv):
+    if len(argv) >= 2 and argv[1] == "needs-rust-lane":
+        if "-z" in argv[2:]:
+            raw = sys.stdin.buffer.read().split(b"\0")
+            paths = [b.decode("utf-8", "surrogateescape") for b in raw if b]
+        else:
+            paths = sys.stdin.read().splitlines()
+        print("true" if needs_rust_lane(paths) else "false")
+        return 0
     if len(argv) >= 3 and argv[1] == "mode":
-        print(mode_for(argv[2], int(argv[3]) if len(argv) > 3 else None,
-                       queue_role=os.environ.get("QUEUE_ROLE") or "head"))
+        rust_changed = True
+        pos_args = []
+        for a in argv[2:]:
+            if a == "--no-rust-changed":
+                rust_changed = False
+            elif a == "--rust-changed":
+                rust_changed = True
+            else:
+                pos_args.append(a)
+        print(mode_for(pos_args[0], int(pos_args[1]) if len(pos_args) > 1 else None,
+                       queue_role=os.environ.get("QUEUE_ROLE") or "head",
+                       rust_changed=rust_changed))
         return 0
     if len(argv) == 2 and argv[1] == "verdict":
         reason = verdict(json.loads(os.environ["NEEDS"]), os.environ["EVENT"])

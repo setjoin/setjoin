@@ -62,6 +62,25 @@ class Mode(unittest.TestCase):
         self.assertEqual(gate.mode_for("schedule", 0), "skip")
         for e in ("merge_group", "workflow_dispatch"):
             self.assertEqual(gate.mode_for(e), "full")
+        self.assertEqual(gate.mode_for("merge_group", rust_changed=False), "guards-only")
+        self.assertEqual(gate.mode_for("merge_group", queue_role="gone", rust_changed=False), "gone")
+        self.assertEqual(gate.mode_for("workflow_dispatch", rust_changed=False), "full")
+        self.assertEqual(gate.mode_for("schedule", 3, rust_changed=False), "full")
+
+    def test_needs_rust_lane_path_filter(self):
+        self.assertTrue(gate.needs_rust_lane(None))
+        self.assertTrue(gate.needs_rust_lane(["webmail/src/a.ts", "server/crates/pg/src/lib.rs"]))
+        self.assertTrue(gate.needs_rust_lane(["sql/migrations/V314__x.sql"]))
+        self.assertTrue(gate.needs_rust_lane(["contracts/edge/modules/drive.tsp"]))
+        self.assertTrue(gate.needs_rust_lane([".github/workflows/server-rust-lane.yml"]))
+        self.assertTrue(gate.needs_rust_lane(["docs/standards/PUSH_APPROVAL_V1_GOLDEN.json"]))
+        self.assertTrue(gate.needs_rust_lane(["api/logo.svg"]))
+        self.assertTrue(gate.needs_rust_lane(["server/crates/é.rs"]))
+        self.assertFalse(gate.needs_rust_lane([
+            "webmail/src/lib/drive/sync/engine.ts",
+            "clients/desktop/electron/src/drive/mirror.ts",
+            "docs/adr/ARCH-031.md",
+        ]))
 
     def test_schedule_without_count_is_an_error_not_skip(self):
         with self.assertRaises(ValueError):
@@ -95,6 +114,31 @@ class Verdict(unittest.TestCase):
     def test_gone_is_red_even_with_every_other_job_green(self):
         self.assertIsNotNone(check(needs("gone", ok("plan")), "merge_group"))
         self.assertIsNotNone(check(needs("gone", {"plan": "success", "queue": "success"}), "merge_group"))
+
+    def test_guards_only_merge_group(self):
+        ok_go = {"plan": "success", "queue": "success", "guards": "success",
+                 "build": "skipped", "roots": "skipped", "pgtap": "skipped", "shard": "skipped", "debug": "skipped"}
+        self.assertIsNone(check(needs("guards-only", ok_go), "merge_group"))
+        self.assertIsNotNone(check(needs("guards-only", {**ok_go, "guards": "failure"}), "merge_group"))
+        self.assertIsNotNone(check(needs("guards-only", {**ok_go, "guards": "skipped"}), "merge_group"))
+        self.assertIsNotNone(check(needs("guards-only", ok_go), "workflow_dispatch"))
+        self.assertIsNotNone(check(needs("guards-only", ok_go), "push"))
+        self.assertIsNotNone(check(needs("guards-only", {**ok_go, "queue": "skipped"}), "merge_group"))
+        no_q = needs("guards-only", ok_go)
+        del no_q["queue"]
+        self.assertIsNotNone(check(no_q, "merge_group"))
+        no_q_full = needs("full", FULL)
+        del no_q_full["queue"]
+        self.assertIsNotNone(check(no_q_full, "merge_group"))
+
+    def test_needs_rust_lane_cli_nul_and_non_ascii(self):
+        gate_py = str(Path(__file__).with_name("lane-job-gate.py"))
+        p1 = subprocess.run([sys.executable, gate_py, "needs-rust-lane", "-z"],
+                            input=b"docs/x.md\x00server/crates/\xc3\xa9.rs\x00", capture_output=True, check=True)
+        self.assertEqual(p1.stdout.decode().strip(), "true")
+        p2 = subprocess.run([sys.executable, gate_py, "needs-rust-lane", "-z"],
+                            input=b"docs/x.md\x00webmail/src/a.ts\x00", capture_output=True, check=True)
+        self.assertEqual(p2.stdout.decode().strip(), "false")
 
     def test_queue_failure_or_cancel_is_red(self):
         for bad in ("failure", "cancelled"):

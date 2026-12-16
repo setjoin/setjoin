@@ -52,8 +52,8 @@ on:
   workflow_dispatch:
     inputs:
       shards:
-        description: Test shards (1-12)
-        default: '8'
+        description: Test shards (1-16)
+        default: '16'
       jobs:
         description: Concurrent tests per shard
         default: '4'
@@ -135,6 +135,7 @@ jobs:
       # job needs plan, so nothing else starts and nothing hangs).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           sparse-checkout: |
             .github/ci
             scripts/ci/lane-job-gate.py
@@ -154,27 +155,33 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           QUEUE_ROLE: ${{ needs.queue.outputs.role }}
+          MERGE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           n=""
+          rust_flag="--rust-changed"
           if [ "$EVENT" = schedule ]; then
             since="$(date -u -d '26 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
             n="$(gh api "repos/$REPO/commits?sha=main&since=$since&per_page=1" --jq 'length')" # an API error fails the job (red), never skips
             echo "nightly: $n commit(s) on main since $since"
+          elif [ "$EVENT" = merge_group ] && [ -n "${MERGE_BASE_SHA:-}" ]; then
+            if needs_rust="$(git diff --no-renames --name-only -z "$MERGE_BASE_SHA" HEAD | python3 scripts/ci/lane-job-gate.py needs-rust-lane -z)" && [ "$needs_rust" = "false" ]; then
+              rust_flag="--no-rust-changed"
+            fi
           fi
-          mode="$(python3 scripts/ci/lane-job-gate.py mode "$EVENT" $n)"
+          mode="$(python3 scripts/ci/lane-job-gate.py mode "$EVENT" $n "$rust_flag")"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "event=$EVENT mode=$mode"
+          echo "event=$EVENT mode=$mode ($rust_flag)"
       - id: plan
         env:
           DEBUG: ${{ inputs.filter }}${{ inputs.adequacy_only }}
-          SHARDS: ${{ inputs.shards || '8' }}
+          SHARDS: ${{ inputs.shards || '16' }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
           import json, os
-          n = max(1, min(12, int(os.environ["SHARDS"])))
+          n = max(1, min(16, int(os.environ["SHARDS"])))
           print("debug=" + ("true" if os.environ["DEBUG"] else "false"))
           print(f"shards={json.dumps(list(range(1, n + 1)))}\nshard_count={n}")
           PY
@@ -217,7 +224,7 @@ jobs:
 
   build:
     needs: plan
-    if: needs.plan.outputs.debug != 'true' && needs.plan.outputs.mode != 'skip' && needs.plan.outputs.mode != 'gone'
+    if: needs.plan.outputs.debug != 'true' && needs.plan.outputs.mode != 'skip' && needs.plan.outputs.mode != 'gone' && needs.plan.outputs.mode != 'guards-only'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -324,7 +331,7 @@ jobs:
     # The retired Xinchuang unit-tests job was the only CI that ran them. Guards red since the Go removal are listed
     # in scripts/guards-known-red.txt (issue #348): they still run and warn, and any other guard failing is red.
     needs: plan
-    if: needs.plan.outputs.debug != 'true' && needs.plan.outputs.mode == 'full'
+    if: needs.plan.outputs.debug != 'true' && (needs.plan.outputs.mode == 'full' || needs.plan.outputs.mode == 'guards-only')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -506,8 +513,8 @@ jobs:
         run: |
           python3 scripts/ci/test-lane-job-gate.py
           python3 scripts/ci/lane-job-gate.py verdict
-      - name: Summary (cache refresh or skipped nightly)
-        if: always() && needs.plan.outputs.mode != 'full'
+      - name: Summary (cache refresh, guards-only, or skipped nightly)
+        if: success() && needs.plan.outputs.mode != 'full'
         env:
           MODE: ${{ needs.plan.outputs.mode }}
         run: |
@@ -517,10 +524,15 @@ jobs:
           elif [ "$MODE" = skip ]; then
             echo "### server-rust lane: nightly skipped" >> "$GITHUB_STEP_SUMMARY"
             echo "No commit landed on main in the last 26 hours, so no full lane was due. Nothing ran: this is **not** a test pass." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$MODE" = gone ]; then
-            echo "### server-rust lane: queue entry left the queue; nothing ran" >> "$GITHUB_STEP_SUMMARY"
-            echo "This merge-queue entry was waiting behind a later entry, and its queue branch was removed (merged with that batch, ejected or rebuilt) before its lane was due. Nothing ran: this is **not** a test pass. The red result is expected and cosmetic: the commit it sits on is no longer in the queue." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$MODE" = guards-only ]; then
+            echo "### server-rust lane: guards-only pass (no Rust, SQL, contract, or lane changes)" >> "$GITHUB_STEP_SUMMARY"
+            echo "All structural and policy guards ran and passed; Rust build, roots, pgTAP, and coverage shards were skipped because no backend/SQL/lane files changed in this merge-queue diff." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Summary (queue entry left queue)
+        if: always() && needs.plan.outputs.mode == 'gone'
+        run: |
+          echo "### server-rust lane: queue entry left the queue; nothing ran" >> "$GITHUB_STEP_SUMMARY"
+          echo "This merge-queue entry was waiting behind a later entry, and its queue branch was removed (merged with that batch, ejected or rebuilt) before its lane was due. Nothing ran: this is **not** a test pass. The red result is expected and cosmetic: the commit it sits on is no longer in the queue." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full'
         with:
