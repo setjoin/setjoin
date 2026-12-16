@@ -525,4 +525,39 @@ mod tests {
         assert_eq!(extract_ip("2001:db8::5"), Some("2001:db8::5".into()));
         assert_eq!(extract_ip("mail.example.test"), None);
     }
+
+    #[test]
+    fn records_distinguish_permanent_errors_from_uncategorized_reports() {
+        let source = "2001:db8::4";
+        let expected = |count, auth| ReportRecord {
+            source_ip: source.to_owned(),
+            count,
+            disposition: "none",
+            eval_dkim: "fail",
+            eval_spf: "fail",
+            auth_dkim: auth,
+            auth_spf: auth,
+        };
+        let mixed = records_for_row(source, 5, 0, 0, 0, 2, 3, 0, 0);
+        assert_eq!(mixed, [expected(2, "temperror"), expected(3, "permerror")]);
+        assert_eq!(
+            records_for_row(source, 8, 0, 0, 0, 0, 0, 0, 0),
+            [expected(8, "none")]
+        );
+        assert!(records_for_row(source, 0, 0, 0, 0, 0, 0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn report_preserves_unicode_and_encodes_control_characters() {
+        assert_eq!(extract_ip("   "), None);
+        assert_eq!(
+            extract_ip(" [2001:0db8::001] ").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(extract_ip("[mail.example.test]"), None);
+        assert_eq!(
+            escape("公司\tA & 'B'\n<C>\"D\"\r\u{7}"),
+            "公司&#x9;A &amp; &#39;B&#39;&#xA;&lt;C&gt;&#34;D&#34;&#xD;\u{fffd}"
+        );
+    }
 }

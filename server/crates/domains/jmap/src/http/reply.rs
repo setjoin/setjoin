@@ -366,6 +366,95 @@ mod tests {
     }
 
     #[test]
+    fn method_envelope_preserves_decimal_spelling_and_literal_text() {
+        let raw = r#" { "total": 1.20e+3, "name": "a < b  & c", "entries": [1, null] } "#;
+        let wire = method_response("s37", "Blob/get", raw, "c.1").unwrap();
+        assert_eq!(
+            wire,
+            concat!(
+                r#"{"sessionState":"s37","methodResponses":[["Blob/get",{"total":1.20e+3,"name":"a < b  & c","entries":[1,null]},"c.1"]]}"#,
+                "\n"
+            )
+        );
+        for invalid in ["", "{", "{} []", r#"{"entries":[1,]}"#] {
+            assert!(method_response("s37", "Blob/get", invalid, "c.1").is_none());
+        }
+    }
+
+    #[test]
+    fn standalone_and_batched_method_failures_agree() {
+        use crate::Failure;
+        use serde_json::{json, Value};
+
+        for (failure, kind, status, detail) in [
+            (
+                Failure::AccountNotFound,
+                "accountNotFound",
+                400,
+                "accountId does not match an existing account",
+            ),
+            (
+                Failure::CannotCalculateChanges,
+                "cannotCalculateChanges",
+                400,
+                "client must resync (sinceState too old)",
+            ),
+            (Failure::Forbidden, "forbidden", 500, "access denied"),
+            (Failure::ServerFail, "serverFail", 500, "database error"),
+        ] {
+            let problem = json!({
+                "type":format!("urn:ietf:params:jmap:error:{kind}"),
+                "status":status, "detail":detail,
+            });
+            let item = failure_json(failure).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&item).unwrap(), problem);
+            let full = failure_error("s1", failure, "c1").unwrap();
+            assert!(full.ends_with('\n'));
+            assert_eq!(
+                serde_json::from_str::<Value>(&full).unwrap(),
+                json!({"sessionState":"s1","methodResponses":[["error",problem,"c1"]]})
+            );
+            assert_eq!(failure_or_server_fail(failure), item);
+        }
+        assert!(failure_json(Failure::Forward).is_none());
+        assert!(failure_error("s1", Failure::Forward, "c1").is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(&failure_or_server_fail(Failure::Forward)).unwrap(),
+            json!({"type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"database error"})
+        );
+    }
+
+    #[test]
+    fn unreadable_set_result_and_uncertain_commit_are_distinct_errors() {
+        use serde_json::{json, Value};
+
+        let mut op = [0; 16];
+        op[0] = 0x0f;
+        op[15] = 0xab;
+        for (outcome, detail) in [
+            (
+                Outcome::NotUpdated {
+                    state: 22,
+                    set_error: "[broken",
+                },
+                "database error",
+            ),
+            (
+                Outcome::Unknown { operation: op },
+                "commit outcome unknown; look up operation 0f0000000000000000000000000000ab",
+            ),
+        ] {
+            let response = body("s42", 37, 11, "c2", outcome);
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap(),
+                json!({"sessionState":"s42","methodResponses":[["error",{
+                    "type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":detail
+                },"c2"]]})
+            );
+        }
+    }
+
+    #[test]
     fn request_ids_follow_go() {
         assert_eq!(
             request_id(Some(&HeaderValue::from_static("abc-1")), [0; 16]),

@@ -666,4 +666,99 @@ mod tests {
         assert!(!mime.is_empty());
         assert!(!msg_id.is_empty());
     }
+
+    #[test]
+    fn booking_headers_keep_encoded_words_intact_and_quote_local_parts() {
+        let chinese = "周".repeat(7);
+        assert_eq!(
+            q_encode(&format!("{chinese}日_=?")),
+            format!(
+                "=?utf-8?q?{}?=\r\n =?utf-8?q?=E6=97=A5=5F=3D=3F?=",
+                "=E5=91=A8".repeat(7)
+            )
+        );
+        for (input, expected) in [
+            ("sales.team@example.test", "<sales.team@example.test>"),
+            (
+                "sales..team@example.test",
+                r#"<"sales..team"@example.test>"#,
+            ),
+            (r#"A"B\C@example.test"#, r#"<"A\"B\\C"@example.test>"#),
+            ("@example.test", r#"<""@example.test>"#),
+        ] {
+            assert_eq!(address_string(input), expected);
+        }
+        assert_eq!(
+            go_quote("\"\\\u{7}\u{8}\u{c}\n\r\t\u{b}\u{1f}\u{7f}周"),
+            r#""\"\\\a\b\f\n\r\t\v\x1f\x7f周""#
+        );
+    }
+
+    #[test]
+    fn booking_invite_retains_local_dates_and_excludes_the_organizer() {
+        let mut event = serde_json::json!({
+            "uid":"team-day","title":"Team day","allDay":true,
+            "description":"Lunch, then demo","location":"Desk; 1",
+            "organizerEmail":"host@example.test","organizerName":"Lee",
+            "start":"2025-03-04T00:00:00+08:00","end":"2025-03-05T00:00:00+08:00",
+            "timezone":"UTC","status":"confirmed","sequence":3,
+            "attendees":[{"email":"host@example.test"},{"email":"desk@example.test",
+            "role":"resource","participationStatus":"tentative","expectReply":true}]
+        });
+        let message = invite(&event.to_string()).unwrap().unwrap();
+        assert_eq!(message.uid, "team-day");
+        assert_eq!(message.organizer, "host@example.test");
+        assert_eq!(message.recipients, ["desk@example.test"]);
+        assert_eq!(
+            message.key,
+            format!("imip/{:x}.eml", Sha256::digest(message.mime.as_bytes()))
+        );
+        let unfolded = message.mime.replace("\r\n ", "");
+        for expected in [
+            "When: Tuesday, March 4, 2025\nWhere: Desk; 1\n",
+            "DTSTART;VALUE=DATE:20250304\r\nDTEND;VALUE=DATE:20250305\r\n",
+            "SEQUENCE:3\r\nUID:team-day\r\n",
+            "DESCRIPTION:Lunch\\, then demo\r\nLOCATION:Desk\\; 1\r\n",
+            "STATUS:CONFIRMED\r\nORGANIZER;CN=Lee:mailto:host@example.test\r\n",
+            "ATTENDEE;ROLE=NON-PARTICIPANT;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:desk@example.test\r\n",
+        ] {assert!(unfolded.contains(expected), "missing {expected:?}");}
+        event["attendees"] = serde_json::json!([{"email":"host@example.test"}]);
+        let alone = invite(&event.to_string()).unwrap().unwrap();
+        assert!(alone.recipients.is_empty());
+        assert!(alone.mime.contains("\r\nTo: host@example.test\r\n"));
+        event["attendees"] = serde_json::json!([]);
+        assert!(invite(&event.to_string()).unwrap().is_none());
+    }
+
+    #[test]
+    fn booking_unknown_zone_uses_the_supplied_offset() {
+        assert!(zone_known("UTC"));
+        assert!(!zone_known("Bad;Zone"));
+        assert!(!zone_known("Example/NoSuchZone"));
+        let mut event = serde_json::json!({
+            "timezone":"Example/NoSuchZone","start":"2025-03-04T09:30:00+08:00",
+            "end":"2025-03-04T10:30:00+08:00","attendees":[
+                {"email":"a@example.test","role":"chair","participationStatus":"declined"},
+                {"email":"b@example.test","role":"optional","participationStatus":"invited"},
+                {"email":"c@example.test","role":"required","participationStatus":"accepted"}]
+        });
+        let m = invite(&event.to_string()).unwrap().unwrap();
+        assert!(m
+            .mime
+            .contains("DTSTART:20250304T013000Z\r\nDTEND:20250304T023000Z\r\n"));
+        assert!(m
+            .mime
+            .contains("When: Tuesday, March 4, 2025 at 9:30 AM (Example/NoSuchZone)"));
+        for (role, status, user) in [
+            ("CHAIR", "DECLINED", "a"),
+            ("OPT-PARTICIPANT", "NEEDS-ACTION", "b"),
+            ("REQ-PARTICIPANT", "ACCEPTED", "c"),
+        ] {
+            assert!(m.mime.contains(&format!(
+                "ATTENDEE;ROLE={role};PARTSTAT={status}:mailto:{user}@example.test\r\n"
+            )));
+        }
+        event["end"] = serde_json::json!("not a time");
+        assert!(matches!(invite(&event.to_string()),Err(e) if e=="parse time: invalid RFC 3339"));
+    }
 }

@@ -1022,4 +1022,105 @@ mod tests {
         let built = build_counter_mime(counter).unwrap();
         assert_eq!(built.recipients, vec!["org@setjoin.test"]);
     }
+
+    #[test]
+    fn known_zone_times_are_local_but_recurrence_id_is_utc() {
+        let now: Timestamp = "2025-02-27T12:30:00Z".parse().unwrap();
+        let start = (
+            "2025-03-04T09:20:35".parse().unwrap(),
+            "2025-03-04T01:20:35Z".parse().unwrap(),
+        );
+        let end = (
+            "2025-03-04T10:21:16".parse().unwrap(),
+            "2025-03-04T02:21:16Z".parse().unwrap(),
+        );
+        let mut input = RenderParams {
+            method: "REQUEST",
+            uid: "q1",
+            title: "Planning",
+            description: "",
+            location: "",
+            start,
+            end,
+            all_day: false,
+            timezone: "Asia/Shanghai",
+            rrule: "",
+            recurrence_id: Some(start),
+            sequence: 1,
+            status: "",
+            organizer_email: "host@example.test",
+            organizer_name: "",
+            attendees: &[],
+            from_email: "host@example.test",
+            from_name: "",
+        };
+        let local = build_itip_calendar(&input, true, now);
+        assert!(local.contains("DTSTAMP:20250227T123000Z\r\n"));
+        assert!(local.contains("DTSTART;TZID=Asia/Shanghai:20250304T092035\r\nDTEND;TZID=Asia/Shanghai:20250304T102116\r\nRECURRENCE-ID:20250304T012035Z\r\n"));
+        let utc = build_itip_calendar(&input, false, now);
+        assert!(utc.contains("DTSTART:20250304T012035Z\r\nDTEND:20250304T022116Z\r\n"));
+        input.all_day = true;
+        input.end = (
+            "2025-03-05T00:00:00".parse().unwrap(),
+            "2025-03-04T16:00:00Z".parse().unwrap(),
+        );
+        let entire = build_itip_calendar(&input, true, now);
+        assert!(entire.contains("DTSTART;VALUE=DATE:20250304\r\nDTEND;VALUE=DATE:20250305\r\n"));
+        assert!(!entire.contains("TZID="));
+    }
+
+    #[test]
+    fn invitation_roles_and_delegation_have_distinct_parameters() {
+        let mut attendee = PayloadAttendee {
+            email: "room@example.test".into(),
+            delegated_from: "assistant@example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_attendee_line("ORGANIZER", &attendee).as_deref(),
+            Some("ORGANIZER;SENT-BY=\"mailto:assistant@example.test\":mailto:room@example.test")
+        );
+        for (role, status, wire) in [
+            ("chair", "declined", "CHAIR;PARTSTAT=DECLINED"),
+            (
+                "optional",
+                "tentative",
+                "OPT-PARTICIPANT;PARTSTAT=TENTATIVE",
+            ),
+            ("resource", "new", "NON-PARTICIPANT;PARTSTAT=NEEDS-ACTION"),
+        ] {
+            attendee.role = role.into();
+            attendee.participation_status = status.into();
+            assert_eq!(
+                build_attendee_line("ATTENDEE", &attendee).unwrap(),
+                format!("ATTENDEE;ROLE={wire}:mailto:room@example.test")
+            );
+        }
+        assert_eq!(param_value_quoted("Desk\\West\""), r#""Desk\\West""#);
+    }
+
+    #[test]
+    fn imip_distinguishes_no_recipient_from_an_invalid_event() {
+        let mut event = serde_json::json!({"start":"2025-03-04T00:00:00Z","end":"2025-03-05T00:00:00Z",
+            "allDay":true,"organizerEmail":"lee@example.test","attendees":[{"email":"lee@example.test"}]});
+        assert!(build_invite_mime(&event.to_string()).unwrap().is_none());
+        event["attendees"] = serde_json::json!([{"email":"team@example.test"}]);
+        let message = Imip::invite(&event.to_string()).unwrap();
+        assert!(message.mime.contains("When: Tuesday, March 4, 2025\n"));
+        assert!(message
+            .mime
+            .contains("DTSTART;VALUE=DATE:20250304\r\nDTEND;VALUE=DATE:20250305\r\n"));
+        event["type"] = serde_json::json!("other");
+        assert!(Imip::invite(&event.to_string()).is_none());
+        event["type"] = serde_json::json!("");
+        event["start"] = serde_json::json!("bad");
+        assert!(matches!(
+            build_invite_mime(&event.to_string()),
+            Err("invalid start")
+        ));
+        let counter = r#"{"uid":"q2","start":"2025-03-04T10:00:00Z","end":"2025-03-04T11:00:00Z","organizerEmail":"org@example.test","attendeeEmail":"guest@example.test"}"#;
+        let proposed = Imip::counter(counter).unwrap();
+        assert_eq!(proposed.recipients, ["org@example.test"]);
+        assert!(proposed.mime.contains("METHOD:COUNTER\r\n"));
+    }
 }

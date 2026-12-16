@@ -2633,6 +2633,60 @@ mod tests {
         Arc, Mutex,
     };
 
+    struct MinimalStore;
+
+    impl super::ObjectStore for MinimalStore {
+        fn remove<'a>(&'a self, _key: &'a str) -> super::BoxFuture<'a, Result<(), String>> {
+            panic!("a metadata request must not remove an object");
+        }
+    }
+
+    #[tokio::test]
+    async fn minimal_store_refuses_unimplemented_io_and_retention() {
+        use super::{ObjectStore, RetentionError};
+        let store: &dyn ObjectStore = &MinimalStore;
+        let key = "objects/synthetic";
+        assert_eq!(
+            store.read(key, 64).await,
+            Err("object store does not accept reads".into())
+        );
+        assert_eq!(
+            store.put(key, b"sample", "text/plain").await,
+            Err("object store does not accept writes".into())
+        );
+        assert_eq!(
+            store
+                .put_file(key, std::path::Path::new("unused"), 6, "text/plain")
+                .await,
+            Err("object store does not accept file uploads".into())
+        );
+        assert_eq!(
+            store.promote_object("stage", key).await,
+            Err("object store does not support promote_object".into())
+        );
+        assert_eq!(
+            store
+                .retain_object(key, "governance", "2000-01-01T00:00:00Z")
+                .await,
+            Err(RetentionError::Invalid(
+                "object store does not accept retention".into()
+            ))
+        );
+        assert_eq!(
+            store.object_retention(key).await,
+            Err(RetentionError::Invalid(
+                "object store does not support object_retention".into()
+            ))
+        );
+        // The optional presence probe is conservative, and a store without
+        // enumeration support cannot supply abandoned staging candidates.
+        assert_eq!(store.object_exists(key).await, Ok(true));
+        assert_eq!(
+            store.list_prefix_with_modified("stage/").await,
+            Ok(Vec::new())
+        );
+    }
+
     struct AbortServer(tokio::task::JoinHandle<()>);
     impl Drop for AbortServer {
         fn drop(&mut self) {
