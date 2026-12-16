@@ -83,19 +83,22 @@ alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `u
 
 ## The rules that keep the suite deterministic
 
-`rule-replay.spec.ts` uses `@user-parallel` and two messages delivered to
-the current worker. A real Email/set flags one message. The journey checks
-advisory saves, keyboard narrowing, reopening, the sweep preview and a
-completed job with only the ordinary message archived. The UI reports the
-worker's inspected count, including the protected message. Delete the rule by
-its acknowledged ID and remove both messages through the JMAP Trash and
-destroy steps.
+`rule-replay.spec.ts` delivers eight messages to the current `@user-parallel`
+worker. The preview must count seven protected messages, including separate
+examples for each signal, a rescued sender's next message, a flagged safe
+sender and a message with all four signals. Each overlap counts once.
+Check keyboard narrowing, advisory saves and reopening. The completed sweep
+reports all inspected messages and archives only the ordinary match. Restore
+the sender list, delete the acknowledged rule and remove the test messages
+through the JMAP Trash and destroy steps.
 
-`admin-policy-replay.spec.ts` exercises transport and DLP drafts under
-`@admin` with the seeded cross-mailbox subjects. It checks the read-only
-preview responses, limited-admin denials and persisted values before and
-after editing. Only the test's captured, disabled transport rule is created
-and removed through the product API.
+`admin-policy-replay.spec.ts` uses six worker messages for each `@admin`
+journey. Transport and blocking DLP previews find six matches and five
+protected messages. Narrowing the DLP regex to the ordinary and flagged
+subjects must report two matches and one collision in both the total and
+the regex breakdown. Check limited-admin denials, cancellation of preview-only
+criteria and persisted values after editing. Only the captured, disabled
+transport rule is saved and removed through the product API.
 
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.

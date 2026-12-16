@@ -265,6 +265,20 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			});
 			await expect(page.getByText(new RegExp(`^6 of ${regexJson.totalScanned} messages matched$`))).toBeVisible();
 			await expect(page.getByText('5 HURT collisions')).toBeVisible();
+
+			// Match only the ordinary and flagged messages, leaving four nonmatching controls.
+			await regex.fill(`^${token} subj (ordinary|marked) `);
+			const pair = await replay(page, '/api/admin/dlp/replay');
+			expect(pair.request().postDataJSON().action).toBe('block');
+			const pairJson = await pair.json();
+			expect(pairJson).toEqual({
+				totalScanned: expect.any(Number), matchCount: 2, hurtCount: 1,
+				hurtBreakdown: { replied: 0, marked: 1, trusted: 0, rescued: 0 },
+				reasons: [{ reasonKind: 'regex', matchCount: 2, hurtCount: 1 }]
+			});
+			await expect(page.getByText(new RegExp(`^2 of ${pairJson.totalScanned} messages matched$`))).toBeVisible();
+			await expect(page.getByText('1 HURT collision', { exact: true })).toBeVisible();
+			await expect(page.getByText('Matches 2 · HURT 1', { exact: true })).toBeVisible();
 			await regex.clear();
 			await expect(page.getByText('Regular expression', { exact: true })).toHaveCount(0);
 			await page.getByLabel('Keywords').fill(`private-${token}, nonexistent769`);
@@ -283,6 +297,15 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			expect(warnJson.hurtCount).toBe(0);
 			await expect(page.getByText(new RegExp(`^6 of ${warnJson.totalScanned} messages matched$`))).toBeVisible();
 			await expect(page.getByText('0 HURT collisions')).toBeVisible();
+			await expect(page.getByText(/These extra criteria apply only to this preview/)).toBeVisible();
+			await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+			await page.getByRole('button', { name: 'Add pattern' }).click();
+			await expect(page.getByLabel('Pattern name')).toHaveValue('');
+			await expect(page.getByLabel('Keywords')).toHaveValue('');
+			await expect(page.getByLabel('Minimum confidence (%)')).toHaveValue('100');
+			await expect(page.getByLabel('Blocked file extensions')).toHaveValue('');
+			await expect(page.getByLabel('Maximum attachment size (bytes)')).toHaveValue('0');
+			await expect(page.getByText(/messages matched$/)).toHaveCount(0);
 			const after = await page.request.get('/api/admin/dlp/patterns');
 			expect(after.status()).toBe(200);
 			expect(await after.json()).toEqual(await before.json());

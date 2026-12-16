@@ -588,6 +588,22 @@ async fn admin_policy_replay_exact_counts_and_hurt_overlap_dedup() {
         }
     }
 
+    let patterns_before = session.patterns().await;
+    let snapshot = || async {
+        db.query_one(
+            "SELECT jsonb_build_array(
+                (SELECT jsonb_agg(m ORDER BY m.id) FROM public.messages m WHERE m.mailbox_id=$1),
+                (SELECT jsonb_agg(a ORDER BY a.id) FROM public.approval_requests a
+                 WHERE a.requester_user_id IN ($2, $3))
+            )::text",
+            &[&mb, &user_id, &actor],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let fixture_before = snapshot().await;
+
     let transport = json!({
         "conditions": [{"field": "subject", "op": "contains", "value": token}],
         "actions": [{"type": "archive"}]
@@ -618,6 +634,26 @@ async fn admin_policy_replay_exact_counts_and_hurt_overlap_dedup() {
     assert_eq!(
         dlp_resp["reasons"],
         json!([{"reasonKind": "regex", "matchCount": 6, "hurtCount": 5}])
+    );
+
+    // Only the ordinary and marked subjects match. The other four are negative controls.
+    let mut pair = dlp;
+    pair["regexPatterns"] = json!([format!("^{token} (ordinary|marked) ")]);
+    let pair_resp = session.post(DLP, &pair, 200).await;
+    assert_eq!(pair_resp["matchCount"], 2);
+    assert_eq!(pair_resp["hurtCount"], 1);
+    assert_eq!(
+        pair_resp["hurtBreakdown"],
+        json!({"replied": 0, "marked": 1, "trusted": 0, "rescued": 0})
+    );
+    assert_eq!(
+        pair_resp["reasons"],
+        json!([{"reasonKind": "regex", "matchCount": 2, "hurtCount": 1}])
+    );
+    assert_eq!(session.patterns().await, patterns_before);
+    assert!(
+        snapshot().await == fixture_before,
+        "replay changed messages or approvals"
     );
 
     db.execute(

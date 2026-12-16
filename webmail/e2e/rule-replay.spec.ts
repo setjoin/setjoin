@@ -99,6 +99,7 @@ test.describe('Personal rule preview @user-parallel', () => {
 		const trusted = `${match} trusted`;
 		const rescued = `${match} rescued`;
 		const rescuedFollowup = `${match} rescued followup`;
+		const markedTrusted = `${match} marked and trusted`;
 		const overlap = `${match} overlap`;
 		const ordinary = `${match} ordinary`;
 		const trustedSender = `trusted-${suffix}@sender.test`;
@@ -118,6 +119,7 @@ test.describe('Personal rule preview @user-parallel', () => {
 			deliverTracked(trusted, `e2e-trusted-${suffix}`, trustedSender);
 			const rescuedId = deliverTracked(rescued, `e2e-rescued-${suffix}`, rescuedSender);
 			deliverTracked(rescuedFollowup, `e2e-rescued2-${suffix}`, rescuedSender);
+			const markedTrustedId = deliverTracked(markedTrusted, `e2e-marked-trusted-${suffix}`, trustedSender);
 			const overlapId = deliverTracked(overlap, `e2e-overlap-${suffix}`, overlapTrustedSender);
 			const ordinaryId = deliverTracked(ordinary, `e2e-ordinary-${suffix}`);
 			const protectedIds = ids.filter(id => id !== ordinaryId);
@@ -133,10 +135,11 @@ test.describe('Personal rule preview @user-parallel', () => {
 			const result = await setEmail(request, token, mailbox, {
 				update: {
 					[markedId]: { 'keywords/$flagged': true },
+					[markedTrustedId]: { 'keywords/$flagged': true },
 					[overlapId]: { 'keywords/$flagged': true }
 				}
 			});
-			expect(Object.keys(result.updated ?? {})).toEqual([markedId, overlapId]);
+			expect(Object.keys(result.updated ?? {})).toEqual([markedId, markedTrustedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
 				SELECT ${mailbox}, id, received_at, 999999, now(), 'inbox', public.rule_sender_hash(${mailbox}, from_addr)
@@ -159,22 +162,28 @@ test.describe('Personal rule preview @user-parallel', () => {
 			const replayBody = await replay.text();
 			expect(replayBody).not.toContain('private-766-body');
 			const replayJson = JSON.parse(replayBody) as {
+				matchCount: number;
+				hurtCount: number;
 				hurtMatches: Array<{ subject: string; reasons: string[] }>;
 			};
+			expect(replayJson.matchCount).toBe(8);
+			expect(replayJson.hurtCount).toBe(7);
+			expect(replayJson.hurtMatches).toHaveLength(7);
 			const reasonsBySubject = new Map(replayJson.hurtMatches.map(item => [item.subject, item.reasons]));
 			expect(reasonsBySubject.get(marked)).toEqual(['marked']);
 			expect(reasonsBySubject.get(replied)).toEqual(['replied']);
 			expect(reasonsBySubject.get(trusted)).toEqual(['trusted']);
 			expect(reasonsBySubject.get(rescued)).toEqual(['rescued']);
 			expect(reasonsBySubject.get(rescuedFollowup)).toEqual(['rescued']);
+			expect(reasonsBySubject.get(markedTrusted)).toEqual(['marked', 'trusted']);
 			expect(reasonsBySubject.get(overlap)).toEqual(['replied', 'marked', 'trusted', 'rescued']);
-			await expect(preview).toContainText('7 matches in');
-			await expect(preview).toContainText('6 protected messages would be hidden');
+			await expect(preview).toContainText('8 matches in');
+			await expect(preview).toContainText('7 protected messages would be hidden');
 			await expect(preview).toContainText('Flagged or pinned');
 			await expect(preview).toContainText('Replied to');
 			await expect(preview).toContainText('Safe sender or contact');
 			await expect(preview).toContainText('Previously rescued message or sender');
-			for (const subject of [marked, replied, trusted, rescued, rescuedFollowup, overlap]) {
+			for (const subject of [marked, replied, trusted, rescued, rescuedFollowup, markedTrusted, overlap]) {
 				await expect(preview.getByText(subject, { exact: true }).first()).toBeVisible();
 			}
 			await preview.getByText('Sample matches').click();
@@ -196,14 +205,14 @@ test.describe('Personal rule preview @user-parallel', () => {
 			await expect(chip).toHaveAttribute('aria-pressed', 'true');
 			await expect(preview).toContainText('1 match in');
 			await chip.click();
-			await expect(preview).toContainText('6 protected messages would be hidden');
+			await expect(preview).toContainText('7 protected messages would be hidden');
 			// A deliberate human save is allowed even with a warning.
 			const edit = ack(page, 'PUT', `${rules}/${ruleId}`);
 			await save.click();
 			expect((await edit).status()).toBe(204);
 			await expect(row).toBeVisible();
 			await row.getByRole('button', { name: 'Apply to existing mail' }).click();
-			await expect(preview).toContainText('6 protected messages would be hidden');
+			await expect(preview).toContainText('7 protected messages would be hidden');
 			await chip.click();
 			await expect(preview).toContainText('1 match in');
 			await expect(row.getByRole('button', { name: 'Apply now' })).toHaveCount(0);

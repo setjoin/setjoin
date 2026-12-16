@@ -275,3 +275,109 @@ async fn personal_rule_drafts_are_scoped_read_only_and_narrowable() {
     fixture::remove(&db, &a).await.unwrap();
     fixture::remove(&db, &b).await.unwrap();
 }
+
+#[tokio::test]
+async fn header_candidates_match_saved_delivery_on_the_same_messages() {
+    let dsn = common::test_db_dsn();
+    let db = connect(&dsn).await;
+    let worker = connect(&common::worker_db_dsn()).await;
+    let a = fixture::account(&db, "headers846").await.unwrap();
+    let email: String = db
+        .query_one(
+            "SELECT email FROM mailboxes WHERE id=$1 AND user_id=$2",
+            &[&a.mailbox, &a.user],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let password = "HeaderPreview846!";
+    assert_eq!(common::seed_test_user(&dsn, &email, password).await, a.user);
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, addr) = start_server(tmp.path(), &common::app_db_dsn(), None);
+    let owner = Session::login(addr, &email, password).await;
+
+    let list = json!({
+        "conditions": [{"field": "list_id", "op": "equals", "value": "news.example"}],
+        "actions": [{"type": "flag"}]
+    });
+    let recipient = json!({
+        "conditions": [{"field": "to_or_cc", "op": "equals", "value": email}],
+        "actions": [{"type": "mark_read"}]
+    });
+    for (name, draft) in [("List", &list), ("Recipient", &recipient)] {
+        let mut rule = draft.clone();
+        rule["name"] = json!(name);
+        rule["enabled"] = json!(true);
+        owner
+            .rules(Method::POST, "/api/settings/rules", &rule, 201)
+            .await;
+    }
+
+    // The envelope recipient appears second in the matching To and Cc lists.
+    let target = json!({"email": email.to_uppercase()});
+    let visible = json!([{"email": "first@example.test"}, target]).to_string();
+    let hidden = json!([target]).to_string();
+    let display = json!([{"name": email, "email": "other@example.test"}]).to_string();
+    let mut ids = Vec::new();
+    for (label, header, to, cc, bcc) in [
+        ("bare", "news.example", visible.as_str(), "[]", "[]"),
+        ("envelope", "News <NEWS.Example>", "[]", "[]", "[]"),
+        ("cc", "other.example", "[]", visible.as_str(), "[]"),
+        ("bcc", "other.example", "[]", "[]", hidden.as_str()),
+        ("display", "other.example", display.as_str(), "[]", "[]"),
+    ] {
+        let id: i64 = worker
+            .query_one(
+                "SELECT public.deliver('raw-header', $1, 'news@example.test', 'News', $2,
+                    $3::text::jsonb, $4::text::jsonb, $5::text::jsonb, $6, NULL, NULL,
+                    'private-body', NULL, 100, FALSE, now(), 'pass', 'pass', 'pass',
+                    0.0, NULL, p_list_id => $7)",
+                &[
+                    &format!("<{label}-{}@headers.test>", a.mailbox),
+                    &email,
+                    &to,
+                    &cc,
+                    &bcc,
+                    &label,
+                    &header,
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        ids.push(id);
+    }
+    let effects = db
+        .query_one(
+            "SELECT array_agg(id ORDER BY id) FILTER (WHERE is_flagged),
+                    array_agg(id ORDER BY id) FILTER (WHERE is_read)
+             FROM public.messages WHERE mailbox_id=$1 AND id=ANY($2)",
+            &[&a.mailbox, &ids],
+        )
+        .await
+        .unwrap();
+    let before = counts(&db, &a).await;
+    for (draft, saved, expected) in [
+        (&list, effects.get::<_, Vec<i64>>(0), [ids[0], ids[1]]),
+        (&recipient, effects.get::<_, Vec<i64>>(1), [ids[0], ids[2]]),
+    ] {
+        assert_eq!(saved, expected);
+        let preview = owner.preview(draft).await;
+        assert_eq!(preview["matchCount"], 2);
+        let mut matches: Vec<_> = preview["sampleMatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["messageId"].as_i64().unwrap())
+            .collect();
+        matches.sort_unstable();
+        assert_eq!(matches, saved);
+    }
+    assert!(
+        before == counts(&db, &a).await,
+        "preview changed the mailbox"
+    );
+    child.send_sigterm();
+    assert!(child.wait_exit(Duration::from_secs(15)).unwrap().success());
+    fixture::remove(&db, &a).await.unwrap();
+}
