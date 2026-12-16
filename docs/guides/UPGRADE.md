@@ -101,6 +101,12 @@ Resolve pending decisions and outstanding Office work. Follow the
 [V336 checklist](UPGRADE_RECOVERY.md#before-crossing-v336). Keep the service
 and every configured socket active. A missing current link requires diagnosis.
 
+Before the first upgrade, check that the installed package hook, unit
+catalog, lifecycle command and shared activation library come from the
+same reviewed controller release. For Compose, check the host controller
+and its adjacent library. Installing a new payload cannot repair the
+controller that admits it.
+
 Inspect the candidate from the authenticated package directory as root.
 
 ```bash
@@ -143,7 +149,13 @@ The host invokes the candidate's `mailctl schema apply --yes --handoff`.
 One direct `setjoin_owner` session holds the schema lock across ledger checks,
 DDL, role repair, verification and activation. Additive changes keep the old
 process serving through provisioning. PID 1 retains all sockets during the
-service restart. A destructive migration or flagged major release, including a
+service restart. The controller records the outgoing process's identity
+and verifies its exit before accepting the replacement. A restart command
+can succeed even if the outgoing process failed. If the upgrade reports
+a failure, preserve the [shutdown evidence](UPGRADE_RECOVERY.md#additive-restart-failures)
+even when the new service looks healthy.
+
+A destructive migration or flagged major release, including a
 skipped boundary, requires verified proof before a maintenance stop. Allow
 downtime for this path. Never manually switch links or start mismatched
 binaries. See [recovery](UPGRADE_RECOVERY.md) on failure.

@@ -59,7 +59,7 @@ configuration error is an evidence failure, not a clean result.
   Repeat the [socket handoff probe](../../deploy/DOX.md#disposable-guest-verification)
   around real Debian and RPM transactions and manual activation. Retain separate
   OCI and offline delivery evidence.
-- For socket activation, run `python3 scripts/deploy/test-gateway-systemd.py <built-setjoind>` and `python3 scripts/deploy/test-tls-front-systemd.py <built-setjoind>` on a disposable root/systemd host. They check listener ownership and queued HTTP and HTTPS requests during restarts.
+- For socket activation, run `python3 scripts/deploy/test-gateway-systemd.py <built-setjoind>` and `python3 scripts/deploy/test-tls-front-systemd.py <built-setjoind>` on a disposable root/systemd host. They check listener ownership and queued HTTP and HTTPS requests during restarts. The guest needs an executable, writable `/opt` for disposable fixtures. Keep the normal mount options on `/run`.
 - For the installer front door, run `bash deploy/scripts/test-install-front-door.sh [<built-setjoind>]`. Supply the binary to exercise the rendered configuration. Set `REQUIRE_SYSTEMD=1` to require the guest test.
 - For local launch and cleanup behavior, run `bash scripts/dev/dev.test.sh`, `bash scripts/ci/cleanup-test-env.test.sh`, and `bash webmail/e2e/scripts/start-test-stack.test.sh`.
 - Future-code test evidence: `docs/standards/AI_ASSISTED_TESTING.md`

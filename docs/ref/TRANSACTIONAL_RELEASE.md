@@ -50,6 +50,12 @@ target version, manifest digest and nullable recovery-set ID. It grants no
 authority. The active version and staged version, digest, expiry and optional
 advisory form the separate public projection.
 
+During additive activation the host also keeps private
+[shutdown evidence](../guides/UPGRADE_RECOVERY.md#additive-restart-failures).
+The original invocation, execution PID, start time and listener identities
+are bound to both releases before migration. This record is separate
+from the seven-field receipt and the four handoff messages.
+
 The host takes the installation lock before the CLI takes the database lock.
 Each line of the private NDJSON exchange is limited to 16 KiB including LF
 and bound to the manifest digest.
@@ -59,7 +65,7 @@ and bound to the manifest digest.
 | Candidate | prepared | Current and expected schema, maintenance decision, recovery ID and expiry verified |
 | Host | continue | Old service still serving for additive work, or maintenance drain complete |
 | Candidate | schemaReady | Expected ledger, grants and provisioning verified |
-| Host | activated | Matching executable, notify readiness, sockets, health and JWKS verified |
+| Host | activated | For an additive restart, the outgoing invocation exited cleanly within 30 seconds and the restart succeeded. The host verified the target executable, readiness, sockets, health and JWKS. |
 
 Require the CLI's final locked target check and zero exit before retiring
 the receipt. Startup only reads and checks schema. See [package activation](../../deploy/DOX.md#package-activation-778).

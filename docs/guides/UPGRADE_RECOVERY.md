@@ -16,11 +16,11 @@ the migration ledger or change links to clear an error.
 
 | Phase | Operator action |
 | --- | --- |
-| staged | Check the signature, clock, space and backup profile. Run `mailctl backup create && setjoinctl upgrade` for missing or stale proof. Replace an expired staged package with a newer authenticated delivery. |
+| staged | Check the signature, clock, space and backup profile. Run `mailctl backup create && setjoinctl upgrade` for missing or stale proof. A newer authenticated package can replace an expired one only before activation begins and while there is no shutdown evidence. |
 | draining | Keep the maintenance fence. Check drain logs and the original recovery set before retrying. If proof expired while stopped, arrange verified operator recovery. |
-| applying | A commit may have succeeded. Preserve the exact candidate and database evidence. Retry `setjoinctl upgrade` for locked reconciliation and role provisioning. |
+| applying | The controller has reserved this candidate. SQL may already have committed. Keep the exact release and database evidence. Retry `setjoinctl upgrade` for locked reconciliation. For an additive upgrade, stop for operator review if shutdown evidence is missing. |
 | activating | Preserve both generations and listener registrations. Resolve storage or systemd faults, then retry the same release. |
-| confirming | Check the running executable, readiness, JWKS, schema and each socket. Retry to complete the acknowledgement. A matching healthy target can finish without a second restart. |
+| confirming | Check the running executable, readiness, JWKS, schema and each socket. Retry to complete the acknowledgement. A healthy target can finish without a second restart when the controller can prove the previous shutdown and restart. |
 
 If proof expires during the drain, the hook can restore the source only
 before authorizing SQL and while the locked source identity still matches.
@@ -36,6 +36,31 @@ schema, registry and signed provenance match the database. A previous link
 alone supplies no authorization. Prefer forward repair. For an incompatible
 schema coordinate a verified restore of the database, WAL, blobs, configuration
 and keys. Account for mail and external deliveries after the chosen cutoff.
+
+### Additive restart failures
+
+Keep `/opt/setjoin/.package-shutdown` with the pending receipt. It binds the
+original process and listener identities to the exact source and target.
+If present, preserve `/opt/setjoin/.package-shutdown-gate` and the
+`90-setjoin-shutdown.conf` file in `setjoind.service.d`. Leave cleanup to
+the controller. For Compose, inspect the runtime manager and the host's
+mounted unit directory.
+
+A nonzero exit, an unproven exit or an exit after 30 seconds prevents
+acknowledgement even if the replacement is answering requests. Check
+`setjoinctl status` and the service journal. Use the same authenticated
+candidate for a retry. Before the restart, the controller must still find
+the original source process and sockets. Afterward, it needs a recorded
+clean exit and a successful restart command. Starting a stopped target
+on retry also requires a previous successful health check.
+
+If a shutdown record survives without a pending receipt, if a staged
+receipt already has shutdown evidence, or if the recorded identities
+disagree, preserve the records and both releases. Do not verify a newer
+candidate to clear the condition. Have the operator reconcile the
+service, database and release records before any forward repair or
+coordinated restore. A healthy status from the service manager alone
+cannot resolve the discrepancy.
 
 ### Before crossing V336
 
