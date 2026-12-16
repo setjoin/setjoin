@@ -690,3 +690,379 @@ async fn check_digest(owner: &Client, name: &str, puts: &[Value]) -> Result<(), 
     assert!(queue.is_empty(), "unexpected outbound digest");
     Ok(())
 }
+
+// The durable trigger is settled before the legacy push sweep (worker-adapters,
+// supervisor/legacy.rs). Mail alone cannot prove that the trigger was claimed.
+use setjoin_worker_adapters::supervisor::legacy::{
+    enqueue_guest_digest, LegacyJobDrainConsumer, WORK_KIND_GUEST_DIGEST,
+};
+use setjoin_workqueue::WorkQueue;
+
+struct GuestTrigger<'a> {
+    owner: &'a Client,
+    guest: i64,
+    queue: WorkQueue,
+    consumer: LegacyJobDrainConsumer,
+    store: &'a FakeS3,
+}
+
+impl GuestTrigger<'_> {
+    async fn drain(&self) -> Result<usize, BoxError> {
+        Ok(self.consumer.drain_once(&self.queue, "digest-test").await?)
+    }
+
+    async fn stamps(&self) -> Result<Vec<(i64, bool)>, BoxError> {
+        Ok(self
+            .owner
+            .query(
+                "SELECT id, sent_at IS NOT NULL FROM guest_notification_intents
+                 WHERE user_id=$1 ORDER BY created_at,id",
+                &[&self.guest],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect())
+    }
+
+    async fn outbound_count(&self) -> Result<i64, BoxError> {
+        Ok(self
+            .owner
+            .query_one(
+                "SELECT count(*) FROM outbound_queue WHERE from_addr='noreply@gofree-drain.test'",
+                &[],
+            )
+            .await?
+            .get(0))
+    }
+
+    async fn pending(&self) -> Result<Option<tokio_postgres::Row>, BoxError> {
+        let kind = WORK_KIND_GUEST_DIGEST;
+        let dead: i64 = self
+            .owner
+            .query_one(
+                "SELECT count(*) FROM work_dead_letters WHERE kind=$1",
+                &[&kind],
+            )
+            .await?
+            .get(0);
+        assert_eq!(dead, 0, "guest trigger was dead-lettered");
+        let item = self.owner.query_opt(
+            "SELECT id, attempts, last_error, extract(epoch FROM (run_at-updated_at))::float8 AS delay,
+                    status='pending' AND locked_by IS NULL AND lease_expires_at IS NULL AS released,
+                    payload=jsonb_build_object('user_id',$2::bigint) AND max_attempts=5
+                      AND idempotency_key='guest.digest:' || $2::bigint::text AS bound
+               FROM work_items WHERE kind=$1",
+            &[&kind, &self.guest],
+        ).await?;
+        if let Some(row) = &item {
+            assert!(row.get::<_, bool>("released"));
+            assert!(row.get::<_, bool>("bound"));
+        }
+        Ok(item)
+    }
+}
+
+async fn with_guest_trigger(
+    with_intent: bool,
+    check: impl AsyncFnOnce(&GuestTrigger<'_>) -> Result<(), BoxError>,
+) -> Result<(), BoxError> {
+    use futures_util::FutureExt;
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("guest-digest-trigger").ok_or("missing disposable guest database")?;
+    let mut owner = db.connect().await?;
+    // drain_once claims by kind and its trailing sweep sees all pending push work.
+    let clean: bool = owner.query_one(
+        "SELECT NOT EXISTS (SELECT FROM work_items WHERE kind=$1)
+            AND NOT EXISTS (SELECT FROM work_dead_letters WHERE kind=$1)
+            AND NOT EXISTS (SELECT FROM guest_notification_intents)
+            AND NOT EXISTS (SELECT FROM push_intents)
+            AND NOT EXISTS (SELECT FROM chat_push_intents)
+            AND NOT EXISTS (SELECT FROM domains WHERE name='gofree-drain.test')
+            AND NOT EXISTS (SELECT FROM users WHERE username LIKE 'gofree-drain-%')
+            AND NOT EXISTS (SELECT FROM mailboxes WHERE email LIKE '%@gofree-drain.test')
+            AND NOT EXISTS (SELECT FROM system_config WHERE key='org.name')
+            AND NOT EXISTS (SELECT FROM chat_channels WHERE id IN (9100001,9100002,9100003))
+            AND NOT EXISTS (SELECT FROM chat_messages WHERE id BETWEEN 9200001 AND 9200009)
+            AND NOT EXISTS (SELECT FROM meetings WHERE id IN (9300001,9300002))
+            AND NOT EXISTS (SELECT FROM outbound_queue WHERE from_addr='noreply@gofree-drain.test')",
+        &[&WORK_KIND_GUEST_DIGEST],
+    ).await?.get(0);
+    assert!(clean, "guest digest fixture requires isolated work queues");
+    let peer = PushPeer::start()?;
+    let store = FakeS3::start().await;
+    let _config = provider_config(&peer, &store)?;
+    let pool = WorkerPool::from_dsn(db.worker_dsn(), 2)?.with_audit_keys(KEY.into(), HMAC.into());
+    let push = PushIntentDrain::new(
+        pool.clone(),
+        setjoin_push::build().0,
+        Some(GuestDigest {
+            store: Arc::new(setjoin_worker_adapters::blob_store::S3Store::from_env()?),
+            from_addr: "noreply@gofree-drain.test".into(),
+            from_name: "SetJoin".into(),
+            webmail_url: "https://gofree-drain.test".into(),
+        }),
+    );
+    let fixture = fixture(&owner, peer.url()).await?;
+    let guest = fixture.ids["h"].0;
+    let result = std::panic::AssertUnwindSafe(async {
+        let seed = CASES
+            .iter()
+            .find(|c| c.name == "push-guest-digest-store-fails")
+            .unwrap()
+            .seed;
+        let (intent, setup) = seed.split_last().unwrap();
+        assert!(intent.starts_with("INSERT INTO guest_notification_intents"));
+        for sql in setup {
+            owner.batch_execute(&fixture.render(sql)).await?;
+        }
+        if with_intent {
+            owner.batch_execute(&fixture.render(intent)).await?;
+        }
+        let subject = GuestTrigger {
+            owner: &owner,
+            guest,
+            queue: WorkQueue::new(pool),
+            consumer: LegacyJobDrainConsumer::new(None, None, Some(Arc::new(push))),
+            store: &store,
+        };
+        check(&subject).await?;
+        assert!(
+            peer.take()?.is_empty(),
+            "a digest must not send a device push"
+        );
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    // Run both scoped queue cleanups even when an assertion panics or a query fails.
+    let scope: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&WORK_KIND_GUEST_DIGEST, &guest];
+    let live = owner.execute(
+        "DELETE FROM work_items WHERE kind=$1 AND payload=jsonb_build_object('user_id',$2::bigint)
+         AND idempotency_key='guest.digest:' || $2::bigint::text",
+        scope,
+    ).await;
+    let dead = owner.execute(
+        "DELETE FROM work_dead_letters WHERE kind=$1 AND payload=jsonb_build_object('user_id',$2::bigint)
+         AND idempotency_key='guest.digest:' || $2::bigint::text",
+        scope,
+    ).await;
+    reset(&owner, &fixture).await?;
+    // V085 checks for a primary mailbox at commit while its owner still exists.
+    let cleanup = owner.transaction().await?;
+    let users: Vec<i64> = fixture.ids.values().map(|(user, _)| *user).collect();
+    cleanup
+        .execute(
+            "DELETE FROM mailboxes WHERE domain_id=$1 AND user_id=ANY($2)",
+            &[&fixture.domain, &users],
+        )
+        .await?;
+    cleanup
+        .execute(
+            "DELETE FROM users WHERE domain_id=$1 AND id=ANY($2)",
+            &[&fixture.domain, &users],
+        )
+        .await?;
+    cleanup
+        .execute(
+            "DELETE FROM domains WHERE id=$1 AND name='gofree-drain.test'",
+            &[&fixture.domain],
+        )
+        .await?;
+    cleanup.commit().await?;
+    live?;
+    dead?;
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
+async fn guest_trigger_coalesces_and_completes_empty() -> Result<(), BoxError> {
+    with_guest_trigger(false, async |t| {
+        assert!(t.stamps().await?.is_empty());
+        let first = enqueue_guest_digest(&t.queue, t.guest).await?;
+        assert!(!first.coalesced);
+        let next = enqueue_guest_digest(&t.queue, t.guest).await?;
+        assert!(next.coalesced);
+        assert_eq!(
+            next.id, first.id,
+            "duplicate enqueue must reuse the live trigger"
+        );
+        assert_eq!(t.pending().await?.unwrap().get::<_, i64>("id"), first.id);
+
+        assert_eq!(t.drain().await?, 1);
+        assert!(t.pending().await?.is_none());
+        assert_eq!(t.drain().await?, 0);
+        assert!(t.store.take().is_empty());
+        assert!(t.stamps().await?.is_empty());
+        assert_eq!(t.outbound_count().await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+impl GuestTrigger<'_> {
+    async fn assert_sent(&self, count: usize) -> Result<(), BoxError> {
+        use mailparse::MailHeaderMap;
+        use sha2::{Digest, Sha256};
+
+        let puts = self.store.take();
+        assert_eq!(puts.len(), 1, "one stored digest");
+        let raw = puts[0]["body"].as_str().unwrap();
+        let reference = format!("digest/{:x}.eml", Sha256::digest(raw.as_bytes()));
+        assert_eq!(puts[0]["path"], format!("/mailblobs/{reference}"));
+        assert_eq!(puts[0]["content_type"], "message/rfc822");
+        let mail = mailparse::parse_mail(raw.as_bytes())?;
+        let header = |name| mail.headers.get_first_value(name).unwrap();
+        assert_eq!(header("To"), "<gofree-guest-h@guest.test>");
+        assert_eq!(header("From"), "\"SetJoin\" <noreply@gofree-drain.test>");
+        assert_eq!(header("Content-Type"), "text/plain; charset=utf-8");
+        assert_eq!(header("Content-Transfer-Encoding"), "quoted-printable");
+        let subject = if count == 1 {
+            "New activity in your organization".to_owned()
+        } else {
+            format!("{count} new items in your organization")
+        };
+        assert_eq!(header("Subject"), subject);
+        let mut lines = vec!["New message from User S Name: \"Direct hello\""; count];
+        lines.extend([
+            "",
+            "This message was sent because you have a guest account in your organization.",
+            "Log in to view full content: https://gofree-drain.test",
+        ]);
+        assert_eq!(
+            mail.get_body()?.trim_end().lines().collect::<Vec<_>>(),
+            lines
+        );
+        let row = self
+            .owner
+            .query_one(
+                "SELECT message_id,rcpt_addrs,status,raw_ref FROM outbound_queue
+                 WHERE from_addr='noreply@gofree-drain.test'",
+                &[],
+            )
+            .await?;
+        assert_eq!(row.get::<_, &str>(0), header("Message-ID"));
+        assert_eq!(row.get::<_, Vec<String>>(1), ["gofree-guest-h@guest.test"]);
+        assert_eq!(row.get::<_, &str>(2), "pending");
+        assert_eq!(row.get::<_, &str>(3), reference);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn guest_trigger_retries_a_refused_digest() -> Result<(), BoxError> {
+    with_guest_trigger(true, async |t| {
+        let original = t.stamps().await?;
+        assert_eq!(original.len(), 1);
+        assert!(!original[0].1);
+        let receipt = enqueue_guest_digest(&t.queue, t.guest).await?;
+        assert!(!receipt.coalesced);
+        t.store.reject_puts(true);
+        assert_eq!(t.drain().await?, 1);
+        // One non-retryable PUT per attempt: the durable drain and the legacy sweep.
+        let refused = t.store.take();
+        assert_eq!(refused.len(), 2);
+        for put in &refused {
+            check_digest(
+                t.owner,
+                "push-guest-digest-store-fails",
+                std::slice::from_ref(put),
+            )
+            .await?;
+        }
+        assert_eq!(t.stamps().await?, original);
+        let item = t
+            .pending()
+            .await?
+            .expect("refusal must preserve the trigger");
+        assert_eq!(item.get::<_, i64>("id"), receipt.id);
+        assert_eq!(item.get::<_, i32>("attempts"), 1);
+        assert_eq!(
+            item.get::<_, &str>("last_error"),
+            "guest-digest: send failed"
+        );
+        assert!((2.5..=5.0).contains(&item.get::<_, f64>("delay")));
+
+        t.store.reject_puts(false);
+        assert!(t.queue.expedite(receipt.id).await?);
+        assert_eq!(
+            t.drain().await?,
+            1,
+            "recovery must claim the durable trigger"
+        );
+        assert!(
+            t.pending().await?.is_none(),
+            "the recovered trigger must settle"
+        );
+        assert_eq!(t.stamps().await?, [(original[0].0, true)]);
+        t.assert_sent(1).await?;
+        assert_eq!(t.drain().await?, 0);
+        assert!(t.store.take().is_empty());
+        assert_eq!(t.outbound_count().await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn guest_trigger_continues_at_fifty_and_defers_while_throttled() -> Result<(), BoxError> {
+    with_guest_trigger(true, async |t| {
+        // Give the same synthetic DM 51 independently ordered notification intents.
+        let more = t
+            .owner
+            .execute(
+                "INSERT INTO guest_notification_intents(user_id, kind, ref, created_at)
+             SELECT user_id,kind,ref,created_at + n * interval '1 second'
+             FROM guest_notification_intents CROSS JOIN generate_series(1,50) AS step(n)
+             WHERE user_id=$1 AND sent_at IS NULL",
+                &[&t.guest],
+            )
+            .await?;
+        assert_eq!(more, 50);
+        let mut stamps = t.stamps().await?;
+        assert_eq!(stamps.len(), 51);
+        assert!(stamps.iter().all(|(_, sent)| !sent));
+
+        let first = enqueue_guest_digest(&t.queue, t.guest).await?;
+        assert!(!first.coalesced);
+        assert_eq!(t.drain().await?, 1);
+        for (_, sent) in &mut stamps[..50] {
+            *sent = true;
+        }
+        assert_eq!(
+            t.stamps().await?,
+            stamps,
+            "only the first fifty intents should settle"
+        );
+        t.assert_sent(50).await?;
+        let successor = t.pending().await?.expect("missing continuation");
+        let id = successor.get::<_, i64>("id");
+        assert_ne!(id, first.id);
+        assert_eq!(successor.get::<_, i32>("attempts"), 0);
+        let duplicate = enqueue_guest_digest(&t.queue, t.guest).await?;
+        assert!(duplicate.coalesced);
+        assert_eq!(duplicate.id, id);
+
+        assert_eq!(t.drain().await?, 1);
+        let deferred = t
+            .pending()
+            .await?
+            .expect("recent delivery must defer the continuation");
+        assert_eq!(deferred.get::<_, i64>("id"), id);
+        assert_eq!(deferred.get::<_, i32>("attempts"), 1);
+        assert_eq!(deferred.get::<_, f64>("delay"), 10.0);
+        assert_eq!(
+            deferred.get::<_, &str>("last_error"),
+            "guest digest deferred (active, throttled, or locked)"
+        );
+        assert_eq!(t.stamps().await?, stamps);
+        assert!(t.store.take().is_empty());
+        assert_eq!(t.outbound_count().await?, 1);
+        Ok(())
+    })
+    .await
+}
