@@ -30,6 +30,7 @@ SHA = "a" * 40
 FIRST = "2027.8.2"
 LAST = "2027.10.1"
 IMAGES = {"candidate": "1" * 64, "runtime": "2" * 64}
+DEB_MEMBERS = ["debian-binary", "control.tar.xz", "data.tar.xz"]
 
 
 def timestamp(days):
@@ -570,6 +571,10 @@ class ServerRelease(unittest.TestCase):
         for root, keys in ((self.root, None), (signed, self.keys)):
             output = self.tmp / (root.name + "-artifacts")
             formats.build(root, output, kinds, keys)
+            if "deb" in kinds:
+                (deb,) = output.glob("*.deb")
+                listing = subprocess.check_output(["ar", "t", deb], text=True)
+                self.assertEqual(listing.splitlines(), DEB_MEMBERS)
             if keys and len(kinds) == 2:
                 if os.getenv("REQUIRE_NATIVE_PACKAGES") == "1":
                     self.native_signatures(output)
@@ -613,8 +618,47 @@ class ServerRelease(unittest.TestCase):
                     before = trust.digest(path)
                     formats.native_sign(path, fingerprint)
                     self.assertNotEqual(trust.digest(path), before)
+                    if kind == "deb":
+                        self.verify_debian_origin(path, fingerprint)
             finally:
                 subprocess.run(["gpgconf", "--kill", "all"], check=True)
+
+    def verify_debian_origin(self, path, fingerprint):
+        members = subprocess.check_output(["ar", "t", path], text=True).splitlines()
+        self.assertEqual(members, [*DEB_MEMBERS, "_gpgorigin"])
+        parts = [subprocess.check_output(["ar", "p", path, name]) for name in members]
+        self.assertTrue(all(parts))
+        signature = self.tmp / "origin.sig"
+        signature.write_bytes(parts.pop())
+
+        def verify(payload):
+            return subprocess.run(
+                [
+                    "gpg",
+                    "--batch",
+                    "--no-auto-key-retrieve",
+                    "--status-fd=1",
+                    "--verify",
+                    signature,
+                    "-",
+                ],
+                input=b"".join(payload),
+                capture_output=True,
+                check=False,
+            )
+
+        valid = verify(parts)
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertIn(f"[GNUPG:] VALIDSIG {fingerprint} ".encode(), valid.stdout)
+        for index in (1, 2):
+            with self.subTest(member=members[index]):
+                changed = parts.copy()
+                changed[index] += b"!"
+                invalid = verify(changed)
+                self.assertEqual(invalid.returncode, 1, invalid.stderr)
+                self.assertIn(
+                    f"[GNUPG:] BADSIG {fingerprint[-16:]} ".encode(), invalid.stdout
+                )
 
 
 if __name__ == "__main__":

@@ -70,7 +70,11 @@ bash scripts/deploy/sign-server-release.sh index signed artifacts \
 ```
 
 Use `dpkg-deb`, `rpmbuild`, `debsigs`, `rpmsign` and the separate native
-package signing fingerprint. Without `--gpg-key` the containers have no native
+package signing fingerprint. The Debian builder uses xz for both
+`control.tar.xz` and `data.tar.xz` so Ubuntu 24.04's `debsigs` includes
+both archives in the origin signature.
+
+Without `--gpg-key` the containers have no native
 signature. `--unsigned` accepts a draft for fixture packaging only. Neither
 can substitute for repository authentication. The external index covers
 the final DEB, RPM and tar.gz bytes and both OCI manifest digests. Do not

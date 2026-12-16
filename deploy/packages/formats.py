@@ -56,7 +56,18 @@ def deb(root, version, arch, output, work):
         path = control / name
         path.write_text(debian_file(name, version, arch))
         path.chmod(0o755 if name == "postinst" else 0o644)
-    subprocess.run(["dpkg-deb", "--root-owner-group", "--build", package, output], check=True)
+    subprocess.run(
+        [
+            "dpkg-deb",
+            "--root-owner-group",
+            "--uniform-compression",
+            "-Zxz",
+            "--build",
+            package,
+            output,
+        ],
+        check=True,
+    )
 
 
 def rpm(offline, version, arch, output, work):
