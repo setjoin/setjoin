@@ -1,19 +1,19 @@
--- V337: rule hardening (sweep error propagation, transport numeric replay,
+-- V338: rule hardening (sweep error propagation, transport numeric replay,
 -- admin/forwarding rule cap + sync state, unambiguous move_to, single-function files).
 LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
 SET LOCAL search_path = public, pg_catalog, pg_temp;
 
 DO $preflight$
 BEGIN
-    IF (SELECT max(version) FROM public.schema_migrations) IS DISTINCT FROM 336 THEN
-        RAISE EXCEPTION 'V337 requires the V336 schema';
+    IF (SELECT max(version) FROM public.schema_migrations) IS DISTINCT FROM 337 THEN
+        RAISE EXCEPTION 'V338 requires the V337 schema';
     END IF;
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND
                    (rolsuper OR (rolname='setjoin_owner' AND NOT rolbypassrls)))
        OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname='setjoin_worker' AND rolbypassrls
                    AND NOT rolsuper AND pg_has_role(current_user,oid,'SET')
                    AND pg_has_role(current_user,oid,'USAGE')) THEN
-        RAISE EXCEPTION 'V337 requires DDL authority and the dedicated worker role';
+        RAISE EXCEPTION 'V338 requires DDL authority and the dedicated worker role';
     END IF;
 END;
 $preflight$;
@@ -22,9 +22,9 @@ DO $worker_schema$
 BEGIN
     IF NOT has_schema_privilege('setjoin_worker','public','CREATE') THEN
         GRANT CREATE ON SCHEMA public TO setjoin_worker;
-        PERFORM set_config('setjoin.v337_create_grant','yes',true);
+        PERFORM set_config('setjoin.v338_create_grant','yes',true);
     ELSE
-        PERFORM set_config('setjoin.v337_create_grant','no',true);
+        PERFORM set_config('setjoin.v338_create_grant','no',true);
     END IF;
 END;
 $worker_schema$;
@@ -2271,10 +2271,10 @@ FOR EACH ROW EXECUTE FUNCTION public.webhook_delivery_guard();
 
 DO $worker_schema$
 BEGIN
-    IF current_setting('setjoin.v337_create_grant')='yes' THEN
+    IF current_setting('setjoin.v338_create_grant')='yes' THEN
         REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
     END IF;
 END;
 $worker_schema$;
 
-INSERT INTO public.schema_migrations(version,applied_at) VALUES (337,transaction_timestamp());
+INSERT INTO public.schema_migrations(version,applied_at) VALUES (338,transaction_timestamp());
