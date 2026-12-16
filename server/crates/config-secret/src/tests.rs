@@ -524,3 +524,69 @@ fn column_headers_and_authenticated_bytes_are_strict() {
         assert!(envelope::open(&original, master, b"other").is_err());
     }
 }
+
+// EK01 (config-secret DOX, #760) stores the algorithm at byte 4 and the
+// big-endian nonce length at bytes 11..13. Check the full stored record so
+// a generic authentication failure cannot satisfy a header rejection.
+fn check_decrypt_header_error(change: impl Fn(&mut [u8]), expected: &str) {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    const FIELD: &str = "ad_sync_bind_password_enc";
+    const MARKER: &str = "synthetic-plaintext-marker";
+    let plain = serde_json::to_vec(&json!({"value": MARKER})).unwrap();
+    for profile in [CryptoProfile::Standard, CryptoProfile::Smx] {
+        let mut random = [0u8; 32];
+        SystemRandom::new().fill(&mut random).unwrap();
+        let master = RAW_URL.encode(random);
+        let codec = codec(profile, 1, &master);
+        let stored = codec.encrypt(FIELD, &plain).unwrap();
+        let check_original = || {
+            assert!(
+                matches!(codec.decrypt(FIELD, &stored), Ok(value) if value == plain),
+                "{profile:?} original record did not round trip"
+            );
+        };
+        check_original();
+
+        let mut record: Value = serde_json::from_slice(&stored).unwrap();
+        let mut sealed = RAW_URL
+            .decode(record["ciphertext"].as_str().unwrap())
+            .unwrap();
+        assert!(sealed.starts_with(b"EK01") && sealed.len() >= 13);
+        change(&mut sealed[..13]);
+        record["ciphertext"] = json!(RAW_URL.encode(sealed));
+        let altered = serde_json::to_vec(&record).unwrap();
+        let Err(error) = codec.decrypt(FIELD, &altered) else {
+            panic!("{profile:?} accepted a malformed EK01 header");
+        };
+        assert!(
+            matches!(&error, ConfigSecretError::Decrypt { config_key, cause }
+                if config_key == FIELD && cause.to_string() == expected),
+            "{profile:?} incorrect EK01 rejection"
+        );
+        let message = error.to_string();
+        assert!(message == format!("decrypt config secret \"{FIELD}\": {expected}"));
+        for text in [message, format!("{error:?}")] {
+            assert!(!text.contains(&master) && !text.contains(MARKER));
+        }
+        check_original();
+    }
+}
+
+#[test]
+fn decrypt_rejects_unknown_algorithm_tag() {
+    check_decrypt_header_error(|header| header[4] = 7, "envelope: unknown algorithm tag 7");
+}
+
+#[test]
+fn decrypt_rejects_kyber_algorithm_tag() {
+    check_decrypt_header_error(|header| header[4] = 2, "envelope: unknown algorithm tag 2");
+}
+
+#[test]
+fn decrypt_rejects_nonce_length_16() {
+    check_decrypt_header_error(
+        |header| header[11..13].copy_from_slice(&16u16.to_be_bytes()),
+        "envelope: nonce length 16 != required 12",
+    );
+}
