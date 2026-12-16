@@ -106,7 +106,7 @@ run_check() {
   require_literal "$PLAYWRIGHT_RUNNER" 'PLAYWRIGHT_CONNECT_WS_ENDPOINT' 'supported browser endpoint input' || failed=1
   require_literal "$PLAYWRIGHT_RUNNER" 'this Linux host is outside the supported browser matrix' 'unsupported Linux fail-closed gate' || failed=1
   require_literal "$WORKFLOW" 'run: npm run test:coverage' 'Webmail CI' || failed=1
-  require_literal "$WORKFLOW" 'COVERAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}' 'Webmail merge-base coverage input' || failed=1
+  require_job_literal "$WORKFLOW" 'webmail-tests' "COVERAGE_BASE: \${{ github.event.pull_request.base.sha || github.event.before || (github.ref == 'refs/heads/main' && 'HEAD^' || 'refs/remotes/origin/main') }}" 'Webmail merge-base coverage input' || failed=1
   require_job_literal "$WORKFLOW" 'webmail-tests' 'fetch-depth: 0' 'Webmail merge-base checkout history' || failed=1
   require_literal "$WORKFLOW" 'run: node scripts/ci/report-changed-coverage.mjs --mode enforce' 'Webmail changed-coverage enforcement' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'pgtap' 'bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt' 'server-rust lane pgTAP execution through the known-red runner' || failed=1
@@ -194,6 +194,12 @@ if [[ "${1:-}" == "--self-test" ]]; then
   WORKFLOW="$tmp/workflow-shallow-webmail.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: shallow webmail checkout was accepted" >&2
+    exit 1
+  fi
+  sed '/COVERAGE_BASE:/s/github.event.before .*/github.event.before }}/' "$original_workflow" >"$tmp/workflow-no-dispatch-base.yml"
+  WORKFLOW="$tmp/workflow-no-dispatch-base.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: missing manual Webmail coverage base was accepted" >&2
     exit 1
   fi
   WORKFLOW="$original_workflow"
