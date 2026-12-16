@@ -1,7 +1,7 @@
 //! MEET M5 slice 2 — the composition-root wiring for the Electron
 //! local-first capture substrate (`src/meet/`). This is the slice the
 //! slice-1 module headers name: it binds
-//!   - `makeElectronPreflightDeps` into `runCapturePreflight`,
+//!   - the injected probes into `runCapturePreflight`,
 //!   - the consent machine's `ConsentStore` seam to the native secure store
 //!     (a reserved `meet-capture:` namespace that the renderer can NEVER
 //!     touch — a compromised renderer must not be able to grant itself
@@ -31,7 +31,6 @@ import type { NativeBinding } from '../native';
 import { LocalCaptureConsent, type ConsentStore, type ConsentVerdict } from './consent';
 import type { CapturePreflightRequest, CaptureSurfaceId, PreflightDeps } from './preflight';
 import { runCapturePreflight } from './preflight';
-import { makeElectronPreflightDeps } from './electronDeps';
 import {
 	DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE,
 	MEET_LOCAL_RECORDING_FLAG,
@@ -117,8 +116,8 @@ export interface MeetLocalCaptureDeps {
 	/** The rollout mode — the composition root passes the shipped default
 	 * `off`; only a separate trusted rollout decision may widen it. */
 	mode?: MeetLocalRecordingRolloutMode;
-	/** Probe/consent injection seam (tests pin inertness with fakes). */
-	preflightDeps?: PreflightDeps;
+	/** Main supplies the Electron probes. Unit tests supply their own probes. */
+	preflightDeps: PreflightDeps;
 	nowMs?: () => number;
 }
 
@@ -155,7 +154,7 @@ function surfacesOf(args: unknown): CaptureSurfaceId[] {
 export function makeMeetLocalCaptureHandlers(deps: MeetLocalCaptureDeps): HandlerMap {
 	const mode: MeetLocalRecordingRolloutMode = deps.mode ?? DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE;
 	const nowMs = deps.nowMs ?? Date.now;
-	const preflightDeps = deps.preflightDeps ?? makeElectronPreflightDeps(nowMs);
+	const { preflightDeps } = deps;
 	// `off` constructs an INERT machine without reading the store (the
 	// consent module's own contract) — the composition adds nothing on top.
 	const consent: Promise<LocalCaptureConsent> = LocalCaptureConsent.load(

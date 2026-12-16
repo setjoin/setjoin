@@ -46,6 +46,7 @@ import {
 } from "./drive/service";
 import { createLocalOfficeLauncher } from "./office/local";
 import { DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE } from "./meet/rollout";
+import { makeElectronPreflightDeps } from "./meet/electronDeps";
 import { makeFetchMeetTransport, makeMeetLocalCaptureHandlers } from "./meet/localCapture";
 // ── Drive P2 tray (module-scope: shared across window-all-closed/before-quit,
 // and rebuilt in place rather than per-window since sync keeps running with
@@ -397,6 +398,7 @@ function createWindow(): void {
 		registerHandlers(
 			makeMeetLocalCaptureHandlers({
 				native,
+				preflightDeps: makeElectronPreflightDeps(),
 				mode: DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE,
 				transport: makeFetchMeetTransport({
 					getOrigin: () => driveServerOrigin,

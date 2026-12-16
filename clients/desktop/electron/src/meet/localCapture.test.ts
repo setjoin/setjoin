@@ -21,6 +21,12 @@ import {
 import type { PreflightDeps } from './preflight';
 import { DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE } from './rollout';
 
+// Importing Electron in Node can download the desktop binary before any test runs.
+// These handlers must be testable entirely through the injected preflight probes.
+vi.mock('electron', () => {
+	throw new Error('Meet handler tests must not load the Electron runtime');
+});
+
 function fakeNative(over: Partial<NativeBinding> = {}): NativeBinding {
 	const store = new Map<string, string>();
 	return {
