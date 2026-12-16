@@ -80,9 +80,9 @@ bash -n "$UPGRADE"
     fi
   done
   if check_key "$(printf '%064d' 0)" 'independent-jwt' ||
-     check_key "$key" "${key^^}" ||
-     check_key "$(printf '41%.0s' {1..32})" "$(printf 'A%.0s' {1..32})" ||
-     check_key "${key^^}" 'independent-jwt'; then
+    check_key "$key" "${key^^}" ||
+    check_key "$(printf '41%.0s' {1..32})" "$(printf 'A%.0s' {1..32})" ||
+    check_key "${key^^}" 'independent-jwt'; then
     echo 'install provision render: invalid approval key accepted' >&2
     exit 1
   fi
