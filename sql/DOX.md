@@ -2041,9 +2041,12 @@ audit and notification commit together. Moderation binds the held group to
 the resolved mailbox and requires a surviving member copy, including nested
 expansion. An empty or entirely failed fan-out rolls back the decision and
 restores the hold with retryable `BZ333`. External send release runs the
-original submission through `send`, including current DLP enforcement. A
-DLP rejection rolls back the decision. No override is available, which
-leaves the override acceptance criterion open for #779 and #801.
+original submission through `send`, including current DLP enforcement.
+A block at submission creates no approval request. A block during replay
+rolls back the decision and leaves the original request pending.
+[ARCH-042](../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)
+excludes overrides from First Core GA. [#852](https://github.com/setjoin/setjoin/issues/852)
+tracks evaluation after release.
 
 Run the policy, lifecycle, expiry, delegation, capability and retained consumer
 pgTAP suites. The nextest `suite_admin` [approval races](../server/bins/setjoind/tests/approvals/races.rs)

@@ -33,9 +33,13 @@ the reviewer narrows them. An approval needs a canonical nonnegative string
 `expectedEpoch`. Reject Drive-only fields for other consumers.
 
 Both held-mail wrappers require the worker pool for cross-mailbox delivery.
-External sends recheck DLP at release. A block leaves the request pending.
-A new DLP override workflow is outside this implementation and remains a
-release hold. Only a validated `applied` mail release writes a durable
+Check DLP before submitting external mail for approval. Reject blocked mail
+without creating a request. Check the current policy again at release.
+A new block leaves the request pending.
+Neither an approval nor a preview can override a block in First Core GA.
+[#852](https://github.com/setjoin/setjoin/issues/852) tracks evaluation after GA.
+
+Only a validated `applied` mail release writes a durable
 `mail/external_send` or `mail/group_moderation` receipt. Group release requires
 at least one successful member delivery. An empty or failed distribution
 returns HTTP 503 (`BZ333`) and keeps the link retryable. A missing receipt
