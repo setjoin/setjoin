@@ -1,8 +1,39 @@
+import { randomUUID } from 'node:crypto';
 import { test, expect, type APIRequestContext, type Page } from './fixtures/test';
 import { apiToken, loginAs, psql, reloadAfterServiceWorkerControl } from './helpers';
 
 const rules = '/api/settings/rules';
 const exception = { operator: 'NOT', conditions: [{ field: 'protected', op: 'is_true' }] };
+
+type SenderLists = { safe: string[]; blocked: string[]; generation: string };
+
+async function readSenders(request: APIRequestContext, token: string): Promise<SenderLists> {
+	const res = await request.get('/api/settings/senders', {
+		headers: { Authorization: `Bearer ${token}` }
+	});
+	expect(res.status()).toBe(200);
+	return await res.json() as SenderLists;
+}
+
+async function writeSenders(
+	request: APIRequestContext,
+	token: string,
+	safe: string[],
+	blocked: string[]
+): Promise<void> {
+	const current = await readSenders(request, token);
+	const operationId = randomUUID();
+	const expectedGeneration = String(current.generation);
+	const res = await request.put('/api/settings/senders', {
+		headers: {
+			Authorization: `Bearer ${token}`,
+			'Idempotency-Key': operationId,
+			'If-Match': `"${expectedGeneration}"`
+		},
+		data: { safe, blocked, expectedGeneration, operationId }
+	});
+	expect(res.status()).toBe(200);
+}
 
 function ack(page: Page, method: string, path: string) {
 	return page.waitForResponse(r => r.request().method() === method && new URL(r.url()).pathname === path);
@@ -57,17 +88,30 @@ test.describe('Personal rule preview @user-parallel', () => {
 		const overlapTrustedSender = `overlap-trusted-${suffix}@sender.test`;
 		const rescuedSender = `rescued-${suffix}@sender.test`;
 		const ids: string[] = [];
+		const deliverTracked = (subject: string, ref: string, sender = `${ref}@sender.test`) => {
+			const id = deliver(email, subject, ref, sender);
+			ids.push(id);
+			return id;
+		};
+		let baselineSenders: SenderLists | undefined;
 		let ruleId: number | undefined;
 		try {
-			const markedId = deliver(email, marked, `e2e-marked-${suffix}`);
-			const repliedId = deliver(email, replied, `e2e-replied-${suffix}`);
-			const trustedId = deliver(email, trusted, `e2e-trusted-${suffix}`, trustedSender);
-			const rescuedId = deliver(email, rescued, `e2e-rescued-${suffix}`, rescuedSender);
-			const rescuedFollowupId = deliver(email, rescuedFollowup, `e2e-rescued2-${suffix}`, rescuedSender);
-			const overlapId = deliver(email, overlap, `e2e-overlap-${suffix}`, overlapTrustedSender);
-			const ordinaryId = deliver(email, ordinary, `e2e-ordinary-${suffix}`);
-			const protectedIds = [markedId, repliedId, trustedId, rescuedId, rescuedFollowupId, overlapId];
-			ids.push(...protectedIds, ordinaryId);
+			const markedId = deliverTracked(marked, `e2e-marked-${suffix}`);
+			const repliedId = deliverTracked(replied, `e2e-replied-${suffix}`);
+			deliverTracked(trusted, `e2e-trusted-${suffix}`, trustedSender);
+			const rescuedId = deliverTracked(rescued, `e2e-rescued-${suffix}`, rescuedSender);
+			deliverTracked(rescuedFollowup, `e2e-rescued2-${suffix}`, rescuedSender);
+			const overlapId = deliverTracked(overlap, `e2e-overlap-${suffix}`, overlapTrustedSender);
+			const ordinaryId = deliverTracked(ordinary, `e2e-ordinary-${suffix}`);
+			const protectedIds = ids.filter(id => id !== ordinaryId);
+
+			baselineSenders = await readSenders(request, token);
+			await writeSenders(
+				request,
+				token,
+				[...new Set([...baselineSenders.safe, trustedSender, overlapTrustedSender])],
+				baselineSenders.blocked
+			);
 
 			const result = await setEmail(request, token, mailbox, {
 				update: {
@@ -77,7 +121,6 @@ test.describe('Personal rule preview @user-parallel', () => {
 			});
 			expect(Object.keys(result.updated ?? {})).toEqual([markedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
-			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe'), (${userId}, '${overlapTrustedSender}', 'safe') ON CONFLICT DO NOTHING`);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
 				SELECT ${mailbox}, id, received_at, 999999, now(), 'inbox', public.rule_sender_hash(${mailbox}, from_addr)
 				FROM public.messages WHERE mailbox_id = ${mailbox} AND id IN (${rescuedId}, ${overlapId})`);
@@ -183,8 +226,9 @@ test.describe('Personal rule preview @user-parallel', () => {
 			expect(psql(`SELECT message_id FROM rule_applications WHERE mailbox_id=${mailbox}
 				AND rule_id=${ruleId} AND sweep_id='${actionId}'`)).toBe(ordinaryId);
 		} finally {
-			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender IN ('${trustedSender}', '${overlapTrustedSender}')`);
-			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
+			if (baselineSenders) {
+				await writeSenders(request, token, baselineSenders.safe, baselineSenders.blocked);
+			}
 			if (ruleId) {
 				const deleted = await request.delete(`${rules}/${ruleId}`, {
 					headers: { Authorization: `Bearer ${token}` }

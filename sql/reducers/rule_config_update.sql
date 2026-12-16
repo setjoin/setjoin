@@ -27,29 +27,73 @@ DECLARE
     v_transport boolean;
     v_was_personal boolean;
     v_conditions jsonb;
+    v_cand_mailbox bigint;
+    v_cand_transport boolean;
+    v_cand_target bigint;
 BEGIN
     -- Zero is the protocol adapter's sentinel for an explicitly cleared
     -- mailbox. SQL NULL remains "omitted" for forwarding and other callers.
-    WITH locked AS MATERIALIZED (
-        SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
-        FROM public.rules
-        WHERE id = p_rule_id
-          AND (
-            mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor)
-            OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
-          )
-        FOR UPDATE
-    )
-    SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
-               'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
-           mailbox_id,
-           NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
-           COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
-           COALESCE(p_conditions, conditions)
-    INTO v_before, v_old_mailbox, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
-    IF NOT FOUND THEN
-        RETURN false;
-    END IF;
+    -- Lock affected mailboxes in deterministic order BEFORE locking public.rules
+    -- so personal mutations and admin transfers/sync never invert lock order.
+    LOOP
+        SELECT r.mailbox_id, r.is_transport_rule
+          INTO v_cand_mailbox, v_cand_transport
+          FROM public.rules r
+          LEFT JOIN public.mailboxes m
+            ON m.id = r.mailbox_id AND m.user_id = p_actor
+         WHERE r.id = p_rule_id
+           AND (
+             m.id IS NOT NULL
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           );
+        IF NOT FOUND THEN
+            RETURN false;
+        END IF;
+
+        v_cand_target := NULLIF(COALESCE(p_mailbox_id, v_cand_mailbox), 0);
+        PERFORM m.id
+          FROM public.mailboxes m
+         WHERE m.id = ANY(ARRAY[v_cand_mailbox, v_cand_target])
+           AND m.user_id = p_actor
+         ORDER BY m.id
+         FOR UPDATE;
+
+        WITH locked AS MATERIALIZED (
+            SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
+            FROM public.rules
+            WHERE id = p_rule_id
+              AND mailbox_id IS NOT DISTINCT FROM v_cand_mailbox
+              AND is_transport_rule IS NOT DISTINCT FROM v_cand_transport
+              AND (
+                mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor)
+                OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+              )
+            FOR UPDATE
+        )
+        SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+                   'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
+               mailbox_id,
+               NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
+               COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
+               COALESCE(p_conditions, conditions)
+        INTO v_before, v_old_mailbox, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
+        IF FOUND THEN
+            EXIT;
+        END IF;
+
+        PERFORM 1
+          FROM public.rules r
+          LEFT JOIN public.mailboxes m
+            ON m.id = r.mailbox_id AND m.user_id = p_actor
+         WHERE r.id = p_rule_id
+           AND (
+             m.id IS NOT NULL
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           );
+        IF NOT FOUND THEN
+            RETURN false;
+        END IF;
+    END LOOP;
 
     IF v_transport IS DISTINCT FROM (v_mailbox IS NULL) THEN
         RAISE invalid_text_representation USING MESSAGE = 'mailbox scope does not match rule type';
@@ -57,8 +101,7 @@ BEGIN
     IF v_transport THEN
         PERFORM public.rule_template_require_pipeline(p_actor);
     ELSIF NOT v_was_personal OR v_mailbox IS DISTINCT FROM v_old_mailbox THEN
-        PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox FOR UPDATE;
-        IF FOUND AND (SELECT count(*) FROM public.rules WHERE mailbox_id = v_mailbox AND NOT is_transport_rule)
+        IF (SELECT count(*) FROM public.rules WHERE mailbox_id = v_mailbox AND NOT is_transport_rule)
            >= 100 THEN
             RAISE check_violation USING MESSAGE = 'rule limit reached for this mailbox', HINT = 'personal_rule_cap';
         END IF;

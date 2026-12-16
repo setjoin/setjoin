@@ -130,6 +130,9 @@
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
 		}
+		.tab:disabled {
+			color: GrayText;
+		}
 		.tab--active {
 			color: Highlight;
 		}

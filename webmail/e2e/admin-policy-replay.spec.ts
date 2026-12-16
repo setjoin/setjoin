@@ -27,6 +27,36 @@ async function setEmail(
 	return methodResponses[0][1] as { updated?: Record<string, unknown>; destroyed?: string[] };
 }
 
+type SenderLists = { safe: string[]; blocked: string[]; generation: string };
+
+async function readSenders(request: APIRequestContext, token: string): Promise<SenderLists> {
+	const res = await request.get('/api/settings/senders', {
+		headers: { Authorization: `Bearer ${token}` }
+	});
+	expect(res.status()).toBe(200);
+	return await res.json() as SenderLists;
+}
+
+async function writeSenders(
+	request: APIRequestContext,
+	token: string,
+	safe: string[],
+	blocked: string[]
+): Promise<void> {
+	const current = await readSenders(request, token);
+	const operationId = randomUUID();
+	const expectedGeneration = String(current.generation);
+	const res = await request.put('/api/settings/senders', {
+		headers: {
+			Authorization: `Bearer ${token}`,
+			'Idempotency-Key': operationId,
+			'If-Match': `"${expectedGeneration}"`
+		},
+		data: { safe, blocked, expectedGeneration, operationId }
+	});
+	expect(res.status()).toBe(200);
+}
+
 test.describe('Unsaved mail policy previews @admin', () => {
 	test('transport preview, explicit save and unsaved edit', async ({ page, workerUser, request }) => {
 		const token = `AdminHurt802-${randomUUID()}`;
@@ -41,6 +71,7 @@ test.describe('Unsaved mail policy previews @admin', () => {
 		const overlapSender = `overlap-${token}@sender.test`;
 		const rescuedSender = `rescued-${token}@sender.test`;
 		let ruleId: number | undefined;
+		let baselineSenders: SenderLists | undefined;
 		const ids: string[] = [];
 		const deliverMsg = (suffix: string, sender: string) => {
 			const id = psql(`SELECT deliver('${token}-${suffix}', '<${token}-${suffix}@test.local>', '${sender}',
@@ -67,7 +98,13 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			});
 			expect(Object.keys(flagged.updated ?? {})).toEqual([markedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
-			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe'), (${userId}, '${overlapSender}', 'safe') ON CONFLICT DO NOTHING`);
+			baselineSenders = await readSenders(request, workerToken);
+			await writeSenders(
+				request,
+				workerToken,
+				[...new Set([...baselineSenders.safe, trustedSender, overlapSender])],
+				baselineSenders.blocked
+			);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
 				SELECT mailbox_id, id, received_at, 999997, now(), 'inbox', public.rule_sender_hash(mailbox_id, from_addr)
 				FROM public.messages WHERE mailbox_id = ${mailbox} AND id IN (${rescuedId}, ${overlapId})`);
@@ -120,8 +157,9 @@ test.describe('Unsaved mail policy previews @admin', () => {
 				const removed = await page.request.delete(`/api/admin/rules/${ruleId}`);
 				expect(removed.status()).toBe(204);
 			}
-			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender IN ('${trustedSender}', '${overlapSender}')`);
-			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
+			if (baselineSenders) {
+				await writeSenders(request, workerToken, baselineSenders.safe, baselineSenders.blocked);
+			}
 			if (ids.length) {
 				for (const phase of ['trash', 'destroy']) {
 					const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
@@ -141,6 +179,7 @@ test.describe('Unsaved mail policy previews @admin', () => {
 		const trustedSender = `trusted-${token}@sender.test`;
 		const overlapSender = `overlap-${token}@sender.test`;
 		const rescuedSender = `rescued-${token}@sender.test`;
+		let baselineSenders: SenderLists | undefined;
 		const ids: string[] = [];
 		const deliverMsg = (suffix: string, sender: string) => {
 			const id = psql(`SELECT deliver('${token}-${suffix}', '<${token}-${suffix}@test.local>', '${sender}',
@@ -167,7 +206,13 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			});
 			expect(Object.keys(flagged.updated ?? {})).toEqual([markedId, overlapId]);
 			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id IN (${repliedId}, ${overlapId})`);
-			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe'), (${userId}, '${overlapSender}', 'safe') ON CONFLICT DO NOTHING`);
+			baselineSenders = await readSenders(request, workerToken);
+			await writeSenders(
+				request,
+				workerToken,
+				[...new Set([...baselineSenders.safe, trustedSender, overlapSender])],
+				baselineSenders.blocked
+			);
 			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
 				SELECT mailbox_id, id, received_at, 999996, now(), 'inbox', public.rule_sender_hash(mailbox_id, from_addr)
 				FROM public.messages WHERE mailbox_id = ${mailbox} AND id IN (${rescuedId}, ${overlapId})`);
@@ -223,8 +268,9 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			});
 			expect(rule.status()).toBe(403);
 		} finally {
-			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender IN ('${trustedSender}', '${overlapSender}')`);
-			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
+			if (baselineSenders) {
+				await writeSenders(request, workerToken, baselineSenders.safe, baselineSenders.blocked);
+			}
 			if (ids.length) {
 				for (const phase of ['trash', 'destroy']) {
 					const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });

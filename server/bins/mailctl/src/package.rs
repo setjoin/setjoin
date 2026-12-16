@@ -318,7 +318,7 @@ impl Package {
             false,
         )
     }
-    fn read(root: PathBuf, candidate: bool) -> Result<Self> {
+    pub(super) fn read(root: PathBuf, candidate: bool) -> Result<Self> {
         let trust = host_trust()?;
         let bytes = read_signed(&root, "release.json", &trust)?;
         let release: Release = strict(&bytes)?;

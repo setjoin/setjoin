@@ -433,7 +433,7 @@ fn activation_locked(state_dir: &Path, require_root: bool) -> Result<bool> {
     }
 }
 
-fn advance_in(
+pub(super) fn advance_in(
     p: &mut Package,
     state_dir: &Path,
     receipt_path: &Path,

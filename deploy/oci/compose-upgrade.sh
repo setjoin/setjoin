@@ -121,6 +121,11 @@ REMEDY = (
     "backup create --pre-upgrade --json --reason 'create pre-upgrade recovery point' "
     "&& deploy/oci/compose-upgrade.sh"
 )
+LEGACY_REMEDY = (
+    "docker compose -f deploy/oci/compose.yml --profile legacy-backup run --rm legacy-backup "
+    "backup create --pre-upgrade --json --reason 'create pre-upgrade recovery point' "
+    "&& deploy/oci/compose-upgrade.sh"
+)
 LIMIT = 16 * 1024
 VERSION = r"[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)"
 HASH = r"[0-9a-f]{64}"
@@ -661,28 +666,28 @@ def restore_listeners(names):
     unlink(FENCE)
 
 
-def check_proof(prepared):
+def check_proof(prepared, remedy=REMEDY):
     try:
         valid = valid_uuid(prepared["recoverySetId"])
         left = instant(prepared["expiresAt"]) - time.time()
-        require(valid and 0 < left <= 86400, REMEDY)
+        require(valid and 0 < left <= 86400, remedy)
     except (ValueError, TypeError, KeyError) as exc:
-        raise ValueError(REMEDY) from exc
+        raise ValueError(remedy) from exc
 
 
-def drain(names, prepared, pending):
-    check_proof(prepared)
+def drain(names, prepared, pending, remedy=REMEDY):
+    check_proof(prepared, remedy=remedy)
     pending.update(phase="draining", recoverySetId=prepared["recoverySetId"])
     atomic(PENDING, pending)
     atomic(FENCE, {"manifestSha256": pending["manifestSha256"], "listeners": names})
     maintenance(names, True)
     for name in [*names[1:], names[0], SERVICE]:
-        check_proof(prepared)
+        check_proof(prepared, remedy=remedy)
         ctl("stop", name, timeout=50)
     for unit in [SERVICE, *names]:
         require(prop(unit, "ActiveState") == "inactive", "incomplete maintenance stop")
     require(prop(SERVICE, "Result") == "success", "service did not drain cleanly")
-    check_proof(prepared)
+    check_proof(prepared, remedy=remedy)
 
 
 def verify_legacy_backup_env():
@@ -716,9 +721,9 @@ def activation_lib():
     return mod
 
 
-def receive(child, event, sha, timeout):
+def receive(child, event, sha, timeout, remedy=REMEDY):
     return activation_lib().receive(
-        child, event, sha, timeout, require=require, parse=parse, remedy=REMEDY, eof_label="migrate"
+        child, event, sha, timeout, require=require, parse=parse, remedy=remedy, eof_label="migrate"
     )
 
 
@@ -769,13 +774,16 @@ def activation_lock():
 
 
 def activate(data, pending, active, dest, legacy):
-    if legacy and pending["fromSchema"] < 336 and pending["phase"] in ("staged", "draining"):
+    if legacy and pending["fromSchema"] < 336 and (
+        pending["phase"] in ("staged", "draining") or present(LEGACY_BACKUP_ENV)
+    ):
         verify_legacy_backup_env()
     with activation_lock():
         _activate_locked(data, pending, active, dest, legacy)
 
 
 def _activate_locked(data, pending, active, dest, legacy):
+    remedy = LEGACY_REMEDY if (legacy and pending["fromSchema"] < 336) else REMEDY
     activation_lib().activate_locked(
         data,
         pending,
@@ -791,8 +799,8 @@ def _activate_locked(data, pending, active, dest, legacy):
             "unlink": unlink,
             "point": point,
             "instant": instant,
-            "check_proof": check_proof,
-            "drain": drain,
+            "check_proof": lambda prepared: check_proof(prepared, remedy=remedy),
+            "drain": lambda names, prepared, cur_pending: drain(names, prepared, cur_pending, remedy=remedy),
             "restore_listeners": restore_listeners,
             "ctl": ctl,
             "confirm": confirm,
@@ -807,8 +815,8 @@ def _activate_locked(data, pending, active, dest, legacy):
             "blocked_path": BLOCKED,
             "fence_path": FENCE,
             "service_name": SERVICE,
-            "remedy": REMEDY,
-            "receive": receive,
+            "remedy": remedy,
+            "receive": lambda child, event, sha, timeout: receive(child, event, sha, timeout, remedy=remedy),
             "send": send,
             "owner_ctx": owner,
         },

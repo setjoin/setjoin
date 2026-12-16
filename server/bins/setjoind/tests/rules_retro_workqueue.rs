@@ -260,7 +260,7 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "cap-conc").await?;
     let b = fixture::account(&owner, "cap-notify-fail").await?;
-    let mut created_admin_rules = Vec::<i64>::new();
+    let c_fw = fixture::account(&owner, "cap-fw-race").await?;
     let trigger_name = format!("trg_fail_rule_bell_{}", b.mailbox);
     let fn_name = format!("public.fail_rule_bell_{}", b.mailbox);
 
@@ -344,9 +344,6 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
             match res {
                 Ok(id) => {
                     let parsed: i64 = id.parse()?;
-                    if idx != 1 {
-                        created_admin_rules.push(parsed);
-                    }
                     successes.push((idx, parsed));
                 }
                 Err(err) => {
@@ -398,7 +395,6 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
         assert_eq!(bells_after, bells_before + 1);
 
         // P1-01: forwarding-vs-forwarding race at 99 rules must serialize without deadlock (40P01).
-        let c_fw = fixture::account(&owner, "cap-fw-race").await?;
         owner
             .execute(
                 "INSERT INTO public.rules (mailbox_id, name)
@@ -434,8 +430,7 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
         let mut fw_caps = 0usize;
         for res in [fr1, fr2] {
             match res {
-                Ok(id) => {
-                    created_admin_rules.push(id.parse()?);
+                Ok(_id) => {
                     fw_wins += 1;
                 }
                 Err(err) => {
@@ -463,7 +458,6 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
                 .get::<_, i64>(0),
             100
         );
-        let _ = fixture::remove(&owner, &c_fw).await;
 
         // Notification write failure rolls back all three entrypoints atomically.
         let b_rules_before: i64 = owner
@@ -579,33 +573,186 @@ async fn cross_entrypoint_99_rule_cap_concurrency_and_notify_failure_rollback(
     .catch_unwind()
     .await;
 
-    let _ = owner
+    let drop_res = owner
         .batch_execute(&format!(
             "DROP TRIGGER IF EXISTS {trigger_name} ON public.notify_intents;
              DROP FUNCTION IF EXISTS {fn_name}();"
         ))
         .await;
-    let _ = owner
+    let notify_res = owner
+        .execute(
+            "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2, $3)",
+            &[
+                &format!("mailbox:{}:0:Rule", a.mailbox),
+                &format!("mailbox:{}:0:Rule", b.mailbox),
+                &format!("mailbox:{}:0:Rule", c_fw.mailbox),
+            ],
+        )
+        .await;
+    let rm_a = fixture::remove(&owner, &a).await;
+    let rm_b = fixture::remove(&owner, &b).await;
+    let rm_c = fixture::remove(&owner, &c_fw).await;
+    match result {
+        Ok(res) => {
+            res?;
+            drop_res?;
+            notify_res?;
+            rm_a?;
+            rm_b?;
+            rm_c?;
+            Ok(())
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
+async fn admin_rule_delete_and_update_serialize_with_personal_edit_without_deadlock(
+) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("rules-lock-order") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "lock-order-a").await?;
+    let b_mb: i64 = owner
+        .query_one(
+            "INSERT INTO public.mailboxes (user_id, domain_id, email, display_name, is_primary)
+             SELECT $1, domain_id, $2, 'Lock Order Sec', false FROM public.mailboxes WHERE id = $3 RETURNING id",
+            &[
+                &a.user,
+                &format!("lock-order-sec-{}@test.local", a.user),
+                &a.mailbox,
+            ],
+        )
+        .await?
+        .get(0);
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let c1 = db.connect().await?;
+        let c2 = db.connect().await?;
+        for round in 0..8 {
+            let rid: i64 = owner
+                .query_one(
+                    "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
+                     VALUES ($1, $2, true, 1, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)
+                     RETURNING id",
+                    &[&a.mailbox, &format!("lock-race-{round}")],
+                )
+                .await?
+                .get(0);
+
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let b_upd = barrier.clone();
+            let b_del = barrier;
+            let (mb_u, uid_u) = (a.mailbox, a.user);
+            let f_upd = async {
+                b_upd.wait().await;
+                c1.query_one(
+                    "SELECT public.rule_personal_update($1, $2, $3, 'edited', true, 2, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)",
+                    &[&mb_u, &uid_u, &rid],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+            };
+            let f_del = async {
+                b_del.wait().await;
+                c2.query_one(
+                    "SELECT public.rule_config_delete($1, $2)",
+                    &[&uid_u, &rid],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+            };
+            let (r_upd, r_del) = tokio::join!(f_upd, f_del);
+            let updated = r_upd.map_err(|e| format!("personal_update failed (round {round}): {e}"))?;
+            let deleted = r_del.map_err(|e| format!("config_delete failed (round {round}): {e}"))?;
+            assert!(deleted, "admin delete must eventually remove rule in round {round}");
+            let remaining: i64 = owner
+                .query_one("SELECT count(*) FROM public.rules WHERE id = $1", &[&rid])
+                .await?
+                .get(0);
+            assert_eq!(remaining, 0, "rule {rid} must be deleted (updated={updated})");
+        }
+
+        // Opposing mailbox-transfer lock order on rule_config_update must also never deadlock (40P01).
+        for round in 0..6 {
+            let r_ab: i64 = owner
+                .query_one(
+                    "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
+                     VALUES ($1, $2, true, 1, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)
+                     RETURNING id",
+                    &[&a.mailbox, &format!("xfer-ab-{round}")],
+                )
+                .await?
+                .get(0);
+            let r_ba: i64 = owner
+                .query_one(
+                    "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
+                     VALUES ($1, $2, true, 1, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)
+                     RETURNING id",
+                    &[&b_mb, &format!("xfer-ba-{round}")],
+                )
+                .await?
+                .get(0);
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier;
+            let uid = a.user;
+            let f1 = async {
+                b1.wait().await;
+                c1.query_one(
+                    "SELECT public.rule_config_update($1, $2, $3, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)",
+                    &[&uid, &r_ab, &b_mb],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+            };
+            let f2 = async {
+                b2.wait().await;
+                c2.query_one(
+                    "SELECT public.rule_config_update($1, $2, $3, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)",
+                    &[&uid, &r_ba, &a.mailbox],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+            };
+            let (u1, u2) = tokio::join!(f1, f2);
+            assert!(u1.map_err(|e| format!("xfer A->B round {round}: {e}"))?);
+            assert!(u2.map_err(|e| format!("xfer B->A round {round}: {e}"))?);
+        }
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    let notify_res = owner
         .execute(
             "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2)",
             &[
                 &format!("mailbox:{}:0:Rule", a.mailbox),
-                &format!("mailbox:{}:0:Rule", b.mailbox),
+                &format!("mailbox:{}:0:Rule", b_mb),
             ],
         )
         .await;
-    if !created_admin_rules.is_empty() {
-        let _ = owner
-            .execute(
-                "DELETE FROM public.admin_audit_log WHERE target_type = 'rule' AND target_id = ANY($1)",
-                &[&created_admin_rules],
-            )
-            .await;
-    }
-    let _ = fixture::remove(&owner, &a).await;
-    let _ = fixture::remove(&owner, &b).await;
+    let audit_res = owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM public.mailbox_audit_log WHERE mailbox_id = {b_mb}; COMMIT;"
+        ))
+        .await;
+    let mb_res = owner
+        .execute("DELETE FROM public.mailboxes WHERE id = $1", &[&b_mb])
+        .await;
+    let rm_a = fixture::remove(&owner, &a).await;
     match result {
-        Ok(res) => res,
+        Ok(res) => {
+            res?;
+            notify_res?;
+            audit_res?;
+            mb_res?;
+            rm_a?;
+            Ok(())
+        }
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }

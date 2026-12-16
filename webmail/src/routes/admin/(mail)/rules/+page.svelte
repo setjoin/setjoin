@@ -285,6 +285,7 @@
 		deletingRule = true;
 		try {
 			await adminRuleDelete(id);
+			if (transport && transport.id === id) transport = undefined;
 			await refreshRules();
 			showToast('Rule deleted');
 		} catch (e) {
@@ -388,7 +389,7 @@
 							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
 								<Button size="sm" variant="ghost" disabled={ruleMutating} onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
 							{/if}
-							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline')} onclick={() => removeRule(r.id)}>
+							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline') || transport?.id === r.id} onclick={() => removeRule(r.id)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}

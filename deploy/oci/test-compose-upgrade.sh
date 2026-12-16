@@ -5,6 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 UPGRADE_SH="$SCRIPT_DIR/compose-upgrade.sh"
+MAILCTL_BIN="${1:-${MAILCTL_BIN:-}}"
 
 [ -x "$UPGRADE_SH" ] || {
   echo "test-compose-upgrade: $UPGRADE_SH must be executable" >&2
@@ -297,7 +298,7 @@ sys.exit(0)
 PY
 chmod 0755 "$TMP/bin/docker"
 
-python3 - "$TMP" "$REPO_ROOT" "$UPGRADE_SH" <<'PY'
+MAILCTL_BIN="$MAILCTL_BIN" python3 - "$TMP" "$REPO_ROOT" "$UPGRADE_SH" <<'PY'
 import hashlib
 import json
 import os
@@ -776,7 +777,10 @@ store_env.write_text(
     "RECOVERY_PROTECTED_KEY_ID=db-encryption-key\n"
 )
 backup_env = compose_dir / "backup.env"
-backup_env.write_text("MAILCTL_SERVER=http://127.0.0.1:18090\n")
+backup_env.write_text(
+    "MAILCTL_SERVER=http://127.0.0.1:18090\n"
+    "DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/backup_worker\n"
+)
 legacy_backup_env = compose_dir / "legacy-backup.env"
 legacy_backup_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
 legacy_backup_env.chmod(0o600)
@@ -803,15 +807,63 @@ for svc in ("migrate", "backup", "legacy-backup"):
     assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
     assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
     assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
-assert cfg["services"]["legacy-backup"]["entrypoint"] == ["/candidate/mailctl"]
-assert cfg["services"]["legacy-backup"]["image"] == f"ghcr.io/setjoin/candidate@sha256:{'d' * 64}"
-assert cfg["services"]["legacy-backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090"
-assert "DB_OWNER_DSN" not in cfg["services"]["legacy-backup"].get("environment", {})
-assert "DB_BACKUP_DSN" not in cfg["services"]["legacy-backup"].get("environment", {})
+leg_cfg = cfg["services"]["legacy-backup"]
+assert leg_cfg["entrypoint"] == ["/candidate/mailctl"]
+assert leg_cfg["image"] == f"ghcr.io/setjoin/candidate@sha256:{'d' * 64}"
+assert leg_cfg["user"] == "setjoin:setjoin"
+assert leg_cfg["read_only"] is True
+assert leg_cfg["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090"
+assert leg_cfg["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/backup_worker"
+assert "DB_OWNER_DSN" not in leg_cfg.get("environment", {})
+leg_mounts = {(v.get("source"), v.get("target"), bool(v.get("read_only"))) for v in leg_cfg.get("volumes", [])}
+assert ("/etc/setjoin/release-roots.json", "/etc/setjoin/release-roots.json", True) in leg_mounts, leg_mounts
+assert ("/opt/setjoin", "/opt/setjoin", True) in leg_mounts, leg_mounts
+assert not any(v.get("target") == "/var/lib/setjoin" and not v.get("read_only") for v in leg_cfg.get("volumes", [])), leg_mounts
+assert not any(v.get("target") == "/etc/setjoin/db-credentials.d" for v in leg_cfg.get("volumes", [])), leg_mounts
 assert cfg["services"]["migrate"]["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/mailserver"
 assert "DB_BACKUP_DSN" not in cfg["services"]["runtime"].get("environment", {})
-assert "DB_BACKUP_DSN" not in cfg["services"]["backup"].get("environment", {})
+assert cfg["services"]["backup"]["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/backup_worker"
 assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
+
+mailctl_bin = os.environ.get("MAILCTL_BIN", "").strip()
+if mailctl_bin:
+    cli_home = compose_dir / "cli-home"
+    (cli_home / ".mailctl").mkdir(parents=True)
+    (cli_home / ".mailctl/config.yaml").write_text("accounts:\n  op:\n    server: http://127.0.0.1:18090\nactive: op\n")
+    (cli_home / ".mailctl/config.yaml").chmod(0o600)
+    cli_rec = compose_dir / "cli-rec"
+    cli_rec.mkdir()
+    for fname in ("access", "secret", "hmac", "encryption"):
+        f = cli_rec / fname
+        f.write_text("0" * 64 + "\n")
+        f.chmod(0o600)
+    base_cli_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(cli_home),
+        "BACKUP_BUCKET": "setjoin-rec",
+        "BACKUP_ENDPOINT": "https://s3.internal.test:9000",
+        "BACKUP_REGION": "eu-central-1",
+        "BACKUP_ACCESS_KEY_FILE": str(cli_rec / "access"),
+        "BACKUP_SECRET_KEY_FILE": str(cli_rec / "secret"),
+        "RECOVERY_SET_HMAC_KEY_FILE": str(cli_rec / "hmac"),
+        "DB_ENCRYPTION_KEY_FILE": str(cli_rec / "encryption"),
+        "SETJOIN_CONTROL_SOCKET": str(compose_dir / "missing-control.sock"),
+    }
+    no_dsn = sp.run(
+        [mailctl_bin, "backup", "create", "--pre-upgrade", "--json", "--reason", "create pre-upgrade recovery point"],
+        env=base_cli_env,
+        capture_output=True,
+        text=True,
+    )
+    assert no_dsn.returncode != 0 and "direct DB_BACKUP_DSN is required" in no_dsn.stderr, (no_dsn.returncode, no_dsn.stderr)
+    with_dsn = sp.run(
+        [mailctl_bin, "backup", "create", "--pre-upgrade", "--json", "--reason", "create pre-upgrade recovery point"],
+        env={**base_cli_env, "DB_BACKUP_DSN": leg_cfg["environment"]["DB_BACKUP_DSN"]},
+        capture_output=True,
+        text=True,
+    )
+    assert with_dsn.returncode != 0
+    assert "direct DB_BACKUP_DSN is required" not in with_dsn.stderr, with_dsn.stderr
 
 # Pre-V336 legacy adoption in Compose requires candidate CLI recovery creation,
 # fails closed without a private 0600 legacy-backup.env before SQL commit,
@@ -861,8 +913,11 @@ res_mode = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(
 assert "unqualified pre-package source" not in res_mode.stderr, res_mode.stderr
 assert "expected mode 0600" in res_mode.stderr, res_mode.stderr
 missing_leg_env.chmod(0o600)
-# Even with 0600 legacy-backup.env present, upgrade fails closed until candidate legacy-backup creates proof.
-run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+# Even with 0600 legacy-backup.env present, upgrade fails closed until candidate legacy-backup creates proof,
+# and the missing-proof guidance specifically directs operators to --profile legacy-backup.
+res_proof = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+assert "--profile legacy-backup run --rm legacy-backup backup create --pre-upgrade" in res_proof.stderr, res_proof.stderr
+assert "--profile backup run --rm backup" not in res_proof.stderr, res_proof.stderr
 sp.run(
     [
         str(tmp / "bin/docker"),
@@ -932,6 +987,10 @@ s.update(
     recovery_expires=None,
 )
 state_file.write_text(json.dumps(s))
+# R2-P2-01: While legacy-backup.env still exists (including applying phase retries), ownership/mode is still checked.
+missing_leg_env.chmod(0o644)
+res_applying_bad_mode = run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+assert "expected mode 0600" in res_applying_bad_mode.stderr, res_applying_bad_mode.stderr
 missing_leg_env.unlink()
 run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
 assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.5-{sha_17}"

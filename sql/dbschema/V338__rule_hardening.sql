@@ -1328,12 +1328,23 @@ SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
     v_summary jsonb;
-    v_hiding boolean;
+    v_always_hiding boolean;
+    v_move_targets text[];
 BEGIN
     PERFORM public.rule_validate_conditions(p_conditions, false);
     PERFORM public.rule_validate_actions(p_actions, false);
 
-    v_hiding := public.rule_hides_message(p_actions);
+    v_always_hiding := EXISTS (
+        SELECT 1 FROM jsonb_array_elements(p_actions) a
+         WHERE a->>'type' IN ('archive','delete','discard','mute_thread')
+    );
+    SELECT COALESCE(array_agg(DISTINCT COALESCE(NULLIF(a->'params'->>'folder', ''), NULLIF(a->'params'->>'role', ''))), '{}')
+      INTO v_move_targets
+      FROM jsonb_array_elements(p_actions) a
+     WHERE a->>'type' = 'move_to'
+       AND COALESCE(NULLIF(a->'params'->>'folder', ''), NULLIF(a->'params'->>'role', ''))
+           IS DISTINCT FROM 'Inbox';
+
     WITH recent AS MATERIALIZED (
         SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,
                m.is_flagged, m.pinned_at, m.subject, m.body_text, m.list_id, m.to_addrs,
@@ -1345,12 +1356,16 @@ BEGIN
          ORDER BY m.received_at DESC, m.id DESC LIMIT 1000
     ), matched AS MATERIALIZED (
         SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,
-               m.is_flagged, m.pinned_at, m.subject
+               m.is_flagged, m.pinned_at, m.subject,
+               (v_always_hiding OR EXISTS (
+                   SELECT 1 FROM public.tags t
+                    WHERE t.mailbox_id = m.mailbox_id AND t.name = ANY(v_move_targets)
+               )) AS is_hiding
           FROM recent m WHERE public.rule_replay_match(m, p_conditions, NULL)
     ), trusted AS MATERIALIZED (
         SELECT b.mailbox_id, t.sender
           FROM (SELECT mailbox_id, array_agg(DISTINCT from_addr) AS senders
-                  FROM matched WHERE v_hiding
+                  FROM matched WHERE is_hiding
                  GROUP BY mailbox_id) b
          CROSS JOIN LATERAL public.rule_trusted_senders(b.mailbox_id, b.senders) t
     ), hits AS MATERIALIZED (
@@ -1358,11 +1373,11 @@ BEGIN
                jsonb_build_object('messageId', m.id,
                    'receivedAt', to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
                    'fromAddr', left(m.from_addr, 320), 'subject', left(COALESCE(m.subject,''), 998)) AS header,
-               s.replied OR s.marked OR s.trusted OR s.rescued AS hurt
+               COALESCE(s.replied OR s.marked OR s.trusted OR s.rescued, false) AS hurt
           FROM matched m
           LEFT JOIN trusted t ON t.mailbox_id = m.mailbox_id AND t.sender = lower(btrim(m.from_addr))
           LEFT JOIN LATERAL public.rule_protection(m.mailbox_id, m.id, m.received_at,
-              m.thread_id, m.from_addr, m.is_flagged, m.pinned_at, t.sender IS NOT NULL) s ON v_hiding
+              m.thread_id, m.from_addr, m.is_flagged, m.pinned_at, t.sender IS NOT NULL) s ON m.is_hiding
     )
     SELECT jsonb_build_object(
         'totalScanned', (SELECT count(*) FROM recent),
@@ -1494,29 +1509,73 @@ DECLARE
     v_transport boolean;
     v_was_personal boolean;
     v_conditions jsonb;
+    v_cand_mailbox bigint;
+    v_cand_transport boolean;
+    v_cand_target bigint;
 BEGIN
     -- Zero is the protocol adapter's sentinel for an explicitly cleared
     -- mailbox. SQL NULL remains "omitted" for forwarding and other callers.
-    WITH locked AS MATERIALIZED (
-        SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
-        FROM public.rules
-        WHERE id = p_rule_id
-          AND (
-            mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor)
-            OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
-          )
-        FOR UPDATE
-    )
-    SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
-               'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
-           mailbox_id,
-           NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
-           COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
-           COALESCE(p_conditions, conditions)
-    INTO v_before, v_old_mailbox, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
-    IF NOT FOUND THEN
-        RETURN false;
-    END IF;
+    -- Lock affected mailboxes in deterministic order BEFORE locking public.rules
+    -- so personal mutations and admin transfers/sync never invert lock order.
+    LOOP
+        SELECT r.mailbox_id, r.is_transport_rule
+          INTO v_cand_mailbox, v_cand_transport
+          FROM public.rules r
+          LEFT JOIN public.mailboxes m
+            ON m.id = r.mailbox_id AND m.user_id = p_actor
+         WHERE r.id = p_rule_id
+           AND (
+             m.id IS NOT NULL
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           );
+        IF NOT FOUND THEN
+            RETURN false;
+        END IF;
+
+        v_cand_target := NULLIF(COALESCE(p_mailbox_id, v_cand_mailbox), 0);
+        PERFORM m.id
+          FROM public.mailboxes m
+         WHERE m.id = ANY(ARRAY[v_cand_mailbox, v_cand_target])
+           AND m.user_id = p_actor
+         ORDER BY m.id
+         FOR UPDATE;
+
+        WITH locked AS MATERIALIZED (
+            SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
+            FROM public.rules
+            WHERE id = p_rule_id
+              AND mailbox_id IS NOT DISTINCT FROM v_cand_mailbox
+              AND is_transport_rule IS NOT DISTINCT FROM v_cand_transport
+              AND (
+                mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor)
+                OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+              )
+            FOR UPDATE
+        )
+        SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+                   'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
+               mailbox_id,
+               NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
+               COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
+               COALESCE(p_conditions, conditions)
+        INTO v_before, v_old_mailbox, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
+        IF FOUND THEN
+            EXIT;
+        END IF;
+
+        PERFORM 1
+          FROM public.rules r
+          LEFT JOIN public.mailboxes m
+            ON m.id = r.mailbox_id AND m.user_id = p_actor
+         WHERE r.id = p_rule_id
+           AND (
+             m.id IS NOT NULL
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           );
+        IF NOT FOUND THEN
+            RETURN false;
+        END IF;
+    END LOOP;
 
     IF v_transport IS DISTINCT FROM (v_mailbox IS NULL) THEN
         RAISE invalid_text_representation USING MESSAGE = 'mailbox scope does not match rule type';
@@ -1524,8 +1583,7 @@ BEGIN
     IF v_transport THEN
         PERFORM public.rule_template_require_pipeline(p_actor);
     ELSIF NOT v_was_personal OR v_mailbox IS DISTINCT FROM v_old_mailbox THEN
-        PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox FOR UPDATE;
-        IF FOUND AND (SELECT count(*) FROM public.rules WHERE mailbox_id = v_mailbox AND NOT is_transport_rule)
+        IF (SELECT count(*) FROM public.rules WHERE mailbox_id = v_mailbox AND NOT is_transport_rule)
            >= 100 THEN
             RAISE check_violation USING MESSAGE = 'rule limit reached for this mailbox', HINT = 'personal_rule_cap';
         END IF;
@@ -1639,24 +1697,67 @@ DECLARE
     v_before jsonb;
     v_mailbox_id bigint;
     v_is_transport boolean;
+    v_lock_mailbox_id bigint;
+    v_lock_is_transport boolean;
 BEGIN
-    DELETE FROM public.rules
-     WHERE id = p_rule_id
-       AND (
-         (NOT is_transport_rule AND mailbox_id IN (
-              SELECT id FROM public.mailboxes WHERE user_id = p_actor
-          ))
-         OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
-       )
-    RETURNING mailbox_id,
-              is_transport_rule,
-              jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
-                                 'is_transport_rule', is_transport_rule)
-      INTO v_mailbox_id, v_is_transport, v_before;
+    -- Lock owning mailbox before locking/deleting the rule so concurrent
+    -- rule_personal_update / rule_personal_changed FK locks never invert order.
+    LOOP
+        SELECT r.mailbox_id, r.is_transport_rule
+          INTO v_lock_mailbox_id, v_lock_is_transport
+          FROM public.rules r
+          LEFT JOIN public.mailboxes m
+            ON m.id = r.mailbox_id AND m.user_id = p_actor
+         WHERE r.id = p_rule_id
+           AND (
+             (NOT r.is_transport_rule AND m.id IS NOT NULL)
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           );
+        IF NOT FOUND THEN
+            RETURN FALSE;
+        END IF;
 
-    IF NOT FOUND THEN
-        RETURN FALSE;
-    END IF;
+        IF NOT COALESCE(v_lock_is_transport, FALSE) AND v_lock_mailbox_id IS NOT NULL THEN
+            PERFORM 1
+              FROM public.mailboxes
+             WHERE id = v_lock_mailbox_id
+               AND user_id = p_actor
+               FOR UPDATE;
+        END IF;
+
+        DELETE FROM public.rules r
+         WHERE r.id = p_rule_id
+           AND r.mailbox_id IS NOT DISTINCT FROM v_lock_mailbox_id
+           AND r.is_transport_rule IS NOT DISTINCT FROM v_lock_is_transport
+           AND (
+             (NOT r.is_transport_rule AND r.mailbox_id IN (
+                  SELECT id FROM public.mailboxes WHERE user_id = p_actor
+              ))
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           )
+        RETURNING r.mailbox_id,
+                  r.is_transport_rule,
+                  jsonb_build_object('name', r.name, 'mailbox_id', r.mailbox_id,
+                                     'is_transport_rule', r.is_transport_rule)
+          INTO v_mailbox_id, v_is_transport, v_before;
+
+        IF FOUND THEN
+            EXIT;
+        END IF;
+
+        PERFORM 1
+          FROM public.rules r
+          LEFT JOIN public.mailboxes m
+            ON m.id = r.mailbox_id AND m.user_id = p_actor
+         WHERE r.id = p_rule_id
+           AND (
+             (NOT r.is_transport_rule AND m.id IS NOT NULL)
+             OR (r.is_transport_rule AND r.mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+           );
+        IF NOT FOUND THEN
+            RETURN FALSE;
+        END IF;
+    END LOOP;
 
     -- WP3 audit coverage: configuration deletion (core).
     PERFORM audit_write(

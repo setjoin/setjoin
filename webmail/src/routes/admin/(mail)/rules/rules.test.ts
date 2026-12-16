@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
@@ -566,18 +567,27 @@ describe('admin mail rules and DLP workflows', () => {
 			id: 9, name: 'Initial rule', isTransportRule: true, runOn: 'server', priority: 17, enabled: true,
 			conditions: [{ field: 'subject', op: 'contains', value: 'SecretNotice' }], actions: [{ type: 'flag' }]
 		};
+		const otherRuleRow = {
+			id: 10, name: 'Other rule', isTransportRule: true, runOn: 'server', priority: 18, enabled: false,
+			conditions: [{ field: 'subject', op: 'contains', value: 'OtherNotice' }], actions: [{ type: 'flag' }]
+		};
 		api.list
-			.mockResolvedValueOnce(listResponse([ruleRow]))
+			.mockResolvedValueOnce(listResponse([ruleRow, otherRuleRow]))
 			.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh1 = resolve; }))
 			.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh2 = resolve; }));
 		api.update.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishToggle = () => resolve({}); }));
 
 		await renderPage();
-		await fireEvent.click(await screen.findByRole('button', { name: 'Edit transport rule' }));
+		const editButtons = await screen.findAllByRole('button', { name: 'Edit transport rule' });
+		await fireEvent.click(editButtons[0]);
 		await fireEvent.input(screen.getByLabelText('Rule name'), { target: { value: 'Edited transport' } });
 
-		const rowSwitch = screen.getByRole('switch');
-		await fireEvent.click(rowSwitch);
+		const deleteButtons = screen.getAllByRole('button', { name: 'Delete rule' });
+		expect(deleteButtons[0]).toBeDisabled();
+		expect(deleteButtons[1]).toBeEnabled();
+
+		const switches = screen.getAllByRole('switch');
+		await fireEvent.click(switches[0]);
 		await waitFor(() => expect(api.update).toHaveBeenCalledWith(9, { enabled: false }));
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeDisabled();
 		await fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
@@ -585,17 +595,17 @@ describe('admin mail rules and DLP workflows', () => {
 
 		finishToggle();
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
-		resolveRefresh1(listResponse([{ ...ruleRow, enabled: false }]));
+		resolveRefresh1(listResponse([{ ...ruleRow, enabled: false }, otherRuleRow]));
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled());
 
 		let finishDelete!: () => void;
 		api.remove.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishDelete = () => resolve({}); }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
-		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(9));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete rule' })[1]);
+		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(10));
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeDisabled();
 		finishDelete();
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
-		resolveRefresh2(listResponse([]));
+		resolveRefresh2(listResponse([{ ...ruleRow, enabled: false }]));
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled());
 	});
 
@@ -619,7 +629,8 @@ describe('admin mail rules and DLP workflows', () => {
 
 		expect(await screen.findByText('Fresh transport rule')).toBeInTheDocument();
 		resolveInitial(listResponse([]));
-		await Promise.resolve();
+		await tick();
+		await tick();
 		expect(screen.getByText('Fresh transport rule')).toBeInTheDocument();
 	});
 });

@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(39);
+SELECT plan(42);
 
 SELECT mk_account('v337-a') AS mb, mk_account('v337-b') AS mb_b \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
@@ -203,6 +203,31 @@ SELECT lives_ok(
     format($$SELECT public.apply_rules(%s, %L::timestamptz, %s, 'server', false, %s, NULL::uuid, NULL::boolean)$$,
         :b_num_msg, :'b_num_rec', :mb_b, :b_num_rule),
     'delivery mode retains isolation when a single rule errors unexpectedly');
+RESET ROLE;
+
+-- R2-P2-02: admin_transport_replay resolves move_to target folder per matched mailbox and matches apply_rules execution.
+INSERT INTO public.tags (mailbox_id, name, tag_type, exclusive_group)
+VALUES (:mb, 'MixedFolder338', 'user', 'location')
+ON CONFLICT DO NOTHING;
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, subject, raw_ref, received_at, is_flagged)
+VALUES (:mb, :inbox, '<mix-has@test>', 'mixhas@test', 'mix-t1', 'Mixed338 target', 'raw/mix1', now() - interval '2 minutes', true),
+       (:mb_b, :b_inbox, '<mix-miss@test>', 'mixmiss@test', 'mix-t2', 'Mixed338 target', 'raw/mix2', now() - interval '1 minute', true);
+INSERT INTO public.rules (mailbox_id, is_transport_rule, name, enabled, conditions, actions)
+VALUES (NULL, true, 'v338-mixed-moveto', true, '[{"field":"subject","op":"contains","value":"Mixed338"}]', '[{"type":"move_to","params":{"folder":"MixedFolder338"}}]')
+RETURNING id AS mix_rule \gset
+
+SET LOCAL ROLE setjoin_worker;
+SELECT public.admin_transport_replay(
+    '[{"field":"subject","op":"contains","value":"Mixed338"}]'::jsonb,
+    '[{"type":"move_to","params":{"folder":"MixedFolder338"}}]'::jsonb
+) AS mix_replay \gset
+SELECT is((:'mix_replay'::jsonb->>'matchCount')::int, 2, 'transport replay matches both mailboxes for Mixed338');
+SELECT is((:'mix_replay'::jsonb->>'hurtCount')::int, 1, 'transport replay counts HURT only for mailbox possessing move_to destination');
+SELECT is(public.rule_apply_action(
+    (SELECT id FROM public.messages WHERE mailbox_id = :mb_b AND message_id = '<mix-miss@test>'),
+    (SELECT received_at FROM public.messages WHERE mailbox_id = :mb_b AND message_id = '<mix-miss@test>'),
+    :mb_b, '{"type":"move_to","params":{"folder":"MixedFolder338"}}'::jsonb, :mix_rule, false),
+    false, 'rule_apply_action returns false on mailbox lacking move_to destination folder');
 RESET ROLE;
 
 SELECT * FROM finish();

@@ -66,6 +66,10 @@ setup('reset run-generated data to the seed baseline', async () => {
       WHERE ct.addressbook_id = ab.id AND ab.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM rules ru USING mailboxes m
       WHERE ru.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+    DELETE FROM rule_applications ra USING mailboxes m
+      WHERE ra.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+    DELETE FROM user_sender_list usl USING mailboxes m
+      WHERE usl.user_id = m.user_id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM booking_pages bp USING mailboxes m
       WHERE bp.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM email_templates et USING mailboxes m

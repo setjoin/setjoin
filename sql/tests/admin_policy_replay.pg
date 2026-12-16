@@ -56,6 +56,11 @@ SELECT is(:'followup'::jsonb->'hurtBreakdown',
 
 SELECT is(public.admin_dlp_replay(ARRAY['^(Parent|Follow-up) private body'], '{}', 1::real,
     '{}', 0, 'block')->>'matchCount','1', 'the DLP sample includes exactly 90 days and excludes older mail');
+RESET ROLE;
+INSERT INTO public.tags(mailbox_id, name, tag_type, exclusive_group)
+VALUES (:mb, 'Updates', 'user', 'location')
+ON CONFLICT DO NOTHING;
+SET LOCAL ROLE setjoin_worker;
 SELECT results_eq($$
     SELECT input.name, (public.admin_transport_replay('{"field":"subject","op":"equals","value":"Sample A"}',
         jsonb_build_array(input.action))->>'hurtCount')::int
@@ -63,11 +68,12 @@ SELECT results_eq($$
                    ('delete','{"type":"delete"}'),
                    ('mute','{"type":"mute_thread"}'),
                    ('folder','{"type":"move_to","params":{"folder":"Updates"}}'),
+                   ('missing_folder','{"type":"move_to","params":{"folder":"NoSuchFolder"}}'),
                    ('inbox','{"type":"move_to","params":{"role":"Inbox"}}'),
                    ('mark','{"type":"mark_read"}'),
                    ('footer','{"type":"append_footer","params":{"text":"private program"}}')) input(name,action)
-    $$, $$VALUES ('discard'::text,1),('delete',1),('mute',1),('folder',1),('inbox',0),('mark',0),('footer',0)$$,
-    'hiding actions warn, returning to Inbox and non-hiding actions stay advisory without warnings');
+    $$, $$VALUES ('discard'::text,1),('delete',1),('mute',1),('folder',1),('missing_folder',0),('inbox',0),('mark',0),('footer',0)$$,
+    'hiding actions warn, returning to Inbox, missing destination folders and non-hiding actions stay advisory without warnings');
 
 RESET ROLE;
 SET LOCAL statement_timeout = DEFAULT;

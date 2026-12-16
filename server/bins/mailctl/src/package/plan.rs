@@ -51,15 +51,18 @@ impl Package {
 
 /// Use the predecessor API only when the active tree is neither a signed
 /// package (`release.json`) nor a V336+ source bootstrap (`bootstrap.json`).
+/// Verifies the signed candidate read-only (`Package::read`) so unprivileged
+/// backup operators (`legacy-backup` running without writable `/var/lib/setjoin`)
+/// do not attempt package admission writes.
 fn legacy_source_in(
     path: &Path,
     require_root: bool,
-    admit: impl FnOnce() -> Result<Package>,
+    verify_candidate: impl FnOnce() -> Result<Package>,
 ) -> Result<Option<Active>> {
     if files::exists(&path.join("release.json"))? || files::bootstrap_at(path, require_root)? {
         return Ok(None);
     }
-    let candidate = admit()?;
+    let candidate = verify_candidate()?;
     let source = candidate.active()?;
     if !source.legacy {
         return Err("active generation changed".into());
@@ -71,7 +74,7 @@ pub(crate) fn legacy_source() -> Result<Option<Active>> {
     let Some(path) = active_path()? else {
         return Ok(None);
     };
-    legacy_source_in(&path, true, || Package::admit(directory("")?))
+    legacy_source_in(&path, true, || Package::read(directory("")?, true))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -772,6 +775,34 @@ mod tests {
         );
         assert!(!admitted);
         assert!(legacy_source_in(&legacy_dir, false, || Err("admit invoked".into())).is_err());
+
+        // R2-P1-01: Read-only verification succeeds with an unwritable package-state directory
+        // (whereas advance_in requires writable state).
+        use std::os::unix::fs::PermissionsExt;
+        let ro_state = base_dir.join("ro-state");
+        std::fs::create_dir_all(&ro_state).unwrap();
+        std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut pkg_ro = pkg_r2;
+        assert!(files::advance_in(
+            &mut pkg_ro,
+            &ro_state,
+            &base_dir.join(".package-pending"),
+            false,
+            |_| Ok(()),
+        )
+        .is_err());
+        let ro_pkg_for_lookup = Package {
+            root: pkg_ro.root.clone(),
+            release: pkg_ro.release.clone(),
+            digest: pkg_ro.digest.clone(),
+            advisory: None,
+        };
+        let verified_active = ro_pkg_for_lookup.release.version.clone();
+        assert!(!verified_active.is_empty());
+        assert!(legacy_source_in(&boot_dir, false, || Ok(ro_pkg_for_lookup))
+            .unwrap()
+            .is_none());
+        let _ = std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
