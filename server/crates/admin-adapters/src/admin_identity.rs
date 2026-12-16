@@ -690,3 +690,24 @@ pub(crate) fn reason_problem(
         ReasonFailure::Unknown(_) => crate::admin_identity_v2::unknown_outcome(c, id),
     }
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::internal_problem;
+    use crate::problems::response_projection::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn identity_service_failure_preserves_the_public_instance() {
+        let path = "/admin/identity";
+        assert_problem(
+            internal_problem(path, &context(), REQUEST_ID),
+            500,
+            "An unexpected error occurred. Please try again.",
+            path,
+            Some("en"),
+            json!({"type":"https://setjoin.com/errors/internal-error"}),
+        )
+        .await;
+    }
+}

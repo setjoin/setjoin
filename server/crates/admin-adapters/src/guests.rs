@@ -1124,3 +1124,70 @@ fn canonical_path(path: &str) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::{rejection, unknown};
+    use crate::problems::response_projection::*;
+    use serde_json::json;
+    use setjoin_pg::Rejection;
+
+    #[tokio::test]
+    async fn guest_failure_codes_and_uncertain_results_stay_distinct() {
+        let ctx = context();
+        let path = "/api/admin/guests";
+        let instance = "/admin/guests";
+        for (code, status, detail, advice) in [
+            (
+                "BZ222",
+                400,
+                "invalidArguments",
+                "Correct the request fields and retry.",
+            ),
+            (
+                "BZ218",
+                403,
+                "forbidden",
+                "Complete the required authorization, approval, or recovery step before retrying.",
+            ),
+            (
+                "BZ221",
+                409,
+                "conflict",
+                "Refresh current state, resolve the conflict, and retry.",
+            ),
+        ] {
+            let reply = rejection(
+                &Rejection::Body(failure(code)),
+                path,
+                &ctx,
+                REQUEST_ID.into(),
+            );
+            assert_reducer(reply, code, status, detail, instance, advice).await;
+        }
+        for error in [
+            Rejection::Unavailable,
+            Rejection::Statement(failure("XX000")),
+        ] {
+            let reply = rejection(&error, path, &ctx, REQUEST_ID.into());
+            assert_problem(
+                reply,
+                500,
+                "database error",
+                instance,
+                Some("en"),
+                json!({}),
+            )
+            .await;
+        }
+        assert_problem(
+            unknown(path, &ctx, REQUEST_ID.into()),
+            503,
+            "commit outcome unknown",
+            instance,
+            Some("en"),
+            json!({}),
+        )
+        .await;
+    }
+}

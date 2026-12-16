@@ -858,3 +858,128 @@ fn typed(
     }
     crate::mailboxes::render(p, Some(&crate::mailboxes::language(r)), c, id)
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::{AppPool, CappedError, CommandOutcome, Error, Rejection, RuleRequest, TxFactory};
+    use crate::problems::response_projection::*;
+    use serde_json::json;
+
+    fn request() -> RuleRequest {
+        // This response adapter stores a factory. The empty configuration
+        // contains no endpoint and no connection is checked out.
+        let pool = AppPool::from_dsn_with("", 1, Default::default()).unwrap();
+        RuleRequest {
+            r: hyper::Request::builder()
+                .uri("/api/settings/rules")
+                .body(Default::default())
+                .unwrap(),
+            context: context(),
+            id: REQUEST_ID.into(),
+            op: [0; 16],
+            tx: TxFactory::new(pool),
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_limit_and_rollback_have_different_public_results() {
+        let req = request();
+        let project = |outcome| {
+            req.capped(
+                outcome,
+                Error::invalid("rule limit reached for this mailbox"),
+            )
+        };
+        assert!(
+            matches!(project(CommandOutcome::Committed("done".into())), Ok(value) if value == "done")
+        );
+        for (reason, status, kind, detail) in [
+            (
+                Rejection::Body(CappedError::CapReached),
+                400,
+                "validation-failed",
+                "rule limit reached for this mailbox",
+            ),
+            (
+                Rejection::Body(CappedError::Statement(failure("BZ120"))),
+                400,
+                "validation-failed",
+                "invalid request",
+            ),
+            (
+                Rejection::Statement(failure("BZ121")),
+                404,
+                "not-found",
+                "rule not found",
+            ),
+            (
+                Rejection::Statement(failure("BZ003")),
+                403,
+                "forbidden",
+                "mailbox owner required",
+            ),
+            (
+                Rejection::Statement(failure("22P02")),
+                400,
+                "validation-failed",
+                "invalid rule program or operand",
+            ),
+            (
+                Rejection::Unavailable,
+                503,
+                "service-unavailable",
+                "service unavailable",
+            ),
+            (
+                Rejection::CommitRefused("40001".into()),
+                500,
+                "internal-error",
+                "database error",
+            ),
+        ] {
+            let error = project(CommandOutcome::RolledBack(reason)).unwrap_err();
+            assert_problem(
+                req.render(error),
+                status,
+                detail,
+                "/settings/rules",
+                Some("en"),
+                json!({"type":format!("https://setjoin.com/errors/{kind}")}),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_rule_read_is_distinct_from_a_missing_rule() {
+        let req = request();
+        let errors = [
+            req.read(Err(failure("XX000"))).unwrap_err(),
+            req.found(Err(failure("XX000")), "rule not found")
+                .unwrap_err(),
+            Error::write(Rejection::CommitRefused("40001".into())),
+            Error::replay(&failure("XX000")),
+        ];
+        for error in errors {
+            assert_problem(
+                req.render(error),
+                500,
+                "database error",
+                "/settings/rules",
+                Some("en"),
+                json!({"type":"https://setjoin.com/errors/internal-error"}),
+            )
+            .await;
+        }
+        let missing = req.found(Ok(None), "rule not found").unwrap_err();
+        assert_problem(
+            req.render(missing),
+            404,
+            "rule not found",
+            "/settings/rules",
+            Some("en"),
+            json!({"type":"https://setjoin.com/errors/not-found"}),
+        )
+        .await;
+    }
+}

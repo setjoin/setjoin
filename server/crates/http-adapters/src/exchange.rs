@@ -1010,3 +1010,64 @@ async fn publish(
         }
     }
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::refusal;
+    use crate::response_projection::*;
+    use serde_json::json;
+    use setjoin_pg::Rejection;
+
+    #[tokio::test]
+    async fn exchange_refusals_keep_classified_advice_and_drop_unclassified_details() {
+        let path = "/exchange";
+        let ctx = context();
+        let render = |error| refusal(&error, path, &ctx, REQUEST_ID, "en");
+        for (code, status, detail, advice) in [
+            (
+                "BZ316",
+                400,
+                "invalidArguments",
+                "Correct the request fields and retry.",
+            ),
+            (
+                "BZ317",
+                404,
+                "notFound",
+                "Refresh the target identifier and retry only if the resource still exists.",
+            ),
+            (
+                "BZ319",
+                409,
+                "conflict",
+                "Refresh current state, resolve the conflict, and retry.",
+            ),
+            (
+                "BZ320",
+                422,
+                "unprocessable",
+                "Correct the requested operation using the documented runbook and retry.",
+            ),
+        ] {
+            let response = render(Rejection::Body(failure(code)));
+            assert_problem(response,status,detail,path,Some("en"),json!({
+                "type":format!("https://setjoin.com/problems/reducer/{}", code.to_ascii_lowercase()),
+                "retryable":false,"code":code,"remediation":advice
+            })).await;
+        }
+        for error in [
+            Rejection::Unavailable,
+            Rejection::Statement(failure("XX000")),
+        ] {
+            assert_problem(
+                render(error),
+                500,
+                "request failed",
+                path,
+                Some("en"),
+                json!({}),
+            )
+            .await;
+        }
+    }
+}

@@ -924,3 +924,93 @@ async fn worker_decide_guest_invite(
         }
     }
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::rejection;
+    use crate::problems::response_projection::*;
+    use serde_json::json;
+    use setjoin_pg::Rejection;
+
+    const PATH: &str = "/me/approvals";
+    const MISSING: &str =
+        "Refresh the target identifier and retry only if the resource still exists.";
+    const QUOTA: &str = "Reduce usage or raise the applicable quota before retrying.";
+
+    #[tokio::test]
+    async fn rollback_preserves_the_public_reason_and_recovery_advice() {
+        // Approval decisions can also carry nested mail and Drive refusals.
+        let ctx = context();
+        for (code, status, detail, advice) in [
+            (
+                "BZ104",
+                400,
+                "invalid approval",
+                "Correct the request fields and retry.",
+            ),
+            (
+                "BZ109",
+                422,
+                "approval not applicable",
+                "Correct the requested operation using the documented runbook and retry.",
+            ),
+            (
+                "BZ003",
+                403,
+                "not authorized to send from this address",
+                "Complete the required authorization, approval, or recovery step before retrying.",
+            ),
+            (
+                "BZ006",
+                404,
+                "accountId does not match an existing account",
+                MISSING,
+            ),
+            ("BZ007", 404, "recipient not found", MISSING),
+            ("BZ139", 404, "notFound", MISSING),
+            ("BZ009", 507, "over quota", QUOTA),
+            ("BZ004", 507, "sending quota exceeded", QUOTA),
+            ("BZ148", 507, "overQuota", QUOTA),
+        ] {
+            let reply = rejection(
+                &Rejection::Statement(failure(code)),
+                "/api/me/approvals",
+                &ctx,
+                REQUEST_ID.into(),
+            );
+            assert_reducer(reply, code, status, detail, PATH, advice).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_retryable_delivery_failures_offer_a_retry() {
+        let ctx = context();
+        let render = |err| rejection(&err, PATH, &ctx, REQUEST_ID.into());
+        assert_problem(render(Rejection::Body(failure("BZ333"))),503,"group delivery failed",PATH,Some("en"),json!({
+            "type":"https://setjoin.com/problems/reducer/bz333", "code":"BZ333",
+            "remediation":"Check group membership and member delivery limits, then retry the pending approval.",
+            "retryable":true
+        })).await;
+        assert_problem(
+            render(Rejection::Body(failure("BZ008"))),
+            500,
+            "request failed",
+            PATH,
+            Some("en"),
+            json!({
+                "remediation":"Retry after the service dependency or configuration has recovered.",
+                "retryable":true
+            }),
+        )
+        .await;
+        assert_problem(
+            render(Rejection::Unavailable),
+            500,
+            "database error",
+            PATH,
+            Some("en"),
+            json!({}),
+        )
+        .await;
+    }
+}

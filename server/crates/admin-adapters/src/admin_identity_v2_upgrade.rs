@@ -998,3 +998,119 @@ fn job_state(raw: &str) -> Option<(String, bool)> {
     };
     Some((kind, terminal))
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::{accepted, flat, job_state, member_text};
+    use crate::admin_identity_v2::{json_reply, rejection, unknown_outcome};
+    use crate::problems::response_projection::*;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use setjoin_pg::Rejection;
+
+    #[test]
+    fn job_documents_keep_typed_flags_and_nonempty_result_fields() {
+        let raw = r#"{"Kind":"export","Terminal":true,"JobID":"job-7"}"#;
+        assert_eq!(job_state(raw), Some(("export".into(), true)));
+        assert_eq!(member_text(raw, "jobId").as_deref(), Some("job-7"));
+        assert_eq!(
+            job_state(r#"{"kind":null,"terminal":null}"#),
+            Some((String::new(), false))
+        );
+        assert_eq!(job_state("{}"), Some((String::new(), false)));
+        for invalid in [r#"{"kind":2}"#, r#"{"terminal":"false"}"#, "[]", "{"] {
+            assert_eq!(job_state(invalid), None);
+        }
+        for missing in [
+            r#"{"jobId":""}"#,
+            r#"{"jobId":false}"#,
+            r#"{"jobId":null}"#,
+            "{}",
+            "[]",
+        ] {
+            assert_eq!(member_text(missing, "jobId"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_job_retains_location_and_body_with_a_matching_condition() {
+        // #180. A successful submission must still carry the polling response.
+        let req = hyper::Request::builder()
+            .method("POST")
+            .header("if-none-match", "*")
+            .body(Default::default())
+            .unwrap();
+        let raw = r#"{"jobId":"job-7","terminal":false}"#;
+        let location = "/api/admin/identity/v2/diagnostics/job-7";
+        let response = accepted(raw.into(), location, &req, &context(), REQUEST_ID);
+        assert_eq!(response.status(), 202);
+        assert_eq!(response.headers()["location"], location);
+        assert_eq!(response.headers()["retry-after"], "2");
+        assert_eq!(response.headers()["x-request-id"], REQUEST_ID);
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            raw.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn encoded_job_result_uses_chunked_framing_only_beyond_the_buffer() {
+        for size in [2048, 2049] {
+            let raw = format!("\"{}\"\n", "a".repeat(size - 3));
+            let reply = json_reply(raw.clone(), &context(), REQUEST_ID);
+            assert_eq!(reply.status(), 200);
+            assert!(!reply.headers().contains_key("etag"));
+            assert_eq!(
+                reply
+                    .headers()
+                    .get("transfer-encoding")
+                    .map(|s| s.to_str().unwrap()),
+                (size > 2048).then_some("chunked")
+            );
+            assert_eq!(
+                reply
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                raw.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn job_failures_preserve_public_context_without_inventing_a_lookup() {
+        let ctx = context();
+        let detail = "job status unavailable";
+        for response in [
+            flat(&failure("XX000"), detail, &ctx, REQUEST_ID),
+            rejection(
+                &Rejection::Body(failure("XX000")),
+                detail,
+                "/jobs",
+                &ctx,
+                REQUEST_ID,
+            ),
+            rejection(&Rejection::Unavailable, detail, "/jobs", &ctx, REQUEST_ID),
+        ] {
+            assert_problem(response, 500, detail, "", None, json!({})).await;
+        }
+        assert_problem(
+            unknown_outcome(&ctx, REQUEST_ID),
+            503,
+            "operation outcome unknown",
+            "",
+            None,
+            json!({}),
+        )
+        .await;
+    }
+}

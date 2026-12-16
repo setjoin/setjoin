@@ -1179,3 +1179,89 @@ async fn apply_worm(
     }
     Some(pending)
 }
+
+#[cfg(test)]
+mod response_projection {
+    use super::{command_response, reducer_problem};
+    use crate::response_projection::*;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[tokio::test]
+    async fn drive_conflicts_and_office_results_keep_their_specific_problem_types() {
+        let path = "/drive/files";
+        let ctx = context();
+        for (code, status, detail, slug) in [
+            ("BZ142", 409, "conflict", "no-downgrade"),
+            ("BZ143", 409, "conflict", "cross-space"),
+            ("BZ144", 422, "unprocessable", "chunk-not-proven"),
+            ("BZ145", 409, "conflict", "immutable"),
+            ("BZ147", 409, "conflict", "duplicate-name"),
+            ("BZ150", 409, "conflict", "branch-error"),
+            ("BZ321", 404, "notFound", "office-not-found"),
+            ("BZ324", 409, "stateMismatch", "office-session-stale"),
+            ("BZ325", 409, "conflict", "office-lock-conflict"),
+            ("BZ326", 409, "stateMismatch", "office-replay-conflict"),
+            ("BZ327", 409, "conflict", "office-provider-unavailable"),
+        ] {
+            let reply = reducer_problem(&failure(code), path, &ctx, REQUEST_ID.into());
+            assert_problem(
+                reply,
+                status,
+                detail,
+                path,
+                Some("en"),
+                json!({
+                    "type":format!("https://setjoin.com/problems/drive/{slug}"),"code":code
+                }),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn lock_reply_projects_only_an_integer_holder_from_the_hint() {
+        let path = "/drive/versions";
+        for (hint, holder) in [
+            (r#"{"holderId":17,"note":"extra"}"#, Some(17)),
+            (r#"{"holderId":"17"}"#, None),
+            ("unavailable", None),
+        ] {
+            let mut locked = failure("BZ149");
+            locked.hint = Some(hint.into());
+            let mut fields =
+                json!({"type":"https://setjoin.com/problems/drive/locked","code":"BZ149"});
+            if let Some(id) = holder {
+                fields["holderId"] = json!(id);
+            }
+            let response = reducer_problem(&locked, path, &context(), REQUEST_ID.into());
+            assert_problem(response, 423, "conflict", path, Some("en"), fields).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_no_content_and_unavailable_results_cannot_return_a_saved_document() {
+        let path = "/drive/files";
+        let ctx = context();
+        let empty = command_response(
+            CommandOutcome::Committed(json!({"version":3})),
+            204,
+            path,
+            &ctx,
+            REQUEST_ID.into(),
+        );
+        assert_eq!(empty.status(), 204);
+        assert!(!empty.headers().contains_key("content-type"));
+        assert!(empty
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+        let result = CommandOutcome::RolledBack(Rejection::Unavailable);
+        let failed = command_response(result, 201, path, &ctx, REQUEST_ID.into());
+        assert_problem(failed, 500, "request failed", path, Some("en"), json!({})).await;
+    }
+}
