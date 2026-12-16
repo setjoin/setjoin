@@ -108,6 +108,13 @@ struct MockDb {
     ingested: Mutex<Vec<(i64, i64, String, i64)>>,
     finalized: Mutex<Vec<(i64, i64)>>,
     failed_unbound_called: AtomicBool,
+    semantic_pending: bool,
+    breakouts: Result<Vec<OpenBreakout>, String>,
+    assignments: Result<Vec<BreakoutAssignment>, String>,
+    main_room: Result<Option<String>, String>,
+    mark_left: Result<(), String>,
+    stale: Option<Result<Vec<StaleLiveMeeting>, String>>,
+    failed_finish: Option<&'static str>,
 }
 
 impl MockDb {
@@ -119,6 +126,13 @@ impl MockDb {
             ingested: Mutex::new(Vec::new()),
             finalized: Mutex::new(Vec::new()),
             failed_unbound_called: AtomicBool::new(false),
+            semantic_pending: true,
+            breakouts: Ok(Vec::new()),
+            assignments: Ok(Vec::new()),
+            main_room: Ok(None),
+            mark_left: Ok(()),
+            stale: None,
+            failed_finish: None,
         }
     }
 }
@@ -253,6 +267,9 @@ impl MeetWorkerStore for MockDb {
         _: i64,
     ) -> BoxFuture<'_, Result<Vec<SemanticPending>, String>> {
         Box::pin(async {
+            if !self.semantic_pending {
+                return Ok(Vec::new());
+            }
             Ok(vec![SemanticPending {
                 id: 11,
                 generation: 2,
@@ -316,31 +333,55 @@ impl MeetWorkerStore for MockDb {
         Box::pin(async { Ok(()) })
     }
     fn list_open_breakouts(&self) -> BoxFuture<'_, Result<Vec<OpenBreakout>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { self.breakouts.clone() })
     }
     fn list_active_breakout_assignments(
         &self,
     ) -> BoxFuture<'_, Result<Vec<BreakoutAssignment>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { self.assignments.clone() })
     }
     fn mark_participant_left<'a>(
         &'a self,
-        _: i64,
-        _: &'a str,
+        meeting: i64,
+        identity: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("left:{meeting}:{identity}"));
+            self.mark_left.clone()
+        })
     }
-    fn meeting_room_name(&self, _: i64) -> BoxFuture<'_, Result<Option<String>, String>> {
-        Box::pin(async { Ok(None) })
+    fn meeting_room_name(&self, meeting: i64) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("lookup:{meeting}"));
+            self.main_room.clone()
+        })
     }
     fn list_stale_live_meetings(
         &self,
-        _: i32,
+        age: i32,
     ) -> BoxFuture<'_, Result<Vec<StaleLiveMeeting>, String>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async move {
+            let Some(rows) = &self.stale else {
+                return Ok(Vec::new());
+            };
+            self.events.lock().unwrap().push(format!("stale:{age}"));
+            rows.clone()
+        })
     }
-    fn emit_room_finished<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn emit_room_finished<'a>(&'a self, room: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.events.lock().unwrap().push(format!("finished:{room}"));
+            if self.failed_finish == Some(room) {
+                return Err("finish unavailable".into());
+            }
+            Ok(())
+        })
     }
     fn list_meetings_with_captions_on(
         &self,
@@ -499,4 +540,213 @@ async fn failed_eviction_retries_live_ended_rooms_only() {
     runner.tick().await;
     assert_eq!(*live.lock().unwrap(), ["ongoing"]);
     peer.abort();
+}
+
+type Reply = (u16, &'static str);
+const OPEN: Reply = (200, r#"{"rooms":[{"name":"main"},{"name":"child"}]}"#);
+const CLOSED: Reply = (200, r#"{"rooms":[{"name":"main"}]}"#);
+const EMPTY: Reply = (200, r#"{"participants":[]}"#);
+const PRESENT: Reply = (200, r#"{"participants":[{"identity":"alex"}]}"#);
+const OFFLINE: Reply = (503, r#"{"code":"unavailable"}"#);
+
+#[derive(Default)]
+struct RoomWire {
+    replies: std::collections::VecDeque<Reply>,
+    requests: Vec<(String, serde_json::Value)>,
+}
+
+struct RoomSweep {
+    runner: MeetReconcileRunner<MockDb, MockStore>,
+    wire: std::sync::Arc<Mutex<RoomWire>>,
+    peer: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RoomSweep {
+    fn drop(&mut self) {
+        self.peer.abort();
+    }
+}
+
+impl RoomSweep {
+    async fn new() -> Self {
+        let wire = std::sync::Arc::new(Mutex::new(RoomWire::default()));
+        let observed = wire.clone();
+        let (livekit, peer) = livekit_peer(false, move |path, body| {
+            let mut log = observed.lock().unwrap();
+            log.requests.push((path.to_owned(), body));
+            log.replies.pop_front().unwrap_or(OFFLINE)
+        })
+        .await;
+        let mut db = MockDb::new(true);
+        db.semantic_pending = false;
+        let runner = MeetReconcileRunner::new(db, livekit, None);
+        Self { runner, wire, peer }
+    }
+
+    async fn breakout() -> Self {
+        let mut sweep = Self::new().await;
+        let db = &mut sweep.runner.db;
+        db.breakouts = Ok(vec![OpenBreakout {
+            id: 9,
+            meeting_id: 42,
+            room_name: "child".into(),
+            main_room_name: "main".into(),
+        }]);
+        db.assignments = Ok(vec![BreakoutAssignment {
+            meeting_id: 42,
+            identity: "alex".into(),
+            breakout_id: Some(9),
+        }]);
+        db.main_room = Ok(Some("main".into()));
+        sweep
+    }
+
+    // One real tick, with exact room reads checked outside the peer task.
+    async fn tick(&self, rooms: Reply, participants: &[(&str, Reply)]) -> Vec<String> {
+        let mut expected = vec![(
+            "/twirp/livekit.RoomService/ListRooms".into(),
+            serde_json::json!({}),
+        )];
+        {
+            let mut wire = self.wire.lock().unwrap();
+            wire.replies.push_back(rooms);
+            for (room, reply) in participants {
+                wire.replies.push_back(*reply);
+                expected.push((
+                    "/twirp/livekit.RoomService/ListParticipants".into(),
+                    serde_json::json!({"room": room}),
+                ));
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.runner.tick())
+            .await
+            .expect("local room sweep timed out");
+        let mut wire = self.wire.lock().unwrap();
+        assert_eq!(std::mem::take(&mut wire.requests), expected);
+        assert!(wire.replies.is_empty());
+        std::mem::take(&mut *self.runner.db.events.lock().unwrap())
+    }
+}
+
+const BOTH_EMPTY: &[(&str, Reply)] = &[("main", EMPTY), ("child", EMPTY)];
+
+#[tokio::test]
+async fn rejoining_resets_absence_and_a_failed_stamp_retries_on_the_next_tick() {
+    let mut sweep = RoomSweep::breakout().await;
+    assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+    let rejoined = [("main", OFFLINE), ("child", PRESENT)];
+    assert!(sweep.tick(OPEN, &rejoined).await.is_empty());
+    assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+
+    sweep.runner.db.mark_left = Err("write unavailable".into());
+    assert_eq!(sweep.tick(OPEN, BOTH_EMPTY).await, ["left:42:alex"]);
+    sweep.runner.db.mark_left = Ok(());
+    assert_eq!(sweep.tick(OPEN, BOTH_EMPTY).await, ["left:42:alex"]);
+    sweep.runner.db.breakouts = Ok(Vec::new());
+    assert!(sweep.tick(CLOSED, &[]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_closed_breakout_retries_the_main_room_check_until_absence_is_recorded() {
+    let mut sweep = RoomSweep::breakout().await;
+    assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+    sweep.runner.db.breakouts = Ok(Vec::new());
+
+    sweep.runner.db.main_room = Err("lookup unavailable".into());
+    assert_eq!(sweep.tick(CLOSED, &[]).await, ["lookup:42"]);
+    sweep.runner.db.main_room = Ok(Some("main".into()));
+    assert_eq!(
+        sweep.tick(CLOSED, &[("main", OFFLINE)]).await,
+        ["lookup:42"]
+    );
+
+    let absent = [("main", EMPTY)];
+    sweep.runner.db.mark_left = Err("write unavailable".into());
+    assert_eq!(
+        sweep.tick(CLOSED, &absent).await,
+        ["lookup:42", "left:42:alex"]
+    );
+    sweep.runner.db.mark_left = Ok(());
+    assert_eq!(
+        sweep.tick(CLOSED, &absent).await,
+        ["lookup:42", "left:42:alex"]
+    );
+    assert!(sweep.tick(CLOSED, &[]).await.is_empty());
+}
+
+#[tokio::test]
+async fn closed_breakout_forgets_a_returned_participant_or_a_missing_meeting() {
+    for exists in [true, false] {
+        let mut sweep = RoomSweep::breakout().await;
+        assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+        sweep.runner.db.breakouts = Ok(Vec::new());
+        let main = [("main", PRESENT)];
+        let expected = if exists {
+            &main[..]
+        } else {
+            sweep.runner.db.main_room = Ok(None);
+            &[]
+        };
+        assert_eq!(sweep.tick(CLOSED, expected).await, ["lookup:42"]);
+        assert!(sweep.tick(CLOSED, &[]).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn failed_room_and_assignment_reads_do_not_consume_an_absence() {
+    let mut sweep = RoomSweep::breakout().await;
+    sweep.runner.db.assignments = Ok(vec![
+        BreakoutAssignment {
+            meeting_id: 42,
+            identity: "alex".into(),
+            breakout_id: None,
+        },
+        BreakoutAssignment {
+            meeting_id: 42,
+            identity: "blair".into(),
+            breakout_id: Some(99),
+        },
+    ]);
+    assert!(sweep.tick(OPEN, BOTH_EMPTY).await.is_empty());
+    let open = std::mem::replace(&mut sweep.runner.db.breakouts, Err("rooms offline".into()));
+    assert!(sweep.tick(OPEN, &[]).await.is_empty());
+    sweep.runner.db.breakouts = open;
+    let assignments = std::mem::replace(
+        &mut sweep.runner.db.assignments,
+        Err("assignments offline".into()),
+    );
+    assert!(sweep.tick(OPEN, &[]).await.is_empty());
+    sweep.runner.db.assignments = assignments;
+    // Only the known main-room assignment has two observations.
+    assert_eq!(sweep.tick(OPEN, BOTH_EMPTY).await, ["left:42:alex"]);
+}
+
+#[tokio::test]
+async fn missed_webhook_requires_a_room_list_and_one_failed_finish_does_not_block_another() {
+    let mut sweep = RoomSweep::new().await;
+    let meeting = |id, room: &str| StaleLiveMeeting {
+        id,
+        room_name: room.into(),
+    };
+    sweep.runner.db.stale = Some(Err("stale query offline".into()));
+    assert!(sweep.tick(OFFLINE, &[]).await.is_empty());
+    assert_eq!(sweep.tick(CLOSED, &[]).await, ["stale:600"]);
+
+    sweep.runner.db.stale = Some(Ok(vec![
+        meeting(41, "first"),
+        meeting(42, "main"),
+        meeting(43, "second"),
+    ]));
+    sweep.runner.db.failed_finish = Some("first");
+    assert_eq!(
+        sweep.tick(CLOSED, &[]).await,
+        ["stale:600", "finished:first", "finished:second"]
+    );
+
+    sweep.runner.db.failed_finish = None;
+    sweep.runner.db.stale = Some(Ok(vec![meeting(41, "first"), meeting(42, "main")]));
+    assert_eq!(
+        sweep.tick(CLOSED, &[]).await,
+        ["stale:600", "finished:first"]
+    );
 }
