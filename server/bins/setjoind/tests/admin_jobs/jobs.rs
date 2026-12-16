@@ -120,6 +120,30 @@ pub(super) fn json_column(row: &Row, column: &str) -> Result<Value, BoxError> {
     Ok(serde_json::from_str(row.get::<_, &str>(column))?)
 }
 
+pub(super) async fn restored_addresses(db: &Client, ids: &Ids) -> Result<(), BoxError> {
+    let mut people = [ids.act, ids.t[0], ids.t[1], ids.t[2], ids.person];
+    people.sort_unstable();
+    let rows = db
+        .query(
+            "SELECT u.id
+             FROM users u JOIN mailboxes m ON m.user_id=u.id AND m.domain_id=u.domain_id
+             JOIN domains d ON d.id=m.domain_id
+             WHERE u.id=ANY($1) AND m.is_primary
+               AND m.email=u.email AND u.email=u.username||'@'||d.name
+               AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.mailbox_id=m.id)
+               AND NOT EXISTS (SELECT 1 FROM field_policy f WHERE f.user_id=u.id AND f.field='email')
+               AND (SELECT count(*) FROM mailbox_address_claims c WHERE c.mailbox_id=m.id)=1
+               AND EXISTS (SELECT 1 FROM mailbox_address_claims c WHERE c.mailbox_id=m.id
+                           AND c.normalized_address=lower(m.email) AND c.address_kind='primary' AND c.claim_state='active')
+             ORDER BY u.id",
+            &[&people.as_slice()],
+        )
+        .await?;
+    let restored: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(restored, people);
+    Ok(())
+}
+
 pub(super) async fn addresses(
     db: &Client,
     case: &Case,
@@ -185,9 +209,6 @@ pub(super) async fn addresses(
         };
         assert_eq!(row.get::<_, &str>(2), address);
         assert_eq!(row.get::<_, &str>(3), address);
-        if user == ids.person {
-            continue;
-        }
         let mailbox = row.get::<_, i64>(1);
         let aliases = db
             .query("SELECT email FROM aliases WHERE mailbox_id=$1", &[&mailbox])

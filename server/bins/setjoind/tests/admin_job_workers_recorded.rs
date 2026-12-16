@@ -64,7 +64,23 @@ fn sub(sql: &str, ids: &Ids) -> String {
 }
 
 const BULK_RESET: &str = "DELETE FROM bulk_role_jobs WHERE id BETWEEN 880000 AND 880099; DELETE FROM admin_role_assignments WHERE role_group_id BETWEEN 880000 AND 880099; DELETE FROM admin_role_groups WHERE id BETWEEN 880000 AND 880099";
-const EAP_RESET: &str = "DELETE FROM eap_apply_jobs WHERE id BETWEEN 880000 AND 880099; DELETE FROM email_address_policies WHERE id BETWEEN 880000 AND 880099; DELETE FROM aliases WHERE mailbox_id IN ($MB1,$MB2,$MB3,$MBA); DELETE FROM field_policy WHERE user_id IN ($T1,$T2,$T3,$ACT); UPDATE mailboxes m SET email=u.username||'@'||d.name FROM users u, domains d WHERE m.user_id=u.id AND d.id=m.domain_id AND u.username LIKE 'gofree-ajw-%'; UPDATE users SET email=username||'@'||(SELECT name FROM domains WHERE id=users.domain_id) WHERE username LIKE 'gofree-ajw-%'; UPDATE domains SET is_local=true WHERE id IN ($DOM,$DOM2)";
+// The policy also moves the SCIM person's primary. Release each former
+// address through the alias trigger before restoring its primary claim.
+const EAP_RESET: &str = "
+DELETE FROM eap_apply_jobs WHERE id BETWEEN 880000 AND 880099;
+DELETE FROM email_address_policies WHERE id BETWEEN 880000 AND 880099;
+DELETE FROM aliases a USING mailboxes m, users u, domains d
+WHERE a.mailbox_id=m.id AND m.user_id=u.id AND m.domain_id=d.id AND u.domain_id=d.id
+  AND m.is_primary AND d.id IN ($DOM,$DOM2) AND u.id IN ($ACT,$T1,$T2,$T3,$P)
+  AND a.email=u.username||'@'||d.name;
+DELETE FROM field_policy
+WHERE user_id IN ($ACT,$T1,$T2,$T3,$P) AND field='email' AND policy='local_only';
+UPDATE mailboxes m SET email=u.username||'@'||d.name FROM users u, domains d
+WHERE m.user_id=u.id AND u.domain_id=d.id AND m.domain_id=d.id AND m.is_primary
+  AND d.id IN ($DOM,$DOM2) AND u.id IN ($ACT,$T1,$T2,$T3,$P);
+UPDATE users u SET email=u.username||'@'||d.name FROM domains d
+WHERE u.domain_id=d.id AND d.id IN ($DOM,$DOM2) AND u.id IN ($ACT,$T1,$T2,$T3,$P);
+UPDATE domains SET is_local=true WHERE id IN ($DOM,$DOM2);";
 const OPS_RESET: &str = "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM identity_job_results WHERE job_id::text LIKE 'aaaaaaaa-0000-4000-8000-%'; DELETE FROM identity_jobs WHERE id::text LIKE 'aaaaaaaa-0000-4000-8000-%'; DELETE FROM identity_sources WHERE source_key='gofree-ajw-src'; COMMIT";
 const TRANSITIONS_RESET: &str = "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM identity_link_events WHERE transition_id::text LIKE 'bbbbbbbb-0000-4000-8000-%'; DELETE FROM identity_source_inbox i WHERE i.applied_event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM identity_link_events e WHERE e.id=i.applied_event_id); DELETE FROM identity_sync_log WHERE source_id IN (SELECT id FROM identity_sources WHERE source_key LIKE 'legacy:%'); UPDATE identity_sources SET last_success_at=NULL WHERE source_key LIKE 'legacy:%' AND last_success_at IS NOT NULL; DELETE FROM identity_transition_effect_targets WHERE transition_id::text LIKE 'bbbbbbbb-0000-4000-8000-%'; DELETE FROM identity_transition_effects WHERE transition_id::text LIKE 'bbbbbbbb-0000-4000-8000-%'; DELETE FROM identity_transition_steps WHERE transition_id::text LIKE 'bbbbbbbb-0000-4000-8000-%'; DELETE FROM identity_transitions WHERE id::text LIKE 'bbbbbbbb-0000-4000-8000-%'; DELETE FROM identity_session_eviction_intents WHERE reason LIKE 'gofree-ajw%'; COMMIT";
 
@@ -531,6 +547,7 @@ async fn admin_job_workers_seed_plus_one_tick() -> Result<(), BoxError> {
     let owner = db.connect().await?;
     let mut ids = fixture(&owner).await?;
     ids.person = person(&owner).await?;
+    jobs::restored_addresses(&owner, &ids).await?;
     let all = cases();
     assert_eq!(all.len(), 30);
     for case in &all {
@@ -608,6 +625,9 @@ async fn reset(owner: &Client, case: &Case, ids: &Ids) -> Result<(), BoxError> {
         .batch_execute(&sub(reset_sql(case.worker), ids))
         .await
         .map_err(|e| format!("reset: {}", db_text(&e)))?;
+    if case.worker == "email-address-policy-jobs" {
+        jobs::restored_addresses(owner, ids).await?;
+    }
     Ok(())
 }
 

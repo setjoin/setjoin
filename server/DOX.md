@@ -503,7 +503,10 @@ the configured API key, secret and service URL. The standalone
 [admin_job_workers_recorded target](bins/setjoind/tests/admin_job_workers_recorded.rs)
 runs real workers over a seeded database. It checks queue recovery,
 committed rows, audits, notifications, diagnostic ZIP entries and LiveKit
-calls, including the wait for the eviction horizon.
+calls, including the wait for the eviction horizon. Address policy checks cover
+all five primary mailboxes, including the SCIM user. The fixture removes the
+former address aliases before restoring the originals and verifies one active
+primary claim per mailbox after each reset.
 
 WebAuthn's verification-only RSA advisory scope (#335): [reviewed call surface](crates/domains/identity/WEBAUTHN.md#verification-only-rsa-dependency).
 
