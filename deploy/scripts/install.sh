@@ -1726,7 +1726,8 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}"
   # The installer already holds the host lock. Do not recursively flock.
   (
-    SYSTEMCTL_BIN=systemctl SYSTEMD_DIR=/etc/systemd/system
+    # Use setjoinctl's fixed defaults even when the caller exported overrides.
+    unset SYSTEMCTL_BIN SYSTEMD_DIR
     source /usr/local/sbin/setjoinctl
     start_or_restart_unlocked restart
   )
