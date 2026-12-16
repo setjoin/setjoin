@@ -77,13 +77,13 @@
 	.sj-dialog-backdrop {
 		position: fixed;
 		inset: 0;
-		background: var(--scrim);
+		background-color: var(--scrim);
 		z-index: 1000;
 		display: flex;
 		align-items: flex-start;
 		justify-content: center;
 		padding: 9vh var(--space-4) var(--space-4);
-		animation: sj-fade-in var(--duration-fast) var(--ease-out);
+		animation: sj-scrim-in var(--duration-fast) var(--ease-out);
 	}
 	.sj-dialog {
 		background: var(--surface-card);
@@ -160,18 +160,23 @@
 		gap: var(--space-2);
 		padding: var(--space-3) var(--space-5);
 		border-top: 1px solid var(--border-subtle);
-		background: var(--gray-25);
+		background: var(--surface-card);
 		flex: 0 0 auto;
 	}
+	/* The footer changes theme immediately. Its enabled labels must change with it. */
+	.sj-dialog__footer :global(.sj-btn--ghost:enabled) {
+		transition-property: border-color;
+	}
 
-	@keyframes sj-fade-in {
-		from { opacity: 0; }
-		to { opacity: 1; }
+	/* Fading either container also fades its text and controls below AA contrast. */
+	@keyframes sj-scrim-in {
+		from { background-color: transparent; }
+		to { background-color: var(--scrim); }
 	}
 
 	@keyframes sj-dialog-in {
-		from { opacity: 0; transform: translateY(-8px) scale(0.98); }
-		to { opacity: 1; transform: none; }
+		from { transform: translateY(-8px) scale(0.98); }
+		to { transform: none; }
 	}
 	/* Narrow viewports: the dialog becomes a near-full-width sheet (drop the
 	   backdrop's horizontal inset, lift the height cap, unclamp max-width) so
