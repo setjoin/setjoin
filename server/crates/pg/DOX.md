@@ -160,7 +160,9 @@ executors use the same deployment settings. `protected_audit_*` DB tests prove
 V3 audit hashing, pool isolation and refusal of caller-supplied GUC mutation.
 
 DB fixture teardown keeps FK cascades active; only append-only audit deletion
-uses transaction-local replica mode. Message partition locks are released before
+uses transaction-local replica mode. The RLS matrix removes aliases before
+their mailbox lifecycle rows so the V340 alias trigger can check retention.
+Message partition locks are released before
 atomic mailbox/user deletion. This also removes membership UID-ledger children,
 so subsequent standalone CLI dump/restore sees a valid schema and dataset.
 Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass.

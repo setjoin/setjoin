@@ -177,6 +177,18 @@ BEGIN
         GRANT EXECUTE ON FUNCTION public.backup_upgrade_input() TO setjoin_owner;
         REVOKE ALL ON FUNCTION public.backup_require_authority(bigint) FROM PUBLIC, setjoin_app;
     END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_mailbox_insert_sync()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_mailbox_insert_sync() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_mailbox_delete_guard()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_mailbox_delete_guard() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_mailbox_update_sync()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_mailbox_update_sync() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_alias_sync()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_alias_sync() FROM PUBLIC, setjoin_app;
+    END IF;
     IF to_regprocedure('public.ensure_default_admin(text,text)') IS NOT NULL THEN
         DECLARE
             v_admin_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');

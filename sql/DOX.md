@@ -1339,6 +1339,28 @@ self-attributed assignment atomically with the user and primary mailbox.
 `tests/ensure_admin.pg` pins the single assignment, actor evidence,
 `system.config` reach, and retry idempotency.
 
+[V339](dbschema/V339__account_insert_state.sql) keeps the V201 sender-state
+trigger in the user creator's transaction and role. Its initial row is bound
+to the new user ID. The migration verifies trigger ownership and preserves the
+existing table policies. The mailbox insert trigger retains its separate
+worker authority for lifecycle and address state. It accepts only a row
+inserted into `public.mailboxes`. The application cannot attach that function
+directly. The bootstrap test checks both seeds, the primary address, a
+single assignment on retry, and direct write denial.
+
+[V340](dbschema/V340__mailbox_lifecycle_trigger_ownership.sql) checks the V199
+mailbox update, delete and alias trigger bindings before transferring their
+functions to `setjoin_worker`. Each trigger checks its table, name and event
+before accessing lifecycle or address rows. Role provisioning keeps these
+functions private. Mailbox updates lock the lifecycle row for update. Alias
+writes take shared locks in mailbox ID order. Both paths lock before checking
+retention or changing claims. A primary rename preserves the prior claim when
+the same mailbox keeps that address as an alias. With retention enabled,
+metadata edits leave retained claims unchanged and address changes fail.
+The [trigger tests](tests/mailbox_lifecycle_triggers.pg) exercise these writes
+under FORCE RLS, foreign scope refusal and deletion. Verify both the standard
+test loader and the installed non-superuser owner profile.
+
 ### Identity shadow observation rail (`dbschema/V174__identity_shadow_observation_rail.sql`)
 
 V174 versions the corrected `identity_upgrade_shadow` reducer into the binary-

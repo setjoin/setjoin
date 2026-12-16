@@ -143,7 +143,7 @@ fn rejects_unbalanced_framing_and_nontransactional_work() {
 #[test]
 fn historical_ledger_gaps_are_not_migrations() {
     use setjoin_schema::{compare_ledger, migration_body, MIGRATIONS};
-    let mut versions: Vec<i32> = (1..=338)
+    let mut versions: Vec<i32> = (1..=340)
         .filter(|v| !matches!(v, 136 | 228 | 230 | 231))
         .collect();
     let prefix = compare_ledger(&versions[..135]).unwrap();
@@ -153,14 +153,14 @@ fn historical_ledger_gaps_are_not_migrations() {
     assert!(compare_ledger(&[1, 2, 2]).is_err());
     assert!(compare_ledger(&[1, 3, 2]).is_err());
     assert!(compare_ledger(&[1, 999999]).is_err());
-    assert_eq!(MIGRATIONS.len(), 334);
+    assert_eq!(MIGRATIONS.len(), 336);
     let state = compare_ledger(&versions).unwrap();
-    assert_eq!((state.current, state.expected), (338, 338));
+    assert_eq!((state.current, state.expected), (340, 340));
     assert!(state.pending.is_empty());
     let mut missing = versions.clone();
     missing.remove(177);
     assert!(compare_ledger(&missing).is_err());
-    versions.push(339);
+    versions.push(341);
     assert!(matches!(
         compare_ledger(&versions),
         Err(setjoin_schema::LedgerError::Ahead { .. })

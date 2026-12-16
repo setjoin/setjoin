@@ -2632,7 +2632,14 @@ async fn cleanup_fixtures(owner: &Client) {
     for probe in PROBES.iter().rev() {
         if matches!(
             probe.table,
-            "mailbox_audit_log" | "drive_audit_log" | "agent_audit_log" | "mailboxes" | "users"
+            "mailbox_audit_log"
+                | "drive_audit_log"
+                | "agent_audit_log"
+                // V340 needs the lifecycle row while each alias is removed.
+                // The ordered parent cleanup below deletes it after the aliases.
+                | "mailbox_lifecycle"
+                | "mailboxes"
+                | "users"
         ) {
             continue;
         }
