@@ -408,4 +408,32 @@ mod tests {
         assert_eq!(range.attr("end"), "20261202T000000Z");
         assert_eq!(comps, vec!["VEVENT"]);
     }
+
+    #[test]
+    fn sync_cursor_and_multiget_href_reject_ambiguous_components() {
+        assert_eq!(valid_token("  ").as_deref(), Some(""));
+        assert_eq!(valid_token(" calendars/12/00032 ").as_deref(), Some("32"));
+        for invalid in ["-1", "abc", "calendar/", "9223372036854775808"] {
+            assert_eq!(valid_token(invalid), None);
+        }
+        assert_eq!(
+            parse_event_href("caldav/7/agenda.ics"),
+            Some((7, "agenda".into()))
+        );
+        for bad in ["0/day.ics", "2/.ics", "7/a/b.ics", "missing"] {
+            assert_eq!(parse_event_href(bad), None);
+        }
+        let doc = xml::parse(
+            br#"<c:filter xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+             <d:comp-filter name="VEVENT"/><c:comp-filter name="VTODO"/>
+             <c:comp-filter name="vtodo"/><c:comp-filter name="VCALENDAR"/>
+         </c:filter>"#,
+        )
+        .unwrap();
+        let mut components = Vec::new();
+        let mut range = None;
+        extract_query_filters(&doc, &mut range, &mut components);
+        assert_eq!(components, ["VTODO"]);
+        assert!(range.is_none());
+    }
 }

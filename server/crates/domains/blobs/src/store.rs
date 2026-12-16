@@ -3786,4 +3786,64 @@ mod tests {
         assert_eq!(raw, b"From: a@b.test\r\n\r\nhi");
         assert!(store.smtp_raw("bad-date").await.is_err());
     }
+
+    #[test]
+    fn explicit_regions_keep_private_and_express_hosts_intact() {
+        use super::{normalize_s3_region, regional_s3_endpoint, s3_region_from_url};
+        // Pure URL parsing and rendering. No request is sent.
+        for (host, region) in [
+            ("s3express-control.us-west-2.amazonaws.com", "us-west-2"),
+            ("s3express-usw2-az3.us-west-2.amazonaws.com", "us-west-2"),
+            (
+                "accesspoint.vpce-sample.s3.eu-central-1.vpce.amazonaws.com",
+                "eu-central-1",
+            ),
+            ("s3-fips.us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+        ] {
+            let endpoint = format!("https://{host}");
+            assert_eq!(s3_region_from_url(&endpoint).as_deref(), Some(region));
+            assert_eq!(regional_s3_endpoint(&endpoint, "eu-west-1"), endpoint);
+        }
+        assert_eq!(normalize_s3_region("EU"), "eu-west-1");
+        for host in [
+            "s3express-xx-az2.us-west-2.amazonaws.com",
+            "s3express-usw2-az0.us-west-2.amazonaws.com",
+            "s3express-usw2-az12.us-west-2.amazonaws.com",
+            "sample.elb.us-west-2.amazonaws.com",
+            "s3.us-west-2.amazonaws.com.cn",
+            "a.b.example.test",
+        ] {
+            let endpoint = format!("https://{host}");
+            assert_eq!(s3_region_from_url(&endpoint), None, "{host}");
+            assert_eq!(regional_s3_endpoint(&endpoint, "eu-west-1"), endpoint);
+        }
+    }
+
+    #[test]
+    fn dual_stack_hosts_keep_the_partition_path_and_query() {
+        use super::{regional_s3_endpoint, s3_region_from_url};
+        for host in [
+            "s3.cn-north-1.amazonaws.com.cn",
+            "s3.dualstack.cn-north-1.amazonaws.com.cn",
+        ] {
+            let endpoint = format!("https://{host}/archive/?part=2");
+            assert_eq!(s3_region_from_url(&endpoint).as_deref(), Some("cn-north-1"));
+            assert_eq!(
+                regional_s3_endpoint(&endpoint, "cn-northwest-1"),
+                "https://s3.dualstack.cn-northwest-1.amazonaws.com.cn/archive/?part=2"
+            );
+        }
+        assert_eq!(
+            regional_s3_endpoint("https://s3.amazonaws.com/", "eu-west-1"),
+            "https://s3.dualstack.eu-west-1.amazonaws.com/"
+        );
+        assert_eq!(
+            regional_s3_endpoint("https://s3.amazonaws.com", ""),
+            "https://s3.amazonaws.com"
+        );
+        assert_eq!(
+            regional_s3_endpoint("unconfigured", "us-east-1"),
+            "unconfigured"
+        );
+    }
 }

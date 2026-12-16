@@ -776,3 +776,49 @@ pub async fn handle(
         status_problem(404, "not found", out.c.scheme, &out.id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_contact_columns_override_only_named_fields() {
+        let seed = Mapping {
+            full_name: 3,
+            email: 4,
+            ..Mapping::empty()
+        };
+        let mapped = parse_mapping(
+            r#"{"firstName":2,"lastName":0,"company":1,"jobTitle":5,"phone":6,"notes":7}"#,
+            seed,
+        )
+        .unwrap();
+        assert_eq!(
+            mapped,
+            Mapping {
+                full_name: 3,
+                first_name: 2,
+                last_name: 0,
+                email: 4,
+                company: 1,
+                job_title: 5,
+                phone: 6,
+                notes: 7
+            }
+        );
+        assert_eq!(
+            parse_mapping(r#"{"fullName":-1,"email":8}"#, seed),
+            Some(Mapping {
+                email: 8,
+                ..Mapping::empty()
+            })
+        );
+        for invalid in [
+            r#"{"email":1,"other":2}"#,
+            r#"{"firstName":"1"}"#,
+            r#"{"phone":1,"phone":2}"#,
+        ] {
+            assert_eq!(parse_mapping(invalid, seed), None);
+        }
+    }
+}

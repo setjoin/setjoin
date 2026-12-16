@@ -1,6 +1,5 @@
 //! The submission family's mounted REST actions (#317). The body has no
 //! meaning to Go's handlers; identity and resource scope come from admission.
-use setjoin_http_wire::response::status_problem;
 use super::{reply, JmapCommands};
 use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
@@ -9,6 +8,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, MailboxId, OperationId},
 };
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, Rejection};
 use sha2::{Digest as _, Sha256};
 
@@ -300,5 +300,45 @@ pub(super) fn reducer_status(code: Option<&str>) -> u16 {
         Some("BZ006" | "BZ007" | "BZ020" | "BZ021") => 404,
         Some("BZ011" | "BZ022") => 409,
         _ => 500,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_path_identifies_one_message_and_a_supported_operation() {
+        for (path, kind) in [
+            ("/api/messages/42/undo", Action::Undo),
+            ("/api/messages/42/recall", Action::Recall),
+        ] {
+            let (operation, id) = target(path).unwrap();
+            assert!(operation == kind);
+            assert_eq!(id, "42");
+        }
+        for path in [
+            "/api/messages//undo",
+            "/api/messages/42/extra/recall",
+            "/api/messages/42/other",
+        ] {
+            assert!(target(path).is_none());
+        }
+    }
+
+    #[test]
+    fn message_action_failures_distinguish_permissions_quota_and_conflicts() {
+        for (status, codes) in [
+            (507, &["BZ001", "BZ004", "BZ009"][..]),
+            (403, &["BZ002", "BZ003", "BZ005"]),
+            (404, &["BZ006", "BZ007", "BZ020", "BZ021"]),
+            (409, &["BZ011", "BZ022"]),
+            (500, &["XX000", ""]),
+        ] {
+            for code in codes {
+                assert_eq!(reducer_status(Some(code)), status);
+            }
+        }
+        assert_eq!(reducer_status(None), 500);
     }
 }

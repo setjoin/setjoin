@@ -1075,4 +1075,111 @@ mod tests {
         assert_eq!(v["notCreated"]["r1"]["type"], "notFound");
         assert_eq!(v["notCreated"]["k2"]["type"], "smime_no_cert");
     }
+
+    #[test]
+    fn mixed_message_keeps_header_folding_and_exact_attachment_bytes() {
+        let part = AttachmentPart {
+            filename: "Q1 \"readme\".txt".into(),
+            content_type: "text/plain".into(),
+            content_id: "part-1".into(),
+            disposition: "INLINE".into(),
+            data: b"abc".to_vec(),
+        };
+        let draft = concat!(
+            "Subject: morning\n\tmeeting\n",
+            "MIME-Version: 1.0\n",
+            "Content-Type: text/html\n",
+            "Content-Transfer-Encoding: quoted-printable\n\n",
+            "a=3Db"
+        );
+        let mime =
+            String::from_utf8(assemble_mixed_mime(draft.as_bytes(), &[part]).unwrap()).unwrap();
+        let (head, entity) = mime.split_once("\r\n\r\n").unwrap();
+        let boundary = head
+            .strip_prefix(concat!(
+                "Subject: morning\r\n\tmeeting\r\nMIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\""
+            ))
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap();
+        assert!(!boundary.is_empty());
+        assert_eq!(entity,format!(
+            "--{boundary}\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\na=3Db\r\n\r\n--{boundary}\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline; filename=\"Q1 \\\"readme\\\".txt\"\r\nContent-ID: <part-1>\r\n\r\nYWJj\r\n--{boundary}--\r\n"
+        ));
+        assert_eq!(
+            assemble_mixed_mime(b"Subject: missing separator", &[]),
+            Err("draft missing header/body separator".into())
+        );
+    }
+
+    #[test]
+    fn draft_fallbacks_and_display_addresses_are_unambiguous() {
+        let part = AttachmentPart {
+            filename: String::new(),
+            content_type: String::new(),
+            content_id: String::new(),
+            disposition: String::new(),
+            data: vec![255],
+        };
+        let mime = String::from_utf8(
+            assemble_mixed_mime(b"Subject: draft\nMalformed\n\nbody\n", &[part]).unwrap(),
+        )
+        .unwrap();
+        assert!(!mime.contains("Malformed"));
+        assert!(mime.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody\n"));
+        assert!(mime.contains("\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment\r\n\r\n/w==\r\n"));
+        assert_eq!(
+            unfold_header_lines(b"\nSubject: Hi\r\n\tagain\r\n"),
+            [b"Subject: Hi\r\n\tagain".to_vec()]
+        );
+        assert_eq!(
+            canonicalize_addr("  Lee <A@Example.Test> "),
+            "a@example.test"
+        );
+        assert_eq!(canonicalize_addr(" Lee <> "), "lee <>");
+        assert!(extract_json_emails(&Value::Null).is_empty());
+        assert_eq!(
+            extract_json_emails(
+                &json!([null, {"email":"a@test.invalid"},{"email":""},{"name":"B"},{"email":"b@test.invalid"}])
+            ),
+            ["a@test.invalid", "b@test.invalid"]
+        );
+    }
+
+    #[test]
+    fn missing_recipient_metadata_is_local_to_the_failed_item() {
+        let result = smime_not_created(
+            smime::REASON_ENCRYPT_NO_CERT,
+            &["a@example.test".into(), "b@example.test".into()],
+        );
+        assert_eq!(
+            result,
+            json!({
+                "type":smime::REASON_ENCRYPT_NO_CERT,
+                "description":"Encryption was requested but no usable certificate is available for one or more recipients.",
+                "addresses":["a@example.test","b@example.test"]
+            })
+        );
+        for (kind, detail) in [
+            (smime::REASON_NO_MATCHING_CERT,"S/MIME signing was requested but none of your certificates matches the From address."),
+            (smime::REASON_ENCRYPT_NO_JOURNAL_CERT,"Encryption was requested but no journal certificate is configured, and this domain requires journaling."),
+            ("unknown","S/MIME signing failed.")
+        ] {
+            assert_eq!(smime_not_created(kind,&[]),json!({"type":kind,"description":detail}));
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_draft_and_external_object_reference_have_distinct_read_paths() {
+        let original = "Subject: note\n\ncontent\n";
+        assert_eq!(
+            raw_from_ref(None, original).await.unwrap(),
+            original.as_bytes()
+        );
+        assert_eq!(
+            raw_from_ref(None, "revisions/1").await,
+            Err("object store not configured".into())
+        );
+    }
 }
