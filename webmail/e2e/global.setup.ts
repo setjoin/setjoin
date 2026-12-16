@@ -41,6 +41,7 @@ async function saveState(request: APIRequestContext, file: string, emails: strin
 // and the auth-noise window trips authLimit / the auth_failure_rate health
 // check. One place, pattern-scoped to test-generated names only.
 setup('reset run-generated data to the seed baseline', async () => {
+  const workerEmails = WORKER_USERS.map((u) => `'${u.email}'`).join(', ');
   psql(`
     DELETE FROM mailbox_delegates d
     USING mailboxes owner_mailbox, users owner_user, users delegate_user
@@ -51,29 +52,29 @@ setup('reset run-generated data to the seed baseline', async () => {
       AND delegate_user.email IN ('bob@test.local', 'admin@test.local');
     DELETE FROM reminders WHERE title LIKE 'E2E %';
     DELETE FROM reminders r USING mailboxes m
-      WHERE r.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE r.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM calendar_events WHERE title LIKE 'E2E %';
     DELETE FROM calendar_events ce USING calendars c, mailboxes m
-      WHERE ce.calendar_id = c.id AND c.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE ce.calendar_id = c.id AND c.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM tasks WHERE title LIKE 'E2E %' OR title LIKE 'e2e-%';
     DELETE FROM tasks t USING mailboxes m
-      WHERE t.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE t.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM tags WHERE name LIKE 'e2e-label-%' OR name LIKE 'dbg-%';
     DELETE FROM tags tg USING mailboxes m
-      WHERE tg.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local' AND tg.tag_type = 'user';
+      WHERE tg.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails}) AND tg.tag_type = 'user';
     DELETE FROM contacts WHERE display_name LIKE 'E2E %';
     DELETE FROM contacts ct USING addressbooks ab, mailboxes m
-      WHERE ct.addressbook_id = ab.id AND ab.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE ct.addressbook_id = ab.id AND ab.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM rules ru USING mailboxes m
-      WHERE ru.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE ru.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM rule_applications ra USING mailboxes m
-      WHERE ra.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE ra.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM user_sender_list usl USING mailboxes m
-      WHERE usl.user_id = m.user_id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE usl.user_id = m.user_id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM booking_pages bp USING mailboxes m
-      WHERE bp.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE bp.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM email_templates et USING mailboxes m
-      WHERE et.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+      WHERE et.mailbox_id = m.id AND m.is_primary AND m.email IN (${workerEmails});
     DELETE FROM login_events WHERE user_id IN (
       SELECT id FROM users WHERE email LIKE '%@test.local'
     );

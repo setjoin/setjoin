@@ -297,11 +297,32 @@ impl Call<'_> {
         action: &str,
         details: Value,
     ) -> Result<(), BoxError> {
-        let mailbox = self.owner.mailbox;
+        self.mailbox_mutation(
+            s,
+            after,
+            window,
+            changes,
+            self.owner.mailbox,
+            action,
+            details,
+        )
+    }
+
+    fn mailbox_mutation(
+        &self,
+        s: &mut Value,
+        after: &Value,
+        window: &Window,
+        changes: &mut Changes,
+        mailbox: i64,
+        action: &str,
+        details: Value,
+    ) -> Result<(), BoxError> {
         let state = row_mut(&mut s["states"], "mailbox_id", &json!(mailbox))?;
         increment(&mut state["rule_seq"])?;
+        let next_idx = items(&s["mailbox_audit"])?.len();
         let audit = items(&after["mailbox_audit"])?
-            .last()
+            .get(next_idx)
             .ok_or("missing mailbox audit")?;
         let id = audit["id"]
             .as_i64()
@@ -378,12 +399,37 @@ impl Call<'_> {
             if deleting {
                 rows(&mut s["rules"])?.retain(|r| r["id"] != id);
             } else {
+                if !personal {
+                    if let Some(mb) = body.get("mailboxId") {
+                        if mb.is_number()
+                            || (mb.is_null() && body.get("isTransportRule") == Some(&json!(true)))
+                        {
+                            stored["mailbox_id"] = mb.clone();
+                        }
+                    }
+                    if let Some(tr) = body.get("isTransportRule") {
+                        stored["is_transport_rule"] = tr.clone();
+                    }
+                }
                 patch(stored, &body);
                 stored["updated_at"] =
                     window.stamp(&row(&after["rules"], "id", &json!(id))?["updated_at"])?;
                 new = rule_projection(stored, true);
             }
         }
+        let binding = |v: &Value| -> Option<i64> {
+            if v["is_transport_rule"] == true {
+                None
+            } else {
+                v["mailbox_id"].as_i64()
+            }
+        };
+        let old_mailbox = if creating { None } else { binding(&old) };
+        let new_mailbox = if deleting {
+            None
+        } else {
+            binding(row(&s["rules"], "id", &json!(id))?)
+        };
         let mailbox = if deleting {
             &old["mailbox_id"]
         } else {
@@ -402,9 +448,40 @@ impl Call<'_> {
         if !personal && self.fault != Some("no-audit") {
             changes.audit.push(audit(actor, name, "rule", id, old, new));
         }
-        if personal || from_template {
-            let kind = if from_template { "rule.create" } else { name };
-            self.owner_mutation(s, after, window, changes, kind, json!({"rule_id":id}))?;
+        let details = json!({"rule_id":id});
+        if creating {
+            if let Some(mb) = new_mailbox {
+                self.mailbox_mutation(s, after, window, changes, mb, "rule.create", details)?;
+            }
+        } else if deleting {
+            if let Some(old_mb) = old_mailbox {
+                self.mailbox_mutation(s, after, window, changes, old_mb, "rule.delete", details)?;
+            }
+        } else {
+            if let Some(mb) = new_mailbox {
+                self.mailbox_mutation(
+                    s,
+                    after,
+                    window,
+                    changes,
+                    mb,
+                    "rule.update",
+                    details.clone(),
+                )?;
+            }
+            if let Some(old_mb) = old_mailbox {
+                if new_mailbox != Some(old_mb) {
+                    self.mailbox_mutation(
+                        s,
+                        after,
+                        window,
+                        changes,
+                        old_mb,
+                        "rule.delete",
+                        details,
+                    )?;
+                }
+            }
         }
         if self.fault == Some("double-bump") {
             let owner = row_mut(&mut s["states"], "mailbox_id", &json!(self.owner.mailbox))?;

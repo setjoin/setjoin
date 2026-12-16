@@ -5,6 +5,23 @@ import { apiToken, loginAs, psql, reloadAfterServiceWorkerControl } from './help
 const rules = '/api/settings/rules';
 const exception = { operator: 'NOT', conditions: [{ field: 'protected', op: 'is_true' }] };
 
+async function runCleanup(steps: Array<() => Promise<void>>, label: string) {
+	const errors: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (err) {
+			errors.push(err);
+		}
+	}
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		throw new AggregateError(errors, `Multiple cleanup steps failed in ${label}`);
+	}
+}
+
 type SenderLists = { safe: string[]; blocked: string[]; generation: string };
 
 async function readSenders(request: APIRequestContext, token: string): Promise<SenderLists> {
@@ -226,22 +243,33 @@ test.describe('Personal rule preview @user-parallel', () => {
 			expect(psql(`SELECT message_id FROM rule_applications WHERE mailbox_id=${mailbox}
 				AND rule_id=${ruleId} AND sweep_id='${actionId}'`)).toBe(ordinaryId);
 		} finally {
-			if (baselineSenders) {
-				await writeSenders(request, token, baselineSenders.safe, baselineSenders.blocked);
-			}
-			if (ruleId) {
-				const deleted = await request.delete(`${rules}/${ruleId}`, {
-					headers: { Authorization: `Bearer ${token}` }
-				});
-				expect(deleted.status()).toBe(204);
-			}
-			if (ids.length) {
-				// Destruction first moves an Inbox or archived message to Trash.
-				for (const phase of ['trash', 'destroy']) {
-					const result = await setEmail(request, token, mailbox, { destroy: ids });
-					expect(result.destroyed, phase).toEqual(expect.arrayContaining(ids));
-				}
-			}
+			await runCleanup(
+				[
+					async () => {
+						if (baselineSenders) {
+							await writeSenders(request, token, baselineSenders.safe, baselineSenders.blocked);
+						}
+					},
+					async () => {
+						if (ruleId) {
+							const deleted = await request.delete(`${rules}/${ruleId}`, {
+								headers: { Authorization: `Bearer ${token}` }
+							});
+							expect(deleted.status()).toBe(204);
+						}
+					},
+					async () => {
+						if (ids.length) {
+							// Destruction first moves an Inbox or archived message to Trash.
+							for (const phase of ['trash', 'destroy']) {
+								const result = await setEmail(request, token, mailbox, { destroy: ids });
+								expect(result.destroyed, phase).toEqual(expect.arrayContaining(ids));
+							}
+						}
+					}
+				],
+				'rule-replay'
+			);
 		}
 	});
 });

@@ -73,8 +73,15 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     read_checked(path, limit, true)
 }
 
-fn inventory(root: &Path) -> Result<BTreeMap<String, FileRecord>> {
-    ancestry(root)?;
+fn inventory_mode(root: &Path, require_root: bool) -> Result<BTreeMap<String, FileRecord>> {
+    if require_root {
+        ancestry(root)?;
+    } else {
+        if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("unsafe package directory".into());
+        }
+        controlled_mode(root, true, false)?;
+    }
     let mut entries = BTreeMap::new();
     let mut stack = vec![root.to_owned()];
     while let Some(dir) = stack.pop() {
@@ -92,11 +99,11 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, FileRecord>> {
                 .map_err(|e| e.to_string())?
                 .is_dir()
             {
-                controlled(&path, true)?;
+                controlled_mode(&path, true, require_root)?;
                 stack.push(path);
                 continue;
             }
-            let m = controlled(&path, false)?;
+            let m = controlled_mode(&path, false, require_root)?;
             let (sha256, size) = setjoin_backup::file_digest(&path)?;
             entries.insert(
                 name.to_owned(),
@@ -111,12 +118,18 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, FileRecord>> {
     }
     Ok(entries)
 }
-pub(super) fn legacy_hash(root: &Path) -> Result<String> {
+fn inventory(root: &Path) -> Result<BTreeMap<String, FileRecord>> {
+    inventory_mode(root, true)
+}
+pub(super) fn legacy_hash_mode(root: &Path, require_root: bool) -> Result<String> {
     let mut h = Sha256::new();
-    for (name, r) in inventory(root)? {
+    for (name, r) in inventory_mode(root, require_root)? {
         h.update(format!("{name}\0{}\0{}\0{}\n", r.mode, r.size, r.sha256));
     }
     Ok(setjoin_backup::hex(&h.finalize()))
+}
+pub(super) fn legacy_hash(root: &Path) -> Result<String> {
+    legacy_hash_mode(root, true)
 }
 
 pub(super) fn verify(root: &Path, r: &Release, candidate: bool) -> Result<()> {

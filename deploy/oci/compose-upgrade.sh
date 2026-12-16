@@ -864,6 +864,8 @@ def run():
     require(pending or not present(FENCE), "orphaned maintenance interlock")
     active = active_path()
     prepare_state()
+    if present(LEGACY_BACKUP_ENV):
+        verify_legacy_backup_env()
 
     try:
         result = verify_candidate()

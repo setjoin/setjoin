@@ -29,6 +29,23 @@ async function setEmail(
 
 type SenderLists = { safe: string[]; blocked: string[]; generation: string };
 
+async function runCleanup(steps: Array<() => Promise<void>>, label: string) {
+	const errors: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (err) {
+			errors.push(err);
+		}
+	}
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		throw new AggregateError(errors, `Multiple cleanup steps failed in ${label}`);
+	}
+}
+
 async function readSenders(request: APIRequestContext, token: string): Promise<SenderLists> {
 	const res = await request.get('/api/settings/senders', {
 		headers: { Authorization: `Bearer ${token}` }
@@ -153,19 +170,30 @@ test.describe('Unsaved mail policy previews @admin', () => {
 				id: ruleId, enabled: false, conditions: [{ field: 'subject', op: 'contains', value: subject }]
 			}));
 		} finally {
-			if (ruleId) {
-				const removed = await page.request.delete(`/api/admin/rules/${ruleId}`);
-				expect(removed.status()).toBe(204);
-			}
-			if (baselineSenders) {
-				await writeSenders(request, workerToken, baselineSenders.safe, baselineSenders.blocked);
-			}
-			if (ids.length) {
-				for (const phase of ['trash', 'destroy']) {
-					const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
-					expect(deleted.destroyed, phase).toEqual(expect.arrayContaining(ids));
-				}
-			}
+			await runCleanup(
+				[
+					async () => {
+						if (ruleId) {
+							const removed = await page.request.delete(`/api/admin/rules/${ruleId}`);
+							expect(removed.status()).toBe(204);
+						}
+					},
+					async () => {
+						if (baselineSenders) {
+							await writeSenders(request, workerToken, baselineSenders.safe, baselineSenders.blocked);
+						}
+					},
+					async () => {
+						if (ids.length) {
+							for (const phase of ['trash', 'destroy']) {
+								const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
+								expect(deleted.destroyed, phase).toEqual(expect.arrayContaining(ids));
+							}
+						}
+					}
+				],
+				'transport preview'
+			);
 		}
 	});
 
@@ -268,15 +296,24 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			});
 			expect(rule.status()).toBe(403);
 		} finally {
-			if (baselineSenders) {
-				await writeSenders(request, workerToken, baselineSenders.safe, baselineSenders.blocked);
-			}
-			if (ids.length) {
-				for (const phase of ['trash', 'destroy']) {
-					const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
-					expect(deleted.destroyed, phase).toEqual(expect.arrayContaining(ids));
-				}
-			}
+			await runCleanup(
+				[
+					async () => {
+						if (baselineSenders) {
+							await writeSenders(request, workerToken, baselineSenders.safe, baselineSenders.blocked);
+						}
+					},
+					async () => {
+						if (ids.length) {
+							for (const phase of ['trash', 'destroy']) {
+								const deleted = await setEmail(request, workerToken, mailbox, { destroy: ids });
+								expect(deleted.destroyed, phase).toEqual(expect.arrayContaining(ids));
+							}
+						}
+					}
+				],
+				'DLP preview'
+			);
 		}
 	});
 });

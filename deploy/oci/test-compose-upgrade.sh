@@ -829,7 +829,11 @@ mailctl_bin = os.environ.get("MAILCTL_BIN", "").strip()
 if mailctl_bin:
     cli_home = compose_dir / "cli-home"
     (cli_home / ".mailctl").mkdir(parents=True)
-    (cli_home / ".mailctl/config.yaml").write_text("accounts:\n  op:\n    server: http://127.0.0.1:18090\nactive: op\n")
+    (cli_home / ".mailctl/config.yaml").write_text(
+        "server: http://127.0.0.1:18090\n"
+        "auth:\n"
+        "  token: test-operator-token\n"
+    )
     (cli_home / ".mailctl/config.yaml").chmod(0o600)
     cli_rec = compose_dir / "cli-rec"
     cli_rec.mkdir()
@@ -840,6 +844,7 @@ if mailctl_bin:
     base_cli_env = {
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(cli_home),
+        "MAILCTL_TOKEN": "test-operator-token",
         "BACKUP_BUCKET": "setjoin-rec",
         "BACKUP_ENDPOINT": "https://s3.internal.test:9000",
         "BACKUP_REGION": "eu-central-1",
@@ -864,6 +869,11 @@ if mailctl_bin:
     )
     assert with_dsn.returncode != 0
     assert "direct DB_BACKUP_DSN is required" not in with_dsn.stderr, with_dsn.stderr
+    assert "authenticated operator token required" not in with_dsn.stderr, with_dsn.stderr
+    assert (
+        "/operator/backup/context" in with_dsn.stderr
+        or "error sending request" in with_dsn.stderr
+    ), (with_dsn.returncode, with_dsn.stderr)
 
 # Pre-V336 legacy adoption in Compose requires candidate CLI recovery creation,
 # fails closed without a private 0600 legacy-backup.env before SQL commit,
@@ -909,9 +919,11 @@ assert "unqualified pre-package source" not in res_missing.stderr, res_missing.s
 assert "DB_BACKUP_DSN" in res_missing.stderr, res_missing.stderr
 missing_leg_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
 missing_leg_env.chmod(0o644)
+log_file.write_text("")
 res_mode = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
 assert "unqualified pre-package source" not in res_mode.stderr, res_mode.stderr
 assert "expected mode 0600" in res_mode.stderr, res_mode.stderr
+assert log_file.read_text() == "", f"expected legacy env validation before any docker call: {log_file.read_text()}"
 missing_leg_env.chmod(0o600)
 # Even with 0600 legacy-backup.env present, upgrade fails closed until candidate legacy-backup creates proof,
 # and the missing-proof guidance specifically directs operators to --profile legacy-backup.
@@ -987,10 +999,41 @@ s.update(
     recovery_expires=None,
 )
 state_file.write_text(json.dumps(s))
-# R2-P2-01: While legacy-backup.env still exists (including applying phase retries), ownership/mode is still checked.
+# R2-P2-01 / R3-P2-02: While legacy-backup.env still exists (including applying and post-switch activating retries),
+# ownership/mode is checked before any Compose call.
 missing_leg_env.chmod(0o644)
+log_file.write_text("")
 res_applying_bad_mode = run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
 assert "expected mode 0600" in res_applying_bad_mode.stderr, res_applying_bad_mode.stderr
+assert log_file.read_text() == "", f"expected applying check before any docker call: {log_file.read_text()}"
+missing_leg_env.unlink()
+run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.5-{sha_17}"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+
+# Post-switch 'activating' retry (current already points to dest_17, legacy=False):
+# present 0o644 legacy-backup.env still fails before Compose, and once unlinked the retry finishes cleanly.
+(tmp / "opt/setjoin/.package-pending").write_text(json.dumps({
+    "format": "setjoin.package-pending.v1",
+    "phase": "activating",
+    "fromReleaseId": "2027.7.0",
+    "fromSchema": 335,
+    "toReleaseId": "2027.12.5",
+    "manifestSha256": sha_17,
+    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
+}) + "\n")
+(tmp / "opt/setjoin/.package-pending").chmod(0o600)
+(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps({
+    "manifestSha256": sha_17,
+    "listeners": ["setjoind.socket", "setjoin-imap.socket"],
+}) + "\n")
+(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
+missing_leg_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
+missing_leg_env.chmod(0o644)
+log_file.write_text("")
+res_post_switch_bad_mode = run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+assert "expected mode 0600" in res_post_switch_bad_mode.stderr, res_post_switch_bad_mode.stderr
+assert log_file.read_text() == "", f"expected post-switch check before any docker call: {log_file.read_text()}"
 missing_leg_env.unlink()
 run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
 assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.5-{sha_17}"

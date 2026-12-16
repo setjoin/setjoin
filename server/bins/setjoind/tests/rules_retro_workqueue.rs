@@ -997,3 +997,333 @@ async fn real_chunked_sweep_mid_chunk_failure_retry_preserves_cursor_dedup_and_t
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+#[tokio::test]
+async fn cross_owner_transfer_vs_personal_create_respects_99_rule_cap_and_no_deadlock(
+) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("rules-xfer-cap-race") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "xfer-cap-admin").await?;
+    let b = fixture::account(&owner, "xfer-cap-target").await?;
+    let role_name = format!("rules-xfer-cap-{}", a.user);
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let rg_id: i64 = owner
+            .query_one(
+                "INSERT INTO public.admin_role_groups(name, permissions, domain_scope)
+                 VALUES ($1, ARRAY['mail.pipeline'], NULL) RETURNING id",
+                &[&role_name],
+            )
+            .await?
+            .get(0);
+        owner
+            .execute(
+                "INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+                 VALUES ($1, $2, $1, false)",
+                &[&a.user, &rg_id],
+            )
+            .await?;
+
+        let c1 = db.connect().await?;
+        let c2 = db.connect().await?;
+
+        for round in 0..6 {
+            owner
+                .execute(
+                    "DELETE FROM public.rules WHERE mailbox_id = $1 AND NOT is_transport_rule",
+                    &[&b.mailbox],
+                )
+                .await?;
+            owner
+                .execute(
+                    "INSERT INTO public.rules (mailbox_id, name)
+                     SELECT $1, 'b-pad-' || g FROM generate_series(1, 99) AS g",
+                    &[&b.mailbox],
+                )
+                .await?;
+            let src_rule: i64 = owner
+                .query_one(
+                    "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
+                     VALUES ($1, $2, true, 1, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)
+                     RETURNING id",
+                    &[&a.mailbox, &format!("xfer-src-{round}")],
+                )
+                .await?
+                .get(0);
+
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let b_xfer = barrier.clone();
+            let b_cre = barrier;
+            let (u_a, dst_mb, u_b) = (a.user, b.mailbox, b.user);
+
+            let f_xfer = async {
+                b_xfer.wait().await;
+                c1.query_one(
+                    "SELECT public.rule_config_update($1, $2, $3, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)",
+                    &[&u_a, &src_rule, &dst_mb],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+            };
+            let f_cre = async {
+                b_cre.wait().await;
+                c2.query_one(
+                    "SELECT public.rule_personal_create($1, $2, 'b-personal-100', true, 0, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)",
+                    &[&dst_mb, &u_b],
+                )
+                .await
+                .map(|r| r.get::<_, i64>(0))
+            };
+
+            let (r_xfer, r_cre) = tokio::join!(f_xfer, f_cre);
+            let mut winners = 0usize;
+            let mut cap_rejects = 0usize;
+
+            match r_xfer {
+                Ok(ok) => {
+                    assert!(ok, "cross-owner transfer in round {round} returned false");
+                    winners += 1;
+                }
+                Err(err) => {
+                    let db_err = err.as_db_error().ok_or("expected db error on xfer")?;
+                    assert_ne!(db_err.code().code(), "40P01", "deadlock in xfer round {round}: {db_err:?}");
+                    assert_eq!(db_err.code().code(), "23514", "unexpected sqlstate on xfer: {db_err:?}");
+                    assert!(
+                        db_err.message().contains("rule limit reached for this mailbox"),
+                        "unexpected xfer cap message: {}",
+                        db_err.message()
+                    );
+                    cap_rejects += 1;
+                }
+            }
+            match r_cre {
+                Ok(_id) => {
+                    winners += 1;
+                }
+                Err(err) => {
+                    let db_err = err.as_db_error().ok_or("expected db error on personal create")?;
+                    assert_ne!(db_err.code().code(), "40P01", "deadlock in create round {round}: {db_err:?}");
+                    assert_eq!(db_err.code().code(), "23514", "unexpected sqlstate on create: {db_err:?}");
+                    assert!(
+                        db_err.message().contains("rule limit reached for this mailbox"),
+                        "unexpected create cap message: {}",
+                        db_err.message()
+                    );
+                    cap_rejects += 1;
+                }
+            }
+
+            assert_eq!(winners, 1, "expected 1 winner in round {round}");
+            assert_eq!(cap_rejects, 1, "expected 1 cap rejection in round {round}");
+            let count_after: i64 = owner
+                .query_one(
+                    "SELECT count(*) FROM public.rules WHERE mailbox_id = $1 AND NOT is_transport_rule",
+                    &[&b.mailbox],
+                )
+                .await?
+                .get(0);
+            assert_eq!(count_after, 100, "mailbox B count exceeded 100 in round {round}");
+        }
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = owner
+        .execute(
+            "DELETE FROM public.admin_role_assignments WHERE user_id = $1",
+            &[&a.user],
+        )
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM public.admin_role_groups WHERE name = $1",
+            &[&role_name],
+        )
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2)",
+            &[
+                &format!("mailbox:{}:0:Rule", a.mailbox),
+                &format!("mailbox:{}:0:Rule", b.mailbox),
+            ],
+        )
+        .await;
+    let _ = fixture::remove(&owner, &b).await;
+    let _ = fixture::remove(&owner, &a).await;
+    match result {
+        Ok(res) => res,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
+async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
+) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("rules-scope-retry") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "scope-retry-a").await?;
+    let mb_high: i64 = owner
+        .query_one(
+            "INSERT INTO public.mailboxes (user_id, domain_id, email, display_name, is_primary)
+             SELECT $1, domain_id, $2, 'Scope Retry High', false FROM public.mailboxes WHERE id = $3 RETURNING id",
+            &[
+                &a.user,
+                &format!("scope-retry-hi-{}@test.local", a.user),
+                &a.mailbox,
+            ],
+        )
+        .await?
+        .get(0);
+    let mb_low = a.mailbox;
+    assert!(mb_low < mb_high);
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut locker = db.connect().await?;
+        let contender = db.connect().await?;
+        let contender_pid: i32 = contender.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+
+        // 1. Force rule_config_update through the subtransaction retry branch after a concurrent
+        // high->low mailbox move while contender is blocked waiting on mb_high.
+        let upd_rule: i64 = owner
+            .query_one(
+                "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
+                 VALUES ($1, 'scope-retry-upd', true, 1, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)
+                 RETURNING id",
+                &[&mb_high],
+            )
+            .await?
+            .get(0);
+        {
+            let tx = locker.transaction().await?;
+            tx.query_one("SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE", &[&mb_high])
+                .await?;
+            let (uid, mb_dst) = (a.user, mb_high);
+            let upd_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&uid, &upd_rule];
+            let upd_fut = contender.query_one(
+                "SELECT public.rule_config_update($1, $2, NULL, 'Retried Rename', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+                &upd_params,
+            );
+            tokio::pin!(upd_fut);
+            let mut blocked = false;
+            let mut early_res = None;
+            for _ in 0..40 {
+                tokio::select! {
+                    res = &mut upd_fut => {
+                        early_res = Some(res);
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                        let wait_type: Option<String> = owner
+                            .query_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1", &[&contender_pid])
+                            .await?
+                            .get(0);
+                        if wait_type.as_deref() == Some("Lock") {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(early_res.is_none() && blocked, "expected rule_config_update to block on mb_high");
+            tx.execute("UPDATE public.rules SET mailbox_id = $1 WHERE id = $2", &[&mb_low, &upd_rule])
+                .await?;
+            tx.commit().await?;
+            assert!(mb_dst == mb_high);
+            let ok = upd_fut.await?.get::<_, bool>(0);
+            assert!(ok, "rule_config_update should converge via subtransaction retry after scope move");
+            let updated_row = owner
+                .query_one("SELECT mailbox_id, name FROM public.rules WHERE id = $1", &[&upd_rule])
+                .await?;
+            assert_eq!(updated_row.get::<_, i64>(0), mb_low);
+            assert_eq!(updated_row.get::<_, String>(1), "Retried Rename");
+        }
+
+        // 2. Force rule_config_delete through the subtransaction retry branch after a concurrent high->low move.
+        let del_rule: i64 = owner
+            .query_one(
+                "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
+                 VALUES ($1, 'scope-retry-del', true, 1, 'server', '[]'::jsonb, '[{\"type\":\"flag\"}]'::jsonb, false)
+                 RETURNING id",
+                &[&mb_high],
+            )
+            .await?
+            .get(0);
+        {
+            let tx = locker.transaction().await?;
+            tx.query_one("SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE", &[&mb_high])
+                .await?;
+            let uid = a.user;
+            let del_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&uid, &del_rule];
+            let del_fut = contender.query_one(
+                "SELECT public.rule_config_delete($1, $2)",
+                &del_params,
+            );
+            tokio::pin!(del_fut);
+            let mut blocked = false;
+            let mut early_res = None;
+            for _ in 0..40 {
+                tokio::select! {
+                    res = &mut del_fut => {
+                        early_res = Some(res);
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                        let wait_type: Option<String> = owner
+                            .query_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1", &[&contender_pid])
+                            .await?
+                            .get(0);
+                        if wait_type.as_deref() == Some("Lock") {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(early_res.is_none() && blocked, "expected rule_config_delete to block on mb_high");
+            tx.execute("UPDATE public.rules SET mailbox_id = $1 WHERE id = $2", &[&mb_low, &del_rule])
+                .await?;
+            tx.commit().await?;
+            let deleted = del_fut.await?.get::<_, bool>(0);
+            assert!(deleted, "rule_config_delete should converge via subtransaction retry after scope move");
+            let remaining: i64 = owner
+                .query_one("SELECT count(*) FROM public.rules WHERE id = $1", &[&del_rule])
+                .await?
+                .get(0);
+            assert_eq!(remaining, 0);
+        }
+
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = owner
+        .execute(
+            "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2)",
+            &[
+                &format!("mailbox:{}:0:Rule", mb_low),
+                &format!("mailbox:{}:0:Rule", mb_high),
+            ],
+        )
+        .await;
+    let _ = owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM public.mailbox_audit_log WHERE mailbox_id = {mb_high}; COMMIT;"
+        ))
+        .await;
+    let _ = owner
+        .execute("DELETE FROM public.mailboxes WHERE id = $1", &[&mb_high])
+        .await;
+    let _ = fixture::remove(&owner, &a).await;
+    match result {
+        Ok(res) => res,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
