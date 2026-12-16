@@ -14,6 +14,10 @@ use setjoin_pg::rls_preflight::{
 };
 use tokio_postgres::NoTls;
 
+#[cfg(feature = "operator")]
+#[path = "rls_preflight/owner_ledger.rs"]
+mod owner_ledger;
+
 async fn connect(dsn: &str) -> tokio_postgres::Client {
     let (client, conn) = tokio_postgres::connect(dsn, NoTls)
         .await
@@ -160,9 +164,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         //    (never touching bootstrap pg_catalog / extension objects) and temporarily
         //    enable LOGIN on setjoin_owner to exercise the exact non-superuser
         //    locked migration owner-safe pass (zero 42501!).
-        super_client
-            .batch_execute(
-                "DO $$
+        let handover = "DO $$
                 DECLARE r record;
                 BEGIN
                   ALTER SCHEMA public OWNER TO pg_database_owner;
@@ -208,10 +210,13 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                     EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_owner', r.sig);
                   END LOOP;
                 END $$;
-                ALTER MATERIALIZED VIEW public.antiphish_contact_graph OWNER TO setjoin_worker;
+                ALTER MATERIALIZED VIEW public.antiphish_contact_graph OWNER TO setjoin_worker;";
+        super_client
+            .batch_execute(&format!(
+                "{handover}
                 ALTER FUNCTION public.drive_member_role(bigint,bigint) OWNER TO setjoin_owner;
                 GRANT EXECUTE ON FUNCTION public.drive_member_role(bigint,bigint) TO PUBLIC;",
-            )
+            ))
             .await
             .expect("prepare non-superuser setjoin_owner fixture");
 
@@ -267,6 +272,25 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             .iter()
             .any(|d| d.signature.contains("drive_member_role")));
 
+        #[cfg(feature = "operator")]
+        let mut locked = {
+            let locked = setjoin_pg::operator::OperatorConnection::connect(&owner_dsn)
+                .await
+                .unwrap()
+                .lock_schema(&disposable_db)
+                .await
+                .unwrap();
+            // The existing ARCH-018 drift must block migration before the owner repair.
+            let error = locked.verify_source().await.unwrap_err();
+            assert!(
+                error.contains("schema owner preflight failed")
+                    && error.contains("drive_member_role"),
+                "{error}"
+            );
+            locked.check_lock().await.unwrap();
+            locked
+        };
+
         // Owner-safe pass: Pass 1 is verify-only (pass1_executed == false, no 42501!),
         // ARCH-018 helper repaired via apply_worker_ownership, Pass 2 grants + carve-outs succeed!
         let owner_prov = provision_roles_and_verify_client(&mut owner_client, None)
@@ -311,12 +335,6 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                 .lock_schema("wrong_database")
                 .await
                 .is_err());
-            let mut locked = connect_owner()
-                .await
-                .unwrap()
-                .lock_schema(&disposable_db)
-                .await
-                .unwrap();
             let pid = locked.backend_pid();
             let contender = connect_owner()
                 .await
@@ -373,6 +391,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                 .apply_package_batch(&[336], &[], Some(&rel_b), |_| Ok(()))
                 .await
                 .is_err());
+            owner_ledger::exercise(&admin, &e2e_dsn, &owner_dsn, handover).await;
             let stopped: bool = super_client
                 .query_one(
                     "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
