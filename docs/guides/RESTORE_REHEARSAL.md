@@ -59,8 +59,12 @@ present or same-sized object is not sufficient.
    `SELECT system_identifier FROM pg_control_system();`; they must differ.
 2. Provision the standard Setjoin owner, worker and app roles on the
    target, then restore the manifest-bound custom dump with `pg_restore`.
-3. Restore configuration with its encrypted marker preserved and make the
-   protected configuration key available only to the isolated services.
+3. Preserve the `encrypted` flag and give only the isolated services access to
+   the protected configuration key. The [auth service](../../server/bins/auth/DOX.md#runtime)
+   also needs the source installation's `JWT_SECRET` from the same cutoff to
+   open the signing keys stored in PostgreSQL.
+   `mailctl backup verify` does not test that decryption. If startup reports
+   `open signing key`, stop and check the secret against the recovery point.
 4. Restore every manifest-bound blob into the isolated namespace. Do not point
    the target at the production bucket, even read-only.
 5. Start the target in setup mode with outbound SMTP, push, webhooks,
