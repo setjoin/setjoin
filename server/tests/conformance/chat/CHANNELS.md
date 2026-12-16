@@ -52,7 +52,17 @@ The `send_url_` cases check disabled enrichment, cache hits, failed claims,
 foreign and invalid-type denials, malformed path escapes, raw query escapes
 and repeats (#418). After 30 ordinary sends, the first sender must skip
 enrichment while a second member can still enrich. The test waits for
-detached cache and apply effects before comparing them. Both COMMIT cuts
+detached cache and apply effects before comparing them.
+
+The budget case keeps its eleven PostgreSQL subscriptions for all 32 requests.
+Each request takes fresh snapshots and checks its own audit and receipt window.
+Drain every subscription through its sentinel, including quiet channels.
+The next request must see late notifications. Verify the channel set when
+handing it back. Keep the first 31 sends inside one SQL minute and the
+60-second admission window. Before the federation sender runs, the outbox row
+must have a null `sent_operation` as well as a null `acked_at`.
+
+Both COMMIT cuts
 send a cached URL and require 503 without an operation ID or enrichment.
 On a fresh connection, verify the sender's conversation list and send a
 typing request.

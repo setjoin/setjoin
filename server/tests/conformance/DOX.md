@@ -57,6 +57,13 @@ The [helper](src/lib.rs) forwards only the coverage lane's per-process
 `LLVM_PROFILE_FILE`. `OwnedChild::spawn` and `CommandBootExt` handle this
 centrally. Supply the fixture's own settings separately.
 
+The nine agent end-to-end cases that start a host call
+[`OwnedChild::finish_checked`](../../bins/setjoind/tests/common/host_fixture.rs)
+while their peers and notification socket are live. Check for a successful
+exit and one `STOPPING=1` datagram. Retain the result through fixture cleanup
+so a failed shutdown cannot skip cleanup. Dropping a live child still forces
+termination and waits for it.
+
 ## Live inputs
 
 The [gateway](../../bins/setjoind/tests/) and [Auth](../../bins/auth/tests/)
@@ -76,7 +83,8 @@ expectation. Compare dynamic identifiers and timestamps against their sources.
   and [WebAuthn](identity-webauthn/README.md) cover factors.
 - [Chat administration](chat/CASES.md), [channels](chat/CHANNELS.md),
   [members](chat-b/CASES.md), [workers](chat-b/WORKERS.md) and
-  [exports](chat-compliance/CASES.md) use isolated principals.
+  [exports](chat-compliance/CASES.md) use isolated principals. The URL budget
+  case shares its listeners only within one sender comparison.
   [Compliance](compliance/CASES.md) and [retention](retention-audit/CASES.md)
   check authorized reads, audits and committed effects.
 - The [spam model builder](spam-trainer/README.md) and
