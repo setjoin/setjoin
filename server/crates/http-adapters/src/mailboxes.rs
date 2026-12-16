@@ -1383,4 +1383,29 @@ mod tests {
         assert_eq!(parsed.items, ["a", "b"]);
         assert_eq!(parsed.limit, None);
     }
+
+    #[test]
+    fn mailbox_revalidation_recovers_quotes_and_keeps_exact_address_boundaries() {
+        let quoted = r#""Weekly Notes"@example.test"#;
+        assert_eq!(canonical_email(quoted).as_deref(), Ok(quoted));
+        assert_eq!(canonical_email(""), Err("email must not be empty"));
+        assert_eq!(
+            canonical_email("a\tb@example.test"),
+            Err("email contains control character")
+        );
+        let too_long = format!("{}@example.test", "a".repeat(242));
+        assert_eq!(
+            canonical_email(&too_long),
+            Err("email exceeds 254 characters")
+        );
+        for (input, reason) in [
+            ("", "email must not be empty"),
+            (too_long.as_str(), "email exceeds 254 characters"),
+            ("a\tb@example.test", "email contains control character"),
+            (".a@example.test", "local-part starts with a dot"),
+            ("a.@example.test", "local-part ends with a dot"),
+        ] {
+            assert_eq!(validate_email_once(input), Err(reason), "{input:?}");
+        }
+    }
 }

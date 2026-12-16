@@ -1046,4 +1046,58 @@ mod tests {
                 .is_ok());
         }
     }
+
+    #[test]
+    fn quoted_retention_days_keep_integer_precision_and_truncate_finite_days() {
+        for (raw, days) in [
+            ("  +1_200.7_5e-1  ", "120"),
+            ("9.E+1", "90"),
+            (".5e1", "5"),
+            ("-1.875", "-1"),
+            ("7_3", "73"),
+            ("0X_1.8P+4", "24"),
+            ("+0x.8p1", "1"),
+            ("-0x1_Fp-1", "-15"),
+            ("9223372036854775807", "9223372036854775807"),
+        ] {
+            let value = super::Value::String(raw.to_owned());
+            assert_eq!(
+                super::canonical_worm_retention_value(Some(&value)).as_deref(),
+                Some(days),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_and_out_of_range_retention_text_has_no_canonical_value() {
+        for raw in [
+            "  ",
+            ".",
+            ".e2",
+            "1__0",
+            "2_.1",
+            "2._1",
+            "2.1_",
+            "2e+",
+            "2e1__0",
+            "0x.p0",
+            "0x_1_.2p4",
+            "0x1._2p0",
+            "0x1__0p0",
+            "0x2p_1",
+            "0x10",
+            "0x1p1024",
+            "0x1p63",
+            "1e500",
+            "9223372036854775808",
+        ] {
+            let value = super::Value::String(raw.to_owned());
+            assert_eq!(
+                super::canonical_worm_retention_value(Some(&value)),
+                None,
+                "{raw:?}"
+            );
+        }
+    }
 }

@@ -975,4 +975,21 @@ mod tests {
             merge_resource_bookings(r#"{"16000001":{"status":"confirmed"}}"#, &map).unwrap();
         assert_eq!(remapped["k1"]["status"], "confirmed");
     }
+
+    #[test]
+    fn import_preserves_the_reducer_result_and_reports_parse_errors_in_order() {
+        let errors = [
+            "event 4: invalid date".to_owned(),
+            "event 5: missing UID".to_owned(),
+        ];
+        let result = attach_parse_errors(r#"{"created":2,"warnings":["short date"]}"#, &errors);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            serde_json::json!({
+                "created":2,"warnings":["short date"],
+                "parseErrors":["event 4: invalid date","event 5: missing UID"]
+            })
+        );
+        assert_eq!(attach_parse_errors("not a result", &errors), "not a result");
+    }
 }

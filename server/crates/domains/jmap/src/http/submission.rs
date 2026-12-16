@@ -533,4 +533,55 @@ mod tests {
             Arguments::Set(Err(_)) | Arguments::Rejected { .. }
         ));
     }
+
+    #[test]
+    fn success_patches_follow_creation_ids_and_email_ids_without_overwriting_local_patches() {
+        let args = serde_json::json!({
+            "accountId":"7",
+            "create":{
+                "a":{"emailId":"11","onSuccessUpdateEmail":{"a":{"flag":true}}},
+                "b":{"emailId":"22"},"c":{"emailId":"33"}
+            },
+            "onSuccessUpdateEmail":{
+                "a":{"flag":false}, "b":{"seen":true}, "33":{"draft":null},
+                "#c":{"flag":true}, "unknown":{"ignored":true}
+            }
+        });
+        let request = classify_call("EmailSubmission/set", &args.to_string(), "q8").unwrap();
+        let Arguments::Set(Ok(Some(raw))) = request.args else {
+            panic!("missing creation map")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            serde_json::json!({
+                "a":{"emailId":"11","onSuccessUpdateEmail":{"a":{"flag":true}}},
+                "b":{"emailId":"22","onSuccessUpdateEmail":{"b":{"seen":true}}},
+                "c":{"emailId":"33","onSuccessUpdateEmail":{"33":{"draft":null},"#c":{"flag":true}}}
+            })
+        );
+    }
+
+    #[test]
+    fn submission_envelope_claims_only_one_supported_submission_call() {
+        let get = serde_json::json!(["EmailSubmission/get",{"accountId":"25","ids":["123","bad"]},"submission-read"]);
+        let envelope = |using: &str, calls: Vec<Value>| {
+            serde_json::to_vec(&serde_json::json!({
+                "using":[using],"methodCalls":calls
+            }))
+            .unwrap()
+        };
+        let one = classify(&envelope(CAPABILITY, vec![get.clone()])).expect("one submission call");
+        assert_eq!(one.raw_account_id, "25");
+        assert_eq!(one.client_id, "submission-read");
+        let Arguments::Get { ids, bad } = one.args else {
+            panic!("expected get")
+        };
+        assert_eq!(ids, Some(vec![123]));
+        assert_eq!(bad, ["bad"]);
+        assert!(classify(&envelope("urn:ietf:params:jmap:mail", vec![get.clone()])).is_none());
+        assert!(classify(&envelope(CAPABILITY, vec![get.clone(), get])).is_none());
+        assert!(classify_call("Email/get", "{}", "c").is_none());
+        let update = classify_call("EmailSubmission/set", r#"{"accountId":"25"}"#, "s").unwrap();
+        assert!(matches!(update.args, Arguments::Set(Ok(None))));
+    }
 }

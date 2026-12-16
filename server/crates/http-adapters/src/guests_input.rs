@@ -218,3 +218,40 @@ impl TryFrom<ExpiryRequest> for Expires {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::email;
+
+    #[test]
+    fn guest_address_folds_ascii_and_preserves_the_first_validation_error() {
+        assert_eq!(
+            email(" Team Lead <Alice+Guest@Example.TEST> ").as_deref(),
+            Ok("alice+guest@example.test")
+        );
+        assert_eq!(
+            email(&format!("{}@example.test", "a".repeat(242))),
+            Err("email exceeds 254 characters")
+        );
+        for (input, reason) in [
+            (" ", "email must not be empty"),
+            ("no-domain", "invalid email format"),
+            (".first@example.test", "local-part starts with a dot"),
+            ("last.@example.test", "local-part ends with a dot"),
+            (
+                "two..dots@example.test",
+                "local-part contains consecutive dots",
+            ),
+            (
+                "姓名@example.test",
+                "non-ASCII local-part requires SMTPUTF8",
+            ),
+            ("guest@[127.0.0.1]", "IP domain literals are not supported"),
+            ("guest@local", "domain must contain at least one dot"),
+            ("guest@invalid_domain.test", "domain contains underscore"),
+            ("guest space@example.test", "invalid email format"),
+        ] {
+            assert_eq!(email(input), Err(reason), "{input:?}");
+        }
+    }
+}

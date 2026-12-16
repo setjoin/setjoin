@@ -951,4 +951,65 @@ mod tests {
         let _ = srv.await;
         assert!(lk.captions_ready().await.is_err());
     }
+
+    #[test]
+    fn webhook_preserves_recording_sizes_and_omits_default_fields() {
+        let event = parse_webhook(
+            br#"{
+            "event":"egress_ended","room":null,"participant":null,
+            "egress_info":{"egress_id":"record-a","roomName":"main","status":3,
+                "file_results":[{"size":"9007199254740993","duration":2.5e3},
+                                {"size":null,"duration":"5e2"},{}]}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(event.event, "egress_ended");
+        assert!(event.room.is_empty());
+        assert!(event.participant.is_none());
+        let info = event.egress.expect("recording metadata");
+        assert_eq!(info.egress_id, "record-a");
+        assert_eq!(info.room_name, "main");
+        assert_eq!(
+            serde_json::from_str::<Value>(&info.info_json).unwrap(),
+            json!({
+                "egressId":"record-a","roomName":"main","status":"EGRESS_COMPLETE",
+                "fileResults":[{"size":"9007199254740993","duration":"2500"},{"duration":"500"},{}]
+            })
+        );
+    }
+
+    #[test]
+    fn webhook_handles_named_and_numeric_recording_states() {
+        for (status, expected) in [
+            (json!(0), json!({})),
+            (json!(null), json!({})),
+            (json!("EGRESS_STARTING"), json!({})),
+            (json!("EGRESS_FAILED"), json!({"status":"EGRESS_FAILED"})),
+            (json!(99), json!({"status":99})),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"egressInfo":{"status":status}})).unwrap();
+            let info = parse_webhook(&bytes).unwrap().egress.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&info.info_json).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_lossy_recording_fields_fail_the_entire_event() {
+        for payload in [
+            r#"{"egressInfo":{},"egress_info":{}}"#,
+            r#"{"egressInfo":{"roomName":"a","room_name":"b"}}"#,
+            r#"{"egressInfo":{"status":"STARTING"}}"#,
+            r#"{"egressInfo":{"status":true}}"#,
+            r#"{"egressInfo":{"status":2147483648}}"#,
+            r#"{"egressInfo":{"fileResults":[{"size":1},{"duration":0.125}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"size":"9223372036854775808"}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"size":false}]}}"#,
+            r#"{"egressInfo":{"fileResults":[null]}}"#,
+        ] {
+            assert!(parse_webhook(payload.as_bytes()).is_err(), "{payload}");
+        }
+    }
 }
