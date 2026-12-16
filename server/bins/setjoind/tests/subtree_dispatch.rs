@@ -461,3 +461,45 @@ async fn real_surface_metrics_head_and_method_errors_enforce_auth() {
         "method not allowed\n"
     );
 }
+
+#[tokio::test]
+async fn metrics_methods_precede_narrowed_adapter_selection() {
+    for (routes, get_status, get_body) in [
+        (RouteTable::default(), 200, "rust"),
+        (
+            RouteTable::default().with_edge_routes(|route| route.path == "/health"),
+            404,
+            "404 page not found\n",
+        ),
+    ] {
+        let address = boot(routes.with(Loose)).await;
+        for method in ["GET", "HEAD", "POST", "get", "head", "REPORT"] {
+            let response = common::send(
+                address,
+                Request::builder()
+                    .method(method)
+                    .uri("/metrics?format=text")
+                    .body(common::full(""))
+                    .unwrap(),
+            )
+            .await;
+            let headers = response.headers();
+            let body = if matches!(method, "GET" | "HEAD") {
+                assert_eq!(response.status().as_u16(), get_status, "{method}");
+                assert!(!headers.contains_key("allow"));
+                if method == "HEAD" {
+                    ""
+                } else {
+                    get_body
+                }
+            } else {
+                assert_eq!(response.status().as_u16(), 405, "{method}");
+                assert_eq!(headers.get_all("allow").iter().count(), 1);
+                assert_eq!(headers["allow"], "GET, HEAD");
+                assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+                "method not allowed\n"
+            };
+            assert_eq!(common::body_bytes(response).await, body, "{method}");
+        }
+    }
+}

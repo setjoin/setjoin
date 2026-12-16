@@ -17,7 +17,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use setjoin_edge_contract::routes::{is_auth_path, match_mux, Scope, Target};
+use setjoin_edge_contract::routes::{allow_header, is_auth_path, match_mux, Scope, Target};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{timeout_at, Instant};
@@ -432,6 +432,23 @@ async fn serve_http_connection<S>(
     }
 }
 
+// Check the outer mux before admission. The root wildcard also matches /metrics.
+fn registered_method_error(method: &Method, path: &str) -> Option<Response<Body>> {
+    if match_mux(method.as_str(), path, None).is_some() {
+        return None;
+    }
+    let allowed = allow_header(path, None)?;
+    let Ok(value) = hyper::header::HeaderValue::try_from(allowed) else {
+        return Some(proxy::status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error\n",
+        ));
+    };
+    let mut response = proxy::status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+    response.headers_mut().insert(hyper::header::ALLOW, value);
+    Some(response)
+}
+
 async fn handle(
     shared: &Shared,
     peer: SocketAddr,
@@ -473,8 +490,10 @@ async fn handle(
             _ => proxy::method_not_allowed("GET, HEAD"),
         };
     }
-    if req.uri().path() == "/metrics" && !matches!(*req.method(), Method::GET | Method::HEAD) {
-        return proxy::method_not_allowed("GET, HEAD");
+    if req.uri().path() == "/metrics" {
+        if let Some(response) = registered_method_error(req.method(), req.uri().path()) {
+            return response;
+        }
     }
     if matches!(
         req.uri().path(),
@@ -851,4 +870,43 @@ fn may_carry_guest_token(headers: &hyper::HeaderMap) -> bool {
             })
         })
     })
+}
+
+#[cfg(test)]
+mod method_tests {
+    use super::registered_method_error;
+    use hyper::header::ALLOW;
+    use hyper::{Method, StatusCode};
+    use setjoin_edge_contract::routes::{edge_routes, Mount, Scope};
+
+    #[test]
+    fn method_errors_follow_the_outer_mux_registration() {
+        // A POST-only registration distinguishes catalog lookup from a fixed GET/HEAD rule.
+        assert!(
+            registered_method_error(&Method::POST, "/telemetry").is_none(),
+            "the outer mux must admit POST for telemetry"
+        );
+        for method in [Method::GET, Method::HEAD] {
+            let response = registered_method_error(&method, "/telemetry").unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers().get_all(ALLOW).iter().count(), 1);
+            assert_eq!(response.headers()[ALLOW], "POST");
+            assert!(registered_method_error(&method, "/metrics").is_none());
+        }
+        assert!(registered_method_error(&Method::POST, "/not-registered").is_none());
+
+        // The mux also sees API-relative patterns. Only the root owns this spelling.
+        let metrics: Vec<_> = edge_routes()
+            .filter(|r| r.path == "/metrics")
+            .map(|r| (r.method, r.scope, r.mount))
+            .collect();
+        assert_eq!(metrics, [("GET", Scope::Outer, Mount::Root)]);
+        for verb in ["get", "head", "REPORT"] {
+            let method = Method::from_bytes(verb.as_bytes()).unwrap();
+            let response = registered_method_error(&method, "/metrics").unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers().get_all(ALLOW).iter().count(), 1);
+            assert_eq!(response.headers()[ALLOW], "GET, HEAD");
+        }
+    }
 }
