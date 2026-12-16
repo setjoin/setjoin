@@ -13,7 +13,9 @@ mod walk;
 pub use addr::{parse_address, parse_address_list as parse_address_list_raw, Address};
 pub use bytes::{decode_rune, to_lower, trim_space};
 pub use date::{parse_http_time, Instant};
-pub use media::{decode_charset, decode_word, parse_media_type, WordError};
+pub use media::{
+    decode_charset, decode_word, parse_content_disposition, parse_media_type, WordError,
+};
 pub use rewrite::{rewrite_text_parts, RewriteError, TextPart};
 pub use transfer::{
     decode_quoted_printable, decode_transfer_encoding, TransferEncoding, TransferError,
@@ -320,6 +322,38 @@ mod tests {
         raw_latin1.push(0xE9);
         raw_latin1.extend_from_slice(b"=21\r\n");
         assert_eq!(extract_body_text(&raw_latin1), "Café!".as_bytes());
+    }
+
+    #[test]
+    fn parses_content_disposition_types_and_filenames() {
+        let (kind, params) =
+            parse_content_disposition(b"attachment; filename=\"payload.exe\"").unwrap();
+        assert_eq!(kind, b"attachment");
+        assert_eq!(params.get(b"filename".as_slice()).unwrap(), b"payload.exe");
+
+        let (bare, bare_params) = parse_content_disposition(b"  Attachment ").unwrap();
+        assert_eq!(bare, b"attachment");
+        assert!(bare_params.is_empty());
+
+        let (inline, inline_params) =
+            parse_content_disposition(b"inline; filename=doc.pdf").unwrap();
+        assert_eq!(inline, b"inline");
+        assert_eq!(
+            inline_params.get(b"filename".as_slice()).unwrap(),
+            b"doc.pdf"
+        );
+
+        let (rfc2231, rfc2231_params) =
+            parse_content_disposition(b"attachment; filename*=UTF-8''secret%20doc.exe").unwrap();
+        assert_eq!(rfc2231, b"attachment");
+        assert_eq!(
+            rfc2231_params.get(b"filename".as_slice()).unwrap(),
+            b"secret doc.exe"
+        );
+
+        assert!(parse_content_disposition(b"").is_err());
+        assert!(parse_content_disposition(b"; filename=\"a.txt\"").is_err());
+        assert!(parse_content_disposition(b"attachment; filename=bad\x00.txt").is_err());
     }
 }
 

@@ -1,0 +1,535 @@
+-- pgTAP: mail_dlp_before_approval.pg (#840 / #843)
+-- Enforces outbound DLP BEFORE external-send approval hold while preserving:
+--   1. Auth / From / Quota precedence (BZ002 / BZ003 / BZ004 before BZ005)
+--   2. Blocking verdict rejects immediately (zero approval_requests / notifications / Sent / quota / queue / webhook)
+--   3. Subject, body, Bcc-only external recipient, encrypted content (with Sent NULL body preserved on release),
+--      and source-bound attachment metadata (cross-mailbox / mismatched received_at rejected)
+--   4. Nonblocking warnings stay unpersisted during hold and log once upon approved dispatch
+--   5. Post-hold policy change & append_footer block roll back approval atomically; valid retry sends once; repeat blocked
+-- Seed IDs: 95600 (domain), 95601..95603 (users), 95611..95612 (mailboxes) — isolated from other fixtures.
+
+BEGIN;
+SELECT plan(82);
+
+INSERT INTO public.domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES
+  (95600, 'dlp843.test', TRUE);
+INSERT INTO public.users (id, username, domain_id, email, display_name, enabled) OVERRIDING SYSTEM VALUE VALUES
+  (95601, 'dlp843_sender',   95600, 'sender@dlp843.test',   'DLP Sender',   TRUE),
+  (95602, 'dlp843_approver', 95600, 'approver@dlp843.test', 'DLP Approver', TRUE),
+  (95603, 'dlp843_other',    95600, 'other@dlp843.test',    'DLP Other',    TRUE);
+INSERT INTO public.mailboxes (id, user_id, domain_id, email, display_name, type, is_primary, sending_quota_day)
+  OVERRIDING SYSTEM VALUE VALUES
+  (95611, 95601, 95600, 'sender@dlp843.test', 'DLP Sender', 'personal', TRUE, 5),
+  (95612, 95603, 95600, 'other@dlp843.test',  'DLP Other',  'personal', TRUE, 5);
+SELECT public.create_system_tags(95611);
+SELECT public.create_system_tags(95612);
+
+-- Verify feature defaults are untouched (feature.dlp=true, approval.mail_external=false).
+SELECT is((SELECT enabled FROM feature_toggles WHERE key = 'feature.dlp'), TRUE, 'default feature.dlp stays enabled');
+SELECT is((SELECT enabled FROM feature_toggles WHERE key = 'approval.mail_external'), FALSE, 'default approval.mail_external stays disabled');
+
+UPDATE public.feature_toggles SET enabled = TRUE WHERE key = 'approval.mail_external';
+INSERT INTO public.feature_toggles(key, enabled) VALUES ('feature.webhook_publication_outbox', TRUE)
+ON CONFLICT (key) DO UPDATE SET enabled = EXCLUDED.enabled;
+
+INSERT INTO public.approval_policies(consumer_type, name, priority, conditions, requires_approval, approver_spec)
+VALUES ('mail.external_send', 'dlp843-hold', 10, '{"external":true,"recipient_domain":"outside.example"}'::jsonb,
+        TRUE, jsonb_build_object('kind', 'named', 'user_id', 95602));
+
+INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, keywords, blocked_file_types, max_attachment_size, applies_to_all)
+VALUES (95600, 'dlp843-block-content', TRUE, 10, 'block', ARRAY['TOPSECRET843'], ARRAY['exe'], 0, TRUE);
+
+SET LOCAL ROLE setjoin_worker;
+
+-- Baseline counts + unrelated sentinel rows before tests to verify strict isolation.
+INSERT INTO public.notify_intents(channel, payload)
+VALUES ('approval_created', '{"request_id":999999999}')
+RETURNING id AS sentinel_intent_id \gset
+INSERT INTO public.webhook_publications(event_id, event_type, source, audience, subject_user_id, subject_mailbox_id, payload)
+VALUES ('sentinel-843-unrelated', 'mail.sent', 'test.sentinel', 'mailbox', 999999, 999999, '{"unrelated":true}'::jsonb)
+RETURNING id AS sentinel_webhook_id \gset
+SELECT sending_sent_today AS base_quota, jmap_email_state AS base_state FROM mailboxes WHERE id = 95611 \gset
+SELECT count(*)::int AS base_intents FROM notify_intents WHERE channel = 'approval_created' \gset
+SELECT count(*)::int AS base_webhooks FROM webhook_publications WHERE event_type = 'mail.sent' \gset
+
+-- 1-3: Clean external control produces 1 pending approval_request and 1 approval_created notify_intent.
+SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '["clean@outside.example"]', TRUE);
+SELECT is(
+  send(95601, 95611, 'ref-clean-ctrl', '<clean-ctrl@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"clean@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean notice', NULL, NULL, 'ordinary text', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'clean control external send enters approval hold');
+SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601 AND status = 'pending'),
+  1, 'clean control creates 1 pending approval request');
+SELECT id AS ctrl_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending'
+   AND payload->>'p_message_id' = '<clean-ctrl@dlp843.test>' \gset
+SELECT is((SELECT count(*)::int FROM notify_intents WHERE channel = 'approval_created' AND (payload::jsonb->>'request_id')::bigint = :ctrl_req),
+  1, 'clean control emits 1 reviewer approval_created notification');
+
+-- Clean up baseline control hold by exact request_id so blocked assertions compare against 1/1 -> zero delta.
+DELETE FROM notify_intents WHERE channel = 'approval_created' AND (payload::jsonb->>'request_id')::bigint = :ctrl_req;
+DELETE FROM approval_requests WHERE id = :ctrl_req;
+
+-- 4-11: Blocked SMTP external send (body + Bcc-only) raises BZ005 and leaves ZERO side effects.
+SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '["bcconly@outside.example"]', TRUE);
+SELECT throws_ok(
+  $$SELECT smtp_submission_send(95601, 95611, 'ref-bcc-blk', '<bcc-blk@dlp843.test>', 'sender@dlp843.test',
+      '[]'::jsonb, '[]'::jsonb, '[{"email":"bcconly@outside.example"}]'::jsonb,
+      'Routine Subject', NULL, NULL, 'contains TOPSECRET843 marker', NULL, 120, FALSE, NULL, '["bcconly@outside.example"]'::jsonb)$$,
+  'BZ005', NULL, 'SMTP Bcc-only external send hitting DLP block rejects immediately with BZ005');
+SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601), 0, 'DLP block creates zero approval_requests');
+SELECT is((SELECT count(*)::int FROM notify_intents WHERE channel = 'approval_created') - :base_intents::int, 0, 'DLP block emits zero approval_created intents');
+SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id = 95611 AND message_id = '<bcc-blk@dlp843.test>'), 0, 'DLP block writes zero Sent copies');
+SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id = 95611), :base_quota::int, 'DLP block incurs zero quota charges');
+SELECT is((SELECT count(*)::int FROM outbound_queue_hot WHERE mailbox_id = 95611), 0, 'DLP block creates zero outbound_queue_hot rows');
+SELECT is((SELECT count(*)::int FROM webhook_publications WHERE event_type = 'mail.sent') - :base_webhooks::int, 0, 'DLP block creates zero webhook publications');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611), 0, 'DLP block rolls back dlp_violations cleanly');
+
+-- 12-14: Blocked JMAP immediate submission appears in notCreated, zero heldForApproval, and leaves draft intact.
+INSERT INTO public.messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at, is_draft)
+VALUES (95620, 95611, (SELECT id FROM tags WHERE mailbox_id=95611 AND name='Drafts'),
+        '<jmap-subj-blk@dlp843.test>', 'Subject TOPSECRET843', 'sender@dlp843.test', 'DLP Sender',
+        '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'plain body',
+        'th-95620', 'raw/95620', now(), TRUE);
+INSERT INTO public.message_tags(message_id, received_at, tag_id, added_by, is_primary)
+SELECT 95620, m.received_at, t.id, 'test', TRUE FROM messages m, tags t
+WHERE m.mailbox_id = 95611 AND m.id = 95620 AND t.mailbox_id = 95611 AND t.name = 'Drafts';
+
+WITH j AS (
+  SELECT public.jmap_email_submission_set(95611, 95601,
+    jsonb_build_object('k1', jsonb_build_object('emailId', '95620'))) AS res
+)
+SELECT ok(
+  (SELECT (res->'notCreated' ? 'k1')
+      AND NOT (res->'created' ? 'k1')
+      AND res#>>'{notCreated,k1,type}' = 'invalidArguments'
+      AND lower(COALESCE(res#>>'{notCreated,k1,description}', '')) LIKE '%message blocked by dlp policy%'
+     FROM j),
+  'JMAP blocked external submission returns invalidArguments + DLP description in notCreated with no created/heldForApproval entry'
+);
+SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id = 95611 AND id = 95620 AND is_draft), 1, 'JMAP blocked submission preserves draft');
+SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601), 0, 'JMAP blocked submission creates zero approval requests');
+
+-- 15-17: Source-bound attachment-only block + cross-mailbox / wrong-received_at source rejection.
+INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type)
+VALUES (repeat('b1', 32), 'att-exe-blob', 50, 'application/octet-stream'),
+       (repeat('b2', 32), 'att-other-blob', 50, 'application/octet-stream');
+
+INSERT INTO public.messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at, has_attachments, is_draft)
+VALUES
+  (95621, 95611, (SELECT id FROM tags WHERE mailbox_id=95611 AND name='Drafts'),
+   '<att-own@dlp843.test>', 'Clean att subj', 'sender@dlp843.test', 'DLP Sender',
+   '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'clean body',
+   'th-95621', 'raw/95621', '2026-12-01T10:00:00Z', TRUE, TRUE),
+  (95622, 95612, (SELECT id FROM tags WHERE mailbox_id=95612 AND name='Drafts'),
+   '<att-other@dlp843.test>', 'Other mb att', 'other@dlp843.test', 'DLP Other',
+   '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'clean', 'th-95622', 'raw/95622', '2026-12-01T11:00:00Z', TRUE, TRUE);
+
+INSERT INTO public.message_attachments(message_id, received_at, blob_sha256, content_type, filename, size_bytes)
+VALUES
+  (95621, '2026-12-01T10:00:00Z', repeat('b1', 32), 'application/octet-stream', 'payload.exe', 50),
+  (95622, '2026-12-01T11:00:00Z', repeat('b2', 32), 'application/octet-stream', 'evil.exe', 50);
+
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-att-own', '<att-own@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'Clean subj', NULL, NULL, 'clean body', NULL, 150, TRUE, NULL, FALSE, FALSE,
+      95621, '2026-12-01T10:00:00Z')$$,
+  'BZ005', NULL, 'attachment-only violation from owner draft rejects pre-review with BZ005');
+
+SELECT is(
+  send(95601, 95611, 'ref-att-foreign', '<att-foreign@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean subj', NULL, NULL, 'clean body', NULL, 150, TRUE, NULL, FALSE, FALSE,
+       95622, '2026-12-01T11:00:00Z'),
+  NULL::bigint, 'cross-mailbox p_source_message_id attachment metadata cannot trigger caller DLP');
+
+SELECT is(
+  send(95601, 95611, 'ref-att-ts', '<att-ts@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean subj', NULL, NULL, 'clean body', NULL, 150, TRUE, NULL, FALSE, FALSE,
+       95621, '2026-12-01T10:00:01Z'),
+  NULL::bigint, 'mismatched received_at p_source_received_at cannot supply attachment metadata');
+
+DELETE FROM notify_intents
+ WHERE channel = 'approval_created'
+   AND (payload::jsonb->>'request_id')::bigint IN (
+     SELECT id FROM approval_requests WHERE requester_user_id = 95601
+   );
+DELETE FROM approval_requests WHERE requester_user_id = 95601;
+
+-- 18-20: Precedence: BZ002 (mailbox auth), BZ003 (from auth), BZ004 (quota) fire BEFORE BZ005 (DLP).
+SELECT throws_ok(
+  $$SELECT send(95603, 95611, 'ref-p1', '<p1@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'TOPSECRET843', NULL, 100, FALSE, NULL)$$,
+  'BZ002', NULL, 'mailbox ownership (BZ002) takes precedence over DLP (BZ005)');
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-p2', '<p2@dlp843.test>', 'forged@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'TOPSECRET843', NULL, 100, FALSE, NULL)$$,
+  'BZ003', NULL, 'from_addr authorization (BZ003) takes precedence over DLP (BZ005)');
+UPDATE public.mailboxes SET sending_sent_today = 5 WHERE id = 95611;
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-p3', '<p3@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'TOPSECRET843', NULL, 100, FALSE, NULL)$$,
+  'BZ004', NULL, 'daily quota (BZ004) takes precedence over DLP (BZ005)');
+UPDATE public.mailboxes SET sending_sent_today = :base_quota::int WHERE id = 95611;
+
+-- 21-25: Independent controls (disabled DLP, skip_dlp GUC, disabled approval, local-only, nonmatching approval domain).
+UPDATE public.feature_toggles SET enabled = FALSE WHERE key = 'feature.dlp';
+SELECT is(
+  send(95601, 95611, 'ref-dlpoff', '<dlpoff@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'TOPSECRET843', NULL, NULL, 'body', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'disabled feature.dlp bypasses DLP and holds matching external send');
+UPDATE public.feature_toggles SET enabled = TRUE WHERE key = 'feature.dlp';
+
+SELECT set_config('app.skip_dlp', 'true', TRUE);
+SELECT is(
+  send(95601, 95611, 'ref-skipguc', '<skipguc@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'TOPSECRET843', NULL, NULL, 'body', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'app.skip_dlp=true bypasses DLP and holds matching external send');
+SELECT set_config('app.skip_dlp', '', TRUE);
+DELETE FROM notify_intents
+ WHERE channel = 'approval_created'
+   AND (payload::jsonb->>'request_id')::bigint IN (
+     SELECT id FROM approval_requests WHERE requester_user_id = 95601
+   );
+DELETE FROM approval_requests WHERE requester_user_id = 95601;
+
+UPDATE public.feature_toggles SET enabled = FALSE WHERE key = 'approval.mail_external';
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-approff', '<approff@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'body', NULL, 100, FALSE, NULL)$$,
+  'BZ005', NULL, 'with approval.mail_external OFF, DLP still blocks');
+UPDATE public.feature_toggles SET enabled = TRUE WHERE key = 'approval.mail_external';
+
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-local-blk', '<localblk@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"other@dlp843.test"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'body', NULL, 100, FALSE, NULL)$$,
+  'BZ005', NULL, 'local-only recipients still enforce DLP');
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-nomatch-pol', '<nomatchpol@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"user@unmatched.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'body', NULL, 100, FALSE, NULL)$$,
+  'BZ005', NULL, 'nonmatching external domain policy still blocks via DLP');
+
+-- 26-29: Encrypted content: pre-review block, then warning hold (no hold violation row) -> approve -> 1 warn + NULL Sent body!
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-enc-blk', '<encblk@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'Encrypted Subject', NULL, NULL, 'cleartext TOPSECRET843 body', '<p>TOPSECRET843</p>', 100, FALSE, NULL, TRUE)$$,
+  'BZ005', NULL, 'encrypted external send hitting DLP block rejects pre-review');
+
+INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, keywords, applies_to_all)
+VALUES (95600, 'dlp843-warn-enc', TRUE, 5, 'warn', ARRAY['WARNME843'], TRUE);
+
+SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '["encwarn@outside.example"]', TRUE);
+SELECT is(
+  send(95601, 95611, 'ref-enc-warn', '<encwarn@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"encwarn@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Encrypted Clean Subj', NULL, NULL, 'cleartext WARNME843 body', '<p>WARNME843</p>', 100, FALSE, NULL, TRUE),
+  NULL::bigint, 'warn-only encrypted external send proceeds to approval hold');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611), 0, 'no warn violation persisted while held');
+
+SELECT id AS warn_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending'
+   AND payload->>'p_message_id' = '<encwarn@dlp843.test>' \gset
+SELECT is(mail_external_approval_decide(:warn_req, 95602, 'approve', 'approved warn'), 'applied',
+  'approving warn encrypted send completes');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611 AND action_taken = 'warn'), 1,
+  'approved warn send logs 1 warning violation once at dispatch');
+SELECT ok((SELECT body_text IS NULL AND body_html IS NULL AND crypto_type = 'smime-encrypted'
+           FROM messages WHERE mailbox_id = 95611 AND message_id = '<encwarn@dlp843.test>'),
+  'approved encrypted send preserves NULL Sent body_text/body_html');
+
+-- 30-38: Encrypted approved replay checks cleartext if policy upgraded to block before release, AND append_footer block rolls back + retries cleanly.
+SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '["footer@outside.example"]', TRUE);
+SELECT is(
+  send(95601, 95611, 'ref-footer', '<footer@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"footer@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean Footer Test', NULL, NULL, 'ordinary clean text', NULL, 100, FALSE, NULL, FALSE),
+  NULL::bigint, 'clean plain message enters hold before footer rule exists');
+SELECT id AS footer_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending'
+   AND payload->>'p_message_id' = '<footer@dlp843.test>' \gset
+
+INSERT INTO public.rules(mailbox_id, name, enabled, priority, run_on, is_transport_rule, conditions, actions)
+VALUES (NULL, 'Add secret footer', TRUE, 1, 'server', TRUE,
+        '[{"field":"subject","op":"equals","value":"Clean Footer Test"}]'::jsonb,
+        '[{"type":"append_footer","params":{"text":"TOPSECRET843"}}]'::jsonb)
+RETURNING id AS footer_rule \gset
+
+SELECT sending_sent_today AS pre_retry_quota FROM mailboxes WHERE id = 95611 \gset
+SELECT count(*)::int AS pre_retry_pubs FROM webhook_publications WHERE event_type = 'mail.sent' \gset
+
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''try'')', :footer_req),
+  'BZ005', NULL, 'transport append_footer adding blocked text rejects at dispatch with BZ005');
+SELECT is((SELECT status FROM approval_requests WHERE id = :footer_req), 'pending', 'blocked footer release keeps request pending');
+SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601 AND status = 'pending'), 1, 'blocked release creates no second request');
+SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id = 95611), :pre_retry_quota::int, 'blocked footer release charges zero quota');
+
+-- Also confirm encrypted held send cannot hide WARNME843 when a new block policy targets WARNME843!
+SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '["enc2@outside.example"]', TRUE);
+SELECT send(95601, 95611, 'ref-enc2', '<enc2@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"enc2@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean subj', NULL, NULL, 'cleartext ENCSECRET843 body', NULL, 100, FALSE, NULL, TRUE);
+SELECT id AS enc_req FROM approval_requests WHERE requester_user_id = 95601 AND status = 'pending' AND payload->>'p_message_id' = '<enc2@dlp843.test>' \gset
+INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, keywords, applies_to_all)
+VALUES (95600, 'dlp843-block-enc', TRUE, 1, 'block', ARRAY['ENCSECRET843'], TRUE);
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''try enc'')', :enc_req),
+  'BZ005', NULL, 'encrypted held send rechecks preserved cleartext against updated block policy');
+
+-- Remove footer rule, then retry footer_req: succeeds once, repeated decision rejects with BZ108.
+DELETE FROM public.rules WHERE id = :footer_rule;
+SELECT is(mail_external_approval_decide(:footer_req, 95602, 'approve', 'retry ok'), 'applied', 'eligible retry completes once');
+SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id = 95611), :pre_retry_quota::int + 1, 'eligible retry charges quota once');
+SELECT is((SELECT count(*)::int FROM webhook_publications WHERE event_type = 'mail.sent'), :pre_retry_pubs::int + 1, 'eligible retry publishes once');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''repeat'')', :footer_req),
+  'BZ108', NULL, 'repeated approval on applied request rejects without duplicate send');
+
+-- 44-64: Deferred block (zero outbound_queue), statement_timeout preservation (1234ms),
+-- post-hold quarantine & notify_admin firing once on approval, snapshotted JMAP attachment replay
+-- after draft deletion, SMTP attachment GUC enforcement, and setjoin_app spoof rejection.
+UPDATE public.mailboxes SET sending_quota_day = 50 WHERE id = 95611;
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-def-blk', '<defblk@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'deferred blocked', NULL, 100, FALSE, now() + interval '1 hour')$$,
+  'BZ005', NULL, 'deferred blocked external send raises BZ005 pre-review');
+SELECT is((SELECT count(*)::int FROM outbound_queue WHERE mailbox_id = 95611 AND message_id = '<defblk@dlp843.test>'),
+  0, 'deferred blocked external send writes zero outbound_queue rows');
+
+-- Exact statement_timeout restoration across clean hold, normal dispatch, approved release, and caught BZ005.
+SET LOCAL statement_timeout = '1234ms';
+SELECT is(
+  send(95601, 95611, 'ref-to-hold', '<to-hold@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"to@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean timeout hold', NULL, NULL, 'clean', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'clean hold with nonzero statement_timeout succeeds');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'clean hold preserves caller statement_timeout');
+
+SELECT ok(
+  send(95601, 95611, 'ref-to-norm', '<to-norm@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"other@dlp843.test"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean timeout local', NULL, NULL, 'clean', NULL, 100, FALSE, NULL) IS NOT NULL,
+  'normal dispatch with nonzero statement_timeout succeeds');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'normal dispatch preserves caller statement_timeout');
+
+SELECT id AS to_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending'
+   AND payload->>'p_message_id' = '<to-hold@dlp843.test>' \gset
+SELECT is(mail_external_approval_decide(:to_req, 95602, 'approve', 'release timeout'), 'applied',
+  'approved release with nonzero statement_timeout succeeds');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'approved release preserves caller statement_timeout');
+
+SELECT throws_ok(
+  $$SELECT send(95601, 95611, 'ref-to-blk', '<to-blk@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'TOPSECRET843', NULL, NULL, 'blocked', NULL, 100, FALSE, NULL)$$,
+  'BZ005', NULL, 'caught BZ005 raises cleanly');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'caught BZ005 preserves caller statement_timeout');
+
+-- Effective DLP wall-clock budget cancellation (57014) at zero and positive ms while preserving statement_timeout.
+-- PG's EXCEPTION WHEN OTHERS intentionally does not catch query_canceled (57014), so probe via WHEN query_canceled.
+CREATE FUNCTION pg_temp.dlp_budget_sqlstate(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql;
+  RETURN 'ok';
+EXCEPTION WHEN query_canceled THEN
+  RETURN SQLSTATE;
+END;
+$$;
+
+SELECT set_config('app.dlp_budget_ms', '0', TRUE);
+SELECT is(
+  pg_temp.dlp_budget_sqlstate(
+    $$SELECT send(95601, 95611, 'ref-b0', '<b0@dlp843.test>', 'sender@dlp843.test',
+        '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+        'Clean subject', NULL, NULL, 'clean body', NULL, 100, FALSE, NULL)$$
+  ),
+  '57014', 'zero DLP budget cancels evaluation with 57014');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'zero DLP budget failure preserves caller statement_timeout');
+
+INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, regex_patterns, applies_to_all)
+VALUES (
+  95600,
+  'dlp843-budget-test',
+  TRUE,
+  -50,
+  'block',
+  ARRAY(SELECT 'UNMATCHED_DLP843_' || g || '_[0-9]{1,4}' FROM generate_series(1, 5000) g),
+  TRUE
+);
+SELECT set_config('app.dlp_budget_ms', '1', TRUE);
+SELECT is(
+  pg_temp.dlp_budget_sqlstate(
+    $$SELECT send(95601, 95611, 'ref-b1', '<b1@dlp843.test>', 'sender@dlp843.test',
+        '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+        'Clean subject', NULL, NULL, repeat('ordinary message text ', 20), NULL, 100, FALSE, NULL)$$
+  ),
+  '57014', 'positive 1ms DLP budget cancels slow evaluation with 57014');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'positive 1ms DLP budget failure preserves caller statement_timeout');
+SELECT set_config('app.dlp_budget_ms', '', TRUE);
+DELETE FROM public.dlp_policies WHERE name = 'dlp843-budget-test';
+
+-- Blocked-file-types loop overrun under 1ms budget cancels with 57014 and zero committed send effects.
+SELECT count(*)::int AS base_bft_reqs FROM public.approval_requests WHERE requester_user_id = 95601 \gset
+INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, blocked_file_types, applies_to_all)
+VALUES (
+  95600,
+  'dlp843-budget-ft',
+  TRUE,
+  -51,
+  'block',
+  ARRAY(SELECT 'ext' || g FROM generate_series(1, 25000) g),
+  TRUE
+);
+SELECT set_config('app.dlp_budget_ms', '1', TRUE);
+SELECT set_config('app.smtp_dlp_attachments', '[{"filename":"doc.txt","size_bytes":10}]', TRUE);
+SELECT is(
+  pg_temp.dlp_budget_sqlstate(
+    $$SELECT send(95601, 95611, 'ref-bft', '<bft@dlp843.test>', 'sender@dlp843.test',
+        '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+        'File type overrun', NULL, NULL, 'clean body', NULL, 100, TRUE, NULL)$$
+  ),
+  '57014', '1ms DLP budget inside blocked_file_types loop cancels with 57014');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'file-type loop budget failure preserves caller statement_timeout');
+SELECT is((SELECT count(*)::int FROM public.messages WHERE mailbox_id = 95611 AND message_id = '<bft@dlp843.test>'), 0, 'file-type overrun commits zero Sent copies');
+SELECT is((SELECT count(*)::int FROM public.approval_requests WHERE requester_user_id = 95601) - :base_bft_reqs::int, 0, 'file-type overrun creates zero approval_requests');
+SELECT set_config('app.smtp_dlp_attachments', '', TRUE);
+DELETE FROM public.dlp_policies WHERE name = 'dlp843-budget-ft';
+
+-- Terminal overrun after zero matching policies (1ms budget consumed before terminal check) cancels with 57014 and zero committed effects.
+SELECT count(*)::int AS base_bterm_reqs FROM public.approval_requests WHERE requester_user_id = 95601 \gset
+SELECT count(*)::int AS base_bterm_hot FROM public.outbound_queue_hot WHERE mailbox_id = 95611 \gset
+CREATE TEMP TABLE pg_temp.orig_dlp_enabled AS
+  SELECT id FROM public.dlp_policies WHERE enabled = TRUE;
+UPDATE public.dlp_policies SET enabled = FALSE WHERE id IN (SELECT id FROM pg_temp.orig_dlp_enabled);
+SELECT is(
+  pg_temp.dlp_budget_sqlstate(
+    $$SELECT send(95601, 95611, 'ref-bterm', '<bterm@dlp843.test>', 'sender@dlp843.test',
+        '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+        'Terminal overrun', NULL, NULL, repeat('A', 2000000), NULL, 2000100, FALSE, NULL)$$
+  ),
+  '57014', 'terminal budget check after empty-policy evaluation cancels with 57014');
+SELECT is(current_setting('statement_timeout'), '1234ms', 'terminal empty-policy budget failure preserves caller statement_timeout');
+SELECT is((SELECT count(*)::int FROM public.messages WHERE mailbox_id = 95611 AND message_id = '<bterm@dlp843.test>'), 0, 'terminal empty-policy overrun commits zero Sent copies');
+SELECT is((SELECT count(*)::int FROM public.approval_requests WHERE requester_user_id = 95601) - :base_bterm_reqs::int, 0, 'terminal empty-policy overrun creates zero approval_requests');
+SELECT is((SELECT count(*)::int FROM public.outbound_queue_hot WHERE mailbox_id = 95611) - :base_bterm_hot::int, 0, 'terminal empty-policy overrun creates zero outbound_queue_hot rows');
+UPDATE public.dlp_policies SET enabled = TRUE WHERE id IN (SELECT id FROM pg_temp.orig_dlp_enabled);
+DROP TABLE pg_temp.orig_dlp_enabled;
+SELECT set_config('app.dlp_budget_ms', '', TRUE);
+
+SET LOCAL statement_timeout = '0';
+
+-- Nonblocking quarantine & notify_admin wait until approval release (zero hold-time side effects, once on release).
+SELECT set_config('app.webhook_origin', '', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '', TRUE);
+INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, keywords, applies_to_all)
+VALUES
+  (95600, 'dlp843-quarantine', TRUE, 20, 'quarantine', ARRAY['QUAR843'], TRUE),
+  (95600, 'dlp843-notify',     TRUE, 21, 'notify_admin', ARRAY['NOTIF843'], TRUE);
+
+SELECT is(
+  send(95601, 95611, 'ref-quar', '<quar@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"q@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Quarantine test', NULL, NULL, 'QUAR843 payload', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'quarantine send enters external hold without early block');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611 AND action_taken = 'quarantine'),
+  0, 'quarantine violation waits until approval release');
+SELECT id AS quar_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending' AND payload->>'p_message_id' = '<quar@dlp843.test>' \gset
+SELECT is(mail_external_approval_decide(:quar_req, 95602, 'approve', 'ok'), 'applied', 'quarantine release applies');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611 AND action_taken = 'quarantine'),
+  1, 'quarantine logs 1 violation once at release');
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.message_tags mt
+    JOIN public.tags t ON t.id = mt.tag_id
+    JOIN public.messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
+    WHERE m.mailbox_id = 95611 AND m.message_id = '<quar@dlp843.test>' AND t.name = 'Spam'
+  ),
+  'quarantined released send moves Sent copy to Spam'
+);
+
+SELECT is(
+  send(95601, 95611, 'ref-notif', '<notif@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"n@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Notify test', NULL, NULL, 'NOTIF843 payload', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'notify_admin send enters external hold without early block');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611 AND action_taken = 'notify_admin'),
+  0, 'notify_admin violation waits until approval release');
+SELECT id AS notif_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending' AND payload->>'p_message_id' = '<notif@dlp843.test>' \gset
+SELECT is(mail_external_approval_decide(:notif_req, 95602, 'approve', 'ok'), 'applied', 'notify_admin release applies');
+SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611 AND action_taken = 'notify_admin'),
+  1, 'notify_admin logs 1 violation once at release');
+SELECT is(
+  (SELECT (spam_headers->>'dlp_flag')::boolean FROM public.messages
+    WHERE mailbox_id = 95611 AND message_id = '<notif@dlp843.test>'),
+  TRUE, 'notify_admin released send sets dlp_flag header once'
+);
+
+-- Hold-time snapshot: deleting source draft during hold still enforces attachment DLP when policy tightens.
+INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type)
+VALUES (repeat('c1', 32), 'att-pdf-blob', 50, 'application/pdf');
+INSERT INTO public.messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at, has_attachments, is_draft)
+VALUES (95623, 95611, (SELECT id FROM tags WHERE mailbox_id=95611 AND name='Drafts'),
+   '<att-snap@dlp843.test>', 'Clean PDF snap', 'sender@dlp843.test', 'DLP Sender',
+   '[{"email":"snap@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'clean body',
+   'th-95623', 'raw/95623', '2026-12-01T12:00:00Z', TRUE, TRUE);
+INSERT INTO public.message_attachments(message_id, received_at, blob_sha256, content_type, filename, size_bytes)
+VALUES (95623, '2026-12-01T12:00:00Z', repeat('c1', 32), 'application/pdf', 'secret.pdf', 50);
+
+SELECT is(
+  send(95601, 95611, 'ref-snap', '<att-snap@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"snap@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean PDF', NULL, NULL, 'clean', NULL, 150, TRUE, NULL, FALSE, FALSE,
+       95623, '2026-12-01T12:00:00Z'),
+  NULL::bigint, 'clean attachment send parks hold with attachment snapshot');
+DELETE FROM public.message_attachments WHERE message_id = 95623 AND received_at = '2026-12-01T12:00:00Z';
+UPDATE public.dlp_policies SET blocked_file_types = ARRAY['exe','pdf'] WHERE name = 'dlp843-block-content';
+SELECT id AS snap_req FROM approval_requests
+ WHERE requester_user_id = 95601 AND status = 'pending' AND payload->>'p_message_id' = '<att-snap@dlp843.test>' \gset
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''try snap'')', :snap_req),
+  'BZ005', NULL, 'approval replay enforces snapshotted attachment metadata even if draft rows were deleted');
+
+-- SMTP attachment-only blocking via privileged GUC, and setjoin_app cannot spoof it.
+SELECT set_config('app.smtp_dlp_attachments', '[{"filename":"dropper.exe","size_bytes":42}]', TRUE);
+SELECT throws_ok(
+  $$SELECT smtp_submission_send(95601, 95611, 'ref-smtp-att', '<smtp-att@dlp843.test>', 'sender@dlp843.test',
+      '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+      'Clean SMTP subj', NULL, NULL, 'clean body', NULL, 120, TRUE, NULL, '["ext@outside.example"]'::jsonb)$$,
+  'BZ005', NULL, 'SMTP attachment-only violation blocks before approval hold');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '95601';
+SET LOCAL app.current_mailbox_id = '95611';
+SELECT set_config('app.smtp_dlp_attachments', '[{"filename":"spoof.exe","size_bytes":42}]', TRUE);
+SELECT is(
+  send(95601, 95611, 'ref-app-spoof', '<app-spoof@dlp843.test>', 'sender@dlp843.test',
+       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+       'Clean subj', NULL, NULL, 'clean', NULL, 100, TRUE, NULL),
+  NULL::bigint, 'unprivileged setjoin_app cannot inject app.smtp_dlp_attachments');
+
+RESET ROLE;
+SELECT is((SELECT count(*)::int FROM public.notify_intents WHERE id = :sentinel_intent_id), 1, 'unrelated approval_created notify_intent sentinel stays untouched');
+SELECT is((SELECT count(*)::int FROM public.webhook_publications WHERE id = :sentinel_webhook_id), 1, 'unrelated mail.sent webhook_publications sentinel stays untouched');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -2064,6 +2064,36 @@ impl WorkerTx {
         Ok(())
     }
 
+    /// Set the transaction-local SMTP outbound DLP attachment metadata GUC
+    /// (`app.smtp_dlp_attachments`) for `smtp_submission_send` -> `send()`.
+    pub async fn set_smtp_dlp_attachments(
+        &mut self,
+        attachments_json: &str,
+    ) -> Result<(), StatementFailure> {
+        if self.read_only {
+            return Err(StatementFailure::refused(
+                "worker read-only transaction refuses set_smtp_dlp_attachments",
+            ));
+        }
+        let stream = self
+            .lease
+            .client()
+            .query_typed_raw(
+                "SELECT set_config('app.smtp_dlp_attachments', $1, true)",
+                [(&attachments_json as &(dyn ToSql + Sync), Type::TEXT)],
+            )
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?;
+        futures_util::pin_mut!(stream);
+        while stream
+            .try_next()
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
     pub async fn commit(self) -> Result<(), StatementFailure> {
         match self.lease.client().batch_execute("COMMIT").await {
             Ok(()) => {

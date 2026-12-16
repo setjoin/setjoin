@@ -278,11 +278,11 @@ Implemented in SMTP and IMAP servers.
 
 Implemented in `sql/schema/024_dlp.sql` and `sql/reducers/send.sql`.
 
-- `dlp_policies` table with regex patterns, keywords, file type blocks
-- `dlp_check()` function evaluates outbound messages
-- Actions: `block` (RAISE EXCEPTION), `warn`, `quarantine`, `notify_admin`
-- Violations logged to `dlp_violations` table
-- Runs in `send()` after Sent insert but before outbound queue
+- `dlp_policies` table with regex patterns, keywords, file type blocks, and attachment size caps
+- `dlp_check()` function evaluates outbound messages and compose-time drafts under a cooperative 500ms `clock_timestamp()` budget checked between and after operations (`57014` on overrun, preserving caller `statement_timeout`)
+- Actions: `block` (RAISE EXCEPTION `BZ005`, rolling back before approval hold), `warn`, `quarantine` (Sent copy to `Spam`), `notify_admin` (`spam_headers.dlp_flag`)
+- Nonblocking violations log to `dlp_violations` upon committed dispatch or approval release
+- Blocking checks run in `send()` before external-send approval hold (rejecting via `BZ005` without creating holds, notifications, quota deductions, or Sent rows), and current policy is re-evaluated after Sent insert before outbound dispatch (with approved holds rechecked at release time against snapshotted `dlp_attachments`)
 
 ## Rate Limiting (7.10)
 

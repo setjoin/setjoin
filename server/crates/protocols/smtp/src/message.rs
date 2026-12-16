@@ -60,3 +60,181 @@ pub(crate) fn body(message: &[u8]) -> (String, String) {
         text(mime::extract_body_html(message)).unwrap_or_default(),
     )
 }
+
+fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
+    let crlf = msg
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    let lf = msg.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    crlf.into_iter().chain(lf).min()
+}
+
+fn push_attachment_if_present(headers: &[u8], part_body: &[u8], out: &mut Vec<serde_json::Value>) {
+    let cd = mime::header_value(headers, "Content-Disposition");
+    let (is_cd_attachment, cd_filename) = match mime::parse_content_disposition(&cd) {
+        Ok((cd_kind, cd_params)) => (
+            cd_kind == b"attachment",
+            cd_params
+                .get(b"filename".as_slice())
+                .and_then(|v| String::from_utf8(v.clone()).ok())
+                .filter(|s| !s.is_empty() && !s.contains('\0')),
+        ),
+        Err(()) => (false, None),
+    };
+
+    let ct = mime::header_value(headers, "Content-Type");
+    let ct_name = mime::parse_media_type(&ct)
+        .ok()
+        .and_then(|(_, params)| {
+            params
+                .get(b"name".as_slice())
+                .and_then(|v| String::from_utf8(v.clone()).ok())
+        })
+        .filter(|s| !s.is_empty() && !s.contains('\0'));
+
+    let is_attachment = is_cd_attachment || cd_filename.is_some();
+    let filename = cd_filename.or(ct_name);
+    if !is_attachment && filename.is_none() {
+        return;
+    }
+
+    let encoding = mime::header_value(headers, "Content-Transfer-Encoding");
+    let size_bytes = mime::decode_transfer_encoding(part_body, &encoding)
+        .map_or(part_body.len(), |decoded| decoded.len()) as i64;
+    out.push(serde_json::json!({
+        "filename": filename.unwrap_or_default(),
+        "size_bytes": size_bytes,
+    }));
+}
+
+/// Extract attachment `{filename, size_bytes}` metadata for outbound DLP.
+pub(crate) fn attachments(message: &[u8]) -> Vec<serde_json::Value> {
+    let Some((hdr_end, sep_len)) = header_split(message) else {
+        return Vec::new();
+    };
+    let top_headers = &message[..hdr_end];
+    let top_body = &message[hdr_end + sep_len..];
+    let top_ct = mime::header_value(top_headers, "Content-Type");
+    let mut out = Vec::new();
+    if mime::parse_media_type(&top_ct)
+        .is_ok_and(|(media, _)| mime::to_lower(&media).starts_with(b"multipart/"))
+    {
+        if mime::walk_parts(&top_ct, top_body, &mut |headers, part_body| {
+            push_attachment_if_present(headers, part_body, &mut out);
+        })
+        .is_err()
+        {
+            out.clear();
+            push_attachment_if_present(top_headers, top_body, &mut out);
+        }
+    } else {
+        push_attachment_if_present(top_headers, top_body, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attachments;
+
+    #[test]
+    fn attachments_extracts_disposition_only_filename_and_decoded_size() {
+        let msg = concat!(
+            "From: a@smtp5.test\r\n",
+            "To: ext@example.org\r\n",
+            "Subject: Attachment test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n",
+            "\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Body text.\r\n",
+            "--b1\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=\"dropper.exe\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "TVqQ\r\n",
+            "--b1\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "YWJjZGVm\r\n",
+            "--b1\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: inline; filename*=UTF-8''report%20v1.pdf\r\n\r\n",
+            "12345\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; name=\"fallback.txt\"\r\n",
+            "Content-Disposition: ; broken\r\n\r\n",
+            "ok\r\n",
+            "--b1--\r\n"
+        );
+        let extracted = attachments(msg.as_bytes());
+        assert_eq!(
+            extracted,
+            vec![
+                serde_json::json!({"filename": "dropper.exe", "size_bytes": 3}),
+                serde_json::json!({"filename": "", "size_bytes": 6}),
+                serde_json::json!({"filename": "report v1.pdf", "size_bytes": 5}),
+                serde_json::json!({"filename": "fallback.txt", "size_bytes": 2}),
+            ]
+        );
+    }
+
+    #[test]
+    fn attachments_handles_malformed_disposition_without_fallback() {
+        let msg = concat!(
+            "From: a@smtp5.test\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Disposition: ; invalid\r\n\r\n",
+            "hello\r\n"
+        );
+        assert!(attachments(msg.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn attachments_reads_structural_headers_literally_without_rfc2047_decoding() {
+        // 1. Encoded top-level Content-Type must not be decoded into multipart/mixed.
+        let top_ct_encoded = concat!(
+            "From: a@smtp5.test\r\n",
+            "Content-Type: =?UTF-8?B?bXVsdGlwYXJ0L21peGVkOyBib3VuZGFyeT0iYjMi?=\r\n\r\n",
+            "--b3\r\n",
+            "Content-Type: application/octet-stream; name=\"hidden.exe\"\r\n",
+            "Content-Disposition: attachment; filename=\"hidden.exe\"\r\n\r\n",
+            "TVqQ\r\n",
+            "--b3--\r\n"
+        );
+        assert!(attachments(top_ct_encoded.as_bytes()).is_empty());
+
+        // 2. Encoded Content-Disposition must not be decoded into "attachment".
+        let cd_encoded = concat!(
+            "From: a@smtp5.test\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: =?UTF-8?B?YXR0YWNobWVudA==?=\r\n\r\n",
+            "TVqQ\r\n"
+        );
+        assert!(attachments(cd_encoded.as_bytes()).is_empty());
+
+        // 3. Encoded part Content-Type must not be decoded to recover name="decoded.txt".
+        let ct_encoded = concat!(
+            "From: a@smtp5.test\r\n",
+            "Content-Type: =?UTF-8?B?YXBwbGljYXRpb24vb2N0ZXQtc3RyZWFtOyBuYW1lPSJkZWNvZGVkLnR4dCI=?=\r\n\r\n",
+            "TVqQ\r\n"
+        );
+        assert!(attachments(ct_encoded.as_bytes()).is_empty());
+
+        // 4. Encoded Content-Transfer-Encoding on a recognized attachment must stay literal (4 raw bytes, not 3 base64-decoded).
+        let cte_encoded = concat!(
+            "From: a@smtp5.test\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=\"raw.bin\"\r\n",
+            "Content-Transfer-Encoding: =?UTF-8?B?YmFzZTY0?=\r\n\r\n",
+            "TVqQ"
+        );
+        assert_eq!(
+            attachments(cte_encoded.as_bytes()),
+            vec![serde_json::json!({"filename": "raw.bin", "size_bytes": 4})]
+        );
+    }
+}

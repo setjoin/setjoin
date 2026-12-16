@@ -140,21 +140,7 @@ fn parameter(key: &[u8], mut parts: Params) -> Result<Vec<u8>, ()> {
     Ok(value)
 }
 
-/// Return an ASCII type/subtype with normalized parameter names. Both
-/// repeated keys and conflicting continuation forms are ambiguous.
-pub fn parse_media_type(input: &[u8]) -> Result<(Vec<u8>, Params), ()> {
-    if input
-        .iter()
-        .any(|b| !b.is_ascii() || (*b != b'\t' && b.is_ascii_control()))
-    {
-        return Err(());
-    }
-    let (major, tail) = consume_token(input.trim_ascii());
-    let (minor, mut rest) = consume_token(tail.strip_prefix(b"/").ok_or(())?);
-    if major.is_empty() || minor.is_empty() {
-        return Err(());
-    }
-    let kind = [major, b"/", minor].concat().to_ascii_lowercase();
+fn parse_params(mut rest: &[u8]) -> Result<Params, ()> {
     let mut params = Params::new();
     let mut pieces = BTreeMap::<Vec<u8>, Params>::new();
     while !rest.is_empty() {
@@ -181,7 +167,43 @@ pub fn parse_media_type(input: &[u8]) -> Result<(Vec<u8>, Params), ()> {
             return Err(());
         }
     }
+    Ok(params)
+}
+
+fn check_header_ascii(input: &[u8]) -> Result<(), ()> {
+    if input
+        .iter()
+        .any(|b| !b.is_ascii() || (*b != b'\t' && b.is_ascii_control()))
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Return an ASCII type/subtype with normalized parameter names. Both
+/// repeated keys and conflicting continuation forms are ambiguous.
+pub fn parse_media_type(input: &[u8]) -> Result<(Vec<u8>, Params), ()> {
+    check_header_ascii(input)?;
+    let (major, tail) = consume_token(input.trim_ascii());
+    let (minor, rest) = consume_token(tail.strip_prefix(b"/").ok_or(())?);
+    if major.is_empty() || minor.is_empty() {
+        return Err(());
+    }
+    let kind = [major, b"/", minor].concat().to_ascii_lowercase();
+    let params = parse_params(rest)?;
     Ok((kind, params))
+}
+
+/// Return an ASCII disposition type (`attachment`, `inline`, etc.) with normalized
+/// parameter names (including RFC 2231 continuations such as `filename*`).
+pub fn parse_content_disposition(input: &[u8]) -> Result<(Vec<u8>, Params), ()> {
+    check_header_ascii(input)?;
+    let (kind, rest) = consume_token(input.trim_ascii());
+    if kind.is_empty() {
+        return Err(());
+    }
+    let params = parse_params(rest)?;
+    Ok((kind.to_ascii_lowercase(), params))
 }
 
 /// Invalid encoded syntax or a charset outside the supported set.

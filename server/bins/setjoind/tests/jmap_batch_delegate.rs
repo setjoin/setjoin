@@ -2230,3 +2230,281 @@ wave1_case!(
         assert_eq!(e.audit_rows(e.a.mailbox).await, before);
     }
 );
+
+wave1_case!(submission_dlp_block_precedes_external_approval_hold, |e| {
+    use futures_util::FutureExt;
+
+    let token = e.token(e.a.user);
+    let account = e.a.mailbox.to_string();
+    let email_a: String = e
+        .owner
+        .query_one("SELECT email FROM users WHERE id = $1", &[&e.a.user])
+        .await
+        .unwrap()
+        .get(0);
+    let domain_id: i64 = e
+        .owner
+        .query_one(
+            "SELECT domain_id FROM mailboxes WHERE id = $1",
+            &[&e.a.mailbox],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let saved_toggles = e
+        .owner
+        .query(
+            "SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external', 'feature.dlp')",
+            &[],
+        )
+        .await
+        .unwrap();
+    e.owner
+        .batch_execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key IN ('approval.mail_external', 'feature.dlp')",
+        )
+        .await
+        .unwrap();
+
+    let mut policy_id: Option<i64> = None;
+    let mut dlp_id: Option<i64> = None;
+    let mut clean_draft_id: Option<i64> = None;
+    let mut blocked_draft_id: Option<i64> = None;
+
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let p_id: i64 = e
+            .owner
+            .query_one(
+                "INSERT INTO approval_policies(consumer_type, name, priority, conditions, requires_approval, approver_spec) \
+                 VALUES ('mail.external_send', 'jmap-dlp-hold', 10, '{\"external\":true}', TRUE, jsonb_build_object('kind', 'named', 'user_id', $1::bigint)) \
+                 RETURNING id",
+                &[&e.b.user],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        policy_id = Some(p_id);
+
+        let d_id: i64 = e
+            .owner
+            .query_one(
+                "INSERT INTO dlp_policies(domain_id, name, enabled, priority, action, keywords, applies_to_all) \
+                 VALUES ($1, 'jmap-dlp-block', TRUE, -10, 'block', ARRAY['DLPBLOCK843'], TRUE) RETURNING id",
+                &[&domain_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        dlp_id = Some(d_id);
+
+        let c_draft: i64 = e
+            .owner
+            .query_one(
+                "INSERT INTO messages(mailbox_id, folder_id, message_id, subject, from_addr, from_name, \
+                   to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at, is_draft) \
+                 VALUES ($1, (SELECT id FROM tags WHERE mailbox_id = $1 AND name = 'Drafts'), \
+                   '<jmap-clean-843@test>', 'Clean external hold', $2, 'User A', \
+                   '[{\"email\":\"ext@outside.invalid\"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, \
+                   'ordinary clean text', 'th-jmap-clean-843', 'raw/jmap-clean-843', now(), TRUE) \
+                 RETURNING id",
+                &[&e.a.mailbox, &email_a],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        clean_draft_id = Some(c_draft);
+        e.owner
+            .execute(
+                "INSERT INTO message_tags(message_id, received_at, tag_id, added_by, is_primary) \
+                 SELECT m.id, m.received_at, t.id, 'test', TRUE FROM messages m, tags t \
+                 WHERE m.mailbox_id = $2 AND m.id = $1 AND t.mailbox_id = $2 AND t.name = 'Drafts'",
+                &[&c_draft, &e.a.mailbox],
+            )
+            .await
+            .unwrap();
+
+        let b_draft: i64 = e
+            .owner
+            .query_one(
+                "INSERT INTO messages(mailbox_id, folder_id, message_id, subject, from_addr, from_name, \
+                   to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at, is_draft) \
+                 VALUES ($1, (SELECT id FROM tags WHERE mailbox_id = $1 AND name = 'Drafts'), \
+                   '<jmap-dlp-843@test>', 'Blocked DLPBLOCK843', $2, 'User A', \
+                   '[{\"email\":\"ext@outside.invalid\"}]'::jsonb, '[]'::jsonb, '[]'::jsonb, \
+                   'secret body', 'th-jmap-dlp-843', 'raw/jmap-dlp-843', now(), TRUE) \
+                 RETURNING id",
+                &[&e.a.mailbox, &email_a],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        blocked_draft_id = Some(b_draft);
+        e.owner
+            .execute(
+                "INSERT INTO message_tags(message_id, received_at, tag_id, added_by, is_primary) \
+                 SELECT m.id, m.received_at, t.id, 'test', TRUE FROM messages m, tags t \
+                 WHERE m.mailbox_id = $2 AND m.id = $1 AND t.mailbox_id = $2 AND t.name = 'Drafts'",
+                &[&b_draft, &e.a.mailbox],
+            )
+            .await
+            .unwrap();
+
+        // Clean external control enters external approval hold.
+        let clean_req = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+            "methodCalls": [[
+                "EmailSubmission/set",
+                {
+                    "accountId": account,
+                    "create": {
+                        "c1": { "emailId": c_draft.to_string() }
+                    }
+                },
+                "sub_clean"
+            ]]
+        });
+        let (clean_status, clean_raw, _) = e.post(&token, &clean_req.to_string()).await;
+        assert_eq!(clean_status, 200);
+        let clean_doc: Value = serde_json::from_str(&clean_raw).unwrap();
+        assert!(
+            clean_doc["methodResponses"][0][1]["created"]["c1"].is_object(),
+            "expected clean external control to enter approval hold, got: {clean_doc}"
+        );
+        let clean_held: i64 = e
+            .owner
+            .query_one(
+                "SELECT count(*) FROM approval_requests WHERE requester_user_id = $1 AND consumer_type = 'mail.external_send'",
+                &[&e.a.user],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(clean_held, 1, "clean external control must create 1 approval request");
+
+        // Blocked submission fails specifically with DLP error without creating a second approval request.
+        let blocked_req = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+            "methodCalls": [[
+                "EmailSubmission/set",
+                {
+                    "accountId": account,
+                    "create": {
+                        "s1": { "emailId": b_draft.to_string() }
+                    }
+                },
+                "sub_dlp"
+            ]]
+        });
+        let (status, raw, _) = e.post(&token, &blocked_req.to_string()).await;
+        assert_eq!(status, 200);
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let err_obj = &doc["methodResponses"][0][1]["notCreated"]["s1"];
+        assert!(
+            err_obj.is_object(),
+            "expected notCreated for DLP-blocked external submission, got: {doc}"
+        );
+        let err_type = err_obj["type"].as_str().unwrap_or("");
+        let err_desc = err_obj["description"].as_str().unwrap_or("").to_ascii_lowercase();
+        assert!(
+            err_type == "invalidArguments" && err_desc.contains("message blocked by dlp policy"),
+            "expected invalidArguments + DLP rejection description, got: {err_obj}"
+        );
+        assert!(
+            doc["methodResponses"][0][1]["created"]["s1"].is_null(),
+            "blocked submission must not enter created/heldForApproval: {doc}"
+        );
+
+        let held_count: i64 = e
+            .owner
+            .query_one(
+                "SELECT count(*) FROM approval_requests WHERE requester_user_id = $1 AND consumer_type = 'mail.external_send'",
+                &[&e.a.user],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            held_count, 1,
+            "DLP block must add zero approval requests beyond the clean control hold"
+        );
+        let draft_alive: i64 = e
+            .owner
+            .query_one(
+                "SELECT count(*) FROM messages WHERE id = $1 AND mailbox_id = $2 AND is_draft",
+                &[&b_draft, &e.a.mailbox],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            draft_alive, 1,
+            "JMAP draft must stay intact after DLP rejection"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    // Guaranteed scoped teardown: clean test artifacts and propagate DB cleanup errors.
+    e.owner
+        .execute(
+            "DELETE FROM notify_intents \
+             WHERE channel = 'approval_created' \
+               AND (payload::jsonb->>'request_id')::bigint IN ( \
+                   SELECT id FROM approval_requests WHERE requester_user_id = $1 AND consumer_type = 'mail.external_send' \
+               )",
+            &[&e.a.user],
+        )
+        .await
+        .expect("cleanup notify_intents");
+    e.owner
+        .execute(
+            "DELETE FROM approval_requests WHERE requester_user_id = $1 AND consumer_type = 'mail.external_send'",
+            &[&e.a.user],
+        )
+        .await
+        .expect("cleanup approval_requests");
+    for mid in clean_draft_id.into_iter().chain(blocked_draft_id) {
+        e.owner
+            .execute(
+                "DELETE FROM message_tags mt USING tags t \
+                 WHERE mt.tag_id = t.id AND t.mailbox_id = $1 AND mt.message_id = $2",
+                &[&e.a.mailbox, &mid],
+            )
+            .await
+            .expect("cleanup message_tags");
+        e.owner
+            .execute(
+                "DELETE FROM messages WHERE mailbox_id = $1 AND id = $2",
+                &[&e.a.mailbox, &mid],
+            )
+            .await
+            .expect("cleanup draft message");
+    }
+    if let Some(d_id) = dlp_id {
+        e.owner
+            .execute("DELETE FROM dlp_policies WHERE id = $1", &[&d_id])
+            .await
+            .expect("cleanup dlp_policies");
+    }
+    if let Some(p_id) = policy_id {
+        e.owner
+            .execute("DELETE FROM approval_policies WHERE id = $1", &[&p_id])
+            .await
+            .expect("cleanup approval_policies");
+    }
+    for row in saved_toggles {
+        let k: String = row.get(0);
+        let en: bool = row.get(1);
+        e.owner
+            .execute(
+                "UPDATE feature_toggles SET enabled = $1 WHERE key = $2",
+                &[&en, &k],
+            )
+            .await
+            .expect("restore feature_toggles");
+    }
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+});

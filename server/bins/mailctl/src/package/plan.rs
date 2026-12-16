@@ -426,36 +426,54 @@ mod tests {
 
     #[test]
     fn bootstrap_floor_336_evidence_validates_files_and_rejects_tampering() {
+        let head = MIGRATIONS.last().unwrap().0;
         let &(_, v336_name, v336_sql) = MIGRATIONS.iter().find(|m| m.0 == 336).unwrap();
         let mut prior = fixture().1;
         prior.version = "2027.1.0".into();
         prior.schema_floor = 336;
-        prior.schema_version = 336;
+        prior.schema_version = head;
         prior.major_boundaries.clear();
-        prior.migrations.clear();
-        prior.files = vec![FileRecord {
-            path: format!("sql/dbschema/{v336_name}"),
-            size: v336_sql.len() as u64,
-            sha256: digest(v336_sql.as_bytes()),
-            mode: "0644".into(),
-        }];
+        prior.migrations = MIGRATIONS
+            .iter()
+            .filter(|m| m.0 > 336 && m.0 <= head)
+            .map(|&(version, name, sql)| Migration {
+                version,
+                file: name.into(),
+                sha256: digest(sql.as_bytes()),
+                impact: Impact::Additive,
+            })
+            .collect();
+        prior.files = MIGRATIONS
+            .iter()
+            .filter(|m| m.0 >= 336 && m.0 <= head)
+            .map(|&(_, name, sql)| FileRecord {
+                path: format!("sql/dbschema/{name}"),
+                size: sql.len() as u64,
+                sha256: digest(sql.as_bytes()),
+                mode: "0644".into(),
+            })
+            .collect();
         let prior_digest = "e".repeat(64);
         let active = Active {
             version: "2027.1.0".into(),
-            schema: 336,
+            schema: head,
             registry: COMPILED_REGISTRY_DIGEST.into(),
             legacy: false,
             digest: prior_digest.clone(),
         };
-        let evidence = vec![MigrationEvidence {
-            schema_version: 336,
-            release_id: "2027.1.0".into(),
-            manifest_digest: prior_digest.clone(),
-            migration_id: v336_name.into(),
-            migration_sha256: digest(v336_sql.as_bytes()),
-        }];
+        let evidence = MIGRATIONS
+            .iter()
+            .filter(|m| m.0 >= 336 && m.0 <= head)
+            .map(|&(version, name, sql)| MigrationEvidence {
+                schema_version: version,
+                release_id: "2027.1.0".into(),
+                manifest_digest: prior_digest.clone(),
+                migration_id: name.into(),
+                migration_sha256: digest(sql.as_bytes()),
+            })
+            .collect::<Vec<_>>();
 
-        // Case 1: same-schema upgrade from floor-336 / head-336 release.
+        // Case 1: same-schema upgrade from floor-336 / head release.
         let mut same_schema = prior.clone();
         same_schema.version = "2027.2.0".into();
         same_schema.validate(false).unwrap();
@@ -465,18 +483,18 @@ mod tests {
             digest: "f".repeat(64),
             advisory: None,
         };
-        let make_ledger_336 = || {
+        let make_ledger_head = || {
             setjoin_schema::compare_ledger(
                 &MIGRATIONS
                     .iter()
-                    .filter(|m| m.0 <= 336)
+                    .filter(|m| m.0 <= head)
                     .map(|m| m.0)
                     .collect::<Vec<_>>(),
             )
             .unwrap()
         };
         let plan_same =
-            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_head(), &evidence, |_| {
                 Ok(prior.clone())
             })
             .unwrap();
@@ -486,24 +504,34 @@ mod tests {
         // Case 2: tampered file digest in prior release inventory or evidence is rejected.
         let mut tampered_prior = prior.clone();
         tampered_prior.files[0].sha256 = "0".repeat(64);
-        assert!(
-            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
-                Ok(tampered_prior.clone())
-            })
-            .is_err()
-        );
-
-        let tampered_evidence = vec![MigrationEvidence {
-            schema_version: evidence[0].schema_version,
-            release_id: evidence[0].release_id.clone(),
-            manifest_digest: evidence[0].manifest_digest.clone(),
-            migration_id: evidence[0].migration_id.clone(),
-            migration_sha256: "0".repeat(64),
-        }];
         assert!(PackagePlan::derive_with(
             &active,
             &pkg_same,
-            make_ledger_336(),
+            make_ledger_head(),
+            &evidence,
+            |_| { Ok(tampered_prior.clone()) }
+        )
+        .is_err());
+
+        let tampered_evidence = evidence
+            .iter()
+            .enumerate()
+            .map(|(i, e)| MigrationEvidence {
+                schema_version: e.schema_version,
+                release_id: e.release_id.clone(),
+                manifest_digest: e.manifest_digest.clone(),
+                migration_id: e.migration_id.clone(),
+                migration_sha256: if i == 0 {
+                    "0".repeat(64)
+                } else {
+                    e.migration_sha256.clone()
+                },
+            })
+            .collect::<Vec<_>>();
+        assert!(PackagePlan::derive_with(
+            &active,
+            &pkg_same,
+            make_ledger_head(),
             &tampered_evidence,
             |_| { Ok(prior.clone()) }
         )
@@ -583,17 +611,30 @@ mod tests {
         // R2-S1: packaged >= V336 installations must reject missing evidence or missing
         // prior manifests even on same-schema preflight (ledger.current == active.schema).
         assert!(
-            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &[], |_| {
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_head(), &[], |_| {
                 Ok(prior.clone())
             })
             .is_err()
         );
-        assert!(
-            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| Err(
-                "missing historical manifest".into()
-            ),)
-            .is_err()
-        );
+        assert!(PackagePlan::derive_with(
+            &active,
+            &pkg_same,
+            make_ledger_head(),
+            &evidence,
+            |_| Err("missing historical manifest".into()),
+        )
+        .is_err());
+
+        let make_ledger_336 = || {
+            setjoin_schema::compare_ledger(
+                &MIGRATIONS
+                    .iter()
+                    .filter(|m| m.0 <= 336)
+                    .map(|m| m.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
 
         // R3-S1 / R3-P2: Unsigned bootstrap at V336 requires adoption provenance + recovery,
         // resumes cleanly once V336 evidence commits under candidate R1, and rejects conflicts.
@@ -614,43 +655,58 @@ mod tests {
         assert!(adopt_plan.requires_recovery());
         assert!(!adopt_plan.committed);
 
-        let adopt_ev = vec![MigrationEvidence {
-            schema_version: 336,
-            release_id: pkg_same.version().into(),
-            manifest_digest: pkg_same.digest.clone(),
-            migration_id: v336_name.into(),
-            migration_sha256: digest(v336_sql.as_bytes()),
-        }];
-        let resume_adopt =
-            PackagePlan::derive_with(&legacy_336, &pkg_same, make_ledger_336(), &adopt_ev, |_| {
-                unreachable!("resumed adoption checks evidence against candidate package")
+        let r1_adopt_ev = MIGRATIONS
+            .iter()
+            .filter(|m| m.0 >= 336 && m.0 <= head)
+            .map(|&(version, name, sql)| MigrationEvidence {
+                schema_version: version,
+                release_id: pkg_same.version().into(),
+                manifest_digest: pkg_same.digest.clone(),
+                migration_id: name.into(),
+                migration_sha256: digest(sql.as_bytes()),
             })
-            .unwrap();
+            .collect::<Vec<_>>();
+        let resume_adopt = PackagePlan::derive_with(
+            &legacy_336,
+            &pkg_same,
+            make_ledger_head(),
+            &r1_adopt_ev,
+            |_| unreachable!("resumed adoption checks evidence against candidate package"),
+        )
+        .unwrap();
         assert!(resume_adopt.committed);
         assert!(!resume_adopt.adoption);
         assert!(resume_adopt.adoption_versions.is_empty());
         assert!(!resume_adopt.requires_recovery());
 
-        let wrong_adopt_ev = vec![MigrationEvidence {
-            schema_version: 336,
-            release_id: "2027.99.0".into(),
-            manifest_digest: pkg_same.digest.clone(),
-            migration_id: v336_name.into(),
-            migration_sha256: digest(v336_sql.as_bytes()),
-        }];
+        let wrong_adopt_ev = r1_adopt_ev
+            .iter()
+            .enumerate()
+            .map(|(i, e)| MigrationEvidence {
+                schema_version: e.schema_version,
+                release_id: if i == 0 {
+                    "2027.99.0".into()
+                } else {
+                    e.release_id.clone()
+                },
+                manifest_digest: e.manifest_digest.clone(),
+                migration_id: e.migration_id.clone(),
+                migration_sha256: e.migration_sha256.clone(),
+            })
+            .collect::<Vec<_>>();
         assert!(PackagePlan::derive_with(
             &legacy_336,
             &pkg_same,
-            make_ledger_336(),
+            make_ledger_head(),
             &wrong_adopt_ev,
             |_| Ok(prior.clone()),
         )
         .is_err());
 
-        // Subsequent signed same-schema upgrade R1 -> R2 succeeds with R1's V336 evidence.
+        // Subsequent signed same-schema upgrade R1 -> R2 succeeds with R1's committed evidence.
         let active_r1 = Active {
             version: pkg_same.version().into(),
-            schema: 336,
+            schema: head,
             registry: COMPILED_REGISTRY_DIGEST.into(),
             legacy: false,
             digest: pkg_same.digest.clone(),
@@ -664,11 +720,14 @@ mod tests {
             digest: "1".repeat(64),
             advisory: None,
         };
-        let r2_plan =
-            PackagePlan::derive_with(&active_r1, &pkg_r2, make_ledger_336(), &adopt_ev, |_| {
-                Ok(pkg_same.release.clone())
-            })
-            .unwrap();
+        let r2_plan = PackagePlan::derive_with(
+            &active_r1,
+            &pkg_r2,
+            make_ledger_head(),
+            &r1_adopt_ev,
+            |_| Ok(pkg_same.release.clone()),
+        )
+        .unwrap();
         assert!(!r2_plan.adoption);
         assert!(!r2_plan.requires_recovery());
         assert!(r2_plan.versions.is_empty());

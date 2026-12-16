@@ -5,8 +5,8 @@ use proptest::test_runner::RngSeed;
 use crate::{
     decode_charset, decode_quoted_printable, decode_transfer_encoding, decode_word, extract_addr,
     extract_body_html, extract_body_text, extract_header, parse_address, parse_address_list,
-    parse_address_list_raw, parse_from, parse_http_time, parse_media_type, rewrite_parts,
-    unfold_headers, walk_parts, WalkError,
+    parse_address_list_raw, parse_content_disposition, parse_from, parse_http_time,
+    parse_media_type, rewrite_parts, unfold_headers, walk_parts, WalkError,
 };
 
 fn cfg() -> ProptestConfig {
@@ -40,6 +40,7 @@ proptest! {
         let _ = extract_body_text(&raw);
         let _ = extract_body_html(&raw);
         let _ = parse_media_type(&ct);
+        let _ = parse_content_disposition(&ct);
         let _ = decode_word(&raw);
         let _ = decode_charset(&raw, &ct);
         let _ = parse_http_time(&raw);

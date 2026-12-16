@@ -6,18 +6,28 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import urllib.parse
 from pathlib import Path
 
 import v334_approval_retirement
 
 
+def load_migrations(dbschema_dir):
+    migrations = {}
+    for path in sorted(dbschema_dir.glob("V*__*.sql")):
+        if (match := re.match(r"^V(\d+)__", path.name)) and int(match[1]) >= 319:
+            version = int(match[1])
+            if version in migrations:
+                raise AssertionError(
+                    f"duplicate migration version {version}: {migrations[version].name} and {path.name}"
+                )
+            migrations[version] = path
+    return migrations
+
+
 SQL = Path(__file__).resolve().parents[4] / "sql"
-MIGRATIONS = {
-    int(match[1]): path
-    for path in sorted((SQL / "dbschema").glob("V*__*.sql"))
-    if (match := re.match(r"^V(\d+)__", path.name)) and int(match[1]) >= 319
-}
+MIGRATIONS = load_migrations(SQL / "dbschema")
 HEAD = max(MIGRATIONS)
 OWNER = "setjoin_owner"
 APP = "setjoin_app"
@@ -54,8 +64,22 @@ def check_result(result, failure=None):
     return result.stdout.strip()
 
 
+def assert_duplicate_version_rejected():
+    with tempfile.TemporaryDirectory() as tmp:
+        dbschema = Path(tmp)
+        (dbschema / "V337__a.sql").write_text("SELECT 1;\n", encoding="utf-8")
+        (dbschema / "V337__b.sql").write_text("SELECT 2;\n", encoding="utf-8")
+        try:
+            load_migrations(dbschema)
+        except AssertionError as exc:
+            require("duplicate migration version 337" in str(exc), str(exc))
+            return
+        raise AssertionError("load_migrations accepted duplicate version 337")
+
+
 def assert_source_parity():
     """Pin superseded history and verify every current reducer against its last delivery."""
+    assert_duplicate_version_rejected()
     require(HEAD >= 334 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
     # V322 replaces V321 rule bodies. V323 supersedes V322 submission writers.
     for version, digest in {
@@ -74,7 +98,7 @@ def assert_source_parity():
         332: (b"drive_file_put_version",),
     }
     counts = {321: 16, 322: 20, 323: 12, 324: 6, 327: 1, 328: 2, 329: 1,
-              330: 1, 331: 1, 332: 1, 333: 4, 334: 26, 335: 33, 336: 14, 337: 25}
+              330: 1, 331: 1, 332: 1, 333: 4, 334: 26, 335: 33, 336: 14, 337: 3, 338: 25}
     latest = {}
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
@@ -576,6 +600,103 @@ class Rehearsal:
             result = json.loads(self.sql(query, role=WORKER))
             require(result["matchCount"] == 1, result)
 
+    def seed_pre_upgrade_external_hold(self):
+        mailbox, actor = self.account("v337-dlp-sender")
+        _, approver = self.account("v337-dlp-approver")
+        sender_email, domain_id = self.sql(
+            f"SELECT email, domain_id FROM public.mailboxes WHERE id={mailbox}", role=WORKER
+        ).split("|")
+        self.sql(
+            "INSERT INTO public.approval_policies(consumer_type,name,enabled,priority,conditions,requires_approval,approver_spec) "
+            f"VALUES ('mail.external_send','v337-dlp-hold',true,5,'{{\"external\":true,\"recipient_domain\":\"outside.v337.test\"}}'::jsonb,"
+            f"true,jsonb_build_object('kind','named','user_id',{approver}))",
+            role=WORKER,
+        )
+        require(
+            self.sql(
+                f"SELECT public.send({actor},{mailbox},'ref-v318-hold','<v318-hold@test>','{sender_email}',"
+                """'[{"email":"ext@outside.v337.test"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,"""
+                "'V318 held external',NULL,NULL,'contains v337-dlp-secret',NULL,100,false,NULL) IS NULL",
+                role=WORKER,
+            )
+            == "t"
+        )
+        req_id = int(
+            self.sql(
+                f"SELECT id FROM public.approval_requests WHERE requester_user_id={actor} "
+                "AND consumer_type='mail.external_send' AND status='pending'",
+                role=WORKER,
+            )
+        )
+        return mailbox, actor, approver, int(domain_id), sender_email, req_id
+
+    def verify_outbound_dlp_before_approval(self, mailbox, actor, approver, domain_id, sender_email, req_id):
+        policy_id = int(
+            self.sql(
+                "INSERT INTO public.dlp_policies(domain_id,name,enabled,priority,action,keywords,applies_to_all) "
+                f"VALUES ({domain_id},'v337-block-secret',true,10,'block',ARRAY['v337-dlp-secret'],true) RETURNING id",
+                role=WORKER,
+            )
+        )
+        scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
+        self.psql(
+            "-c",
+            f"{scope} SELECT public.send({actor},{mailbox},'ref-v337-block','<v337-block@test>','{sender_email}',"
+            """'[{"email":"ext@outside.v337.test"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,"""
+            "'V337 blocked',NULL,NULL,'contains v337-dlp-secret',NULL,100,false,NULL)",
+            role=APP,
+            failure="BZ005: Message blocked by DLP policy",
+        )
+        require(
+            self.sql(
+                f"SELECT count(*) FROM public.approval_requests WHERE requester_user_id={actor}",
+                role=WORKER,
+            )
+            == "1"
+        )
+        self.psql(
+            "-c",
+            f"SELECT public.mail_external_approval_decide({req_id},{approver},'approve','release under block')",
+            role=WORKER,
+            failure="BZ005: Message blocked by DLP policy",
+        )
+        require(
+            self.sql(
+                f"SELECT status FROM public.approval_requests WHERE id={req_id}",
+                role=WORKER,
+            )
+            == "pending"
+        )
+        require(
+            self.sql(
+                f"SELECT count(*) FROM public.messages WHERE mailbox_id={mailbox}",
+                role=WORKER,
+            )
+            == "0"
+        )
+        self.sql(f"UPDATE public.dlp_policies SET enabled=false WHERE id={policy_id}", role=WORKER)
+        require(
+            self.sql(
+                f"SELECT public.mail_external_approval_decide({req_id},{approver},'approve','release after unblock')",
+                role=WORKER,
+            )
+            == "applied"
+        )
+        require(
+            self.sql(
+                f"SELECT count(*) FROM public.messages WHERE mailbox_id={mailbox}",
+                role=WORKER,
+            )
+            == "1"
+        )
+        require(
+            self.sql(
+                f"SELECT count(*) FROM public.outbound_queue_hot WHERE mailbox_id={mailbox}",
+                role=WORKER,
+            )
+            == "1"
+        )
+
     def run(self):
         ledger = self.ledger()
         require(len(ledger) == 1 and ledger[0].startswith("318|"), ledger)
@@ -597,6 +718,7 @@ class Rehearsal:
         historical = self.seed_pre_upgrade_submissions()
         drafts = self.seed_pre_upgrade_drafts()
         approvals = v334_approval_retirement.prepare(self, require)
+        held_dlp = self.seed_pre_upgrade_external_hold()
         upgrade_out = self.apply()
         require(f"database schema is now at version {HEAD}" in upgrade_out, upgrade_out)
         applied = self.ledger()
@@ -624,6 +746,7 @@ class Rehearsal:
         self.execute_first_chunk(mailbox, actor)
         self.verify_personal_replay(mailbox, actor)
         self.verify_rule_action_outcomes()
+        self.verify_outbound_dlp_before_approval(*held_dlp)
         self.v319_tampered_replay()
         self.v320_tampered_replay()
         for version in sorted(MIGRATIONS):

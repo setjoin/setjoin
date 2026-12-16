@@ -3,7 +3,7 @@
 -- read-only. The crux is the PINNED PARITY block: dlp_evaluate_draft's verdict
 -- must never disagree with send()'s actual enforcement for identical input.
 BEGIN;
-SELECT plan(23);
+SELECT plan(26);
 
 INSERT INTO domains (name, is_local) VALUES ('dlpdraft.test', TRUE);
 
@@ -175,6 +175,38 @@ SELECT is(
      WHERE m.message_id = '<msg-parity-clean>'),
   0,
   'PARITY: send() recorded NO dlp_violations row for the clean input');
+
+-- 15-17: PARITY on cooperative DLP budget cancellation (57014 without altering statement_timeout).
+CREATE FUNCTION pg_temp.draft_budget_sqlstate(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql;
+  RETURN 'ok';
+EXCEPTION WHEN query_canceled THEN
+  RETURN SQLSTATE;
+END;
+$$;
+SET LOCAL statement_timeout = '1234ms';
+SELECT set_config('app.dlp_budget_ms', '0', TRUE);
+SELECT is(
+  pg_temp.draft_budget_sqlstate(
+    $$SELECT dlp_evaluate_draft(961001, '[]'::jsonb, 'Parity budget', 'clean', NULL)$$
+  ),
+  '57014',
+  'PARITY: dlp_evaluate_draft raises 57014 on cooperative DLP budget overrun');
+SELECT is(
+  pg_temp.draft_budget_sqlstate(
+    $$SELECT send(861001, 961001, 'ref-parity-budget', '<msg-parity-budget>', 'alice@dlpdraft.test',
+        '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+        'Parity budget', NULL, NULL, 'clean', NULL, 100, FALSE, NULL)$$
+  ),
+  '57014',
+  'PARITY: send() raises matching 57014 on identical cooperative DLP budget overrun');
+SELECT is(
+  current_setting('statement_timeout'),
+  '1234ms',
+  'PARITY: cooperative budget cancellation preserves caller statement_timeout');
+SELECT set_config('app.dlp_budget_ms', '', TRUE);
+SET LOCAL statement_timeout = '0';
 
 SELECT * FROM finish();
 ROLLBACK;

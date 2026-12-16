@@ -72,6 +72,18 @@ fn a_malformed_version_identifies_the_offending_file() -> io::Result<()> {
 }
 
 #[test]
+fn duplicate_migration_version_refuses_the_build() -> io::Result<()> {
+    let root = source_tree()?;
+    let dir = root.path().join("sql/dbschema");
+    fs::write(dir.join("V002__first.sql"), "SELECT 1;")?;
+    fs::write(dir.join("V002__second.sql"), "SELECT 2;")?;
+    let error = generator::migration_source(root.path()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("duplicate"));
+    Ok(())
+}
+
+#[test]
 fn migration_cannot_end_the_callers_transaction() -> io::Result<()> {
     let root = source_tree()?;
     let path = root.path().join("sql/dbschema/V002__transaction.sql");
@@ -131,7 +143,7 @@ fn rejects_unbalanced_framing_and_nontransactional_work() {
 #[test]
 fn historical_ledger_gaps_are_not_migrations() {
     use setjoin_schema::{compare_ledger, migration_body, MIGRATIONS};
-    let mut versions: Vec<i32> = (1..=337)
+    let mut versions: Vec<i32> = (1..=338)
         .filter(|v| !matches!(v, 136 | 228 | 230 | 231))
         .collect();
     let prefix = compare_ledger(&versions[..135]).unwrap();
@@ -141,14 +153,14 @@ fn historical_ledger_gaps_are_not_migrations() {
     assert!(compare_ledger(&[1, 2, 2]).is_err());
     assert!(compare_ledger(&[1, 3, 2]).is_err());
     assert!(compare_ledger(&[1, 999999]).is_err());
-    assert_eq!(MIGRATIONS.len(), 333);
+    assert_eq!(MIGRATIONS.len(), 334);
     let state = compare_ledger(&versions).unwrap();
-    assert_eq!((state.current, state.expected), (337, 337));
+    assert_eq!((state.current, state.expected), (338, 338));
     assert!(state.pending.is_empty());
     let mut missing = versions.clone();
     missing.remove(177);
     assert!(compare_ledger(&missing).is_err());
-    versions.push(338);
+    versions.push(339);
     assert!(matches!(
         compare_ledger(&versions),
         Err(setjoin_schema::LedgerError::Ahead { .. })

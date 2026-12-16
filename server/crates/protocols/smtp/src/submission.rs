@@ -906,9 +906,11 @@ impl Submission {
         let to_addrs = headers.to;
         let cc_addrs = headers.cc;
         let bcc_addrs = headers.bcc;
-        let has_attachments = msg
-            .windows(31)
-            .any(|w| w == b"Content-Disposition: attachment");
+        let dlp_attachments = message::attachments(&msg);
+        let has_attachments = !dlp_attachments.is_empty()
+            || msg
+                .windows(31)
+                .any(|w| w == b"Content-Disposition: attachment");
         let raw_ref = format!("blobs/{}", hex(&Sha256::digest(&msg)));
 
         if from_addr.is_empty() {
@@ -973,6 +975,18 @@ impl Submission {
             }
         }
         let _ = tx.set_skip_guc(WorkerSkipGuc::Fts, false).await;
+        if !dlp_attachments.is_empty() {
+            let attachments_json = Value::Array(dlp_attachments).to_string();
+            if tx
+                .set_smtp_dlp_attachments(&attachments_json)
+                .await
+                .is_err()
+            {
+                let _ = tx.rollback().await;
+                c.reply(554, "5.3.0 Internal error").await?;
+                return Ok(false);
+            }
+        }
         let envelope = Value::from(c.to.clone()).to_string();
         let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;

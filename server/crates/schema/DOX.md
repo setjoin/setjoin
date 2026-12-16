@@ -15,8 +15,8 @@ The build script rescans the SQL tree every invocation, including fixed-cwd
 It tokenizes SQL to reject interior transaction control and computes byte
 ranges for `migration_body`. V001 remains a psql bootstrap. Hash the untouched
 `MIGRATIONS` bytes, including any outer `BEGIN;` and `COMMIT;`.
-`compare_ledger` requires a nonempty sorted prefix of that catalog. At V337 it
-contains 333 files, with historical gaps at 136, 228, 230 and 231.
+`compare_ledger` requires a nonempty sorted prefix of that catalog. At V338 it
+contains 334 files, with historical gaps at 136, 228, 230 and 231.
 
 The crate opens no database connections. The CLI applies pending migrations
 through `setjoin-pg` and the server checks the compiled version before binding.

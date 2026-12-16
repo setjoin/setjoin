@@ -5,6 +5,7 @@ use crate::{
     auth_blobs,
     commit::{commit_cut_proxy, CommitCut},
 };
+use futures_util::FutureExt;
 use serde::Deserialize;
 use setjoin_conformance::harness::Db;
 use std::{
@@ -184,10 +185,30 @@ cases! {
 }
 
 async fn run(case: &Case, commands: Vec<Exchange>) {
+    run_with_post(case, commands, |_| Box::pin(async {})).await;
+}
+
+async fn run_with_post<F>(case: &Case, commands: Vec<Exchange>, post: F)
+where
+    F: for<'a> FnOnce(&'a tokio_postgres::Client) -> futures_util::future::BoxFuture<'a, ()>,
+{
     let _serial = SERIAL.lock().await;
     assert_eq!(case.steps.len(), commands.len(), "{}", case.name);
     let db = Db::for_case("smtp-submission").expect("requires test database");
     let owner = db.connect().await.unwrap();
+    run_with_post_locked(&owner, &db, case, commands, post).await;
+}
+
+async fn run_with_post_locked<F>(
+    owner: &tokio_postgres::Client,
+    db: &Db,
+    case: &Case,
+    commands: Vec<Exchange>,
+    post: F,
+) where
+    F: for<'a> FnOnce(&'a tokio_postgres::Client) -> futures_util::future::BoxFuture<'a, ()>,
+{
+    assert_eq!(case.steps.len(), commands.len(), "{}", case.name);
     let cleanup = include_str!("../../oracle/submission-cleanup.sql");
     owner.batch_execute(cleanup).await.unwrap();
     owner
@@ -197,6 +218,7 @@ async fn run(case: &Case, commands: Vec<Exchange>) {
     if let Some(sql) = case.setup_sql.as_deref() {
         owner.batch_execute(sql).await.unwrap();
     }
+    let outcome = std::panic::AssertUnwindSafe(async {
     // The SQL account and IP counters use aligned 15- and 5-minute
     // windows. Avoid splitting a multi-login session across a reset.
     if commands.iter().filter(|x| matches!(x, SignIn(_))).count() > 1 {
@@ -356,10 +378,27 @@ async fn run(case: &Case, commands: Vec<Exchange>) {
         "{}: each committed submission has exactly one receipt",
         case.name
     );
-    if let Some(sql) = case.teardown_sql.as_deref() {
-        owner.batch_execute(sql).await.unwrap();
+    post(&owner).await;
+    })
+    .catch_unwind()
+    .await;
+    let teardown_res = if let Some(sql) = case.teardown_sql.as_deref() {
+        owner.batch_execute(sql).await
+    } else {
+        Ok(())
+    };
+    let cleanup_res = owner.batch_execute(cleanup).await;
+    if let Err(payload) = outcome {
+        if let Err(err) = &teardown_res {
+            panic!("test panicked AND teardown SQL failed: {err}");
+        }
+        if let Err(err) = &cleanup_res {
+            panic!("test panicked AND cleanup SQL failed: {err}");
+        }
+        std::panic::resume_unwind(payload);
     }
-    owner.batch_execute(cleanup).await.unwrap();
+    teardown_res.unwrap();
+    cleanup_res.unwrap();
 }
 
 #[tokio::test]
@@ -426,6 +465,40 @@ async fn suppressed_submission_receipt_rolls_back_send_and_publication() {
     .await;
 }
 
+const HOLD_DLP_TEARDOWN_RESTORE: &str = "
+    DELETE FROM notify_intents
+     WHERE channel = 'approval_created'
+       AND (payload::jsonb->>'request_id')::bigint IN (
+           SELECT id FROM approval_requests
+            WHERE requester_user_id = 9501011 AND consumer_type = 'mail.external_send'
+       );
+    DELETE FROM approval_requests
+     WHERE requester_user_id = 9501011 AND consumer_type = 'mail.external_send';
+    DELETE FROM dlp_policies
+     WHERE name IN ('smtp5-dlp-block','smtp5-dlp-att-block','smtp5-dlp-size-block');
+    DELETE FROM approval_policies
+     WHERE name IN ('smtp5-hold','smtp5-dlp-hold','smtp5-dlp-att-hold','smtp5-dlp-size-hold')
+       AND consumer_type = 'mail.external_send';
+    UPDATE feature_toggles ft SET enabled = oa.enabled FROM original_approval oa WHERE ft.key = oa.key;
+    DROP TABLE IF EXISTS original_approval;
+";
+
+async fn assert_zero_held_approvals(owner: &tokio_postgres::Client) {
+    let leaked: i32 = owner
+        .query_one(
+            "SELECT count(*)::int FROM approval_requests
+              WHERE requester_user_id = 9501011 AND consumer_type = 'mail.external_send'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        leaked, 0,
+        "blocked SMTP submission must create zero approval_requests (found {leaked})"
+    );
+}
+
 #[tokio::test]
 async fn moderation_hold_records_acceptance_without_sending() {
     let mut case = scripts()["send-external-sender-header"].clone();
@@ -437,12 +510,367 @@ async fn moderation_hold_records_acceptance_without_sending() {
         VALUES ('mail.external_send','smtp5-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
     "#.into());
     case.teardown_sql = Some("
+        DELETE FROM notify_intents
+         WHERE channel = 'approval_created'
+           AND (payload::jsonb->>'request_id')::bigint IN (
+               SELECT id FROM approval_requests
+                WHERE requester_user_id=9501011 AND consumer_type='mail.external_send'
+           );
         DELETE FROM approval_requests WHERE requester_user_id=9501011 AND consumer_type='mail.external_send';
         DELETE FROM approval_policies WHERE name='smtp5-hold' AND consumer_type='mail.external_send';
         UPDATE feature_toggles SET enabled=(SELECT enabled FROM original_approval) WHERE key='approval.mail_external';
-        DROP TABLE original_approval;
+        DROP TABLE IF EXISTS original_approval;
     ".into());
     run(&case, session(&[AUTH, OK, OK, OK, SUBMIT, Held])).await;
+}
+
+#[tokio::test]
+async fn moderation_hold_dlp_block_rejects_before_creating_approval_request() {
+    let mut case = scripts()["send-external-sender-header"].clone();
+    case.capture_blobs = false;
+    case.setup_sql = Some(r#"
+        CREATE TEMP TABLE original_approval AS SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp');
+        UPDATE feature_toggles SET enabled=true WHERE key IN ('approval.mail_external','feature.dlp');
+        INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+        VALUES ('mail.external_send','smtp5-dlp-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
+        INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,keywords,applies_to_all)
+        SELECT domain_id,'smtp5-dlp-block',true,-10,'block',ARRAY['Via alias'],true
+          FROM mailboxes WHERE user_id=9501011 AND is_primary;
+    "#.into());
+    case.teardown_sql = Some(HOLD_DLP_TEARDOWN_RESTORE.into());
+    run_with_post(
+        &case,
+        session(&[
+            AUTH,
+            OK,
+            OK,
+            OK,
+            SUBMIT,
+            Reply(550, "5.7.1 Message rejected by policy"),
+        ]),
+        |owner| Box::pin(assert_zero_held_approvals(owner)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn moderation_hold_smtp_attachment_dlp_block_rejects_before_approval() {
+    let mut case = scripts()["send-external-sender-header"].clone();
+    case.capture_blobs = false;
+    assert!(case.steps[9].send.contains("Message-Id: <2@smtp5.test>"));
+    case.steps[9].send = concat!(
+        "From: Alias <alias@smtp5.test>\r\n",
+        "To: ext@example.org\r\n",
+        "Subject: Clean MIME subject\r\n",
+        "Message-Id: <att-block-843@smtp5.test>\r\n",
+        "Date: Mon, 02 Jan 2026 10:00:00 +0000\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b843\"\r\n",
+        "\r\n",
+        "--b843\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Completely clean body text.\r\n",
+        "--b843\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=\"payload.exe\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "TVqQ\r\n",
+        "--b843--\r\n",
+        ".\r\n"
+    )
+    .into();
+    case.setup_sql = Some(r#"
+        CREATE TEMP TABLE original_approval AS SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp');
+        UPDATE feature_toggles SET enabled=true WHERE key IN ('approval.mail_external','feature.dlp');
+        INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+        VALUES ('mail.external_send','smtp5-dlp-att-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
+        INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,blocked_file_types,applies_to_all)
+        SELECT domain_id,'smtp5-dlp-att-block',true,-10,'block',ARRAY['exe'],true
+          FROM mailboxes WHERE user_id=9501011 AND is_primary;
+    "#.into());
+    case.teardown_sql = Some(HOLD_DLP_TEARDOWN_RESTORE.into());
+    run_with_post(
+        &case,
+        session(&[
+            AUTH,
+            OK,
+            OK,
+            OK,
+            SUBMIT,
+            Reply(550, "5.7.1 Message rejected by policy"),
+        ]),
+        |owner| Box::pin(assert_zero_held_approvals(owner)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn moderation_hold_smtp_unnamed_oversized_attachment_dlp_block_rejects_before_approval() {
+    let mut case = scripts()["send-external-sender-header"].clone();
+    case.capture_blobs = false;
+    assert!(case.steps[9].send.contains("Message-Id: <2@smtp5.test>"));
+    case.steps[9].send = concat!(
+        "From: Alias <alias@smtp5.test>\r\n",
+        "To: ext@example.org\r\n",
+        "Subject: Clean MIME subject\r\n",
+        "Message-Id: <att-size-843@smtp5.test>\r\n",
+        "Date: Mon, 02 Jan 2026 10:00:00 +0000\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b843size\"\r\n",
+        "\r\n",
+        "--b843size\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Clean body.\r\n",
+        "--b843size\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "YWJjZGVmZ2hp\r\n",
+        "--b843size--\r\n",
+        ".\r\n"
+    )
+    .into();
+    case.setup_sql = Some(r#"
+        CREATE TEMP TABLE original_approval AS SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp');
+        UPDATE feature_toggles SET enabled=true WHERE key IN ('approval.mail_external','feature.dlp');
+        INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+        VALUES ('mail.external_send','smtp5-dlp-size-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
+        INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,max_attachment_size,applies_to_all)
+        SELECT domain_id,'smtp5-dlp-size-block',true,-10,'block',5,true
+          FROM mailboxes WHERE user_id=9501011 AND is_primary;
+    "#.into());
+    case.teardown_sql = Some(HOLD_DLP_TEARDOWN_RESTORE.into());
+    run_with_post(
+        &case,
+        session(&[
+            AUTH,
+            OK,
+            OK,
+            OK,
+            SUBMIT,
+            Reply(550, "5.7.1 Message rejected by policy"),
+        ]),
+        |owner| Box::pin(assert_zero_held_approvals(owner)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn moderation_hold_teardown_commits_cleanup_on_assertion_failure() {
+    use futures_util::FutureExt;
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("smtp-submission").expect("requires test database");
+    let before = {
+        let owner = db.connect().await.unwrap();
+        let rows = owner
+            .query(
+                "SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp') ORDER BY key",
+                &[],
+            )
+            .await
+            .unwrap();
+        let max_intent_id: i64 = owner
+            .query_one(
+                "SELECT COALESCE(max(id), 0) FROM notify_intents WHERE channel = 'approval_created'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        (
+            rows.into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)))
+                .collect::<Vec<_>>(),
+            max_intent_id,
+        )
+    };
+
+    let mut case = scripts()["send-external-sender-header"].clone();
+    case.capture_blobs = false;
+    case.setup_sql = Some(r#"
+        CREATE TEMP TABLE original_approval AS SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp');
+        UPDATE feature_toggles SET enabled = NOT enabled WHERE key IN ('approval.mail_external','feature.dlp');
+        UPDATE feature_toggles SET enabled = true WHERE key = 'approval.mail_external';
+        INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+        VALUES ('mail.external_send','smtp5-dlp-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
+        INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,keywords,applies_to_all)
+        SELECT domain_id,'smtp5-dlp-block',true,-10,'block',ARRAY['NEVER_MATCH_FAIL_TEST'],true
+          FROM mailboxes WHERE user_id=9501011 AND is_primary;
+    "#.into());
+    case.teardown_sql = Some(HOLD_DLP_TEARDOWN_RESTORE.into());
+
+    let locked_owner = db.connect().await.unwrap();
+    let outcome = std::panic::AssertUnwindSafe(run_with_post_locked(
+        &locked_owner,
+        &db,
+        &case,
+        session(&[AUTH, OK, OK, OK, SUBMIT, Held]),
+        |owner| Box::pin(assert_zero_held_approvals(owner)),
+    ))
+    .catch_unwind()
+    .await;
+    let payload = outcome
+        .expect_err("deliberately held submission under zero-approval check must fail loudly");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    if msg.is_none_or(|m| {
+        !m.contains("blocked SMTP submission must create zero approval_requests (found 1)")
+    }) {
+        std::panic::resume_unwind(payload);
+    }
+
+    let owner = db.connect().await.unwrap();
+    let reqs: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM approval_requests WHERE requester_user_id=9501011 AND consumer_type='mail.external_send'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let dlp_cnt: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM dlp_policies WHERE name='smtp5-dlp-block'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let app_cnt: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM approval_policies WHERE name='smtp5-dlp-hold' AND consumer_type='mail.external_send'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let new_intents: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM notify_intents WHERE channel='approval_created' AND id > $1",
+            &[&before.1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let after_toggles = owner
+        .query(
+            "SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp') ORDER BY key",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        reqs, 0,
+        "teardown must commit approval_requests cleanup on panic"
+    );
+    assert_eq!(
+        dlp_cnt, 0,
+        "teardown must commit dlp_policies cleanup on panic"
+    );
+    assert_eq!(
+        app_cnt, 0,
+        "teardown must commit approval_policies cleanup on panic"
+    );
+    assert_eq!(
+        new_intents, 0,
+        "teardown must commit notify_intents cleanup on panic"
+    );
+    assert_eq!(
+        after_toggles, before.0,
+        "teardown must commit feature_toggles restore on panic"
+    );
+}
+
+#[tokio::test]
+async fn moderation_hold_smtp_attachment_tightened_during_hold_rejects_replay() {
+    let mut case = scripts()["send-external-sender-header"].clone();
+    case.capture_blobs = false;
+    assert!(case.steps[9].send.contains("Message-Id: <2@smtp5.test>"));
+    case.steps[9].send = concat!(
+        "From: Alias <alias@smtp5.test>\r\n",
+        "To: ext@example.org\r\n",
+        "Subject: Clean MIME subject\r\n",
+        "Message-Id: <2@smtp5.test>\r\n",
+        "Date: Mon, 02 Jan 2026 10:00:00 +0000\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"b843pdf\"\r\n",
+        "\r\n",
+        "--b843pdf\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Clean body.\r\n",
+        "--b843pdf\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "JVBERi0xLjQ=\r\n",
+        "--b843pdf--\r\n",
+        ".\r\n"
+    )
+    .into();
+    case.setup_sql = Some(r#"
+        CREATE TEMP TABLE original_approval AS SELECT key, enabled FROM feature_toggles WHERE key IN ('approval.mail_external','feature.dlp');
+        UPDATE feature_toggles SET enabled=true WHERE key IN ('approval.mail_external','feature.dlp');
+        INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+        VALUES ('mail.external_send','smtp5-dlp-att-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
+    "#.into());
+    case.teardown_sql = Some("
+        DELETE FROM notify_intents
+         WHERE channel = 'approval_created'
+           AND (payload::jsonb->>'request_id')::bigint IN (
+               SELECT id FROM approval_requests
+                WHERE requester_user_id=9501011 AND consumer_type='mail.external_send'
+           );
+        DELETE FROM approval_requests WHERE requester_user_id=9501011 AND consumer_type='mail.external_send';
+        DELETE FROM dlp_policies WHERE name='smtp5-dlp-att-tightened';
+        DELETE FROM approval_policies WHERE name='smtp5-dlp-att-hold' AND consumer_type='mail.external_send';
+        UPDATE feature_toggles ft SET enabled=oa.enabled FROM original_approval oa WHERE ft.key=oa.key;
+        DROP TABLE IF EXISTS original_approval;
+    ".into());
+    run_with_post(&case, session(&[AUTH, OK, OK, OK, SUBMIT, Held]), |owner| {
+        Box::pin(async move {
+            let req_id: i64 = owner
+                .query_one(
+                    "SELECT id FROM approval_requests WHERE requester_user_id=9501011 AND consumer_type='mail.external_send' AND status='pending'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            owner
+                .batch_execute(
+                    "INSERT INTO dlp_policies(domain_id,name,enabled,priority,action,blocked_file_types,applies_to_all)
+                     SELECT domain_id,'smtp5-dlp-att-tightened',true,-10,'block',ARRAY['pdf'],true
+                       FROM mailboxes WHERE user_id=9501011 AND is_primary;",
+                )
+                .await
+                .unwrap();
+            let err = owner
+                .query_one(
+                    "SELECT mail_external_approval_decide($1, 9501012, 'approve', 'tightened pdf')",
+                    &[&req_id],
+                )
+                .await
+                .expect_err("tightened attachment policy during hold must block approval replay");
+            assert_eq!(err.as_db_error().map(|e| e.code().code()), Some("BZ005"));
+            let status: String = owner
+                .query_one(
+                    "SELECT status FROM approval_requests WHERE id=$1",
+                    &[&req_id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(status, "pending", "failed DLP replay must preserve pending request");
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
