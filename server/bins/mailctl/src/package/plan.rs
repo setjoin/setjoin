@@ -74,18 +74,63 @@ fn legacy_source_in(
     Ok(Some(source))
 }
 
+#[derive(Clone)]
+pub(crate) struct SourceAccess<'a> {
+    pub active: Option<&'a Path>,
+    pub candidate: PathBuf,
+    pub state_dir: &'a Path,
+    pub receipt_path: &'a Path,
+    pub trust: Option<&'a Trust>,
+    pub expected_version: &'a str,
+    pub current_exe_sha256: Option<&'a str>,
+    pub require_root: bool,
+}
+
+impl<'a> SourceAccess<'a> {
+    pub(super) fn host(active: Option<&'a Path>, candidate: PathBuf) -> Self {
+        Self {
+            active,
+            candidate,
+            state_dir: Path::new(files::STATE),
+            receipt_path: Path::new(files::RECEIPT),
+            trust: None,
+            expected_version: BUILD_VERSION,
+            current_exe_sha256: None,
+            require_root: true,
+        }
+    }
+}
+
+pub(crate) fn legacy_source_with_access(access: &SourceAccess<'_>) -> Result<Option<Active>> {
+    let Some(path) = access.active else {
+        return Ok(None);
+    };
+    legacy_source_in(path, access.require_root, || {
+        let owned_trust;
+        let trust = match access.trust {
+            Some(t) => t,
+            None => {
+                owned_trust = host_trust()?;
+                &owned_trust
+            }
+        };
+        Package::read_with(access.candidate.clone(), true, trust, access)
+    })
+}
+
 pub(crate) fn legacy_source() -> Result<Option<Active>> {
     let Some(path) = active_path()? else {
         return Ok(None);
     };
-    legacy_source_in(&path, true, || Package::read(directory("")?, true))
+    let access = SourceAccess::host(Some(&path), directory("")?);
+    legacy_source_with_access(&access)
 }
 
 #[cfg(test)]
 pub(crate) fn test_signed_legacy_candidate(
     base_dir: &Path,
     version_id: &str,
-) -> Result<(PathBuf, PathBuf, Trust, String)> {
+) -> Result<(PathBuf, PathBuf, Trust, String, String)> {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::os::unix::fs::PermissionsExt;
 
@@ -145,6 +190,7 @@ pub(crate) fn test_signed_legacy_candidate(
     }))
     .map_err(|e| e.to_string())?;
 
+    let cli_sha = digest(&elf);
     let mut pkg_files: Vec<(String, Vec<u8>, u32)> = vec![
         ("mailctl".into(), elf.clone(), 0o755),
         ("setjoind".into(), elf, 0o755),
@@ -245,18 +291,7 @@ pub(crate) fn test_signed_legacy_candidate(
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .map_err(|e| e.to_string())?;
     }
-    Ok((legacy_dir, cand_dir, trust, legacy_tree_hash))
-}
-
-#[cfg(test)]
-pub(crate) fn test_legacy_source_read_only(
-    legacy_dir: &Path,
-    cand_dir: &Path,
-    trust: &Trust,
-) -> Result<Option<Active>> {
-    legacy_source_in(legacy_dir, false, || {
-        Package::read_mode(cand_dir.to_owned(), false, trust, false)
-    })
+    Ok((legacy_dir, cand_dir, trust, legacy_tree_hash, cli_sha))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -958,37 +993,63 @@ mod tests {
         assert!(!admitted);
         assert!(legacy_source_in(&legacy_dir, false, || Err("admit invoked".into())).is_err());
 
-        // R2-P1-01 / R3-P2-03 / R4-P2-02: Real signed candidate (schemaFloor 335 + 2-of-2 Ed25519
-        // signatures + full file/ELF/webmail verification) verifies read-only via Package::read_mode
-        // without touching the unwritable state directory (whereas advance_in requires writable state).
+        // R2-P1-01 / R3-P2-03 / R4-P2-02: Exercise the exact shared candidate-mode production
+        // lookup (`legacy_source_with_access`) with schemaFloor 335 + 2-of-2 Ed25519 signatures +
+        // candidate identity/exe/expiry/space checks against an unwritable/missing state dir, and
+        // demonstrate that switching to writable admission (`Package::admit_with`) fails.
         use std::os::unix::fs::PermissionsExt;
         let ro_state = base_dir.join("ro-state");
         std::fs::create_dir_all(&ro_state).unwrap();
         std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let (signed_legacy_dir, signed_cand_dir, trust, legacy_tree_hash) =
+        let (signed_legacy_dir, signed_cand_dir, trust, legacy_tree_hash, cli_sha) =
             test_signed_legacy_candidate(&base_dir.join("signed-case"), "2027.12.4").unwrap();
-        let mut pkg_ro = Package::read_mode(signed_cand_dir.clone(), false, &trust, false).unwrap();
+        let receipt = base_dir.join(".package-pending");
+        let access = SourceAccess {
+            active: Some(&signed_legacy_dir),
+            candidate: signed_cand_dir.clone(),
+            state_dir: &ro_state,
+            receipt_path: &receipt,
+            trust: Some(&trust),
+            expected_version: "2027.12.4",
+            current_exe_sha256: Some(&cli_sha),
+            require_root: false,
+        };
         if std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(ro_state.join(".write-probe"))
             .is_err()
         {
-            assert!(files::advance_in(
-                &mut pkg_ro,
-                &ro_state,
-                &base_dir.join(".package-pending"),
-                false,
-                |_| Ok(()),
-            )
-            .is_err());
+            assert!(Package::admit_with(signed_cand_dir.clone(), &trust, &access).is_err());
         } else {
             let _ = std::fs::remove_file(ro_state.join(".write-probe"));
         }
-        let found =
-            test_legacy_source_read_only(&signed_legacy_dir, &signed_cand_dir, &trust).unwrap();
+        let absent_state = base_dir.join("absent-state");
+        let absent_access = SourceAccess {
+            active: Some(&signed_legacy_dir),
+            candidate: signed_cand_dir.clone(),
+            state_dir: &absent_state,
+            receipt_path: &receipt,
+            trust: Some(&trust),
+            expected_version: "2027.12.4",
+            current_exe_sha256: Some(&cli_sha),
+            require_root: false,
+        };
+        assert!(Package::admit_with(signed_cand_dir.clone(), &trust, &absent_access).is_err());
+
+        let found = legacy_source_with_access(&access).unwrap();
         assert_eq!(
             found,
+            Some(Active {
+                version: "2027.7.0".into(),
+                schema: 335,
+                legacy: true,
+                registry: COMPILED_REGISTRY_DIGEST.into(),
+                digest: legacy_tree_hash.clone(),
+            })
+        );
+        assert_eq!(
+            legacy_source_with_access(&absent_access).unwrap(),
             Some(Active {
                 version: "2027.7.0".into(),
                 schema: 335,
@@ -997,6 +1058,18 @@ mod tests {
                 digest: legacy_tree_hash,
             })
         );
+        // Verify candidate-mode identity & mailctl executable checks enforce failures.
+        let wrong_version = SourceAccess {
+            expected_version: "2027.12.9",
+            ..access.clone()
+        };
+        assert!(legacy_source_with_access(&wrong_version).is_err());
+        let bad_exe = "0".repeat(64);
+        let wrong_exe = SourceAccess {
+            current_exe_sha256: Some(&bad_exe),
+            ..access
+        };
+        assert!(legacy_source_with_access(&wrong_exe).is_err());
         assert_eq!(std::fs::read_dir(&ro_state).unwrap().count(), 0);
         let _ = std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&base_dir);

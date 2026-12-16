@@ -271,8 +271,19 @@ mod tests {
         let ro_state = base_dir.join("ro-state");
         std::fs::create_dir_all(&ro_state).unwrap();
         std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let (legacy_dir, cand_dir, trust, _) =
+        let (legacy_dir, cand_dir, trust, _, cli_sha) =
             package::test_signed_legacy_candidate(&base_dir.join("pkg"), "2027.12.4").unwrap();
+        let receipt = base_dir.join(".package-pending");
+        let access = package::LegacySourceAccess {
+            active: Some(&legacy_dir),
+            candidate: cand_dir.clone(),
+            state_dir: &ro_state,
+            receipt_path: &receipt,
+            trust: Some(&trust),
+            expected_version: "2027.12.4",
+            current_exe_sha256: Some(&cli_sha),
+            require_root: false,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -320,7 +331,7 @@ mod tests {
             Api::at_server_with_token(&format!("http://{addr}"), "test-operator-token").unwrap();
         let missing_sock = base_dir.join("missing-control.sock");
         let op = Operator::new_with(&api, missing_sock.to_str().unwrap(), || {
-            package::test_legacy_source_read_only(&legacy_dir, &cand_dir, &trust)
+            package::legacy_source_with_access(&access)
         })
         .unwrap();
         assert!(op.legacy());

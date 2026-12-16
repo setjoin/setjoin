@@ -16,9 +16,12 @@ mod files;
 mod plan;
 pub(crate) use files::ancestry;
 pub(crate) use files::{active_path, managed, receipt};
+use plan::SourceAccess;
 pub(crate) use plan::{legacy_source, Active, PackagePlan};
 #[cfg(test)]
-pub(crate) use plan::{test_legacy_source_read_only, test_signed_legacy_candidate};
+pub(crate) use plan::{
+    legacy_source_with_access, test_signed_legacy_candidate, SourceAccess as LegacySourceAccess,
+};
 type Result<T> = std::result::Result<T, String>;
 const MAX: u64 = 8 << 20;
 
@@ -205,6 +208,10 @@ fn arch() -> Result<&'static str> {
 
 impl Release {
     pub(crate) fn validate(&self, candidate: bool) -> Result<()> {
+        self.validate_with(candidate, BUILD_VERSION)
+    }
+
+    pub(crate) fn validate_with(&self, candidate: bool, expected_version: &str) -> Result<()> {
         let head = version(&self.version)?;
         if self.format != "setjoin.package.v1"
             || self.os != "linux"
@@ -226,7 +233,7 @@ impl Release {
             return Err("invalid package identity or schema range".into());
         }
         if candidate
-            && (self.version != BUILD_VERSION
+            && (self.version != expected_version
                 || self.registry_sha256 != COMPILED_REGISTRY_DIGEST
                 || MIGRATIONS.last().map(|m| m.0) != Some(self.schema_version))
         {
@@ -288,16 +295,23 @@ fn read_signed_mode(dir: &Path, name: &str, trust: &Trust, require_root: bool) -
     )?;
     Ok(raw)
 }
-fn read_signed(dir: &Path, name: &str, trust: &Trust) -> Result<Vec<u8>> {
-    read_signed_mode(dir, name, trust, true)
-}
-fn read_advisory(root: &Path, trust: &Trust, release: &Release) -> Result<Option<Advisory>> {
+fn read_advisory_mode(
+    root: &Path,
+    trust: &Trust,
+    release: &Release,
+    require_root: bool,
+) -> Result<Option<Advisory>> {
     if !files::exists(&root.join("advisory.json"))?
         && !files::exists(&root.join("advisory.json.sig"))?
     {
         return Ok(None);
     }
-    let a: Advisory = strict(&read_signed(root, "advisory.json", trust)?)?;
+    let a: Advisory = strict(&read_signed_mode(
+        root,
+        "advisory.json",
+        trust,
+        require_root,
+    )?)?;
     if a.format != "setjoin.advisory.v1"
         || !release.channels.contains(&a.channel)
         || version(&a.latest_version)? < version(&release.version)?
@@ -323,16 +337,22 @@ impl Package {
             false,
         )
     }
-    pub(super) fn read_mode(
+    pub(super) fn read_with(
         root: PathBuf,
         candidate: bool,
         trust: &Trust,
-        require_root: bool,
+        access: &SourceAccess<'_>,
     ) -> Result<Self> {
-        let bytes = read_signed_mode(&root, "release.json", trust, require_root)?;
+        let bytes = read_signed_mode(&root, "release.json", trust, access.require_root)?;
         let release: Release = strict(&bytes)?;
-        release.validate(candidate)?;
-        files::verify_mode(&root, &release, candidate, require_root)?;
+        release.validate_with(candidate, access.expected_version)?;
+        files::verify_with(
+            &root,
+            &release,
+            candidate,
+            access.require_root,
+            access.current_exe_sha256,
+        )?;
         lifetime(
             &release.published_at,
             &release.expires_at,
@@ -340,7 +360,7 @@ impl Package {
             !candidate,
         )?;
         let advisory = if candidate {
-            read_advisory(&root, trust, &release).unwrap_or_else(|_| {
+            read_advisory_mode(&root, trust, &release, access.require_root).unwrap_or_else(|_| {
                 eprintln!("Ignoring invalid release advisory");
                 None
             })
@@ -355,12 +375,28 @@ impl Package {
         })
     }
     pub(super) fn read(root: PathBuf, candidate: bool) -> Result<Self> {
-        Self::read_mode(root, candidate, &host_trust()?, true)
+        let access = SourceAccess::host(None, PathBuf::new());
+        Self::read_with(root, candidate, &host_trust()?, &access)
+    }
+    pub(super) fn admit_with(
+        root: PathBuf,
+        trust: &Trust,
+        access: &SourceAccess<'_>,
+    ) -> Result<Self> {
+        let mut p = Self::read_with(root, true, trust, access)?;
+        files::advance_in(
+            &mut p,
+            access.state_dir,
+            access.receipt_path,
+            access.require_root,
+            |pkg| files::retain_in(pkg, access.state_dir, trust, access.require_root),
+        )?;
+        Ok(p)
     }
     pub fn admit(root: PathBuf) -> Result<Self> {
-        let result = Self::read(root.clone(), true).and_then(|mut p| {
-            files::advance(&mut p)?;
-            Ok(p)
+        let result = host_trust().and_then(|trust| {
+            let access = SourceAccess::host(None, root.clone());
+            Self::admit_with(root.clone(), &trust, &access)
         });
         if result.is_err() {
             if let Err(reason) = files::quarantine(&root) {

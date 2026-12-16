@@ -7,9 +7,9 @@ use std::{
     path::Component,
 };
 
-const STATE: &str = "/var/lib/setjoin";
+pub(super) const STATE: &str = "/var/lib/setjoin";
 const CURRENT: &str = "/opt/setjoin/current";
-const RECEIPT: &str = "/opt/setjoin/.package-pending";
+pub(super) const RECEIPT: &str = "/opt/setjoin/.package-pending";
 const META: [&str; 4] = [
     "release.json",
     "release.json.sig",
@@ -129,11 +129,12 @@ pub(super) fn legacy_hash_mode(root: &Path, require_root: bool) -> Result<String
     Ok(setjoin_backup::hex(&h.finalize()))
 }
 
-pub(super) fn verify_mode(
+pub(super) fn verify_with(
     root: &Path,
     r: &Release,
     candidate: bool,
     require_root: bool,
+    current_exe_sha256: Option<&str>,
 ) -> Result<()> {
     let mut actual = inventory_mode(root, require_root)?;
     for name in META {
@@ -208,11 +209,16 @@ pub(super) fn verify_mode(
     let cli = mailctl.ok_or("missing mailctl")?;
     executable(root, cli, &r.arch)?;
     executable(root, server.ok_or("missing server binary")?, &r.arch)?;
-    if candidate
-        && setjoin_backup::file_digest(&std::env::current_exe().map_err(|e| e.to_string())?)?.0
-            != cli.sha256
-    {
-        return Err("run the matching candidate mailctl".into());
+    if candidate {
+        let exe_sha = match current_exe_sha256 {
+            Some(sha) => sha.to_owned(),
+            None => {
+                setjoin_backup::file_digest(&std::env::current_exe().map_err(|e| e.to_string())?)?.0
+            }
+        };
+        if exe_sha != cli.sha256 {
+            return Err("run the matching candidate mailctl".into());
+        }
     }
     let manifest = web.ok_or("missing static webmail manifest")?;
     let dir = manifest.parent().ok_or("invalid webmail location")?;
@@ -371,14 +377,24 @@ fn private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 // Retain authenticated metadata independently of prunable release trees.
 // Files are keyed by the digest recorded in the same transaction as the DDL.
-fn history(hash: &str) -> Result<PathBuf> {
+fn history_in(state_dir: &Path, hash: &str) -> Result<PathBuf> {
     if !hex(hash, 64) {
         return Err("invalid release history digest".into());
     }
-    Ok(Path::new(STATE).join(format!("release-{hash}")))
+    Ok(state_dir.join(format!("release-{hash}")))
 }
-pub(super) fn historical_release(hash: &str) -> Result<Release> {
-    let raw = read_signed(&history(hash)?, "release.json", &host_trust()?)?;
+fn historical_release_in(
+    state_dir: &Path,
+    hash: &str,
+    trust: &Trust,
+    require_root: bool,
+) -> Result<Release> {
+    let raw = read_signed_mode(
+        &history_in(state_dir, hash)?,
+        "release.json",
+        trust,
+        require_root,
+    )?;
     if digest(&raw) != hash {
         return Err("historical manifest digest mismatch".into());
     }
@@ -386,19 +402,27 @@ pub(super) fn historical_release(hash: &str) -> Result<Release> {
     r.validate(false)?;
     Ok(r)
 }
-fn retain(p: &Package) -> Result<()> {
-    let dir = history(&p.digest)?;
+pub(super) fn historical_release(hash: &str) -> Result<Release> {
+    historical_release_in(Path::new(STATE), hash, &host_trust()?, true)
+}
+pub(super) fn retain_in(
+    p: &Package,
+    state_dir: &Path,
+    trust: &Trust,
+    require_root: bool,
+) -> Result<()> {
+    let dir = history_in(state_dir, &p.digest)?;
     if exists(&dir)? {
-        historical_release(&p.digest)?;
+        historical_release_in(state_dir, &p.digest, trust, require_root)?;
         return Ok(());
     }
-    let raw = read(&p.root.join("release.json"), MAX)?;
-    let signatures = read(&p.root.join("release.json.sig"), 64 << 10)?;
+    let raw = read_checked(&p.root.join("release.json"), MAX, require_root)?;
+    let signatures = read_checked(&p.root.join("release.json.sig"), 64 << 10, require_root)?;
     if digest(&raw) != p.digest {
         return Err("package changed during admission".into());
     }
-    authenticate(&host_trust()?, &raw, &signatures)?;
-    let temp = Path::new(STATE).join(format!(
+    authenticate(trust, &raw, &signatures)?;
+    let temp = state_dir.join(format!(
         ".release-{}",
         crate::part_b::new_uuid().map_err(|e| e.to_string())?
     ));
@@ -511,10 +535,6 @@ pub(super) fn advance_in(
     fs::rename(temp, path)
         .and_then(|_| lock.sync_all())
         .map_err(|e| e.to_string())
-}
-
-pub(super) fn advance(p: &mut Package) -> Result<()> {
-    advance_in(p, Path::new(STATE), Path::new(RECEIPT), true, retain)
 }
 
 pub(super) fn quarantine(root: &Path) -> Result<()> {
