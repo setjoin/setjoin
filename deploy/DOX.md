@@ -337,7 +337,11 @@ template rendering. Run `python3 scripts/deploy/test-package-server-release.py`
 against the assembled commit because templates come from Git.
 
 On a disposable Linux guest with root, systemd, Python 3, Bash, the checkout
-and a built server, run the following from the checkout.
+and a built server, run the following from the checkout. The HTTP, HTTPS,
+SMTP and federation tests create private fixture directories under
+`/opt` and remove them on exit. Use a guest where root can write there
+and the service account can run the copied binary. Leave `/run` mounted
+with its normal options, including `noexec` where configured.
 
 ```sh
 python3 scripts/deploy/test-gateway-systemd.py /path/to/setjoind

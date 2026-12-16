@@ -263,6 +263,13 @@ def fixture(tmp, maintenance=False):
         for marker in (root / ".package-shutdown", root / ".package-shutdown-gate", drop):
             marker.symlink_to("missing")
             assert h["show"]() != 0 and marker.is_symlink()
+            with patch.dict(h, PENDING=root / ".absent-test-receipt"):
+                try:
+                    h["show"]()
+                except ValueError as error:
+                    assert str(error) == "orphaned shutdown evidence", str(error)
+                else:
+                    raise AssertionError("status accepted an orphaned shutdown marker")
             marker.unlink()
         drop.parent.rmdir()
         assert status.stat().st_mode & 0o777 == 0o644 and h["PENDING"].stat().st_mode & 0o777 == 0o600

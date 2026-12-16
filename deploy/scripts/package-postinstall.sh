@@ -665,7 +665,10 @@ def shutdown_markers():
 
 
 def show():
-    require(present(PENDING), "maintenance interlock without a package receipt")
+    if not present(PENDING):
+        if shutdown_markers():
+            raise ValueError("orphaned shutdown evidence")
+        raise ValueError("maintenance interlock without a package receipt")
     pending = receipt()
     phase = pending["phase"]
     dest = target(pending)
