@@ -210,6 +210,23 @@ pub(super) fn spec(route: &str, label: &str) -> Spec {
             },
             body: if label == "invalid-input" {
                 "<mkcalendar".into()
+            } else if label == "properties" {
+                r#"<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:" xmlns:a="http://apple.com/ns/ical/">
+                    <d:set><d:prop>
+                      <d:displayname>  Team travel  </d:displayname>
+                      <c:calendar-description>Rail &amp; ferry</c:calendar-description>
+                      <a:calendar-color> #01a9cf </a:calendar-color>
+                      <c:calendar-timezone>BEGIN:VCALENDAR
+BEGIN:VTIMEZONE
+TZID:Asia/Shanghai
+END:VTIMEZONE
+END:VCALENDAR</c:calendar-timezone>
+                    </d:prop></d:set>
+                </c:mkcalendar>"#.into()
+            } else if label == "fallback-name" {
+                r#"<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+                    <d:set><d:prop><d:displayname>   </d:displayname><c:calendar-timezone>TZID: </c:calendar-timezone></d:prop></d:set>
+                </c:mkcalendar>"#.into()
             } else {
                 r#"<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:"><d:set><d:prop><d:displayname>New CAL4 calendar</d:displayname></d:prop></d:set></c:mkcalendar>"#.into()
             },

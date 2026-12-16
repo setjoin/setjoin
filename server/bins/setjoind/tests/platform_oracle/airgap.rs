@@ -269,8 +269,35 @@ fn plain(reply: &admin::Reply, status: u16, text: &str) -> Result<(), BoxError> 
 /// conditional responses and range errors.
 fn download(reply: &admin::Reply, label: &str) -> Result<(), BoxError> {
     let binary = Some("application/octet-stream");
+    let multipart;
     let (status, content_type, bytes): (u16, _, &[u8]) = match label {
-        "success" | "scoped" => (200, binary, PAYLOAD),
+        "success" | "scoped" | "oversized-ranges" => (200, binary, PAYLOAD),
+        "malformed-range" => (416, Some(TEXT), b"invalid range\n"),
+        "multipart" => {
+            let media = reply
+                .headers
+                .get("content-type")
+                .ok_or("missing multipart type")?
+                .to_str()?;
+            let boundary = media
+                .strip_prefix("multipart/byteranges; boundary=")
+                .ok_or("missing range boundary")?;
+            if boundary.len() != 60
+                || !boundary
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err("invalid range boundary".into());
+            }
+            // Ask for the second word first. Neither sorting nor coalescing is valid here.
+            let size = PAYLOAD.len();
+            multipart = format!(
+                "--{boundary}\r\nContent-Range: bytes 8-14/{size}\r\nContent-Type: application/octet-stream\r\n\r\noffline\r\n\
+                 --{boundary}\r\nContent-Range: bytes 0-6/{size}\r\nContent-Type: application/octet-stream\r\n\r\nSetjoin\r\n\
+                 --{boundary}--\r\n"
+            );
+            (206, Some(media), multipart.as_bytes())
+        }
         "range" => (206, binary, &PAYLOAD[8..=14]),
         "not-modified" => (304, None, &[]),
         "bad-range" => (416, Some(TEXT), b"invalid range: failed to overlap\n"),

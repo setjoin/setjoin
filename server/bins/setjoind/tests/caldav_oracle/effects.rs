@@ -184,12 +184,21 @@ impl Call<'_> {
         delta: &mut Delta,
     ) -> Result<i64, BoxError> {
         let mailbox = self.a.mailbox;
-        let name = "New CAL4 calendar";
+        let (name, color, description, timezone) = match self.label {
+            "properties" => (
+                "Team travel",
+                "#01a9cf",
+                Some("Rail & ferry"),
+                "Asia/Shanghai",
+            ),
+            "fallback-name" => ("new", "#3b82f6", None, "UTC"),
+            _ => ("New CAL4 calendar", "#3b82f6", None, "UTC"),
+        };
         let new = row(&self.after["calendars"], "name", &json!(name))?;
         let id = new_id(new, 995000)?;
         let stamp = self.window.stamp(&new["created_at"])?;
         items(&mut state["calendars"])?.push(json!({"id":id,"mailbox_id":mailbox,"name":name,
-            "color":"#3b82f6","description":null,"timezone":"UTC","is_default":false,
+            "color":color,"description":description,"timezone":timezone,"is_default":false,
             "is_shared":false,"ical_feed_url":null,"jmap_state":1,"created_at":stamp,"updated_at":stamp,
             "resource_type":"personal","booking_policy":"auto-accept","capacity":null}));
         // MKCALENDAR has a mailbox capability. Both the insert and the

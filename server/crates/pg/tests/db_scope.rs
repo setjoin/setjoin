@@ -196,6 +196,25 @@ fn submission_pool() -> WorkerPool {
     WorkerPool::from_dsn(&std::env::var("DB_WORKER_DSN").expect("worker fixture"), 1).unwrap()
 }
 
+#[tokio::test]
+async fn read_only_submission_refuses_dlp_attachment_metadata() {
+    with_env("read_only_submission_dlp", async |_: &Env| {
+        let pool = submission_pool();
+        let mut tx = pool.begin_repeatable_read_only().await.unwrap();
+        let refusal = tx
+            .set_smtp_dlp_attachments("[]")
+            .await
+            .expect_err("read-only worker cannot stage a send");
+        assert_eq!(refusal.sqlstate, None);
+        assert_eq!(
+            refusal.message,
+            "refused by executor: worker read-only transaction refuses set_smtp_dlp_attachments"
+        );
+        tx.rollback().await.unwrap();
+    })
+    .await;
+}
+
 // Use the real worker-scoped reducer. Scheduling a draft exercises successful
 // creation without an outbound connection or a live delivery worker.
 async fn pending_submission(

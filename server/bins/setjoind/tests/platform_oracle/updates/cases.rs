@@ -143,6 +143,9 @@ pub(super) fn specs(action: &str, label: &str, user: i64, other: i64) -> Option<
             "range" => {
                 c.headers.push(("range", "bytes=8-14".into()));
             }
+            "multipart" => c.headers.push(("range", "bytes=8-14,0-6".into())),
+            "oversized-ranges" => c.headers.push(("range", "bytes=0-20,5-26".into())),
+            "malformed-range" => c.headers.push(("range", "bytes=missing".into())),
             "bad-range" => {
                 c.headers.push(("range", "bytes=999-1000".into()));
             }

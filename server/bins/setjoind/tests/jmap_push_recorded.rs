@@ -57,6 +57,12 @@ async fn websocket_controls() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
+async fn websocket_scope_errors_preserve_correlation_and_allow_empty_detach() -> Result<(), BoxError>
+{
+    run("scope-controls").await
+}
+
+#[tokio::test]
 async fn websocket_user_notifications() -> Result<(), BoxError> {
     run("user-notifications").await
 }
@@ -432,7 +438,33 @@ impl Session<'_> {
                 (_, Err(_)) => return Err(format!("connection failed in {case}").into()),
             };
         push::upgrade(&response)?;
-        if case == "controls" {
+        if case == "scope-controls" {
+            for (kind, id) in [("ScopeAttach", "attach"), ("ScopeDetach", "detach")] {
+                let request = json!({"@type":kind,"id":id});
+                socket
+                    .send(Message::Text(request.to_string().into()))
+                    .await?;
+                push::frame(
+                    &mut socket,
+                    &json!({
+                        "@type":"RequestError","requestId":id,
+                        "type":"urn:ietf:params:jmap:error:invalidArguments",
+                        "status":400,"detail":"scopes array is required"
+                    }),
+                )
+                .await?;
+            }
+            let empty = json!({"@type":"ScopeDetach","id":"empty","scopes":[]});
+            socket
+                .send(Message::Binary(serde_json::to_vec(&empty)?.into()))
+                .await?;
+            push::frame(
+                &mut socket,
+                &json!({"@type":"ScopeDetachResponse","requestId":"empty","detached":[]}),
+            )
+            .await?;
+            push::ready(&mut socket).await?;
+        } else if case == "controls" {
             socket
                 .send(Message::Text(r#"{"@type":"WebSocketPushEnable"}"#.into()))
                 .await?;
@@ -449,7 +481,7 @@ impl Session<'_> {
         }
         watch.finish(&scope, self.owner).await?.verify()?;
         match case {
-            "controls" => (),
+            "controls" | "scope-controls" => (),
             "requests" | "reference-formats" | "native-email" => {
                 self.calls(&mut socket, case).await?
             }

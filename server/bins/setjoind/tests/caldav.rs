@@ -427,6 +427,17 @@ async fn writes_mkcalendar_success() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn writes_mkcalendar_preserves_calendar_properties() -> Result<(), common::BoxError> {
+    caldav_oracle::run("mkcalendar", "properties", None).await
+}
+
+#[tokio::test]
+async fn writes_mkcalendar_uses_collection_name_for_blank_displayname(
+) -> Result<(), common::BoxError> {
+    caldav_oracle::run("mkcalendar", "fallback-name", None).await
+}
+
+#[tokio::test]
 async fn writes_mkcalendar_cross_tenant() -> Result<(), common::BoxError> {
     caldav_oracle::run("mkcalendar", "cross-tenant", None).await
 }

@@ -35,6 +35,15 @@ async fn file_http_contract() -> Result<(), common::BoxError> {
     Ok(())
 }
 #[tokio::test]
+async fn file_ranges_preserve_wire_order_and_reject_malformed_offsets(
+) -> Result<(), common::BoxError> {
+    for case in ["multipart", "oversized-ranges", "malformed-range"] {
+        platform_oracle::updates::run("airgap-file", case, None).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn file_rejects_invalid_url() -> Result<(), common::BoxError> {
     platform_oracle::updates::run("airgap-file", "invalid-encoding", None).await
 }

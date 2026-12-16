@@ -2106,9 +2106,12 @@ fn worm_arm_settles_disabled_incomplete_and_permanently_invalid_jobs() {
         );
     }));
 
-    // Keys are allocated before any enqueue, so partial failures are covered too.
-    runtime.block_on(async {
-        let params = [(&keys as &(dyn tokio_postgres::types::ToSql + Sync), Type::TEXT_ARRAY)];
+    // Attempt cleanup even on partial failure and surface the first panic.
+    let cleanup = async {
+        let params = [(
+            &keys as &(dyn tokio_postgres::types::ToSql + Sync),
+            Type::TEXT_ARRAY,
+        )];
         let (live, dead) = tokio::join!(
             pool.run_autocommit_statement(
                 "DELETE FROM public.work_items WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1)",
@@ -2119,15 +2122,21 @@ fn worm_arm_settles_disabled_incomplete_and_permanently_invalid_jobs() {
                 &params,
             )
         );
-        assert!(live.is_ok() && dead.is_ok(), "WORM fixture cleanup failed");
+        assert!(
+            live.is_ok() && dead.is_ok(),
+            "WORM fixture cleanup failed (live={}, dead={})",
+            live.is_ok(),
+            dead.is_ok()
+        );
         let rows = pool.run_autocommit_query(
             "SELECT (SELECT count(*) FROM public.work_items WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1))
                   + (SELECT count(*) FROM public.work_dead_letters WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1))",
             &params,
         ).await.expect("verify WORM fixture cleanup");
         assert_eq!(rows[0].get::<_, i64>(0), 0);
-    });
-    if let Err(panic) = exercise {
+    };
+    let cleanup = catch_unwind(AssertUnwindSafe(|| runtime.block_on(cleanup)));
+    if let Err(panic) = exercise.and(cleanup) {
         resume_unwind(panic);
     }
 }
