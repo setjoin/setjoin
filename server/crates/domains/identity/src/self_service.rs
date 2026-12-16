@@ -987,22 +987,46 @@ mod tests {
             );
         }
 
-        assert_eq!(app_password_metadata(&[]).unwrap(), "[]\n");
-        let rows = c
+        let bad_first = c
             .query(
-                "SELECT id,name,created,used,expires FROM (VALUES
-              (7::bigint,'Laptop'::text,'created'::text,NULL::text,'expires'::text),
-              (8::bigint,'Phone'::text,'other'::text,'used'::text,NULL::text)
-             ) AS m(id,name,created,used,expires) ORDER BY id",
+                "SELECT id FROM (VALUES (1, NULL::bigint), (2, 41)) AS m(pos, id) ORDER BY pos",
                 &[],
             )
             .await
             .unwrap();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&app_password_metadata(&rows).unwrap())
-                .unwrap(),
+            migration_identifier(&bad_first),
+            Err(invalid_row("invalid migration identifier"))
+        );
+        assert_eq!(migration_identifier(&bad_first[1..]), Ok(Some(41)));
+
+        assert_eq!(app_password_metadata(&[]).unwrap(), "[]\n");
+        let rows = c
+            .query(
+                "SELECT id, name, created, used, expires FROM (VALUES
+                    (7::bigint, 'Laptop'::text, 'created'::text, NULL::text, 'expires'::text),
+                    (8::bigint, 'Phone'::text, 'other'::text, 'used'::text, NULL::text),
+                    (9::bigint, 'Tablet'::text, 'third'::text, 'recent'::text, 'next'::text)
+                 ) AS m(id, name, created, used, expires) ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        let payload = app_password_metadata(&rows).unwrap();
+        assert_eq!(
+            payload,
+            concat!(
+                r#"[{"id":7,"name":"Laptop","createdAt":"created","expiresAt":"expires"},"#,
+                r#"{"id":8,"name":"Phone","createdAt":"other","lastUsedAt":"used"},"#,
+                r#"{"id":9,"name":"Tablet","createdAt":"third","lastUsedAt":"recent","expiresAt":"next"}]"#,
+                "\n"
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
             json!([{"id":7,"name":"Laptop","createdAt":"created","expiresAt":"expires"},
-                {"id":8,"name":"Phone","createdAt":"other","lastUsedAt":"used"}])
+                {"id":8,"name":"Phone","createdAt":"other","lastUsedAt":"used"},
+                {"id":9,"name":"Tablet","createdAt":"third","lastUsedAt":"recent","expiresAt":"next"}])
         );
         // A valid first row cannot mask a malformed item further down the list.
         let mut pair = c
@@ -1065,7 +1089,8 @@ mod tests {
         assert_eq!(local_domains(&broken), Err(invalid.clone()));
         assert_eq!(local_domains(&number), Err(invalid.clone()));
 
-        let ooo = c.query(r#"SELECT '[{"email":"first","until":null},{"email":"second","until":"later"}]'::text"#,&[]).await.unwrap();
+        let replies = r#"[{"email":"first","until":null},{"email":"second","until":"later"}]"#;
+        let ooo = c.query("SELECT $1::text", &[&replies]).await.unwrap();
         let entries = out_of_office(&ooo).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].email, "first");
@@ -1073,13 +1098,13 @@ mod tests {
         assert_eq!(entries[1].email, "second");
         assert_eq!(entries[1].until.as_deref(), Some("later"));
         for rows in [&[][..], &null_text, &number, &text] {
-            assert!(matches!(out_of_office(rows),Err(e) if e==invalid));
+            assert!(matches!(out_of_office(rows), Err(e) if e == invalid));
         }
         let bad_json = c
             .query(r#"SELECT '[{"email":"first"},{}]'::text"#, &[])
             .await
             .unwrap();
-        assert!(matches!(out_of_office(&bad_json), Err(e) if e==invalid));
+        assert!(matches!(out_of_office(&bad_json), Err(e) if e == invalid));
 
         crate::identity_links::check_unlink_projection(&text, &number, &null_text);
         let display = c
