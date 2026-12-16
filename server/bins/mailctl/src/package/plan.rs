@@ -1074,4 +1074,87 @@ mod tests {
         let _ = std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&base_dir);
     }
+
+    fn ledger_through(schema: i32) -> SchemaState {
+        let installed = MIGRATIONS
+            .iter()
+            .filter(|m| m.0 <= schema)
+            .map(|m| m.0)
+            .collect::<Vec<_>>();
+        setjoin_schema::compare_ledger(&installed).unwrap()
+    }
+
+    #[test]
+    fn preflight_rejects_a_ledger_behind_the_active_release_or_missing_pending_steps() {
+        let (source, release) = fixture();
+        let package = Package {
+            root: PathBuf::new(),
+            release,
+            digest: "a".repeat(64),
+            advisory: None,
+        };
+        let plan = |ledger| {
+            PackagePlan::derive_with(&source, &package, ledger, &[], |_| {
+                panic!("no historical release is needed for this ledger")
+            })
+        };
+        let valid = plan(ledger_through(333)).unwrap();
+        assert_eq!(valid.current, 333);
+        assert_eq!(valid.versions.first(), Some(&334));
+        assert!(valid.requires_recovery());
+        assert_eq!(
+            plan(ledger_through(332)).unwrap_err(),
+            "unsupported installed schema"
+        );
+        let mut incomplete = ledger_through(333);
+        incomplete.pending.clear();
+        assert_eq!(plan(incomplete).unwrap_err(), "invalid ledger prefix");
+    }
+
+    #[test]
+    fn adopting_the_schema_floor_requires_the_actual_catalog_file() {
+        let (mut source, mut release) = fixture();
+        source.schema = 336;
+        source.legacy = true;
+        release.schema_floor = 336;
+        release.migrations.retain(|m| m.version > 336);
+        release.major_boundaries.clear();
+        let mut package = Package {
+            root: PathBuf::new(),
+            release,
+            digest: "b".repeat(64),
+            advisory: None,
+        };
+        let &(_, name, sql) = MIGRATIONS.iter().find(|m| m.0 == 336).unwrap();
+        let record = MigrationEvidence {
+            schema_version: 336,
+            release_id: package.version().into(),
+            manifest_digest: package.digest.clone(),
+            migration_id: name.into(),
+            migration_sha256: digest(sql.as_bytes()),
+        };
+        let plan = |pkg: &Package, rows: &[MigrationEvidence]| {
+            PackagePlan::derive_with(&source, pkg, ledger_through(336), rows, |_| {
+                panic!("bootstrap adoption uses the candidate inventory")
+            })
+        };
+        assert_eq!(
+            plan(&package, &[]).unwrap_err(),
+            format!("candidate release missing adoption migration {name}")
+        );
+        assert_eq!(
+            plan(&package, &[record]).unwrap_err(),
+            "migration does not belong to the recorded release"
+        );
+        package.release.files.push(FileRecord {
+            path: format!("sql/dbschema/{name}"),
+            sha256: digest(sql.as_bytes()),
+            size: sql.len() as u64,
+            mode: "0644".into(),
+        });
+        let accepted = plan(&package, &[]).unwrap();
+        assert_eq!(accepted.adoption_versions, [336]);
+        assert!(accepted.requires_recovery());
+        assert!(!accepted.versions.contains(&336));
+    }
 }

@@ -347,4 +347,79 @@ mod tests {
         let _ = std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&base_dir);
     }
+
+    #[test]
+    fn incomplete_recovery_registration_fails_before_store_selection() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (row, reason) in [
+            (Value::Null, "no recovery point"),
+            (
+                json!({"recoverySetId": "incomplete"}),
+                "invalid recovery set ID",
+            ),
+            (
+                json!({"recoverySetId": "22222222-2222-4222-8222-222222222222"}),
+                "missing recovery digest",
+            ),
+        ] {
+            let result = runtime.block_on(crate::backup::recovery::verify_registered(
+                &row,
+                "11111111-1111-4111-8111-111111111111",
+                "33333333-3333-4333-8333-333333333333",
+                336,
+                "2027.12.4",
+                Timestamp::now(),
+            ));
+            assert_eq!(result.err().as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn restore_proof_requires_blob_checks_and_a_meaningful_reason_before_transport() {
+        use std::{fs, os::unix::fs::OpenOptionsExt, path::PathBuf};
+        struct Input(PathBuf);
+        impl Drop for Input {
+            fn drop(&mut self) {
+                let removed = fs::remove_file(&self.0);
+                if !std::thread::panicking() {
+                    removed.unwrap();
+                    assert!(!self.0.try_exists().unwrap());
+                }
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "mailctl-proof-{}",
+            crate::part_b::new_uuid().unwrap()
+        ));
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let input = Input(path);
+        let args = ["--file".into(), input.0.to_str().unwrap().into()];
+        let api = Api::at_server("http://127.0.0.1:0").unwrap();
+        let mut proof = json!({
+            "proofId":"11111111-1111-4111-8111-111111111111",
+            "recoverySetId":"22222222-2222-4222-8222-222222222222",
+            "targetId":"isolated-rehearsal", "provedAt":"2026-08-25T00:00:00Z",
+            "checks":{"isolated":true,"schema":true,"login":true,"mail":true,
+                "protectedConfig":true,"productionEndpointsAbsent":true},
+            "reason":"isolated restore rehearsal"
+        });
+        let reject = |document: &Value| {
+            fs::write(&input.0, document.to_string()).unwrap();
+            let error = restore_proof(&api, &Options::default(), &args).unwrap_err();
+            assert_eq!(error.code, 1);
+            assert_eq!(error.message, "invalid isolated restore evidence");
+        };
+        reject(&proof);
+        proof["checks"]["blob"] = json!(true);
+        proof["reason"] = json!("short");
+        reject(&proof);
+    }
 }

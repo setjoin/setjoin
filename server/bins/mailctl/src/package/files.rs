@@ -839,4 +839,381 @@ mod tests {
                 .unwrap();
         assert_eq!(wm.version, "2027.3.0");
     }
+
+    const FIXTURE_VERSION: &str = "2027.12.4";
+
+    fn with_candidate(check: impl FnOnce(&SourceAccess<'_>, &Trust)) {
+        struct Tree(PathBuf);
+        impl Drop for Tree {
+            fn drop(&mut self) {
+                let removed = fs::remove_dir_all(&self.0);
+                if !std::thread::panicking() {
+                    removed.unwrap();
+                    assert!(!self.0.try_exists().unwrap());
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "mailctl-release-{}",
+            crate::part_b::new_uuid().unwrap()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let tree = Tree(root);
+        let state = tree.0.join("state");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let (legacy, candidate, trust, _, cli_sha) =
+            test_signed_legacy_candidate(&tree.0, FIXTURE_VERSION).unwrap();
+        let access = SourceAccess {
+            active: Some(&legacy),
+            candidate,
+            state_dir: &state,
+            receipt_path: &tree.0.join("pending"),
+            trust: Some(&trust),
+            expected_version: FIXTURE_VERSION,
+            current_exe_sha256: Some(&cli_sha),
+            require_root: false,
+        };
+        check(&access, &trust);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn admission_keeps_only_release_metadata_for_replay_after_payload_pruning() {
+        with_candidate(|access, trust| {
+            let root = &access.candidate;
+            let manifest = fs::read(root.join("release.json")).unwrap();
+            let companion = fs::read(root.join("release.json.sig")).unwrap();
+            let hash = digest(&manifest);
+            let original: Value = serde_json::from_slice(&manifest).unwrap();
+            let state = access.state_dir;
+            let history = state.join(format!("release-{hash}"));
+            let admit = || Package::admit_with(root.clone(), trust, access).unwrap();
+            let package = admit();
+            assert_eq!(
+                package.summary(),
+                json!({
+                    "version": FIXTURE_VERSION, "manifestSha256": hash,
+                    "sourceCommit": original["sourceCommit"], "arch": original["arch"],
+                    "schemaVersion": original["schemaVersion"], "webmailBuildId": FIXTURE_VERSION,
+                    "advisory": null
+                })
+            );
+            assert_eq!(admit().summary(), package.summary());
+            assert_eq!(
+                names(state),
+                [format!("release-{hash}"), "release-high-water.json".into()]
+            );
+            let watermark = fs::read(state.join("release-high-water.json")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&watermark).unwrap(),
+                json!({
+                    "version": FIXTURE_VERSION, "manifestSha256": hash,
+                    "community": null, "enterprise": null
+                })
+            );
+
+            fs::rename(root, root.with_file_name("pruned")).unwrap();
+            retain_in(&package, state, trust, false).unwrap();
+            let saved = historical_release_in(state, &hash, trust, false).unwrap();
+            assert_eq!(saved.version, FIXTURE_VERSION);
+            assert_eq!(names(&history), ["release.json", "release.json.sig"]);
+            assert_eq!(fs::read(history.join("release.json")).unwrap(), manifest);
+            assert_eq!(
+                fs::read(history.join("release.json.sig")).unwrap(),
+                companion
+            );
+            assert_eq!(
+                fs::read(state.join("release-high-water.json")).unwrap(),
+                watermark
+            );
+        });
+    }
+
+    #[test]
+    fn retention_failure_leaves_no_watermark_and_allows_retry() {
+        with_candidate(|access, trust| {
+            let mut package =
+                Package::read_with(access.candidate.clone(), true, trust, access).unwrap();
+            let state = access.state_dir;
+            let failure = advance_in(&mut package, state, access.receipt_path, false, |_| {
+                Err("fixture history unavailable".into())
+            });
+            assert_eq!(failure.unwrap_err(), "fixture history unavailable");
+            assert!(names(state).is_empty());
+            let retried = Package::admit_with(access.candidate.clone(), trust, access).unwrap();
+            assert_eq!(retried.digest, package.digest);
+            assert!(state.join("release-high-water.json").is_file());
+            assert!(state.join(format!("release-{}", package.digest)).is_dir());
+        });
+    }
+
+    #[test]
+    fn exact_replay_disregards_rolled_back_advisories_per_channel() {
+        with_candidate(|access, trust| {
+            let mut package = Package::admit_with(access.candidate.clone(), trust, access).unwrap();
+            let expiry = package.expires().unwrap();
+            package
+                .valid_at(timestamp("2027-12-03T00:00:00Z").unwrap())
+                .unwrap();
+            assert_eq!(
+                package.valid_at(expiry).unwrap_err(),
+                "release metadata outside validity interval"
+            );
+
+            // Test watermark ordering after parsing, independently of signed advisory selection.
+            let state = access.state_dir;
+            let community = "2027-12-03T00:00:00Z";
+            let enterprise = "2027-12-02T00:00:00Z";
+            for (channel, published, accepted) in [
+                ("community", community, true),
+                ("enterprise", enterprise, true),
+                ("community", "2027-12-01T00:00:00Z", false),
+                ("enterprise", enterprise, true),
+            ] {
+                package.advisory = Some(Advisory {
+                    format: "setjoin.advisory.v1".into(),
+                    channel: channel.into(),
+                    latest_version: FIXTURE_VERSION.into(),
+                    published_at: published.into(),
+                    expires_at: "2028-01-01T00:00:00Z".into(),
+                });
+                advance_in(&mut package, state, access.receipt_path, false, |pkg| {
+                    retain_in(pkg, state, trust, false)
+                })
+                .unwrap();
+                assert_eq!(
+                    package.advisory.is_some(),
+                    accepted,
+                    "{channel} {published}"
+                );
+            }
+            let bytes = fs::read(state.join("release-high-water.json")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({
+                    "version": FIXTURE_VERSION, "manifestSha256": package.digest,
+                    "community": community, "enterprise": enterprise
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn draining_receipt_keeps_its_recovery_id_and_rejects_incomplete_metadata() {
+        with_candidate(|access, _| {
+            let path = access.receipt_path;
+            let id = "22222222-2222-4222-8222-222222222222";
+            let mut pending = json!({
+                "format":"setjoin.package-pending.v1", "phase":"draining",
+                "fromReleaseId":"2027.7.0", "fromSchema":335,
+                "toReleaseId":FIXTURE_VERSION, "manifestSha256":"a".repeat(64),
+                "recoverySetId": id
+            });
+            private(path, pending.to_string().as_bytes()).unwrap();
+            let read = || receipt_at(path, false).map(|receipt| receipt.unwrap().recovery_set_id);
+            assert_eq!(read().unwrap().as_deref(), Some(id));
+            pending["recoverySetId"] = json!("incomplete");
+            fs::write(path, pending.to_string()).unwrap();
+            assert_eq!(read().unwrap_err(), "invalid package receipt");
+            fs::write(path, vec![b' '; 16385]).unwrap();
+            assert_eq!(read().unwrap_err(), "metadata too large");
+        });
+    }
+
+    #[test]
+    fn bootstrap_marker_requires_its_generation_directory_and_schema_floor() {
+        with_candidate(|access, _| {
+            let dir = access.state_dir.join("bootstrap-local");
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let marker = dir.join("bootstrap.json");
+            private(
+                &marker,
+                br#"{"format":"setjoin.bootstrap.v1","schemaVersion":335}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                bootstrap_at(&dir, false).unwrap_err(),
+                "unsupported source bootstrap marker"
+            );
+            fs::write(
+                &marker,
+                br#"{"format":"setjoin.bootstrap.v1","schemaVersion":336}"#,
+            )
+            .unwrap();
+            assert!(bootstrap_at(&dir, false).unwrap());
+            let other = dir.with_file_name("candidate");
+            fs::rename(dir, &other).unwrap();
+            assert_eq!(
+                bootstrap_at(&other, false).unwrap_err(),
+                "unexpected source bootstrap directory"
+            );
+        });
+    }
+
+    // These layout fixtures exercise the inventory check in isolation. Their
+    // altered file lists never enter signed admission.
+    fn check_inventory(access: &SourceAccess<'_>, release: &Release) -> Result<()> {
+        let cli_sha = access.current_exe_sha256.unwrap();
+        verify_with(&access.candidate, release, true, false, Some(cli_sha))
+    }
+
+    #[test]
+    fn nested_binaries_and_web_build_form_one_complete_inventory() {
+        with_candidate(|access, trust| {
+            let root = &access.candidate;
+            let mut release = Package::read_with(root.clone(), true, trust, access)
+                .unwrap()
+                .release;
+            for dir in ["bin", "server"] {
+                fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(root.join(dir))
+                    .unwrap();
+            }
+            let web = root.join("webmail");
+            let moved = root.with_file_name("web-build");
+            fs::rename(&web, &moved).unwrap();
+            fs::DirBuilder::new().mode(0o755).create(&web).unwrap();
+            fs::rename(moved, web.join("build")).unwrap();
+            for file in &mut release.files {
+                if let Some(name) = file.path.strip_prefix("webmail/") {
+                    file.path = format!("webmail/build/{name}");
+                } else if matches!(file.path.as_str(), "mailctl" | "setjoind") {
+                    let dir = if file.path == "mailctl" {
+                        "bin"
+                    } else {
+                        "server"
+                    };
+                    let path = format!("{dir}/{}", file.path);
+                    fs::rename(root.join(&file.path), root.join(&path)).unwrap();
+                    file.path = path;
+                }
+            }
+            let mut sidecar = release
+                .files
+                .iter()
+                .find(|file| file.path == "server/setjoind")
+                .unwrap()
+                .clone();
+            fs::copy(root.join(&sidecar.path), root.join("bin/asrbotd")).unwrap();
+            sidecar.path = "bin/asrbotd".into();
+            assert_eq!(
+                check_inventory(access, &release).unwrap_err(),
+                "unlisted package files"
+            );
+            release.files.push(sidecar);
+            check_inventory(access, &release).unwrap();
+
+            let mut duplicate = release
+                .files
+                .iter()
+                .find(|file| file.path == "webmail/build/static-representations.v1.json")
+                .unwrap()
+                .clone();
+            fs::copy(
+                root.join(&duplicate.path),
+                web.join("static-representations.v1.json"),
+            )
+            .unwrap();
+            duplicate.path = "webmail/static-representations.v1.json".into();
+            release.files.push(duplicate);
+            assert_eq!(
+                check_inventory(access, &release).unwrap_err(),
+                "duplicate webmail roots"
+            );
+        });
+    }
+
+    #[test]
+    fn web_inventory_accounts_for_each_encoded_asset_once() {
+        with_candidate(|access, trust| {
+            let root = &access.candidate;
+            let mut release = Package::read_with(root.clone(), true, trust, access)
+                .unwrap()
+                .release;
+            // gzip -9, mtime 0, of the fixture's index.html.
+            let encoded = STANDARD_NO_PAD
+                .decode("H4sIAAAAAAAC/7NRTMlPLqksSFXIKMnNsbMBk8WpJVn5mXk2+mAeAJ5AlMcjAAAA")
+                .unwrap();
+            let hash = "d37a106a8f085eefc62d78bd895be5ef8c35546d7229a6d1f1a41ae03651e6c3";
+            private(&root.join("webmail/index.html.gz"), &encoded).unwrap();
+            release.files.push(FileRecord {
+                path: "webmail/index.html.gz".into(),
+                size: 48,
+                sha256: hash.into(),
+                mode: "0600".into(),
+            });
+            let path = "webmail/static-representations.v1.json";
+            let mut index: Value =
+                serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap();
+            let mut verify = |doc: &Value| {
+                let bytes = serde_json::to_vec(doc).unwrap();
+                fs::write(root.join(path), &bytes).unwrap();
+                let record = release
+                    .files
+                    .iter_mut()
+                    .find(|file| file.path == path)
+                    .unwrap();
+                record.size = bytes.len() as u64;
+                record.sha256 = digest(&bytes);
+                check_inventory(access, &release)
+            };
+            assert_eq!(
+                verify(&index).unwrap_err(),
+                "incomplete static webmail inventory"
+            );
+            let asset = index["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|a| a["path"] == "/index.html")
+                .unwrap();
+            let gzip = json!({"path":"/index.html.gz","bytes":48,"sha256":hash});
+            index["assets"][asset]["representations"]["gzip"] = gzip.clone();
+            verify(&index).unwrap();
+            let mut duplicate = index.clone();
+            duplicate["assets"][asset]["representations"]["br"] = gzip;
+            assert_eq!(
+                verify(&duplicate).unwrap_err(),
+                "duplicate webmail encoding"
+            );
+            let mut wrong = index.clone();
+            wrong["assets"][asset]["representations"]["gzip"]["bytes"] = json!(47);
+            assert_eq!(verify(&wrong).unwrap_err(), "webmail asset mismatch");
+            index["buildId"] = json!("other-build");
+            assert_eq!(
+                verify(&index).unwrap_err(),
+                "webmail build identity mismatch"
+            );
+        });
+    }
+
+    #[test]
+    fn package_reserve_distinguishes_overflow_from_insufficient_space() {
+        with_candidate(|access, trust| {
+            let mut release = Package::read_with(access.candidate.clone(), true, trust, access)
+                .unwrap()
+                .release;
+            let total: u64 = release.files.iter().map(|f| f.size).sum();
+            release.minimum_free_bytes = u64::MAX - total;
+            assert_eq!(
+                check_inventory(access, &release).unwrap_err(),
+                "insufficient free space for package"
+            );
+            release.minimum_free_bytes += 1;
+            assert_eq!(
+                check_inventory(access, &release).unwrap_err(),
+                "package size overflow"
+            );
+        });
+    }
 }

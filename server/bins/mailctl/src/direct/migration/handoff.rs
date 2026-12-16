@@ -77,4 +77,13 @@ mod tests {
         full.insert(0, b' ');
         assert!(receive(full.as_slice()).is_err());
     }
+
+    #[test]
+    fn oversized_outbound_request_is_refused_before_publication() {
+        // The serialized line is already over 16 KiB before its final newline.
+        let request =
+            serde_json::json!({"event":"prepared", "recoverySetId":"a".repeat(16 * 1024)});
+        let result = exchange(request, "continue", "fixture");
+        assert_eq!(result.unwrap_err(), "oversized handoff");
+    }
 }

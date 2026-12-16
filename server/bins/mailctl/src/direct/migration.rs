@@ -384,4 +384,20 @@ mod tests {
 
         assert!(revalidate_fields(&matching, &env, Err("recovery set expired".into())).is_err());
     }
+
+    #[test]
+    fn preflight_reports_positional_input_before_an_empty_package_value() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut args = vec!["--package=".into(), "unexpected".into()];
+        let rejected = |args: &[String]| {
+            runtime
+                .block_on(crate::direct::rls::preflight(args))
+                .unwrap_err()
+        };
+        assert_eq!(rejected(&args), "schema preflight accepts flags only");
+        args.pop();
+        assert_eq!(rejected(&args), "missing package directory");
+    }
 }
