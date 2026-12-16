@@ -221,7 +221,8 @@ def queued_restart(binary, setup=None):
     if os.geteuid() != 0:
         raise RuntimeError("requires root in a disposable systemd guest")
     run("systemctl", "show", "--property=Version", "--value")
-    with tempfile.TemporaryDirectory(prefix="setjoind-test-", dir="/run") as folder:
+    # Keep fixture executables under /opt because Ubuntu can mount /run noexec.
+    with tempfile.TemporaryDirectory(prefix="setjoind-test-", dir="/opt") as folder:
         root = Path(folder)
         print(f"Owned fixture directory {root}", flush=True)
         root.chmod(0o755)

@@ -6,8 +6,6 @@ clamd are independent wire peers. Public fixture keys only.
 
 import argparse
 import contextlib
-from email import policy
-from email.parser import BytesParser
 import hashlib
 import hmac
 import http.server
@@ -19,6 +17,8 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 
 from systemd_fixture import registered, render
@@ -124,9 +124,14 @@ def peer(server):
 
 def cases():
     scripts = json.loads((ORACLE / "security-joint-pipeline-requests.json").read_text())
-    selected = [s for s in scripts if s["name"] in {"joint-av-clean", "joint-av-detected"}]
+    selected = [
+        s for s in scripts if s["name"] in {"joint-av-clean", "joint-av-detected"}
+    ]
     assert [s["name"] for s in selected] == ["joint-av-clean", "joint-av-detected"]
-    assert [s["pipeline"]["clam_reply"] for s in selected] == ["stream: OK", "stream: Eicar.Test FOUND"]
+    assert [s["pipeline"]["clam_reply"] for s in selected] == [
+        "stream: OK",
+        "stream: Eicar.Test FOUND",
+    ]
     return selected
 
 
@@ -134,8 +139,12 @@ def exchange(connection, reader, case):
     replies = [
         [b"220 mailserver ESMTP"],
         [
-            b"250-mailserver", b"250-PIPELINING", b"250-8BITMIME",
-            b"250-ENHANCEDSTATUSCODES", b"250-STARTTLS", b"250 SIZE 157286400",
+            b"250-mailserver",
+            b"250-PIPELINING",
+            b"250-8BITMIME",
+            b"250-ENHANCEDSTATUSCODES",
+            b"250-STARTTLS",
+            b"250 SIZE 157286400",
         ],
         [b"250 OK", b"250 OK", b"354 Start mail input; end with <CRLF>.<CRLF>"],
         [b"250 OK"],
@@ -170,31 +179,59 @@ def compare_effects(dsn, case, data, expected):
     mailbox = 9348021
     identity = {"mailbox_id": mailbox, "message_id": message}
     score = {"spam_score": 0.5, "spam_headers": ["MISSING_DATE"]}
-    expected["messages"].append({
-        **identity, **score, "subject": str(mail["Subject"]),
-        "from_name": "Visitor", "from_addr": "visitor@external.test",
-        "to_addrs": [{"email": "alias@smtp1.test"}], "cc_addrs": [], "bcc_addrs": [],
-        "body_text": "hello", "body_html": "", "size_bytes": len(data), "raw_ref": blob_key(data),
-        "spf_result": "none", "dkim_result": "none", "dmarc_result": "none",
-        "crypto_type": "none", "is_read": False, "is_draft": False, "is_deleted": False,
-    })
-    expected["audit"].append({"mailbox_id": mailbox, "actor_user_id": None, "action": "message_delivered"})
+    expected["messages"].append(
+        {
+            **identity,
+            **score,
+            "subject": str(mail["Subject"]),
+            "from_name": "Visitor",
+            "from_addr": "visitor@external.test",
+            "to_addrs": [{"email": "alias@smtp1.test"}],
+            "cc_addrs": [],
+            "bcc_addrs": [],
+            "body_text": "hello",
+            "body_html": "",
+            "size_bytes": len(data),
+            "raw_ref": blob_key(data),
+            "spf_result": "none",
+            "dkim_result": "none",
+            "dmarc_result": "none",
+            "crypto_type": "none",
+            "is_read": False,
+            "is_draft": False,
+            "is_deleted": False,
+        }
+    )
+    expected["audit"].append(
+        {"mailbox_id": mailbox, "actor_user_id": None, "action": "message_delivered"}
+    )
     owner = next(row for row in expected["mailboxes"] if row["id"] == mailbox)
     owner["used_bytes"] += len(data)
-    for op in (["created", "updated"] if detected else ["created"]):
+    for op in ["created", "updated"] if detected else ["created"]:
         owner["jmap_email_state"] += 1
         owner["jmap_tag_state"] += 1
-        expected["journal"].append({
-            "mailbox_id": mailbox, "state_seq": owner["jmap_email_state"], "op": op, "datatype": "email"
-        })
-    tags = {row["name"]: row for row in expected["tags"] if row["mailbox_id"] == mailbox}
+        expected["journal"].append(
+            {
+                "mailbox_id": mailbox,
+                "state_seq": owner["jmap_email_state"],
+                "op": op,
+                "datatype": "email",
+            }
+        )
+    tags = {
+        row["name"]: row for row in expected["tags"] if row["mailbox_id"] == mailbox
+    }
     if detected and "Quarantined" not in tags:
         tags["Quarantined"] = {
-            "mailbox_id": mailbox, "name": "Quarantined", "total_count": 0,
-            "unread_count": 0, "imap_uid_next": 1, "jmap_state": 0,
+            "mailbox_id": mailbox,
+            "name": "Quarantined",
+            "total_count": 0,
+            "unread_count": 0,
+            "imap_uid_next": 1,
+            "jmap_state": 0,
         }
         expected["tags"].append(tags["Quarantined"])
-    for name in (["Inbox", "Other", "Quarantined"] if detected else ["Inbox", "Other"]):
+    for name in ["Inbox", "Other", "Quarantined"] if detected else ["Inbox", "Other"]:
         tag = tags[name]
         tag["imap_uid_next"] += 2 if name == "Inbox" else 1
         tag["jmap_state"] += 1
@@ -207,19 +244,39 @@ def compare_effects(dsn, case, data, expected):
     for state in [actual, expected]:
         state["tags"].sort(key=lambda row: (row["mailbox_id"], row["name"]))
     assert actual == expected, (case["name"], actual, expected)
-    assert observe(dsn, "security-observe.sql") == [{
-        **identity, **score, "is_external": True, "is_name_spoof": False,
-        "smime_status": None, "smime_signer_email": None, "smime_signer_cn": None, "smime_issuer_cn": None,
-    }]
+    assert observe(dsn, "security-observe.sql") == [
+        {
+            **identity,
+            **score,
+            "is_external": True,
+            "is_name_spoof": False,
+            "smime_status": None,
+            "smime_signer_email": None,
+            "smime_signer_cn": None,
+            "smime_issuer_cn": None,
+        }
+    ]
     assert observe(dsn, "pipeline-observe.sql") == {
-        "held": [], "harvest": [],
+        "held": [],
+        "harvest": [],
         "locations": [] if detected else [{**identity, "name": "Inbox"}],
-        "quarantine": [{
-            **identity, "original_tag": "Inbox", "virus_name": "Eicar.Test",
-            "reason_type": "virus", "reason": "Virus detected: Eicar.Test",
-        }] if detected else [],
+        "quarantine": [
+            {
+                **identity,
+                "original_tag": "Inbox",
+                "virus_name": "Eicar.Test",
+                "reason_type": "virus",
+                "reason": "Virus detected: Eicar.Test",
+            }
+        ]
+        if detected
+        else [],
     }
-    assert observe(dsn, "imip-observe.sql") == {"attendees": [], "states": [], "rates": []}
+    assert observe(dsn, "imip-observe.sql") == {
+        "attendees": [],
+        "states": [],
+        "rates": [],
+    }
 
 
 def verify(binary):
@@ -232,11 +289,13 @@ def verify(binary):
     run("systemctl", "show", "--property=Version", "--value")
     scripts = cases()
     link_key = hmac.digest(
-        scripts[0]["pipeline"]["link_secret"].encode(), b"link-protect-v2: link-protect token hmac key", "sha256"
+        scripts[0]["pipeline"]["link_secret"].encode(),
+        b"link-protect-v2: link-protect token hmac key",
+        "sha256",
     ).hex()
     previous = sql(dsn, "SELECT jsonb_object_agg(key,enabled) FROM feature_toggles")
     with (
-        tempfile.TemporaryDirectory(prefix="gofree-smtp6-systemd-", dir="/run") as path,
+        tempfile.TemporaryDirectory(prefix="gofree-smtp6-systemd-", dir="/opt") as path,
         peer(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)) as store,
         peer(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Clam)) as clam,
         peer(socketserver.UDPServer(("127.26.5.26", 53), DNS)),
@@ -311,9 +370,18 @@ def verify(binary):
                     flags["feature.smtp_submission"] = True
                     # Pin the exercised runtime branches even when a feature
                     # is absent from the database and defaults on.
-                    for key in ("arc", "dmarc", "greylisting", "journaling", "retention", "external_sender_first_time"):
+                    for key in (
+                        "arc",
+                        "dmarc",
+                        "greylisting",
+                        "journaling",
+                        "retention",
+                        "external_sender_first_time",
+                    ):
                         flags.setdefault(f"feature.{key}", False)
-                    values = ",".join(f"({quote(k)},{str(v).lower()})" for k, v in flags.items())
+                    values = ",".join(
+                        f"({quote(k)},{str(v).lower()})" for k, v in flags.items()
+                    )
                     sql(
                         dsn,
                         "UPDATE feature_toggles SET enabled=false;"

@@ -56,7 +56,7 @@ def verify_unbindable_socket(binary):
     if os.geteuid() != 0:
         raise RuntimeError("requires a disposable systemd guest")
     with tempfile.TemporaryDirectory(
-        prefix="gofree-fed2-optional-", dir="/run"
+        prefix="gofree-fed2-optional-", dir="/opt"
     ) as path:
         directory = Path(path)
         directory.chmod(0o755)
@@ -117,7 +117,7 @@ def verify(binary):
         dsn, "SELECT enabled FROM feature_toggles WHERE key='feature.federation'"
     )
     with tempfile.TemporaryDirectory(
-        prefix="gofree-fed2-systemd-", dir="/run"
+        prefix="gofree-fed2-systemd-", dir="/opt"
     ) as directory:
         directory = Path(directory)
         directory.chmod(0o755)
