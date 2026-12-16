@@ -146,19 +146,62 @@ pub async fn rows(c: &Client, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result
     Ok(Value::Array(values))
 }
 
+/// Owned by one fixture. Keep the original checkpoints so a late notification
+/// between requests remains visible to the next sentinel drain.
+pub struct Subscriptions(Vec<(String, Listener)>);
+
+impl Subscriptions {
+    pub async fn open(db: &Db, channels: &[String]) -> Result<Self, BoxError> {
+        let mut listeners = Vec::new();
+        for channel in channels {
+            listeners.push((channel.clone(), db.listen(channel).await?));
+        }
+        Ok(Self(listeners))
+    }
+
+    pub fn check(&self, channels: &[String]) -> Result<(), BoxError> {
+        let mut expected: Vec<_> = channels.iter().collect();
+        let mut actual: Vec<_> = self.0.iter().map(|(name, _)| name).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        if expected.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate notification channel".into());
+        }
+        if actual != expected {
+            return Err("notification subscriptions do not match fixture".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct Window {
     pub last: i64,
     pub since: jiff::Timestamp,
     listeners: Vec<(String, Listener)>,
+    retained: Option<Subscriptions>,
     receipts: Vec<String>,
 }
 
 impl Window {
     pub async fn open(db: &Db, c: &Client, channels: &[String]) -> Result<Self, BoxError> {
-        let mut listeners = Vec::new();
-        for channel in channels {
-            listeners.push((channel.clone(), db.listen(channel).await?));
-        }
+        let listeners = Subscriptions::open(db, channels).await?;
+        Self::capture(c, listeners, false).await
+    }
+
+    pub async fn reuse(
+        c: &Client,
+        subscriptions: Subscriptions,
+        channels: &[String],
+    ) -> Result<Self, BoxError> {
+        subscriptions.check(channels)?;
+        Self::capture(c, subscriptions, true).await
+    }
+
+    async fn capture(
+        c: &Client,
+        subscriptions: Subscriptions,
+        retain: bool,
+    ) -> Result<Self, BoxError> {
         let last = c
             .query_one("SELECT coalesce(max(id), 0) FROM admin_audit_log", &[])
             .await?
@@ -167,7 +210,8 @@ impl Window {
         Ok(Self {
             last,
             since,
-            listeners,
+            listeners: subscriptions.0,
+            retained: retain.then(|| Subscriptions(Vec::new())),
             receipts: common::operation_receipts(c).await?,
         })
     }
@@ -230,11 +274,19 @@ impl Window {
             .iter()
             .position(|(name, _)| name == channel)
             .ok_or("no subscription for channel")?;
-        let (_, mut listener) = self.listeners.remove(index);
-        listener.drain(c).await
+        let (name, mut listener) = self.listeners.remove(index);
+        let events = listener.drain(c).await?;
+        if let Some(retained) = &mut self.retained {
+            retained.0.push((name, listener));
+        }
+        Ok(events)
     }
 
-    pub async fn quiet(mut self, c: &Client) -> Result<(), BoxError> {
+    pub async fn quiet(self, c: &Client) -> Result<(), BoxError> {
+        self.finish(c).await.map(drop)
+    }
+
+    pub async fn finish(mut self, c: &Client) -> Result<Option<Subscriptions>, BoxError> {
         // Neither console nor member CRUD may create or alter any effect receipt.
         assert_eq!(common::operation_receipts(c).await?, self.receipts);
         for (channel, listener) in &mut self.listeners {
@@ -242,7 +294,10 @@ impl Window {
                 return Err(format!("unexpected notification on {channel}").into());
             }
         }
-        Ok(())
+        if let Some(retained) = &mut self.retained {
+            retained.0.append(&mut self.listeners);
+        }
+        Ok(self.retained)
     }
 }
 

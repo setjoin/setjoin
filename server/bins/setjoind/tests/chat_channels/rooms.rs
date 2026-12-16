@@ -94,7 +94,7 @@ impl Call<'_> {
                     &mut self.before["federation_outbox"],
                     json!({
                         "peer_domain":PEER,"peer_seq":seq,"stanza_id":stanza,"content_type":"application/x-setjoin-room",
-                        "payload":payload,"created_at":at,"acked_at":null
+                        "payload":payload,"created_at":at,"acked_at":null,"sent_operation":null
                     }),
                 )?;
                 self.effects

@@ -46,6 +46,21 @@ impl Fixture<'_> {
         Ok(())
     }
 
+    async fn budget_call(
+        &self,
+        case: &str,
+        body: &str,
+        actor: i64,
+        subscriptions: Subscriptions,
+    ) -> Result<Subscriptions, BoxError> {
+        let next = self
+            .call_observed(case, body, actor, Some(subscriptions))
+            .await?
+            .ok_or("missing notification subscriptions after send")?;
+        next.check(&self.channels())?;
+        Ok(next)
+    }
+
     pub(super) async fn budget(&self, body: &str) -> Result<(), BoxError> {
         // Start near the minute boundary so both the SQL counter and the
         // detached worker can be checked inside one admission window.
@@ -63,12 +78,25 @@ impl Fixture<'_> {
             }
             tokio::time::sleep(Duration::from_secs_f64(remaining + 0.3)).await;
         }
+        // Keep real LISTEN sessions for this burst. Each request still opens
+        // a fresh observation window and drains every channel separately.
+        let channels = self.channels();
+        let mut subscriptions = Subscriptions::open(self.db, &channels).await?;
+        subscriptions.check(&channels)?;
         let start = Instant::now();
         for _ in 0..30 {
-            self.call("primer", r#"{"body":"budget primer"}"#, self.user)
+            subscriptions = self
+                .budget_call(
+                    "primer",
+                    r#"{"body":"budget primer"}"#,
+                    self.user,
+                    subscriptions,
+                )
                 .await?;
         }
-        self.call("url_budget", body, self.user).await?;
+        subscriptions = self
+            .budget_call("url_budget", body, self.user, subscriptions)
+            .await?;
         if start.elapsed() >= Duration::from_secs(60) {
             return Err("URL admission window expired".into());
         }
@@ -83,7 +111,9 @@ impl Fixture<'_> {
         if count != 31 {
             return Err("budget calls crossed SQL send windows".into());
         }
-        self.call("other_url", body, self.other).await
+        self.budget_call("other_url", body, self.other, subscriptions)
+            .await
+            .map(drop)
     }
 }
 

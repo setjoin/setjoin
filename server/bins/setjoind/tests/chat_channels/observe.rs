@@ -106,7 +106,7 @@ impl Effects {
         mut window: Window,
         before: &mut Value,
         after: &Value,
-    ) -> Result<(), BoxError> {
+    ) -> Result<Option<Subscriptions>, BoxError> {
         let owner = fixture.owner;
         check::same("channel state", before, after)?;
         window.audit(owner, &self.audits).await?;
@@ -160,6 +160,6 @@ impl Effects {
                 .collect::<Result<Vec<_>, _>>()?;
             check::same(channel, &json!(wanted), &json!(got))?;
         }
-        window.quiet(owner).await
+        window.finish(owner).await
     }
 }

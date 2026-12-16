@@ -1,6 +1,6 @@
 //! Authenticated channel, conversation, federation and message workflows.
 use crate::{
-    chat_contract::{self, principal_pair, remove_principal, Reply, Window, SERIAL},
+    chat_contract::{self, principal_pair, remove_principal, Reply, Subscriptions, Window, SERIAL},
     common::{self, BoxError},
 };
 use hyper::{Request, Response};
@@ -818,9 +818,22 @@ impl Fixture<'_> {
     }
 
     async fn call(&self, case: &str, body: &str, actor: i64) -> Result<(), BoxError> {
+        self.call_observed(case, body, actor, None).await.map(drop)
+    }
+
+    async fn call_observed(
+        &self,
+        case: &str,
+        body: &str,
+        actor: i64,
+        subscriptions: Option<Subscriptions>,
+    ) -> Result<Option<Subscriptions>, BoxError> {
         let mut before = self.snapshot().await?;
         let channels = self.channels();
-        let window = Window::open(self.db, self.owner, &channels).await?;
+        let window = match subscriptions {
+            Some(set) => Window::reuse(self.owner, set, &channels).await?,
+            None => Window::open(self.db, self.owner, &channels).await?,
+        };
         let request = Request::builder()
             .method(self.method)
             .uri(self.path)
