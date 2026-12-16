@@ -76,7 +76,7 @@ This doc owns everything under `sql/`:
 
 ### Reducer conventions (non-negotiable)
 
-- One `CREATE OR REPLACE FUNCTION` per file under `reducers/`. Filename mirrors primary function.
+- One `CREATE OR REPLACE FUNCTION` per file under `reducers/`. Filename mirrors primary function. (Inseparable overload families sharing one function name—such as `rule_protection`, `rule_condition_node`, `rule_conditions_match`, and `apply_rules`—and pre-existing multi-function modules such as `rule_engine.sql` and `rule_engine_or.sql` may co-locate their overloads or tightly coupled compatibility wrappers.)
 - Parameter prefix `p_`, local variable prefix `v_`.
 - All errors: `RAISE EXCEPTION 'Human message' USING ERRCODE = 'BZ0xx', HINT = '{"type":"slug",...}'::TEXT`. See `docs/reducer-error-codes.md` for the registry (`BZ001`–`BZ031`+).
 - Every mutating reducer that touches a mailbox **must** bump `jmap_*_state` in the same transaction via `bump_email_state()`, `bump_tag_mailbox_state()`, etc.

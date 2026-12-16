@@ -164,7 +164,7 @@ fn artifact_valid(a: &Artifact) -> bool {
             .split('/')
             .all(|s| !matches!(s, "" | "." | ".."))
 }
-fn validate(m: &Manifest) -> Result<(), String> {
+pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
     if m.version != 1 {
         return Err("unsupported recovery set manifest version".into());
     }
@@ -332,7 +332,7 @@ fn protected_value(value: &serde_json::Value) -> bool {
         })
 }
 
-struct UniqueConfig;
+pub(crate) struct UniqueConfig;
 impl<'de> serde::de::Visitor<'de> for UniqueConfig {
     type Value = Self;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

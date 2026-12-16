@@ -179,6 +179,27 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     assert_eq!(response["hurtBreakdown"]["marked"], 1);
     assert_eq!(response["sampleMatches"][0]["subject"], subject);
     assert_eq!(response["hurtMatches"][0]["fromAddr"], "sender@org769.test");
+
+    // P4: numeric comparisons skip ordinary non-numeric subjects rather than aborting with 400.
+    db.execute(
+        "INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,
+            raw_ref,body_text,is_flagged,received_at)
+         VALUES ($1,get_tag_id('Inbox',$1),$2,'250','num@org769.test','num','raw','private-num',false,now())",
+        &[&mb, &format!("num-{mb}")],
+    ).await.unwrap();
+    let numeric_draft = json!({
+        "conditions":[{"field":"subject","op":"gt","value":"100"}],
+        "actions":[{"type":"archive"}]
+    });
+    let numeric_resp = session.post(TRANSPORT, &numeric_draft, 200).await;
+    assert_eq!(numeric_resp["matchCount"], 1);
+    assert_eq!(numeric_resp["sampleMatches"][0]["subject"], "250");
+    // P6: dual-selector move_to is rejected deterministically with 400.
+    let dual_move = json!({
+        "conditions":[{"field":"subject","op":"equals","value":subject}],
+        "actions":[{"type":"move_to","params":{"folder":"Archive","role":"Inbox"}}]
+    });
+    session.post(TRANSPORT, &dual_move, 400).await;
     let audit: String = db
         .query_one(
             "SELECT to_jsonb(a)::text FROM public.admin_audit_log a

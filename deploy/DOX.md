@@ -279,10 +279,13 @@ private `0600` `setjoind-auth.env` projection, never in `setjoind.env`. Non-secr
 shared recovery-store metadata (`BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET`,
 and optional `RECOVERY_PROTECTED_KEY_ID`) lives in `/etc/setjoin/oci/recovery-store.env`
 and is loaded via `env_file` by both `migrate` and `backup` without competing
-Compose `environment` overrides. The `backup` profile also loads
-`/etc/setjoin/oci/backup/backup.env` (`DB_BACKUP_DSN`, explicit `MAILCTL_SERVER`
-with fallback to `/var/lib/setjoin/.mailctl/config.yaml`, optional bearer token)
-and private `/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`.
+Compose `environment` overrides; pre-V336 Compose adoptions supply temporary
+`0600` `root:root` `/etc/setjoin/oci/legacy-backup.env` (`DB_BACKUP_DSN`) for
+`migrate` only and remove it after crossing V336. The `backup` profile also
+loads `/etc/setjoin/oci/backup/backup.env` (`DB_BACKUP_DSN`, explicit
+`MAILCTL_SERVER` with fallback to `/var/lib/setjoin/.mailctl/config.yaml`, and
+optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY` bearer credential when not already
+supplied by `config.yaml`) and private `/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`.
 `deploy/oci/compose-upgrade.sh` passes explicit `-e KEY=VAL` overrides to `migrate`
 only when those backup variables are set non-empty in the controller environment,
 letting `recovery-store.env` supply unset values cleanly.

@@ -15,4 +15,4 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.rule_replay_match(record,jsonb,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.rule_replay_match(record,jsonb,boolean) TO setjoin_app;
+GRANT EXECUTE ON FUNCTION public.rule_replay_match(record,jsonb,boolean) TO setjoin_app, setjoin_worker;

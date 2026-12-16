@@ -16,6 +16,8 @@ mod package;
 mod part_b;
 mod users;
 mod wire_b;
+#[cfg(test)]
+mod proptest_test;
 use client::{display_value, json_text, Api};
 use serde_json::Value;
 

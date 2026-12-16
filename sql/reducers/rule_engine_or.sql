@@ -263,7 +263,27 @@ BEGIN
       IF public.rule_conditions_match(v_msg, v_rule.conditions, v_protected) IS NOT TRUE THEN
         CONTINUE;
       END IF;
+    EXCEPTION
+      WHEN invalid_text_representation OR invalid_regular_expression OR numeric_value_out_of_range THEN
+        PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
+          NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_invalid_condition'));
+        v_discarded := FALSE;
+        SELECT * INTO v_msg FROM messages
+        WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;
+        CONTINUE;
+      WHEN OTHERS THEN
+        IF p_sweep_id IS NOT NULL THEN
+          RAISE;
+        END IF;
+        PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
+          NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_error', 'error', 'rule evaluation failed'));
+        v_discarded := FALSE;
+        SELECT * INTO v_msg FROM messages
+        WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;
+        CONTINUE;
+    END;
 
+    BEGIN
       -- Reserve before the first action so even a racing retry cannot forward
       -- twice. Only a program with an admitted action keeps the reservation.
       v_claim_id := NULL;
@@ -324,9 +344,15 @@ BEGIN
 
     EXCEPTION
       WHEN invalid_text_representation OR invalid_regular_expression OR numeric_value_out_of_range THEN
+        IF p_sweep_id IS NOT NULL THEN
+          RAISE;
+        END IF;
         PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
           NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_invalid_condition'));
       WHEN OTHERS THEN
+        IF p_sweep_id IS NOT NULL THEN
+          RAISE;
+        END IF;
         PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
           NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_error', 'error', 'rule evaluation failed'));
     END;

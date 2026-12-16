@@ -9,11 +9,11 @@ package_locked() {
 import contextlib
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import stat
 import subprocess as sp
@@ -42,6 +42,8 @@ ARCH = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}
 PHASES = ("staged", "draining", "applying", "activating", "confirming")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 OP, INPUT, CATALOG, *SOCKETS = sys.argv[1:]
+ACTIVATION_LIB = None
+_ACTIVATION_MOD = None
 
 
 def require(ok, message):
@@ -497,35 +499,82 @@ def pin_legacy(names):
     registration()
 
 
+def _unquote_env(raw):
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        return raw[1:-1], raw[0]
+    return raw, '"'
+
+
+def enable_legacy_control():
+    path = CONFIG / "setjoind.env"
+    s = controlled(path)
+    mode = stat.S_IMODE(s.st_mode)
+    lines = read(path, limit=64 * 1024).decode("utf-8").splitlines()
+    out = []
+    saw_workers = False
+    saw_socket = False
+    changed = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            out.append(line)
+            continue
+        if line.startswith("RUST_WORKERS_ON="):
+            require(not saw_workers, "duplicate RUST_WORKERS_ON in setjoind.env")
+            saw_workers = True
+            val, quote = _unquote_env(line.split("=", 1)[1].strip())
+            workers = [w.strip() for w in val.split(",") if w.strip()]
+            if "setup-control" not in workers:
+                workers.append("setup-control")
+                out.append(f"RUST_WORKERS_ON={quote}{','.join(workers)}{quote}")
+                changed = True
+            else:
+                out.append(line)
+        elif line.startswith("SETJOIN_CONTROL_SOCKET="):
+            require(not saw_socket, "duplicate SETJOIN_CONTROL_SOCKET in setjoind.env")
+            saw_socket = True
+            val, _ = _unquote_env(line.split("=", 1)[1].strip())
+            if not val:
+                out.append('SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"')
+                changed = True
+            else:
+                out.append(line)
+        else:
+            out.append(line)
+    if not saw_workers:
+        out.append('RUST_WORKERS_ON="setup-control"')
+        changed = True
+    if not saw_socket:
+        out.append('SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"')
+        changed = True
+    if changed:
+        atomic(path, ("\n".join(out) + "\n").encode("utf-8"), mode)
+
+
+def activation_lib():
+    global _ACTIVATION_MOD
+    if _ACTIVATION_MOD is not None:
+        return _ACTIVATION_MOD
+    lib_path = ACTIVATION_LIB or (Path(CATALOG).resolve().parent / "lib-activation.py")
+    ancestry(lib_path.parent)
+    s = controlled(lib_path)
+    require(s.st_mode & 0o400 and s.st_size <= 128 * 1024, f"unreadable or oversized {lib_path}")
+    spec = importlib.util.spec_from_file_location("setjoin_activation", lib_path)
+    require(spec is not None and spec.loader is not None, f"cannot load {lib_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _ACTIVATION_MOD = mod
+    return mod
+
+
 def receive(child, event, sha, timeout):
-    # An absolute deadline also covers peers sending an unterminated line.
-    deadline = time.monotonic() + timeout
-    raw = bytearray()
-    while len(raw) < LIMIT:
-        left = deadline - time.monotonic()
-        require(left > 0 and select.select([child.stdout], [], [], left)[0], "handoff timeout")
-        block = os.read(child.stdout.fileno(), LIMIT + 1 - len(raw))
-        if not block:
-            if child.wait(timeout=5) == 2:
-                raise ValueError(REMEDY)
-            raise ValueError("early EOF from mailctl")
-        raw.extend(block)
-        if b"\n" in block:
-            break
-    require(len(raw) <= LIMIT and raw.endswith(b"\n") and raw.count(b"\n") == 1, "invalid handoff framing")
-    data = parse(raw)
-    fields = {"event", "manifestSha256", "expected"}
-    if event == "prepared":
-        fields.update(("current", "requiresRecoveryPoint", "recoverySetId", "expiresAt"))
-    require(data.keys() == fields and data["event"] == event and data["manifestSha256"] == sha
-            and type(data["expected"]) is int, "unexpected handoff message")
-    return data
+    return activation_lib().receive(
+        child, event, sha, timeout, require=require, parse=parse, remedy=REMEDY, eof_label="mailctl"
+    )
 
 
 def send(child, event, sha):
-    require(child.poll() is None, "mailctl exited during handoff")
-    child.stdin.write((json.dumps({"event": event, "manifestSha256": sha}) + "\n").encode())
-    child.stdin.flush()
+    return activation_lib().send(child, event, sha, require=require, peer_label="mailctl")
 
 
 @contextlib.contextmanager
@@ -547,36 +596,9 @@ def owner(dest):
                 child.kill()
 
 
-@contextlib.contextmanager
 def activation_lock():
-    import errno
-    import fcntl
-
-    ancestry(STATE)
-    lock_path = STATE / ".activation-lock"
-    if present(lock_path):
-        s = controlled(lock_path)
-        require(stat.S_IMODE(s.st_mode) == 0o600, f"expected mode 0600 on {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, flags, 0o600)
-    try:
-        s = os.fstat(fd)
-        require(
-            stat.S_ISREG(s.st_mode)
-            and s.st_nlink == 1
-            and s.st_uid == 0
-            and stat.S_IMODE(s.st_mode) == 0o600,
-            f"unsafe {lock_path}",
-        )
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                raise ValueError("package activation already in progress") from exc
-            raise
-        yield
-    finally:
-        os.close(fd)
+    owner_uid = controlled(STATE, True).st_uid
+    return activation_lib().activation_lock(STATE, owner_uid, ancestry, present, controlled, require)
 
 
 def activate(data, pending, active, dest, legacy):
@@ -584,95 +606,29 @@ def activate(data, pending, active, dest, legacy):
         _activate_locked(data, pending, active, dest, legacy)
 
 
+def _after_schema_ready_legacy(pending, names):
+    if pending["fromSchema"] < 336:
+        pin_legacy(names)
+        enable_legacy_control()
+    retire_legacy()
+
+
 def _activate_locked(data, pending, active, dest, legacy):
-    sha = data["manifestSha256"]
-    head = data["schemaVersion"]
-    names = listeners()
-    phase = pending["phase"]
-    fenced = present(FENCE)
-    if fenced:
-        require(parse(read(FENCE, private=True)) == {"manifestSha256": sha, "listeners": names},
-                "maintenance listener set or package changed")
-    pid = running()
-    switched = active == dest
-    serving_target = switched and executable(pid, dest)
-    if not switched and pid:
-        require(executable(pid, active), "running executable differs from current")
-    if phase == "staged":
-        require(not switched and pid and not fenced, "staged upgrade requires a running source")
-    if switched:
-        require(phase in ("activating", "confirming"), "unexpected active generation")
-    retained = {} if fenced else socket_ids(names)
-    with owner(dest) as child:
-        plan = receive(child, "prepared", sha, 1800)
-        current = plan["current"]
-        required = plan["requiresRecoveryPoint"]
-        require(type(required) is bool and type(current) is int and plan["expected"] == head
-                and pending["fromSchema"] <= current <= head
-                and (phase not in ("staged", "draining") or current == pending["fromSchema"])
-                and (phase not in ("activating", "confirming") or current == head),
-                "unexpected source or target schema")
-        require(time.time() < instant(data["expiresAt"]), "expired package")
-        if required:
-            check_proof(plan)
-            if legacy and phase == "staged":
-                reconcile_legacy()
-            try:
-                drain(names, plan, pending)
-            except ValueError as exc:
-                # The live owner has verified this precise source under lock.
-                # Before continue it cannot have run any SQL migrations. Once
-                # continue is sent, only locked reconciliation can authorize a start.
-                if (str(exc) == REMEDY and phase in ("staged", "draining")
-                        and child.poll() is None and active_path() == active
-                        and current == pending["fromSchema"] and not switched):
-                    if present(FENCE):
-                        restore_listeners(names)
-                    if not running():
-                        ctl("start", SERVICE, timeout=90)
-                    require(executable(running(), active), "source did not recover")
-                    pending.update(phase="staged", recoverySetId=None)
-                    atomic(PENDING, pending)
-                raise
-            fenced = True
-            retained = {}
-        else:
-            require(plan["recoverySetId"] is None and plan["expiresAt"] is None,
-                    "unexpected recovery evidence")
-            if legacy or fenced or pending["recoverySetId"]:
-                require(current == head and phase in ("applying", "activating", "confirming")
-                        and pending["recoverySetId"] and (switched or (fenced and not pid)),
-                        "missing maintenance proof or interlock")
-        if not switched:
-            pending["phase"] = "applying"
-            atomic(PENDING, pending)
-        if required:
-            check_proof(plan)
-        send(child, "continue", sha)
-        ready = receive(child, "schemaReady", sha, 3600)
-        require(ready["expected"] == head and time.time() < instant(data["expiresAt"]),
-                "unexpected provisioned schema or expired release")
-        require(os.readlink(ROOT / "current") == "releases/" + active.name, "active generation changed")
-        if not switched:
-            pending["phase"] = "activating"
-            atomic(PENDING, pending)
-            if legacy:
-                if pending["fromSchema"] < 336:
-                    pin_legacy(names)
-                retire_legacy()
-            point("previous", active)
-            point("current", dest)
-        if fenced:
-            restore_listeners(names)
-        pending["phase"] = "confirming"
-        atomic(PENDING, pending)
-        if not serving_target:
-            ctl("restart" if pid and not fenced else "start", SERVICE, timeout=225)
-        confirm(dest, 0 if serving_target else pid, names, retained)
-        send(child, "activated", sha)
-    publish(data["version"], advisory=data["advisory"])
-    unlink(BLOCKED)
-    unlink(PENDING)
+    activation_lib().activate_locked(
+        data, pending, active, dest, legacy,
+        {
+            "require": require, "present": present, "read": read, "parse": parse,
+            "atomic": atomic, "unlink": unlink, "point": point, "instant": instant,
+            "check_proof": check_proof, "drain": drain, "restore_listeners": restore_listeners,
+            "ctl": ctl, "confirm": confirm, "publish": publish, "running": running,
+            "executable": executable, "socket_ids": socket_ids, "active_path": active_path,
+            "listeners": listeners, "root": ROOT, "pending_path": PENDING,
+            "blocked_path": BLOCKED, "fence_path": FENCE, "service_name": SERVICE,
+            "remedy": REMEDY, "receive": receive, "send": send, "owner_ctx": owner,
+            "before_drain": reconcile_legacy if legacy else None,
+            "after_schema_ready": _after_schema_ready_legacy if legacy else None,
+        },
+    )
 
 
 def active_path():

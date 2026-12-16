@@ -34,11 +34,16 @@ BEGIN
         RAISE EXCEPTION 'mailbox_id required for non-transport rules'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments"}';
     END IF;
-    IF p_mailbox_id IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM mailboxes WHERE id = p_mailbox_id
-    ) THEN
-        RAISE EXCEPTION 'mailbox not found'
-            USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"mailbox not found"}';
+    IF NOT COALESCE(p_is_transport, FALSE) THEN
+        PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'mailbox not found'
+                USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"mailbox not found"}';
+        END IF;
+        IF (SELECT count(*) FROM public.rules WHERE mailbox_id = p_mailbox_id AND NOT is_transport_rule)
+           >= 100 THEN
+            RAISE check_violation USING MESSAGE = 'rule limit reached for this mailbox', HINT = 'personal_rule_cap';
+        END IF;
     END IF;
 
     PERFORM public.rule_validate_conditions(p_conditions, false);
@@ -62,6 +67,10 @@ BEGIN
                            'enabled', COALESCE(p_enabled, TRUE),
                            'priority', COALESCE(p_priority, 0)),
         NULL, NULL, 'core');
+
+    IF NOT COALESCE(p_is_transport, FALSE) THEN
+        PERFORM public.rule_personal_changed(p_mailbox_id, p_actor, 'rule.create', v_id);
+    END IF;
 
     RETURN v_id;
 END;

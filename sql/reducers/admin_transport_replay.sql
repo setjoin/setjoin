@@ -24,7 +24,7 @@ BEGIN
     ), matched AS MATERIALIZED (
         SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,
                m.is_flagged, m.pinned_at, m.subject
-          FROM recent m WHERE public.rule_conditions_match(m, p_conditions)
+          FROM recent m WHERE public.rule_replay_match(m, p_conditions, NULL)
     ), trusted AS MATERIALIZED (
         SELECT b.mailbox_id, t.sender
           FROM (SELECT mailbox_id, array_agg(DISTINCT from_addr) AS senders

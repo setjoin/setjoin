@@ -22,6 +22,7 @@ CREATE OR REPLACE FUNCTION rule_config_update(
 DECLARE
     v_before jsonb;
     v_after jsonb;
+    v_old_mailbox bigint;
     v_mailbox bigint;
     v_transport boolean;
     v_was_personal boolean;
@@ -41,10 +42,11 @@ BEGIN
     )
     SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
                'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
+           mailbox_id,
            NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
            COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
            COALESCE(p_conditions, conditions)
-    INTO v_before, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
+    INTO v_before, v_old_mailbox, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
     IF NOT FOUND THEN
         RETURN false;
     END IF;
@@ -54,6 +56,12 @@ BEGIN
     END IF;
     IF v_transport THEN
         PERFORM public.rule_template_require_pipeline(p_actor);
+    ELSIF NOT v_was_personal OR v_mailbox IS DISTINCT FROM v_old_mailbox THEN
+        PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox FOR UPDATE;
+        IF FOUND AND (SELECT count(*) FROM public.rules WHERE mailbox_id = v_mailbox AND NOT is_transport_rule)
+           >= 100 THEN
+            RAISE check_violation USING MESSAGE = 'rule limit reached for this mailbox', HINT = 'personal_rule_cap';
+        END IF;
     END IF;
     -- A scope-only conversion retains the locked program. Personal protected
     -- leaves cannot be promoted into a transport rule by omitting conditions.
@@ -86,6 +94,12 @@ BEGIN
     END IF;
     PERFORM public.audit_write(p_actor, 'rule_config_update', 'rule', p_rule_id,
         v_before, v_after, NULL, NULL, 'core');
+    IF NOT v_transport THEN
+        PERFORM public.rule_personal_changed(v_mailbox, p_actor, 'rule.update', p_rule_id);
+    END IF;
+    IF v_was_personal AND (v_transport OR v_mailbox IS DISTINCT FROM v_old_mailbox) THEN
+        PERFORM public.rule_personal_changed(v_old_mailbox, p_actor, 'rule.delete', p_rule_id);
+    END IF;
     RETURN true;
 END;
 $$ LANGUAGE plpgsql;

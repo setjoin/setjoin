@@ -38,6 +38,8 @@ services:
     env_file:
       - path: /etc/setjoin/oci/recovery-store.env
         required: false
+      - path: /etc/setjoin/oci/legacy-backup.env
+        required: false
     environment:
       BACKUP_ACCESS_KEY_FILE: /run/recovery/access
       BACKUP_SECRET_KEY_FILE: /run/recovery/secret

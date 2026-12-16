@@ -1361,6 +1361,7 @@ install -o root -g root -m 0755 \
 install -o root -g root -m 0644 \
   "$ROOT/deploy/generated/unit-catalog.sh" /usr/local/lib/setjoin/unit-catalog.sh
 install -o root -g root -m 0755 "$ROOT/deploy/scripts/package-postinstall.sh" /usr/local/lib/setjoin/package-postinstall.sh
+install -o root -g root -m 0644 "$ROOT/deploy/scripts/lib-activation.py" /usr/local/lib/setjoin/lib-activation.py
 if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   mkdir -p "$INSTALL_DIR/bin"
   install -m 0755 "$ASRBOT" "$INSTALL_DIR/bin/asrbotd"

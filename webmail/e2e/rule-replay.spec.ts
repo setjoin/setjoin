@@ -8,8 +8,8 @@ function ack(page: Page, method: string, path: string) {
 	return page.waitForResponse(r => r.request().method() === method && new URL(r.url()).pathname === path);
 }
 
-function deliver(email: string, subject: string, ref: string): string {
-	const id = psql(`SELECT deliver('${ref}', '<${ref}@test.local>', '${ref}@sender.test',
+function deliver(email: string, subject: string, ref: string, sender = `${ref}@sender.test`): string {
+	const id = psql(`SELECT deliver('${ref}', '<${ref}@test.local>', '${sender}',
 		'Orders', '${email}', '[]', '[]', '[]', '${subject}', NULL, NULL, 'private-766-body',
 		NULL, 200, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)`);
 	expect(id).toMatch(/^\d+$/);
@@ -33,28 +33,49 @@ async function setEmail(
 }
 
 test.describe('Personal rule preview @user-parallel', () => {
-	test('previews a draft, preserves the exception and sweeps only an unprotected match', async ({
+	test('previews all protected signals, preserves the exception and sweeps only unprotected mail', async ({
 		page, workerUser, request
 	}) => {
-		test.setTimeout(75_000);
+		test.setTimeout(90_000);
 		const { email, password } = workerUser;
 		const token = await apiToken(request, email, password);
-		const mailbox = psql(`SELECT id FROM mailboxes WHERE email='${email}' AND is_primary`);
+		const rowMb = psql(`SELECT id || ',' || user_id FROM mailboxes WHERE email='${email}' AND is_primary`);
+		const [mailbox, userId] = rowMb.split(',');
 		expect(mailbox).toMatch(/^\d+$/);
+		expect(userId).toMatch(/^\d+$/);
 		const suffix = `${workerUser.index}-${Date.now()}`;
 		const name = `E2E archive ${suffix}`;
 		const match = `E2E orders ${suffix}`;
 		const marked = `${match} flagged`;
+		const replied = `${match} replied`;
+		const trusted = `${match} trusted`;
+		const rescued = `${match} rescued`;
+		const rescuedFollowup = `${match} rescued followup`;
 		const ordinary = `${match} ordinary`;
+		const trustedSender = `trusted-${suffix}@sender.test`;
+		const rescuedSender = `rescued-${suffix}@sender.test`;
 		const ids: string[] = [];
 		let ruleId: number | undefined;
 		try {
-			ids.push(deliver(email, marked, `e2e-protected-${suffix}`));
-			ids.push(deliver(email, ordinary, `e2e-ordinary-${suffix}`));
+			const markedId = deliver(email, marked, `e2e-marked-${suffix}`);
+			const repliedId = deliver(email, replied, `e2e-replied-${suffix}`);
+			const trustedId = deliver(email, trusted, `e2e-trusted-${suffix}`, trustedSender);
+			const rescuedId = deliver(email, rescued, `e2e-rescued-${suffix}`, rescuedSender);
+			const rescuedFollowupId = deliver(email, rescuedFollowup, `e2e-rescued2-${suffix}`, rescuedSender);
+			const ordinaryId = deliver(email, ordinary, `e2e-ordinary-${suffix}`);
+			const protectedIds = [markedId, repliedId, trustedId, rescuedId, rescuedFollowupId];
+			ids.push(...protectedIds, ordinaryId);
+
 			const result = await setEmail(request, token, mailbox, {
-				update: { [ids[0]]: { 'keywords/$flagged': true } }
+				update: { [markedId]: { 'keywords/$flagged': true } }
 			});
-			expect(Object.keys(result.updated ?? {})).toEqual([ids[0]]);
+			expect(Object.keys(result.updated ?? {})).toEqual([markedId]);
+			psql(`UPDATE public.messages SET is_answered = true WHERE mailbox_id = ${mailbox} AND id = ${repliedId}`);
+			psql(`INSERT INTO public.user_sender_list(user_id, sender, list_type) VALUES (${userId}, '${trustedSender}', 'safe') ON CONFLICT DO NOTHING`);
+			psql(`INSERT INTO public.rule_applications(mailbox_id, message_id, received_at, rule_id, rescued_at, rescue_kind, sender_hash)
+				SELECT ${mailbox}, id, received_at, 999999, now(), 'inbox', public.rule_sender_hash(${mailbox}, from_addr)
+				FROM public.messages WHERE mailbox_id = ${mailbox} AND id = ${rescuedId}`);
+
 			await loginAs(page, email, password);
 			await page.goto('/settings/rules');
 			await page.getByRole('button', { name: 'New rule' }).click();
@@ -70,10 +91,15 @@ test.describe('Personal rule preview @user-parallel', () => {
 			const replay = await check;
 			expect(replay.status()).toBe(200);
 			expect(await replay.text()).not.toContain('private-766-body');
-			await expect(preview).toContainText('2 matches in');
-			await expect(preview).toContainText('1 protected message would be hidden');
+			await expect(preview).toContainText('6 matches in');
+			await expect(preview).toContainText('5 protected messages would be hidden');
 			await expect(preview).toContainText('Flagged or pinned');
-			await expect(preview.getByText(marked, { exact: true }).first()).toBeVisible();
+			await expect(preview).toContainText('Replied to');
+			await expect(preview).toContainText('Safe sender or contact');
+			await expect(preview).toContainText('Previously rescued message or sender');
+			for (const subject of [marked, replied, trusted, rescued, rescuedFollowup]) {
+				await expect(preview.getByText(subject, { exact: true }).first()).toBeVisible();
+			}
 			await preview.getByText('Sample matches').click();
 			await expect(preview.getByText(ordinary, { exact: true })).toBeVisible();
 			await chip.press('Enter');
@@ -93,14 +119,14 @@ test.describe('Personal rule preview @user-parallel', () => {
 			await expect(chip).toHaveAttribute('aria-pressed', 'true');
 			await expect(preview).toContainText('1 match in');
 			await chip.click();
-			await expect(preview).toContainText('1 protected message would be hidden');
+			await expect(preview).toContainText('5 protected messages would be hidden');
 			// A deliberate human save is allowed even with a warning.
 			const edit = ack(page, 'PUT', `${rules}/${ruleId}`);
 			await save.click();
 			expect((await edit).status()).toBe(204);
 			await expect(row).toBeVisible();
 			await row.getByRole('button', { name: 'Apply to existing mail' }).click();
-			await expect(preview).toContainText('1 protected message would be hidden');
+			await expect(preview).toContainText('5 protected messages would be hidden');
 			await chip.click();
 			await expect(preview).toContainText('1 match in');
 			await expect(row.getByRole('button', { name: 'Apply now' })).toHaveCount(0);
@@ -130,13 +156,18 @@ test.describe('Personal rule preview @user-parallel', () => {
 			}, { timeout: 30_000 }).toBe('done');
 			expect(processed).toBeGreaterThanOrEqual(ids.length);
 			await expect(row.getByRole('status')).toContainText(`Checked ${processed} messages.`, { timeout: 10_000 });
-			expect(psql(`SELECT m.id FROM messages m JOIN message_tags mt
+			const inboxLeft = psql(`SELECT m.id FROM messages m JOIN message_tags mt
 				ON mt.message_id=m.id AND mt.received_at=m.received_at
 				WHERE m.mailbox_id=${mailbox} AND m.id IN (${ids.join(',')})
-				AND mt.tag_id=get_tag_id('Inbox',${mailbox})`)).toBe(ids[0]);
+				AND mt.tag_id=get_tag_id('Inbox',${mailbox}) ORDER BY m.id`);
+			expect(inboxLeft.split('\n').filter(Boolean)).toEqual(
+				[...protectedIds].sort((a, b) => Number(a) - Number(b))
+			);
 			expect(psql(`SELECT message_id FROM rule_applications WHERE mailbox_id=${mailbox}
-				AND rule_id=${ruleId} AND sweep_id='${actionId}'`)).toBe(ids[1]);
+				AND rule_id=${ruleId} AND sweep_id='${actionId}'`)).toBe(ordinaryId);
 		} finally {
+			psql(`DELETE FROM public.user_sender_list WHERE user_id = ${userId} AND sender = '${trustedSender}'`);
+			psql(`DELETE FROM public.rule_applications WHERE mailbox_id = ${mailbox} AND message_id IN (${ids.join(',') || '0'})`);
 			if (ruleId) {
 				const deleted = await request.delete(`${rules}/${ruleId}`, {
 					headers: { Authorization: `Bearer ${token}` }

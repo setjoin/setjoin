@@ -72,16 +72,23 @@ check_recovery_guide() {
 
 check_restore_guide() {
   contains_all "$1" 'Recovery point created' 'Restore proven' 'Platform snapshot' \
-    'mailctl backup verify' 'mailctl backup record-restore-proof' 'pg_restore' '90 days'
+    'mailctl backup verify' 'mailctl backup record-restore-proof' 'pg_restore' '90 days' \
+    'system_identifier' 'production endpoints'
+}
+
+check_activation_lib() {
+  contains_all "$1" 'LIMIT = 16 * 1024' 'def receive(' 'def send(' 'def activation_lock(' \
+    'fcntl.flock(' 'O_NOFOLLOW' 'def activate_locked(' '"prepared"' '"continue"' \
+    '"schemaReady"' '"activated"' 'check_proof(' || return 1
 }
 
 check_hook() {
   contains_all "$1" 'lock_installation' 'AUTO_RESTART_ON_UPGRADE=false' \
     'os.fsync(' 'os.replace(' 'release-status.json' '.package-pending' \
+    'lib-activation.py' 'enable_legacy_control' 'pin_legacy' \
     '"package", "verify", "--package"' '"schema", "apply", "--yes", "--handoff", "--package"' \
-    'receive(child, "prepared"' 'send(child, "continue"' 'receive(child, "schemaReady"' \
-    'send(child, "activated"' 'LIMIT = 16 * 1024' 'mailctl backup create && setjoinctl upgrade' \
-    'ConditionPathExists=!' 'socket_ids(names)' 'check_proof(prepared)' \
+    'mailctl backup create && setjoinctl upgrade' \
+    'ConditionPathExists=!' 'socket_ids(names)' 'check_proof' \
     '"/.well-known/jwks.json"' || return 1
   if grep -Eq 'setjoinctl restart|source .*upgrade\.env|shell=True|os\.link\(' "$1"; then
     echo '[upgrade-contract] package hook bypasses lifecycle isolation' >&2
@@ -97,9 +104,8 @@ check_oci_compose() {
   }
   contains_all "$script" 'lock_installation' '.package-pending' '.package-maintenance' \
     'os.fsync(' 'os.replace(' 'release-status.json' '"--profile"' '"upgrade"' \
-    'receive(child, "prepared"' 'send(child, "continue"' 'receive(child, "schemaReady"' \
-    'send(child, "activated"' 'LIMIT = 16 * 1024' 'ConditionPathExists=!' \
-    'socket_ids(names)' 'check_proof(plan)' '"/.well-known/jwks.json"' \
+    'lib-activation.py' 'legacy-backup.env' 'ConditionPathExists=!' \
+    'socket_ids(names)' 'check_proof' '"/.well-known/jwks.json"' \
     'systemctl' || return 1
 }
 
@@ -189,11 +195,26 @@ if [ "${1:-}" = "--self-test" ]; then
   fi
   printf '%s\n' '  /api/admin/system/upgrades/restore-proofs:' > "$tmp/api.yaml"
   if check_retired_routes "$tmp/api.yaml" 2>/dev/null; then exit 1; fi
+  ACT_LIB="$ROOT/deploy/scripts/lib-activation.py"
+  OCI_SH="$ROOT/deploy/oci/compose-upgrade.sh"
   check_hook "$HOOK"
-  for edit in 's/--handoff/--other/g' 's/activated/swapped/g' 's/lock_installation/no_lock/' 's/16 \* 1024/32 * 1024/'; do
+  check_activation_lib "$ACT_LIB"
+  check_oci_compose "$OCI_SH"
+  for edit in 's/enable_legacy_control/skip_control/' 's/lib-activation\.py/other.py/' 's/lock_installation/no_lock/'; do
     sed "$edit" "$HOOK" >"$tmp/hook"
-    if check_hook "$tmp/hook" 2>/dev/null; then echo "accepted $edit" >&2; exit 1; fi
+    if check_hook "$tmp/hook" 2>/dev/null; then echo "accepted $edit in hook" >&2; exit 1; fi
   done
+  for edit in 's/O_NOFOLLOW/O_RDONLY/g' 's/activated/swapped/g' 's/16 \* 1024/32 * 1024/'; do
+    sed "$edit" "$ACT_LIB" >"$tmp/lib-activation.py"
+    if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted $edit in activation lib" >&2; exit 1; fi
+  done
+  for edit in 's/legacy-backup\.env/other.env/' 's/lib-activation\.py/other.py/' 's/"upgrade"/"other"/'; do
+    sed "$edit" "$OCI_SH" >"$tmp/compose-upgrade.sh"
+    chmod +x "$tmp/compose-upgrade.sh"
+    if check_oci_compose "$tmp/compose-upgrade.sh" 2>/dev/null; then echo "accepted $edit in oci" >&2; exit 1; fi
+  done
+  chmod -x "$tmp/compose-upgrade.sh"
+  if check_oci_compose "$tmp/compose-upgrade.sh" 2>/dev/null; then echo "accepted non-executable oci" >&2; exit 1; fi
   cp "$HOOK" "$tmp/hook"
   echo 'source /etc/setjoin/upgrade.env' >>"$tmp/hook"
   if check_hook "$tmp/hook" 2>/dev/null; then echo 'accepted shell policy' >&2; exit 1; fi
@@ -254,6 +275,7 @@ check_restore_guide "$RESTORE_GUIDE"
 check_rehearsal_characterization
 
 check_hook "$HOOK"
+check_activation_lib "$ROOT/deploy/scripts/lib-activation.py"
 check_oci_compose "$ROOT/deploy/oci/compose-upgrade.sh"
 check_units "$ROOT/deploy"
 contains_all "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" '/api/admin/system/version:'

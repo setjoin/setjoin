@@ -172,3 +172,6 @@ pub fn verify_dump(path: &Path, key: &str, secret: &[u8], sidecar: &[u8]) -> Res
 }
 
 mod local;
+
+#[cfg(test)]
+mod proptest_test;

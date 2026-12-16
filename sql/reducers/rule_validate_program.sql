@@ -119,8 +119,8 @@ BEGIN
         CASE v_kind
             WHEN 'move_to' THEN
                 v_keys := ARRAY['folder','role'];
-                IF NOT (v_params ?| v_keys) THEN
-                    RAISE invalid_text_representation USING MESSAGE = 'move_to requires folder or role';
+                IF (v_params ? 'folder') = (v_params ? 'role') THEN
+                    RAISE invalid_text_representation USING MESSAGE = 'move_to requires exactly one of folder or role';
                 END IF;
             WHEN 'forward_to', 'redirect', 'bcc' THEN
                 v_keys := ARRAY['address'];

@@ -1,3 +1,4 @@
+<svelte:options runes={true} />
 <script lang="ts">
 	import type { SystemVersion } from '$lib/admin/client';
 	import { Badge } from '$lib/components/ui';

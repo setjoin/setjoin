@@ -1,0 +1,128 @@
+BEGIN;
+SELECT plan(19);
+
+SELECT mk_account('v337-a') AS mb, mk_account('v337-b') AS mb_b \gset
+SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
+SELECT id AS inbox FROM public.tags WHERE mailbox_id = :mb AND name = 'Inbox' \gset
+
+-- P6: move_to rejects ambiguous folder+role and resolves identically in preview and execution.
+SELECT throws_ok(
+    $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"folder":"Archive","role":"Inbox"}}]'::jsonb, false)$$,
+    '22P02', 'move_to requires exactly one of folder or role', 'validation rejects move_to with both folder and role');
+SELECT throws_ok(
+    $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{}}]'::jsonb, false)$$,
+    '22P02', 'move_to requires exactly one of folder or role', 'validation rejects move_to with neither selector');
+SELECT lives_ok(
+    $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"folder":"Archive"}}]'::jsonb, true)$$,
+    'validation accepts move_to with folder only');
+SELECT lives_ok(
+    $$SELECT public.rule_validate_actions('[{"type":"move_to","params":{"role":"Inbox"}}]'::jsonb, true)$$,
+    'validation accepts move_to with role only');
+
+-- Archived mail has no location membership. folder_id is still required.
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, subject, raw_ref, received_at)
+VALUES (:mb, :inbox, '<v337-moveto@test>', 'sender@test', 'v337-t1', 'Dual key', 'raw/v337-1', now())
+RETURNING id AS dual_msg, received_at AS dual_rec \gset
+INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)
+VALUES (:mb, 'legacy dual move', true, '[]', '[{"type":"move_to","params":{"folder":"Inbox","role":"Trash"}}]')
+RETURNING id AS dual_rule \gset
+SELECT is(public.rule_hides_message('[{"type":"move_to","params":{"folder":"Inbox","role":"Trash"}}]'::jsonb),
+    false, 'rule_hides_message picks Inbox deterministically on legacy dual-key move_to');
+SELECT ok(public.rule_apply_action(:dual_msg, :'dual_rec'::timestamptz, :mb,
+    '{"type":"move_to","params":{"folder":"Inbox","role":"Trash"}}'::jsonb, :dual_rule, true),
+    'rule_apply_action succeeds on legacy dual-key move_to');
+SELECT is((SELECT t.name FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+    WHERE mt.message_id = :dual_msg AND mt.received_at = :'dual_rec'::timestamptz
+      AND t.mailbox_id = :mb AND t.exclusive_group = 'location'),
+    'Inbox', 'rule_apply_action moves to the exact same folder as rule_hides_message');
+
+-- P4: admin_transport_replay handles mixed numeric and ordinary subjects safely.
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, subject, raw_ref, received_at)
+VALUES (:mb, :inbox, '<v337-num@test>', 'sender@test', 'v337-num', '250', 'raw/v337-num', now()),
+       (:mb, :inbox, '<v337-txt@test>', 'sender@test', 'v337-txt', 'Ordinary order text', 'raw/v337-txt', now());
+SET LOCAL ROLE setjoin_worker;
+SELECT is((public.admin_transport_replay('{"field":"subject","op":"gt","value":"100"}'::jsonb, '[{"type":"archive"}]'::jsonb)->>'matchCount')::int,
+    1, 'admin_transport_replay skips non-numeric subjects without aborting');
+SELECT throws_ok($$SELECT public.admin_transport_replay('{"field":"subject","op":"matches_regex","value":"["}'::jsonb, '[]'::jsonb)$$,
+    '2201B', NULL, 'admin_transport_replay still rejects invalid patterns');
+RESET ROLE;
+
+-- P5: mailbox-bound admin/forwarding rules enforce the 100-rule cap and Rule sync state.
+SELECT COALESCE((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule'), 0) AS rule_seq_before \gset
+SELECT count(*) AS bells_before FROM public.notify_intents WHERE channel = 'sync' AND payload = 'mailbox:' || :mb || ':0:Rule' \gset
+INSERT INTO public.rules (mailbox_id, name)
+SELECT :mb, 'pad-' || g FROM generate_series(1, 99 - (SELECT count(*) FROM public.rules WHERE mailbox_id = :mb AND NOT is_transport_rule)) AS g;
+SELECT public.rule_config_forwarding_save(:actor, :mb, NULL, NULL, 'fw100@example.test', true) AS fw_rule \gset
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id = :mb AND NOT is_transport_rule), 100::bigint,
+    '100th rule via forwarding save succeeds under locked mailbox admission');
+SELECT is((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule'), :rule_seq_before + 1::bigint,
+    'mailbox-bound rule create bumps Rule entity state');
+SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel = 'sync' AND payload = 'mailbox:' || :mb || ':0:Rule'),
+    :bells_before + 1::bigint, 'mailbox-bound rule create emits owner sync bell');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = :mb AND action = 'rule.create' AND (details->>'rule_id')::bigint = :'fw_rule'::bigint),
+    1::bigint, 'mailbox-bound rule create writes mailbox_audit_log');
+SELECT throws_ok(
+    format($$SELECT public.rule_config_create(%s, %s, '101st admin rule', true, 0, 'server', false, '[]'::jsonb, '[{"type":"flag"}]'::jsonb, false)$$, :actor, :mb),
+    '23514', 'rule limit reached for this mailbox', 'rule_config_create enforces 100-rule personal cap');
+SELECT throws_ok(
+    format($$SELECT public.rule_config_forwarding_save(%s, %s, NULL, NULL, 'fw101@example.test', true)$$, :actor, :mb),
+    '23514', 'rule limit reached for this mailbox', 'rule_config_forwarding_save enforces 100-rule personal cap');
+-- Only a global pipeline administrator can convert the transport rule.
+INSERT INTO public.admin_role_groups(name, permissions, domain_scope)
+VALUES ('v337-pipeline', ARRAY['mail.pipeline'], NULL) RETURNING id AS pipeline_role \gset
+INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+VALUES (:actor, :pipeline_role, :actor, false);
+SELECT public.rule_config_create(:actor, NULL, 'v337-transport-convert', false, 0,
+    'server', true, '[]', '[]', false) AS tr_conv \gset
+SELECT throws_ok(
+    format($$SELECT public.rule_config_update(%s, %s, %s, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)$$, :actor, :tr_conv, :mb),
+    '23514', 'rule limit reached for this mailbox', 'converting transport rule into full mailbox respects 100-rule cap');
+
+-- P1: WorkQueue sweep propagates unexpected action/attribution errors while still skipping invalid per-message numeric casts.
+INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)
+VALUES (:mb_b, 'v337-flag-num', true, '[{"field":"subject","op":"gt","value":"100"}]', '[{"type":"flag"}]')
+RETURNING id AS b_num_rule \gset
+SELECT id AS b_inbox FROM public.tags WHERE mailbox_id = :mb_b AND name = 'Inbox' \gset
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, subject, raw_ref, received_at)
+VALUES (:mb_b, :b_inbox, '<b-num@test>', 's@test', 'b-1', '200', 'raw/b1', now() - interval '2 minutes'),
+       (:mb_b, :b_inbox, '<b-str@test>', 's@test', 'b-2', 'NonNumeric', 'raw/b2', now() - interval '1 minute');
+SELECT id AS b_num_msg, received_at AS b_num_rec FROM public.messages WHERE mailbox_id = :mb_b AND message_id = '<b-num@test>' \gset
+SELECT id AS b_str_msg, received_at AS b_str_rec FROM public.messages WHERE mailbox_id = :mb_b AND message_id = '<b-str@test>' \gset
+
+SELECT user_id AS actor_b FROM public.mailboxes WHERE id = :mb_b \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor_b';
+SET LOCAL app.current_mailbox_id = :'mb_b';
+SELECT public.rules_apply_retroactive(:mb_b, :b_num_rule, 'all') AS p1_sweep \gset
+RESET ROLE;
+CREATE FUNCTION pg_temp.fail_rule_match() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'injected rule.match failure';
+END $$;
+SELECT set_config('test.mb_b', :'mb_b', true);
+DO $$
+BEGIN
+    EXECUTE format(
+        'CREATE TRIGGER fail_rule_match_audit BEFORE INSERT ON public.mailbox_audit_log FOR EACH ROW WHEN (NEW.action = %L AND NEW.mailbox_id = %s) EXECUTE FUNCTION pg_temp.fail_rule_match()',
+        'rule.match',
+        current_setting('test.mb_b')::bigint
+    );
+END $$;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(
+    format($$SELECT public.apply_rules(%s, %L::timestamptz, %s, 'server', true, %s, %L::uuid, false)$$,
+        :b_num_msg, :'b_num_rec', :mb_b, :b_num_rule, :'p1_sweep'),
+    'P0001', 'injected rule.match failure', 'sweep mode propagates unexpected attribution/action errors instead of advancing cursor');
+SELECT lives_ok(
+    format($$SELECT public.apply_rules(%s, %L::timestamptz, %s, 'server', true, %s, %L::uuid, false)$$,
+        :b_str_msg, :'b_str_rec', :mb_b, :b_num_rule, :'p1_sweep'),
+    'sweep mode still skips expected per-message numeric conversion failures');
+SELECT lives_ok(
+    format($$SELECT public.apply_rules(%s, %L::timestamptz, %s, 'server', false, %s, NULL::uuid, NULL::boolean)$$,
+        :b_num_msg, :'b_num_rec', :mb_b, :b_num_rule),
+    'delivery mode retains isolation when a single rule errors unexpectedly');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

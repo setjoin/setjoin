@@ -765,15 +765,19 @@ store_env.write_text(
 )
 backup_env = compose_dir / "backup.env"
 backup_env.write_text("MAILCTL_SERVER=http://127.0.0.1:18090\n")
+legacy_backup_env = compose_dir / "legacy-backup.env"
+legacy_backup_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
+legacy_backup_env.chmod(0o600)
 compose_copy = compose_dir / "compose.yml"
 compose_copy.write_text(
     (repo_root / "deploy/oci/compose.yml")
     .read_text()
     .replace("/etc/setjoin/oci/recovery-store.env", str(store_env))
     .replace("/etc/setjoin/oci/backup/backup.env", str(backup_env))
+    .replace("/etc/setjoin/oci/legacy-backup.env", str(legacy_backup_env))
 )
 dc_env = dict(os.environ, RUNTIME_SHA256="c" * 64, CANDIDATE_SHA256="d" * 64)
-for k in ("MAILCTL_SERVER", "BACKUP_ENDPOINT", "BACKUP_REGION", "BACKUP_BUCKET", "RECOVERY_PROTECTED_KEY_ID"):
+for k in (*inherited_backup_keys, "DB_BACKUP_DSN"):
     dc_env.pop(k, None)
 rendered = sp.check_output(
     [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "config", "--format", "json"],
@@ -787,7 +791,42 @@ for svc in ("migrate", "backup"):
     assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
     assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
     assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
+assert cfg["services"]["migrate"]["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/mailserver"
+assert "DB_BACKUP_DSN" not in cfg["services"]["runtime"].get("environment", {})
+assert "DB_BACKUP_DSN" not in cfg["services"]["backup"].get("environment", {})
 assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
 
-print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap)")
+# Pre-V336 legacy adoption in Compose fails closed without a private 0600 legacy-backup.env,
+# and succeeds once supplied.
+legacy_rel = tmp / "opt/setjoin/releases/legacy-335"
+legacy_rel.mkdir(parents=True)
+for rel, body in (("mailctl", b"leg"), ("setjoind", b"leg"), ("webmail/index.html", b"leg")):
+    p = legacy_rel / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(body)
+    p.chmod(0o755 if rel in ("mailctl", "setjoind") else 0o644)
+cur_link = tmp / "opt/setjoin/current"
+cur_link.unlink()
+cur_link.symlink_to("releases/legacy-335")
+leg_tree = hashlib.sha256(b"tree-335").hexdigest()
+sha_16, cand_16 = register_candidate(
+    "2027.12.4",
+    336,
+    legacy_sources=[{"sourceReleaseId": "2027.7.0", "schemaVersion": 335, "treeSha256": leg_tree}],
+)
+s = json.loads(state_file.read_text())
+s.update(pid=109, running_release=str(legacy_rel), db_schema=335, tree_sha=leg_tree, source_version="2027.7.0",
+         handoff_mode="maintenance", recovery_id="a19779ed-541a-40db-8733-e3cbfe3e90ae",
+         recovery_expires="2027-01-01T00:00:00Z")
+state_file.write_text(json.dumps(s))
+missing_leg_env = compose_dir / "missing-legacy.env"
+run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+missing_leg_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
+missing_leg_env.chmod(0o644)
+run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
+missing_leg_env.chmod(0o600)
+run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.4-{sha_16}"
+
+print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap, pre-V336 legacy-backup.env)")
 PY

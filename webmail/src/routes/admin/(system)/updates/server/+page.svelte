@@ -1,3 +1,4 @@
+<svelte:options runes={true} />
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminSystemVersion, type SystemVersion } from '$lib/admin/client';

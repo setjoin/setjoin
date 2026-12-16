@@ -17,7 +17,7 @@ SCRIPTS = {
     "deploy/scripts/" + name
     for name in (
         "install.sh", "upgrade.sh", "setjoin-lifecycle.sh", "package-postinstall.sh",
-        "lib-livekit.sh", "lib-release-roots.sh", "lib-s3-identity.sh",
+        "lib-activation.py", "lib-livekit.sh", "lib-release-roots.sh", "lib-s3-identity.sh",
         "yaml-config.py", "export-edge-pem.sh",
     )
 } | {"deploy/generated/unit-catalog.sh", "scripts/reload-reducers.sh"}

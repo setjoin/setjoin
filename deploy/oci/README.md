@@ -45,8 +45,13 @@ this topology. Provide a matching service UID and writable search directory.
   `RECOVERY_PROTECTED_KEY_ID` in operator/recovery configuration) in
   `/etc/setjoin/oci/recovery-store.env` (`0644` or `0640 root:setjoin`),
   loaded by both `migrate` and `backup`. The separate private
-  `owner/db-credentials.env` contains the direct DB_OWNER_DSN and is
-  mounted read-only only during migration. Provide root-only recovery files
+  `owner/db-credentials.env` contains the direct `DB_OWNER_DSN` and is
+  mounted read-only only during migration. When adopting a pre-V336
+  installation in Compose, place the read-only `setjoin_worker` `DB_BACKUP_DSN`
+  in a private `0600` `root:root` `/etc/setjoin/oci/legacy-backup.env` file loaded
+  only by `migrate`, then remove that file once the upgrade crosses V336
+  (`compose-upgrade.sh` fails closed if a pre-V336 adoption lacks a `0600`
+  `legacy-backup.env`). Provide root-only recovery files
   named `access`, `secret`, `hmac` and `encryption` under
   `/etc/setjoin/oci/recovery` for `migrate`. Keep `/etc/setjoin/oci/backup`
   separate for the `backup` profile service (which runs as `setjoin:setjoin` to
@@ -58,7 +63,7 @@ this topology. Provide a matching service UID and writable search directory.
     gateway URL; Compose defines no `MAILCTL_SERVER` override or fallback, and
     when omitted `mailctl` falls back to the active account's `server` entry in
     `/var/lib/setjoin/.mailctl/config.yaml`, failing if neither is set), and
-    optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY`.
+    optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY` when not supplied by `config.yaml`.
   - `/etc/setjoin/oci/backup/mailctl/config.yaml`: `0600` `setjoin:setjoin`
     operator `mailctl` config, mounted read-only at `/var/lib/setjoin/.mailctl`.
   - `/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`: `0600`

@@ -44,7 +44,7 @@ struct Signature {
 }
 type Trust = BTreeMap<String, Vec<u8>>;
 
-fn roots(raw: &[u8], isolated: bool) -> Result<Trust> {
+pub(crate) fn roots(raw: &[u8], isolated: bool) -> Result<Trust> {
     let r: Roots = strict(raw)?;
     if r.purpose != "release" || r.schema_version != 1 || !(2..=16).contains(&r.keys.len()) {
         return Err("invalid release roots".into());
@@ -68,7 +68,7 @@ fn roots(raw: &[u8], isolated: bool) -> Result<Trust> {
     Ok(trust)
 }
 
-fn authenticate(trust: &Trust, raw: &[u8], sig: &[u8]) -> Result<()> {
+pub(crate) fn authenticate(trust: &Trust, raw: &[u8], sig: &[u8]) -> Result<()> {
     let signatures: Vec<Signature> = strict(sig)?;
     let mut ids = BTreeSet::new();
     for s in signatures {
@@ -91,7 +91,7 @@ fn authenticate(trust: &Trust, raw: &[u8], sig: &[u8]) -> Result<()> {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Release {
+pub(crate) struct Release {
     format: String,
     version: String,
     source_commit: String,
@@ -142,7 +142,7 @@ pub(crate) struct Legacy {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Advisory {
+pub(crate) struct Advisory {
     #[serde(skip_serializing)]
     format: String,
     channel: String,
@@ -202,7 +202,7 @@ fn arch() -> Result<&'static str> {
 }
 
 impl Release {
-    fn validate(&self, candidate: bool) -> Result<()> {
+    pub(crate) fn validate(&self, candidate: bool) -> Result<()> {
         let head = version(&self.version)?;
         if self.format != "setjoin.package.v1"
             || self.os != "linux"
