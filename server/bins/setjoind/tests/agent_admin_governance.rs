@@ -1410,7 +1410,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     .await
     .unwrap();
     assert_eq!(restore.status(), 204);
-    drop(proc);
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .batch_execute(
             "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
@@ -1458,4 +1458,5 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }

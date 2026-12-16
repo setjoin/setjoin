@@ -960,6 +960,7 @@ async fn agent_oauth21_end_to_end() {
         assert_eq!(resp.status(), 403, "SSRF CIMD must be blocked: {ssrf_cid}");
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     // Cleanup DB fixtures
     owner
         .execute(
@@ -990,4 +991,5 @@ async fn agent_oauth21_end_to_end() {
             &[],
         )
         .await;
+    finish_result.expect("test host must stop cleanly");
 }

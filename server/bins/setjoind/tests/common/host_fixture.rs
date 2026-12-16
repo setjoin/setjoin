@@ -39,9 +39,64 @@ impl OwnedChild {
     }
 
     pub fn send_sigterm(&self) {
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        let _ = self.try_send_sigterm();
+    }
+
+    fn try_send_sigterm(&self) -> std::io::Result<()> {
+        let pid = libc::pid_t::try_from(self.child.id())
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| std::io::Error::other("invalid test host PID"))?;
+        // Only signal the child owned by this test, never a process group.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(())
+    }
+
+    /// Finish a successful host exercise while its peers and notify socket are alive.
+    /// Drop still owns forced cleanup on cancellation, failure or timeout.
+    pub async fn finish_checked(mut self, notify: &UnixDatagram) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+
+        notify.set_nonblocking(true)?;
+        if self.child.try_wait()?.is_some() {
+            return Err(Error::other("test host exited before shutdown"));
+        }
+        self.try_send_sigterm()?;
+        let status = tokio::time::timeout(Duration::from_secs(35), async {
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    break Ok::<_, Error>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "test host did not stop"))??;
+        if !status.success() {
+            return Err(Error::other("test host failed during shutdown"));
+        }
+
+        // After reap the final datagram is already queued, even for a fast exit.
+        let mut stops = 0;
+        let mut buf = [0; 256];
+        for _ in 0..32 {
+            match notify.recv(&mut buf) {
+                Ok(n) if &buf[..n] == b"STOPPING=1" => stops += 1,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    return if stops == 1 {
+                        Ok(())
+                    } else {
+                        Err(Error::other("expected one test host STOPPING notification"))
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::other("too many test host notifications"))
     }
 
     pub fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {

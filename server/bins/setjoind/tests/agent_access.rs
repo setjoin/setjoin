@@ -754,6 +754,7 @@ async fn agent_access_foundation_end_to_end() {
         "expected multiple metadata-only audit rows: {audit_json}"
     );
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     // Restore toggle OFF cleanly.
     owner
         .execute(
@@ -762,6 +763,7 @@ async fn agent_access_foundation_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 async fn mint_grant_with_jwt(
@@ -1660,6 +1662,7 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         );
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     // Restore toggles cleanly.
     owner
         .execute(
@@ -1668,6 +1671,7 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 async fn spawn_agent_mock_s3(
@@ -2659,6 +2663,7 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         );
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive_compliance', 'feature.chat')",
@@ -2666,6 +2671,7 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3559,6 +3565,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         );
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive_compliance', 'feature.chat')",
@@ -3566,6 +3573,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4366,6 +4374,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .get(0);
     assert!(audit_retained);
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
@@ -4387,6 +4396,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5259,6 +5269,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
     assert!(chat_audit_ok);
     execution::assert_effects(&owner, &alice_act_grant_id).await;
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.drive_compliance', 'feature.chat', 'feature.federation')",
@@ -5266,6 +5277,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test]
@@ -5560,6 +5572,7 @@ async fn agent_pending_actions_list_and_session_capability_726() {
         .unwrap();
     assert_eq!(list_3["pendingCount"], 0);
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
@@ -5567,4 +5580,5 @@ async fn agent_pending_actions_list_and_session_capability_726() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
