@@ -28,5 +28,9 @@ Run `cargo test --locked -p setjoin-schema` in `server/` to compare embedded
 bytes, migration order and provisioning sections with their source files.
 The [generator tests](tests/migration_catalog.rs) exercise the build script
 on isolated trees, including a redirected file and a numbered directory.
+The shared-target probe builds two older checkouts offline in the order
+`2 → 3 → 2`. Its [archive shard](../../DOX.md#parallel-full-lane-550) first
+runs `cargo fetch --locked` for Linux x86_64 in the lane container. A cold
+registry cannot supply the build script's dependencies from test binaries.
 The `setjoind` test `suite_misc schema_refusal` covers startup against both
 older and newer schema versions.

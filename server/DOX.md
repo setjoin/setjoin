@@ -357,7 +357,10 @@ The hosted runner discards the Python environment with the test job.
    policy, doctests, `bench-mark-read` and the [archive smoke test](../scripts/ci/test-lane-nextest.py).
    Separate jobs run pgTAP and the structural guards.
 3. Each shard runs `SERVER_RUST_STAGES=workspace` with the shared archive
-   and its generated nextest filter. Keep the checkout and target paths
+   and its generated nextest filter. The planner writes `shard-cargo.txt` next
+   to that filter. Only the shard assigned the [schema catalog probe](crates/schema/DOX.md)
+   fetches locked Cargo sources for the probe's nested offline builds.
+   Keep the checkout and target paths
    consistent across jobs for compiled binary and manifest paths. The
    wrappers isolate databases and gather per-test LLVM profiles. Each shard
    exports JUnit, run identity, completion status and native coverage.
@@ -388,6 +391,10 @@ requests get a read-only token and no secrets (the lane needs none); caches are 
   affect unrelated cases. `scripts/nextest-db-wrapper.sh` (experimental
   `wrapper-scripts`) re-points every inherited DSN env var (`TEST_DB_DSN`, `DB_DSN`, `DB_DIRECT_DSN`,
   `DB_APP_DSN`, `DB_WORKER_DSN`, ...) from the base database to an isolated database for each test.
+  The [lane profile](.config/nextest.toml) routes the three
+  [notification listener tests](tests/conformance/DOX.md#notification-boundaries)
+  through this wrapper by exact name. Other in-memory harness tests still run
+  with the base database closed and without a private database.
   In parallel non-quick runs (`LANE_DB_POOL=1`, default), `scripts/ci/server-rust-parallel-lane.sh`
   pre-creates `LANE_JOBS` reusable slot databases (`<prefix>slot_0..N-1`) from the template and
   generates a self-contained SQL reset script (`scripts/ci/lane-db-pool-meta.py`, `$LANE_DB_POOL_META`)

@@ -86,6 +86,25 @@ class Plan(unittest.TestCase):
             planned.extend(matches)
         self.assertCountEqual(planned, selectors)
 
+    def test_only_the_catalog_probe_shard_fetches_offline_build_inputs(self):
+        package = "setjoin-schema::migration_catalog"
+        case = "external_manifest_rescans_backdated_checkouts_with_a_shared_target"
+        tests = {package: [case, f"other::{case}"], "other": [case]}
+        self.path.write_text(json.dumps(build_list(tests)))
+        plan = self.root / "shard-cargo.txt"
+        # Reuse the directory so both positive and negative plans must overwrite it.
+        results = []
+        for k in (1, 2, 3, 1):
+            expr = self.filter_for(f"{k}/3")
+            expected = (
+                "catalog-probe"
+                if f"binary_id(={package}) & test(/^(?:{case})$/)" in expr
+                else "none"
+            )
+            self.assertEqual(plan.read_text().strip(), expected)
+            results.append(expected)
+        self.assertCountEqual(results[:3], ["none", "none", "catalog-probe"])
+
     def test_unfiltered_build_list_rejects_missing_or_ambiguous_assignments(self):
         self.path.write_text('{"rust-suites":{},"rust-suites":{}}')
         self.plan("--validate", error="duplicate JSON key")

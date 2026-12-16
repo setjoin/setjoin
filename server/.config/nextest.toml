@@ -31,10 +31,15 @@ slow-timeout = { period = "300s", terminate-after = 12, grace-period = "30s" }
 # Pure in-memory src/ unit tests do not need a cloned Postgres DB (leak_guard
 # keeps ALLOW_CONNECTIONS false on the base DB so any new src/ test that touches
 # Postgres fails closed immediately). Wrap all integration tests (`kind(test)`)
-# plus the exact 9 src/ unit tests that connect to Postgres.
+# plus the exact 12 src/ unit tests that connect to Postgres.
 filter = '''
   kind(test)
   | (binary_id(=setjoin-threat) & test(=gate::tests::http_without_username_still_checks_the_ip_lock))
+  | (binary_id(=setjoin-conformance) & (
+      test(=harness::tests::notify_listener_observes_only_new_commits)
+      | test(=harness::tests::notify_listener_rejects_denied_observer)
+      | test(=harness::tests::notify_listener_accepts_unfiltered_fixture_when_worker_absent)
+    ))
   | (binary_id(=setjoin-jmap) & (
       test(=http::family::seam::account::db::resolve_matches_parse_account_id)
       | test(=http::family::seam::call::db::actor_arguments_are_seam_bound)
@@ -58,6 +63,11 @@ run-wrapper = 'lane-db'
 filter = '''not(
   kind(test)
   | (binary_id(=setjoin-threat) & test(=gate::tests::http_without_username_still_checks_the_ip_lock))
+  | (binary_id(=setjoin-conformance) & (
+      test(=harness::tests::notify_listener_observes_only_new_commits)
+      | test(=harness::tests::notify_listener_rejects_denied_observer)
+      | test(=harness::tests::notify_listener_accepts_unfiltered_fixture_when_worker_absent)
+    ))
   | (binary_id(=setjoin-jmap) & (
       test(=http::family::seam::account::db::resolve_matches_parse_account_id)
       | test(=http::family::seam::call::db::actor_arguments_are_seam_bound)

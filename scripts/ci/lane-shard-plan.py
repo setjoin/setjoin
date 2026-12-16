@@ -6,6 +6,11 @@ from pathlib import Path
 
 from lane_selection import filter_toml, parse_shard, partition, read_list
 
+CATALOG_PROBE = (
+    "setjoin-schema::migration_catalog",
+    "external_manifest_rescans_backdated_checkouts_with_a_shared_target",
+)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -26,6 +31,9 @@ def main():
         args.out_dir.mkdir(parents=True, exist_ok=True)
         selected = plan[k - 1]
         (args.out_dir / "shard-filter.toml").write_text(filter_toml(selected))
+        # The archive has compiled tests but no registry for nested offline builds.
+        cargo = "catalog-probe" if CATALOG_PROBE in selected else "none"
+        (args.out_dir / "shard-cargo.txt").write_text(cargo + "\n")
         print(f"lane-shard-plan: shard {args.shard}: {len(selected)} tests")
     if args.validate:
         counts = [len(shard) for shard in plan]

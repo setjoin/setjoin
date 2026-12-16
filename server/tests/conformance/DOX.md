@@ -18,6 +18,12 @@ fixtures without a worker use the fixture DSN for this read. Both credentials
 must address the same disposable database. A denied or RLS-filtered read fails
 setup. Only an unrestricted read of an empty channel starts at zero.
 
+The three `harness::tests::notify_listener_*` cases use real connections.
+Keep each exact name in both complementary filters in the
+[lane profile](../../.config/nextest.toml) and in the
+[archive smoke test](../../../scripts/ci/test-lane-nextest.py).
+Leave the base database closed throughout the run.
+
 Use `drain` with the fixture writer for in-process tests. It publishes later
 intents in order and leaves earlier rows alone. Use `drain_raw` to check
 notifications delivered by a running worker. Neither mode removes events

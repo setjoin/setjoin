@@ -151,6 +151,24 @@ cleanup_lane_pool() {
 }
 trap cleanup_lane_pool EXIT
 
+# Only the shard with the catalog probe runs nested offline Cargo builds.
+# Populate the same job-local registry using the checked-in workspace lock.
+if [[ -n "${LANE_SHARD:-}" ]]; then
+  plan_dir="$(dirname -- "${SERVER_RUST_NEXTEST_FILTER_FILE:?}")"
+  cargo_plan="$(<"$plan_dir/shard-cargo.txt")"
+  case "$cargo_plan" in
+    catalog-probe)
+      stamp "fetching locked inputs for the offline schema catalog probe"
+      cargo fetch --locked --manifest-path "$ROOT/server/Cargo.toml" --target x86_64-unknown-linux-gnu
+      ;;
+    none) ;;
+    *)
+      echo "invalid shard Cargo prerequisite" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 # The hosted lane image has system pip but no DAV clients. In particular the
 # relay uses Python -I with an empty environment, so PYTHONPATH has no effect.
 # The unsharded precheck and debug filters can select either live client too.

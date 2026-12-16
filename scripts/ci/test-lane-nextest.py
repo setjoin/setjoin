@@ -133,13 +133,33 @@ class NativeLane(unittest.TestCase):
         )
         # nextest resolves each exact binary ID in the real wrapper configuration.
         config = (server / ".config/nextest.toml").read_text()
-        for package in set(re.findall(r"binary_id\(=([\w-]+)\)", config)):
+        packages = set(re.findall(r"binary_id\(=([\w-]+)\)", config))
+        for package in packages | {"setjoin-conformance"}:
             extra = server / "crates" / package
             (extra / "src").mkdir(parents=True)
             (extra / "src/lib.rs").touch()
             (extra / "Cargo.toml").write_text(
                 f'[package]\nname="{package}"\nversion="0.0.0"\nedition="2021"\n'
             )
+        # Exercise the exact libtest identities through both archive wrappers.
+        # A neighboring pure case must still run without a database.
+        listeners = (
+            "notify_listener_observes_only_new_commits",
+            "notify_listener_rejects_denied_observer",
+            "notify_listener_accepts_unfiltered_fixture_when_worker_absent",
+        )
+        pure = "exclusive_lock_key_is_deterministic_ascii_setjoint"
+        (server / "crates/setjoin-conformance/src/lib.rs").write_text(
+            "mod harness { mod tests {\n"
+            + "".join(
+                f"#[test] fn {name}() {{"
+                'assert_ne!(std::env::var("LANE_TEST_DB").unwrap(), '
+                'std::env::var("LANE_BASE_DB").unwrap()); }\n'
+                for name in listeners
+            )
+            + f"#[test] fn {pure}() {{"
+            + 'assert!(std::env::var_os("LANE_TEST_DB").is_none()); }\n} }\n'
+        )
         (server / "Cargo.toml").write_text(
             '[workspace]\nresolver="2"\nmembers=["crates/*"]\n'
         )
@@ -282,7 +302,7 @@ class NativeLane(unittest.TestCase):
                 suite.set("tests", str(len(suite)))
             else:
                 root.remove(suite)
-            root.set("tests", "1")
+            root.set("tests", str(len(assigned) - 1))
             ET.ElementTree(root).write(report)
             self.run_command(
                 sys.executable,
@@ -306,6 +326,10 @@ class NativeLane(unittest.TestCase):
                 ("lane-smoke", "negative"),
                 ("lane-smoke::wire", "positive"),
                 ("lane-smoke::wire", "nested::negative"),
+                *[
+                    ("setjoin-conformance", f"harness::tests::{name}")
+                    for name in (*listeners, pure)
+                ],
             ],
         )
 
