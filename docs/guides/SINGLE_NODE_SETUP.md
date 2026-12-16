@@ -1,162 +1,137 @@
-# Single-Node Production Setup
+# Single-node setup
 
-> **Profile: one host, < 100 users.** The simplest production deployment: all
-> components on a single machine, no failover. For **100+ users or HA** (zero
-> single points of failure, automatic failover) use
-> [`HA_OVERVIEW.md`](HA_OVERVIEW.md) instead.
+Use this runbook for a fresh, dedicated Linux host with systemd. The installer
+targets fewer than 100 users on one machine without failover. For other
+topologies see [HA planning](HA_OVERVIEW.md). For an existing installation
+use [the upgrade runbook](UPGRADE.md).
 
-This is a counted runbook. The installer `deploy/scripts/install.sh`
-(`deploy/scripts/install.sh` in the repo) automates steps 4–10; this
-guide explains each step so you understand — and can repair — what it does. The
-installer is **idempotent**: re-running it preserves your existing
-`/etc/setjoin/config.env`, secrets, TLS cert, and database unless you pass
-`--force` (and even then it asks before rotating any secret).
-
----
+The [first Core GA profile](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)
+targets **Ubuntu 24.04 LTS x86_64, PostgreSQL 18, PgBouncer and local SeaweedFS**.
+[Release qualification #803](https://github.com/setjoin/setjoin/issues/803)
+requires a clean install, first patch, socket handoff and isolated restore
+against the final signed artifacts. Check [delivery evidence](../agents/PROGRAM_STATUS.md)
+before planning production deployment. For local development use
+[the build and protocol checks](VERIFICATION_COMMANDS.md#development-build).
+A PostgreSQL 17 test run establishes development coverage only.
 
 ## What runs on the box
 
-| Component   | Role                                              | Default endpoint     |
-|-------------|---------------------------------------------------|----------------------|
-| PostgreSQL  | All data + business logic (PL/pgSQL reducers)     | `127.0.0.1:5432`     |
-| SeaweedFS   | Content-addressed blob (attachment) storage (S3)  | `127.0.0.1:9000`     |
-| `mailserverd` | The Go gateway (HTTP/JMAP/SMTP/IMAP/CalDAV/CardDAV) — systemd unit `setjoin` | `:443`             |
-| `authserverd` | Auth server (login, MFA, SSO) — fronted by the gateway; systemd unit `setjoin-auth` | `127.0.0.1:8443` (loopback only) |
-| `livekit-server` | setjoin Meet's SFU sidecar (WebRTC conferencing, `feature.meet`) — systemd unit `setjoin-sfu`; the gateway reverse-proxies `/rtc` to it | `127.0.0.1:7880` (loopback only — never exposed) |
-| `valkey-server` | setjoin Meet's message bus (SFU↔Egress, recording, `feature.meet_recording`) — systemd unit `setjoin-valkey` | `127.0.0.1:6390` (loopback only, password-protected) |
-| `livekit/egress` (container) | setjoin Meet's recording sidecar (headless Chromium + GStreamer) — systemd unit `setjoin-egress`, podman/docker, digest-pinned | host network (loopback services only; no port of its own) |
-| webmail     | SvelteKit SPA, served by the gateway              | `https://<host>/`    |
+| Component | Role and default endpoint |
+|---|---|
+| PostgreSQL | Authoritative data and PL/pgSQL Reducers on loopback port 5432 |
+| [PgBouncer](../../deploy/pgbouncer.ini) | Transaction pooling for application and worker credentials on loopback port 5433 in the example |
+| SeaweedFS | Local S3 storage for message and attachment bytes on loopback port 9000 |
+| [setjoind.service](../../deploy/setjoind.service.template) | Runs `setjoind --subsystems=all` for HTTP, authentication, mail protocols and workers. Systemd owns `setjoind.socket` (HTTP, default `127.0.0.1:8090`) and [configured sockets](../../deploy/generated/unit-catalog.sh). |
+| Webmail | SvelteKit assets served at the same HTTPS origin as login, MFA and SSO |
+| `mailctl` | Operator CLI for setup, schema operations and backup |
 
-> **Auth port standard: `8443`** — authserverd's stock listen port (which also
-> happens to be the gateway's compiled default upstream). The installer still
-> writes `AUTHSERVER_URL=http://127.0.0.1:8443` **explicitly** into
-> `config.env` and `LISTEN_ADDR=127.0.0.1:8443` into `auth.env` so the pair
-> can never drift apart (a 2026-07-06 real deploy 502'd every login because
-> nothing pinned them together). The dev reference
-> `scripts/deploy/deploy-and-test.sh` runs auth on `8444` only because *its* gateway
-> occupies `8443` — do not copy that port into a production config.
+Release-N split launchers belong to older revisions. There is no separate
+auth service to start here. Meet and captions default to off. See
+[optional workloads](#optional-workloads) before adding sidecars.
 
-> **setjoin Meet's SFU is provisioned unconditionally, even with `feature.meet`
-> OFF.** The installer downloads the pinned, checksum-verified
-> `livekit-server` v1.13.5 release binary, generates `LIVEKIT_API_SECRET`
-> once and writes the SAME value into both `config.env` and
-> `/etc/setjoin/livekit.yaml` (never two prompts — a mismatch there is
-> silent total meeting failure), and installs `setjoin-sfu.service`. Signal
-> port `7880` binds loopback-only and must **never** be opened on the
-> firewall; the gateway reverse-proxies `/rtc` to it. Open instead:
-> `7881/tcp` (ICE/TCP fallback), the RTC UDP port range (`50000-60000/udp` by
-> default), `3478/udp` (TURN) and `5349/tcp` (TURN/TLS). NAT fallback ladder:
-> direct UDP → ICE/TCP `7881` → TURN/UDP `3478` → TURN/TLS `5349`. TURN
-> itself only turns on once a cert pair exists at
-> `/etc/setjoin/certs/fullchain.pem` / `privkey.pem` (a fresh install's
-> self-signed mail cert does not satisfy this by default) — a missing pair
-> degrades to no-TURN, never no-SFU, with a loud installer note.
-> Internet-facing/NAT deployments keep `USE_EXTERNAL_IP=true` (the default).
-> A private-LAN or verification host with no discoverable public mapping must
-> run the installer with `USE_EXTERNAL_IP=false`; the installer persists this
-> choice, along with `RTC_PORT_START`/`RTC_PORT_END`, so later re-runs do not
-> silently revert it.
-> **Remote guests behind 443-only-egress firewalls are not served in v1**
-> (roadmap: TURN/TLS on 443). On the 信创/SM compliance question: WebRTC
-> media is keyed by DTLS-SRTP (AES only — no SM4/SM3 profile exists in any
-> browser or SFU stack); the SM requirement is carried at the layers setjoin
-> controls instead — outer signaling TLS (guomi-TLS on the gateway's `/rtc`
-> proxy), at-rest storage (SM4 via Drive where mandated), and token/audit
-> HMAC. See `retired-docs:superpowers/research/2026-07-12-B1-livekit-C0-spike.md` §3.
+## 1. Select one complete build
 
-> **setjoin Meet recording (B2) is likewise provisioned unconditionally, even
-> with `feature.meet_recording` OFF.** The installer installs `valkey-server`
-> (a loopback-only, password-protected message bus LiveKit requires between
-> the SFU and Egress — **Valkey, not Redis**: the BSD-3 Linux Foundation
-> fork, wire-compatible with the RESP protocol LiveKit's client speaks;
-> Redis 7.4+'s RSALv2/SSPL licensing is awkward to redistribute on-prem),
-> detects a container runtime **once, at install time** (podman first —
-> packaged in every 信创/EL distro this product targets, daemonless; docker
-> as the fallback — baked into the `setjoin-egress` unit, never
-> autodetected again at service start), pulls the **digest-pinned**
-> `livekit/egress` image (the tag alone is mutable; the digest is the trust
-> root, same posture as the SFU binary checksum), and generates
-> `VALKEY_PASSWORD` **once**, writing the identical value into
-> `/etc/setjoin/valkey.conf`, `/etc/setjoin/egress.yaml`, and
-> `/etc/setjoin/livekit.yaml`'s `redis:` block in the same run (law 3 — the
-> same one-secret-one-generation-step discipline as `LIVEKIT_API_SECRET`).
-> **Blast radius, named honestly:** configuring `livekit.yaml`'s `redis:`
-> block converts the SFU *itself* to bus-backed — a dead/unreachable Valkey
-> degrades every B1 meeting, not just recording. Mitigated by: a
-> loopback-only unit, `Restart=always`, and `/health` watching both the
-> `sfu` and `egress` components (the `egress` probe round-trips
-> SFU→Valkey→back via `ListEgress`). See "Recording sizing & concurrency"
-> below for the CPU/Valkey capacity story.
+For a release installation, authenticate the package or offline delivery and
+its inventory **before executing anything from it**. Provision approved
+release roots independently in `/etc/setjoin/release-roots.json`. Use the
+extracted payload containing `release.json`, `setjoind`, `mailctl`, Webmail
+and the matching installer. Check [the release contract](../ref/TRANSACTIONAL_RELEASE.md)
+and retain the version and digest. Stop if the authenticated media are missing.
 
-> **Why no PgBouncer on a single node?** PgBouncer is the query pool for
-> high-concurrency / HA. On one host with < 100 users you may point `DB_DSN` and
-> `DB_DIRECT_DSN` at the same direct Postgres (`127.0.0.1:5432`). Add PgBouncer
-> later if you outgrow it.
-
----
-
-## Prerequisites
-
-| Tool        | Version | Notes                                              |
-|-------------|---------|----------------------------------------------------|
-| PostgreSQL  | 18+     | `psql` client + server; role `mail` (or your own). **Also the contrib + pgTAP extension packages** (Debian/Ubuntu: `postgresql-contrib postgresql-18-pgtap`) — the baseline schema does `CREATE EXTENSION pg_stat_statements, pg_trgm, pgcrypto, pgtap`. The installer **verifies pgtap before loading the schema** and auto-installs the version-matched package on apt systems; on other distros it stops with the exact package to install instead of failing mid-load. |
-| SeaweedFS   | 4.40    | Run the verified digest below; do not deploy the mutable `latest` tag. |
-| Go          | 1.26.6+ | only to **build** the binaries (skip if prebuilt)  |
-| Node + npm  | 20+     | only to build the webmail bundle                   |
-| Python      | 3.9+    | stdlib only — required by `install.sh` / `upgrade.sh` (`yaml-config.py`) to render gateway YAML and systemd `EnvironmentFile` settings |
-| openssl, curl | any   | secret + self-signed-cert generation, health check, downloading the pinned `livekit-server` SFU binary |
-| podman (or docker) | any | Meet B2 recording — runs the pinned `livekit/egress` container (`setjoin-egress.service`). Podman preferred (packaged in every 信创/EL distro, daemonless); docker is the fallback. Detected once at install time. |
-| valkey-server, valkey-cli | any | Meet B2 recording — the SFU↔Egress message bus (`setjoin-valkey.service`), loopback-only; `valkey-cli` runs the installer's post-start `PING` health probe. Ubuntu 24.04+: `apt install valkey-server`; RHEL/信创: `dnf install valkey` (both binaries ship in the named package). |
-
-Hardware floor for < 100 users: 4 CPU / 8 GB RAM / SSD (add 2–4 dedicated
-cores if you enable Meet recording — see "Recording sizing & concurrency"
-below). Run on Linux with systemd (the installer writes the
-`setjoin.service` + `setjoin-auth.service` + `setjoin-sfu.service` +
-`setjoin-valkey.service` + `setjoin-egress.service` units).
-
----
-
-## The 10 steps
-
-### 1. Get the code and build
+For source evaluation only, use a clean checkout of the intended revision and
+the [project toolchains](../standards/DEPENDENCIES.md). Run as an unprivileged
+build user from the repository root. The [build script](../../scripts/ci/build.sh)
+expects Webmail dependencies to be installed first.
 
 ```bash
-git clone https://github.com/setjoin/setjoin.git && cd setjoin
-bash scripts/ci/build.sh                       # → mailserver/mailserverd, authserver/authserverd
-cd webmail && npm ci && npm run build && cd ../..
+set -eu
+git rev-parse HEAD
+(cd webmail && npm ci)
+bash scripts/ci/build.sh
+for binary in server/setjoind server/mailctl server/asrbotd; do
+  test -x "$binary"
+done
+(source deploy/generated/unit-catalog.sh && check_setjoind_webmail webmail/build)
 ```
 
-`install.sh` will build the binaries for you if they are missing, but it cannot
-build the webmail bundle — do that here.
+Building the optional `asrbotd` binary does not activate captions. A source
+installation needs explicit legacy qualification before later admission to
+the package path.
 
-### 2. Provision PostgreSQL
+## 2. Provision PostgreSQL and PgBouncer
 
-Install PostgreSQL 18+, start it, and create the login role the DSN will use:
+Install PostgreSQL 18 (at least 18.6), its client, contrib modules and matching
+pgTAP package. The [baseline](../../sql/dbschema/V001__baseline.sql) creates
+`pg_stat_statements`, `pg_trgm`, `pgcrypto` and `pgtap`. Leave the target
+database absent or pristine and ensure there are no existing Setjoin roles
+in the cluster. The installer also needs Bash, OpenSSL, curl, Python 3,
+`flock` and `systemctl`.
+
+Use a temporary bootstrap administrator with direct access to the dedicated
+cluster and its `postgres` database. On a fresh local cluster the following
+prompts for a password without putting it in command arguments.
 
 ```bash
-sudo -u postgres createuser -s mail        # superuser role 'mail' (matches the default DSN)
+sudo -u postgres createuser --superuser --pwprompt mail
 ```
 
-The installer creates the `mailserver` database itself (step 6). The default
-direct DSN is `postgres://mail@127.0.0.1:5432/mailserver?sslmode=disable`.
+Keep loopback SCRAM authentication. Prepare PgBouncer separately using the
+[example](../../deploy/pgbouncer.ini) for the database mapping, transaction
+mode and listener. The installer derives **both** application and worker
+endpoints from its first database prompt. It uses the **second** prompt for
+direct bootstrap, DDL and the address of the notification listener connection.
+Both must name the same database.
 
-> **Stock Debian/Ubuntu packages need one auth step more.** Their default
-> `pg_hba.conf` uses `scram-sha-256` for TCP connections on `127.0.0.1`, so the
-> passwordless default DSN above cannot authenticate. Pick one:
->
-> - give the role a password and enter the matching DSN at install time:
->   `sudo -u postgres psql -c "ALTER ROLE mail PASSWORD 'S3cret'"` → DSN
->   `postgres://mail:S3cret@127.0.0.1:5432/mailserver?sslmode=disable`; or
-> - trust loopback for this role (single-node only — the DB port must not be
->   exposed): add `host all mail 127.0.0.1/32 trust` **above** the default
->   `host` rules in `pg_hba.conf`, then `sudo systemctl reload postgresql`.
+For a pool with a static authentication file, arrange matching credentials
+**before** the installer checks the roles. Have the host's secret manager
+generate independent random URL-safe passwords, for example 24 random bytes
+encoded as hex. Configure both `setjoin_app` and `setjoin_worker` in the
+protected PgBouncer authentication file. Preserve each PostgreSQL role through
+the pool. Keep the temporary administrator and schema owner out of the pool.
+Start PgBouncer.
 
-### 3. Provision SeaweedFS (blob storage)
+On this fresh host only, preseed the following files with literal unquoted
+`KEY=value` lines using the same passwords. Replace angle-bracket fields
+privately. Use root-owned mode `0600` files under root-owned
+`/etc/setjoin` (0755). For the credential directory use
+`root:setjoin` mode `0750`, provisioning the system group first if necessary.
+The [installer](../../deploy/scripts/install.sh) reads these files directly.
+Never source them in a login shell or include them in evidence.
 
-Create the S3 IAM file at `/etc/setjoin/seaweedfs-s3.json`, then start the
-verified single-node image with the S3 gateway published only on loopback.
-The digest is intentional: `latest` is mutable and makes two installs on
-different days non-reproducible.
+`/etc/setjoin/config.env`
+
+```text
+DB_DSN=postgres://setjoin_app:<app-password>@127.0.0.1:5433/mailserver?sslmode=disable
+S3_ACCESS_KEY=<random-access-key>
+S3_SECRET_KEY=<independent-random-secret>
+```
+
+`/etc/setjoin/db-credentials.d/db-credentials.env`
+
+```text
+DB_WORKER_DSN=postgres://setjoin_worker:<worker-password>@127.0.0.1:5433/mailserver?sslmode=disable
+DB_DIRECT_OWNER_DSN=postgres://mail:<temporary-password>@127.0.0.1:5432/mailserver?sslmode=disable
+```
+
+The installer creates the roles and replaces the temporary direct credential
+with a dedicated owner login. Retire the bootstrap administrator after setup.
+On a reinstall check the first prompt still points at PgBouncer, because the
+saved owner credentials point directly at PostgreSQL.
+
+## 3. Provision local SeaweedFS
+
+Generate the S3 access key and secret from 16 and 24 random bytes respectively,
+encoded as hex. Use the same pair in the file above and in the root-only
+`/etc/setjoin/seaweedfs-s3.json` (0600) **before** mounting it. The installer
+will regenerate the same identity from the preseed. Docker would create a
+directory for a missing bind-mount source.
+
+```json
+{"identities":[{"name":"admin","credentials":[{"accessKey":"<random-access-key>","secretKey":"<independent-random-secret>"}],"actions":["Admin","Read","Write","List","Tagging"]}]}
+```
+
+Use a persistent local data directory and the [pinned image](../standards/DEPENDENCIES.md).
+The example uses Docker.
 
 ```bash
 SEAWEEDFS_IMAGE='chrislusf/seaweedfs@sha256:52194fba4fecd0083c842158b3a902ba6e04a63619b2b0efcd08007bdb6a4602'
@@ -174,315 +149,172 @@ sudo docker run -d \
   -s3.config=/etc/seaweedfs-s3.json
 ```
 
-Use `podman` in place of `docker` when Podman is the selected container
-runtime. First boot can take about 20 seconds while the single-node Raft leader,
-volume server, filer, and S3 listener come up. An unauthenticated request to
-`http://127.0.0.1:9000/` returning `403` proves the authenticated S3 listener is
-ready; a connection reset means startup is still in progress.
+Wait for the S3 endpoint. Anonymous access should return 403. Use an
+authenticated S3 client with the matching private profile to create the
+`mailblobs` bucket if absent and verify write and read access. A 403 alone
+cannot confirm that the application credentials work.
 
-The installer's generated `S3_ACCESS_KEY`/`S3_SECRET_KEY` are written to
-`config.env`; point your SeaweedFS S3 config at the same keys.
+## 4. Run the installer
 
-### 4. Run the installer (root)
+From the authenticated payload root, or the prepared source root for a
+disposable evaluation, run
 
 ```bash
 sudo bash deploy/scripts/install.sh
 ```
 
-It prompts for the **core settings** — hostname/mail domain, HTTPS listen
-address, the **owner/admin DB DSN** (the schema-owner credential from step 2;
-it loads and migrates the schema, and stays in `config.env` as `DB_OWNER_DSN`
-— the *runtime* connects as the constrained roles, see step 7), S3 endpoint,
-and the **initial admin email + password**. In `NONINTERACTIVE=1` mode it
-takes the defaults / existing `config.env` values. Steps 5–10 below are what
-it then does.
+Enter the public hostname and HTTPS address. Keep the two preseeded defaults
+for the pooled and direct database prompts and use `127.0.0.1:9000` for S3.
+Supply the initial admin address and password privately. Leave federation
+and HA failover disabled for this profile. Protect the terminal output.
+For unattended installation verify every input first. The installer accepts
+`--non-interactive` and uses stored values or defaults.
 
-### 5. Generated secrets
+### Schema and role checks
 
-The installer generates and **persists** (to `/etc/setjoin/config.env`, mode
-`0600`): `DB_ENCRYPTION_KEY` (32 hex = 16 bytes, the standard AES-256-GCM
-profile minimum), `JWT_SECRET`, `INTERNAL_API_KEY`, the S3 access/secret
-keys, `LIVEKIT_API_SECRET` (setjoin Meet's SFU key — the SAME value is
-also rendered into `/etc/setjoin/livekit.yaml` in the config-write step
-below, one generation step, never two), and `VALKEY_PASSWORD` (setjoin Meet
-recording's bus password — the SAME value is also rendered into
-`/etc/setjoin/valkey.conf`, `/etc/setjoin/egress.yaml`, and
-`/etc/setjoin/livekit.yaml`'s `redis:` block, one generation step, never
-three). On a re-run these are **kept** — back up `config.env`, because
-rotating `DB_ENCRYPTION_KEY` makes existing encrypted data unreadable.
+The installer checks pgTAP availability and creates the dedicated database
+if needed. Fresh setup requires a dedicated cluster with no existing
+Setjoin roles. It checks for a pristine database under lock, provisions three
+roles, loads V001 and the complete initial migration catalog, then transfers
+application objects to the dedicated DDL owner. It preserves extension
+members and worker-owned definers. The matching `mailctl schema apply --yes`
+verifies the schema and repairs grants before the fixed-point reducer reload.
+An interrupted fresh load requires reconciliation. Never treat a missing
+ledger as permission to initialize an existing site.
 
-### 6. Self-signed TLS (replace with a real cert)
-
-A self-signed cert for your hostname is written to
-`/etc/setjoin/tls/server.pem` + `server-key.pem` (valid 825 days). For a
-**publicly-trusted** cert, either:
-
-- terminate ACME at the edge (Caddy or certbot) and export PEM files to
-  `/etc/mail/tls/server.pem` + `server-key.pem` via
-  `deploy/scripts/export-edge-pem.sh` (see
-  `docs/guides/EDGE_TLS_ACME_MIGRATION.md`; all listeners hot-reload
-  automatically without restarting); or
-- drop a real cert/key at the `TLS_CERT` / `TLS_KEY` paths (hot-reloaded
-  automatically).
-
-### 7. Load the schema + constrained runtime roles
-
-The installer verifies the `pgtap` extension is available (auto-installing
-`postgresql-<ver>-pgtap` on apt systems, failing loud otherwise), creates the
-`mailserver` database, provisions the cluster-global native-RLS roles
-(`scripts/provision-roles.sql`, idempotent — forward migrations GRANT to
-`setjoin_app` and fail without them), loads
-`sql/dbschema/V001__baseline.sql` (the collapsed combined schema +
-seed data) only when the database is uninitialized, then uses the matching,
-just-built `mailctl schema apply --yes` over the owner DSN to apply only pending
-forward migrations. It loads current reducers only after the schema is current,
-using `scripts/reload-reducers.sh` **once** (the loader iterates to a fixed
-point internally, so forward references resolve without a second pass) and
-re-runs the role script so its per-table GRANTs land. If the
-schema is already at version ≥ 1 it skips the baseline so a re-run never wipes
-data. All loading runs as the **owner** DSN you entered.
-
-It then gives the constrained runtime roles generated LOGIN passwords and
-writes the **three-role DSN shape** into `config.env` (the default since
-2026-07-03 — see [`NATIVE_RLS_FLIP_RUNBOOK.md`](NATIVE_RLS_FLIP_RUNBOOK.md)):
+The installer provisions three database identities. The application DSNs
+live in `config.env`. Worker and schema-owner DSNs live in
+`/etc/setjoin/db-credentials.d/db-credentials.env`. Systemd receives only
+the projections needed by the service. See [native RLS](NATIVE_RLS_FLIP_RUNBOOK.md).
 
 - `DB_DSN` / `DB_DIRECT_DSN` → `setjoin_app` (tenant traffic, constrained by
   FORCE'd RLS),
 - `DB_WORKER_DSN` → `setjoin_worker` (cross-tenant background jobs,
   `BYPASSRLS`),
-- `DB_OWNER_DSN` (+ `DB_DIRECT_OWNER_DSN`) → the owner credential you entered
-  (migrations / partition DDL only — `upgrade.sh` and re-runs of the installer
-  use it; the running gateway never does).
+- `DB_OWNER_DSN` (+ `DB_DIRECT_OWNER_DSN`) → the dedicated direct `setjoin_owner` login
+  for migrations and partition DDL. Never load the owner file into a runtime unit.
 
-**Fail-closed baseline (Release N+1 `#547`):** Single-DSN permissive mode is
+Since Release N+1 (#547), single-DSN permissive mode is
 retired (`--permissive-dsn` and `PERMISSIVE_DSN=1` are refused by `install.sh`).
-Both `setjoin-server` and `setjoin-auth` unconditionally refuse to start if
+`setjoind` unconditionally refuses to start if
 `DB_DSN` connects as a superuser/owner/BYPASSRLS role, if `DB_WORKER_DSN` is
 missing or shares a role with `DB_DSN`, or if PostgreSQL is older than `17.11`
 (or in `18.0–18.5`). Run `mailctl schema preflight` to inspect host readiness.
 
-### 8. Write config + install the services
+### Configuration and services
 
-`config.env` (all shared settings + an explicit
-`AUTHSERVER_URL=http://127.0.0.1:8443` + `LIVEKIT_API_KEY`/
-`LIVEKIT_API_SECRET`/`LIVEKIT_URL`/`MEET_EGRESS_ENABLED`/`VALKEY_PASSWORD`),
-`auth.env` (auth's loopback `LISTEN_ADDR` + empty `TLS_CERT`/`TLS_KEY` — the
-gateway terminates TLS), `livekit.yaml` (the SFU's own config, rendered from
-the checked-in `livekit.yaml.template` — `turn.enabled` is computed from
-whether a cert pair already exists at
-`/etc/setjoin/certs/{fullchain,privkey}.pem`, never hand-set; its `redis:`
-block points at the loopback Valkey), `valkey.conf` (loopback-only,
-password-protected, no persistence — `deploy/scripts/lib-livekit.sh`'s
-`provision_valkey_conf`), and `egress.yaml` (rendered from
-`egress.yaml.template`; the same `VALKEY_PASSWORD` + `LIVEKIT_API_SECRET`
-as above) are written to `/etc/setjoin/`. Binaries land in `/opt/setjoin/`
-(including the pinned `livekit-server` binary downloaded in step 4), the
-webmail bundle is copied alongside, and **all five** systemd units are
-installed, enabled, and started in order: `setjoin-valkey.service` and
-`setjoin-sfu.service` first, then `setjoin-egress.service`
-(`Wants=setjoin-valkey.service`), then `setjoin-auth.service`, then
-`setjoin.service` — the gateway proxies every `/auth/*` route to
-authserverd and `/rtc` to the SFU, so the installer fails loud if
-`http://127.0.0.1:7880/` (the SFU signal port), Valkey's `PING` on
-`127.0.0.1:6390`, the `setjoin-egress` container's running status, or
-`http://127.0.0.1:8443/health` doesn't answer.
+The installer renders `setjoind.env`, the private `setjoind-auth.env` and
+the configured protocol, storage and TLS settings. The service runs the
+`setjoind` executable and Webmail assets from the same release under
+`/opt/setjoin/current`. Its authentication settings file is root-owned and
+mode `0600`. Systemd reads the explicit projections. Keep the broad
+configuration and owner credentials out of the unit.
 
-### 9. Provision the first admin
+Install a trusted certificate and matching key at
+`/etc/setjoin/tls/server.pem` and `/etc/setjoin/tls/server-key.pem`.
+A fresh host without an existing pair gets a self-signed certificate.
+See [edge TLS and PEM renewal](EDGE_TLS_ACME_MIGRATION.md) and
+[configuration refresh](UPGRADE.md#refresh-installed-settings).
+
+### First administrator
 
 The installer invokes `mailctl bootstrap-admin` locally with the owner database
 credential. The password is read from standard input (or a root-readable 0600
 secret file for unattended installation), never placed in a process argument
 or sent to a public HTTP endpoint. `ensure_default_admin` serializes bootstrap
 with a transaction advisory lock and atomically refuses once any user exists.
-If you skip the installer password prompt, SSH to the server and run:
+If you skip the password prompt, use the protected owner profile locally and run
 
 ```bash
-sudo -u setjoin /opt/setjoin/mailctl bootstrap-admin --email admin@example.com
+/opt/setjoin/current/mailctl bootstrap-admin --email admin@example.com
 ```
 
 The browser at `https://<host>/setup` only reports status and these local
-instructions; it cannot create an administrator or accept restore credentials.
+instructions. It cannot create an administrator or accept restore credentials.
 
-### 10. Health-check + verify
+Stop on any bootstrap failure. Preserve the exact failing stage and a
+sanitized installer log. Do not rerun a partial schema load or bypass an
+already-initialized response. An active service alone cannot prove that
+the administrator was created.
+
+## 5. Verify the installation
+
+Use the configured origin with a trusted certificate. Substitute your hostname
+for the example. The systemd commands apply to the installed host only.
 
 ```bash
-curl -k https://<host>/health           # installer does this; expect a 200 body
-mailctl login https://<host>            # then: mailctl user create --email ... --password ...
+sudo setjoinctl status
+systemctl status setjoind.service setjoind.socket
+journalctl -u setjoind.service --since "5 min ago"
+origin=https://mail.example.com
+curl --fail --silent --show-error "$origin/health"
+curl --fail --silent --show-error "$origin/ready"
+curl --fail --silent --show-error "$origin/.well-known/jwks.json"
 ```
 
-Open `https://<host>/` and log in as the admin. Send a test message to confirm
-the delivery path. The installer also confirms `http://127.0.0.1:7880/`
-answers (the SFU signal port — a mis-keyed/dead SFU fails the install here,
-not the first meeting), that Valkey answers `PING` on `127.0.0.1:6390`, that
-the `setjoin-egress` container is running, and greps the gateway's `/health`
-body for `"sfu"` and `"egress"` components, confirming the `LIVEKIT_*` /
-`MEET_EGRESS_ENABLED` config was actually picked up.
+Require healthy replies, a nonempty key set and the expected enabled listeners.
+Confirm the server and Webmail come from the same release. Sign in as the
+administrator and create a test mailbox in a configured domain. Use Webmail
+or the matching CLI with a private mode-0600 initial password file. Replace
+both example values before use.
 
-For browser validation with a self-signed certificate, prefer trusting the
-test CA or mapping the deployment hostname directly. If a temporary local
-TLS/reverse-proxy bridge is unavoidable, it must preserve or rewrite `Host`,
-`Origin`, and `Referer` to the same deployed hostname. Rewriting only `Host`
-correctly produces CSRF 403 on state-changing requests because the browser's
-loopback Origin is cross-site. Never disable or exempt CSRF to make a test
-bridge pass; first prove the deployed-origin request reaches the same handler
-with a non-live/dummy credential.
+```bash
+mailctl login "$origin"
+mailctl user create --email user@example.com --display "Example User" --password-file /path/to/initial-password
+```
 
----
+Verify delivery, attachment retrieval and synchronization. Record version,
+artifact digests, host profile and results. Leave traffic closed on failure.
 
 ## Operations
 
-```bash
-setjoinctl status                       # every installed Setjoin unit
-setjoinctl restart                      # dependency-safe stop/start order
-setjoinctl stop                         # updater first, then public/core services
-setjoinctl start                        # dependencies before auth/gateway/updater
-journalctl -u setjoin-gateway -f        # server/gateway logs
-journalctl -u setjoin-auth -f           # auth server logs (login/MFA/SSO)
-journalctl -u setjoin-sfu -f            # Meet SFU logs (LiveKit)
-journalctl -u setjoin-valkey -f         # Meet bus logs (Valkey — SFU<->Egress)
-journalctl -u setjoin-egress -f         # Meet Egress logs (recording, in-container)
-```
+Use `sudo setjoinctl status` to inspect the installed units. The controller's
+`start`, `stop` and `restart` commands handle dependency order. Use
+[the package procedure](UPGRADE.md) for a version change. Reinstallation
+requires the active release and consistent socket registrations. Avoid
+`--force` for routine maintenance. Changing the encryption key can make
+existing data unreadable.
 
-`setjoinctl` operates a compiled-in service allowlist; it accepts no unit or
-path from the caller. If transactional execution is enabled, `stop`, `restart`,
-and `uninstall` fail until the operator has verified that no upgrade is active
-and supplies `--allow-updater-stop`. A reversible service uninstall is:
+`setjoinctl` operates a compiled-in service allowlist. It accepts no unit or
+path from the caller. Resolve any incomplete package transition before
+changing service registrations. To uninstall while preserving data, run
 
 ```bash
-setjoinctl uninstall --confirm-preserve-data
+sudo setjoinctl uninstall --confirm-preserve-data
 ```
 
 This disables and removes only Setjoin's systemd unit registrations. It
-deliberately preserves `/etc/setjoin`, `/etc/setjoin-updater`,
-`/var/lib/setjoin`, `/var/lib/setjoin-updater`, `/opt/setjoin`, PostgreSQL, and
-object storage. There is no automated purge-data option: export and verify a
+deliberately preserves `/etc/setjoin`, `/var/lib/setjoin`, `/opt/setjoin`, PostgreSQL, and
+object storage. There is no automated purge-data option. Export and verify a
 recovery set before handling customer data as a separate, explicit operation.
 
-This controller and the disposable exact-prefix rehearsal share the same
-operational rule: preserve failed-upgrade evidence and customer data by
-default, and delete only a compiled allowlist. Client-assisted recovery intake
-is a separate OFF-gated workflow; see
-[Client-assisted mail recovery](CLIENT_ASSISTED_MAIL_RECOVERY.md).
+Preserve failed-upgrade evidence and customer data by default.
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported.
+Use [application recovery](UPGRADE_RECOVERY.md), `mailctl backup` and a
+tested restore with coordinated PostgreSQL WAL/PITR.
 
-- **Config + secrets** live in `/etc/setjoin/config.env` (mode `0600`). **Back
-  this up** — it holds `DB_ENCRYPTION_KEY`, the JWT/S3 secrets,
-  `LIVEKIT_API_SECRET` (also mirrored in `/etc/setjoin/livekit.yaml`), and
-  `VALKEY_PASSWORD` (also mirrored in `/etc/setjoin/valkey.conf` and
-  `/etc/setjoin/egress.yaml`). The installer also creates the mode-`0600`
-  `BACKUP_SIGNING_KEY_FILE` (normally `/etc/setjoin/backup-signing-key`). Preserve
-  it with the recovery set: every backup manifest is signed with this key and a
-  backup-enabled service refuses startup when the key is missing, linked, or has
-  unsafe permissions.
-- **User management:** `mailctl` (see `server/AGENTS.md`) — `mailctl user
-  create|list|delete`, `mailctl domain add`, etc.
-- **Re-running the installer** is safe: it preserves config, secrets, TLS, and
-  the database. Use `--force` only to deliberately re-prompt / rotate (it asks
-  before touching a secret).
+Protect `config.env`, the separate database credentials, encryption
+and signing keys and the mode-0600 `BACKUP_SIGNING_KEY_FILE`. The
+installer links `/usr/local/bin/mailctl` to the active CLI if the path is
+unused. Check any operator-managed command on PATH before backup.
 
 ### Database disaster-recovery drill
 
-`mailctl backup-db` must be exercised, not merely scheduled. It writes a
-PostgreSQL custom-format dump to the configured backup bucket as the canonical
-`db-dump.dump` plus a timestamped archival copy. For loopback SeaweedFS, pass
-`--endpoint http://127.0.0.1:9000` explicitly; a bare endpoint may otherwise be
-interpreted as HTTPS. Do not pass `--dsn` in the normal rehearsal: the command
-must prove the installed owner-first resolver selects `DB_DIRECT_OWNER_DSN` or
-`DB_OWNER_DSN` before the Native-RLS `setjoin_app` credentials in
-`DB_DIRECT_DSN`/`DB_DSN`.
+Follow [the isolated restore rehearsal](RESTORE_REHEARSAL.md). A
+`mailctl backup-db` dump alone omits blob and configuration recovery.
+Verify the restored server, permissions, representative data and mail
+delivery before relying on the recovery set.
 
-For each release rehearsal, run `pg_restore --list`, then use the full
-`mailctl restore` path without `--dsn` against a newly created disposable
-setup-mode target. Verify at least `max(schema_migrations.version)`, table
-ownership, a known user count, stable representative IDs/content hashes, and
-critical feature toggles. Drop only that disposable target after verification.
-A full restore first restores blobs through the no-user gateway, then
-atomically locks/re-checks `users=0`, replaces the preloaded `public` schema,
-and replays the complete dump with its specialized ownership and standardized
-runtime ACLs. Provision the standard Setjoin roles on the empty target before
-restore. Do not
-replace this with `pg_restore --clean` directly over the setup schema:
-partition-inherited constraints cannot be dropped from their child tables.
-Before starting the restored gateway/authserver, restore the source
-deployment's offline `DB_ENCRYPTION_KEY` and `JWT_SECRET` from the protected
-`config.env` backup. The database intentionally contains only encrypted
-connector/configuration/signing-key ciphertext; newly generated target secrets
-cannot decrypt it and both services must fail closed. Do not copy source DSNs,
-hostname, TLS private keys, or endpoint-specific settings blindly.
-The signed backup manifest proves internal integrity. If no independently held
-trust pack authenticates the source, the restore still recovers data but applies
-only reducer-classified safe configuration; encrypted, unknown, endpoint and
-credential-bearing values are preserved in the restore quarantine for local-root
-review and rotation. They are never silently activated.
-A catalog-only check is insufficient: V149 exists because a Conditional Access
-CHECK-constraint function previously failed only while data was being restored
-under `pg_restore`'s empty caller search path.
+## Optional workloads
 
-## Recording sizing & concurrency (Meet B2)
+Meet is opt-in. Only when enabled does the installer provision LiveKit
+(`setjoin-sfu`), Valkey (`setjoin-valkey`) and Egress (`setjoin-egress`).
+Captions additionally require FunASR and `setjoin-asr-bot`. Provisioning
+software and admitting users are separate decisions. Check the
+[installer contract](../../deploy/DOX.md#ownership-and-installer-contracts)
+for prerequisites, secret sharing and activation.
 
-Recording composites the room server-side through headless Chromium +
-GStreamer — software encode, no GPU. Budget **2–4 CPU cores and ~1–2 GB RAM
-per hour of recording** for a software VP8/VP9-class 1080p composite. On a
-shared single-node box the practical concurrency cap is **1 simultaneous
-recording**: `egress.yaml`'s `cpu_cost.room_composite_cpu_cost` (default `3`)
-is checked against the `setjoin-egress.service` unit's `CPUQuota` (default
-`400%` = 4 cores) — a second concurrent composite is refused by egress's own
-admission control (surfaced to the user as a distinguishable "recording busy"
-error, not a hang). **Raise both knobs together, and only with dedicated
-cores** — `EGRESS_ROOM_COMPOSITE_CPU_COST` / `EGRESS_CPUQUOTA` at install
-time (or hand-edit `egress.yaml` / the `setjoin-egress.service` unit and
-`systemctl daemon-reload && systemctl restart setjoin-egress`).
-
-**Separate-host recipe:** Egress and Valkey do not have to share the SFU's
-box. Point a second host's `egress.yaml` `redis.address` (and nothing else)
-at the primary host's Valkey over a private network (open `6390/tcp` between
-the two hosts only — never publicly), and move `ws_url` to the SFU host's
-address. The gateway, SFU, and Valkey stay on the primary node; only the
-CPU-hungry Egress container moves.
-
-## Federation (Pillar C1 DM federation, optional)
-
-Answering yes to the installer's `FEDERATION_ENABLED` prompt (default no)
-wires this box to be **able** to federate DMs with another setjoin org over
-a mutually cert-authenticated s2s TLS stream. Unlike Meet's SFU/Valkey/
-Egress trio, federation is not a sidecar — `federation.Service` runs
-**inside** the `setjoin` gateway process itself, so there is no extra
-systemd unit and `journalctl -u setjoin -f` already covers its logs.
-
-What the installer does when enabled:
-
-- Prompts for `FEDERATION_LOCAL_DOMAIN` (this org's s2s identity — defaults
-  to the hostname you entered in step 4) and generates, in one step, an org
-  CA (`/etc/setjoin/federation/ca.crt`/`ca.key`, 3650 days, self-signed) and
-  an s2s leaf cert for that domain (`leaf.crt`/`leaf.key`, 825 days), unless
-  you already supplied your own via the `FEDERATION_CERT`/`FEDERATION_KEY`
-  environment variables — those are used as-is and nothing is generated.
-- Writes `FEDERATION_LOCAL_DOMAIN`/`FEDERATION_LISTEN_ADDR` (default
-  `:7443`)/`FEDERATION_CERT`/`FEDERATION_KEY` into `config.env` — all three
-  of `_LOCAL_DOMAIN`/`_CERT`/`_KEY` being non-empty is `cmd/mailserverd`'s
-  static gate to construct+start `federation.Service` at boot (absent env
-  means no Service at all, never a half-started one).
-
-**Exchanging anchors with a peer org:** hand the peer `ca.crt` (never
-`ca.key` or `leaf.key`) — they paste its contents into their own admin
-Federation console (`federation.manage` permission) as your
-`federation_allowlist.peer_anchor`, and you do the same with theirs. Trust
-is bilateral and default-off: nothing federates until **both** sides have
-allow-listed each other **and** flipped `feature.federation` on (it ships
-seeded OFF).
-
-**Discovery:** peers find you via DNS SRV — publish
-`_setjoin-im._tcp.<FEDERATION_LOCAL_DOMAIN>` pointing at this host on the
-federation listen port (`7443`/tcp by default — `FEDERATION_LISTEN_ADDR`;
-open it on your firewall for inbound s2s only, never expose it the way
-`:443` is). This is the **only**
-discovery mechanism today — there is no per-peer endpoint override for
-air-gapped or no-DNS pairs yet; such a deployment needs a private DNS zone
-(or an equivalent stub resolver) serving that SRV record for each peer
-until one is built.
-
-## When to graduate to HA
-
-Move to the [3-node HA deployment](HA_OVERVIEW.md) when you cross ~100 users, or
-need zero-downtime failover for PostgreSQL / blob storage / the gateway. The
-data model is identical; HA adds streaming replication, Pgpool-II, and a
-3-master SeaweedFS Raft cluster.
+Federation runs inside `setjoind` on a
+[separate socket](../../deploy/DOX.md#native-federation-deployment-347).
+The certificate, allowlist and feature settings must agree at both peers.
+Use `journalctl -u setjoind.service` for its logs.

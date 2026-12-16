@@ -13,8 +13,9 @@
 		version: number;
 		enabled: boolean;
 		body_md: string;
+		lang: string;
+		require_scroll: boolean;
 		created_at: string;
-		updated_at: string;
 	}
 
 	type View = 'loading' | 'error' | 'empty' | 'ready';
@@ -37,7 +38,7 @@
 		{ key: 'name',    label: t('tou_admin.col_name'),    sortable: false },
 		{ key: 'version', label: t('tou_admin.col_version'), sortable: false },
 		{ key: 'enabled', label: t('tou_admin.col_enabled'), sortable: false },
-		{ key: 'updated', label: t('admin.common.updated'),  sortable: false },
+		{ key: 'created', label: t('admin.common.created'),  sortable: false },
 		{ key: 'actions', label: '',                         sortable: false, width: '120px' },
 	];
 
@@ -72,20 +73,17 @@
 		try {
 			const method = editing ? 'PUT' : 'POST';
 			const path = editing ? `/admin/terms-of-use/${editing.id}` : '/admin/terms-of-use';
-			const res = await adminFetch(path, {
+			await adminFetch(path, {
 				method,
-				body: JSON.stringify(form),
+				body: JSON.stringify(editing
+					? { ...form, lang: editing.lang, require_scroll: editing.require_scroll }
+					: form),
 				onError: async (r) => parseError(await r.text()).message,
 			});
-			const doc: TouDoc = await res.json();
-			if (editing) {
-				docs = docs.map((d) => (d.id === doc.id ? doc : d));
-			} else {
-				docs = [...docs, doc];
-				view = 'ready';
-			}
 			showForm = false;
 			showToast(t('tou_admin.saved_toast', { name: form.name }));
+			// Create returns only the id, and update returns no body.
+			await load();
 		} catch (e) {
 			formError = parseError(e).message;
 		} finally {
@@ -149,8 +147,8 @@
 						{d.version}
 					{:else if col.key === 'enabled'}
 						{d.enabled ? t('tou_admin.enabled_yes') : t('tou_admin.enabled_no')}
-					{:else if col.key === 'updated'}
-						<span class="sj-muted"><time datetime={d.updated_at}>{formatDate(d.updated_at)}</time></span>
+					{:else if col.key === 'created'}
+						<span class="sj-muted"><time datetime={d.created_at}>{formatDate(d.created_at)}</time></span>
 					{:else if col.key === 'actions'}
 						<div class="tou-actions">
 							<Button variant="ghost" size="sm" onclick={() => openEdit(d)}>{t('admin.common.edit')}</Button>

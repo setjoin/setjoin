@@ -1,8 +1,8 @@
 //! Admin identity (F01) slice `org-policies`: departments, email-address policies and
 //! the distribution-group picker.
-use super::{deadline, done, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, decode_rows, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
 pub use super::scope_sets::{problem_of, Problem};
 
@@ -16,13 +16,6 @@ pub const MAIL_CONSOLE: [&str; 5] = [
 ];
 /// `requireIdentityWrite`.
 pub const IDENTITY_WRITE: [&str; 1] = ["identity.write"];
-
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Departments
@@ -78,11 +71,7 @@ pub async fn departments(
     let rows = factory
         .run_admin_read_contract(admin, &sql::DEPARTMENTS_LIST, &[])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(department)
-        .map(|d| d.json(None))
-        .collect();
+    let out: Vec<String> = decode_rows(&rows, |row| department(row).map(|d| d.json(None)))?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -133,7 +122,7 @@ pub async fn department_tree(
     let rows = factory
         .run_admin_read_contract(admin, &sql::DEPARTMENTS_TREE, &[])
         .await?;
-    let all: Vec<Department> = rows.iter().filter_map(department).collect();
+    let all: Vec<Department> = decode_rows(&rows, department)?;
     Ok(render_department_tree(&all))
 }
 
@@ -188,9 +177,6 @@ pub fn parse_department_mut(rows: &[Row]) -> Result<(), StatementFailure> {
 /// Owner-approved security fix 2026-11-05 (#510, #402 review): email-address policies are
 /// organization-wide, so their writes need a live organization-wide `identity.write` grant.
 pub async fn org_wide(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    if setjoin_contracts::mutants::on("eap-foreign") {
-        return true;
-    }
     let user = admin.actor().get();
     factory
         .run_admin_read_contract(admin, &sql::ORG_WIDE_IDENTITY_WRITE, &[&user])
@@ -246,7 +232,7 @@ fn policy_json(row: &Row) -> Result<String, StatementFailure> {
     ))
 }
 
-/// `GET /admin/email-address-policies-list`: a row that fails to scan is skipped.
+/// `GET /admin/email-address-policies-list`.
 pub async fn policies(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -254,7 +240,7 @@ pub async fn policies(
     let rows = factory
         .run_admin_read_contract(admin, &sql::EAP_LIST, &[])
         .await?;
-    let out: Vec<String> = rows.iter().filter_map(|r| policy_json(r).ok()).collect();
+    let out: Vec<String> = rows.iter().map(policy_json).collect::<Result<_, _>>()?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -298,7 +284,7 @@ pub fn template_problem(template: &str) -> Option<String> {
     None
 }
 
-/// The request fields of create and update (`None`/empty arrays mean absent).
+/// On update, `None` preserves a list and `Some(vec![])` clears it to SQL NULL.
 pub struct PolicyInput<'a> {
     pub priority: Option<i64>,
     pub name: Option<&'a str>,
@@ -364,7 +350,6 @@ pub async fn policy_create(
                 &input.additional,
                 &duplicate,
             ],
-            Some(command("eap_create")),
             |rows| match rows.as_slice() {
                 [row] => policy_json(row).map(done),
                 _ => Err(invalid()),
@@ -408,7 +393,6 @@ pub async fn policy_update(
                 &input.additional,
                 &input.duplicate,
             ],
-            Some(command("eap_update")),
             |rows| match rows.as_slice() {
                 [] => Ok(None),
                 [row] => policy_json(row).map(done).map(Some),
@@ -434,7 +418,6 @@ pub async fn policy_delete(
             deadline(),
             &sql::EAP_DELETE,
             &[&id],
-            Some(command("eap_delete")),
             |rows| super::count(&rows).map(|n| n > 0),
         )
         .await
@@ -462,7 +445,6 @@ pub async fn policy_reorder(
             deadline(),
             &sql::EAP_REORDER,
             &[&order],
-            Some(command("eap_reorder")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -495,7 +477,6 @@ pub async fn policy_apply(
             deadline(),
             &sql::EAP_APPLY,
             &[&policy],
-            Some(command("eap_apply")),
             |rows| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),

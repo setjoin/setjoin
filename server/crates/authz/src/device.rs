@@ -105,11 +105,11 @@ impl DeviceResolver {
             )
             .await
             .ok()?;
-        let restored = setjoin_contracts::mutants::on("device-nonce-before-ownership");
-        if !restored {
+
+        {
             rows.first()?;
         }
-        let scope = (!restored).then_some(actor);
+        let scope = Some(actor);
         self.verify_request_inner(id, scope, r).await?;
         let row = rows.first()?;
         Some(Binding {
@@ -243,7 +243,6 @@ impl DeviceResolver {
                         Instant::now() + Duration::from_secs(10),
                         "SELECT device_nonce_claim($1,$2,660)",
                         &[(&id, Type::INT8), (&nonce, Type::TEXT)],
-                        None,
                         |_| Ok(()),
                     )
                     .await

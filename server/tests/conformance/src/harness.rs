@@ -412,8 +412,14 @@ impl Db {
         open(self.app.as_deref().unwrap_or(&self.dsn)).await
     }
 
-    /// LISTEN on `channel` over the direct connection.
+    /// Subscribe on the direct connection and checkpoint committed fixture work.
     pub async fn listen(&self, channel: &str) -> Result<Listener, BoxError> {
+        tokio::time::timeout(Duration::from_secs(10), self.subscribe(channel))
+            .await
+            .map_err(|_| "timed out setting up the notification listener")?
+    }
+
+    async fn subscribe(&self, channel: &str) -> Result<Listener, BoxError> {
         let (client, mut conn) = tokio_postgres::connect(&self.direct, NoTls).await?;
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -432,16 +438,7 @@ impl Db {
         client
             .batch_execute(&format!("LISTEN {}", quote_ident(channel)))
             .await?;
-        let since_id: i64 = client
-            .query_opt(
-                "SELECT COALESCE(MAX(id), 0)::bigint FROM public.notify_intents WHERE channel = $1",
-                &[&channel],
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.get(0))
-            .unwrap_or(0);
+        let since_id = notification_checkpoint(self.worker_dsn(), channel).await?;
         Ok(Listener {
             _client: client,
             channel: channel.to_string(),
@@ -473,7 +470,7 @@ impl Listener {
     /// spawning a background drainer or adding any production test GUC.
     ///
     /// Wait on `FOR UPDATE` (without `SKIP LOCKED`) when a live background
-    /// `NotifyIntentDrain` (e.g. inside spawned `setjoin-gateway` executables)
+    /// `NotifyIntentDrain` (e.g. inside spawned `setjoind` executables)
     /// already holds row locks on `notify_intents`, so `SENTINEL` cannot overtake
     /// an uncommitted drain batch and miss notifications (the worker skips intent rows locked by
     /// this listener, so no deadlock cycle can form).
@@ -546,6 +543,31 @@ impl Listener {
     }
 }
 
+// The LISTEN role cannot read the queue. Drive the observer here so cancellation
+// drops its socket and both success and error wait for connection shutdown.
+async fn notification_checkpoint(dsn: &str, channel: &str) -> Result<i64, BoxError> {
+    let (observer, connection) = tokio_postgres::connect(dsn, NoTls).await?;
+    let read = async move {
+        let result = observer
+            .query_typed_one(
+                "SELECT pg_catalog.row_security_active('public.notify_intents'::regclass), \
+                        COALESCE(MAX(id), 0)::bigint \
+                   FROM public.notify_intents WHERE channel = $1",
+                &[(&channel, tokio_postgres::types::Type::TEXT)],
+            )
+            .await;
+        drop(observer);
+        result
+    };
+    let (result, closed) = tokio::join!(read, connection);
+    let row = result?;
+    closed?;
+    if row.try_get::<_, bool>(0)? {
+        return Err("notification checkpoint requires an unfiltered queue read".into());
+    }
+    Ok(row.try_get(1)?)
+}
+
 async fn open(dsn: &str) -> Result<Client, BoxError> {
     let (client, conn) = tokio_postgres::connect(dsn, NoTls).await?;
     tokio::spawn(async move {
@@ -558,9 +580,166 @@ fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+/// Fixture-only request transactions for domain tests. Keep credential
+/// construction here so domain tests exercise the same capability interface.
+pub fn request_tx(dsn: &str, size: usize) -> Result<setjoin_authz::principals::TxFactory, String> {
+    let request = setjoin_pg::AppPool::from_dsn(dsn, size).map_err(|e| e.0)?;
+    Ok(setjoin_authz::principals::TxFactory::new(request))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_postgres::types::{ToSql, Type};
+
+    fn tagged_observer(dsn: &str, name: &str) -> String {
+        let separator = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+            if dsn.contains('?') {
+                '&'
+            } else {
+                '?'
+            }
+        } else {
+            ' '
+        };
+        format!("{dsn}{separator}application_name={name}")
+    }
+
+    async fn observer_closed(writer: &Client, name: &str) -> Result<(), BoxError> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let active = writer
+                    .query_typed_one(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                      WHERE datname=current_database() AND application_name=$1)",
+                        &[(&name, Type::TEXT)],
+                    )
+                    .await?
+                    .try_get::<_, bool>(0)?;
+                if !active {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| "notification observer session did not close")?
+    }
+
+    async fn enqueue(writer: &Client, channel: &str, payload: &str) -> Result<(), BoxError> {
+        writer
+            .query_typed(
+                "SELECT public.app_notify($1, $2)",
+                &[(&channel, Type::TEXT), (&payload, Type::TEXT)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notify_listener_observes_only_new_commits() -> Result<(), BoxError> {
+        let Some(mut db) = Db::for_case("notify-listener-commits") else {
+            return Ok(());
+        };
+        let mut writer = db.connect().await?;
+        let id: i64 = writer
+            .query_typed_one("SELECT txid_current()", &[])
+            .await?
+            .try_get(0)?;
+        let channel = format!("notify_commits_{id}");
+        let other = format!("notify_other_{id}");
+        db.direct = db.app_dsn().to_owned();
+        db.worker = Some(tagged_observer(db.worker_dsn(), &channel));
+        let channels: &[(&(dyn ToSql + Sync), Type)] =
+            &[(&channel, Type::TEXT), (&other, Type::TEXT)];
+        let observed = async {
+            enqueue(&writer, &channel, "prior").await?;
+            let mut listener = db.listen(&channel).await?;
+            observer_closed(&writer, &channel).await?;
+            let tx = writer.transaction().await?;
+            enqueue(tx.client(), &channel, "rolled back").await?;
+            tx.rollback().await?;
+            enqueue(&writer, &other, "unrelated").await?;
+            let rolled_back = listener.drain(&writer).await?;
+            for payload in ["repeat", "repeat", "last"] {
+                enqueue(&writer, &channel, payload).await?;
+            }
+            let committed = listener.drain(&writer).await?;
+            let extra = listener.drain(&writer).await?;
+            let remaining: Vec<String> = writer
+                .query_typed_one(
+                    "SELECT array_agg(payload ORDER BY id) FROM public.notify_intents \
+                 WHERE channel IN ($1,$2)",
+                    channels,
+                )
+                .await?
+                .try_get(0)?;
+            Ok::<_, BoxError>((rolled_back, committed, extra, remaining))
+        }
+        .await;
+        writer
+            .query_typed(
+                "DELETE FROM public.notify_intents WHERE channel IN ($1,$2)",
+                channels,
+            )
+            .await?;
+        let (rolled_back, committed, extra, remaining) = observed?;
+        assert!(
+            rolled_back.is_empty(),
+            "prior or rolled-back event replayed"
+        );
+        assert_eq!(committed, ["repeat", "repeat", "last"]);
+        assert!(extra.is_empty());
+        assert_eq!(remaining, ["prior", "unrelated"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notify_listener_rejects_denied_observer() -> Result<(), BoxError> {
+        let Some(mut db) = Db::for_case("notify-listener-denied") else {
+            return Ok(());
+        };
+        let writer = db.connect().await?;
+        let id: i64 = writer
+            .query_typed_one("SELECT txid_current()", &[])
+            .await?
+            .try_get(0)?;
+        let channel = format!("notify_denied_{id}");
+        db.worker = Some(tagged_observer(db.app_dsn(), &channel));
+        let result = db.listen(&channel).await;
+        observer_closed(&writer, &channel).await?;
+        let Err(error) = result else {
+            return Err("unexpected observer success with denied SELECT".into());
+        };
+        let sql = error
+            .downcast_ref::<tokio_postgres::Error>()
+            .ok_or("expected a database error")?;
+        assert_eq!(
+            sql.code(),
+            Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notify_listener_accepts_unfiltered_fixture_when_worker_absent() -> Result<(), BoxError>
+    {
+        let Some(mut db) = Db::for_case("notify-listener-owner") else {
+            return Ok(());
+        };
+        let writer = db.connect().await?;
+        let id: i64 = writer
+            .query_typed_one("SELECT txid_current()", &[])
+            .await?
+            .try_get(0)?;
+        let channel = format!("notify_empty_{id}");
+        db.worker = None;
+        db.dsn = tagged_observer(&db.dsn, &channel);
+        let mut listener = db.listen(&channel).await?;
+        observer_closed(&writer, &channel).await?;
+        assert!(listener.drain(&writer).await?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn exclusive_lock_key_is_deterministic_ascii_setjoint() {

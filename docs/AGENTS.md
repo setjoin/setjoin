@@ -2,16 +2,15 @@
 
 ## Purpose
 
-`docs/` is Setjoin’s authoritative knowledge base for standards, ADRs, specs, plans,
-protocols, guides, compliance, audits and archives. It owns docs, not code.
+`docs/` owns Setjoin’s standards, ADRs, protocol references, guides, compliance
+records, audits and archives.
 
 Use targeted search for old material rather than keeping a catalog of every historical document in hot context.
 
 ## Local contracts
 
-- Specs define what/why; plans define executable engineering steps.
-- Specs and plans are not kept in this repository. `retired-docs:<path>` citations name
-  removed internal documents and do not resolve.
+- GitHub issues hold current specs and acceptance criteria. Plans describe engineering steps.
+- `retired-docs:<path>` citations name removed internal records and do not resolve.
 - Durable architecture decisions live in `adr/` as `ARCH-NNN-*` or `DES-NNN-*`.
 - Enforced rules live in `standards/` and are mandatory.
 - Raw RFC text under `ref/rfcs/` or `ref/rfc/` is normative when protocol behavior is disputed.
@@ -23,9 +22,12 @@ Follow the known source path and relevant owner sections; search for unknown ent
 
 - System architecture: `architecture.md`
 - Post-Go canonical architecture ADR: [ARCH-031](adr/ARCH-031-go-is-deleted.md) (closes [ARCH-028](adr/ARCH-028-rust-replaces-go-reducers-stay.md) migration phase; Go deleted in `#142`)
-- Work-order/phases: `phases.md`
+- The [Mailserver phase checklist](phases.md) records earlier work from May 2026 onward.
 - Feature matrix: `features.md`
 - Product positioning and claim gates: `product-positioning.md`
+- [Package operations](DOX.md#package-operations) and [upgrade procedures](guides/UPGRADE.md)
+- [Package recovery, shutdown evidence and approval retention](guides/UPGRADE_RECOVERY.md) and [restore proof](guides/RESTORE_REHEARSAL.md). Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use `mailctl backup`, verified restore and coordinated PostgreSQL WAL/PITR.
+- [Mail rules and preview limits](ref/RULES.md#preview-a-personal-rule)
 - Reducer errors: `reducer-error-codes.md`
 - Database security: `standards/DATABASE_SECURITY.md`
 - Input validation: `standards/INPUT_VALIDATION.md`
@@ -38,7 +40,7 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - Push ECIES wire contract: `standards/PUSH_ECIES_CONTRACT.md`
 - Agent skills (GitHub issue tracker, triage labels, domain docs): `agents/skills.md`
 - Agent governance, harness context/feedback, planning pipeline, skill maintenance, and subagent workflow: `agents/subagent-workflow.md` (cold prompt-heuristic ledger: `agents/harness-ledger.md`)
-- Program status directory: `agents/PROGRAM_STATUS.md`
+- [First Core GA wave owners](agents/PROGRAM_STATUS.md#first-core-ga) and [decisions](README.md#decisions), including both ARCH-012 records and migrated issue numbers
 - Verification command catalog: `guides/VERIFICATION_COMMANDS.md`
 - Execution/cleanup: `guides/TASK_EXECUTION_AND_CLEANUP.md`
 
@@ -55,17 +57,19 @@ Protocol work must read the matching `ref/protocols/*.md` and raw RFC before cod
 
 ## Programs and history
 
-Status: `agents/PROGRAM_STATUS.md`; queue: GitHub issues. `verification/` keeps only the
-machine-read inputs that guards and tests consume.
-Implementation completion does not enable production: each feature keeps its default-OFF
-flags until a separate rollout decision.
+Use the [program directory](agents/PROGRAM_STATUS.md) to find owners and
+[GitHub issues](https://github.com/setjoin/setjoin/issues) for acceptance and blockers. `verification/` retains
+inputs for guards and tests alongside dated qualification records.
+Keep rollout-gated features off until a separate rollout decision. For admin switch
+defaults, follow [ARCH-041](adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md)
+and the registry on the selected revision.
 
 ## Verification
 
 - Confirm every newly referenced path exists.
 - Run `git diff --check`.
 - Run `bash scripts/guards/check-agent-docs.sh` when changing hot agent/DOX context or moving/renaming docs (see [Agent and DOX link verification](guides/VERIFICATION_COMMANDS.md#agent-and-dox-link-verification)).
-- When changing reducer-error documentation, cross-check codes against `sql/` and the Rust reducer-error mapper (`server/bins/gateway/src/jmap/family/reducer_error.rs`).
+- When changing reducer-error documentation, cross-check codes against `sql/` and the Rust reducer-error mapper (`server/crates/domains/jmap/src/http/family/reducer_error.rs`).
 
 ## Child DOX Index
 

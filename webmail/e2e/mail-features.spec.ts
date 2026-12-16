@@ -110,7 +110,11 @@ test.describe('Mail features smoke @user', () => {
     await expect(saveAll).toHaveAttribute('href', /\/attachments\.zip$/);
   });
 
-  test('summarize: the Assist menu opens the summary panel', async ({ page }) => {
+  test('summarize: the Assist menu opens the summary panel', async ({ page, allowExpectedErrors }) => {
+    allowExpectedErrors({
+      reason: 'The default stack deliberately has no external AI provider',
+      http: { method: 'POST', status: 503, url: /\/api\/assist\/complete$/ },
+    });
     const subject = `E2E summarize probe ${ts}`;
     seedMessage(`e2e-summarize-${ts}`, subject, 'Body long enough to summarize.');
 
@@ -120,8 +124,19 @@ test.describe('Mail features smoke @user', () => {
     await expect(page.getByRole('heading', { name: subject })).toBeVisible({ timeout: 10000 });
 
     await page.getByRole('button', { name: 'Assist' }).click();
+    const completion = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/api/assist/complete' && response.request().method() === 'POST'
+    );
     await page.getByRole('menuitem', { name: 'Summarize' }).click();
-    await expect(page.getByRole('region', { name: 'Summary' })).toBeVisible({ timeout: 10000 });
+    const response = await completion;
+    expect(response.status()).toBe(503);
+    expect(await response.json()).toMatchObject({
+      status: 503,
+      detail: 'AI assist is not configured. An administrator must set assist.provider_url and assist.model.',
+    });
+    const summary = page.getByRole('region', { name: 'Summary' });
+    await expect(summary).toBeVisible({ timeout: 10000 });
+    await expect(summary).toContainText('Could not summarize this email. Try again.');
   });
 
   test('sort: changing the sort property and direction re-queries the list', async ({ page }) => {

@@ -45,26 +45,18 @@ struct Live {
 /// unrevoked and unexpired, whatever the token's own claims say.
 async fn live(exec: &AuthDb, access: &Access) -> Option<Live> {
     // #525: the owner comes from the worker-owned credential reducer (RLS).
-    let owner_sql = if crate::mutants::on("oidc-direct-token-owner") {
-        &crate::sql::OIDC_CONSUMERS_L49
-    } else {
-        &crate::sql::OIDC_CONSUMERS_L51
-    };
+    let owner_sql = &crate::sql::OIDC_CONSUMERS_L51;
     let found = exec
         .read_contract(owner_sql, &[(&access.id, Type::TEXT)])
         .await
         .ok()?;
     let user = found.first()?.try_get::<_, i64>(0).ok()?;
-    let bound = !crate::mutants::on("oidc-token-unbound");
-    if bound && access.subject != user.to_string() {
+
+    if access.subject != user.to_string() {
         return None;
     }
     let actor = ActorId::new(user).ok()?;
-    let sql = if bound {
-        &crate::sql::OIDC_CONSUMERS_L64
-    } else {
-        &crate::sql::OIDC_CONSUMERS_L66
-    };
+    let sql = &crate::sql::OIDC_CONSUMERS_L64;
     let rows = exec
         .read_user_scoped_contract(actor, sql, &[(&access.id, Type::TEXT), (&user, Type::INT8)])
         .await
@@ -114,17 +106,13 @@ pub async fn introspect(exec: &AuthDb, access: Option<&Access>, caller: &str) ->
     };
     // RFC 7662 §2.2: only the client the token was issued to may learn about it
     // (owner-approved security fix 2026-11-05, #523); report the token's own client.
-    let any = crate::mutants::on("oidc-introspect-any-client");
-    if live.client != caller && !any {
+    if live.client != caller {
         return "{\"active\":false}\n".into();
     }
     crate::issuance::object(&[
         ("active", json!(true)),
         ("scope", json!(live.scopes.join(" "))),
-        (
-            "client_id",
-            json!(if any { caller } else { live.client.as_str() }),
-        ),
+        ("client_id", json!(live.client.as_str())),
         ("sub", json!(a.subject)),
     ]) + "\n"
 }
@@ -172,11 +160,7 @@ pub async fn revoke(
         .map(|a| a.id)
         .unwrap_or_else(|| token.to_owned());
     let hash = format!("{:x}", Sha256::digest(token_id.as_bytes()));
-    let target_sql = if crate::mutants::on("oidc-direct-revoke-target") {
-        &crate::sql::OIDC_CONSUMERS_L177
-    } else {
-        &crate::sql::OIDC_CONSUMERS_L179
-    };
+    let target_sql = &crate::sql::OIDC_CONSUMERS_L179;
     let rows = exec
         .read_contract(
             target_sql,
@@ -195,7 +179,6 @@ pub async fn revoke(
         write(
             exec,
             user,
-            "oidc-revoke",
             &crate::sql::OIDC_CONSUMERS_L186,
             &[
                 (&hash, Type::TEXT),
@@ -213,10 +196,6 @@ pub async fn revoke(
             .run_protocol_command_contract(
                 &format!("oidc-client:{id}"),
                 operation,
-                setjoin_pg::ReceiptCommand {
-                    family: "F21",
-                    command: "oidc-revoke-empty",
-                },
                 &crate::sql::OIDC_CONSUMERS_L197,
                 &[],
                 |_| Ok(()),
@@ -281,7 +260,6 @@ pub async fn end_session(
     write(
         exec,
         user,
-        "oidc-end-session",
         &crate::sql::OIDC_CONSUMERS_L258,
         &[(&user, Type::INT8), (&id, Type::TEXT)],
         |_| Ok(()),

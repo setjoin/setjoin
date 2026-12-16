@@ -1,25 +1,7 @@
-#![allow(dead_code)]
-//! Owner-approved OIDC relying-party follow-ups (#547, decision 2026-11-05). Each test states
-//! the secure behaviour at the real front door; `scripts/dev/test-secfix13-mutants.py` restores the
-//! defect (feature `oracle-mutants`, `SETJOIN_SECFIX13_MUTANT`, or a bug-restored reducer) and
-//! requires the matching test to fail.
-use crate::common;
-include!("rp_oracle/harness.rs");
-#[path = "rp_oracle/flows.rs"]
-mod flows;
-#[path = "rp_oracle/idp.rs"]
-mod idp;
-#[path = "rp_oracle/link.rs"]
-mod link;
-#[path = "rp_oracle/observation.rs"]
-mod observation;
-#[path = "rp_oracle/settlement.rs"]
-mod settlement;
+//! Local identity ownership, first-party sign-in and linking (#547).
+use crate::rp::*;
 use setjoin_conformance::fixture as fx;
 
-fn fixture() -> Value {
-    serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json")).unwrap()
-}
 
 /// How the OIDC source is configured for a case.
 #[derive(Clone, Copy, PartialEq)]
@@ -32,8 +14,8 @@ enum Mode {
     Shadow,
 }
 
-/// What an earlier run left behind (a failed assertion, for example under a restored-bug
-/// mutant, skips `finish`): the users a JIT login created, the review candidates a blocked
+/// What an earlier run left behind after an interrupted test:
+/// the users a JIT login created, the review candidates a blocked
 /// attempt records against the fixture users, then the shared fixture leftovers.
 async fn purge(c: &tokio_postgres::Client) {
     for row in c
@@ -89,7 +71,7 @@ impl World {
     }
     async fn callback(&self, extra: Value) -> (u16, Value, String) {
         let response = request(self.env.gw.addr, "GET", "/auth/oidc/login?provider=idfed2", String::new(), &[]).await.unwrap();
-        let (_, flow) = flows::normalize_flow(response).unwrap();
+        let flow=flows::flow(response,"GET",None).unwrap();
         let cookie = flow.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let mut claims = json!({"email": self.email, "email_verified": true});
         for (k, v) in extra.as_object().unwrap() {
@@ -125,7 +107,7 @@ impl World {
                 c.execute("UPDATE identity_sources SET read_mode=$1 WHERE provider_key='oidc:idfed2'", &[mode]).await.unwrap();
             }
         }
-        common::restore_receipts(c, &self.receipts).await;
+        common::assert_receipts_unchanged(c, &self.receipts).await;
         c.execute("DELETE FROM identity_match_candidates WHERE candidate_user_id=ANY($1)", &[&vec![self.a.user, self.b.user]]).await.unwrap();
         settlement::cleanup_identity(c, self.a.user).await.unwrap();
         fx::remove(c, &self.a).await.unwrap();
@@ -210,7 +192,7 @@ async fn an_oidc_link_completes_same_site_after_the_cross_site_callback() {
             assert!(cookie.contains("SameSite=Lax"), "link flow cookie must be SameSite=Lax: {cookie}");
             assert!(!cookie.contains("SameSite=Strict"), "{cookie}");
         }
-        let (_, flow) = flows::normalize_flow(response)?;
+        let flow=flows::linked_flow(response)?;
         assert!(flow.contains_key("identity_link_flow"));
         let cookie = flow.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let code = env.base.idp.state.code(&flow["oidc_verifier"], &flow["oidc_nonce"], json!({"sub": "linked-subject-13", "email_verified": true}));

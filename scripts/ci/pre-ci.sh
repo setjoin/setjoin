@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # pre-ci.sh — run before any push that triggers the server-rust full lane (~2 min, no DB).
-# Catches what has cost whole lane runs: stale adequacy manifest, cargo-deny policy, workflow
+# Catches what has cost whole lane runs: missing native test evidence, cargo-deny policy, workflow
 # shell syntax, bind-:0-then-drop port handoffs, tracked bytecode, context budgets, hosted-lane
 # shard merge.
 #
@@ -79,9 +79,8 @@ tracked_bytecode() {
   [[ -z "$hits" ]] || { echo "tracked bytecode:"; echo "$hits"; return 1; }
 }
 
-check "adequacy preflight" python3 scripts/guards/check-gofree-oracle-adequacy.py --preflight-only
-check "adequacy_guard_test" python3 server/tests/conformance/tests/adequacy_guard_test.py
-check "coverage_report_test" python3 server/tests/conformance/tests/coverage_report_test.py
+check "native shard plan" python3 scripts/ci/test-lane-shard-plan.py
+check "native Rust coverage" python3 scripts/ci/test-lane-coverage.py
 check "merge-lane-shards test" python3 scripts/ci/test-merge-lane-shards.py
 check "lane-job-gate test" python3 scripts/ci/test-lane-job-gate.py
 # cargo-deny: the pinned binary the lane uses (scripts/server-rust-lane-tools.sh puts it in

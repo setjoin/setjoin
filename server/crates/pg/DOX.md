@@ -11,21 +11,44 @@ driver also evicts trust, independently of queued notifications.
 `BEGIN READ ONLY`, transaction-local `app.current_user_id` from a verified
 `ActorId`, one admitted SELECT, COMMIT. It never invents a mailbox, sets a role
 or pools a failed transaction. Family SQL retains its authenticated user WHERE.
-`audit_app_blocked` mirrors Go's independent best-effort app-denial audit through
+`audit_app_blocked` writes an independent best-effort app-denial audit through
 one `audit_write` statement; the actor comes only from verified authentication.
 
 The request executor's contract remains in `src/lib.rs`. `operator` (#354)
 provides standalone local CLI connections whose authority is the configured
 operator credential. It never impersonates an HTTP user or changes role.
 Statements bind parameters over the unnamed protocol, including on DB_DSN.
-Schema/bootstrap choose direct-owner → owner → legacy direct → pooled DSN;
-SCIM/S/MIME/push/sources use only DB_DSN, following frozen Go.
+Schema changes require a direct `DB_OWNER_DSN`. The authenticated session
+and current user must both be `setjoin_owner` on the expected database.
+`OperatorConnection::lock_schema` takes advisory lock `(21322, 21840)` once,
+before ledger selection. `LockedSchema` checks the PID, login, database and
+lock through inspection, migration, provisioning and verification. Dropping
+the handle aborts the connection driver. After a connection loss or unknown
+commit, acquire a new lock and reconcile the complete ledger and evidence.
+
+`apply_batch` admits only a pending prefix. It checks expiry before each step
+and writes the canonical filename and raw SQL digest in the DDL transaction.
+V178 through V335 use the legacy evidence table. V336 and later use
+`schema_migration_evidence`. Even a current target requires grant repair and
+verification. Provisioning checks exactly the owner, app and worker roles.
+Run `cargo test --locked -p setjoin-pg --features operator --test suite_misc rls_preflight`
+with a disposable `TEST_DB_DSN` and a matching direct `TEST_OWNER_DSN`.
+Without the latter the test serializes temporary access to a dormant,
+passwordless owner and restores it on exit.
+
+`LockedSchema::backup_upgrade_input` returns JSON text from the owner-only
+invoker at V336 or later. The flat object has the live installation, timeline
+and schema, and the newest matching registration fields. A null `recoverySetId`
+means no registration. Verify the source release, status, lifetime and signed
+bytes independently. Never fall back to older evidence on refusal.
+
+SCIM/S/MIME/push/sources use only `DB_DSN`.
 
 This operator adapter is for trusted local operators only; request handlers use
 authenticated scoped executors. The explicitly authorized compliance snapshot
 below uses the separate worker adapter. Push device resolution sets its encryption key transaction-locally, filters the
 selected user and revoked rows in the SELECT, and commits before outbound I/O.
-SCIM/bootstrap invoke existing reducers; S/MIME retains Go's separate one-statement
+SCIM/bootstrap invoke existing reducers; S/MIME uses separate one-statement
 autocommit writes (a later default failure does not roll back the upsert).
 No session GUC persists beyond
 an operator command. Driver tasks are aborted when a connection is dropped.
@@ -35,7 +58,7 @@ an operator command. Driver tasks are aborted when a connection is dropped.
   - `crates/pg` (`setjoin-pg`, #213, updated `#758`) — scoped PostgreSQL executor
     (`tokio-postgres` 0.7.18 + `SetjoinPool`/`deadpool`; `deadpool-postgres` retired in `#758`): one transaction
     per command; `set_config('app.current_mailbox_id', $1, true)` from
-    `MailboxAuthContext` only (mirrors Go `dbscope.RunScoped`); unnamed
+    `MailboxAuthContext` only; unnamed
     statements (`query_typed_raw`) and simple-protocol BEGIN/COMMIT/ROLLBACK;
     refuses `SET`/`set_config`/transaction control; outcome is the
     `setjoin-db` lifecycle observation, `Unknown` never success and its
@@ -44,14 +67,10 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     create, statement; `SET LOCAL statement_timeout` sent by the executor)
     bound every wait on a stalled database (`from_dsn`/`new` use
     `Timeouts::resolved()`: the defaults, widened only when
-    `SETJOIN_PG_DEADLINE_MS` 1..=120000 is set, as the DB-backed conformance
-    harness does with 30 s so a starved host cannot forward an oracle request
-    to Go, #421); a read dropped mid-flight is
-    discarded, never pooled. Crate docs (`src/lib.rs`) are the contract. The
-    runtime database driver boundary. A capability-backed write commits its
-    audit, notification and receipt together. Scoped receipt lookup waits
-    for the operation lock, then reads at READ COMMITTED; timeout is an error.
-    Operation IDs must be unique per command attempt.
+    `SETJOIN_PG_DEADLINE_MS` 1..=120000 is set). A read dropped mid-flight is
+    discarded, never pooled. Crate docs (`src/lib.rs`) are the contract.
+    Capability-backed writes commit business rows, audit and notification
+    together. Use a unique operation ID for each command attempt.
     Large storage inventories and chat exports stream SELECT results through
     `WorkerTx::query_stream`. The stream borrows the transaction through the last row
     and reports database errors after previously delivered rows.
@@ -65,7 +84,7 @@ an operator command. Driver tasks are aborted when a connection is dropped.
 
 The operator restore connection accepts the already separated password in driver
 configuration. Its schema reset holds an ACCESS EXCLUSIVE lock on users, rechecks
-zero users and replaces public in one transaction, as frozen Go does. This DDL
+zero users and replaces public in one transaction. This DDL
 surface is local-owner-only; HTTP callers cannot invoke it. No user authority is
 inferred from a request or from the archive. Archive ownership/grants are retained
 by external pg_restore against the provisioned standard roles.
@@ -73,7 +92,7 @@ by external pg_restore against the provisioned standard roles.
 Backup uses `WorkerPool` for global live-blob and configuration inventories
 and run bookkeeping.
 
-Operator recovery snapshots use a dedicated owner connection and a read-only
+Operator recovery snapshots use a dedicated direct backup worker connection and a read-only
 repeatable-read transaction. The exported snapshot remains alive until external
 pg_dump completes and its restore list is durable. This global inventory is an
 explicit local operator operation; it never uses a request/authenticated pool.
@@ -86,66 +105,76 @@ from_config and do not inherit unrelated operator credential defaults. The CLI's
 `pgpass-auth` process oracle verifies the PostgreSQL authentication exchange
 against an owned loopback peer that denies the connection before any SQL.
 
-## Rust operation receipts (#257/#265)
+## Mail effect receipts (#257/#265/#779)
 
-Capability-backed writes accept a static `ReceiptCommand { family, command }` and
-use the authenticated principal and operation envelope. The reducer and receipt
-commit in one transaction. Receipt insertion failure rolls back all effects.
-Operation IDs must be unique for each attempt. After an unknown commit outcome,
-`AppPool::lookup_mailbox_command` or `AppPool::lookup_user_command` takes the
-same operation lock under the authenticated scope and reads the receipt at READ
-COMMITTED. Lookup returns committed or absent and propagates a timeout as an error.
+Ordinary writes carry the authenticated principal and operation envelope.
+The operation ID correlates the database work and preserves the transaction
+lock. It does not promise a durable lookup. A lost COMMIT acknowledgement
+withholds the result. Never replay solely because an outcome is unknown.
+
+A worker uses `WorkerTx::record_effect` with a closed `MailEffect` variant
+for SMTP submission, inbound delivery or an applied external send or group
+moderation release. JMAP uses `WorkerTx::lock_submission` before touching
+the parent rows and `record_submission` only after a successful creation.
+The marker commits in the effect transaction. A refused marker must abort
+that transaction. No marker is due for an all-rejected batch or a cancellation.
+
+`AppPool::lookup_submission` takes a freshly verified mailbox and operation ID.
+It waits for the writer's advisory lock and reads the JMAP submission marker
+in a separate READ COMMITTED statement. The key stored in the UUID column
+is derived from the operation, mailbox and actor with a submission-specific
+prefix. A timeout is an error. Neither an absent marker nor a committed one
+reconstructs a response or authorizes replay.
 
 V276 creates the receipt through the canonical forward schema path; V284 (#473)
 indexes `committed_at`, restricts `setjoin_app` to SELECT/INSERT and grants
 `setjoin_worker` SELECT/INSERT/DELETE (both restated by `scripts/provision-roles.sql`),
 and installs the worker-only retention reducer `prune_rust_operation_receipts`
 (default 30 days via `rust_operation_receipts_retain_days`). It is RLS-exempt
-system metadata: opaque UUID, static family and command names, commit timestamp;
-no actor, mailbox, payload or resource data.
-Golden row-effect normalization rule: exclude `public.rust_operation_receipts`
-from Go/Rust business-effect comparisons. It is Rust-only recovery bookkeeping;
-all business rows, audits, state and notifications still compare unchanged.
+system metadata consisting of an opaque UUID, static family and command names,
+commit timestamp and optional V335 digest UUID. Never add actor, mailbox,
+payload or resource data. A successful webhook settlement writes one
+`webhook/dispatch` receipt for the subscription and event key. Its
+`payload_digest` binds that key to the event type and normalized body with a
+domain-separated SHA-256 digest truncated to 128 bits.
 
-DB proofs: `foundation_receipt_*` in `tests/db_scope.rs` cover commit/decoder
-rollback, owner/ACL posture, in-flight lookup and actual PostgreSQL wire loss
-before COMMIT and after its acknowledgement. The latter resolves to absent /
-committed without replaying a command.
+`foundation_receipt_*` in `tests/db_scope.rs` covers real JMAP submission
+commit and rollback, owner and ACL posture, in-flight lookup and PostgreSQL
+wire loss on both sides of COMMIT. Check business rows independently of
+the marker. The tests separately exercise foreign actor and mailbox scope.
 
 ## Protected audit GUCs
 
 `AppPool::with_audit_keys` accepts only trusted deployment configuration.
-The gateway binds `DB_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY`, the same values Go's
-`pgxutil.OpenPool` uses. The executor privately attaches these secrets to the
+The gateway binds `DB_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY`. The executor
+privately attaches these secrets to the
 verified `MailboxAuthContext`; neither request fields nor JWT claims can provide
 a GUC name or value. Secret Debug output is redacted. For every scoped write or
 read it sets exactly `app.encryption_key` and `app.audit_hmac_key` with bound
 `set_config(..., true)`, before command SQL. This transaction-local named
 allowlist works with PgBouncer and dies on commit/rollback/cancellation. Empty
-keys retain Go's unkeyed fallback. The mailbox GUC remains auth-derived.
+keys retain the unkeyed fallback. The mailbox GUC remains auth-derived.
 Caller SQL still refuses ALL SET/set_config, including these two names; no
 arbitrary-GUC or SET ROLE capability is exposed. The request and F16 worker
 executors use the same deployment settings. `protected_audit_*` DB tests prove
 V3 audit hashing, pool isolation and refusal of caller-supplied GUC mutation.
 
 DB fixture teardown keeps FK cascades active; only append-only audit deletion
-uses transaction-local replica mode. Message partition locks are released before
+uses transaction-local replica mode. The RLS matrix removes aliases before
+their mailbox lifecycle rows so the V340 alias trigger can check retention.
+Message partition locks are released before
 atomic mailbox/user deletion. This also removes membership UID-ledger children,
 so subsequent standalone CLI dump/restore sees a valid schema and dataset.
 Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass.
 
-`WorkerPool::with_audit_keys` uses that same named allowlist for recovery
-expiration's core audit. Keys are trusted worker deployment configuration;
-expiration commits before selecting/deleting cleanup objects, matching Go's
-separate transactions. No request role or mailbox is fabricated for a worker.
-The executable test `executable_cleanup_keeps_configured_core_audits_protected`
-compares the same one-tick Go recording and additionally requires a V3 checksum.
+`WorkerPool::with_audit_keys` accepts trusted worker configuration through
+the same named allowlist. The [blob GC tests](../../bins/setjoind/tests/blob_mark_and_sweep_gc.rs)
+exercise protected V3 audit writes when object retention prevents deletion.
 
-`AppPool::run_mailbox_effect_write` (#270) keeps the operation lock and receipt
-contract while allowing a peripheral effect between transaction-scoped
-preflight/locking and the family's reducer. Office uses it for Go's canonical
-chunk copy: authorization and advisory lock precede S3 copy; chunk registration
-and the receipt commit together. Canonical content is never compensated after
+`AppPool::run_mailbox_effect_write` (#270) keeps the operation lock while
+allowing a bounded peripheral effect between transaction-scoped preflight
+and the family's reducer. Office authorizes and locks before S3 copy, then
+registers the canonical chunk. It never compensates canonical content on
 Unknown. This adds no credential, arbitrary-GUC or pooled-role capability.
 
 The restore's locked user-count recheck uses the operator adapter's unnamed
@@ -164,36 +193,36 @@ credential with distinct actor and mailbox IDs.
 
 ## Business error projection (#269)
 
-`StatementFailure.message` retains the untrusted PostgreSQL server message;
-`hint` retains its untrusted optional HINT,
-needed to reproduce frozen Go's explicitly allowlisted BZ details. An adapter
-must classify the SQLSTATE before exposing any message; unknown SQL text stays
-private. Logging still uses `Rejection::log_summary`, which omits row values and
-messages and hints. The approval HTTP repeat and authority-denial recordings exercise the
-projection; no arbitrary SQL detail becomes a public error.
+Treat `StatementFailure.message` and its optional `hint` as untrusted.
+Classify SQLSTATE and project only the public fields of a recognized error.
+`Rejection::log_summary` omits row values, messages and hints. The
+[approval route tests](../../bins/setjoind/tests/approvals.rs) exercise
+repeated commands and authority denials.
 
-F10 also classifies canonical mail/Drive errors without exposing diagnostics.
-BZ001 uses the structured HINT type to distinguish over_quota from its unrelated
-calendar meanings, as Go does. Only a known classified code may use a structured
-remediation. Synthetic failures set `hint: None`; existing Blobs/JMAP literals
-only receive that mechanical field addition and keep their behavior/contracts.
+The same code can describe more than one failure. Use the structured
+HINT type to distinguish BZ001 storage quota from calendar errors.
+Keep database diagnostics out of the response.
 
 The pooled guest worker (#272) invokes only the canonical bounded
 expiry reducer, using trusted transaction-local audit keys and the worker DSN.
-The recorded guest-worker expiry tick compares its full committed effects with
-Go while admission is OFF. No request/mailbox identity is fabricated.
+Check the expiry effects under that credential without fabricating a
+request or mailbox identity.
 
-## Frozen Go row-iteration reads (#273)
+## Complete query results (#760)
 
-`AuthDb::read_iterated_contract` is an explicit compatibility seam for list
-handlers that ignore pgx Rows.Err. It uses the same admitted SELECT, unnamed
-protocol, credential, lease and timeout bounds as `read`. A failure before
-RowDescription is an error; a later stream failure retains only rows already
-delivered. Failed or cancelled connections retain the existing discard rules.
-It must not authorize a request, resolve ownership or execute a command. F14
-uses per-row JSON projections, preserving both Go's ordering and partial-list
-behavior. `drive_recorded` query-fault HTTP cases record the frozen-Go oracle.
-The ordinary `read` and scoped/command APIs keep their fail-closed contract.
+A read either yields the complete result or returns a failure. `AuthDb`,
+the capability read pipeline and interactive `query_contract` calls propagate
+PostgreSQL errors even after rows have arrived. Decode every required row.
+Discard accumulated results on any statement, decoding or transaction-end
+failure. Complete rollback before reusing a healthy connection. Existing
+timeout and cancellation rules discard connections with uncertain state.
+
+The `setjoin-pg` target `suite_misc` runs [capability_tx](tests/capability_tx.rs).
+It checks a late division-by-zero on row 1,025, a rejected commit and
+a subsequent differently scoped read on a single-connection pool. Use the
+[disposable database roles](../../DOX.md#database-verification-prerequisites).
+The [administration adapters](../admin-adapters/DOX.md#authority-and-responses)
+also check required flags and nullable grantors at the HTTP boundary.
 
 ## Authorized compliance export snapshots (#291)
 
@@ -201,7 +230,7 @@ The ordinary `read` and scoped/command APIs keep their fail-closed contract.
 dedicated worker connection. Drain or drop its `WorkerRowStream` before the next
 query. F04 first commits its token-bound, live-grant-gated export-begin reducer,
 then uses the deployment worker credential for one organization-wide REPEATABLE
-READ READ ONLY snapshot, matching frozen Go. All content, counts, chain pins and
+READ READ ONLY snapshot. All content, counts, chain pins and
 federation/attachment metadata use that snapshot. No request chooses a credential
 or installs a role/GUC. Dropping the snapshot aborts the dedicated driver and
 rolls back server-side; connections are never returned dirty to a request pool.
@@ -244,11 +273,11 @@ session, never request fields) for IMAP's `auditLog`; callers ignore failures.
 parameters and unnamed query protocol as `query`, while retaining
 `StatementFailure`'s SQLSTATE and HINT. The existing string-error API is
 unchanged. Diagnostics remain untrusted and private; consumers must project
-only an allowlisted Go reply class. SMTP needs HINT to distinguish BZ001 storage
+only an allowlisted reply class. SMTP needs HINT to distinguish BZ001 storage
 quota from its unrelated meanings and to preserve BZ081/BZ099's dual-use rules.
-The real-socket `setjoin-smtp --test session reducer_error_projection_matches_frozen_go`
-oracle exercises these errors from PostgreSQL, including private diagnostics
-that must never appear on the SMTP wire.
+Run the [submission cases](../protocols/smtp/tests/support/submission_contract.rs)
+in `setjoin-smtp` target `suite_misc`. Check the real socket reply and
+verify that private diagnostics stay off the wire.
 
 ## Authentication-time user transactions (#112)
 
@@ -258,11 +287,10 @@ It sets that user's transaction-local GUC and takes a per-user/operation
 advisory lock. It invents no mailbox, uses DB_DSN and unnamed statements, and
 waits for explicit COMMIT acknowledgement. A returned row from an autocommit
 SELECT alone is insufficient evidence of a committed authentication mint.
-Known statement/commit failures roll back; transport loss or timeout at COMMIT
-returns Unknown with the operation ID and discards the connection. A current-
-authority lookup takes the same operation lock before its fresh SELECT snapshot.
-The F21 HTTP wire-fault tests cut before/after COMMIT and verify no credentials
-escape, zero/one anchors, and correct current-password lookup.
+Known statement and commit failures roll back. Transport loss or timeout at
+COMMIT returns Unknown with the internal operation ID and discards the
+connection. F21 HTTP wire-fault tests cut before and after COMMIT and
+verify that no credentials escape. Check publication in the anchor rows.
 
 #333: auth user commands also apply configured encryption/audit keys through the
 executor's existing named infrastructure statement. Keys remain deployment-only
@@ -279,12 +307,9 @@ ordinary `run_user_command` uses an empty tail. Pool capacity must allow the
 independent lease. Auth `session_faults` tests both actual wire cuts.
 
 User-command infrastructure also sets transaction-local `app.rust_operation_id`
-from the server's opaque operation ID. F21 refresh writes the existing system-
-metadata receipt in its publishing transaction; no user/resource payload is
-stored there. `Session::lookup_refresh` takes the same lock under a newly
-verified refresh proof, rechecks its enabled principal and durable anchor, then
-reads only that operation's commit marker. Lost authority is an error rather
-than an absence result.
+from the server's opaque operation ID. Credential publication and revocation
+retain their own proof checks, locks and anchor rows. Authentication does
+not publish or look up a generic operation receipt.
 
 Credential proof callbacks (#334): `run_user_proof_command` keeps the same
 explicit user/operation transaction open across a fenced read, synchronous
@@ -309,17 +334,7 @@ bcrypt/PBKDF2-SM3 hashing, `#383`), `run_user_async_proof_command_with_proof_tim
 (and `AuthDb::run_user_async_proof_command_contract_with_proof_timeout_and_tail`)
 bounds the `prove` callback under an explicit `proof_timeout` (at least
 `Timeouts::statement`) while keeping SQL preamble/read, follow-up write,
-receipt, rollback, and commit strictly under `Timeouts::statement`.
-
-User-command commit receipts (#334): `with_user_receipt(ReceiptCommand)` attaches
-code-owned family/command metadata to a cloned executor. It inserts the receipt
-after successful decode and before the independent tail/COMMIT, in the same
-transaction. The key is PostgreSQL pgcrypto SHA-256 of the opaque operation ID
-and authenticated actor, truncated to the UUID column. Lookup derives the same
-key under fresh current authority and the original operation lock; another
-actor cannot recover a receipt from the operation UUID. No user payload is
-stored. Ordinary executors retain their prior behavior. TOTP HTTP COMMIT cuts
-exercise absent/committed results, foreign-user isolation and disabled authority.
+rollback and commit strictly under `Timeouts::statement`.
 
 ## Mailbox-less user transactions (#188)
 
@@ -330,10 +345,10 @@ user GUC; they never invent a MailboxId, change credential or SET ROLE. Mailstor
 callers still require `mailbox()` and real mailbox authority. User-domain reducers
 keep authenticated-user ownership/membership predicates.
 
-Receipted user commands retain the legacy positional binding layout: `$1` is zero
-for an absent mailbox, `$2` is the verified actor, `$3` the opaque operation. Zero is
-only an unused compatibility binding, never a mailbox GUC or ownership key. User
-command guards assert `$2 > 0`; receipts, authority checks, rollback and Unknown
+User commands retain the legacy positional bindings. `$1` is zero for an
+absent mailbox, `$2` is the verified actor and `$3` is the opaque operation.
+Zero is only an unused compatibility binding, never a mailbox GUC or ownership
+key. User command guards assert `$2 > 0`. Authority checks, rollback and Unknown
 COMMIT behavior remain in the same executor/lifecycle. HTTP guest Chat/Meet/Drive
 recordings exercise reads and reducer-refused writes without mailbox rows.
 
@@ -358,13 +373,11 @@ retry/shutdown. Successful reads disarm cancellation before graceful close.
 The gateway `imap_activation` held-lock test checks retry and shutdown leave no
 blocked backends; worker credentials and cross-tenant read scope are unchanged.
 
-Anonymous protocol publication (#339): `run_protocol_command` runs one fixed
-statement with empty user/mailbox GUCs, a code-owned credential scope, operation
-lock, opaque scoped receipt and explicit COMMIT acknowledgement. It grants no
-user authority. Cancellation/unknown COMMIT discards the lease and withholds the
-result. `lookup_protocol_operation` waits on that same lock before its fresh
-receipt read; callers must re-prove the current protocol credential. OP uses
-this for an unbound authorization request, never for an authenticated user write.
+Anonymous protocol publication (#339) uses `run_protocol_command` for one
+fixed statement with empty user and mailbox GUCs, a code-owned credential
+scope, operation lock and explicit COMMIT acknowledgement. It grants no
+user authority. Cancellation or unknown COMMIT discards the lease and
+withholds the result. OP uses this for an unbound authorization request.
 `run_protocol_tx` (#473) is the receipt-free anonymous protocol transaction for
 periodic heartbeats such as `POST /device/checkin`: `admit(sql)`, combined
 `BEGIN; SET LOCAL statement_timeout`, transaction-local empty user/mailbox GUCs,
@@ -400,6 +413,12 @@ with private fields, sealed marker traits, `#[must_use]`, and zero
   `AppPool::run_admin_write_pipelined`): `.commit()` is unavailable until
   `record_audit(&AuditEvent)` runs `audit_write(..., 'core')` in the same tx.
 - `WorkerTx`: constructible only from `WorkerPool` (`worker-pool` feature).
+
+`MailboxTx<ReadOnly>` and `AdminSensitiveRead` expose
+`cap_statement_timeout(Duration)`. This executor-owned operation can only
+shorten the current transaction's statement timeout, with a one-millisecond
+minimum. It preserves any stricter limit and does not change the pooled session.
+Policy replay pairs it with the gateway wall-clock deadline.
 
 ### Typed `SqlContract` execution helpers (#541)
 
@@ -442,17 +461,17 @@ retired `deadpool_postgres` (`#758`) imports (`WAVE_1_8_LEGACY_ALLOWLIST == {}` 
 - **2-RTT interactive writes (`run_mailbox_write`, `run_user_write`,
   `begin_admin_write`):** required whenever a command performs semantic Rust
   pre-commit decoding (`decode(&rows) -> Err`) or multi-step interactive
-  queries before receipt/`COMMIT`.
-- **Tightened pipeline truth table:** Step 1 (`BEGIN`) transport failure ->
-  `Unknown` + quarantine + `CancelRequest`; Step 1 server `ErrorResponse` ->
-  always quarantine, `RolledBack(Unavailable)` only if every mutating step
-  (3/4/5) also returned a server `ErrorResponse`, else `Unknown`; Steps 2–5
-  first server `ErrorResponse` -> `RolledBack(Statement(first_db_error))`
-  (never masked by `25P02`), recycled only if Step 6 (`COMMIT`) returned
-  `Ok(())` and `!is_closed()`, else quarantined; Step 6 server `ErrorResponse`
-  -> `commit_failure_observation(sqlstate)`; timeout/drop/transport error
-  without prior server `ErrorResponse` -> `Unknown` + quarantine +
-  `CancelRequest`.
+  queries before `COMMIT`.
+- **Pipeline outcomes.** A `BEGIN` transport failure returns `Unknown` and
+  quarantines the connection. A `BEGIN` server error always quarantines and
+  allows `RolledBack(Unavailable)` only if both the business step and any
+  audit step returned server errors. Otherwise the outcome is `Unknown`.
+  From preamble through optional audit, retain the first server error
+  (`RolledBack(Statement(first_db_error))`) even if later steps return
+  `25P02`. Recycle only if `COMMIT` returned `Ok(())` and `!is_closed()`.
+  Classify a server error at `COMMIT` with `commit_failure_observation(sqlstate)`.
+  A timeout, drop or transport error without a prior server error leads
+  to `Unknown`, quarantine and `CancelRequest`.
 
 ### `RecyclingMethod::Fast`, PgBouncer-safe `CancelRequest` drop, and `OptIn` prepared LRU
 
@@ -510,16 +529,19 @@ detect a reconnect even when they missed the intervening offline state.
   `WorkerTx` or `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
   `AdminSensitiveRead`, `AdminWriteTx`, `BEGIN READ ONLY` `SqlScope::AuthPreScope`
   pre-auth credential proofs, and contract-verified `SqlScope::WorkerBypass` queries/commands.
-- **Effect/lock safety & iterated reads:** `AppPool::run_{mailbox,user}_effect_write`
+- **Effect and lock safety** `AppPool::run_{mailbox,user}_effect_write`
   enforces `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s` peripheral body
-  timeout, bounded concurrency semaphore, preamble advisory lock, and same-tx receipt
-  insert (`lookup_{mailbox,user}_command`). `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
+  timeout, bounded concurrency semaphore and preamble advisory lock.
+  `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
-  expose `query_iterated_contract` preserving frozen-Go `Rows.Err` parity.
+  propagate query failures, including errors after the first row.
   `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`
   and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
   `begin_read_committed_write_bounded` so the ownership check sees claims committed
   before the batch acquired its advisory lock, including on pools with a different default isolation.
+  `begin_read_committed_write_bounded_with` combines fresh snapshots with the
+  idle and lock limits. Blob cleanup uses it to recheck live roots after the
+  advisory and row locks and to bound any S3 call inside that transaction.
 - **Wave 1.8 Phase `546d` dual-pool `AuthDb` (`auth_db.rs`):** contract-gated facade for
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside
@@ -528,7 +550,7 @@ detect a reconnect even when they missed the intervening offline state.
   The explicit `app_only` adapter uses the request credential for every contract, subject to its
   grants and RLS. Both constructors require `mint | worker-pool`.
 - **Deepening A1.4 (`#677`):** `setjoin-pg/mint` is restricted strictly to `setjoin-authz` (plus
-  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/gateway`, `bins/auth`, `bins/setjoind`)
+  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/setjoind`, `bins/auth`, `bins/setjoind`)
   enable only `worker-pool`. Deleted `ScopedExecutor`, `ScopedTx`, `ScopedReadTx`, legacy
   `command.rs` helpers (`run_command`, `run_locked_tx`, `run_receipted_command*`,
   `run_receipted_effect`, `lookup_command`, `lookup_operation`), `WorkerDatabase`,
@@ -543,7 +565,7 @@ detect a reconnect even when they missed the intervening offline state.
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
-    187 scoped tables (66 `mailbox_scoped` + 121 `user_scoped`) with exact 1:1 coverage, refuses
+    190 scoped tables (61 `mailbox_scoped` + 129 `user_scoped`, including app SELECT-only `rule_applications` and SELECT/INSERT-only `blob_dedup_uploads`) with exact 1:1 coverage, refuses
     non-test databases unless explicitly opted in, serializes concurrent runs via
     `pg_advisory_lock`, and proves under live `setjoin_app` (`NOSUPERUSER NOBYPASSRLS`) with
     strictly divergent tenant IDs (`user_id != mailbox_id`): cross-tenant

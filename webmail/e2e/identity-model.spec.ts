@@ -126,7 +126,7 @@ test.describe('Identity model modernization @admin', () => {
     });
   });
 
-  test('transition preview fails closed with BZ234 for non-source-owned person', async ({ page }) => {
+  test('transition preview fails closed with BZ234 for non-source-owned person', async ({ page, allowExpectedErrors }) => {
     const aliceID = psql(`SELECT id::text FROM users WHERE email='alice@test.local'`);
     expect(aliceID).toMatch(/^[1-9][0-9]*$/);
 
@@ -135,6 +135,10 @@ test.describe('Identity model modernization @admin', () => {
     await page.getByLabel('Person ID for new preview').fill(aliceID);
     await page.getByLabel('Audited reason').fill('E2E verify non-source transition preview fails closed');
 
+    allowExpectedErrors({
+      reason: 'A person without source ownership must fail transition preview with BZ234.',
+      http: { method: 'POST', status: 409, url: /\/api\/admin\/identity\/v2\/transitions\/preview$/ },
+    });
     const previewResponse = page.waitForResponse(
       (response) => response.url().endsWith('/api/admin/identity/v2/transitions/preview')
         && response.request().method() === 'POST',
@@ -146,6 +150,7 @@ test.describe('Identity model modernization @admin', () => {
       code: 'BZ234',
       retryable: false,
     });
+    await expect(page.getByRole('alert').filter({ hasText: 'BZ234' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Execute exact preview' })).toHaveCount(0);
   });
 });

@@ -225,7 +225,6 @@
 		"gap: 8px",
 		"gap: 8px",
 		"gap: 8px",
-		"gap: 8px",
 		"height: 26px",
 		"height: 28px",
 		"inset: 8px",
@@ -417,12 +416,6 @@
 		"gap: 8px",
 		"margin-top: 12px",
 		"padding-top: 12px"
-	],
-	"lib/components/NewHrRequestDialog.svelte": [
-		"gap: 4px",
-		"min-height: 44px",
-		"min-width: 140px",
-		"min-width: 44px"
 	],
 	"lib/components/NewsletterBundle.svelte": [
 		"gap: 12px",
@@ -1151,10 +1144,8 @@
 	],
 	"lib/components/drive/DriveTree.svelte": [
 		"gap: 0.35rem",
-		"height: 20px",
 		"max-height: 116px",
 		"padding: 0.2rem 0.5rem",
-		"width: 20px",
 		"width: 220px"
 	],
 	"lib/components/drive/FileList.svelte": [
@@ -1510,9 +1501,6 @@
 		"padding: 0 4px",
 		"padding: 0 4px",
 		"width: 100px"
-	],
-	"routes/admin/(access)/approvals/PolicyEditor.svelte": [
-		"min-width: 380px"
 	],
 	"routes/admin/(access)/chat-compliance/+page.svelte": [
 		"gap: 4px",
@@ -2226,18 +2214,14 @@
 		"padding: 8px 12px"
 	],
 	"routes/admin/(mail)/rules/+page.svelte": [
-		"gap: 10px",
 		"gap: 6px",
 		"gap: 8px",
-		"margin-bottom: 14px",
 		"margin-bottom: 16px",
 		"margin-top: 16px",
 		"margin-top: 8px",
 		"margin: 0 0 4px",
 		"margin: 0 0 8px",
 		"margin: 12px 0",
-		"min-width: 140px",
-		"padding-bottom: 14px",
 		"padding: 8px 12px"
 	],
 	"routes/admin/(mail)/smime-trust/+page.svelte": [
@@ -2388,8 +2372,7 @@
 	],
 	"routes/admin/(system)/apps/+page.svelte": [
 		"max-width: 260px",
-		"max-width: 960px",
-		"min-height: 40px"
+		"max-width: 960px"
 	],
 	"routes/admin/(system)/deploy/+page.svelte": [
 		"gap: 10px",
@@ -2433,9 +2416,6 @@
 		"width: min(520px,78vw)",
 		"width: min(600px,80vw)"
 	],
-	"routes/admin/(system)/recovery/+page.svelte": [
-		"max-width: 90rem"
-	],
 	"routes/admin/(system)/system/+page.svelte": [
 		"gap: 12px",
 		"gap: 12px",
@@ -2457,7 +2437,6 @@
 		"margin-bottom: 8px",
 		"margin-top: 20px",
 		"margin-top: 4px",
-		"margin: 0 0 8px",
 		"margin: 4px 0 0",
 		"margin: 8px 0 0",
 		"max-height: 48px",
@@ -2478,10 +2457,6 @@
 		"max-width: 960px",
 		"padding: 8px",
 		"padding: 8px 12px"
-	],
-	"routes/admin/(system)/updates/server/+page.svelte": [
-		"max-width: 960px",
-		"min-height: 40px"
 	],
 	"routes/admin/(system)/webhooks/+page.svelte": [
 		"gap: 12px",
@@ -2566,7 +2541,6 @@
 		"gap: 12px",
 		"gap: 12px",
 		"gap: 12px",
-		"gap: 4px",
 		"gap: 6px",
 		"gap: 8px",
 		"margin-bottom: 12px",
@@ -2706,7 +2680,6 @@
 		"max-width: 168px",
 		"max-width: 560px",
 		"min-height: 30px",
-		"padding-left: 30px !important",
 		"padding: 0 10px",
 		"padding: 0 12px",
 		"padding: 3px 10px",

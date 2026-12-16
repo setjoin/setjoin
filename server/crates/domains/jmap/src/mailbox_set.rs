@@ -1,9 +1,9 @@
-//! Atomic frozen-Go Mailbox/set phases. No mailbox audit row (Go writes none);
-//! the foundation receipt supplies unknown-commit lookup without changing effects.
+//! Atomic Mailbox/set phases. Preserve each phase's outcome, including an
+//! uncertain commit. This path writes no mailbox audit row.
 use crate::{sql, Failure, SetOutcome};
 use setjoin_authz::principals::{MutateCapability, TxFactory};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 
 pub async fn set(
     tx_factory: &TxFactory,
@@ -21,10 +21,6 @@ pub async fn set(
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &sql::MAILBOX_SET,
             &[&mailbox, create, update, destroy],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "mailbox.set",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

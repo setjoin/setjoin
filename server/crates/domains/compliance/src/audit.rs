@@ -1,5 +1,5 @@
 //! Global audit console reads and policy changes via `TxFactory` (`AdminReadTx` / `AdminWriteTx`).
-use super::{command, deadline, envelope, finish, invalid, quote, sql};
+use super::{deadline, envelope, finish, invalid, quote, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -20,17 +20,16 @@ pub async fn policy(
     )))
 }
 
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    factory
+pub async fn reason_required(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<bool, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::AUDIT_REASON_REQUIRED, &[])
-        .await
-        .ok()
-        .and_then(|rows| {
-            rows.first()
-                .and_then(|r| r.try_get::<_, Option<Vec<String>>>(0).ok())
-                .flatten()
-        })
-        .is_some_and(|areas| areas.iter().any(|s| s == "audit"))
+        .await?;
+    let row = rows.first().ok_or_else(invalid)?;
+    let areas: Option<Vec<String>> = row.try_get(0).map_err(|_| invalid())?;
+    Ok(areas.is_some_and(|areas| areas.iter().any(|area| area == "audit")))
 }
 
 pub async fn missing_reason(
@@ -49,7 +48,6 @@ pub async fn missing_reason(
             deadline(),
             &sql::AUDIT_MISSING_REASON,
             &[&actor_id, &ip],
-            Some(command("audit.reason_missing")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -83,7 +81,6 @@ pub async fn put(
             deadline(),
             &sql::AUDIT_POLICY_SET,
             &[&level, areas, &reason, &ip],
-            Some(command("audit.policy.set")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -106,7 +103,7 @@ pub fn policy_body(level: &str, areas: &[String]) -> String {
 }
 
 /// PostgreSQL jsonb text is valid JSON. Compact outside strings while retaining
-/// its key order, as Go's json.RawMessage encoder does.
+/// numeric precision and key order.
 fn compact(raw: &str) -> String {
     let (mut quoted, mut escape) = (false, false);
     let mut out = String::new();
@@ -163,7 +160,7 @@ pub async fn list(
         .map_err(|_| invalid())?;
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::AUDIT_LIST_ROWS,
             &[&q.action, &q.user, &q.target, &pattern, &q.limit, &q.offset],
         )
@@ -211,9 +208,7 @@ pub async fn list(
             entry.push('}');
             Some(entry)
         })();
-        if let Some(entry) = entry {
-            items.push(entry);
-        }
+        items.push(entry.ok_or_else(invalid)?);
     }
     Ok(finish(format!(
         "{{\"items\":{},\"total\":{total}}}",
@@ -225,15 +220,13 @@ pub async fn list(
     )))
 }
 
-pub async fn csv(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
-    let Ok(mut tx) = factory.begin_admin_read(admin).await else {
-        return String::new();
-    };
-    let Ok(rows) = tx.query_iterated_contract(&sql::AUDIT_CSV, &[]).await else {
-        let _ = tx.finish().await;
-        return String::new();
-    };
-    let _ = tx.finish().await;
+pub async fn csv(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::AUDIT_CSV, &[])
+        .await?;
     let mut out = setjoin_contracts::csv::record(
         &[
             "ID",
@@ -255,7 +248,10 @@ pub async fn csv(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
             let ip: String = row.try_get(3).ok()?;
             let action: String = row.try_get(4).ok()?;
             // Treat SQL NULL target_type as empty string so CSV export never truncates (#219).
-            let target: String = row.try_get::<_, Option<String>>(5).ok()?.unwrap_or_default();
+            let target: String = row
+                .try_get::<_, Option<String>>(5)
+                .ok()?
+                .unwrap_or_default();
             let target_id: Option<i64> = row.try_get(6).ok()?;
             let notes: String = row.try_get(7).ok()?;
             Some([
@@ -269,17 +265,14 @@ pub async fn csv(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
                 notes,
             ])
         })();
-        if let Some(cells) = cells {
-            let cells = cells
-                .iter()
-                .map(|s| setjoin_contracts::csv::escape_formula(s))
-                .collect::<Vec<_>>();
-            out += &setjoin_contracts::csv::record(&cells);
-        } else {
-            break;
-        }
+        let cells = cells
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|s| setjoin_contracts::csv::escape_formula(s))
+            .collect::<Vec<_>>();
+        out += &setjoin_contracts::csv::record(&cells);
     }
-    out
+    Ok(out)
 }
 
 pub async fn verify(
@@ -299,7 +292,7 @@ pub async fn verify(
             r.try_get::<_, String>(2),
             r.try_get::<_, String>(3),
         ) else {
-            break;
+            return Err(invalid());
         };
         chain.push(format!(
             "{{\"id\":{id},\"valid\":{valid},\"occurredAt\":{},\"action\":{}}}",

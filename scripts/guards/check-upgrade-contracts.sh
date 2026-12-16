@@ -1,84 +1,144 @@
 #!/usr/bin/env bash
-# Transactional-updater route, CLI, documentation, recovery, and OFF-gate guard.
+# Package admission, lifecycle, recovery, and historical rollout holds (#778).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 GUIDE="${UPGRADE_GUIDE:-$ROOT/docs/guides/UPGRADE.md}"
 RECOVERY_GUIDE="${UPGRADE_RECOVERY_GUIDE:-$ROOT/docs/guides/UPGRADE_RECOVERY.md}"
 RESTORE_GUIDE="${RESTORE_REHEARSAL_GUIDE:-$ROOT/docs/guides/RESTORE_REHEARSAL.md}"
-REHEARSAL="$ROOT/scripts/deploy/transactional-updater-rehearsal.sh"
-CONTINUITY_REHEARSAL="$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh"
-REWIND_REHEARSAL="$ROOT/scripts/deploy/transactional-continuity-rewind.sh"
+HOOK="$ROOT/deploy/scripts/package-postinstall.sh"
 CONTINUITY_VERIFICATION="${CONTINUITY_VERIFICATION:-$ROOT/docs/verification/2026-08-02-transactional-continuity-u5-u8.md}"
 REHEARSAL_CHARACTERIZATION="${REHEARSAL_CHARACTERIZATION:-$ROOT/docs/audit/architecture-r2-rehearsal-characterization.md}"
 
-check_guide() {
-  local guide="$1"
-  local failed=0
-  local required=(
-    "database-only emergency dump"
-    "does not capture SeaweedFS/S3 mail or"
-    "not a unified point-in-time recovery set or restore proof"
-    "mailctl backup create --pre-upgrade"
-    "mailctl backup verify --pre-upgrade"
-    "Exit \`0\` with \`status=verified\` is the install gate"
-    "RESTORE_REHEARSAL.md"
-    "managed-layout Admin Portal is the release-first authorization and observation"
-    "root-owned execution config all permit it"
-    "installations seed those gates OFF"
-    "retired System-page binary-path handler"
-    "sudo /opt/setjoin/deploy/scripts/upgrade.sh"
-  )
-
-  for phrase in "${required[@]}"; do
-    if ! grep -Fq "$phrase" "$guide"; then
-      echo "[upgrade-contract] $guide is missing required wording: $phrase" >&2
-      failed=1
-    fi
+check_units() {
+  local dir="$1" unit="$1/setjoind.service.template" name fd path
+  for name in setjoin-updater.service authserver.service setjoin.service setjoin-auth.service setjoin-gateway.service setjoin-gateway.socket; do
+    [ ! -e "$dir/$name.template" ] && [ ! -L "$dir/$name.template" ] || {
+      echo "[upgrade-contract] obsolete unit $name" >&2; return 1;
+    }
   done
-  return "$failed"
+  for name in 'ExecStart={{RUNTIME_DIR}}/setjoind --subsystems=all' 'Requires=setjoind.socket' \
+    'TimeoutStopSec=40' 'Type=notify' 'EnvironmentFile={{SETJOIND_AUTH_ENV}}' 'Environment=WEBSITE_DIR={{RUNTIME_DIR}}/webmail' \
+    'CapabilityBoundingSet=' 'AmbientCapabilities='; do
+    grep -Fxq "$name" "$unit" || { echo "[upgrade-contract] missing $name" >&2; return 1; }
+  done
+  if grep -Ev '^[[:space:]]*#' "$unit" |
+    grep -E 'DB_(DIRECT_)?OWNER_DSN|UPDATER_DSN|DB_CREDENTIALS_FILE|db-credentials\.env|CONFIG_ENV|/config\.env|/auth\.env|\{\{AUTH_ENV\}\}|auth/login' >/dev/null; then
+    echo "[upgrade-contract] broad configuration, owner credential or login probe in $unit" >&2
+    return 1
+  fi
+  for fd in http https imap imaps smtp smtps submission federation; do
+    path="$dir/setjoin-$fd.socket.template"
+    if [ "$fd" = http ]; then path="$dir/setjoind.socket.template"; fi
+    [ "$(grep '^Service=' "$path")" = 'Service=setjoind.service' ] &&
+      [ "$(grep '^FileDescriptorName=' "$path")" = "FileDescriptorName=$fd" ] &&
+      [ "$(grep '^ConditionPathExists=' "$path")" = 'ConditionPathExists={{RUNTIME_DIR}}/setjoind' ] || {
+      echo "[upgrade-contract] invalid $fd socket template" >&2; return 1;
+    }
+  done
 }
 
-check_restore_guide() {
-  local guide="$1"
-  local failed=0
-  local required=(
-    "newly created PostgreSQL **cluster**"
-    "system_identifier"
-    "production endpoints remain unreachable/absent"
-    "POST /api/admin/system/upgrades/restore-proofs"
-    "successful backup never implies a successful restore"
-    "mailctl backup verify --pre-upgrade"
-  )
-  for phrase in "${required[@]}"; do
-    if ! grep -Fq "$phrase" "$guide"; then
-      echo "[upgrade-contract] $guide is missing required wording: $phrase" >&2
-      failed=1
-    fi
+check_retired_routes() {
+  local spec="$1"
+  [ -s "$spec" ] || { echo "[upgrade-contract] missing API catalog" >&2; return 1; }
+  if grep -Eq '^[[:space:]]*/api/admin/system/upgrades(/|:)|^[[:space:]]*/api/(admin/system/)?recovery/(incidents|signals|uploads|artifacts)(/|:)' "$spec"; then
+    echo "[upgrade-contract] retired MIME intake is still registered in $spec" >&2
+    return 1
+  fi
+}
+
+contains_all() {
+  local path="$1" phrase
+  shift
+  for phrase in "$@"; do
+    grep -Fq -- "$phrase" "$path" || {
+      echo "[upgrade-contract] $path lacks $phrase" >&2
+      return 1
+    }
   done
-  return "$failed"
+}
+
+check_guide() {
+  contains_all "$1" 'mailctl backup create' 'mailctl backup verify' \
+    'AUTO_RESTART_ON_UPGRADE=false' 'mailctl backup create && setjoinctl upgrade' \
+    'sudo ./deploy/scripts/upgrade.sh refresh-setjoind-env' 'setjoinctl status' \
+    'Unsynchronized hypervisor DB VM snapshot rollback is unsupported' 'WAL/PITR'
 }
 
 check_recovery_guide() {
-  local guide="$1"
-  local failed=0
-  local required=(
-    "Never restore PostgreSQL"
-    "recovery_required"
-    "Application recovery is a separate, destructive incident"
-    "snapshots are optional"
-    "/var/lib/setjoin-updater/journal/events.jsonl"
-    "/opt/setjoin/current/share/docs/UPGRADE_RECOVERY.md"
-    "/usr/libexec/setjoin-recovery activate-previous"
-    "upgrade_intent_recover"
-  )
-  for phrase in "${required[@]}"; do
-    if ! grep -Fq "$phrase" "$guide"; then
-      echo "[upgrade-contract] $guide is missing required wording: $phrase" >&2
-      failed=1
-    fi
-  done
-  return "$failed"
+  contains_all "$1" '.package-pending' 'setjoinctl upgrade' 'upgrade.sh recover' \
+    'Before crossing V333' 'Before crossing V334' 'V336' 'WAL/PITR'
+}
+
+check_restore_guide() {
+  contains_all "$1" 'Recovery point created' 'Restore proven' 'Platform snapshot' \
+    'mailctl backup verify' 'mailctl backup record-restore-proof' 'pg_restore' '90 days' \
+    'system_identifier' 'production endpoints'
+}
+
+check_activation_lib() {
+  contains_all "$1" 'LIMIT = 16 * 1024' 'def receive(' 'def send(' 'def activation_lock(' \
+    'fcntl.flock(' 'O_NOFOLLOW' 'def activate_locked(' \
+    'ExecStopPost=' 'ExecMainExitTimestampMonotonic' 'ExecMainStatus' 'restart_checked(' \
+    'recv(child, "prepared"' 'snd(child, "continue"' \
+    'recv(child, "schemaReady"' 'snd(child, "activated"' 'check_proof(' || return 1
+  python3 - "$1" <<'PY' || return 1
+import re
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(
+    r'def activate_locked\(.*?(?=^\S|\Z)',
+    src,
+    re.S | re.M,
+)
+if not m:
+    sys.exit("[upgrade-contract] missing activate_locked()")
+body = m.group(0)
+if not re.search(
+    r'pending\["phase"\] = "applying".*?check_proof\(plan\)\s+snd\(child, "continue", sha\)',
+    body,
+    re.S,
+):
+    sys.exit("[upgrade-contract] activate_locked missing final check_proof(plan) before continue")
+if not re.search(
+    r'shutdown\.bind\(.*?snd\(child, "continue".*?shutdown\.restart\(.*?'
+    r'shutdown\.confirm\(.*?snd\(child, "activated"',
+    body,
+    re.S,
+):
+    sys.exit("[upgrade-contract] activation must prove source shutdown before acknowledging the target")
+PY
+}
+
+check_hook() {
+  contains_all "$1" 'lock_installation' 'AUTO_RESTART_ON_UPGRADE=false' \
+    'shutdown.recover(pending)' '"shutdown": shutdown' \
+    'os.fsync(' 'os.replace(' 'release-status.json' '.package-pending' \
+    'lib-activation.py' 'enable_legacy_control' 'pin_legacy' \
+    '"package", "verify", "--package"' '"schema", "apply", "--yes", "--handoff", "--package"' \
+    'mailctl backup create && setjoinctl upgrade' \
+    'ConditionPathExists=!' 'socket_ids(names)' 'check_proof' \
+    '"/.well-known/jwks.json"' || return 1
+  if grep -Eq 'setjoinctl restart|source .*upgrade\.env|shell=True|os\.link\(' "$1"; then
+    echo '[upgrade-contract] package hook bypasses lifecycle isolation' >&2
+    return 1
+  fi
+}
+
+check_oci_compose() {
+  local script="$1"
+  [ -x "$script" ] || {
+    echo "[upgrade-contract] $script must be executable" >&2
+    return 1
+  }
+  contains_all "$script" 'lock_installation' '.package-pending' '.package-maintenance' \
+    'shutdown.recover(pending)' '"shutdown": shutdown' \
+    'os.fsync(' 'os.replace(' 'release-status.json' '"--profile"' '"upgrade"' \
+    'lib-activation.py' 'legacy-backup.env' 'ConditionPathExists=!' \
+    'socket_ids(names)' 'check_proof' '"/.well-known/jwks.json"' \
+    'systemctl' || return 1
 }
 
 check_rehearsal_u8_eligibility() {
@@ -139,6 +199,16 @@ fi
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
+  cp "$ROOT"/deploy/*.socket.template "$ROOT/deploy/setjoind.service.template" "$tmp/"
+  check_units "$tmp"
+  touch "$tmp/setjoin-gateway.service.template"
+  if check_units "$tmp" 2>/dev/null; then echo 'accepted obsolete service' >&2; exit 1; fi
+  rm "$tmp/setjoin-gateway.service.template"
+  printf '\nFileDescriptorName=auth\n' >> "$tmp/setjoind.socket.template"
+  if check_units "$tmp" 2>/dev/null; then echo 'accepted duplicate HTTP descriptor' >&2; exit 1; fi
+  cp "$ROOT/deploy/setjoind.socket.template" "$tmp/"
+  printf '\nEnvironmentFile=/etc/setjoin/config.env\n' >> "$tmp/setjoind.service.template"
+  if check_units "$tmp" 2>/dev/null; then echo 'accepted broad configuration' >&2; exit 1; fi
   printf '%s\n' '# deliberately incomplete upgrade guide' > "$tmp/UPGRADE.md"
   printf '%s\n' '# deliberately incomplete recovery guide' > "$tmp/UPGRADE_RECOVERY.md"
   printf '%s\n' '# deliberately incomplete restore guide' > "$tmp/RESTORE_REHEARSAL.md"
@@ -155,6 +225,48 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "upgrade contract self-test failed: incomplete restore guide passed" >&2
     exit 1
   fi
+  printf '%s\n' '  /api/admin/system/upgrades/restore-proofs:' > "$tmp/api.yaml"
+  if check_retired_routes "$tmp/api.yaml" 2>/dev/null; then exit 1; fi
+  ACT_LIB="$ROOT/deploy/scripts/lib-activation.py"
+  OCI_SH="$ROOT/deploy/oci/compose-upgrade.sh"
+  check_hook "$HOOK"
+  check_activation_lib "$ACT_LIB"
+  check_oci_compose "$OCI_SH"
+  for edit in 's/enable_legacy_control/skip_control/' 's/lib-activation\.py/other.py/' 's/lock_installation/no_lock/'; do
+    sed "$edit" "$HOOK" >"$tmp/hook"
+    if check_hook "$tmp/hook" 2>/dev/null; then echo "accepted $edit in hook" >&2; exit 1; fi
+  done
+  for edit in 's/O_NOFOLLOW/O_RDONLY/g' 's/activated/swapped/g' 's/16 \* 1024/32 * 1024/' \
+    's/shutdown\.confirm(.*/pass/' 's/shutdown\.restart(.*/pass/'; do
+    sed "$edit" "$ACT_LIB" >"$tmp/lib-activation.py"
+    if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted $edit in activation lib" >&2; exit 1; fi
+  done
+  python3 - "$ACT_LIB" "$tmp/lib-activation.py" <<'PY'
+import re, sys
+from pathlib import Path
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+mutated, count = re.subn(r'check_proof\(plan\)(\s+snd\(child, "continue", sha\))', r'pass\1', src, count=1)
+assert count == 1, count
+Path(sys.argv[2]).write_text(mutated, encoding="utf-8")
+PY
+  if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted removed final check_proof(plan) in activation lib" >&2; exit 1; fi
+  for edit in 's/legacy-backup\.env/other.env/' 's/lib-activation\.py/other.py/' 's/"upgrade"/"other"/'; do
+    sed "$edit" "$OCI_SH" >"$tmp/compose-upgrade.sh"
+    chmod +x "$tmp/compose-upgrade.sh"
+    if check_oci_compose "$tmp/compose-upgrade.sh" 2>/dev/null; then echo "accepted $edit in oci" >&2; exit 1; fi
+  done
+  chmod -x "$tmp/compose-upgrade.sh"
+  if check_oci_compose "$tmp/compose-upgrade.sh" 2>/dev/null; then echo "accepted non-executable oci" >&2; exit 1; fi
+  cp "$HOOK" "$tmp/hook"
+  echo 'source /etc/setjoin/upgrade.env' >>"$tmp/hook"
+  if check_hook "$tmp/hook" 2>/dev/null; then echo 'accepted shell policy' >&2; exit 1; fi
+  for retired in 'admin/system/recovery/incidents/{id}/approve' 'recovery/uploads'; do
+    printf '  /api/%s:\n' "$retired" > "$tmp/api.yaml"
+    if check_retired_routes "$tmp/api.yaml" >/dev/null 2>&1; then
+      echo "upgrade contract self-test failed: retired route passed" >&2
+      exit 1
+    fi
+  done
   original_characterization="$REHEARSAL_CHARACTERIZATION"
   REHEARSAL_CHARACTERIZATION="$tmp/REHEARSAL.md"
   if check_rehearsal_characterization >/dev/null 2>&1; then
@@ -204,55 +316,29 @@ check_recovery_guide "$RECOVERY_GUIDE"
 check_restore_guide "$RESTORE_GUIDE"
 check_rehearsal_characterization
 
-routes=(
-  "/admin/system/upgrades"
-  "/admin/system/upgrades/preview"
-  "/admin/system/upgrades/challenges"
-  "/admin/system/upgrades/challenges/complete"
-  "/admin/system/upgrades/intents"
-  "/admin/system/upgrades/intents/{id}"
-  "/admin/system/upgrades/intents/{id}/cancel"
-  "/admin/system/upgrades/intents/{id}/diagnostics"
-  "/admin/system/upgrades/recovery-context"
-  "/admin/system/upgrades/recovery-sets"
-  "/admin/system/upgrades/restore-proofs"
-  "/admin/system/recovery/incidents"
-  "/admin/system/recovery/signals"
-  "/recovery/incidents"
-  "/recovery/uploads"
-)
-for route in "${routes[@]}"; do
-  grep -Fq "/api$route:" "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" || {
-    echo "[upgrade-contract] OpenAPI missing /api$route" >&2; exit 1;
-  }
-done
-
-for client_route in \
-  /admin/system/upgrades \
-  /admin/system/upgrades/preview \
-  /admin/system/upgrades/challenges \
-  /admin/system/upgrades/challenges/complete \
-  /admin/system/upgrades/intents; do
-  grep -Fq "$client_route" "$ROOT/webmail/src/lib/admin/client.ts" || {
-    echo "[upgrade-contract] typed web client missing $client_route" >&2; exit 1;
-  }
-done
-
-grep -Fq 'DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN"' \
-  "$ROOT/deploy/scripts/install.sh" || {
-  echo "[upgrade-contract] installer does not initialize the updater owner DSN before rendering its credential" >&2
+check_hook "$HOOK"
+check_activation_lib "$ROOT/deploy/scripts/lib-activation.py"
+check_oci_compose "$ROOT/deploy/oci/compose-upgrade.sh"
+check_units "$ROOT/deploy"
+contains_all "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" '/api/admin/system/version:'
+contains_all "$ROOT/deploy/scripts/install.sh" 'lock_installation' 'refuse_pending_package' \
+  'source /usr/local/sbin/setjoinctl' 'start_or_restart_unlocked restart' \
+  'install -d -o root -g root -m 0755 "$INSTALL_DIR"' 'chmod 0755 "$INSTALL_DIR/releases"'
+contains_all "$ROOT/deploy/generated/unit-catalog.sh" 'flock -n 8' '/run/lock/setjoin-install.lock' \
+  'package_transition_pending' '.package-shutdown-gate' '90-setjoin-shutdown.conf'
+contains_all "$ROOT/deploy/scripts/setjoin-lifecycle.sh" 'lock_installation' 'package_operation manual' \
+  'package_operation status' 'package_transition_pending' '--confirm-preserve-data'
+contains_all "$ROOT/server/bins/mailctl/src/direct/migration.rs" 'lock_owner()' \
+  'db.provision_and_verify()' 'db.verify_target()' 'handoff::exchange('
+contains_all "$ROOT/server/crates/pg/src/rls_preflight.rs" 'FailClosedReleaseNPlus1'
+if grep -Eq 'setjoin-updater|allow-updater-stop|render_updater_unit' \
+  "$ROOT/deploy/generated/unit-catalog.sh" "$ROOT/deploy/scripts/"{setjoin-lifecycle,lib-livekit}.sh \
+  "$ROOT/scripts/ci/build.sh"; then
+  echo 'retired service still in lifecycle or build' >&2
   exit 1
-}
-for installer_contract in \
-  '_INSTALL_UMASK="$(umask)"' \
-  'umask "$_INSTALL_UMASK"' \
-  'chown root:root "$INSTALL_DIR"' \
-  'chmod 0755 "$INSTALL_DIR/releases"'; do
-  grep -Fq "$installer_contract" "$ROOT/deploy/scripts/install.sh" || {
-    echo "[upgrade-contract] installer omits immutable runtime traversal contract: $installer_contract" >&2
-    exit 1
-  }
-done
+fi
+if grep -Eq 'activate-previous|setjoin-recovery' "$ROOT/deploy/scripts/upgrade.sh"; then exit 1; fi
+bash "$ROOT/scripts/guards/check-installer-migration-order.sh"
 if grep -Eq "'feature\.transactional_upgrades_(catalog|execution)',[[:space:]]*true" \
   "$ROOT/sql/dbschema/V178__transactional_upgrade_control.sql"; then
   echo "[upgrade-contract] transactional-upgrade rollout flag is seeded ON" >&2
@@ -273,96 +359,32 @@ for gate in \
     echo "[upgrade-contract] structured U3/U4 gate is missing: $gate" >&2; exit 1;
   }
 done
-bash "$REHEARSAL" self-test >/dev/null
-RUN_PREFIX=continuity-contract bash "$CONTINUITY_REHEARSAL" self-test >/dev/null
-RUN_PREFIX=rewind-contract bash "$REWIND_REHEARSAL" self-test >/dev/null
-for contract in \
-  'full)' \
-  'rewind)' \
-  'physical_device_gate=OPEN' \
-  'scripts/deploy/unified-deployment-readiness.sh" cleanup'; do
-  grep -Fq "$contract" "$CONTINUITY_REHEARSAL" || {
-    echo "[upgrade-contract] U5-U8 rehearsal is missing: $contract" >&2; exit 1;
-  }
-done
-for contract in \
-  'portable_complete_machine_rewind=PASS' \
-  'database_config_object_index_updater_release_continuity=RESTORED' \
-  'adversarial_receipt=REJECTED' \
-  'terminal_client_recovery_flags=OFF' \
-  'clamav-daemon clamav-freshclam clamdscan' \
-  'command -v clamdscan' \
-  'ListenStream=127.0.0.1:3310' \
-  "c.relpersistence='u'" \
-  '--exclude-table-data=public.health_history' \
-  '--exclude-table-data=public.threat_feed_blocks' \
-  'baseline-threat-feed.sha256' \
-  'REWIND_ATTEMPT' \
-  'restored-minio-offline.sha256' \
-  'egress-podman-storage.tar' \
-  'machine-rootfs.tar' \
-  'tar --one-file-system --xattrs --acls --numeric-owner' \
-  'setjoin-ga-smoke-base:v6' \
-  '--change '\''ENTRYPOINT ["/sbin/init"]'\''' \
-  '--change '\''CMD []'\''' \
-  '/usr/bin/podman system reset --force' \
-  'restored Egress image identity differs from baseline' \
-  'digest-less Egress cache does not contain exactly one image identity' \
-  'docker image rm -f "$SNAPSHOT_IMAGE"' \
-  'docker volume rm -f "$SNAPSHOT_VOLUME"'; do
-  grep -Fq -- "$contract" "$REWIND_REHEARSAL" || {
-    echo "[upgrade-contract] portable rewind rehearsal is missing: $contract" >&2; exit 1;
-  }
-done
-grep -Fq 'find "$SNAPSHOT_DIR" -type f -delete' "$REWIND_REHEARSAL" || {
-  echo "[upgrade-contract] portable rewind cleanup retains private client evidence" >&2; exit 1;
-}
-masked_cleanup='bash "$ROOT/scripts/deploy/transactional-updater-rehearsal.sh" cleanup'
-masked_cleanup="$masked_cleanup || true"
-if grep -F "$masked_cleanup" "$CONTINUITY_REHEARSAL" >/dev/null; then
-  echo "[upgrade-contract] U5-U8 cleanup masks updater cleanup failure" >&2
-  exit 1
-fi
-for contract in \
-  'backup create --pre-upgrade' \
-  'backup verify --pre-upgrade' \
-  'unified-deployment-d2.sh" restore-current' \
-  'BACKUP_PROVIDER=s3' \
-  '/etc/setjoin-updater/execution.json' \
-  'wait_for_state "$rollback_id" rolled_back' \
-  'terminal_off'; do
-  grep -Fq "$contract" "$REHEARSAL" || {
-    echo "[upgrade-contract] updater rehearsal is missing: $contract" >&2; exit 1;
-  }
-done
-grep -Fq -- '--reason '\''verify disposable U3 application recovery point'\'' --json \' "$REHEARSAL" || {
-  echo "[upgrade-contract] recovery verification flags are not placed before the positional set ID" >&2
-  exit 1
-}
-if sed -n '/docker exec -i "$A" bash -s -- "$release_id" "$source_version"/,/^INNER$/p' "$REHEARSAL" |
-    grep -Fq 'jq '; then
-  echo "[upgrade-contract] release seeding depends on jq inside the minimal Ubuntu target" >&2
-  exit 1
-fi
+check_retired_routes "$ROOT/server/crates/domains/static/assets/openapi.full.yaml"
 deploy_test_tmp="$(mktemp -d)"
 trap 'rm -rf "$deploy_test_tmp"' EXIT
 deploy_test_names=(
-  test-updater-render.sh
-  test-setjoin-lifecycle.sh
-  test-upgrade-rollback.sh
-  test-install-front-door.sh
+  test-deploy-hardening.sh
+  test-edge-tls-export.sh
+  test-failover-render.sh
+  test-federation-socket.sh
+  test-federation-upgrade.sh
   test-imap-sockets.sh
+  test-install-front-door.sh
+  test-install-provision-render.sh
+  test-livekit-render.sh
+  test-setjoin-lifecycle.sh
+  test-smtp-sockets.sh
+  test-smtp-upgrade.sh
   test-tls-front-socket.sh
   test-tls-front-upgrade.sh
+  test-package-upgrade.sh
+  test-upgrade-rollback.sh
 )
+python3 "$ROOT/scripts/deploy/test-systemd-render.py"
 deploy_test_pids=()
 for idx in "${!deploy_test_names[@]}"; do
   script_name="${deploy_test_names[$idx]}"
-  if [ "$script_name" = "test-install-front-door.sh" ]; then
-    SKIP_UPGRADE_ROLLBACK_TEST=1 bash "$ROOT/deploy/scripts/$script_name" >"$deploy_test_tmp/$idx.log" 2>&1 &
-  else
-    bash "$ROOT/deploy/scripts/$script_name" >"$deploy_test_tmp/$idx.log" 2>&1 &
-  fi
+  bash "$ROOT/deploy/scripts/$script_name" >"$deploy_test_tmp/$idx.log" 2>&1 &
   deploy_test_pids+=("$!")
 done
 deploy_test_failed=0
@@ -376,14 +398,6 @@ done
 if [ "$deploy_test_failed" -ne 0 ]; then
   exit 1
 fi
-for lifecycle_contract in \
-  'install -o root -g root -m 0755' \
-  '/usr/local/sbin/setjoinctl restart'; do
-  grep -Fq "$lifecycle_contract" "$ROOT/deploy/scripts/install.sh" || {
-    echo "[upgrade-contract] installer does not use the fixed lifecycle controller: $lifecycle_contract" >&2
-    exit 1
-  }
-done
 grep -Fq 'Data purge is intentionally not implemented by this command.' \
   "$ROOT/deploy/scripts/setjoin-lifecycle.sh" || {
   echo "[upgrade-contract] lifecycle uninstall no longer fails closed around customer data" >&2
@@ -405,54 +419,6 @@ if grep -Eq '^\| Physical (iOS|Android) device \| OPEN \|' "$continuity_verifica
     }
 fi
 check_rehearsal_u8_eligibility || true
-grep -Fq 'ExecStart={{RUNTIME_DIR}}/setjoin-server' "$ROOT/deploy/setjoin-gateway.service.template" || {
-  echo "[upgrade-contract] gateway unit does not execute setjoin-server in immutable current" >&2; exit 1;
-}
-grep -Fq 'ExecStart={{RUNTIME_DIR}}/setjoin-auth' "$ROOT/deploy/authserver.service.template" || {
-  echo "[upgrade-contract] auth unit does not execute the Rust setjoin-auth in immutable current" >&2; exit 1;
-}
-! grep -Eq '^EnvironmentFile=\{\{DB_CREDENTIALS_FILE\}\}' "$ROOT/deploy/authserver.service.template" || {
-  echo "[upgrade-contract] the Rust auth unit must not load the privileged credential file" >&2; exit 1;
-}
-! grep -Eq 'auth/login' "$ROOT/deploy/authserver.service.template" || {
-  echo "[upgrade-contract] auth readiness must not send credential requests (captcha/tarpit lockout)" >&2; exit 1;
-}
-grep -Fq 'for c in ["sbom", "provenance", "recovery_guide"]' "$ROOT/server/crates/release-format/src/validation.rs" && \
-grep -Fq 'release must contain exactly one {c} artifact' "$ROOT/server/crates/release-format/src/validation.rs" || {
-  echo "[upgrade-contract] release schema does not require the recovery guide" >&2; exit 1;
-}
-grep -Fq 'adopt-current-layout' "$ROOT/deploy/scripts/install.sh" || {
-  echo "[upgrade-contract] installer does not adopt the immutable layout" >&2; exit 1;
-}
-grep -Fq 'install_release_roots' "$ROOT/deploy/scripts/install.sh" || {
-  echo "[upgrade-contract] installer does not deliver release trust roots before adoption" >&2; exit 1;
-}
-grep -Fq 'positional artifact-copy upgrades are disabled' "$ROOT/deploy/scripts/upgrade.sh" || {
-  echo "[upgrade-contract] adopted layout can still enter legacy artifact copy" >&2; exit 1;
-}
-grep -Fq 'setjoin-updater' "$ROOT/scripts/ci/build.sh" || {
-  echo "[upgrade-contract] build front door does not build setjoin-updater" >&2; exit 1;
-}
-for unit_template in \
-  "$ROOT/deploy/setjoin-gateway.service.template" \
-  "$ROOT/deploy/authserver.service.template" \
-  "$ROOT/deploy/setjoind.service.template"; do
-  # Exposure means an ACTIVE unit line carrying a privileged DSN (an
-  # Environment= assignment or a rendered/interpolated credential) — not a
-  # comment naming the variables. The DEPLOY-004 split (b07736bdd) documents
-  # its root-owned 0600 DB_CREDENTIALS_FILE design in template comments;
-  # owner/worker DSN values reach the unit only through that EnvironmentFile,
-  # which is the isolation this contract exists to enforce.
-  if grep -Ev '^[[:space:]]*#' "$unit_template" | \
-      grep -Eq 'DB_OWNER_DSN|DB_UPDATER_DSN|UPDATER_DSN'; then
-    echo "[upgrade-contract] gateway/auth/setjoind unit exposes owner or updater DSN: $unit_template" >&2
-    exit 1
-  fi
-done
-setjoind_template="$ROOT/deploy/setjoind.service.template"
-if grep -Ev '^[[:space:]]*#' "$setjoind_template" | \
-    grep -Eq 'db-credentials\.env|DB_CREDENTIALS_FILE|(/|\{\{)auth\.env|\{\{AUTH_ENV\}\}'; then
-  echo "[upgrade-contract] setjoind unit must never source db-credentials.env or auth.env: $setjoind_template" >&2
-  exit 1
-fi
-echo "upgrade contracts: U-1 through deterministic U7 plus U8 OFF/hardware gates, routes, lifecycle, guides, immutable layout, and units passed"
+bash "$ROOT/deploy/oci/test-compose-upgrade.sh"
+bash "$ROOT/scripts/guards/check-unified-deployment-contracts.sh"
+echo 'Upgrade contracts passed for package lifecycle, listener handoff, recovery and historical holds.'

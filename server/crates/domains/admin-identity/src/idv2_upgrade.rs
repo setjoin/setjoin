@@ -1,8 +1,8 @@
 //! Admin identity (F01) slice `idv2-upgrade`: the identity v2 upgrade, doctor and
 //! diagnostics routes.
-use super::{deadline, envelope, invalid, sql, FAMILY};
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 
 /// Go's `IdentityRuntimeReadiness`, the facts the preflight and doctor reducers weigh.
 #[derive(Clone, Debug)]
@@ -12,13 +12,6 @@ pub struct Runtime {
     pub owner_dsn: bool,
     pub direct_dsn: bool,
     pub authserver: bool,
-}
-
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
 }
 
 fn text(rows: &[setjoin_pg::Row]) -> Result<Option<String>, StatementFailure> {
@@ -150,7 +143,6 @@ pub async fn backfill_start(
                 &rt.authserver,
                 &secrets,
             ],
-            Some(command("identity_upgrade_backfill_start")),
             |rows| text(&rows),
         )
         .await
@@ -183,7 +175,6 @@ pub async fn canary(
             deadline(),
             &sql::IDV2_UPGRADE_CANARY,
             &[&actor, &key, &generation, &enabled, users, &reason],
-            Some(command("identity_upgrade_canary")),
             |rows| text(&rows),
         )
         .await
@@ -206,7 +197,6 @@ pub async fn rollback(
             deadline(),
             &sql::IDV2_UPGRADE_ROLLBACK,
             &[&actor, &reason],
-            Some(command("identity_upgrade_rollback")),
             |rows| text(&rows),
         )
         .await
@@ -237,7 +227,6 @@ pub async fn diagnostic_create(
             deadline(),
             &sql::IDV2_DIAGNOSTIC_CREATE,
             &[&idempotency, &source, &transition, &request, &reason],
-            Some(command("identity_job_create")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -264,7 +253,6 @@ pub async fn diagnostic_delete(
             deadline(),
             &sql::IDV2_DIAGNOSTIC_DELETE,
             &[&job, &reason],
-            Some(command("identity_diagnostic_delete")),
             |rows, _audited| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, bool>(0).ok())
@@ -298,7 +286,6 @@ pub async fn diagnostic_download(
             deadline(),
             &sql::IDV2_DIAGNOSTIC_DOWNLOAD,
             &[&actor, &job],
-            Some(command("identity_diagnostic_download")),
             |rows| match rows.first() {
                 None => Ok(None),
                 Some(row) => Ok(Some(Bundle {
@@ -309,51 +296,4 @@ pub async fn diagnostic_download(
             },
         )
         .await
-}
-
-/// Go's `RequireReason(perm)`: whether `area` is a reason-required area.
-pub async fn reason_required(
-    factory: &TxFactory,
-    admin: &AdminPermissionProof,
-    area: &str,
-) -> bool {
-    factory
-        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
-/// The durable `sensitive_action.reason_missing` row Go writes before its 400.
-pub async fn missing_reason(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    perm: &str,
-    operation: [u8; 16],
-) {
-    let actor = user.user().get();
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("{ip}:{perm}"),
-    );
-    let _ = factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MISSING_REASON_AUDIT,
-            &[&actor, &ip, &perm],
-            Some(command("reason_missing")),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .map(|_| ())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await;
 }

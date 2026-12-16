@@ -1,5 +1,14 @@
-import { Page, type APIRequestContext } from '@playwright/test';
+import type { Page, APIRequestContext } from './fixtures/test';
 import { execFileSync } from 'node:child_process';
+import type { ExpectedErrorRule } from './fixtures/error-guard';
+
+// Chromium denies Playwright's DOM snapshot script even in an empty,
+// sandboxed srcdoc. These two HTML-mail specs assert the empty sandbox and
+// require this exact refusal when recording snapshots. Keep other faults fatal.
+export const sandboxedSnapshot: ExpectedErrorRule = {
+  reason: 'The opaque email frame must refuse the Playwright trace snapshot script',
+  consoleError: /^Blocked script execution in 'about:srcdoc' because the document's frame is sandboxed and the 'allow-scripts' permission is not set\.$/,
+};
 
 const BASE = process.env.E2E_SERVER ?? 'http://localhost:8080';
 const DB_DSN = process.env.E2E_DB_DSN ?? 'postgres://mail:mail@127.0.0.1:5432/mailserver_e2e';

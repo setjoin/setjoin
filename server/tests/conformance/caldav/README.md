@@ -1,41 +1,31 @@
-# CalDAV HTTP oracle (#426)
+# Live CalDAV tests
 
-Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
+From `server`, run `cargo test --locked -p setjoind --test caldav -- --test-threads=1`
+with the assigned disposable PostgreSQL database, request, direct and worker pools,
+and `REQUIRE_DB=1`. Use the isolated lane setup in CI. The suite temporarily
+changes triggers and functions inside each exclusive fixture database.
 
-`setjoin-gateway --test caldav` records the real frozen Go handler through the
-front door and replays its immutable observations against native Rust with no
-Go upstream. Each case owns two accounts with divergent user/mailbox ids and
-observes HTTP bytes, both accounts' rows, audit and NOTIFY. Run with the assigned
-disposable schema, `TEST_DB_DSN`, `DB_DSN`, `DB_DIRECT_DSN`, `DB_APP_DSN`,
-`REQUIRE_DB=1` and `--test-threads=1`.
+Set `SETJOIN_DAV_PYTHON` to the Python interpreter with `caldav==3.7.0` on the
+test host. The default is `python3`. `live-client.py` opens two sessions against
+a loopback relay. `real_client_sessions` uses the in-process gateway and
+`executable_client_sessions` boots `setjoind` with the production route table.
+The relay supplies fixture admission and passes each request to that server.
+The client has no database configuration or signing material.
 
-Recording sets `GOFREE_RECORD_GO_BINARY` to a covered `mailserverd` and
-`GOFREE_GO_SOURCE` to its source commit. Preserve `/root/go/pkg/mod` when using a
-copied Go build cache. On the shared host, the Microsoft Graph models dependency
-needs `-gcflags=github.com/microsoftgraph/msgraph-sdk-go/models=-N -l`; it is not
-exercised by CalDAV. Instrument `setjoin.com/mailserver/internal/caldav`,
-`setjoin.com/mailserver/internal/webdav` and `setjoin.com/mailserver/cmd/mailserverd`.
-`GOFREE_RESOURCE_PREFIX=gofree-cal4` namespaces every recording container.
+The nine requests include discovery, the unmounted principal path returning
+404, and configured calendar lookup, create, GET, two REPORT queries, update
+and delete. Check request order, conditional headers and client results.
+Validate each HTTP response and committed changes before letting the client
+continue. The dedicated operation tests also cover rejected requests, repeat
+calls, scoped timezones, recurrence, body limits and both calendars.
 
-`record-client.py` captures actual python-caldav 3.7.0 discovery and configured
-calendar traffic. The `real_client_sessions` test replays both complete sessions, including
-request bodies, conditional headers, responses, committed effects and NOTIFY,
-without Python or a Go upstream. Recording alone needs the pinned Python venv
-at `test-results/gofree-cal4/python` (python-caldav 3.7.0).
+Expectations come from the seeded accounts, request and business contract.
+Validate XML properties and status blocks, iCalendar bytes, generated ETags
+and timestamps, both accounts' durable rows, receipts, queue, audit and wakes.
+Scheduling POST is unsupported and no CalDAV write publishes iMIP mail.
 
-`mutants_*` proves the HTTP/effect oracle rejects missing audit, missing
-notification, a removed tenant predicate, and a double calendar-state bump.
-The first two replace/restore canonical function definitions in the assigned
-disposable DB; the state mutant installs/removes a task-named trigger. The
-read mutant changes the real PostgreSQL Parse frame, counts its hits, and must
-reach the recorded foreign resource. No production mutation hook is installed.
-
-The bundled `/caldav/` entry is ON. `executable_client_sessions` repeats the
-client transcript against production startup with shared admission and no Go
-mail upstream. Replay requires zero total Go proxies. `status_mutant_*` plants
-one changed status per catalog command. Entitlement floors exercise denial before
-target/body processing; success here means successful enforcement (403).
-PUT/DELETE `*-row-effects.json` files are exact extracts of `observation.effects`
-from the immutable HTTP recordings and are checked during normal replay. Go
-CalDAV does not enqueue iMIP mail, so the observed queue stays empty; scheduling
-POST and MKCALENDAR retain their recorded 405/403 parity limitations.
+PostgreSQL fault tests independently suppress audit or notifications, double a
+state bump, reject individual reducer items and cut the transport on either
+side of COMMIT. Rejected items never produce a successful HTTP acknowledgment.
+After a lost COMMIT, look up the operation under fresh actor authority. The
+access-scope case compares requests by both fixture actors.

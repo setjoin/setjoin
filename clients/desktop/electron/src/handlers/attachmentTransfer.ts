@@ -9,6 +9,9 @@ import type { HandlerMap } from './db';
 
 export function makeAttachmentTransferHandlers(native: NativeBinding, session: Session): HandlerMap {
 	const active = new Map<string, AbortController>();
+	// SyncCoordinator serializes native work. Keep at most one bounded range
+	// while the renderer rechecks its revocation fence and device policy.
+	let staged: { id: string; range: AttachmentRange; bytes: Uint8Array; origin: string; ath: string; signal: AbortSignal } | undefined;
 
 	async function context() {
 		const origin = enrolledGatewayOrigin(native);
@@ -19,7 +22,7 @@ export function makeAttachmentTransferHandlers(native: NativeBinding, session: S
 	}
 
 	async function run<T>(id: unknown, origin: unknown, work: (origin: () => string, signal: AbortSignal) => Promise<T>): Promise<T> {
-		if (typeof id !== 'string' || !/^[a-z0-9-]{36}$/.test(id) || active.has(id)) throw new Error('invalid mail request id');
+		if (typeof id !== 'string' || !/^[a-z0-9-]{36}$/.test(id) || active.has(id) || staged?.id === id) throw new Error('invalid mail request id');
 		const controller = new AbortController();
 		active.set(id, controller);
 		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
@@ -36,28 +39,64 @@ export function makeAttachmentTransferHandlers(native: NativeBinding, session: S
 		}
 	}
 
+	async function download(requireOrigin: () => string, signal: AbortSignal, range: unknown, proof: unknown) {
+		if (!range || typeof range !== 'object' || (proof !== undefined && typeof proof !== 'string')) {
+			throw new Error('invalid attachment transfer');
+		}
+		return downloadAttachmentRange(requireOrigin(), range as AttachmentRange, signal,
+			(url, init) => {
+				const headers = new Headers(init.headers);
+				if (proof) headers.set('DPoP', proof);
+				return session.fetch(url, { ...init, headers });
+			},
+			(url, init) => {
+				requireOrigin();
+				return session.fetch(url, init);
+			});
+	}
+
 	return {
 		attachment_transfer_context: context,
 		native_mail_read: (id, origin, request) =>
 			run(id, origin, (approved, signal) => readNativeMail(session, approved(), request as NativeMailRead, signal)),
-		attachment_transfer_read: (id, origin, range, proof) => {
-			if (!range || typeof range !== 'object' || (proof !== undefined && typeof proof !== 'string')) {
-				throw new Error('invalid attachment transfer');
+		attachment_transfer_read: (id, origin, range, proof) =>
+			run(id, origin, (approved, signal) => download(approved, signal, range, proof)),
+		attachment_cache_offset: (sha, size) => {
+			if (typeof sha !== 'string' || !/^[a-f0-9]{64}$/.test(sha) || typeof size !== 'number' ||
+				!Number.isSafeInteger(size) || size <= 0 || size > 8 * 1024 ** 3) throw new Error('invalid attachment');
+
+			return native.attachmentCacheOffset(sha, size);
+		},
+		attachment_cache_stage: (id, origin, range, proof) => run(id, origin, async (approved, signal) => {
+			const before = await context();
+			const bytes = await download(approved, signal, range, proof);
+			const after = await context();
+			if (after.ath !== before.ath || before.origin !== approved()) throw new Error('attachment session changed');
+			staged = { id: id as string, range: range as AttachmentRange, bytes, signal, ...before };
+			signal.addEventListener('abort', () => {
+				if (staged?.signal === signal) staged = undefined;
+			}, { once: true });
+		}),
+		attachment_cache_commit: async id => {
+			const item = staged;
+			if (!item || item.id !== id) throw new Error('no staged attachment range');
+			try {
+				const current = await context();
+				item.signal.throwIfAborted();
+				if (item !== staged || current.origin !== item.origin || current.ath !== item.ath ||
+					enrolledGatewayOrigin(native) !== item.origin) throw new Error('attachment session changed');
+
+				const { sha, size, start } = item.range;
+				return native.attachmentCacheAppend(sha, size, start, Buffer.from(item.bytes));
+			} finally {
+				if (staged === item) staged = undefined;
 			}
-			return run(id, origin, (requireOrigin, signal) =>
-				downloadAttachmentRange(requireOrigin(), range as AttachmentRange, signal,
-					(url, init) => {
-						const headers = new Headers(init.headers);
-						if (proof) headers.set('DPoP', proof);
-						return session.fetch(url, { ...init, headers });
-					},
-					(url, init) => {
-						requireOrigin();
-						return session.fetch(url, init);
-					}));
 		},
 		attachment_transfer_cancel: id => {
-			if (typeof id === 'string') active.get(id)?.abort();
+			if (typeof id === 'string') {
+				active.get(id)?.abort();
+				if (staged?.id === id) staged = undefined;
+			}
 		},
 	};
 }

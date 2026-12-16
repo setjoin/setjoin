@@ -1,4 +1,4 @@
--- Disposable gofree_e2e_imap2 only (#344). Divergent IDs 9344xxx. Alice owns the
+-- Disposable IMAP fixture 2 only (#344). Divergent IDs 9344xxx. Alice owns the
 -- messages under test; Bob owns one message so a cross-mailbox leak is visible.
 INSERT INTO domains(id,name,is_local) VALUES (9344001,'imap2.test',true);
 INSERT INTO users(id,username,email,display_name,domain_id,password_hash,enabled) VALUES
@@ -16,7 +16,7 @@ INSERT INTO tags(mailbox_id,name,imap_expose,imap_uid_validity,imap_uid_next) VA
  (9344021,'Label',true,5555,1);
 
 -- Alice's Inbox, ascending by UID with gaps (3,5,11,12,14,20). The NULL-column rows
--- frozen Go cannot scan are added by the null-columns session's sql actions.
+-- are added by the nullable-message-fields session's SQL actions.
 INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,
   body_text,size_bytes,is_read,is_flagged,is_answered,is_draft,is_deleted,thread_id,imap_uid,raw_ref,received_at) VALUES
  (9344101,9344021,0,'<mid-3@imap2.test>','Hello','bob@example.org','["alice@imap2.test"]','[]',

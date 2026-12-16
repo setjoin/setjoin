@@ -2,7 +2,7 @@
 //! only the same named system_config keys Go exposes to ordinary members.
 use setjoin_authz::principals::{OwnerCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
 
 use crate::sql;
@@ -14,6 +14,14 @@ pub struct Delegated {
     pub aliases: Vec<String>,
 }
 
+fn invalid_row() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid session row".into(),
+    }
+}
+
 pub async fn delegated(
     tx_factory: &TxFactory,
     read: &ReadCapability,
@@ -22,20 +30,19 @@ pub async fn delegated(
     let mailbox = read.mailbox().get();
     let mut tx = tx_factory.begin_mailbox_read(read).await?;
     let rows = tx
-        .query_iterated_contract(&sql::SESSION_DELEGATED, &[&user, &mailbox])
+        .query_contract(&sql::SESSION_DELEGATED, &[&user, &mailbox])
         .await?;
     tx.finish().await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| {
-            Some(Delegated {
-                id: r.try_get(0).ok()?,
-                email: r.try_get(1).ok()?,
-                grants: r.try_get(2).ok()?,
-                aliases: r.try_get(3).ok()?,
+    rows.into_iter()
+        .map(|r| {
+            Ok(Delegated {
+                id: r.try_get(0).map_err(|_| invalid_row())?,
+                email: r.try_get(1).map_err(|_| invalid_row())?,
+                grants: r.try_get(2).map_err(|_| invalid_row())?,
+                aliases: r.try_get(3).map_err(|_| invalid_row())?,
             })
         })
-        .collect())
+        .collect()
 }
 
 pub async fn effective_caps(
@@ -133,15 +140,13 @@ pub async fn sod_class(
 ) -> Result<String, StatementFailure> {
     let uid = user.user().get();
     let mut tx = tx_factory.begin_user_read(user).await?;
-    let rows = tx
-        .query_iterated_contract(&sql::SESSION_SOD_CLASS, &[&uid])
-        .await?;
+    let rows = tx.query_contract(&sql::SESSION_SOD_CLASS, &[&uid]).await?;
     tx.finish().await?;
     let classes: std::collections::BTreeSet<String> = rows
         .iter()
-        .filter_map(|r| r.try_get::<_, String>(0).ok())
-        .filter(|s| !s.is_empty())
-        .collect();
+        .map(|r| r.try_get::<_, String>(0).map_err(|_| invalid_row()))
+        .filter(|s| !matches!(s, Ok(value) if value.is_empty()))
+        .collect::<Result<_, _>>()?;
     Ok(if classes.len() == 1 {
         classes.into_iter().next().unwrap()
     } else {
@@ -165,10 +170,6 @@ pub async fn register_device(
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &sql::SESSION_REGISTER_DEVICE,
             &[&mailbox, &fingerprint, &platform],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "session.device",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

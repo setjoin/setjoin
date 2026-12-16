@@ -409,9 +409,9 @@ async fn decoder_failure_releases_the_slot() {
 }
 
 #[test]
-fn cc_payload_escapes_like_go() {
+fn cc_payload_escapes_quotes_but_preserves_text() {
     assert_eq!(
         cc_payload("s", "p<1>", "a&b \"q\"", true),
-        r#"{"t":"cc","sid":"s","p":"p\u003c1\u003e","text":"a\u0026b \"q\"","final":true}"#
+        r#"{"t":"cc","sid":"s","p":"p<1>","text":"a&b \"q\"","final":true}"#
     );
 }

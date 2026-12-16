@@ -5,6 +5,7 @@
 //! Authority comes from sealed principals (`UserPrincipal`, `AdminPermissionProof`) minted by
 //! `TxFactory`; path ids and bodies name targets but never grant authority.
 #![forbid(unsafe_code)]
+pub mod acme;
 pub mod airgap;
 pub mod alerts;
 pub mod apps;
@@ -12,23 +13,30 @@ pub mod auth_methods;
 pub mod branding;
 pub mod config;
 pub mod deploy;
+pub mod discovery;
 pub mod dns;
 pub mod domains;
 pub mod features;
 pub mod federation;
 pub mod health;
+pub mod health_alerts;
+pub mod http;
 pub mod jit;
 pub mod jobs;
 pub mod monitor;
 mod registry_data;
+pub mod secevents;
+pub mod setup_control;
 pub mod sod;
 pub mod sql;
 pub mod storage;
+pub mod storage_runtime;
 mod switch_descriptions;
 pub mod system;
+pub mod telemetry;
 pub mod terms;
 pub mod updates;
-pub mod upgrades;
+pub mod webhook;
 pub mod webhook_secret;
 pub mod webhooks;
 pub mod welcome;
@@ -42,7 +50,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F08";
@@ -96,17 +104,6 @@ pub const DOMAINS_WRITE: [&str; 1] = ["domains.write"];
 /// `requireFederationManage`.
 pub const FEDERATION_MANAGE: [&str; 1] = ["federation.manage"];
 
-/// Go's `encoding/json` key folding (ASCII case plus the two Unicode simple folds).
-pub(crate) fn fold_key(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
 pub(crate) fn invalid() -> StatementFailure {
     StatementFailure {
         sqlstate: None,
@@ -121,11 +118,7 @@ pub(crate) fn invalid() -> StatementFailure {
 pub async fn storage_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("storage-scoped-grant-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &["system.config"]).await
 }
 
@@ -133,11 +126,7 @@ pub async fn storage_org_wide(
 pub async fn upgrade_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("upgrade-scoped-grant-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &SYSTEM_UPGRADE).await
 }
 
@@ -146,11 +135,7 @@ pub async fn upgrade_org_wide(
 pub async fn storage_read_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("storage-read-scoped-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &MAIL_CONSOLE).await
 }
 
@@ -192,13 +177,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -221,7 +199,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -233,15 +210,13 @@ pub async fn console_denied(
         .await
 }
 
-/// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
-
+/// Encode a single JSON string without changing valid Unicode text.
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
 pub fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 
 #[allow(dead_code)]
@@ -289,7 +264,6 @@ pub async fn missing_reason(
             deadline(),
             &sql::MISSING_REASON,
             &[&actor_id, &ip, &perm],
-            Some(command("reason_missing")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

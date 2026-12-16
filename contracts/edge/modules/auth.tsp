@@ -372,9 +372,78 @@ model ImpersonateUserResponse {
 
 // ── Interface ────────────────────────────────────────────────────────────
 
+model OidcCompletionForm {
+  @doc("Pending authorization request ID, up to 256 UTF-8 bytes.")
+  id: string;
+  @doc("Token from the confirmation form, bound to this request and browser session.")
+  csrf: string;
+}
+
+model OidcCompletionRedirect {
+  @statusCode statusCode: 302;
+  @header("Location") location: string;
+}
+
+model OidcProvider {
+  name: string;
+}
+
+model OidcProviderList {
+  providers: OidcProvider[];
+}
+
+model IdentityLinkRedirect {
+  @statusCode statusCode: 303;
+  @header("Location") location: string;
+  @header("content-type") contentType: "text/html";
+  @body body: string;
+}
+
+alias IdentityLinkResult =
+  | IdentityLinkRedirect
+  | BadRequestProblem
+  | UnauthorizedProblem
+  | ForbiddenProblem
+  | NotFoundTextResponse
+  | ConflictProblem
+  | UnprocessableEntityProblem
+  | TooManyRequestsProblem
+  | ServiceUnavailableProblem;
+
 @tag("Auth")
 @route("/auth")
 interface AuthApi {
+  @doc("List the configured OIDC provider names for the sign-in screen.")
+  @get
+  @route("/oidc/providers")
+  listOidcProviders(): OidcProviderList | TooManyRequestsProblem | ServiceUnavailableProblem;
+
+  @doc("Finish an OIDC link in the same browser session that initiated it.")
+  @get
+  @route("/oidc/link/complete")
+  completeOidcLink(@query provider: string, @query token: string): IdentityLinkResult;
+
+  @doc("Finish a SAML link in the same browser session that initiated it.")
+  @get
+  @route("/saml/{idp}/link/complete")
+  completeSamlLink(@path idp: string, @query token: string): IdentityLinkResult;
+
+  @doc("Submit the signed-in user's confirmation and continue at the authorization callback. The encoded form is limited to 8192 bytes.")
+  @post
+  @route("/oidc/op/complete")
+  completeOidcAuthorization(
+    @header("content-type") contentType: "application/x-www-form-urlencoded",
+    @body form: OidcCompletionForm,
+  ):
+    | OidcCompletionRedirect
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundTextResponse
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
   @doc("Return the currently authenticated user profile and session metadata.")
   @get
   @route("/me")
@@ -486,7 +555,7 @@ interface AuthApi {
     | UnsupportedMediaTypeProblem
     | LockedProblem
     | TooManyRequestsProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Prove possession of an enrolled TOTP authenticator to mint a re-auth grant.")

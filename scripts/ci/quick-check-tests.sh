@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs `cargo test --lib -p PKG [-- FILTER...]` and proves tests really executed.
 #   quick-check-tests.sh run PKG [FILTER...]   (cwd: repo root; filters must not start with '-')
-#   quick-check-tests.sh verify [--filtered]    libtest output on stdin; with --filtered (a test filter was
+#   quick-check-tests.sh suite PKG TARGET [FILTER...]   require nonempty, unskipped integration results
+#   quick-check-tests.sh verify [--filtered|--required]    libtest output on stdin; with --filtered (a test filter was
 #                                               given) exit 0 only if passed+failed > 0; without it zero is fine
 #   quick-check-tests.sh selftest               fixture checks, no cargo needed
 #   quick-check-tests.sh fmt FILE...            rustfmt each file in isolation (stdin; ignores `mod x;` children)
@@ -18,6 +19,13 @@ verify() {
   skips="$(grep -cE '[A-Z][A-Z0-9-]*-SKIP \(reason=' <<<"$log" || true)"
   passed="${passed:-0}"; failed="${failed:-0}"
   echo "quick-check-tests: executed=$((passed + failed)) passed=$passed failed=$failed skip_markers=$skips"
+  if [[ "${1:-}" == --required ]]; then
+    if [[ "$passed" -eq 0 || "$failed" -gt 0 || "$skips" -gt 0 ]] ||
+      ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' <<<"$log"; then
+      echo "quick-check-tests: FAIL: a required suite was empty, ignored, skipped or failed" >&2
+      return 1
+    fi
+  fi
   if [ $((passed + failed)) -eq 0 ]; then
     # Zero is only suspicious when a filter was given (misspelled filter). A crate whose lib has
     # no unit tests and no filter legitimately executes none.
@@ -67,6 +75,17 @@ run() {
   rm -f "$tmp"; return "$rc"
 }
 
+suite() (
+  set -euo pipefail
+  local pkg="$1" target="$2" tmp
+  shift 2
+  cd "$(dirname "$0")/../../server"
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  REQUIRE_DB=1 cargo test --locked -p "$pkg" --test "$target" -- "$@" 2>&1 | tee "$tmp"
+  verify --required <"$tmp"
+)
+
 # Format-check each file in isolation: rustfmt on stdin does not follow `mod x;` children, so a
 # file that declares modules is not failed for pre-existing unformatted files it did not add.
 fmtcheck() {
@@ -89,6 +108,10 @@ selftest() {
     out="$(printf '%s\n' "$3" | verify ${4:-} 2>&1)"; local rc=$?
     if [ "$rc" -eq "$2" ]; then echo "ok   $1"; else echo "FAIL $1 (rc=$rc want $2): $out"; fails=1; fi
   }
+  expect required-green 0 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.02s' --required
+  expect required-zero 1 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.02s' --required
+  expect required-ignored 1 'test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 0.02s' --required
+  expect required-skip 1 $'CONFORMANCE-SKIP (reason=no-db)\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s' --required
   expect zero-run-filtered 1 $'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s' --filtered
   expect zero-run-no-filter 0 $'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
   expect listing-only 1 $'a::b: test\nc::d: test\n\n2 tests, 0 benchmarks' --filtered
@@ -123,8 +146,9 @@ selftest() {
 
 case "${1:-}" in
   run) shift; run "$@" ;;
+  suite) shift; suite "$@" ;;
   verify) shift; verify "$@" ;;
   fmt) shift; fmtcheck "$@" ;;
   selftest) selftest ;;
-  *) echo "usage: $0 run PKG [FILTER...]|verify|fmt FILE...|selftest" >&2; exit 2 ;;
+  *) echo "usage: $0 run PKG [FILTER...]|suite PKG TARGET [FILTER...]|verify|fmt FILE...|selftest" >&2; exit 2 ;;
 esac

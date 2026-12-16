@@ -42,8 +42,7 @@ fn pem_block(kind: &str, der: &[u8]) -> Vec<u8> {
     text.push_str(&format!("-----END {kind}-----\n"));
     text.into_bytes()
 }
-// Only inspect the outer MAC algorithm. Go's PKCS#12 decoder accepts SHA-1,
-// whereas the Rust decoder also supports newer files; retain the Go boundary.
+// This APNs interface accepts PKCS#12 bundles with an outer SHA-1 MAC.
 fn mac_oid(data: &[u8]) -> Option<String> {
     let root = fields(data)?;
     let pfx = fields(root.first()?.1)?;
@@ -122,8 +121,8 @@ pub(crate) async fn send(
             .http2_prior_knowledge()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(60));
-        #[cfg(feature = "oracle-loopback")]
-        let builder = if let Some(addr) = std::env::var("MAILCTL_ORACLE_APNS_ADDR")
+        #[cfg(feature = "test-loopback")]
+        let builder = if let Some(addr) = std::env::var("MAILCTL_TEST_APNS_ADDR")
             .ok()
             .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
             .filter(|a| a.ip().is_loopback())

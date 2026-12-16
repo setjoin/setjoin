@@ -1,0 +1,65 @@
+-- A late audit or queue failure must abort the entire command, including
+-- the generation increment and both passes of a reorder.
+BEGIN;
+SELECT plan(17);
+SELECT mk_account('policy-rollback') AS mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :mb \gset
+INSERT INTO admin_role_groups(name, permissions) VALUES ('policy-faults', ARRAY['approvals.manage'])
+RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by) VALUES (:actor, :grp, :actor);
+INSERT INTO approval_policies(consumer_type, name, priority, conditions, approver_spec)
+VALUES ('guest.invite', 'first', 7, '{}', '{"kind":"manager"}') RETURNING id AS first \gset
+INSERT INTO approval_policies(consumer_type, name, priority, conditions, approver_spec)
+VALUES ('guest.invite', 'second', 9, '{}', '{"kind":"manager"}') RETURNING id AS second \gset
+CREATE TEMP TABLE saved_policies AS SELECT * FROM approval_policies WHERE consumer_type = 'guest.invite';
+CREATE TEMP TABLE commands AS SELECT * FROM (VALUES
+ ('create', format('SELECT rust_approval_policy_create(%s,%L,NULL)', :actor,
+   '{"consumerType":"guest.invite","name":"new","conditions":{},"approverSpec":{"kind":"default_admin"}}')),
+ ('update', format('SELECT rust_approval_policy_update(%s,%s,%L,NULL)', :actor, :first, '{"name":"changed"}')),
+ ('delete', format('SELECT rust_approval_policy_delete(%s,%s,NULL)', :actor, :first)),
+ ('reorder', format('SELECT rust_approval_policy_reorder(%s,%L,NULL)', :actor,
+    jsonb_build_object('consumerType','guest.invite','orderedIds',jsonb_build_array(:second,:first))))
+) c(verb, command);
+GRANT SELECT ON commands TO setjoin_app;
+SELECT set_config('app.current_user_id', :actor::text, true);
+
+CREATE FUNCTION pg_temp.fail_policy_write() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'failure after insert into %', TG_TABLE_NAME;
+END;
+$$;
+CREATE TRIGGER fail_policy_audit AFTER INSERT ON admin_audit_log
+  FOR EACH ROW WHEN (NEW.target_type = 'approval_policy') EXECUTE FUNCTION pg_temp.fail_policy_write();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(command, 'P0001', 'failure after insert into admin_audit_log', verb || ' fails on audit error')
+  FROM commands;
+RESET ROLE;
+DROP TRIGGER fail_policy_audit ON admin_audit_log;
+SELECT results_eq($$SELECT * FROM approval_policies WHERE consumer_type = 'guest.invite' ORDER BY id$$,
+                  $$SELECT * FROM saved_policies ORDER BY id$$, 'audit error rolls back complete domain rows');
+SELECT is((SELECT generation FROM approval_policy_generations WHERE consumer_type = 'guest.invite'),
+          0::bigint, 'audit error rolls back generation');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id = :actor AND target_type = 'approval_policy'),
+          0::bigint, 'no partial audit survives');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_policy_changed'),
+          0::bigint, 'no orphaned intent survives');
+
+CREATE TRIGGER fail_policy_notify AFTER INSERT ON notify_intents
+  FOR EACH ROW WHEN (NEW.channel = 'approval_policy_changed') EXECUTE FUNCTION pg_temp.fail_policy_write();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(command, 'P0001', 'failure after insert into notify_intents', verb || ' fails on intent error')
+  FROM commands;
+RESET ROLE;
+DROP TRIGGER fail_policy_notify ON notify_intents;
+SELECT results_eq($$SELECT * FROM approval_policies WHERE consumer_type = 'guest.invite' ORDER BY id$$,
+                  $$SELECT * FROM saved_policies ORDER BY id$$, 'intent error rolls back complete domain rows');
+SELECT is((SELECT generation FROM approval_policy_generations WHERE consumer_type = 'guest.invite'),
+          0::bigint, 'intent error rolls back generation');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id = :actor AND target_type = 'approval_policy'),
+          0::bigint, 'intent error rolls back audit');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_policy_changed'),
+          0::bigint, 'failed notification rolls back the intent itself');
+SELECT lives_ok((SELECT command FROM commands WHERE verb = 'reorder'),
+                'a valid command still succeeds after the injected failures are removed');
+SELECT * FROM finish();
+ROLLBACK;

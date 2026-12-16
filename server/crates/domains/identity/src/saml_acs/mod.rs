@@ -27,7 +27,7 @@ impl Fail {
 
 /// Verify the message and apply every check; `xml` is the already base64-decoded body.
 pub fn process(xml_bytes: &[u8], keys: &[PinnedKey], expect: &Expect<'_>) -> Result<Claims, Fail> {
-    if xml_bytes.len() > xml::MAX_XML && !crate::mutants::on("saml-xml-uncapped") {
+    if xml_bytes.len() > xml::MAX_XML {
         return Err(Fail::new("oversize", "XML exceeds the size cap"));
     }
     let text =
@@ -54,15 +54,12 @@ pub fn process(xml_bytes: &[u8], keys: &[PinnedKey], expect: &Expect<'_>) -> Res
                     .find(|c| xml::is_el(*c, xml::SAMLP, "StatusCode"))
             })
             .and_then(|c| c.attribute("Value"));
-        if status != Some("urn:oasis:names:tc:SAML:2.0:status:Success")
-            && !crate::mutants::on("saml-status")
-        {
+        if status != Some("urn:oasis:names:tc:SAML:2.0:status:Success") {
             return Err(Fail::new("status", "the IdP did not report success"));
         }
         if root
             .attribute("Destination")
             .is_some_and(|d| d != expect.acs_url)
-            && !crate::mutants::on("saml-destination")
         {
             return Err(Fail::new("destination", "Destination is not this ACS"));
         }

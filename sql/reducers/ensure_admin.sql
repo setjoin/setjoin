@@ -1,5 +1,8 @@
 -- audit: EXEMPT bootstrap/seed helper outside WP3 MUST classes
-CREATE OR REPLACE FUNCTION ensure_default_admin(p_email TEXT, p_password_hash TEXT) RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION ensure_default_admin(p_email TEXT, p_password_hash TEXT) RETURNS JSONB
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
   v_domain_name TEXT;
   v_domain_id   BIGINT;
@@ -68,4 +71,31 @@ BEGIN
     'domain', v_domain_name
   );
 END;
-$$ LANGUAGE plpgsql;
+$$;
+
+DO $ensure_admin_acl$
+DECLARE
+  v_create BOOLEAN := FALSE;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_worker') THEN
+    v_create := has_schema_privilege('setjoin_worker', 'public', 'CREATE');
+    IF NOT v_create THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+    END IF;
+    ALTER FUNCTION public.ensure_default_admin(TEXT, TEXT) OWNER TO setjoin_worker;
+    IF NOT v_create THEN
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+  END IF;
+  REVOKE ALL ON FUNCTION public.ensure_default_admin(TEXT, TEXT) FROM PUBLIC;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_app') THEN
+    REVOKE ALL ON FUNCTION public.ensure_default_admin(TEXT, TEXT) FROM setjoin_app;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_worker') THEN
+    REVOKE ALL ON FUNCTION public.ensure_default_admin(TEXT, TEXT) FROM setjoin_worker;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_owner') THEN
+    GRANT EXECUTE ON FUNCTION public.ensure_default_admin(TEXT, TEXT) TO setjoin_owner;
+  END IF;
+END;
+$ensure_admin_acl$;

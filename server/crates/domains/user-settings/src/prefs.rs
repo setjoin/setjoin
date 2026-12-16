@@ -1,6 +1,6 @@
 //! Slice `settings-b` (#307): `/user/notification-preferences`, `/user/vip-senders`,
 //! `/user/automatic-replies` and `/user/approval-delegation` (GET and PUT each).
-use super::{command, deadline, done, invalid, mailbox_envelope, s, user_envelope};
+use super::{deadline, done, invalid, mailbox_envelope, s, user_envelope};
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
@@ -11,44 +11,6 @@ pub fn valid_read_receipt_policy(v: &str) -> bool {
 }
 pub fn valid_chat_notifications(v: &str) -> bool {
     matches!(v, "all" | "mentions" | "off")
-}
-
-pub fn go_uuid(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
-    let (text, plain): (&[u8], bool) = match b.len() {
-        36 => (b, false),
-        45 if b[..9].eq_ignore_ascii_case(b"urn:uuid:") => (&b[9..], false),
-        38 => (&b[1..], false),
-        32 => (b, true),
-        _ => return None,
-    };
-    let mut hex = Vec::with_capacity(32);
-    if plain {
-        for c in text {
-            hex.push(*c);
-        }
-    } else {
-        if [8, 13, 18, 23].iter().any(|i| text[*i] != b'-') {
-            return None;
-        }
-        for (i, c) in text.iter().take(36).enumerate() {
-            if ![8, 13, 18, 23].contains(&i) {
-                hex.push(*c);
-            }
-        }
-    }
-    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let l = String::from_utf8(hex).ok()?.to_ascii_lowercase();
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &l[..8],
-        &l[8..12],
-        &l[12..16],
-        &l[16..20],
-        &l[20..]
-    ))
 }
 
 pub async fn notification_get(
@@ -86,8 +48,8 @@ pub async fn notification_get(
         );
         Some(out)
     };
-    let items: Vec<String> = rows.iter().filter_map(render).collect();
-    Ok(done(format!("{{\"preferences\":[{}]}}", items.join(","))))
+    let items = super::render_rows(&rows, render)?;
+    Ok(done(format!("{{\"preferences\":[{}]}}", items)))
 }
 
 #[derive(Default)]
@@ -139,7 +101,6 @@ pub async fn notification_put(
                 &b.read_receipt_policy,
                 &b.chat_notifications,
             ],
-            Some(command("notification.put")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -169,7 +130,7 @@ pub async fn vip_get(
         .first()
         .and_then(|r| r.try_get(0).ok())
         .ok_or_else(invalid)?;
-    let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let list: Vec<String> = serde_json::from_str(&raw).map_err(|_| invalid())?;
     Ok(done(format!(
         "{{\"senders\":[{}]}}",
         list.iter().map(|t| s(t)).collect::<Vec<_>>().join(",")
@@ -192,7 +153,6 @@ pub async fn vip_put(
             deadline(),
             &crate::sql::VIP_PUT,
             &[&uid, &email, &vip],
-            Some(command("vip.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -200,15 +160,17 @@ pub async fn vip_put(
 
 // ---- automatic replies ----
 
-pub async fn primary_mailbox(factory: &TxFactory, user: &UserPrincipal) -> Option<i64> {
+pub async fn primary_mailbox(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
     let uid = user.user().get();
     factory
         .run_user_read_contract(user, &crate::sql::PRIMARY_MAILBOX, &[&uid])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+        .await?
+        .first()
+        .map(|r| r.try_get(0).map_err(|_| invalid()))
+        .transpose()
 }
 
 pub const VACATION_DEFAULT: &str = "{\"enabled\":false,\"subject\":\"\",\"body_internal\":\"\",\"body_internal_html\":\"\",\"body_external\":\"\",\"body_external_html\":\"\",\"start_date\":null,\"end_date\":null,\"external_audience\":\"all\"}";
@@ -267,7 +229,7 @@ pub fn valid_external_audience(v: &str) -> bool {
     matches!(v, "all" | "contacts" | "none")
 }
 
-/// Go's `SELECT set_vacation(...)` on the caller's primary mailbox.
+/// Save automatic replies under the primary mailbox capability.
 pub async fn vacation_put(
     factory: &TxFactory,
     cap: &MutateCapability,
@@ -298,7 +260,6 @@ pub async fn vacation_put(
                 &b.end_date,
                 &b.external_audience,
             ],
-            Some(command("vacation.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -327,17 +288,6 @@ pub fn parse_delegation_get(rows: &[Row]) -> Result<String, StatementFailure> {
     )))
 }
 
-pub async fn delegation_get(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-) -> Result<String, StatementFailure> {
-    let uid = user.user().get();
-    let rows = factory
-        .run_user_read_contract(user, &crate::sql::DELEGATION_GET, &[&uid])
-        .await?;
-    parse_delegation_get(&rows)
-}
-
 pub async fn delegation_put(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -359,7 +309,6 @@ pub async fn delegation_put(
             deadline(),
             &crate::sql::DELEGATION_PUT,
             &[&uid, &delegate, starts, ends],
-            Some(command("delegation.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await

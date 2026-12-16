@@ -18,10 +18,7 @@
 #                       the template clone (verifies catalog/seed fingerprint, truncates
 #                       dirty initially-empty tables, restores sequences; any failure or
 #                       drift triggers fail-safe DROP + CREATE DATABASE ... TEMPLATE)
-#   $LANE_COVERAGE_MAP  optional TSV `<binary_id>\t<test_name>\t<eid1,eid2,...>` from
-#                       lane-shard-plan.py for single-pass coverage capture
-#   $LANE_COVERAGE_PROF_DIR optional directory for batched per-case sparse profiles
-#                       (`cases/<eid>/<case_key>.profdata` + `<case_key>.case`, lock-free)
+#   $LANE_SHARD_COVERAGE_PROF_DIR optional directory for native per-case LLVM profiles
 #   $LANE_LLVM_PROFDATA optional path to `llvm-profdata` (resolved automatically if unset)
 #
 # Pooled slot DBs are verified and reset (or re-cloned on failure/drift) BEFORE releasing
@@ -33,8 +30,7 @@ set -u
 : "${LANE_ADMIN_DSN:?LANE_ADMIN_DSN is required}" "${LANE_TEMPLATE_DB:?LANE_TEMPLATE_DB is required}" "${LANE_BASE_DB:?LANE_BASE_DB is required}"
 prefix="${LANE_DB_PREFIX:-gofree_e2e_lane_}"
 key="${NEXTEST_BINARY_ID:-?}|${NEXTEST_TEST_NAME:-?}|${NEXTEST_RUN_ID:-?}|${NEXTEST_ATTEMPT:-1}"
-# Run by `cargo test` as a target runner (the adequacy gate): no nextest ids, so one clone per
-# invocation.
+# Direct diagnostic invocations without nextest identifiers still own a unique clone.
 [ -n "${NEXTEST_RUN_ID:-}" ] || key="$key|$$|$(date +%s%N)"
 
 hash256() {
@@ -96,7 +92,6 @@ if [ "$using_pool" != 1 ]; then
   fi
 fi
 
-prof_tmp=""
 test_rc=1
 
 reclone_slot() {
@@ -114,10 +109,6 @@ reclone_slot() {
 
 cleanup() {
   local exit_rc=$?
-  if [ -n "$prof_tmp" ]; then
-    rm -rf "$prof_tmp" 2>/dev/null || true
-    prof_tmp=""
-  fi
   if [ "$using_pool" = 1 ]; then
     local need_reclone=0 slot_admin_dsn reset_mode="fast-reset" reset_err=""
     if [ "$exit_rc" -ne 0 ] || [ "$test_rc" -ne 0 ]; then
@@ -175,160 +166,7 @@ for name in $(compgen -e); do
 done
 export LANE_TEST_DB="$db" PGDATABASE="$db"
 
-want_shard_cov=0
-if [ -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ] && [ -n "${NEXTEST_RUN_ID:-}" ]; then
-  want_shard_cov=1
-fi
-
-if { [ -z "${LANE_COVERAGE_MAP:-}" ] || [ -z "${LANE_COVERAGE_PROF_DIR:-}" ]; } && [ "$want_shard_cov" != 1 ]; then
-  rc=0
-  "$@" || rc=$?
-  test_rc="$rc"
-  exit "$rc"
-fi
-
-entry_ids=""
-if [ -n "${LANE_COVERAGE_MAP:-}" ] && [ -n "${LANE_COVERAGE_PROF_DIR:-}" ]; then
-  if [ ! -f "$LANE_COVERAGE_MAP" ]; then
-    echo "LANE-COVERAGE-FAIL: LANE_COVERAGE_MAP does not exist: $LANE_COVERAGE_MAP" >&2
-    exit 98
-  fi
-  if [ -n "${NEXTEST_BINARY_ID:-}" ] && [ -n "${NEXTEST_TEST_NAME:-}" ]; then
-    entry_ids="$(awk -F'\t' -v b="$NEXTEST_BINARY_ID" -v t="$NEXTEST_TEST_NAME" '$1 == b && $2 == t { print $3; exit }' "$LANE_COVERAGE_MAP")"
-  fi
-fi
-
-if [ -z "$entry_ids" ] && [ "$want_shard_cov" != 1 ]; then
-  rc=0
-  LLVM_PROFILE_FILE=/dev/null "$@" || rc=$?
-  test_rc="$rc"
-  # Clean any stray default_*.profraw written in $PWD by child processes that called .env_clear().
-  rm -f default_*.profraw 2>/dev/null || true
-  exit "$rc"
-fi
-
-resolve_profdata() {
-  if [ -n "${LANE_LLVM_PROFDATA:-}" ] && [ -x "$LANE_LLVM_PROFDATA" ]; then
-    printf '%s\n' "$LANE_LLVM_PROFDATA"
-    return 0
-  fi
-  local sysroot host cand
-  sysroot="$(rustc --print sysroot 2>/dev/null || true)"
-  host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
-  cand="$sysroot/lib/rustlib/$host/bin/llvm-profdata"
-  if [ -n "$sysroot" ] && [ -n "$host" ] && [ -x "$cand" ]; then
-    printf '%s\n' "$cand"
-    return 0
-  fi
-  command -v llvm-profdata 2>/dev/null || return 1
-}
-
-prof_tmp="$(mktemp -d)"
-rc=0
-LLVM_PROFILE_FILE="$prof_tmp/%p-%m.profraw" "$@" || rc=$?
-test_rc="$rc"
-rm -f default_*.profraw 2>/dev/null || true
-
-if [ "$rc" -eq 0 ]; then
-  raws=()
-  for f in "$prof_tmp"/*.profraw; do
-    [ -s "$f" ] && raws+=("$f")
-  done
-  if [ "${#raws[@]}" -eq 0 ]; then
-    echo "LANE-COVERAGE-FAIL: coverage case ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME} produced no non-empty .profraw" >&2
-    rm -rf "$prof_tmp"
-    prof_tmp=""
-    exit 98
-  fi
-  profdata_bin="$(resolve_profdata)" || {
-    echo "LANE-COVERAGE-FAIL: llvm-profdata not found for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-    rm -rf "$prof_tmp"
-    prof_tmp=""
-    exit 98
-  }
-  if ! "$profdata_bin" merge -sparse -o "$prof_tmp/case.profdata" "${raws[@]}"; then
-    echo "LANE-COVERAGE-FAIL: llvm-profdata merge failed for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-    rm -rf "$prof_tmp"
-    prof_tmp=""
-    exit 98
-  fi
-  rm -f "${raws[@]}"
-
-  case_key="$(printf '%s|%s' "$NEXTEST_BINARY_ID" "$NEXTEST_TEST_NAME" | hash256 | cut -c1-32)"
-  first_prof=""
-  IFS=',' read -r -a eids <<<"$entry_ids"
-  for eid in "${eids[@]}"; do
-    [ -n "$eid" ] || continue
-    case_dir="$LANE_COVERAGE_PROF_DIR/cases/$eid"
-    tmp_prof="$case_dir/$case_key.profdata.tmp.$$"
-    tmp_case="$case_dir/$case_key.case.tmp.$$"
-    if ! mkdir -p "$case_dir"; then
-      echo "LANE-COVERAGE-FAIL: failed creating $case_dir for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-    if [ -n "$first_prof" ] && ln "$first_prof" "$tmp_prof" 2>/dev/null; then
-      :
-    elif ln "$prof_tmp/case.profdata" "$tmp_prof" 2>/dev/null; then
-      :
-    elif cp "$prof_tmp/case.profdata" "$tmp_prof"; then
-      :
-    else
-      rm -f "$tmp_prof" 2>/dev/null || true
-      echo "LANE-COVERAGE-FAIL: failed staging profdata into $case_dir for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-    if ! mv -f "$tmp_prof" "$case_dir/$case_key.profdata"; then
-      rm -f "$tmp_prof" 2>/dev/null || true
-      echo "LANE-COVERAGE-FAIL: failed publishing profdata into $case_dir for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-    [ -n "$first_prof" ] || first_prof="$case_dir/$case_key.profdata"
-    if ! printf '%s\t%s\n' "$NEXTEST_BINARY_ID" "$NEXTEST_TEST_NAME" >"$tmp_case" ||
-      ! mv -f "$tmp_case" "$case_dir/$case_key.case"; then
-      rm -f "$tmp_case" 2>/dev/null || true
-      echo "LANE-COVERAGE-FAIL: failed publishing case ledger into $case_dir for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-  done
-  if [ "$want_shard_cov" = 1 ]; then
-    shard_tmp="$LANE_SHARD_COVERAGE_PROF_DIR/$case_key.profdata.tmp.$$"
-    if ! mkdir -p "$LANE_SHARD_COVERAGE_PROF_DIR"; then
-      echo "LANE-COVERAGE-FAIL: failed creating $LANE_SHARD_COVERAGE_PROF_DIR" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-    if [ -n "$first_prof" ] && ln "$first_prof" "$shard_tmp" 2>/dev/null; then
-      :
-    elif ln "$prof_tmp/case.profdata" "$shard_tmp" 2>/dev/null; then
-      :
-    elif cp "$prof_tmp/case.profdata" "$shard_tmp"; then
-      :
-    else
-      rm -f "$shard_tmp" 2>/dev/null || true
-      echo "LANE-COVERAGE-FAIL: failed staging shard profdata for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-    if ! mv -f "$shard_tmp" "$LANE_SHARD_COVERAGE_PROF_DIR/$case_key.profdata"; then
-      rm -f "$shard_tmp" 2>/dev/null || true
-      echo "LANE-COVERAGE-FAIL: failed publishing shard profdata for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
-      rm -rf "$prof_tmp"
-      prof_tmp=""
-      exit 98
-    fi
-  fi
-fi
-
-rm -rf "$prof_tmp"
-prof_tmp=""
-exit "$rc"
+# This must remain a child. The EXIT trap owns clone teardown and slot reset.
+test_rc=0
+bash "$(dirname "$0")/nextest-cov-wrapper.sh" "$@" || test_rc=$?
+exit "$test_rc"

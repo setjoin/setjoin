@@ -3,36 +3,29 @@
     "name": "spilled-truncation",
     "steps": [
       {
-        "send": "",
-        "lines": 1
+        "send": ""
       },
       {
-        "send": "EHLO remote.test\r\n",
-        "lines": 5
+        "send": "EHLO remote.test\r\n"
       },
       {
-        "send": "MAIL FROM:<sender@remote.test>\r\n",
-        "lines": 1
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
       },
       {
-        "send": "RCPT TO:<missing@remote.test>\r\n",
-        "lines": 1
+        "send": "RCPT TO:<missing@remote.test>\r\n"
       },
       {
-        "send": "DATA\r\n",
-        "lines": 1
+        "send": "DATA\r\n"
       },
       {
         "send": "",
         "repeat": "x",
         "count": 1048576,
         "timeout_ms": 30000,
-        "half_close": true,
-        "lines": 1
+        "half_close": true
       },
       {
-        "send": "",
-        "lines": 0
+        "send": ""
       }
     ]
   },
@@ -40,36 +33,29 @@
     "name": "maximum-plus-one",
     "steps": [
       {
-        "send": "",
-        "lines": 1
+        "send": ""
       },
       {
-        "send": "EHLO remote.test\r\n",
-        "lines": 5
+        "send": "EHLO remote.test\r\n"
       },
       {
-        "send": "MAIL FROM:<sender@remote.test>\r\n",
-        "lines": 1
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
       },
       {
-        "send": "RCPT TO:<missing@remote.test>\r\n",
-        "lines": 1
+        "send": "RCPT TO:<missing@remote.test>\r\n"
       },
       {
-        "send": "DATA\r\n",
-        "lines": 1
+        "send": "DATA\r\n"
       },
       {
         "send": "",
         "repeat": "x",
         "count": 157286401,
         "timeout_ms": 30000,
-        "half_close": true,
-        "lines": 1
+        "half_close": true
       },
       {
-        "send": "",
-        "lines": 0
+        "send": ""
       }
     ]
   }

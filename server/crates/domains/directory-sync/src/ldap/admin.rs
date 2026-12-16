@@ -2,7 +2,7 @@
 //! preview and result documents. HTTP translation and worker-only config writes stay
 //! in the gateway adapter.
 use super::{is_secret_key, PreviewRow, SyncResult};
-use crate::{go_escape, go_json, sql};
+use crate::sql;
 use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_config_secret::ConfigSecretCodec;
@@ -29,12 +29,6 @@ impl Kind {
         match self {
             Kind::Ldap => "LDAP sync config",
             Kind::Ad => "AD sync config",
-        }
-    }
-    pub fn command(self) -> &'static str {
-        match self {
-            Kind::Ldap => "ldap_config_set",
-            Kind::Ad => "ad_config_set",
         }
     }
 }
@@ -64,7 +58,6 @@ pub struct PreparedConfig {
     pub texts: Vec<String>,
     pub flags: Vec<bool>,
     pub description: &'static str,
-    pub command: &'static str,
 }
 
 /// Seal secrets (or verify preserved redacted secrets via `AdminReadTx`) and prepare
@@ -111,7 +104,6 @@ pub async fn prepare_config(
         texts,
         flags,
         description: kind.description(),
-        command: kind.command(),
     })
 }
 
@@ -182,77 +174,49 @@ pub fn preview_json(total: usize, rows: &[PreviewRow]) -> String {
                 .collect(),
         )
     };
-    go_escape(&format!(
+    format!(
         "{{\"total\":{total},\"rows\":{}}}",
         serde_json::to_string(&rows_json).unwrap_or_else(|_| "null".into())
-    )) + "\n"
+    ) + "\n"
 }
 
 pub fn sync_json(result: &SyncResult) -> String {
-    go_escape(&result.json())
+    result.json()
 }
 
-/// Go `Health`: last LDAP sync summary and the pending conflict count.
-pub async fn health(factory: &TxFactory, admin: &AdminPermissionProof, configured: bool) -> String {
-    health_for(factory, admin, configured, "ldap").await
-}
-
-/// `Health` for one `identity_sync_log.source` and `sync_conflicts.source`.
+/// Return the last completed synchronization and the current conflict count.
+/// No log entry is distinct from a failed query or unreadable row.
 pub async fn health_for(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     configured: bool,
     source: &str,
-) -> String {
+) -> Result<String, StatementFailure> {
     let mut status = "unknown";
     let mut last: Option<String> = None;
     let mut numbers = [0i32; 6];
     let mut pending = 0i64;
     if configured {
-        if let Ok(rows) = factory
+        let history = factory
             .run_admin_read_contract(admin, &sql::HEALTH_LAST_SYNC, &[&source])
-            .await
-        {
-            if let Some(row) = rows.first() {
-                if let Ok(ts) = row.try_get::<_, String>(0) {
-                    last = Some(ts);
-                }
-                for (i, n) in numbers.iter_mut().enumerate() {
-                    if let Ok(v) = row.try_get::<_, i32>(i + 1) {
-                        *n = v;
-                    }
-                }
-                status = if numbers[5] > 0 { "error" } else { "healthy" };
+            .await?;
+        if let Some(row) = history.first() {
+            last = Some(row.try_get(0).map_err(|_| crate::invalid())?);
+            for (i, n) in numbers.iter_mut().enumerate() {
+                *n = row.try_get(i + 1).map_err(|_| crate::invalid())?;
             }
+            status = if numbers[5] > 0 { "error" } else { "healthy" };
         }
-        if let Ok(rows) = factory
+        let conflicts = factory
             .run_admin_read_contract(admin, &sql::HEALTH_PENDING_CONFLICTS, &[&source])
-            .await
-        {
-            pending = rows
-                .first()
-                .and_then(|r| r.try_get::<_, i64>(0).ok())
-                .unwrap_or(0);
-        }
+            .await?;
+        pending = conflicts
+            .first()
+            .ok_or_else(crate::invalid)?
+            .try_get(0)
+            .map_err(|_| crate::invalid())?;
     }
-    let body = format!(
-        "{{\"lastSync\":{},\"status\":{},\"checked\":{},\"created\":{},\"updated\":{},\"disabled\":{},\"skipped\":{},\"errors\":{},\"pendingConflicts\":{pending}}}",
-        last.map_or("null".to_owned(), |t| serde_json::to_string(&t).unwrap_or_else(|_| "null".into())),
-        serde_json::to_string(status).unwrap_or_else(|_| "\"unknown\"".into()),
-        numbers[0],
-        numbers[1],
-        numbers[2],
-        numbers[3],
-        numbers[4],
-        numbers[5],
-    );
-    go_json_line(&body)
+    let [checked, created, updated, disabled, skipped, errors] = numbers;
+    Ok(json!({"lastSync":last,"status":status,"checked":checked,"created":created,"updated":updated,
+        "disabled":disabled,"skipped":skipped,"errors":errors,"pendingConflicts":pending}).to_string()+"\n")
 }
-
-fn go_json_line(body: &str) -> String {
-    let _ = go_json;
-    go_escape(body) + "\n"
-}
-
-#[allow(dead_code)]
-fn _typecheck(_: &StatementFailure) {}

@@ -1,7 +1,7 @@
 // Copyright 2010 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license in GO-LICENSE.
 //
-// Port of Go 1.26.6 math/exp_amd64.s (the FMA path used by the frozen oracle).
+// Port of Go 1.26.6 math/exp_amd64.s (fixed FMA path for stored model compatibility).
 // Keep this explicit evaluation order on every architecture: libm exp differs
 // by an ulp and that difference persists in FTRL model bytes. mul_add performs
 // the same single IEEE rounding even on hosts without a hardware FMA.

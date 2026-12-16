@@ -27,7 +27,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F03";
@@ -68,13 +68,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -97,7 +90,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -110,7 +102,6 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 
 pub fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
@@ -118,5 +109,5 @@ pub fn s(text: &str) -> String {
 
 /// Go's `Encoder` output: escaped, with the trailing newline.
 pub fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }

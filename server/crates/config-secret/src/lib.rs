@@ -1,5 +1,4 @@
-//! EK01 `system_config` secret codec (#379), byte-compatible with frozen Go
-//! `mailserver/internal/admin/config_secret.go` over `shared/cryptokey`.
+//! EK01 system configuration records with authenticated source and version bindings.
 //!
 //! A sealed value is a JSON record
 //! `{"format":"setjoin-config-secret","version":1,"keyVersion":N,"sourceKey":S,
@@ -13,29 +12,20 @@ mod sm4;
 
 pub use envelope::{CryptoProfile, EnvelopeError};
 
-use base64::engine::{general_purpose::GeneralPurposeConfig, DecodePaddingMode, GeneralPurpose};
-use base64::{alphabet, Engine};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as RAW_URL, Engine};
 use serde_json::Value;
+use setjoin_contracts::json::{parse_json, Object};
 use std::collections::BTreeMap;
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
-/// `format` discriminator of a sealed record (Go `ConfigSecretEnvelopeFormat`).
+/// Stored record format discriminator.
 pub const ENVELOPE_FORMAT: &str = "setjoin-config-secret";
-/// Record version (Go `ConfigSecretEnvelopeVersion`).
+/// Current record version.
 pub const ENVELOPE_VERSION: i64 = 1;
 const AAD_DOMAIN: &str = "setjoin-system-config-v1";
 
-/// Go's `base64.RawURLEncoding`: no padding, trailing bits tolerated.
-const RAW_URL: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::URL_SAFE,
-    GeneralPurposeConfig::new()
-        .with_encode_padding(false)
-        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
-        .with_decode_allow_trailing_bits(true),
-);
-
-/// Failure classes, with Go's messages in `Display` (key bytes never appear).
+/// Error classes omit key material and input documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSecretError {
     /// Invalid keyring or configuration, checked when the codec is built.
@@ -65,10 +55,7 @@ pub enum ConfigSecretError {
 }
 
 fn quoted(s: &str) -> String {
-    let mut out = String::from("\"");
-    envelope::push_escaped(&mut out, s);
-    out.push('"');
-    out
+    Value::String(s.to_owned()).to_string()
 }
 
 impl fmt::Display for ConfigSecretError {
@@ -129,7 +116,7 @@ fn keyring_err<T>(msg: impl Into<String>) -> Result<T, ConfigSecretError> {
 }
 
 /// Raw key material for [`ConfigSecretCodec::new`]. Keys are the configured strings'
-/// bytes (not hex-decoded), exactly as Go uses them. `Debug` redacts them.
+/// bytes from configuration without hex decoding. `Debug` redacts them.
 pub struct ConfigSecretKeyring {
     pub deployment_id: String,
     pub active_version: u32,
@@ -180,53 +167,33 @@ impl fmt::Debug for ConfigSecretCodec {
 }
 
 /// Parses `IDENTITY_CONFIG_SECRET_RETIRING_KEYS`: a JSON object of version to key.
-/// Like Go: blank is empty, `null` is empty, a `null` key is the empty string (later
-/// rejected as too short), versions are plain base-10 u32 and non-zero. Two spellings
-/// of one version ("1" and "01") are refused; Go keeps a random one of them.
+/// Blank configuration means no retiring keys. An explicit map requires unique,
+/// canonical positive decimal versions and string values.
 pub fn parse_retiring_keys(raw: &str) -> Result<BTreeMap<u32, Vec<u8>>, ConfigSecretError> {
     if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let object: Option<BTreeMap<String, Option<String>>> =
-        serde_json::from_str(raw).map_err(|_| {
-            ConfigSecretError::Keyring(
-                "identity config secret retiring keys must be a JSON object".into(),
-            )
-        })?;
+    let object: BTreeMap<String, String> = parse_json(raw.as_bytes()).map_err(|_| {
+        ConfigSecretError::Keyring(
+            "identity config secret retiring keys must be a JSON object".into(),
+        )
+    })?;
     let mut out = BTreeMap::new();
-    for (raw_version, key) in object.unwrap_or_default() {
-        let valid = !raw_version.is_empty() && raw_version.bytes().all(|b| b.is_ascii_digit());
-        let version = valid
-            .then(|| raw_version.parse::<u32>().ok())
-            .flatten()
-            .filter(|v| *v != 0);
-        let Some(version) = version else {
-            return keyring_err(format!(
-                "identity config secret retiring key version {} is invalid",
-                quoted(&raw_version)
-            ));
+    for (raw_version, key) in object {
+        let Some(version) = raw_version
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n != 0 && n.to_string() == raw_version)
+        else {
+            return keyring_err("identity config secret retiring key version is invalid");
         };
-        if out
-            .insert(version, key.unwrap_or_default().into_bytes())
-            .is_some()
-        {
-            return keyring_err(format!(
-                "identity config secret retiring key version {} is duplicated",
-                quoted(&raw_version)
-            ));
-        }
+        out.insert(version, key.into_bytes());
     }
     Ok(out)
 }
 
-/// Builds the keyring from the same settings Go reads (`mailserverd`):
-/// `CRYPTO_ALGORITHM_PROFILE` (default `standard`, unknown values are refused as in
-/// Go's startup validation), `IDENTITY_CONFIG_SECRET_KEY_VERSION` (default 1),
-/// `IDENTITY_CONFIG_SECRET_KEY` falling back to `DB_ENCRYPTION_KEY`, and
-/// `IDENTITY_CONFIG_SECRET_RETIRING_KEYS`. `get` is the caller's configuration source
-/// (the process environment via [`keyring_from_env`]); `deployment_id` is
-/// `system_config` key `identity.deployment_id`. The version accepts only plain
-/// decimal digits (Go also takes hex/octal spellings; those fail closed here).
+/// Build the keyring for the stored deployment ID from the configured profile,
+/// key version, active key (falling back to the database key) and retiring keys.
 pub fn keyring_from_lookup(
     deployment_id: &str,
     get: impl Fn(&str) -> Option<String>,
@@ -275,9 +242,7 @@ pub fn keyring_from_env(deployment_id: &str) -> Result<ConfigSecretKeyring, Conf
     keyring_from_lookup(deployment_id, |name| std::env::var(name).ok())
 }
 
-/// Go `cryptokey.EncryptColumn`: seals one column value (no AAD) from the RAW master
-/// secret into an EK01 envelope. Webhook signing secrets use this form
-/// (`webhook_subscriptions.secret_enc`), stamped beside a key-version id by the caller.
+/// Seal an EK01 column value without associated data. The caller stores its key version.
 pub fn seal_column(
     plaintext: &[u8],
     master: &[u8],
@@ -286,19 +251,20 @@ pub fn seal_column(
     envelope::seal(profile, master, plaintext, &[])
 }
 
-/// Go `cryptokey.DecryptColumn`: opens an EK01 column envelope sealed without AAD.
+/// Open a column envelope sealed without associated data.
 pub fn open_column(envelope: &[u8], master: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
     envelope::open(envelope, master, &[])
 }
 
-/// Shape check only, like Go `IsConfigSecretEnvelope`: format and version match.
+/// Identify the record before decoding it. A malformed payload with the correct
+/// discriminator must still go through decryption, never the plain-value path.
 pub fn is_config_secret_envelope(value: &[u8]) -> bool {
-    match parse_record(value) {
-        Ok(record) => record.format == ENVELOPE_FORMAT && record.version == ENVELOPE_VERSION,
-        Err(_) => false,
-    }
+    serde_json::from_slice::<Value>(value)
+        .is_ok_and(|v| v["format"] == ENVELOPE_FORMAT && v["version"] == ENVELOPE_VERSION)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Record {
     format: String,
     version: i64,
@@ -307,78 +273,7 @@ struct Record {
     ciphertext: String,
 }
 
-fn parse_record(stored: &[u8]) -> Result<Record, String> {
-    let value: Value = serde_json::from_slice(stored).map_err(|e| e.to_string())?;
-    let mut record = Record {
-        format: String::new(),
-        version: 0,
-        key_version: 0,
-        source_key: String::new(),
-        ciphertext: String::new(),
-    };
-    let object = match value {
-        Value::Null => return Ok(record),
-        Value::Object(object) => object,
-        other => {
-            return Err(format!(
-                "json: cannot unmarshal {} into Go value of type admin.configSecretRecord",
-                kind_name(&other)
-            ))
-        }
-    };
-    let text = |name: &str, slot: &mut String| -> Result<(), String> {
-        match object.get(name) {
-            None | Some(Value::Null) => Ok(()),
-            Some(Value::String(s)) => {
-                slot.clone_from(s);
-                Ok(())
-            }
-            Some(other) => Err(format!(
-                "json: cannot unmarshal {} into Go struct field configSecretRecord.{name} of type string",
-                kind_name(other)
-            )),
-        }
-    };
-    text("format", &mut record.format)?;
-    text("sourceKey", &mut record.source_key)?;
-    text("ciphertext", &mut record.ciphertext)?;
-    match object.get("version") {
-        None | Some(Value::Null) => {}
-        Some(Value::Number(n)) if n.as_i64().is_some() => record.version = n.as_i64().unwrap_or(0),
-        Some(other) => {
-            return Err(format!(
-            "json: cannot unmarshal {} into Go struct field configSecretRecord.version of type int",
-            kind_name(other)
-        ))
-        }
-    }
-    match object.get("keyVersion") {
-        None | Some(Value::Null) => {}
-        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v <= u64::from(u32::MAX)) => {
-            record.key_version = n.as_u64().unwrap_or(0) as u32
-        }
-        Some(other) => {
-            return Err(format!(
-                "json: cannot unmarshal {} into Go struct field configSecretRecord.keyVersion of type uint32",
-                kind_name(other)
-            ))
-        }
-    }
-    Ok(record)
-}
-
-fn kind_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-/// The `sourceKey` Go binds a config key to.
+/// Return the configuration family bound to a stored value.
 pub fn source_key(config_key: &str) -> String {
     if config_key.starts_with("ad_sync_") {
         "legacy:ad".into()
@@ -393,30 +288,8 @@ pub fn source_key(config_key: &str) -> String {
     }
 }
 
-/// Go `encoding/json` string escaping (HTML-safe: `<`, `>`, `&`, U+2028, U+2029).
-fn go_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
-            }
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 impl ConfigSecretCodec {
-    /// Validates and copies key material (Go `NewConfigSecretCodec`).
+    /// Validate the deployment and key versions before sealing or opening records.
     pub fn new(keyring: ConfigSecretKeyring) -> Result<Self, ConfigSecretError> {
         let deployment_id = keyring.deployment_id.trim().to_owned();
         if deployment_id.is_empty() || deployment_id.len() > 255 {
@@ -472,7 +345,7 @@ impl ConfigSecretCodec {
     }
 
     /// Seals one raw JSON value with the active key; the result is the JSON record
-    /// to store in `system_config.value`. Like Go, the plaintext is not validated here.
+    /// to store in `system_config.value`. The reader validates the plaintext as JSON.
     pub fn encrypt(
         &self,
         config_key: &str,
@@ -485,28 +358,28 @@ impl ConfigSecretCodec {
                 config_key: config_key.into(),
                 cause,
             })?;
-        Ok(self.record(config_key, &source, &sealed))
+        Ok(self.record(&source, &sealed))
     }
 
-    fn record(&self, _config_key: &str, source: &str, sealed: &[u8]) -> Vec<u8> {
-        format!(
-            "{{\"format\":{},\"version\":{ENVELOPE_VERSION},\"keyVersion\":{},\"sourceKey\":{},\"ciphertext\":\"{}\"}}",
-            go_json_string(ENVELOPE_FORMAT),
-            self.active_version,
-            go_json_string(source),
-            RAW_URL.encode(sealed)
-        )
+    fn record(&self, source: &str, sealed: &[u8]) -> Vec<u8> {
+        serde_json::json!({
+            "format":ENVELOPE_FORMAT,
+            "version":ENVELOPE_VERSION,
+            "keyVersion":self.active_version,
+            "sourceKey":source,
+            "ciphertext":RAW_URL.encode(sealed),
+        })
+        .to_string()
         .into_bytes()
     }
 
-    /// Opens a stored record. Malformed records, other deployments, other config
-    /// keys or sources, unknown key versions, wrong keys and tampering all fail.
     pub fn decrypt(&self, config_key: &str, stored: &[u8]) -> Result<Vec<u8>, ConfigSecretError> {
         let owned = || config_key.to_owned();
-        let record = parse_record(stored).map_err(|detail| ConfigSecretError::NotEnvelope {
-            config_key: owned(),
-            detail,
-        })?;
+        let Object(record) =
+            parse_json::<Object<Record>>(stored).map_err(|_| ConfigSecretError::NotEnvelope {
+                config_key: owned(),
+                detail: "expected a configuration record with named, typed fields".into(),
+            })?;
         if record.format != ENVELOPE_FORMAT || record.version != ENVELOPE_VERSION {
             return Err(ConfigSecretError::UnsupportedFormat {
                 config_key: owned(),
@@ -527,13 +400,7 @@ impl ConfigSecretCodec {
                 version: record.key_version,
             });
         };
-        // Go's base64 reader skips CR and LF.
-        let cleaned: String = record
-            .ciphertext
-            .chars()
-            .filter(|c| *c != '\r' && *c != '\n')
-            .collect();
-        let sealed = RAW_URL.decode(cleaned.as_bytes()).map_err(|e| {
+        let sealed = RAW_URL.decode(record.ciphertext.as_bytes()).map_err(|e| {
             ConfigSecretError::InvalidCiphertextEncoding {
                 config_key: owned(),
                 detail: e.to_string(),
@@ -551,27 +418,6 @@ impl ConfigSecretCodec {
             });
         }
         Ok(plaintext)
-    }
-
-    /// Deterministic-nonce sealing for recorded-vector tests only.
-    #[cfg(test)]
-    pub(crate) fn encrypt_with_nonce(
-        &self,
-        config_key: &str,
-        nonce: &[u8; 12],
-        plaintext: &[u8],
-    ) -> Vec<u8> {
-        let source = source_key(config_key);
-        let aad = self.aad(&source, config_key, self.active_version);
-        let sealed = envelope::seal_with_nonce(
-            self.active_profile,
-            &self.active_key,
-            nonce,
-            plaintext,
-            &aad,
-        )
-        .expect("seal");
-        self.record(config_key, &source, &sealed)
     }
 }
 

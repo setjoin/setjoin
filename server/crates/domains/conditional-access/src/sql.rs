@@ -307,17 +307,6 @@ pub const POLICY_REORDER: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const POLICY_REORDER_MUTANT: SqlContract = SqlContract {
-    id: "conditional_access.policy_reorder_mutant",
-    domain: "conditional-access",
-    sql: "SELECT ca_policy_reorder($1,$2::text::inet,$3)",
-    params: &[Type::INT8, Type::TEXT, Type::INT8_ARRAY],
-    columns: &[ColumnSpec::unnamed(Type::VOID)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
 pub const POLICY_IMPACT_7D: SqlContract = SqlContract {
     id: "conditional_access.policy_impact_7d",
     domain: "conditional-access",
@@ -353,7 +342,7 @@ pub const LOCATIONS_LIST: SqlContract = SqlContract {
         pg_rfc3339!("updated_at"),
         ", CASE WHEN deleted_at IS NULL THEN NULL ELSE ",
         pg_rfc3339!("deleted_at"),
-        " END FROM named_locations WHERE ($1::boolean OR deleted_at IS NULL) ORDER BY name ASC"
+        " END FROM named_locations WHERE ($1::boolean OR deleted_at IS NULL) ORDER BY name ASC, id ASC"
     ),
     params: &[Type::BOOL],
     columns: &[
@@ -909,8 +898,8 @@ pub const USER_RISK_LIST: SqlContract = SqlContract {
     domain: "conditional-access",
     sql: "SELECT r.user_id, COALESCE(u.email, ''), r.score::int, r.level, r.signals::text, r.updated_at::text \
           FROM user_risk r JOIN users u ON u.id = r.user_id \
-          WHERE r.level != 'none' ORDER BY r.score DESC LIMIT $1",
-    params: &[Type::INT8],
+          WHERE r.level != 'none' AND admin_can_reach_perm($2, r.user_id, '{access.policy_read}'::text[]) ORDER BY r.score DESC, r.user_id LIMIT $1",
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("user_id", Type::INT8),
         ColumnSpec::unnamed(Type::TEXT),
@@ -928,8 +917,8 @@ pub const USER_RISK_RESET: SqlContract = SqlContract {
     id: "conditional_access.user_risk_reset",
     domain: "conditional-access",
     sql: "UPDATE user_risk SET score=0, level='none', signals='[]'::jsonb, \
-          remediated_at=now(), updated_at=now() WHERE user_id=$1 RETURNING user_id",
-    params: &[Type::INT8],
+          remediated_at=now(), updated_at=now() WHERE user_id=$1 AND admin_can_reach_perm($2, user_id, '{access.policy_write}'::text[]) RETURNING user_id",
+    params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::named("user_id", Type::INT8)],
     scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -958,7 +947,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     POLICY_RESTORE_FROM_AUDIT,
     POLICY_REORDER_CHECK,
     POLICY_REORDER,
-    POLICY_REORDER_MUTANT,
     POLICY_IMPACT_7D,
     POLICY_PROMOTE,
     LOCATIONS_LIST,

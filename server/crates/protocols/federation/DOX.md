@@ -1,113 +1,97 @@
 # Federation peer protocol (#346)
 
-`setjoin-federation` is the Rust port of Go's `mailserver/internal/federation`
-s2s transport: the wire codec, the mutual-certificate handshake (dial and
+`setjoin-federation` owns the server-to-server transport: the wire codec, the mutual-certificate handshake (dial and
 accept), the bounded accept loop, the per-peer Receiver/Sender pair, federated
 typing, SRV discovery and the reconcile-driven `Service`. The gateway now owns the whole listener through the inherited
-`federation` socket (#347), with Go's complete `federation-service` disabled
-through `GO_WORKERS_OFF`. No authority lives here: sequencing, dedup, allow-list and apply are reducer calls
-on the worker credential (`DB_WORKER_DSN`, else `DB_DSN`), so federation tables
+`federation` socket (#347). Sequencing, deduplication, allow-list and apply
+use reducers on the worker credential (`DB_WORKER_DSN`), so federation tables
 (FORCE RLS deny-all to the request role) are reachable only through it.
 
-## Parity contract (ARCH-029)
+## Peer contract (ARCH-040 and ARCH-041)
 
-Frozen Go is the target. Frames are byte-identical: `gojson` reproduces the
-parts of `encoding/json` the wire depends on (validation, case-insensitive
-last-wins member matching, including Unicode folding to ASCII names, invalid UTF-8 and lone surrogates becoming U+FFFD,
-HTML-escaping string encoder, whitespace-compacting raw-message encoder). A
-peer's stanzaId is echoed in acks through that encoder. Mirrored Go behaviour
-that looks odd: unrecognised content types are stored only as a redacted
-`{"redacted":true,...}` envelope; a literal NUL/`\u0000` payload takes the redacted stand-in path; the ingress check is advisory-logged and never
-enforced; poison and duplicates are still acked; a gap (BZ202) answers
-`replay_req` naming `last_applied_seq+1`; a forged future ack or replay request
-halts the stream; honoured rewinds are token-bucketed (burst 5, 1/s) and clamped
-to the durable ack; the in-flight window is 256; the accept scope is the `dm`
-floor.
+Frames use a four-byte big-endian length followed by one UTF-8 JSON object of
+at most 16 MiB. Exact names, complete documents and unique object members are
+mandatory. Unknown members in a frame header, hello or sequence command,
+positional arrays, malformed UTF-8 and unpaired surrogate escapes close the
+stream without acknowledging a message or advancing a cursor. Reconnect at
+the last durable sequence and retry a valid frame. The opaque content retains
+its original numeric literals. Writers use ordinary JSON string escaping.
+Hello defaults an omitted version to 1. Unknown kinds after the handshake and
+malformed ephemeral messages have no durable effects.
 
-Post-Go bug fixes (`#257`, recorded in `oracle/divergences.json` while keeping
-`v2-go-sessions.json` immutable):
+An unknown content type is stored only as a redacted envelope. NUL in a
+stanza or content also takes the redacted path. Advisory ingress checks do not
+block progress. Valid duplicate and poison messages receive acknowledgements.
+A gap (BZ202) requests replay from `last_applied_seq+1`. A future acknowledgement
+or replay request halts the stream. Rewinds have burst 5, refill 1/s and cannot
+precede the durable acknowledgement. The in-flight window is 256. Accept
+requires at least `dm` scope.
+
 - `Sender::drain` advances `sent` before writing the frame (rolling back on write error) so a prompt valid ack/receipt is never rejected as a forged future ack.
 - `spam::payload_safe_for_jsonb` uses an exact JSON escape scanner that rejects both lowercase and uppercase lone surrogates and NUL escapes while accepting valid surrogate pairs in any hex case.
 - `Receiver::apply_redacted_applied` sanitizes NUL bytes in `stanzaId`/`contentType` to U+FFFD before binding to PostgreSQL `TEXT`/`JSONB`, so NUL frames consume their sequence via the redacted stand-in and ack without closing the stream.
 - `stream::dial` shares a single `connect_timeout` deadline across TCP+TLS connect and the hello write/read exchange.
 
+## Durable outbox acknowledgements (#779)
+
+The sender binds each peer sequence to the exact frame sent. The first ACK
+for that frame records a `federation/outbox` receipt in the same transaction
+as the outbox update, monotonic peer cursor and any eligible direct-chat
+delivery tick. The cursor bounds sending. An older first ACK outside the cache or
+after reconnect resolves the unacknowledged peer and sequence in the outbox.
+V335 pins the selected frame's UUID in `sent_operation` before writing to
+the stream. Settlement locks and rechecks that operation against the current
+content. Pre-upgrade frames without a pin use the retained row. Duplicate ACKs and ephemeral
+typing add no receipts.
+
+After an uncertain commit, lock the matching frame in a fresh transaction
+and read the peer cursor and scoped receipt again. Confirmation requires
+an acknowledged row, its receipt and a cursor at or beyond the sequence.
+Only an unchanged, unacknowledged frame without a receipt permits repeating
+the local ACK. Missing or conflicting evidence is an error. Recovery never
+resends the frame. [Replay tests](tests/replay.rs) exercise both commit cuts.
+
 ## Layout
 
-- `src/gojson.rs`, `src/wire.rs` — codec, `Frame`, `Hello`, `MsgEnvelope`.
+- `src/wire.rs` and the shared `setjoin_contracts::json` decoder — codec, `Frame`, `Hello`, `MsgEnvelope`.
 - `src/trust.rs` — `Anchor` (PEM CA), `verify_against_anchor` (webpki chain to
-  the pinned CA, Go's ExtKeyUsageAny, exact DNS SAN match, validity of leaf and
+  the pinned CA, any extended key usage, exact DNS SAN match, validity of leaf and
   CA), the dial verifier, the accept-side any-client-cert verifier, `Identity`.
   TLS 1.3 only, resumption and tickets off. Audited crates only (setjoin-tls/aws-lc-rs,
   webpki, x509-parser).
-- `src/stream.rs` — `accept_stream`, `dial`, `listen`, `Bounds` (Go's defaults:
+- `src/stream.rs` — `accept_stream`, `dial`, `listen`, `Bounds` (defaults:
   10 s handshake/hello/lookup deadlines, 64 handshakes, 256 streams, 100 ms
   backoff), `PeerStream` (single reader, serialized writer, close wakes the
   reader, the connection slot is released on close).
-- `src/receiver.rs`, `src/spam.rs` — inbound `msg` handling and the ported
-  `shared/spam` text detectors (mixed charset, fake HTML).
+- `src/receiver.rs`, `src/spam.rs` — inbound `msg` handling and the text detectors (mixed charset, fake HTML).
 - `src/sender.rs` — drain/read loops, ack/replay guards, ephemeral handling.
 - `src/service.rs` — accept loop dormant while the feature is OFF, reconcile
   (dial loops, outbox NOTIFY wakes, eviction of disabled peers), registries,
   supersede-and-close, `send_typing` and the hub relay. `run_with_listener`
   accepts an already bound or inherited listener.
 - `src/discover.rs` — `_setjoin-im._tcp.<domain>` SRV via an injectable `Resolver`.
-- `src/db.rs` — `FedDb` seam, `WorkerPool`, `RawJsonb` (jsonb sent verbatim like
-  pgx `[]byte`), `JsonbText`.
+- `src/db.rs` — `FedDb` seam, `WorkerPool`, `RawJsonb` (verbatim jsonb), `JsonbText`.
 
-Differences in plumbing: one LISTEN connection per channel (Go multiplexes one).
-`Flags` supplies the product snapshot; production wiring is `runtime.rs`.
-The residue reaper is independent of the transport (below).
+## Verification
 
-## Oracle
+The input-only generator `oracle/cases.py` supplies 108 named TLS peer scripts
+in `oracle/v2-requests.json`. Each has its own `suite_misc` test. The peer
+uses the public test identities in `oracle/certs`. The tests verify each
+frame, silence, disconnect, timeout, replay range and reconnect. Independent
+SQL observations check the exact inbox, cursor, peer, outbox, ingress and chat
+effects. Use separate owner, worker and direct credentials with an isolated
+PostgreSQL database.
 
-`oracle/cases.py` authors only requests (`v2-requests.json`: 108 scripted-peer
-sessions covering handshake outcomes, inbound chat/room/unknown/ephemeral
-frames, outbox drain/ack/replay/window/reconnect, eviction and supersede).
-The build-tagged recorder `mailserver/internal/federation/listener_oracle_record_test.go`
-runs the production Go `Service` against the disposable database and records
-every server frame plus the federation/chat effects (`observe.json`) into
-`v2-go-sessions.json`; recorded goldens are immutable. Identities are the fixture
-CAs under `oracle/certs` (regenerate with `go run oracle/gencerts.go oracle/certs`
-in the CI image only together with a full re-record; the keys protect nothing).
-Rust replays the same scripts over TLS against `Service::run_with_listener` and
-compares frames byte for byte and effects as JSON.
+`cargo test --locked -p setjoin-federation --test suite_misc -- interop:: --test-threads=1`
+connects two Rust services over loopback mutual TLS. Dialer and acceptor
+each send 300 messages. Both directions must land gap-free and durably
+acknowledge all rows. Typing emits one `chat_ephemeral` event for the local
+channel without per-user fanout or additional inbox or outbox rows.
 
-Record: reset the disposable schema, then in the CI image with `REQUIRE_DB=1`,
-`DB_DSN` (owner), `DB_DIRECT_DSN`, `FED_ORACLE_DIR=<abs oracle dir>`, `FED_ORACLE_VARIANT=v2-`:
-`go test -tags gofree_record ./internal/federation -run '^TestRecordFederationListener$' -count=1`.
-Replay: `cargo test --locked -p setjoin-federation -- --test-threads=1` with the
-assigned DSNs. Never run the Go recorder and Rust tests at once (shared DB).
-
-
-The original 107-case `requests.json` / `go-sessions.json` and `recording.json`
-are retained unchanged. That first recording caught Go’s sent-cursor race:
-a wire write completes before `sentCursor` updates (`sender.go:244`), so a
-prompt valid receipt can be rejected as forged. Twelve identical Go runs
-reproduced both outcomes (11 accepted, 1 rejected). V2 preserves every case,
-adds Unicode field folding, and models 100 ms of peer apply/ack latency after
-outbound batch reads. It records fresh responses to these new inputs; no
-response normalization or golden editing hides the race. `v2-recording.json`
-binds requests, recordings, fixture identities and the frozen source.
-
-Interop: `cargo test --locked -p setjoin-federation --test interop -- --test-threads=1`
-runs two in-process Rust `Service` instances (`zulu.test` and `alpha.test`) over
-loopback mutual TLS with `discover::StaticResolver` and the committed fixture
-certs (`oracle/certs/`), requiring no Docker or Go peer. Both roles
-(dialer/acceptor) exchange 300 messages in each direction, exceeding the
-256-frame window, and verify durable ack/applied cursors and gap-free inboxes
-directly in PostgreSQL. #418 also sends native typing in both roles, compares
-its committed `chat:<user>` notification with the unchanged Go Chat typing
-golden, and requires no additional inbox/outbox rows. Opposite peer-domain keys
-isolate both sides in the one assigned disposable DB; no second database is
-created.
-
-`Flags` is an injected product-feature cache, not a Rust-to-Go routing switch.
-The production runtime and admitted Chat producer are wired by #347 (below).
-
-Startup parity: the service completes its first allow-list LISTEN attempt before
-accepting peers, matching Go's preconnected dispatcher. The delayed-real-DB
+The service completes its first allow-list LISTEN attempt before
+accepting peers, before it can admit a stale authorization. The delayed-real-DB
 regression `immediate_revocation_survives_slow_initial_notification_connection`
-reuses the immutable disable/eviction transcript with 500 ms of connection delay;
+reuses the disable/eviction script with 500 ms of connection delay;
 it rejects the former fire-and-forget startup and passes with the readiness wait.
 An initial connection failure still leaves the reconnect loop and periodic
 reconcile available. Startup wait and connection attempts honor cancellation.
@@ -118,63 +102,54 @@ reconcile available. Startup wait and connection attempts honor cancellation.
 `WorkerPool`, once immediately then hourly. Failures log and leave the next
 hourly attempt enabled; cancellation stops a running pass. It does not depend
 on the local domain, certificates or `feature.federation`.
-`tests/reaper.rs::residue_reap_seed_plus_one_tick` compares committed effects
-with immutable `oracle/reap-go.json`. The Go adapter `oracle/reap_test.go.txt`
-is injected with a Go overlay; it calls frozen Go's one-tick worker seam.
-`reap-recording.json` binds the source revision, seed, observation and recording
-adapter by SHA-256. Record only against the assigned disposable database, in
-the CI image with the module cache mounted. Output creation is exclusive.
+`tests/reaper.rs::residue_reap_seed_plus_one_tick` verifies the initial seed,
+then proves that two ticks remove only aged applied and acknowledged entries.
 
 ## Native activation and delivery (#347)
 
 `runtime::Runtime::prepare` consumes the systemd descriptor named `federation`.
 With all of `FEDERATION_LOCAL_DOMAIN` (trimmed/lowercase), `FEDERATION_CERT`
 and `FEDERATION_KEY` configured it is ON without a Rust routing flag. Missing
-static configuration or invalid leaf material stays inert, matching Go. Without
+static configuration or invalid leaf material stays inert. Without
 an inherited socket it logs an error and leaves federation inert while HTTP keeps
-serving. With the socket, complete configuration requires
-`GO_WORKERS_OFF=federation-service`, `DB_DSN` and `DB_DIRECT_DSN`;
-`DB_WORKER_DSN` selects the separate federation worker pool.
-The Go switch disables both accepting and dialing; no TCP proxy exists.
+serving. With the socket, complete configuration requires `DB_WORKER_DSN`
+for the federation worker pool and `DB_DIRECT_DSN` for notifications.
 
 The process-local feature snapshot subscribes to `config_changed` before its
 initial/reconnect read. Notifications are reload hints only, including malformed
-payloads; database failure closes admission. Live eviction follows Go's existing
+payloads; database failure closes admission. Live eviction follows the
 20-second reconcile cadence. The service starts dormant with the feature OFF
 while the initial LISTEN/read runs independently; an unavailable direct DB
 connection cannot block startup. Failed connects warn with the error and retry
 delay. Only a post-LISTEN authoritative read opens admission. The first snapshot
 wakes outbound reconciliation immediately, preserving prompt initial dialing;
-subsequent feature reloads retain Go's 20-second cadence. Losing only the
-notification connection preserves the last valid snapshot, as Go does;
-reconnect uses 1–30 second exponential backoff. Production
-calls the same `Service` as the immutable session replay and peer interop.
-TLS 1.3 session resumption remains disabled as in frozen Go, so no ticket-key
-handover or certificate monitor is introduced.
+subsequent feature reloads retain the 20-second cadence. Losing only the
+notification connection preserves the last valid snapshot.
+Reconnect uses 1–30 second exponential backoff. Production
+calls the same `Service` as the TLS peer tests.
+TLS 1.3 session resumption stays disabled on federation connections.
 
 The gateway's `federation_typing` producer stamps a per-channel one-second
 debounce before `chat_typing_signal`, sends only after a committed local signal,
 and performs a detached five-second user-scoped channel read with an explicit
 visibility/membership predicate. It passes DM, spoke-room and hub-room shapes
 to `Service::send_typing`; ephemeral frames never enter the durable outbox.
-`typing-go.json` records the frozen wire-frame encoder; its receipt binds source
-and recording adapter. Gateway `federation_activation` checks real inherited
-FDs in the executable, a recorded message/ack exchange, graceful shutdown,
+Gateway `federation_activation` checks real inherited
+FDs in the executable, a message and its acknowledgement, graceful shutdown,
 startup guards, foreign-user refusal and admitted/debounced HTTP typing over TLS.
 It also proves HTTP remains healthy with an absent federation FD or an initial
 notification outage, and verifies dormant TLS admission plus logged retries.
 
-`runtime::reaper_from_env` starts the independent reaper only with both
-`RUST_WORKERS_ON=federation-residue-reap` and
-`GO_WORKERS_OFF=federation-residue-reap`, and requires a database credential.
-Run all protocol targets with supplied DSNs and `REQUIRE_DB=1`:
-`cargo test --locked -p setjoin-federation -- --test-threads=1`.
-Gateway activation: `cargo test --locked -p setjoin-gateway --test
-federation_activation -- --test-threads=1`; Chat regression: `--test
-chat_channels_recorded typing -- --test-threads=1`.
+`runtime::reaper_from_env` starts the independent reaper when
+`RUST_WORKERS_ON=federation-residue-reap` is selected and requires `DB_WORKER_DSN`.
+Use assigned disposable DSNs and `REQUIRE_DB=1`. From `server/` run
+`cargo test --locked -p setjoin-federation -- --test-threads=1` for protocol
+coverage. Run `cargo test --locked -p setjoind --test suite_misc -- federation_activation:: --test-threads=1`
+for host activation and `cargo test --locked -p setjoind --test suite_chat -- --test-threads=1`
+for chat regression coverage.
 
 On the root/systemd test host, `python3 scripts/deploy/test-federation-systemd.py
-<gateway>` exercises native TLS/recorded delivery through a real named systemd
+<setjoind>` exercises native TLS delivery through a real named systemd
 socket as `nobody` with empty capability sets, restarts with durable dedup,
 and cleans its transient `gofree-fed2-*` units. It also runs the real installer
 renderer with an occupied federation port and proves the optional socket fails

@@ -102,7 +102,7 @@ interface SharingApi {
     | NotFoundProblem
     | ConflictProblem
     | UnprocessableEntityProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Revoke mailbox delegation permission from a user.")
@@ -114,7 +114,7 @@ interface SharingApi {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Upsert the caller's own user-scope calendar sharing default.")
@@ -128,7 +128,7 @@ interface SharingApi {
     | NotFoundProblem
     | ConflictProblem
     | UnprocessableEntityProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Clear one of the caller's user-scope calendar sharing defaults.")
@@ -140,6 +140,6 @@ interface SharingApi {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 }

@@ -24,7 +24,7 @@
 
 ### MANDATORY — Outbound Delivery
 - MUST try all MX records in preference order until delivery succeeds (RFC 5321 §5.1)
-- Outbound STARTTLS `tls.Config` MUST set `MinVersion: tls.VersionTLS12` (RFC 8996 §4-5)
+- Outbound STARTTLS MUST require TLS 1.2 or later (RFC 8996 §4-5)
 - Message-ID MUST use valid FQDN domain, not bare "mailserver" (RFC 5322 §3.6.4)
 
 ### DO NOT
@@ -34,6 +34,9 @@
 - Do NOT try only the first MX record — iterate all records
 
 ### Verification
-```bash
-go test ./internal/smtp/... -run TestSMTP -v
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Run the `setjoin-smtp` library tests for wire parsing and outbound TLS
+errors, then its integration tests for delivery, mail authentication,
+failure replies and the EHLO reset after STARTTLS. Full submission and
+peer interoperability require the [SMTP suite](../../../server/crates/protocols/smtp/DOX.md).

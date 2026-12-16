@@ -1,4 +1,8 @@
-//! Frozen Go -> actual Rust front door recording; native replay has no Go upstream.
+//! HTTP and committed state for token administration, policies, devices
+//! and operator reload. Exercise every declared listener with fresh accounts.
+#[path = "common/webauthn_commit.rs"]
+mod commit;
+use commit::{CommitCut, Publication};
 #[path = "token_oracle/bootstrap.rs"]
 mod bootstrap;
 use crate::common;
@@ -12,8 +16,9 @@ use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -37,7 +42,21 @@ impl Drop for Server {
         self.task.abort();
     }
 }
-async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
+type AuthRequests = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+
+use common::{factors,http::{timestamp,fresh_id}};
+use factors::problem;
+#[path="token_oracle/outcome.rs"]
+mod outcome;
+#[path="token_oracle/reload.rs"]
+mod reload;
+type Expected=(u16,Value,Value);
+
+async fn observed_auth_server(
+    server: Arc<AuthServer>,
+    observed: Option<AuthRequests>,
+) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -48,13 +67,15 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
             tokio::select! {
              _=&mut rx=>break,
              accepted=listener.accept()=>{
-              let (stream,peer)=accepted.unwrap();let server=server.clone();
+              let (stream,peer)=accepted.unwrap();let server=server.clone();let observed=observed.clone();
               connections.spawn(async move {
                let service=hyper::service::service_fn(move |mut req:Request<hyper::body::Incoming>|{
+                if let Some(seen) = &observed {
+                    seen.lock().unwrap().push((req.method().to_string(), req.uri().path().to_owned()));
+                }
                 let server=server.clone();req.extensions_mut().insert(setjoin_auth::ConnectionMeta{peer,tls:false});
                 async move {
-                 let mut response=server.handle(req.map(|b|b.map_err(std::io::Error::other).boxed())).await;
-                 if mutant {*response.status_mut()=hyper::StatusCode::from_u16(599).unwrap();}
+                 let response=server.handle(req.map(|b|b.map_err(std::io::Error::other).boxed())).await;
                  Ok::<_,std::convert::Infallible>(response)
                 }
                });
@@ -66,52 +87,6 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
         connections.abort_all();
         while connections.join_next().await.is_some() {}
     });
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth");
-    for r in inventory["routes"].as_array_mut().unwrap() {
-        r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-        r["upstream"] = json!(if record.is_some() {
-            "go-auth"
-        } else {
-            "rust-auth"
-        });
-    }
-    let gw = Gateway::new(
-        setjoin_gateway::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
-            upstream_header_timeout: std::time::Duration::from_secs(30),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
-            )),
-        },
-        RouteTable::proxy_all(),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(gw.serve_until(listener, async {
-        let _ = rx.await;
-    }));
     Server {
         stop: Some(tx),
         task,
@@ -145,26 +120,8 @@ async fn request(
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "set-cookie",
-        "x-content-type-options",
-        "www-authenticate",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    if method == "HEAD" {
-        if let Some(v) = resp.headers().get("content-length") {
-            hs.insert("content-length".into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok((status, Value::Object(hs), raw))
+
+    common::http::receive(resp,method).await
 }
 
 struct Seed {
@@ -201,7 +158,7 @@ impl Seed {
             (a.user, "idlogin3-client-a", "idlogin3-token-a"),
             (b.user, "idlogin3-client-b", "idlogin3-token-b"),
         ] {
-            c.execute("INSERT INTO oauth_tokens(user_id,client_id,token_hash,token_type,scope,issued_at,expires_at) VALUES($1,$2,$3,'access',ARRAY['mail.read','profile'],'2026-01-02T03:04:05Z','2036-01-02T03:04:05Z')",&[&user,&client,&Sha256::digest(token.as_bytes()).to_vec()]).await?;
+            c.execute("INSERT INTO oauth_tokens(user_id,client_id,token_hash,token_type,scope,issued_at,expires_at) VALUES($1,$2,$3,'access',ARRAY['mail.read','profile'],'2026-01-02T03:04:05Z','2100-01-02T03:04:05Z')",&[&user,&client,&Sha256::digest(token.as_bytes()).to_vec()]).await?;
         }
         Ok(Self {
             a,
@@ -210,75 +167,6 @@ impl Seed {
             foreign,
             tou: None,
         })
-    }
-    fn normalize_text(&self, s: String) -> String {
-        let out = s
-            .replace(
-                &format!("/auth/admin/users/{}/impersonate", self.a.user),
-                "/auth/admin/users/{id}/impersonate",
-            )
-            .replace(
-                &format!("/auth/admin/users/{}/impersonate", self.b.user),
-                "/auth/admin/users/{id}/impersonate",
-            )
-            .replace(&self.email, "actor@idlogin3.test")
-            .replace(&self.foreign, "foreign@idlogin3.test")
-            .replace(
-                &format!("\"sub\":\"{}\"", self.a.user),
-                "\"sub\":\"<actor>\"",
-            )
-            .replace(
-                &format!("\"sub\":\"{}\"", self.b.user),
-                "\"sub\":\"<foreign>\"",
-            );
-        let mut out = out;
-        for (id, label) in [(self.a.user, "<actor>"), (self.b.user, "<foreign>")] {
-            for end in [",", "}"] {
-                out = out.replace(
-                    &format!("\"user_id\":{id}{end}"),
-                    &format!("\"user_id\":\"{label}\"{end}"),
-                );
-            }
-        }
-        if let Some(id) = self.tou {
-            out.replace(&format!("\"id\":{id},"), "\"id\":\"<tou>\",")
-                .replace(&format!("\"tou_id\":{id},"), "\"tou_id\":\"<tou>\",")
-        } else {
-            out
-        }
-    }
-    async fn effects(&self, c: &tokio_postgres::Client) -> Result<Value, Err> {
-        let raw:String=c.query_one("SELECT COALESCE(jsonb_agg(jsonb_build_object('owner',CASE WHEN user_id=$1 THEN 'actor' ELSE 'foreign' END,'client',client_id,'hash',encode(token_hash,'hex'),'revoked',revoked_at IS NOT NULL) ORDER BY user_id,id),'[]')::text FROM oauth_tokens WHERE user_id=ANY($2::bigint[])",&[&self.a.user,&vec![self.a.user,self.b.user]]).await?.get(0);
-        Ok(json!({"oauth":serde_json::from_str::<Value>(&raw)?}))
-    }
-    async fn rows(&self, c: &tokio_postgres::Client) -> Result<Value, Err> {
-        let raw:String=c.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY user_id,id),'[]')::text FROM oauth_tokens t WHERE user_id=ANY($1::bigint[])",&[&vec![self.a.user,self.b.user]]).await?.get(0);
-        let mut rows: Value = serde_json::from_str(&raw)?;
-        for row in rows.as_array_mut().unwrap() {
-            let a = row["user_id"] == self.a.user;
-            row["user_id"] = json!(if a { "<actor>" } else { "<foreign>" });
-            row["id"] = json!(if a { "<token-a>" } else { "<token-b>" });
-            if !row["revoked_at"].is_null() {
-                row["revoked_at"] = json!("<timestamp>");
-            }
-        }
-        Ok(rows)
-    }
-    async fn tou_rows(&self, c: &tokio_postgres::Client) -> Result<Value, Err> {
-        let raw:String=c.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY user_id,tou_id),'[]')::text FROM terms_of_use_acceptance t WHERE tou_id=$1 AND user_id=ANY($2::bigint[])",&[&self.tou,&vec![self.a.user,self.b.user]]).await?.get(0);
-        let mut rows: Value = serde_json::from_str(&raw)?;
-        for row in rows.as_array_mut().unwrap() {
-            row["user_id"] = json!(if row["user_id"] == self.a.user {
-                "<actor>"
-            } else {
-                "<foreign>"
-            });
-            row["tou_id"] = json!("<tou>");
-            if !row["accepted_at"].is_null() {
-                row["accepted_at"] = json!("<timestamp>");
-            }
-        }
-        Ok(rows)
     }
     async fn cleanup(&self, c: &tokio_postgres::Client) -> Result<(), Err> {
         if let Some(id) = self.tou {
@@ -295,37 +183,46 @@ impl Seed {
         Ok(())
     }
 }
-fn corpus() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/identity-token/goldens")
+
+
+
+#[derive(Copy,Clone,PartialEq,Eq)]
+enum Mount{Auth,Gateway,Api,Outer}
+
+async fn run(route:&str,kind:&str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    mounted(route,kind,Mount::Auth).await?;
+    if matches!(route,"accept"|"pending"|"webpush"|"impersonate"){
+        mounted(route,kind,Mount::Gateway).await?;
+    }
+    if matches!(route,"impersonate"|"pending"|"accept"){
+        mounted(route,kind,Mount::Api).await?;
+    }
+    if matches!(route,"webpush"|"impersonate"){
+        // On /auth/... the normal gateway may select the direct registration.
+        // Select the compiled outer registrations too, without changing them.
+        mounted(route,kind,Mount::Outer).await?;
+    }
+    Ok(())
 }
-async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
-    run_mode(route, kind, if mutant { Some("status") } else { None }).await
+
+async fn mounted(route:&str,kind:&str,mount:Mount)->Result<(),Err>{
+    exercise(route, kind, mount, None).await
 }
-async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(), Err> {
-    let mutant = mutation == Some("status");
-    // Owner-approved security divergences 2026-11-05 (#495): these frozen-Go
-    // observations are replaced by reviewed expectations (identity-token/divergences.json).
-    let protected = matches!(
-        (route, kind),
-        ("bootstrap", "revoked")
-            | ("bootstrap", "bound")
-            | ("impersonate", "domain-scope")
-            | ("webpush", "http")
-            | ("webpush", "repeat")
-    );
-    let _serial = SERIAL.lock().await;
+
+async fn exercise(
+    route: &str,
+    kind: &str,
+    mount: Mount,
+    loss: Option<(&'static str, &'static str, CommitCut)>,
+) -> Result<(), Err> {
     let db = Db::for_case("IDLOGIN3-http").expect("database required");
     let c = db.connect().await?;
     c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
+        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0))",
         &[],
     )
     .await?;
-    assert!(
-        mutation.is_none() || std::env::var_os("GOFREE_RECORD_UPSTREAM").is_none(),
-        "mutants cannot record"
-    );
     common::signing_key(&c).await;
     let published = route == "version" && kind.starts_with("published");
     if published {
@@ -334,24 +231,24 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
     let keys: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
-    let mut seed = if matches!(
-        route,
-        "introspect"
-            | "revoke"
-            | "pending"
-            | "accept"
-            | "scim"
-            | "reload"
-            | "impersonate"
-            | "bootstrap"
-            | "webpush"
-    ) {
-        Some(Seed::create(&c).await?)
-    } else {
-        None
-    };
-    if matches!(route, "pending" | "accept") {
-        let s = seed.as_mut().unwrap();
+
+    let receipts=common::receipt_ids(&c).await;
+    let mut seed=Seed::create(&c).await?;
+    let saved_rate=if route=="webpush"{
+        let old=c.query_opt("SELECT enabled FROM feature_toggles WHERE key='feature.rate_limit'",&[]).await?.map(|r|r.get::<_,bool>(0));
+        c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
+        Some(old)
+    }else{None};
+
+    let saved_jit=if route=="impersonate"&&matches!(kind,"inactive-grant"|"jit-disabled"){
+        let old=c.query_opt("SELECT enabled FROM feature_toggles WHERE key='rbac.jit'",&[]).await?.map(|r|r.get::<_,bool>(0));
+        c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('rbac.jit',$1) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
+            &[&(kind=="inactive-grant")]).await?;
+        Some(old)
+    }else{None};
+    let result=async{
+        if matches!(route,"pending"|"accept"){
+            let s=&mut seed;
         let id:i64=c.query_one("INSERT INTO terms_of_use(name,body_md) VALUES('idlogin3-policy','# Policy\nRead <this> & agree') RETURNING id",&[]).await?.get(0);
         s.tou = Some(id);
         if kind == "cross-tenant" {
@@ -362,171 +259,48 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             .await?;
         }
     }
-    if route == "scim" {
-        let s = seed.as_ref().unwrap();
-        if let Err(error) = s.scim_seed(&c).await {
-            s.scim_cleanup(&c).await?;
-            s.cleanup(&c).await?;
-            return Err(error);
+
+        match route{
+            "scim"=>seed.scim_seed(&c).await?,
+            "impersonate"=>seed.impersonation_seed(&c,kind).await?,
+            "bootstrap"=>seed.bootstrap_seed(&c,&keys).await?,
+            "webpush"=>seed.webpush_seed(&c).await?,
+            _=>{}
         }
-    }
-    if route == "impersonate" {
-        let s = seed.as_ref().unwrap();
-        if let Err(error) = s.impersonation_seed(&c, kind).await {
-            s.impersonation_cleanup(&c).await?;
-            s.cleanup(&c).await?;
-            return Err(error);
+        let secret=keys["secret"].as_str().unwrap();
+        let reload=(route=="reload").then(||reload::ConfigFile::new(secret)).transpose()?;
+        let mut cfg=if reload.is_some(){Config::from_env()?}else{Config::for_secret(secret.into())};
+        cfg.dsn=db.app_dsn().to_owned();
+        cfg.worker_dsn=Some(db.worker_dsn().to_owned());
+        cfg.internal_api_key=reload::INITIAL.into();
+        cfg.signing_alg="ES256".into();
+        cfg.db_encryption_key="22".repeat(32);
+        if route=="webpush"{
+            for key in ["threat_feed","geo_block","spray_detect","captcha","tarpit"]{
+                cfg.threat.overrides.insert(format!("feature.{key}"), false);
+            }
         }
-    }
-    if route == "bootstrap" {
-        seed.as_ref().unwrap().bootstrap_seed(&c, &keys).await?;
-    }
-    if route == "webpush" {
-        seed.as_ref().unwrap().webpush_seed(&c).await?;
-    }
-    let saved_rate = if route == "webpush" {
-        let old = c
-            .query_opt(
-                "SELECT enabled FROM feature_toggles WHERE key='feature.rate_limit'",
-                &[],
-            )
-            .await?
-            .map(|r| r.get::<_, bool>(0));
-        c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
-        Some(old)
-    } else {
-        None
-    };
-    let old_enc = std::env::var_os("DB_ENCRYPTION_KEY");
-    if route == "webpush" {
-        std::env::set_var("DB_ENCRYPTION_KEY", "22".repeat(32));
-    }
-    let mut cfg = Config::for_secret(keys["secret"].as_str().unwrap().into());
-    if seed.is_some() {
-        let old = std::env::var_os("JWT_SECRET");
-        std::env::set_var("JWT_SECRET", keys["secret"].as_str().unwrap());
-        let old_key = std::env::var_os("INTERNAL_API_KEY");
-        std::env::set_var("INTERNAL_API_KEY", "idlogin3-internal-test-key");
-        cfg = Config::from_env()?;
-        if let Some(v) = old {
-            std::env::set_var("JWT_SECRET", v);
-        } else {
-            std::env::remove_var("JWT_SECRET");
-        }
-        if let Some(v) = old_key {
-            std::env::set_var("INTERNAL_API_KEY", v);
-        } else {
-            std::env::remove_var("INTERNAL_API_KEY");
-        }
-    }
-    if route == "webpush" {
-        for key in [
-            "threat_feed",
-            "geo_block",
-            "spray_detect",
-            "captcha",
-            "tarpit",
-        ] {
-            cfg.threat.overrides.insert(format!("feature.{key}"), false);
-        }
-        if let Some(v) = old_enc {
-            std::env::set_var("DB_ENCRYPTION_KEY", v);
-        } else {
-            std::env::remove_var("DB_ENCRYPTION_KEY");
-        }
-    }
-    let reload_env = if route == "reload" {
-        let old = (
-            std::env::var_os("JWT_SECRET"),
-            std::env::var_os("INTERNAL_API_KEY"),
-        );
-        std::env::set_var("JWT_SECRET", keys["secret"].as_str().unwrap());
-        std::env::set_var("INTERNAL_API_KEY", "idlogin3-internal-test-key");
-        Some(old)
-    } else {
-        None
-    };
-    let operator_file = if route == "reload" && matches!(kind, "rotation" | "failed-config") {
-        let old = std::env::var_os("SETJOIN_CONFIG");
-        let owned = std::env::var_os("GOFREE_RELOAD_CONFIG").is_none();
-        let file = std::env::var_os("GOFREE_RELOAD_CONFIG")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "gofree-idlogin3-reload-{}.yaml",
-                    uuid::Uuid::new_v4()
-                ))
-            });
-        std::fs::write(&file, "internal:\n  api_key: idlogin3-internal-test-key\n")?;
-        std::env::set_var("SETJOIN_CONFIG", &file);
-        std::env::remove_var("INTERNAL_API_KEY");
-        Some((file, old, owned))
-    } else {
-        None
-    };
     if route == "bootstrap" && kind == "revoked" {
         // The process-local snapshot is read at start, so the revocation must exist first.
-        c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-actor','fixture',now(),now()+interval '1 hour')",&[&seed.as_ref().unwrap().a.user]).await?;
+        c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-actor','fixture',now(),now()+interval '1 hour')",&[&seed.a.user]).await?;
     }
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
-    let auth = auth_server(
-        Arc::new(
-            AuthServer::load(exec, cfg)
-                .await?
-                .with_threat_gate(&db.dsn)
-                .await?,
-        ),
-        mutant,
-    )
-    .await;
-    let record = std::env::var("GOFREE_RECORD_UPSTREAM").ok();
-    assert!(!mutant || record.is_none(), "mutants cannot record");
-    let gw = gateway(auth.addr, record.clone()).await;
+
+        let (exec,mut publication) = if let Some((sql,action,cut))=loss {
+            let (pool,proxy)=Publication::pool(&db,&mut cfg,sql,route=="scim",cut).await?;
+            (pool,Some((action,proxy)))
+        } else {
+            (setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?,None)
+        };
+        let auth=common::listener::auth_server(Arc::new(AuthServer::load(exec.clone(),cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
+        let gw=gateway_front_door(auth.addr,exec,mount).await;
+        let result=async{
     if route == "revoke" && !matches!(kind, "client-own" | "client-other" | "internal-other") {
         c.execute(
             "UPDATE oauth_tokens SET client_id=NULL WHERE user_id=$1",
-            &[&seed.as_ref().unwrap().a.user],
+            &[&seed.a.user],
         )
         .await?;
     }
-    let notify_original = if mutation == Some("no-notify") {
-        let original: String = c
-            .query_one(
-                "SELECT pg_get_functiondef('app_notify(text,text)'::regprocedure)",
-                &[],
-            )
-            .await?
-            .get(0);
-        Some(original)
-    } else {
-        None
-    };
-    let before_rows = if route == "webpush" {
-        Some(seed.as_ref().unwrap().webpush_rows(&c).await?)
-    } else if route == "bootstrap" {
-        Some(
-            seed.as_ref()
-                .unwrap()
-                .bootstrap_rows(&c, &keys, None)
-                .await?,
-        )
-    } else if route == "impersonate" {
-        Some(seed.as_ref().unwrap().impersonation_rows(&c).await?)
-    } else if route == "scim" {
-        Some(seed.as_ref().unwrap().stores(&c).await?)
-    } else if route == "accept" {
-        Some(seed.as_ref().unwrap().tou_rows(&c).await?)
-    } else if route == "revoke" {
-        Some(seed.as_ref().unwrap().rows(&c).await?)
-    } else {
-        None
-    };
-    let mut notified = if matches!(route, "revoke" | "accept" | "scim") {
-        Some(db.listen("session_revoke").await?)
-    } else {
-        None
-    };
     let (method, path, mut payload) = match route {
         "discovery" => ("GET", "/.well-known/setjoin".to_owned(), String::new()),
         "version" => ("GET", "/api/v1/version".to_owned(), String::new()),
@@ -557,17 +331,17 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
                 if kind == "invalid-input" {
                     "bad".to_owned()
                 } else if kind == "self" {
-                    seed.as_ref().unwrap().a.user.to_string()
+                    seed.a.user.to_string()
                 } else if kind == "missing" {
                     "99999999".into()
                 } else {
-                    seed.as_ref().unwrap().b.user.to_string()
+                    seed.b.user.to_string()
                 }
             ),
             "{not-json".into(),
         ),
-        "bootstrap" => ("POST","/device/register".into(),json!({"fingerprint":"idlogin3-fingerprint-0123456789abcdef","platform":"desktop","os_version":"oracle-os","app_version":"1.2.3","device_name":"Oracle device","user_id":seed.as_ref().unwrap().b.user}).to_string()),
-        "webpush" => ("POST","/auth/device/register".into(),json!({"provider":"webpush","push_token":json!({"endpoint":"https://push.idlogin3.test/send","keys":{"auth":"test-auth","p256dh":"test-key"}}).to_string(),"device_name":"Oracle subscription","device_public_key":"ignored-for-webpush","reauth_token":"ignored-for-webpush","user_id":seed.as_ref().unwrap().b.user}).to_string()),
+        "bootstrap" => ("POST","/device/register".into(),json!({"fingerprint":"idlogin3-fingerprint-0123456789abcdef","platform":"desktop","os_version":"oracle-os","app_version":"1.2.3","device_name":"Oracle device","user_id":seed.b.user}).to_string()),
+        "webpush" => ("POST","/auth/device/register".into(),json!({"provider":"webpush","push_token":json!({"endpoint":"https://push.idlogin3.test/send","keys":{"auth":"test-auth","p256dh":"test-key"}}).to_string(),"device_name":"Oracle subscription","device_public_key":"ignored-for-webpush","reauth_token":"ignored-for-webpush","user_id":seed.b.user}).to_string()),
         "pending" => ("GET", "/terms/pending".into(), String::new()),
         "accept" => (
             "POST",
@@ -575,7 +349,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             if kind == "invalid-input" {
                 "{}".into()
             } else {
-                json!({"tou_id":seed.as_ref().unwrap().tou.unwrap(),"version":1,"user_id":seed.as_ref().unwrap().b.user}).to_string()
+                json!({"tou_id":seed.tou.unwrap(),"version":1,"user_id":seed.b.user}).to_string()
             },
         ),
         "scim" => (
@@ -584,7 +358,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             if kind == "invalid-input" {
                 "{}".into()
             } else {
-                json!({"user_id":seed.as_ref().unwrap().a.user}).to_string()
+                json!({"user_id":seed.a.user}).to_string()
             },
         ),
         "reload" => (
@@ -617,7 +391,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             "unknown" => "{\"token\":\"unknown\"}".into(),
             _ => payload,
         };
-        let uid = seed.as_ref().unwrap().a.user;
+        let uid = seed.a.user;
         match kind {
             "disabled" => {
                 c.execute("UPDATE users SET enabled=false WHERE id=$1", &[&uid])
@@ -644,7 +418,6 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
         }
     }
     if matches!(route, "pending" | "accept") {
-        let seed = seed.as_ref().unwrap();
         let tou = seed.tou.unwrap();
         if matches!(kind, "accepted" | "head") {
             c.execute(
@@ -675,7 +448,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             "negative-user" => json!({"user_id":-1}).to_string(),
             "invalid-type" => json!({"user_id":"bad"}).to_string(),
             "precedence" => {
-                json!({"user_id":seed.as_ref().unwrap().b.user,"external_id":"idlogin3-external-a"})
+                json!({"user_id":seed.b.user,"external_id":"idlogin3-external-a"})
                     .to_string()
             }
             _ => payload,
@@ -768,7 +541,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             _ => normal,
         };
         if kind == "revoked" && route != "bootstrap" {
-            c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-actor','fixture',now(),now()+interval '1 hour')",&[&seed.as_ref().unwrap().a.user]).await?;
+            c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-actor','fixture',now(),now()+interval '1 hour')",&[&seed.a.user]).await?;
         }
     }
     let uri = if published {
@@ -787,17 +560,21 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
     } else {
         path.clone()
     };
-    let path = if route == "impersonate" {
-        "/auth/admin/users/{id}/impersonate".to_owned()
-    } else {
-        path
-    };
-    let foreign_token=seed.as_ref().map(|s|{
+
+        if route=="revoke"{
+            payload=match kind{
+                "unknown"=>"token=unknown".into(),
+                "client-own"=>"token=idlogin3-token-a&client_id=idlogin3-client-a&client_secret=secret-a".into(),
+                "client-other"=>"token=idlogin3-token-a&client_id=idlogin3-client-b&client_secret=secret-b".into(),
+                _=>payload,
+            };
+        }
+    let foreign_token={let s=&seed;
       let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
       let claims=json!({"uid":s.b.user,"email":s.foreign,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idlogin3-foreign"});
       format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()))
-    });
-    let actor_token=seed.as_ref().map(|s|{
+    };
+    let actor_token={let s=&seed;
       let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
       let mut claims=json!({"uid":s.a.user,"email":s.email,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idlogin3-actor"});
       if route=="impersonate" && kind!="non-admin" {claims["admin"]=json!(true);}
@@ -805,24 +582,24 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
       if kind=="wrong-type"{claims["typ"]=json!("refresh");}
       if kind=="expired-token"{claims["exp"]=json!(now-1);}
       format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()))
-    });
-    let cookie = actor_token.as_ref().map(|t| {
+    };
+    let cookie = {let t=&actor_token;
         let token = t.strip_prefix("Bearer ").unwrap();
         match kind {
             "quoted-cookie" => format!("access_token=\"{token}\""),
             "duplicate-cookie" => format!("access_token={token}; access_token=invalid"),
             _ => format!("access_token={token}"),
         }
-    });
+    };
     let headers = if route == "bootstrap" && kind == "cookie" {
-        vec![("cookie", cookie.as_deref().unwrap())]
+        vec![("cookie", cookie.as_str())]
     } else if route == "pending"
         && matches!(
             kind,
             "quoted-cookie" | "duplicate-cookie" | "empty-bearer-cookie"
         )
     {
-        let mut h = vec![("cookie", cookie.as_deref().unwrap())];
+        let mut h = vec![("cookie", cookie.as_str())];
         if kind == "empty-bearer-cookie" {
             h.push(("authorization", "Bearer "));
         }
@@ -831,7 +608,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
         vec![(
             "authorization",
             if kind == "cross-tenant" {
-                foreign_token.as_deref().unwrap()
+                foreign_token.as_str()
             } else {
                 "Bearer idlogin3-internal-test-key"
             },
@@ -843,11 +620,11 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
         let mut h = vec![(
             "authorization",
             if route == "impersonate" && kind == "cross-tenant" {
-                foreign_token.as_deref().unwrap()
+                foreign_token.as_str()
             } else if kind == "unauthenticated" {
                 "Bearer invalid"
             } else {
-                actor_token.as_deref().unwrap()
+                actor_token.as_str()
             },
         )];
         if kind == "csrf" {
@@ -856,11 +633,11 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
         h
     } else if route == "revoke" {
         let mut h = vec![("content-type", "application/x-www-form-urlencoded")];
-        if !matches!(kind, "client-own" | "client-other") {
+        if !matches!(kind, "client-own" | "client-other" | "no-client-proof") {
             h.push((
                 "authorization",
                 if kind == "cross-tenant" {
-                    foreign_token.as_deref().unwrap()
+                    foreign_token.as_str()
                 } else {
                     "Bearer idlogin3-internal-test-key"
                 },
@@ -886,7 +663,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
         vec![(
             "authorization",
             if kind == "cross-tenant" {
-                foreign_token.as_deref().unwrap()
+                foreign_token.as_str()
             } else {
                 "Bearer idlogin3-internal-test-key"
             },
@@ -896,137 +673,83 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
     } else {
         vec![]
     };
-    let request_headers = headers.clone();
-    let result=async {
-  if let Some((file,_,_))=&operator_file {std::fs::write(file,if kind=="failed-config"{"internal:\n  api_key: idlogin3-rotated-test-key\njwt:\n  expiry: 0s\n"}else{"internal:\n  api_key: idlogin3-rotated-test-key\n"})?;}
-  if mutation==Some("no-notify"){c.batch_execute("CREATE OR REPLACE FUNCTION app_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $$BEGIN RETURN; END;$$").await?;}
-  if route=="scim" && kind=="fault" {
-      c.batch_execute(&format!("CREATE FUNCTION gofree_idlogin3_scim_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.user_id={} THEN RAISE EXCEPTION 'idlogin3 injected write failure'; END IF; RETURN NEW; END;$$;CREATE TRIGGER gofree_idlogin3_scim_fail BEFORE UPDATE ON oauth_tokens FOR EACH ROW EXECUTE FUNCTION gofree_idlogin3_scim_fail();",seed.as_ref().unwrap().a.user)).await?;
-    }
-  if route=="bootstrap" && kind=="fault"{c.batch_execute(&format!("CREATE FUNCTION gofree_idlogin3_event_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF EXISTS(SELECT 1 FROM devices WHERE id=NEW.device_id AND user_id={}) THEN RAISE EXCEPTION 'idlogin3 injected event failure'; END IF;RETURN NEW;END;$$;CREATE TRIGGER gofree_idlogin3_event_fail BEFORE INSERT ON device_events FOR EACH ROW EXECUTE FUNCTION gofree_idlogin3_event_fail();",seed.as_ref().unwrap().a.user)).await?;}
-  let (status,mut headers,mut raw)=request(gw.addr,if kind=="head"{"HEAD"}else{method},&uri,payload.clone(),&headers).await?;
-  let bootstrap_secret=if route=="bootstrap" {seed.as_ref().unwrap().bootstrap_response(&mut raw)?}else{None};
-  let token_claims=if route=="impersonate" && headers.get("set-cookie").is_some() {Some(seed.as_ref().unwrap().impersonation_cookie(&mut headers,&keys)?)}else{None};
-  let raw=seed.as_ref().map_or_else(||raw.clone(),|s|s.normalize_text(raw.clone()));
-  let repeat=if kind=="repeat"{
-      let original=if route=="bootstrap"{Some(c.query_one("SELECT hmac_secret_enc FROM devices WHERE user_id=$1",&[&seed.as_ref().unwrap().a.user]).await?.get::<_,Vec<u8>>(0))}else{None};
-      let(status,mut headers,mut raw)=request(gw.addr,method,&uri,payload.clone(),&request_headers).await?;
-      if route=="impersonate"&&headers.get("set-cookie").is_some(){seed.as_ref().unwrap().impersonation_cookie(&mut headers,&keys)?;}
-      if route=="bootstrap" {
-          let secret=seed.as_ref().unwrap().bootstrap_response(&mut raw)?.ok_or("repeat did not return registration")?;
-          if !secret.is_empty(){return Err("repeat re-emitted the device trust root".into());}
-          let after:Vec<u8>=c.query_one("SELECT hmac_secret_enc FROM devices WHERE user_id=$1",&[&seed.as_ref().unwrap().a.user]).await?.get(0);
-          if Some(after)!=original{return Err("repeat changed encrypted trust root".into());}
-      }
-      Some(json!({"status":status,"headers":headers,"body":seed.as_ref().map_or_else(||raw.clone(),|s|s.normalize_text(raw.clone()))}))
-  }else{None};
-  let mut effects=if let Some(s)=&seed{s.effects(&c).await?}else{json!({})};
-  if route=="accept"{effects["acceptance"]=seed.as_ref().unwrap().tou_rows(&c).await?;}
-  let mut notify=if let Some(n)=&mut notified{json!(n.drain(&c).await?)}else{json!([])};
-  let audit=if route=="scim"{seed.as_ref().unwrap().scim_audit(&c).await?}else{json!([])};
-  if route=="scim" {effects=seed.as_ref().unwrap().stores(&c).await?;for payload in notify.as_array_mut().unwrap(){let mut v:Value=serde_json::from_str(payload.as_str().unwrap())?;seed.as_ref().unwrap().normalize_store(&mut v);*payload=json!(v.to_string());}}
-  let mut actual=json!({"format":1,"go_source":"d431c0ecdbb362809c3fdba781a395712612bf61","route":format!("{method} {path}"),"case":format!("{route}-{kind}"),"observation":{"request":{"method":method,"path":path,"body":seed.as_ref().map_or_else(||payload.clone(),|s|s.normalize_text(payload.clone()))},"response":{"status":status,"headers":headers,"body":raw},"effects":effects,"audit":audit,"notify":notify}});
-  if let Some(claims)=token_claims {actual["observation"]["issued_claims"]=claims;}
-  if let Some(repeat)=repeat {actual["observation"]["repeat_response"]=repeat;}
-  if operator_file.is_some() {
-    let mut probes=Vec::new();
-    for (uri,payload,ctype) in [
-      ("/auth/introspect","{\"token\":\"idlogin3-token-a\"}","application/json"),
-      ("/auth/revoke","token=unknown","application/x-www-form-urlencoded"),
-      ("/auth/scim/disable","{\"external_id\":\"unknown\"}","application/json"),
-      ("/admin/reload","","application/json")
-    ] {
-      for (label,key) in [("old","idlogin3-internal-test-key"),("new","idlogin3-rotated-test-key")] {
-        let bearer=format!("Bearer {key}");
-        let(status,headers,raw)=request(gw.addr,"POST",uri,payload.into(),&[("authorization",&bearer),("content-type",ctype)]).await?;
-        probes.push(json!({"path":uri,"key":label,"response":{"status":status,"headers":headers,"body":seed.as_ref().unwrap().normalize_text(raw)}}));
-      }
-    }
-    actual["observation"]["rotation_probes"]=json!(probes);
-  }
 
-  if let Some(before)=&before_rows {
-    let after=if route=="webpush"{seed.as_ref().unwrap().webpush_rows(&c).await?}else if route=="bootstrap"{seed.as_ref().unwrap().bootstrap_rows(&c,&keys,bootstrap_secret.as_deref()).await?}else if route=="impersonate"{seed.as_ref().unwrap().impersonation_rows(&c).await?}else if route=="scim"{seed.as_ref().unwrap().stores(&c).await?}else if route=="accept"{seed.as_ref().unwrap().tou_rows(&c).await?}else{seed.as_ref().unwrap().rows(&c).await?};
-    let effects=if matches!(route,"scim"|"bootstrap"){json!(before.as_object().unwrap().iter().map(|(table,value)|json!({"table":table,"before":value,"after":after[table]})).collect::<Vec<_>>())}else{json!([{"table":if route=="accept"{"terms_of_use_acceptance"}else if route=="impersonate"{"audit_log"}else if route=="webpush"{"push_devices"}else{"oauth_tokens"},"before":before,"after":after}])};
-    let rows=json!({"format":1,"go_source":"d431c0ecdbb362809c3fdba781a395712612bf61","route":format!("{method} {path}"),"case":format!("{route}-{kind}-row-effects"),"effects":effects});
-    let file=corpus().join(format!("{route}-{kind}-rows.json"));
-    if record.is_some()&&!file.exists(){golden::record(&file,&rows)?;}
-    let expected:Value=common::expected(&file,protected,&rows);
-    golden::compare(&expected,&rows)?;
-  }
-  if route=="reload"{
-    let rows=json!({"format":1,"go_source":"d431c0ecdbb362809c3fdba781a395712612bf61","route":format!("{method} {path}"),"case":format!("{route}-{kind}-row-effects"),"effects":[]});
-    let file=corpus().join(format!("{route}-{kind}-rows.json"));if record.is_some()&&!file.exists(){golden::record(&file,&rows)?;}golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(file)?)?,&rows)?;
-  }
-  let golden=corpus().join(format!("{route}-{kind}.json"));
-  if record.is_some()&&!golden.exists(){golden::record(&golden,&actual)?;}
-  let expected:Value=common::expected(&golden,protected,&actual);
-  if let Some(mutation)=mutation {
-   let field=if mutation=="no-notify"{"/observation/notify"}else{"/observation/response/status"};
-   let error=golden::compare(&expected,&actual).err().ok_or("planted mutant survived its oracle")?;
-   if !error.contains(field){return Err(format!("wrong mutant rejection: {error}").into());}
-   println!("MUTANT-REJECTED: {method} {path} :: {mutation}");
-  }else{golden::compare(&expected,&actual)?;println!("GOLDEN-REPLAY: {method} {path} :: {route}-{kind}");}
-  if record.is_none(){
-   let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;
-   if !metrics.contains("setjoin_gateway_proxied_to_go_total 0"){return Err(format!("unexpected Go hop: {metrics}").into());}
-  }
-  Ok::<(),Err>(())
- }.await;
-    // A failed HTTP restoration must not skip server, environment or fixture
-    // teardown and turn subsequent oracle cases into duplicate-client failures.
-    let restoration = async {
-        if let Some((file, _, _)) = &operator_file {
-            std::fs::write(file, "internal:\n  api_key: idlogin3-internal-test-key\n")?;
-            let (status, _, _) = request(
-                gw.addr,
-                "POST",
-                "/admin/reload",
-                String::new(),
-                &[("authorization", "Bearer idlogin3-rotated-test-key")],
-            )
-            .await?;
-            if !matches!(status, 200 | 401) {
-                return Err(format!("operator key restoration failed: {status}").into());
-            }
+        let uri=if mount==Mount::Api{format!("/api{uri}")}else{uri};
+        let mut headers=headers;
+        headers.push(("x-request-id","auth-contract"));
+        let method=if kind=="head"{"HEAD"}else{method};
+        if let Some(file)=&reload{file.prepare(kind)?;}
+  if route=="scim" && kind=="fault" {
+      c.batch_execute(&format!("CREATE FUNCTION idlogin3_scim_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.user_id={} THEN RAISE EXCEPTION 'idlogin3 injected write failure'; END IF; RETURN NEW; END;$$;CREATE TRIGGER idlogin3_scim_fail BEFORE UPDATE ON oauth_tokens FOR EACH ROW EXECUTE FUNCTION idlogin3_scim_fail();",seed.a.user)).await?;
+    }
+  if route=="bootstrap" && kind=="fault"{c.batch_execute(&format!("CREATE FUNCTION idlogin3_event_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF EXISTS(SELECT 1 FROM devices WHERE id=NEW.device_id AND user_id={}) THEN RAISE EXCEPTION 'idlogin3 injected event failure'; END IF;RETURN NEW;END;$$;CREATE TRIGGER idlogin3_event_fail BEFORE INSERT ON device_events FOR EACH ROW EXECUTE FUNCTION idlogin3_event_fail();",seed.a.user)).await?;}
+
+        let scenario=Scenario{seed:&seed,c:&c,route,kind,mount,path:&path,
+            started:jiff::Timestamp::now().as_second(),payload:&payload};
+        let mut revoke=db.listen("session_revoke").await?;
+        let mut audit=db.listen(&format!("audit:{}",seed.a.user)).await?;
+        let mut foreign_audit=db.listen(&format!("audit:{}",seed.b.user)).await?;
+        let since:String=c.query_one("SELECT clock_timestamp()::text",&[]).await?.get(0);
+        let mut before=seed.snapshot(&c,&since).await?;
+        let mut last_jti=None;
+        for step in 0..if kind=="repeat"{2}else{1}{
+            let reply=request(gw.addr,method,&uri,payload.clone(),&headers).await?;
+            let lost=match publication.take(){
+                Some((action,proxy))=>Some((action,proxy.committed().await?)),
+                None=>None,
+            };
+            let after=if lost.is_some() {
+                seed.snapshot(&db.connect().await?,&since).await?
+            }else{
+                seed.snapshot(&c,&since).await?
+            };
+            let mut wanted=before;
+            let mut notices=Notices::default();
+            let expected=if let Some((action,committed))=lost {
+                if committed {
+                    if route=="bootstrap" {
+                        scenario.interrupted_registration(&mut wanted,&after)?;
+                    } else {
+                        // Reuse all success-side row, audit and notification checks.
+                        scenario.expected(step,&reply,&mut wanted,&after,&mut notices,&mut last_jti).await?;
+                    }
+                }
+                problem(503,&path,&format!("{action} outcome unavailable."))
+            } else {
+                scenario.expected(step,&reply,&mut wanted,&after,&mut notices,&mut last_jti).await?
+            };
+            factors::verify(&path,reply,expected)?;
+            check::same("committed state",&wanted,&after)?;
+            notices.check(revoke.drain(&c).await?,audit.drain(&c).await?,foreign_audit.drain(&c).await?)?;
+            before=after;
         }
-        Ok::<(), Err>(())
-    }
-    .await;
-    gw.close().await;
-    auth.close().await;
-    if let Some(original) = notify_original {
-        c.batch_execute(&original).await?;
-    }
+        if let Some(file)=&reload{
+            file.verify(gw.addr,&scenario).await?;
+            let restored=seed.snapshot(&c,&since).await?;
+            check::same("after reload probes",&before,&restored)?;
+            Notices::default().check(revoke.drain(&c).await?,audit.drain(&c).await?,foreign_audit.drain(&c).await?)?;
+        }
+        assert_native_metrics(gw.addr).await?;
+        Ok::<(),Err>(())
+        }.await;
+        gw.close().await;
+        auth.close().await;
+        result
+    }.await;
     if route == "scim" && kind == "fault" {
-        c.batch_execute("DROP TRIGGER IF EXISTS gofree_idlogin3_scim_fail ON oauth_tokens;DROP FUNCTION IF EXISTS gofree_idlogin3_scim_fail()").await?;
+        c.batch_execute("DROP TRIGGER IF EXISTS idlogin3_scim_fail ON oauth_tokens;DROP FUNCTION IF EXISTS idlogin3_scim_fail()").await?;
     }
     if route == "bootstrap" && kind == "fault" {
-        c.batch_execute("DROP TRIGGER IF EXISTS gofree_idlogin3_event_fail ON device_events;DROP FUNCTION IF EXISTS gofree_idlogin3_event_fail()").await?;
+        c.batch_execute("DROP TRIGGER IF EXISTS idlogin3_event_fail ON device_events;DROP FUNCTION IF EXISTS idlogin3_event_fail()").await?;
     }
     if published {
         c.batch_execute("DROP TABLE client_versions").await?;
     }
-    if let Some((file, old, owned)) = operator_file {
-        if let Some(v) = old {
-            std::env::set_var("SETJOIN_CONFIG", v)
-        } else {
-            std::env::remove_var("SETJOIN_CONFIG")
-        }
-        if owned {
-            std::fs::remove_file(file)?;
-        }
-    }
-    if let Some((secret, key)) = reload_env {
-        if let Some(v) = secret {
-            std::env::set_var("JWT_SECRET", v)
-        } else {
-            std::env::remove_var("JWT_SECRET")
-        }
-        if let Some(v) = key {
-            std::env::set_var("INTERNAL_API_KEY", v)
-        } else {
-            std::env::remove_var("INTERNAL_API_KEY")
+    if let Some(old)=saved_jit{
+        if let Some(on)=old{
+            c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='rbac.jit'",&[&on]).await?;
+        }else{
+            c.execute("DELETE FROM feature_toggles WHERE key='rbac.jit'",&[]).await?;
         }
     }
     if let Some(old) = saved_rate {
@@ -1044,49 +767,49 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
             .await?;
         }
     }
-    if let Some(s) = seed {
-        if route == "webpush" {
-            s.webpush_cleanup(&c).await?;
+
+        match route{
+            "webpush"=>seed.webpush_cleanup(&c).await?,
+            "bootstrap"=>seed.bootstrap_cleanup(&c).await?,
+            "impersonate"=>seed.impersonation_cleanup(&c).await?,
+            "scim"=>seed.scim_cleanup(&c).await?,
+            _=>{}
         }
-        if route == "bootstrap" {
-            s.bootstrap_cleanup(&c).await?;
+        common::assert_receipts_unchanged(&c,&receipts).await;
+        seed.cleanup(&c).await?;
+        result
+}
+
+struct Scenario<'a>{
+    seed:&'a Seed,c:&'a tokio_postgres::Client,route:&'a str,kind:&'a str,mount:Mount,
+    path:&'a str,started:i64,payload:&'a str,
+}
+
+#[derive(Default)]
+struct Notices{revoke:Vec<Value>,audit:Vec<Value>}
+impl Notices{
+    fn check(self,revoke:Vec<String>,audit:Vec<String>,foreign:Vec<String>)->Result<(),Err>{
+        for(name,wanted,actual) in [("revoke",self.revoke,revoke),("audit",self.audit,audit),("other principal",vec![],foreign)]{
+            let values:Vec<Value>=actual.iter().map(|s|serde_json::from_str(s)).collect::<Result<_,_>>()?;
+            check::same(name,&json!(wanted),&json!(values))?;
         }
-        if route == "impersonate" {
-            s.impersonation_cleanup(&c).await?;
-        }
-        if route == "scim" {
-            s.scim_cleanup(&c).await?;
-        }
-        s.cleanup(&c).await?;
-    }
-    c.query_one(
-        "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",
-        &[],
-    )
-    .await?;
-    match (result, restoration) {
-        (Ok(()), restored) => restored,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(restoration)) => Err(format!("{error}; {restoration}").into()),
+        Ok(())
     }
 }
+
 macro_rules! cases {
-    ($route:literal,$ok:ident,$cross:ident,$invalid:ident,$mutant:ident) => {
+    ($route:literal,$ok:ident,$cross:ident,$invalid:ident) => {
         #[tokio::test]
         async fn $ok() {
-            run($route, "success", false).await.unwrap();
+            run($route, "success").await.unwrap();
         }
         #[tokio::test]
         async fn $cross() {
-            run($route, "cross-tenant", false).await.unwrap();
+            run($route, "cross-tenant").await.unwrap();
         }
         #[tokio::test]
         async fn $invalid() {
-            run($route, "invalid-input", false).await.unwrap();
-        }
-        #[tokio::test]
-        async fn $mutant() {
-            run($route, "success", true).await.unwrap();
+            run($route, "invalid-input").await.unwrap();
         }
     };
 }
@@ -1094,650 +817,628 @@ cases!(
     "discovery",
     discovery_success,
     discovery_cross_tenant,
-    discovery_invalid_input,
-    discovery_status_mutant
+    discovery_invalid_input
 );
 
 cases!(
     "version",
     version_success,
     version_cross_tenant,
-    version_invalid_input,
-    version_status_mutant
+    version_invalid_input
 );
 
 #[tokio::test]
 async fn version_published() {
-    run("version", "published", false).await.unwrap();
+    run("version", "published").await.unwrap();
 }
 
 #[tokio::test]
 async fn version_published_blocked() {
-    run("version", "published-blocked", false).await.unwrap();
+    run("version", "published-blocked").await.unwrap();
 }
 #[tokio::test]
 async fn version_published_up_to_date() {
-    run("version", "published-up-to-date", false).await.unwrap();
+    run("version", "published-up-to-date").await.unwrap();
 }
 #[tokio::test]
 async fn version_published_update_available() {
-    run("version", "published-update-available", false)
+    run("version", "published-update-available")
         .await
         .unwrap();
 }
 #[tokio::test]
 async fn version_published_malformed() {
-    run("version", "published-malformed", false).await.unwrap();
+    run("version", "published-malformed").await.unwrap();
 }
 
 cases!(
     "introspect",
     introspect_success,
     introspect_cross_tenant,
-    introspect_invalid_input,
-    introspect_status_mutant
+    introspect_invalid_input
 );
 
 #[tokio::test]
 async fn introspect_client_basic() {
-    run("introspect", "client-basic", false).await.unwrap();
+    run("introspect", "client-basic").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_client_post() {
-    run("introspect", "client-post", false).await.unwrap();
+    run("introspect", "client-post").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_client_cross() {
-    run("introspect", "client-cross", false).await.unwrap();
+    run("introspect", "client-cross").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_bad_secret() {
-    run("introspect", "bad-secret", false).await.unwrap();
+    run("introspect", "bad-secret").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_invalid_form() {
-    run("introspect", "invalid-form", false).await.unwrap();
+    run("introspect", "invalid-form").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_json_type() {
-    run("introspect", "json-type", false).await.unwrap();
+    run("introspect", "json-type").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_duplicate_null() {
-    run("introspect", "duplicate-null", false).await.unwrap();
+    run("introspect", "duplicate-null").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_trailing_value() {
-    run("introspect", "trailing-value", false).await.unwrap();
+    run("introspect", "trailing-value").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_unknown_number() {
-    run("introspect", "unknown-number", false).await.unwrap();
+    run("introspect", "unknown-number").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_unknown() {
-    run("introspect", "unknown", false).await.unwrap();
+    run("introspect", "unknown").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_disabled() {
-    run("introspect", "disabled", false).await.unwrap();
+    run("introspect", "disabled").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_revoked() {
-    run("introspect", "revoked", false).await.unwrap();
+    run("introspect", "revoked").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_expired() {
-    run("introspect", "expired", false).await.unwrap();
+    run("introspect", "expired").await.unwrap();
 }
 
 #[tokio::test]
 async fn introspect_app_password() {
-    run("introspect", "app-password", false).await.unwrap();
+    run("introspect", "app-password").await.unwrap();
 }
 
 cases!(
     "revoke",
     revoke_success,
     revoke_cross_tenant,
-    revoke_invalid_input,
-    revoke_status_mutant
+    revoke_invalid_input
 );
 
 #[tokio::test]
 async fn revoke_repeat() {
-    run("revoke", "repeat", false).await.unwrap();
+    run("revoke", "repeat").await.unwrap();
 }
 
 #[tokio::test]
 async fn revoke_client_own() {
-    run("revoke", "client-own", false).await.unwrap();
+    run("revoke", "client-own").await.unwrap();
 }
 
 #[tokio::test]
 async fn revoke_client_other() {
-    run("revoke", "client-other", false).await.unwrap();
+    run("revoke", "client-other").await.unwrap();
 }
 
 #[tokio::test]
 async fn revoke_internal_other() {
-    run("revoke", "internal-other", false).await.unwrap();
+    run("revoke", "internal-other").await.unwrap();
 }
 
 #[tokio::test]
 async fn revoke_unknown() {
-    run("revoke", "unknown", false).await.unwrap();
+    run("revoke", "unknown").await.unwrap();
 }
 
 cases!(
     "pending",
     pending_success,
     pending_cross_tenant,
-    pending_invalid_input,
-    pending_status_mutant
+    pending_invalid_input
 );
 
 cases!(
     "accept",
     accept_success,
     accept_cross_tenant,
-    accept_invalid_input,
-    accept_status_mutant
+    accept_invalid_input
 );
 #[tokio::test]
 async fn accept_repeat() {
-    run("accept", "repeat", false).await.unwrap();
+    run("accept", "repeat").await.unwrap();
 }
 
 #[tokio::test]
 async fn pending_accepted() {
-    run("pending", "accepted", false).await.unwrap();
+    run("pending", "accepted").await.unwrap();
 }
 
 #[tokio::test]
 async fn pending_wrong_type() {
-    run("pending", "wrong-type", false).await.unwrap();
+    run("pending", "wrong-type").await.unwrap();
 }
 
 #[tokio::test]
 async fn pending_expired_token() {
-    run("pending", "expired-token", false).await.unwrap();
+    run("pending", "expired-token").await.unwrap();
 }
 
 #[tokio::test]
 async fn pending_unauthenticated() {
-    run("pending", "unauthenticated", false).await.unwrap();
+    run("pending", "unauthenticated").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_csrf() {
-    run("accept", "csrf", false).await.unwrap();
+    run("accept", "csrf").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_wrong_type() {
-    run("accept", "wrong-type", false).await.unwrap();
+    run("accept", "wrong-type").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_expired_token() {
-    run("accept", "expired-token", false).await.unwrap();
+    run("accept", "expired-token").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_unauthenticated() {
-    run("accept", "unauthenticated", false).await.unwrap();
+    run("accept", "unauthenticated").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_stale() {
-    run("accept", "stale", false).await.unwrap();
+    run("accept", "stale").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_missing() {
-    run("accept", "missing", false).await.unwrap();
+    run("accept", "missing").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_overflow() {
-    run("accept", "overflow", false).await.unwrap();
+    run("accept", "overflow").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_invalid_type() {
-    run("accept", "invalid-type", false).await.unwrap();
+    run("accept", "invalid-type").await.unwrap();
 }
 
 #[tokio::test]
 async fn accept_disabled_tou() {
-    run("accept", "disabled-tou", false).await.unwrap();
+    run("accept", "disabled-tou").await.unwrap();
 }
 
 #[tokio::test]
 async fn pending_head() {
-    run("pending", "head", false).await.unwrap();
+    run("pending", "head").await.unwrap();
 }
 
 cases!(
     "scim",
     scim_success,
     scim_cross_tenant,
-    scim_invalid_input,
-    scim_status_mutant
+    scim_invalid_input
 );
 #[tokio::test]
 async fn scim_repeat() {
-    run("scim", "repeat", false).await.unwrap();
+    run("scim", "repeat").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_external() {
-    run("scim", "external", false).await.unwrap();
+    run("scim", "external").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_external_missing() {
-    run("scim", "external-missing", false).await.unwrap();
+    run("scim", "external-missing").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_missing_user() {
-    run("scim", "missing-user", false).await.unwrap();
+    run("scim", "missing-user").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_negative_user() {
-    run("scim", "negative-user", false).await.unwrap();
+    run("scim", "negative-user").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_invalid_type() {
-    run("scim", "invalid-type", false).await.unwrap();
+    run("scim", "invalid-type").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_precedence() {
-    run("scim", "precedence", false).await.unwrap();
+    run("scim", "precedence").await.unwrap();
 }
 
 #[tokio::test]
 async fn scim_fault() {
-    run("scim", "fault", false).await.unwrap();
+    run("scim", "fault").await.unwrap();
 }
 
-#[tokio::test]
-async fn scim_no_notify_mutant() {
-    run_mode("scim", "success", Some("no-notify"))
-        .await
-        .unwrap();
-}
 
 cases!(
     "reload",
     reload_success,
     reload_cross_tenant,
-    reload_invalid_input,
-    reload_status_mutant
+    reload_invalid_input
 );
 #[tokio::test]
 async fn reload_repeat() {
-    run("reload", "repeat", false).await.unwrap();
+    run("reload", "repeat").await.unwrap();
 }
 
 #[tokio::test]
 async fn reload_rotation() {
-    run("reload", "rotation", false).await.unwrap();
+    run("reload", "rotation").await.unwrap();
 }
 
 #[tokio::test]
 async fn reload_restoration_failure_does_not_poison_next_case() {
-    // The status mutant also changes the operator-key restoration response.
-    // Keep reporting that failure, but the next real HTTP replay must be able
-    // to create and use its fixtures without duplicate-client collisions.
-    let error = run("reload", "rotation", true).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("operator key restoration failed: 599"),
-        "unexpected failure: {error}"
-    );
-    run("reload", "success", false).await.unwrap();
+    // A rejected document during restoration leaves the published config
+    // intact. A second fixture must still start cleanly.
+    run("reload","failed-restore").await.unwrap();
+    run("reload", "success").await.unwrap();
 }
 
 #[tokio::test]
 async fn pending_quoted_cookie() {
-    run("pending", "quoted-cookie", false).await.unwrap();
+    run("pending", "quoted-cookie").await.unwrap();
 }
 #[tokio::test]
 async fn pending_duplicate_cookie() {
-    run("pending", "duplicate-cookie", false).await.unwrap();
+    run("pending", "duplicate-cookie").await.unwrap();
 }
 #[tokio::test]
 async fn pending_empty_bearer_cookie() {
-    run("pending", "empty-bearer-cookie", false).await.unwrap();
+    run("pending", "empty-bearer-cookie").await.unwrap();
 }
 
 #[tokio::test]
 async fn impersonate_success() {
-    run("impersonate", "success", false).await.unwrap();
+    run("impersonate", "success").await.unwrap();
 }
 
 #[tokio::test]
 async fn impersonate_cross_tenant() {
-    run("impersonate", "cross-tenant", false).await.unwrap();
+    run("impersonate", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_invalid_input() {
-    run("impersonate", "invalid-input", false).await.unwrap();
-}
-#[tokio::test]
-async fn impersonate_status_mutant() {
-    run("impersonate", "success", true).await.unwrap();
+    run("impersonate", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_missing_permission() {
-    run("impersonate", "missing-permission", false)
+    run("impersonate", "missing-permission")
         .await
         .unwrap();
 }
 #[tokio::test]
 async fn impersonate_domain_scope() {
-    run("impersonate", "domain-scope", false).await.unwrap();
+    run("impersonate", "domain-scope").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_peer() {
-    run("impersonate", "peer", false).await.unwrap();
+    run("impersonate", "peer").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_self() {
-    run("impersonate", "self", false).await.unwrap();
+    run("impersonate", "self").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_missing() {
-    run("impersonate", "missing", false).await.unwrap();
+    run("impersonate", "missing").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_expired_grant() {
-    run("impersonate", "expired-grant", false).await.unwrap();
+    run("impersonate", "expired-grant").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_inactive_grant() {
-    run("impersonate", "inactive-grant", false).await.unwrap();
+    run("impersonate", "inactive-grant").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_disabled() {
-    run("impersonate", "disabled", false).await.unwrap();
+    run("impersonate", "disabled").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_non_admin() {
-    run("impersonate", "non-admin", false).await.unwrap();
+    run("impersonate", "non-admin").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_csrf() {
-    run("impersonate", "csrf", false).await.unwrap();
+    run("impersonate", "csrf").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_wrong_type() {
-    run("impersonate", "wrong-type", false).await.unwrap();
+    run("impersonate", "wrong-type").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_unauthenticated() {
-    run("impersonate", "unauthenticated", false).await.unwrap();
+    run("impersonate", "unauthenticated").await.unwrap();
 }
 
 #[tokio::test]
 async fn bootstrap_success() {
-    run("bootstrap", "success", false).await.unwrap();
+    run("bootstrap", "success").await.unwrap();
 }
 
 #[tokio::test]
 async fn bootstrap_cross_tenant() {
-    run("bootstrap", "cross-tenant", false).await.unwrap();
+    run("bootstrap", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_invalid_input() {
-    run("bootstrap", "invalid-input", false).await.unwrap();
-}
-#[tokio::test]
-async fn bootstrap_status_mutant() {
-    run("bootstrap", "success", true).await.unwrap();
+    run("bootstrap", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_repeat() {
-    run("bootstrap", "repeat", false).await.unwrap();
+    run("bootstrap", "repeat").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_malformed() {
-    run("bootstrap", "malformed", false).await.unwrap();
+    run("bootstrap", "malformed").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_null() {
-    run("bootstrap", "null", false).await.unwrap();
+    run("bootstrap", "null").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_trailing() {
-    run("bootstrap", "trailing", false).await.unwrap();
+    run("bootstrap", "trailing").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_short_fingerprint() {
-    run("bootstrap", "short-fingerprint", false).await.unwrap();
+    run("bootstrap", "short-fingerprint").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_long_fingerprint() {
-    run("bootstrap", "long-fingerprint", false).await.unwrap();
+    run("bootstrap", "long-fingerprint").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_field_type() {
-    run("bootstrap", "field-type", false).await.unwrap();
+    run("bootstrap", "field-type").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_oversized() {
-    run("bootstrap", "oversized", false).await.unwrap();
+    run("bootstrap", "oversized").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_wrong_type() {
-    run("bootstrap", "wrong-type", false).await.unwrap();
+    run("bootstrap", "wrong-type").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_unauthenticated() {
-    run("bootstrap", "unauthenticated", false).await.unwrap();
+    run("bootstrap", "unauthenticated").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_cookie() {
-    run("bootstrap", "cookie", false).await.unwrap();
+    run("bootstrap", "cookie").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_csrf() {
-    run("bootstrap", "csrf", false).await.unwrap();
+    run("bootstrap", "csrf").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_revoked() {
-    run("bootstrap", "revoked", false).await.unwrap();
+    run("bootstrap", "revoked").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_bound() {
-    run("bootstrap", "bound", false).await.unwrap();
+    run("bootstrap", "bound").await.unwrap();
 }
 #[tokio::test]
 async fn bootstrap_fault() {
-    run("bootstrap", "fault", false).await.unwrap();
+    run("bootstrap", "fault").await.unwrap();
 }
 
 #[tokio::test]
 async fn webpush_success() {
-    run("webpush", "success", false).await.unwrap();
+    run("webpush", "success").await.unwrap();
 }
 
 #[tokio::test]
 async fn webpush_cross_tenant() {
-    run("webpush", "cross-tenant", false).await.unwrap();
+    run("webpush", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_invalid_input() {
-    run("webpush", "invalid-input", false).await.unwrap();
-}
-#[tokio::test]
-async fn webpush_status_mutant() {
-    run("webpush", "success", true).await.unwrap();
+    run("webpush", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_repeat() {
-    run("webpush", "repeat", false).await.unwrap();
+    run("webpush", "repeat").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_null() {
-    run("webpush", "null", false).await.unwrap();
+    run("webpush", "null").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_malformed() {
-    run("webpush", "malformed", false).await.unwrap();
+    run("webpush", "malformed").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_field_type() {
-    run("webpush", "field-type", false).await.unwrap();
+    run("webpush", "field-type").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_provider() {
-    run("webpush", "provider", false).await.unwrap();
+    run("webpush", "provider").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_subscription_json() {
-    run("webpush", "subscription-json", false).await.unwrap();
+    run("webpush", "subscription-json").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_missing_endpoint() {
-    run("webpush", "missing-endpoint", false).await.unwrap();
+    run("webpush", "missing-endpoint").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_subscription_trailing() {
-    run("webpush", "subscription-trailing", false)
+    run("webpush", "subscription-trailing")
         .await
         .unwrap();
 }
 #[tokio::test]
 async fn webpush_subscription_limit() {
-    run("webpush", "subscription-limit", false).await.unwrap();
+    run("webpush", "subscription-limit").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_oversized() {
-    run("webpush", "oversized", false).await.unwrap();
+    run("webpush", "oversized").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_trailing() {
-    run("webpush", "trailing", false).await.unwrap();
+    run("webpush", "trailing").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_http() {
-    run("webpush", "http", false).await.unwrap();
+    run("webpush", "http").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_localhost() {
-    run("webpush", "localhost", false).await.unwrap();
+    run("webpush", "localhost").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_private_ip() {
-    run("webpush", "private-ip", false).await.unwrap();
+    run("webpush", "private-ip").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_mapped_ip() {
-    run("webpush", "mapped-ip", false).await.unwrap();
+    run("webpush", "mapped-ip").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_numeric_host() {
-    run("webpush", "numeric-host", false).await.unwrap();
+    run("webpush", "numeric-host").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_documentation_ip() {
-    run("webpush", "documentation-ip", false).await.unwrap();
+    run("webpush", "documentation-ip").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_bad_url() {
-    run("webpush", "bad-url", false).await.unwrap();
+    run("webpush", "bad-url").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_csrf() {
-    run("webpush", "csrf", false).await.unwrap();
+    run("webpush", "csrf").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_wrong_type() {
-    run("webpush", "wrong-type", false).await.unwrap();
+    run("webpush", "wrong-type").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_unauthenticated() {
-    run("webpush", "unauthenticated", false).await.unwrap();
+    run("webpush", "unauthenticated").await.unwrap();
 }
 
 #[tokio::test]
 async fn reload_failed_config() {
-    run("reload", "failed-config", false).await.unwrap();
+    run("reload", "failed-config").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_repeat() {
-    run("impersonate", "repeat", false).await.unwrap();
+    run("impersonate", "repeat").await.unwrap();
 }
 
 #[tokio::test]
 async fn bootstrap_unicode_surrogate() {
-    run("bootstrap", "unicode-surrogate", false).await.unwrap();
+    run("bootstrap", "unicode-surrogate").await.unwrap();
+}
+
+
+#[tokio::test]
+async fn impersonate_eligible_grant_with_jit_disabled(){
+    run("impersonate","jit-disabled").await.unwrap();
+}
+
+#[tokio::test]
+async fn revoke_no_client_proof(){
+    run("revoke","no-client-proof").await.unwrap();
 }
 
 async fn gateway_front_door(
     auth: std::net::SocketAddr,
-    go_upstream: Option<std::net::SocketAddr>,
     exec: setjoin_pg::AppPool,
-    secret: &str,
+    mount:Mount,
 ) -> Server {
-    let _ = secret;
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
     let jwks = serde_json::to_vec(&fixture["jwks"]).unwrap();
-    let keys = setjoin_gateway::jmap::jwks::Jwks::with_fetch(Box::new(move || {
+    let keys = setjoin_http_adapters::jmap::jwks::Jwks::with_fetch(Box::new(move || {
         let jwks = jwks.clone();
         Box::pin(async move { Ok(jwks) })
     }));
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::new(exec.clone(), Arc::new(keys), "mailserver")
-            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+            .with_guest_allowlist(Arc::new(
+                setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+            )),
     );
-    let table = RouteTable::proxy_all()
-        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
+    let table = RouteTable::default()
+        .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
+    let table = if mount==Mount::Auth {RouteTable::default()}else{table};
     let gw = Gateway::new(
-        setjoin_gateway::Config {
-            upstream: go_upstream.map(|addr| format!("http://{addr}").parse().unwrap()),
+        setjoind::Config {
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
         table,
     )
-    .unwrap()
-    .with_inventory(setjoin_gateway::inventory::BUNDLED)
-    .unwrap()
-    .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
     .unwrap();
-    let gw = if let Some(addr) = go_upstream {
-        gw.with_auth_upstream(format!("http://{addr}").parse().unwrap())
-            .unwrap()
-    } else {
-        gw
+    let gw=match mount{
+        Mount::Auth=>gw.with_auth_routes(),
+        Mount::Outer=>gw.with_edge_routes(|r|r.scope.gateway()),
+        Mount::Gateway|Mount::Api=>gw,
     };
+    let gw=gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+    .unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -1785,10 +1486,10 @@ fn sign_member_token(
 async fn setup_terms_gateway_fixture(
     c: &tokio_postgres::Client,
     db: &Db,
-    go_auth: Option<std::net::SocketAddr>,
+    observed: Option<AuthRequests>,
 ) -> Result<(String, Seed, i64, Server, Server, Vec<String>), Err> {
     c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
+        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0))",
         &[],
     )
     .await?;
@@ -1807,11 +1508,17 @@ async fn setup_terms_gateway_fixture(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
     let secret = keys["secret"].as_str().unwrap().to_owned();
-    let cfg = Config::for_secret(secret.clone());
+    let mut cfg=Config::for_secret(secret.clone());
+    cfg.dsn=db.app_dsn().to_owned();
+    cfg.worker_dsn=Some(db.worker_dsn().to_owned());
     let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
-    let auth = auth_server(Arc::new(AuthServer::load(exec.clone(), cfg).await?), false).await;
-    let gw = gateway_front_door(auth.addr, go_auth, exec, &secret).await;
+        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
+    let auth = observed_auth_server(
+        Arc::new(AuthServer::load(exec.clone(), cfg).await?),
+        observed,
+    )
+    .await;
+    let gw = gateway_front_door(auth.addr,exec,Mount::Gateway).await;
     Ok((secret, seed, tou, auth, gw, receipts))
 }
 
@@ -1821,19 +1528,19 @@ async fn cleanup_terms_gateway(
     receipts: &[String],
 ) -> Result<(), Err> {
     seed.cleanup(c).await?;
-    common::restore_receipts(c, receipts).await;
+    common::assert_receipts_unchanged(c, receipts).await;
     c.query_one(
-        "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",
+        "SELECT pg_advisory_unlock(hashtextextended('identity-http-fixtures',0))",
         &[],
     )
     .await?;
     Ok(())
 }
 
-async fn assert_zero_go_hops(addr: std::net::SocketAddr) -> Result<(), Err> {
+async fn assert_native_metrics(addr: std::net::SocketAddr) -> Result<(), Err> {
     let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", String::new(), &[]).await?;
-    if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
-        return Err(format!("unexpected Go hop: {metrics}").into());
+    if !setjoin_conformance::active_metrics(&metrics) {
+        return Err(format!("invalid host metrics {metrics}").into());
     }
     Ok(())
 }
@@ -1900,7 +1607,7 @@ async fn terms_gateway_pending_and_api_alias() -> Result<(), Err> {
                 assert_eq!(st, want, "{path} {label}: {body}");
             }
         }
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2005,7 +1712,7 @@ async fn terms_gateway_accept_and_api_alias() -> Result<(), Err> {
         .await?;
         assert_eq!(st_disabled, 409);
 
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2054,7 +1761,7 @@ async fn terms_gateway_outer_csrf() -> Result<(), Err> {
             .await?
             .get(0);
         assert_eq!(rows, 0, "outer CSRF must block before authserverd runs");
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2126,7 +1833,7 @@ async fn terms_gateway_rate_limit() -> Result<(), Err> {
             st_accept, 429,
             "shared authLimit bucket must 429: {accept_body}"
         );
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2212,7 +1919,7 @@ async fn terms_gateway_guest_admission() -> Result<(), Err> {
             .await?;
             assert_eq!(st, 404, "active guest {method} {path}: {raw}");
         }
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2248,49 +1955,8 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
     let c = db.connect().await?;
 
     let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mock_addr = listener.local_addr()?;
-    let (stop_tx, stop_rx) = oneshot::channel();
-    let seen_srv = seen.clone();
-    let mock_task = tokio::spawn(async move {
-        let mut conns = tokio::task::JoinSet::new();
-        tokio::pin!(stop_rx);
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted.unwrap();
-                    let seen_conn = seen_srv.clone();
-                    conns.spawn(async move {
-                        let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let seen_req = seen_conn.clone();
-                            async move {
-                                let method = req.method().as_str().to_owned();
-                                let uri = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("").to_owned();
-                                seen_req.lock().unwrap().push((method, uri));
-                                Ok::<_, std::convert::Infallible>(
-                                    hyper::Response::builder().status(599).body(body("")).unwrap()
-                                )
-                            }
-                        });
-                        let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-            }
-        }
-        conns.abort_all();
-        while conns.join_next().await.is_some() {}
-    });
-    let mock_go = Server {
-        stop: Some(stop_tx),
-        task: mock_task,
-        addr: mock_addr,
-    };
-
     let (secret, seed, tou, auth, gw, receipts) =
-        setup_terms_gateway_fixture(&c, &db, Some(mock_go.addr)).await?;
+        setup_terms_gateway_fixture(&c, &db, Some(seen.clone())).await?;
     let key = common::dpop::key(71);
     let (_, jkt) = common::dpop::jwk_and_jkt(&key);
     let bound = sign_member_token(
@@ -2335,9 +2001,13 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
                 hs.get("www-authenticate").and_then(|v| v.as_str()),
                 &raw,
             );
-            assert!(
-                seen.lock().unwrap().is_empty(),
-                "{method} {path} without DPoP proof must fail natively without forwarding to Go"
+            let requests = std::mem::take(&mut *seen.lock().unwrap());
+            // The public /api mount is removed before dispatch to the auth listener.
+            let auth_path = path.strip_prefix("/api").unwrap_or(path);
+            assert_eq!(
+                requests,
+                [(method.to_owned(), auth_path.to_owned())],
+                "{method} {path}"
             );
         }
 
@@ -2384,18 +2054,20 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
         )
         .await?;
         assert_eq!(st, 204, "POST /terms/accept with valid DPoP: {raw}");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "DPoP terms routes must execute natively with zero Go hops"
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("GET".into(), "/terms/pending".into()),
+                ("POST".into(), "/terms/accept".into())
+            ]
         );
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
 
     gw.close().await;
     auth.close().await;
-    mock_go.close().await;
     cleanup_terms_gateway(&c, &seed, &receipts).await?;
     res
 }
@@ -2452,7 +2124,7 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
     let db = Db::for_case("IDLOGIN3-dpop").expect("database required");
     let c = db.connect().await.unwrap();
     c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
+        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0))",
         &[],
     )
     .await
@@ -2490,6 +2162,8 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
     let result: Result<(), Err> = async {
         seed.impersonation_seed(&c, "success").await?;
         let mut cfg = Config::for_secret(secret.into());
+        cfg.dsn=db.app_dsn().to_owned();
+        cfg.worker_dsn=Some(db.worker_dsn().to_owned());
         cfg.db_encryption_key = "22".repeat(32);
         cfg.signing_alg = "ES256".into();
         for key in [
@@ -2501,12 +2175,12 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
         ] {
             cfg.threat.overrides.insert(format!("feature.{key}"), false);
         }
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
             .map_err(|e| e.0)?;
         let srv = Arc::new(
             AuthServer::load(exec, cfg)
                 .await?
-                .with_threat_gate(&db.dsn)
+                .with_threat_gate(db.worker_dsn())
                 .await?,
         );
 
@@ -2675,7 +2349,7 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
         common::dpop::assert_dpop_401(s, w.as_deref(), &b);
 
         // 2. Concurrent replay over TCP: exactly 1 succeeds (200) and 1 fails (401 dpop_admission).
-        let tcp = auth_server(srv.clone(), false).await;
+        let tcp = common::listener::auth_server(srv.clone()).await;
         let (conc_p, _) = common::dpop::proof(
             &key_a,
             "GET",
@@ -2965,3 +2639,41 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
     }
     result.unwrap();
 }
+
+macro_rules! lost_identity_commit {
+    ($test:ident, $route:literal, $sql:literal, $action:literal) => {
+        #[tokio::test]
+        async fn $test() -> Result<(), Err> {
+            let _serial = SERIAL.lock().await;
+            for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+                exercise($route, "success", Mount::Auth, Some(($sql, $action, cut))).await?;
+            }
+            Ok(())
+        }
+    };
+}
+
+lost_identity_commit!(
+    lost_terms_acceptance,
+    "accept",
+    "record_tou_acceptance(",
+    "Acceptance"
+);
+lost_identity_commit!(
+    lost_device_registration,
+    "bootstrap",
+    "rust_identity_device_register(",
+    "Device registration"
+);
+lost_identity_commit!(
+    lost_webpush_registration,
+    "webpush",
+    "rust_identity_webpush_register(",
+    "Device registration"
+);
+lost_identity_commit!(
+    lost_session_revocation,
+    "scim",
+    "revoke_user_sessions(",
+    "Session revocation"
+);

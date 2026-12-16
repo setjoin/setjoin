@@ -38,10 +38,6 @@ BEGIN
     v_stage:='store';
     INSERT INTO oauth_tokens(user_id,token_hash,token_type,expires_at,family_id)
         VALUES(p_user_id,p_token_hash,'refresh',now()+make_interval(secs=>p_expiry),p_family);
-    IF NULLIF(current_setting('app.rust_operation_id',true),'') IS NOT NULL THEN
-        INSERT INTO rust_operation_receipts(operation_id,family,command)
-            VALUES(current_setting('app.rust_operation_id')::uuid,'F21','mfa-mint');
-    END IF;
     RETURN jsonb_build_object('status','minted');
 EXCEPTION WHEN OTHERS THEN
     GET STACKED DIAGNOSTICS v_hint=PG_EXCEPTION_HINT;

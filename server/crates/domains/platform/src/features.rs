@@ -4,8 +4,8 @@
 //! Go's `FeaturesHandler`. The compiled registry (`shared/toggle` definitions, operator
 //! semantics and the registry digest) is ported here; mutation authority stays in the V183
 //! reducers `feature_toggle_set`, `feature_toggle_delete_unknown` and
-//! `feature_toggle_registry_mode_set`, each one receipted statement.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+//! `feature_toggle_registry_mode_set`, each in one statement.
+use super::{deadline, done, envelope, invalid, s, sql};
 use crate::registry_data::DEFINITIONS;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -294,7 +294,6 @@ pub async fn delete_unknown(
             deadline(),
             &sql::FEATURE_TOGGLE_DELETE_UNKNOWN,
             &[&key, &actor_id, &ip, &reason],
-            Some(command("feature_toggle_delete_unknown")),
             |rows| one_jsonb(&rows).map(|_| ()),
         )
         .await
@@ -326,7 +325,6 @@ pub async fn set_registry_mode(
             deadline(),
             &sql::FEATURE_TOGGLE_REGISTRY_MODE_SET,
             &[&mode, &digest, &actor_id, &ip, &reason],
-            Some(command("feature_toggle_registry_mode_set")),
             |rows| one_jsonb(&rows),
         )
         .await
@@ -377,82 +375,6 @@ pub fn reducer_problem(failure: &StatementFailure) -> Option<ReducerProblem> {
         kind,
         detail,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registry_matches_newest_snapshot() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/toggle");
-        let mut newest: Option<(u32, std::path::PathBuf)> = None;
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(version) = name
-                .strip_prefix("registry-v")
-                .and_then(|n| n.strip_suffix(".json"))
-                .and_then(|n| n.parse::<u32>().ok())
-            {
-                if newest.as_ref().is_none_or(|(v, _)| version > *v) {
-                    newest = Some((version, entry.path()));
-                }
-            }
-        }
-        let doc: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(newest.unwrap().1).unwrap()).unwrap();
-        let expected: Vec<(String, bool)> = doc["definitions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| {
-                (
-                    d["key"].as_str().unwrap().to_owned(),
-                    d["defaultEnabled"].as_bool().unwrap(),
-                )
-            })
-            .collect();
-        let compiled: Vec<(String, bool)> = DEFINITIONS
-            .iter()
-            .map(|(k, d)| ((*k).to_owned(), *d))
-            .collect();
-        assert_eq!(compiled, expected);
-        assert_eq!(registry_digest(), doc["registryDigest"].as_str().unwrap());
-    }
-
-    #[test]
-    fn key_shape_follows_go() {
-        assert!(valid_key("feature.imap"));
-        assert!(valid_key("feature.device_telemetry"));
-        assert!(
-            !valid_key("device_telemetry"),
-            "retired legacy non-dotted keys must be rejected"
-        );
-        assert!(valid_key("a.b.c_1"));
-        assert!(!valid_key("nodots"));
-        assert!(!valid_key("Feature.x"));
-        assert!(!valid_key("a..b"));
-        assert!(!valid_key(&format!("a.{}", "b".repeat(127))));
-    }
-
-    #[test]
-    fn resolution_follows_go() {
-        let o = Overrides::default();
-        assert_eq!(
-            resolve("feature.dnssec", None, false, &o),
-            (true, "environment")
-        );
-        assert_eq!(
-            resolve("feature.imap", Some(false), false, &o),
-            (false, "database")
-        );
-        assert_eq!(
-            resolve("nope.x", Some(false), false, &o),
-            (false, "database")
-        );
-        assert_eq!(resolve("nope.x", Some(false), true, &o), (false, "default"));
-        assert_eq!(resolve("nope.x", None, false, &o), (true, "default"));
-    }
 }
 
 /// Project the finite registry and its installation state from one database snapshot.
@@ -570,7 +492,6 @@ pub async fn update_switch(
             deadline(),
             &sql::SWITCH_UPDATE,
             &[&key, &enabled, &ip, &reason, &require_registered],
-            Some(command("admin_switch_update")),
             |rows, audited| {
                 if !audited && rows.is_empty() {
                     return Ok(false);
@@ -582,4 +503,80 @@ pub async fn update_switch(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_matches_newest_snapshot() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/toggle");
+        let mut newest: Option<(u32, std::path::PathBuf)> = None;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(version) = name
+                .strip_prefix("registry-v")
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                if newest.as_ref().is_none_or(|(v, _)| version > *v) {
+                    newest = Some((version, entry.path()));
+                }
+            }
+        }
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(newest.unwrap().1).unwrap()).unwrap();
+        let expected: Vec<(String, bool)> = doc["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["key"].as_str().unwrap().to_owned(),
+                    d["defaultEnabled"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        let compiled: Vec<(String, bool)> = DEFINITIONS
+            .iter()
+            .map(|(k, d)| ((*k).to_owned(), *d))
+            .collect();
+        assert_eq!(compiled, expected);
+        assert_eq!(registry_digest(), doc["registryDigest"].as_str().unwrap());
+    }
+
+    #[test]
+    fn key_shape_follows_go() {
+        assert!(valid_key("feature.imap"));
+        assert!(valid_key("feature.device_telemetry"));
+        assert!(
+            !valid_key("device_telemetry"),
+            "retired legacy non-dotted keys must be rejected"
+        );
+        assert!(valid_key("a.b.c_1"));
+        assert!(!valid_key("nodots"));
+        assert!(!valid_key("Feature.x"));
+        assert!(!valid_key("a..b"));
+        assert!(!valid_key(&format!("a.{}", "b".repeat(127))));
+    }
+
+    #[test]
+    fn resolution_follows_go() {
+        let o = Overrides::default();
+        assert_eq!(
+            resolve("feature.dnssec", None, false, &o),
+            (true, "environment")
+        );
+        assert_eq!(
+            resolve("feature.imap", Some(false), false, &o),
+            (false, "database")
+        );
+        assert_eq!(
+            resolve("nope.x", Some(false), false, &o),
+            (false, "database")
+        );
+        assert_eq!(resolve("nope.x", Some(false), true, &o), (false, "default"));
+        assert_eq!(resolve("nope.x", None, false, &o), (true, "default"));
+    }
 }

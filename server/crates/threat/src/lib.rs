@@ -28,19 +28,22 @@ impl RuntimeTasks {
             pool: WorkerPool::from_dsn(worker_dsn, 4).map_err(|e| e.0)?,
         })
     }
-    /// Go's fixed-source HTTP refresh: gzip/system roots, then one atomic swap.
+    /// Validate the complete download before replacing the live snapshot.
     pub async fn feed_tick(&self, endpoint: &str) -> Result<(), Error> {
         setjoin_tls::install_default_provider();
         let response = reqwest::Client::builder()
-            .user_agent("Go-http-client/1.1")
+            .user_agent("Setjoin-Threat-Feed/1.0")
             .timeout(std::time::Duration::from_secs(30))
             .build()?
             .get(endpoint)
             .header("accept-encoding", "gzip")
             .send()
             .await?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!("incomplete threat feed: {}", response.status()).into());
+        }
         let bytes = response.bytes().await?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = std::str::from_utf8(&bytes)?;
         let mut cidrs = Vec::new();
         for line in text.lines() {
             if line.len() >= 65536 {
@@ -85,7 +88,7 @@ impl RuntimeTasks {
             .map_err(|e| std::io::Error::other(e.message))?;
         Ok(())
     }
-    /// Independent Go autocommit statements; a broken first connection must
+    /// Independent transactions; a broken first connection must
     /// not prevent later pool calls from trying a fresh transaction.
     pub async fn cleanup_tick(&self) -> Result<(), Error> {
         let exec_one =
@@ -129,10 +132,6 @@ impl RuntimeTasks {
     }
 }
 
-/// Shared auth runtime tasks are opt-in via `RUST_WORKERS_ON=auth-runtime`.
-pub fn admit_runtime(rust_on: &str, _go_off: &str) -> Result<bool, String> {
-    Ok(rust_on.split(',').any(|v| v.trim() == "auth-runtime"))
-}
 impl RuntimeTasks {
     pub async fn run(&self) {
         self.run_until(std::future::pending()).await
@@ -190,7 +189,7 @@ impl RuntimeTasks {
             stop.await;
             let _ = stop_tx.send(true);
         };
-        // Independent Go goroutines: a slow feed must not delay retention.
+        // Independent futures: a slow feed must not delay retention.
         tokio::join!(stopper, feed, gc);
     }
 }

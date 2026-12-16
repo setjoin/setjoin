@@ -648,7 +648,7 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 
 		// Row actions propagate through facade
 		const row = container.querySelector('.sj-mailrow') as HTMLElement;
-		await fireEvent.click(row);
+		await fireEvent.click(row.querySelector('.sj-mailrow__subject')!);
 		expect(actions.onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: 'es1' }));
 		await fireEvent.click(row.querySelector('[aria-label="Archive"]') as HTMLButtonElement);
 		expect(actions.onArchive).toHaveBeenCalled();
@@ -683,9 +683,30 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 					'aria-roles',
 					'aria-valid-attr',
 					'aria-valid-attr-value',
+					'nested-interactive',
 				],
 			},
 		});
+		expect(results.violations).toEqual([]);
+	});
+
+	it('lets keyboard users mute a thread without toggling it or nesting controls', async () => {
+		const onToggleThread = vi.fn();
+		const onMuteThread = vi.fn();
+		const { container, getByRole } = render(MessageList, {
+			...baseProps,
+			threads: [makeThread({
+				id: 't1', emails: [makeEmail({ id: 'e1' }), makeEmail({ id: 'e2' })],
+			})],
+			viewMode: 'threaded',
+			onToggleThread, onMuteThread,
+		});
+		const mute = getByRole('button', { name: 'Mute thread' });
+		await fireEvent.keyDown(mute, { key: 'Enter' });
+		await fireEvent.click(mute);
+		expect(onMuteThread).toHaveBeenCalledWith('t1');
+		expect(onToggleThread).not.toHaveBeenCalled();
+		const results = await axe.run(container, { runOnly: ['nested-interactive'] });
 		expect(results.violations).toEqual([]);
 	});
 
@@ -772,7 +793,7 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		});
 
 		const grid = container.querySelector('.sj-msglist__scroll') as HTMLDivElement;
-		expect(container.querySelectorAll('.sj-mailrow[tabindex="0"]').length).toBe(1);
+		expect(container.querySelectorAll('.sj-mailrow__subject[tabindex="0"]').length).toBe(1);
 
 		// Scroll far past index 0 so active row 0 unmounts
 		grid.scrollTop = 250 * 84;
@@ -780,7 +801,7 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		await tick();
 
 		expect(container.querySelector('[data-vindex="0"]')).toBeNull();
-		const tabbableRows = container.querySelectorAll('.sj-mailrow[tabindex="0"]');
+		const tabbableRows = container.querySelectorAll('.sj-mailrow__subject[tabindex="0"]');
 		expect(tabbableRows.length).toBe(1);
 	});
 

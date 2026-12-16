@@ -1,0 +1,123 @@
+-- #767. A sweep identity must survive job retries, stale sequences and rollback.
+BEGIN;
+SELECT plan(19);
+
+SELECT mk_account('rule-fence') AS mb \gset
+SELECT user_id AS actor FROM account_scope(:mb) \gset
+SELECT get_tag_id('Inbox',:mb) AS inbox \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at)
+SELECT :mb,:inbox,'<old-'||n||'@shop.test>','support@shop.test','old-'||n,'raw-'||n,
+    now()-interval '30 days'
+  FROM generate_series(1,2) n;
+INSERT INTO rules(mailbox_id,name,actions) VALUES (:mb,'flag past mail','[{"type":"flag"}]')
+RETURNING id AS rule_id \gset
+
+SELECT rules_apply_retroactive(:mb,:rule_id,'all') AS sweep \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT id AS item,claim_generation AS expired_gen
+  FROM work_queue_claim('expired',ARRAY['rules.retro_chunk'],1,60,NULL) \gset
+UPDATE work_items SET lease_expires_at=now()-interval '1 second' WHERE id=:item;
+SELECT is(rules_retro_execute_chunk(:item,:expired_gen,'expired',1)->>'status',
+    'lease_lost','an expired lease cannot start a chunk even before reclaim');
+RESET ROLE;
+
+CREATE FUNCTION pg_temp.no_effects(p_mb bigint) RETURNS boolean LANGUAGE sql AS $$
+    SELECT NOT EXISTS (SELECT 1 FROM rule_applications WHERE mailbox_id=p_mb)
+       AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=p_mb AND is_flagged)
+       AND NOT EXISTS (SELECT 1 FROM rules WHERE mailbox_id=p_mb AND
+                        (match_count <> 0 OR last_matched_at IS NOT NULL OR rescue_count <> 0))
+       AND NOT EXISTS (SELECT 1 FROM rules_retro_sweeps WHERE mailbox_id=p_mb AND processed <> 0)
+       AND NOT EXISTS (SELECT 1 FROM mailbox_audit_log WHERE mailbox_id=p_mb AND action='rule.match')
+$$;
+SELECT ok(pg_temp.no_effects(:mb),'no actions, evidence, counters, progress or audit on expiry');
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT reclaimed FROM work_queue_reclaim_expired(1)),1,'the expired chunk returns to the queue');
+SELECT id AS retry_item,claim_generation AS retry_gen
+  FROM work_queue_claim('retry',ARRAY['rules.retro_chunk'],1,60,NULL) \gset
+SELECT is(rules_retro_execute_chunk(:item,:expired_gen,'expired',1)->>'status','lease_lost',
+    'a stale claimant cannot overtake the new worker');
+
+SAVEPOINT before_chunk;
+SELECT rules_retro_execute_chunk(:retry_item,:retry_gen,'retry',1);
+ROLLBACK TO before_chunk;
+RESET ROLE;
+SELECT ok(pg_temp.no_effects(:mb),'transaction rollback leaves no actions, evidence, counters, cursor or audit');
+SET LOCAL ROLE setjoin_worker;
+SELECT is(rules_retro_execute_chunk(:retry_item,:retry_gen,'retry',1)->>'status','processing',
+    'replaying the rolled-back chunk advances once');
+SELECT is(rules_retro_execute_chunk(:retry_item,:retry_gen,'retry',1)->>'status','lease_lost',
+    'replaying the acknowledged chunk is inert');
+SELECT work_item_id FROM work_enqueue('rules.retro_chunk',
+    jsonb_build_object('sweep_id',:'sweep','chunk_seq',0),p_priority=>1::smallint);
+SELECT is((SELECT rules_retro_execute_chunk(id,claim_generation,'stale',1)->>'status'
+           FROM work_queue_claim('stale',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'stale_noop','a newly enqueued stale sequence cannot advance the counter');
+RESET ROLE;
+SELECT results_eq(format('SELECT match_count,last_matched_at=now(),(SELECT count(*)
+        FROM rule_applications WHERE mailbox_id=%s AND rule_id=%s AND sweep_id=%L
+        AND received_at=now()-interval ''30 days'' AND applied_at=now())
+        FROM rules WHERE mailbox_id=%s AND id=%s',:mb,:rule_id,:'sweep',:mb,:rule_id),
+    'VALUES (1::bigint,true,1::bigint)','old mail is attributed at application time exactly once');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT id AS second_item,claim_generation AS second_gen
+ FROM work_queue_claim('second',ARRAY['rules.retro_chunk'],1,60,NULL) \gset
+SELECT dead_letter_id AS dead FROM work_queue_fail(:second_item,:second_gen,'second','permanent',NULL,true) \gset
+SELECT is((SELECT status FROM rules_retro_sweeps WHERE mailbox_id=:mb AND id=:'sweep'),'failed',
+    'permanent failure settles the sweep');
+SELECT is((SELECT match_count FROM rules WHERE mailbox_id=:mb AND id=:rule_id),1::bigint,
+    'permanent failure preserves only committed matches');
+SELECT work_queue_dlq_replay(:dead);
+SELECT is((SELECT rules_retro_execute_chunk(id,claim_generation,'replay',1)->>'status'
+           FROM work_queue_claim('replay',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'done','DLQ replay resumes at the second message');
+SELECT results_eq(format('SELECT match_count,(SELECT count(*) FROM rule_applications
+          WHERE mailbox_id=%s AND rule_id=%s AND sweep_id=%L)
+          FROM rules WHERE mailbox_id=%s AND id=%s',:mb,:rule_id,:'sweep',:mb,:rule_id),
+    'VALUES (2::bigint,2::bigint)','completed replay has two unique attributions and exactly two matches');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'actor';
+SELECT max(id) AS recent FROM messages WHERE mailbox_id=:mb \gset
+SELECT jmap_email_set_update(:mb,jsonb_build_object(:'recent',jsonb_build_object('mailboxIds/'||:inbox,true)));
+SELECT is(rule_was_rescued(:mb,:recent,now()-interval '30 days',NULL),true,
+    'the recent sweep makes old mail eligible for a rescue');
+RESET ROLE;
+
+SELECT rules_apply_retroactive(:mb,:rule_id,'all') AS deleted_job \gset
+DELETE FROM rules WHERE mailbox_id=:mb AND id=:rule_id;
+SELECT is((SELECT rules_retro_execute_chunk(id,claim_generation,'deleted',1)->>'status'
+           FROM work_queue_claim('deleted',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'rule_deleted','a deleted target cannot fall back to all rules');
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:mb AND sweep_id=:'deleted_job'),
+    0::bigint,'a deleted target writes no new attribution');
+
+INSERT INTO rules (mailbox_id,name,enabled,actions) VALUES
+    (:mb,'disabled',false,'[{"type":"flag"}]'),
+    (:mb,'forward',true,'[{"type":"forward_to","params":{"address":"x@shop.test"}}]'),
+    (:mb,'invalid',true,'[{"type":"flag"}]');
+UPDATE rules SET conditions='[{"field":"subject","op":"matches_regex","value":"["}]'
+ WHERE mailbox_id=:mb AND name='invalid';
+SELECT rules_apply_retroactive(:mb,NULL,'all') AS skipped_job \gset
+SELECT is((SELECT rules_retro_execute_chunk(id,claim_generation,'skipped',10)->>'status'
+           FROM work_queue_claim('skipped',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'done','invalid or skipped programs leave the scan operational');
+SELECT ok(NOT EXISTS(SELECT 1 FROM rule_applications WHERE mailbox_id=:mb AND sweep_id=:'skipped_job')
+    AND NOT EXISTS(SELECT 1 FROM rules WHERE mailbox_id=:mb AND match_count>0),
+    'a disabled rule, historical forward or invalid condition cannot receive credit');
+
+INSERT INTO rules(mailbox_id,name,actions) VALUES
+    (:mb,'send-only','[{"type":"add_header","params":{"name":"x-rule","value":"skip"}}]'),
+    (:mb,'mixed','[{"type":"add_header","params":{"name":"x-rule","value":"skip"}},{"type":"mark_read"}]');
+SELECT rules_apply_retroactive(:mb,NULL,'all') AS organize_job \gset
+SELECT rules_retro_execute_chunk(id,claim_generation,'organize',10)
+  FROM work_queue_claim('organize',ARRAY['rules.retro_chunk'],1,60,NULL);
+SELECT results_eq(format('SELECT name,match_count FROM rules WHERE mailbox_id=%s
+      AND name IN (''mixed'',''send-only'') ORDER BY name',:mb),
+    $$ VALUES ('mixed'::text,2::bigint),('send-only',0::bigint) $$,
+    'a sweep only credits rules with an action that can run in organize-only mode');
+
+SELECT * FROM finish();
+ROLLBACK;

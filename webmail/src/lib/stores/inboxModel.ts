@@ -271,3 +271,10 @@ export function selectionFromUrl(
 	if (!thread || thread.emails.length === 0) return null;
 	return thread.emails.find((e) => e.id === threadId) ?? thread.emails[0];
 }
+
+// Email/query owns ordering, including sort ties and search relevance.
+// Email/get may reorder rows or omit a message deleted since the query.
+export function inQueryOrder(ids: readonly string[], rows: readonly Email[]): Email[] {
+	const messages = new Map(rows.map(email => [String(email.id), email]));
+	return ids.map(id => messages.get(String(id))).filter(email => email !== undefined);
+}

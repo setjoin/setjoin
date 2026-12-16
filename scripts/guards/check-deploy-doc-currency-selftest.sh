@@ -60,7 +60,8 @@ if printf '%s' "$out_c" | grep -q "names unit 'mailserver'"; then ok "(C) names 
 SCRIPTS_D="$TMP/scripts_d"; mkdir -p "$SCRIPTS_D"
 cat > "$SCRIPTS_D/upgrade-valid.sh" <<'EOF'
 #!/usr/bin/env bash
-systemctl is-active --quiet setjoin-auth
+systemctl is-active --quiet setjoind
+systemctl is-active --quiet setjoind.socket
 systemctl show --property=Version --value >/dev/null 2>&1
 systemctl is-active --quiet "$file"
 systemctl enable setjoin-federation.socket
@@ -81,6 +82,17 @@ EOF
 out_d2="$(DOCS_DIR="$DOCS_EMPTY" DEPLOY_SCRIPTS_DIR="$SCRIPTS_D2" bash "$GUARD" 2>&1)"; rc_d2=$?
 if [ "$rc_d2" -eq 0 ]; then bad "(D2) unknown socket unit did NOT fire (rc=0)"; else ok "(D2) unknown socket unit fails the guard (rc=$rc_d2)"; fi
 if printf '%s' "$out_d2" | grep -q "names unit 'setjoin-bogus.socket'"; then ok "(D2) names the offending socket unit"; else bad "(D2) did not name the socket unit:"$'\n'"$out_d2"; fi
+
+for retired in setjoin setjoin-auth setjoin-gateway setjoin-gateway.socket; do
+  printf 'systemctl start %s\n' "$retired" > "$SCRIPTS_D2/upgrade-bad-socket.sh"
+  if out_retired=$(DOCS_DIR="$DOCS_EMPTY" DEPLOY_SCRIPTS_DIR="$SCRIPTS_D2" bash "$GUARD" 2>&1); then
+    bad "retired unit $retired was accepted"
+  elif grep -Fq "names unit '$retired'" <<<"$out_retired"; then
+    ok "refused retired unit $retired"
+  else
+    bad "wrong refusal for $retired"
+  fi
+done
 
 # ── Case E: prose mentioning systemctl must not become a unit reference ────
 SCRIPTS_E="$TMP/scripts_e"; mkdir -p "$SCRIPTS_E"

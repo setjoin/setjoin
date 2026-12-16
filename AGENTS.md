@@ -1,6 +1,6 @@
 # Setjoin
 
-Self-hosted productivity suite: Rust server (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`), PL/pgSQL reducers, SvelteKit UI, native clients, and collaboration sidecars (Go deleted in `#142`, [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). `AGENTS.md` is canonical; `CLAUDE.md` is its symlink.
+Self-hosted productivity suite: Rust server (`setjoind`, `mailctl`, `asrbotd`), PL/pgSQL reducers, SvelteKit UI, native clients, and collaboration sidecars (Go deleted in `#142`, [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). `AGENTS.md` is canonical; `CLAUDE.md` is its symlink.
 
 ## DOX contract
 
@@ -14,7 +14,7 @@ Budgets: root ≤10,000 bytes, child ≤16,000, chain ≤32,000 (`scripts/guards
 
 ## Architecture invariants
 
-- **Logic where data lives:** PL/pgSQL reducers in `sql/reducers/` and `sql/auth/reducers/` own business logic. Rust (`server/`, primary server binary `setjoin-server`) is the canonical protocol and orchestration layer after Go deletion (Go-free spec #25, [ARCH-028](docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md), [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). Rust calls reducers instead of reimplementing multi-statement logic; mutators commit data, state bumps, audit, and `pg_notify` in one transaction.
+- **Logic where data lives:** PL/pgSQL reducers in `sql/reducers/` own business logic. Rust (`server/`, primary server binary `setjoind`) is the canonical protocol and orchestration layer after Go deletion (Go-free spec #25, [ARCH-028](docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md), [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). Rust calls reducers instead of reimplementing multi-statement logic; mutators commit data, state bumps, audit, and `pg_notify` in one transaction.
 - **Connections:** `DB_DSN` is the PgBouncer request pool (`setjoin_app`, `NOSUPERUSER NOBYPASSRLS`, owns nothing — enforced fail-closed at startup in Release N+1 `#547`); `DB_DIRECT_DSN` is `LISTEN/NOTIFY` only; `DB_WORKER_DSN` (`setjoin_worker`, `BYPASSRLS`, distinct from `DB_DSN`) serves explicit cross-tenant workers; `DB_OWNER_DSN` owns partitions/DDL (never loaded by production runtime units per DEPLOY-004). Split privileges by credential; keep `SET ROLE` off shared pools. Startup/drain: `server/AGENTS.md` and `deploy/AGENTS.md`.
 - **Storage:** attachments are SHA-256 content-addressed in SeaweedFS/S3; blob lifecycle is owned by Mark-and-Sweep GC (`V292`/`V293`, `config/blob-reference-manifest.json`, `blobs.ref_count` retired).
 - **Tags:** Gmail-style multi-label tags; `location` and `snooze` are exclusive groups; Archive removes `location`.
@@ -31,7 +31,7 @@ Read `docs/standards/DATABASE_SECURITY.md` before touching a user-data query.
 
 ## Conventions and verification
 
-- Rust: `server/AGENTS.md`; PL/pgSQL: `sql/AGENTS.md` (auth reducers: `sql/auth/AGENTS.md`); Svelte: `webmail/AGENTS.md`; Deployment: `deploy/AGENTS.md`; static analysis and code quality: [CODE_QUALITY.md](docs/standards/CODE_QUALITY.md).
+- Rust: `server/AGENTS.md`; PL/pgSQL: `sql/AGENTS.md`; Svelte: `webmail/AGENTS.md`; Deployment: `deploy/AGENTS.md`; static analysis and code quality: [CODE_QUALITY.md](docs/standards/CODE_QUALITY.md).
 - Git: branch from `main`; commit/push only your branch when asked or per [subagent workflow](docs/agents/subagent-workflow.md); never push `main`; deploy only when asked; preserve unrelated dirty files.
 - Verification: run affected lanes from [Verification commands](docs/guides/VERIFICATION_COMMANDS.md) or `bash scripts/verify-all.sh list`. Missing, skipped, or flaky-after-retry cases fail; keep tests strict and fix failures you caused.
 - CI: GitHub-hosted runners only (`.github/CI-RUNNERS.md`). Only merge-queue runs `scripts/run-guards.sh`, so run standalone guards for touched areas before opening a PR. A passing known-red guard blocks until removed from `scripts/guards-known-red.txt`.
@@ -51,11 +51,11 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 
 ## Child DOX Index
 
-- `server/AGENTS.md` — canonical Rust server workspace (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`): front door, protocols, authz, domain crates, workers, licence policy, conformance gates.
-- `sql/AGENTS.md` — canonical PostgreSQL schema/migrations, PL/pgSQL reducers, RLS, and pgTAP tests (child: `sql/auth/AGENTS.md`).
-- `webmail/AGENTS.md` — SvelteKit webmail SPA, UI primitives, and Playwright E2E suite.
-- `deploy/AGENTS.md` — systemd unit/socket templates, installer/upgrader scripts, lifecycle controller, and monitoring assets.
+- `server/AGENTS.md` — canonical Rust server workspace (`setjoind`, `mailctl`, `asrbotd`) covering shared boot configuration, [Edge routing](server/crates/edge-contract/DOX.md), [HTTP input and Problem Details](server/crates/http-wire/DOX.md), [transactional reads](server/crates/pg/DOX.md#complete-query-results-760), [CalDAV writes](server/crates/domains/calendar/DOX.md#caldav-http-slice-426), protocols, authz, [JMAP submission outcomes](server/crates/domains/jmap/DOX.md#identity-and-submission-317-328-356), [agent drafts](server/crates/domains/agent/DOX.md), [MAM writes](server/crates/domains/devices/DOX.md#slice-mam-311-default-on), domain HTTP handlers and adapters, [personal rule preview](server/crates/domains/rules/DOX.md#personal-rule-preview), supervised workers, rule attribution cleanup, licence policy and [live protocol checks](server/tests/conformance/DOX.md) and [approval races](server/bins/setjoind/DOX.md#verification).
+- `sql/AGENTS.md` — canonical PostgreSQL schema/migrations, PL/pgSQL reducers, [MAM transactions](sql/DOX.md#rust-mam-data-transactions-311), [Drive checkouts](sql/DOX.md#drive-version-checkouts), [rule attribution and rescue](sql/DOX.md#rule-attribution-and-rescue), [policy replay](sql/DOX.md#policy-replay-and-protection), [authentication and threat reducers](sql/DOX.md#authentication-and-threat-reducers), [live RLS coverage](sql/DOX.md#live-rls-coverage), [webhook and mail receipts](sql/DOX.md#rust-operation-receipts-v276) and pgTAP tests.
+- `webmail/AGENTS.md` — SvelteKit webmail SPA, [task creation and refresh](webmail/DOX.md#tasks-srcroutestaskspagesvelte), Settings rule previews and exclusions, Admin Portal policy previews, UI primitives and Playwright E2E suite.
+- `deploy/AGENTS.md` — systemd unit/socket templates, OCI Compose orchestration, installer/upgrader scripts, [private signing settings](deploy/DOX.md#ownership-and-installer-contracts), lifecycle controller, and monitoring assets.
 - `clients/AGENTS.md` — Electron desktop and shared client Rust crates.
-- `docs/AGENTS.md` — documentation taxonomy and owners.
+- `docs/AGENTS.md` — documentation taxonomy, owners and [application recovery](docs/guides/UPGRADE_RECOVERY.md).
 
 Excluded: `node_modules/`, generated `build/`.

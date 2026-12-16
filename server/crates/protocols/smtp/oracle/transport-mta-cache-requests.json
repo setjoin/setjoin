@@ -40,7 +40,7 @@
     "teardown_sql": "DELETE FROM mta_sts_policies WHERE domain='dest.test';"
   },
   {
-    "name": "cached-wildcard-matches-only-literal",
+    "name": "cached-wildcard-unrelated-mx",
     "sql": "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\nINSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) VALUES (9350001,9348021,9350021,'thread-smtp3','<outbound@smtp3.test>',now(),'Outbound','sender@smtp3.test','fixture');\nINSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) VALUES (9350011,'<outbound@smtp3.test>','sender@smtp3.test',ARRAY['one@dest.test']::text[],'From: sender@smtp3.test\r\nTo: remote@dest.test\r\nSubject: outbound\r\n\r\nhello\r\n.dot\nlast\r\n',0,9348021,9350001);\nINSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES ('dest.test','{\"Version\": \"STSv1\", \"Mode\": \"enforce\", \"MX\": [\"*.dest.test\"], \"MaxAge\": 86400}'::jsonb,now()-interval '0 seconds');",
     "mx": {
       "dest.test": [
@@ -140,7 +140,7 @@
     "teardown_sql": "DELETE FROM mta_sts_policies WHERE domain='dest.test';"
   },
   {
-    "name": "cached-invalid-version-is-not-revalidated",
+    "name": "cached-invalid-version-ignored",
     "sql": "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\nINSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) VALUES (9350001,9348021,9350021,'thread-smtp3','<outbound@smtp3.test>',now(),'Outbound','sender@smtp3.test','fixture');\nINSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) VALUES (9350011,'<outbound@smtp3.test>','sender@smtp3.test',ARRAY['one@dest.test']::text[],'From: sender@smtp3.test\r\nTo: remote@dest.test\r\nSubject: outbound\r\n\r\nhello\r\n.dot\nlast\r\n',0,9348021,9350001);\nINSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES ('dest.test','{\"Version\": \"invalid\", \"Mode\": \"enforce\", \"MX\": [\"localhost\"], \"MaxAge\": 86400}'::jsonb,now()-interval '0 seconds');",
     "mx": {
       "dest.test": [

@@ -1,0 +1,836 @@
+//! F14 routes shared by the executable and mounted HTTP tests.
+mod acl;
+mod b;
+mod content;
+use crate::{Body, BoxFuture, Intercept, RequestContext};
+use http_body_util::BodyExt;
+use hyper::{Request, Response};
+use serde_json::{json, Value};
+use setjoin_authz::token::KeySource;
+use setjoin_http_wire::input::Fields;
+use setjoin_pg::{AppPool, WorkerPool};
+use std::sync::Arc;
+pub struct DriveRoute<K: KeySource + 'static> {
+    pub exec: AppPool,
+    pub worker: WorkerPool,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
+    pub keys: Arc<K>,
+    pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
+}
+impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
+    fn requires_session(&self, _req: &Request<Body>) -> bool {
+        true
+    }
+    fn matches(&self, r: &Request<Body>) -> bool {
+        b::matches(r)
+            || acl::matches(r)
+            || (matches!(r.method().as_str(), "GET" | "HEAD")
+                && crate::routes::path_score("/api/me/sharing", r.uri().path()).is_some())
+            || (r.method() == hyper::Method::POST
+                && crate::routes::path_score("/api/me/sharing/delegates", r.uri().path()).is_some())
+            || (r.method() == hyper::Method::DELETE
+                && crate::routes::path_score("/api/me/sharing/delegates/{userId}", r.uri().path())
+                    .is_some())
+            || (r.method() == hyper::Method::PUT
+                && crate::routes::path_score("/api/me/sharing/default", r.uri().path()).is_some())
+            || (r.method() == hyper::Method::DELETE
+                && crate::routes::path_score("/api/me/sharing/default/{id}", r.uri().path())
+                    .is_some())
+            || (matches!(r.method().as_str(), "GET" | "HEAD" | "POST")
+                && crate::routes::path_score("/api/admin/sharing/defaults", r.uri().path())
+                    .is_some())
+            || (r.method() == hyper::Method::DELETE
+                && crate::routes::path_score("/api/admin/sharing/defaults/{id}", r.uri().path())
+                    .is_some())
+            || (matches!(r.method().as_str(), "GET" | "HEAD")
+                && crate::routes::path_score("/api/admin/sharing/users/{id}", r.uri().path())
+                    .is_some())
+            || (matches!(r.method().as_str(), "GET" | "HEAD")
+                && crate::routes::path_score("/api/admin/sharing/audit", r.uri().path()).is_some())
+    }
+    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        Box::pin(async move {
+            setjoin_authz::authorize_drive_user_request(&exec, &keys, &issuer, &h, s, "/api/drive/")
+                .await
+                .is_some()
+        })
+    }
+    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+        let (exec, worker, keys, issuer) = (
+            self.exec.clone(),
+            self.worker.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+        );
+        let language = locale(r.headers());
+        let store = self.store.clone();
+        let factory = self.tx_factory.clone();
+        Box::pin(async move {
+            if b::matches(&r) {
+                let mut response =
+                    b::handle(r, c, exec, worker, factory, keys, issuer, store).await;
+                if response.headers().contains_key("content-language") {
+                    response.headers_mut().insert(
+                        "content-language",
+                        language.parse().expect("validated locale"),
+                    );
+                }
+                return response;
+            }
+            if acl::matches(&r) {
+                let mut response = acl::handle(r, c, exec, worker, factory, keys, issuer).await;
+                if response.headers().contains_key("content-language") {
+                    response.headers_mut().insert(
+                        "content-language",
+                        language.parse().expect("validated locale"),
+                    );
+                }
+                return response;
+            }
+            let mut response = async move {
+                let verdict =
+                    crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::DriveUser)
+                        .await;
+                let auth = match verdict {
+                    Ok(auth) => auth,
+                    Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
+                };
+                let mut random = [0; 16];
+                if getrandom::getrandom(&mut random).is_err() {
+                    let id =
+                        crate::jmap::reply::request_id(r.headers().get("x-request-id"), [0; 16]);
+                    return problem(503, "service unavailable", None, &c, id);
+                }
+                let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
+                let client_ip = c.identity.client_ip.to_string();
+                let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &client_ip).await
+                else {
+                    return problem(500, "database error", None, &c, id);
+                };
+                if crate::routes::path_score("/api/admin/sharing/audit", r.uri().path()).is_some() {
+                    let path = "/admin/sharing/audit";
+                    let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, false).await
+                    else {
+                        setjoin_drive::denied(&factory, &user_principal, path, false, random).await;
+                        return problem(403, "Forbidden", None, &c, id);
+                    };
+                    let value = |key: &str| query(&r, key);
+                    let user = value("user_id").and_then(|s| s.parse::<i64>().ok());
+                    let limit = value("limit")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .filter(|v| *v > 0 && *v <= 500)
+                        .unwrap_or(50);
+                    let offset = value("offset").as_deref().map_or(0, audit_offset);
+                    return match setjoin_drive::audit(&factory, &proof, user, limit, offset).await {
+                        Ok(v) => {
+                            crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
+                        }
+                        Err(_) => problem(500, "database error", Some(path), &c, id),
+                    };
+                }
+                if crate::routes::path_score("/api/admin/sharing/users/{id}", r.uri().path())
+                    .is_some()
+                {
+                    let path = setjoin_http_wire::query::segment_path(r.uri().path());
+                    let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, false).await
+                    else {
+                        setjoin_drive::denied(&factory, &user_principal, &path, false, random)
+                            .await;
+                        return problem(403, "Forbidden", None, &c, id);
+                    };
+                    let value = setjoin_http_wire::query::path_text(
+                        r.uri().path().rsplit('/').next().unwrap_or(""),
+                    );
+                    let Ok(target) = value.parse::<i64>() else {
+                        return problem(400, "invalid user id", Some(&path), &c, id);
+                    };
+                    return match setjoin_drive::oversight(&factory, &proof, target).await {
+                        Ok(Some(v)) => {
+                            crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
+                        }
+                        Ok(None) => problem(404, "user not found", Some(&path), &c, id),
+                        Err(_) => problem(500, "database error", Some(&path), &c, id),
+                    };
+                }
+                if r.method() == hyper::Method::DELETE
+                    && crate::routes::path_score("/api/admin/sharing/defaults/{id}", r.uri().path())
+                        .is_some()
+                {
+                    let path = setjoin_http_wire::query::segment_path(r.uri().path());
+                    let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, true).await
+                    else {
+                        setjoin_drive::denied(&factory, &user_principal, &path, true, random).await;
+                        return problem(403, "Forbidden", None, &c, id);
+                    };
+                    if setjoin_drive::reason_required(&factory, &proof).await
+                        && r.headers()
+                            .get("x-audit-reason")
+                            .is_none_or(|v| v.as_bytes().is_empty())
+                    {
+                        setjoin_drive::missing_reason(
+                            &factory,
+                            &user_principal,
+                            &client_ip,
+                            random,
+                        )
+                        .await;
+                        return problem(400, "reason_required", None, &c, id);
+                    }
+                    let value = setjoin_http_wire::query::path_text(
+                        r.uri().path().rsplit('/').next().unwrap_or(""),
+                    );
+                    let Ok(target) = value.parse::<i64>() else {
+                        return problem(400, "invalid id", Some(&path), &c, id);
+                    };
+                    return match setjoin_drive::delete_default(&factory, &proof, target, random)
+                        .await
+                    {
+                        setjoin_pg::CommandOutcome::Committed(_) => empty(204, &c, id),
+                        setjoin_pg::CommandOutcome::RolledBack(ref e) => {
+                            rejected(e, Some(&path), &c, id)
+                        }
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
+                    };
+                }
+                if crate::routes::path_score("/api/admin/sharing/defaults", r.uri().path())
+                    .is_some()
+                {
+                    let path = "/admin/sharing/defaults";
+                    let manage = r.method() == hyper::Method::POST;
+                    let Some(proof) =
+                        sharing_admin_proof(&factory, &auth, &client_ip, manage).await
+                    else {
+                        setjoin_drive::denied(&factory, &user_principal, path, manage, random)
+                            .await;
+                        return problem(403, "Forbidden", None, &c, id);
+                    };
+                    if manage {
+                        if setjoin_drive::reason_required(&factory, &proof).await
+                            && r.headers()
+                                .get("x-audit-reason")
+                                .is_none_or(|v| v.as_bytes().is_empty())
+                        {
+                            setjoin_drive::missing_reason(
+                                &factory,
+                                &user_principal,
+                                &client_ip,
+                                random,
+                            )
+                            .await;
+                            return problem(400, "reason_required", None, &c, id);
+                        }
+                        let bytes = match setjoin_http_wire::input::read_body(&mut r, 1 << 20).await
+                        {
+                            Ok(bytes) => bytes,
+                            Err(_) => return problem(400, "invalid JSON", Some(path), &c, id),
+                        };
+                        let body: Value = match decode_body(
+                            &bytes,
+                            &[
+                                ("ownerScope", false),
+                                ("ownerRef", true),
+                                ("audience", false),
+                                ("audienceRef", true),
+                                ("level", false),
+                            ],
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => return problem(400, "invalid JSON", Some(path), &c, id),
+                        };
+                        let result = setjoin_drive::create_default(
+                            &factory,
+                            &proof,
+                            body["ownerScope"].as_str().unwrap_or(""),
+                            body["ownerRef"].as_i64().unwrap_or(0),
+                            body["audience"].as_str().unwrap_or(""),
+                            body["audienceRef"].as_i64().unwrap_or(0),
+                            body["level"].as_str().unwrap_or(""),
+                            random,
+                        )
+                        .await;
+                        return match result {
+                            setjoin_pg::CommandOutcome::Committed(v) => {
+                                crate::jmap::reply::response(
+                                    v.to_string() + "\n",
+                                    c.identity.proto,
+                                    id,
+                                )
+                            }
+                            setjoin_pg::CommandOutcome::RolledBack(ref e) => {
+                                rejected(e, Some(path), &c, id)
+                            }
+                            setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
+                        };
+                    }
+                    return match setjoin_drive::list_defaults(&factory, &proof).await {
+                        Ok(v) => {
+                            crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
+                        }
+                        Err(_) => problem(500, "database error", Some(path), &c, id),
+                    };
+                }
+                if r.method() == hyper::Method::PUT {
+                    let bytes = match r.body_mut().collect().await {
+                        Ok(b) => b.to_bytes(),
+                        Err(_) => return problem(400, "invalid JSON", None, &c, id),
+                    };
+                    let body: Value = match decode_body(
+                        &bytes,
+                        &[("audience", false), ("audienceRef", true), ("level", false)],
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => return problem(400, "invalid JSON", None, &c, id),
+                    };
+                    let audience = body["audience"].as_str().unwrap_or("");
+                    let mut audience_ref = body["audienceRef"].as_i64().unwrap_or(0);
+                    let level = body["level"].as_str().unwrap_or("");
+                    if audience == "everyone" && audience_ref == 0 {
+                        audience_ref = match sharing_actor_domain(&worker, &user_principal).await {
+                            Ok(Some(domain)) => domain,
+                            _ => return problem(500, "database error", None, &c, id),
+                        };
+                    }
+                    return match sharing_set_default(
+                        &worker,
+                        &user_principal,
+                        audience,
+                        audience_ref,
+                        level,
+                        random,
+                    )
+                    .await
+                    {
+                        setjoin_pg::CommandOutcome::Committed(v) => {
+                            crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
+                        }
+                        setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, None, &c, id),
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
+                    };
+                }
+                if r.method() == hyper::Method::DELETE {
+                    let value = setjoin_http_wire::query::path_text(
+                        r.uri().path().rsplit('/').next().unwrap_or(""),
+                    );
+                    let is_default =
+                        crate::routes::path_score("/api/me/sharing/default/{id}", r.uri().path())
+                            .is_some();
+                    let Ok(grantee) = value.parse::<i64>() else {
+                        return problem(
+                            400,
+                            if is_default {
+                                "invalid id"
+                            } else {
+                                "invalid user id"
+                            },
+                            None,
+                            &c,
+                            id,
+                        );
+                    };
+                    let outcome = if is_default {
+                        sharing_clear_default(&worker, &user_principal, grantee, random).await
+                    } else {
+                        let mailbox = match sharing_primary_mailbox(&worker, &user_principal).await
+                        {
+                            Ok(Some(mailbox)) => mailbox,
+                            _ => return problem(500, "mailbox not found", None, &c, id),
+                        };
+                        sharing_revoke(&worker, &user_principal, mailbox, grantee, random).await
+                    };
+                    return match outcome {
+                        setjoin_pg::CommandOutcome::Committed(_) => empty(204, &c, id),
+                        setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, None, &c, id),
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
+                    };
+                }
+                if r.method() == hyper::Method::POST {
+                    let bytes = match r.body_mut().collect().await {
+                        Ok(b) => b.to_bytes(),
+                        Err(_) => {
+                            return problem(
+                                400,
+                                "granteeEmail and permission are required",
+                                None,
+                                &c,
+                                id,
+                            )
+                        }
+                    };
+                    let body: Value = match decode_body(
+                        &bytes,
+                        &[("granteeEmail", false), ("permission", false)],
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return problem(
+                                400,
+                                "granteeEmail and permission are required",
+                                None,
+                                &c,
+                                id,
+                            )
+                        }
+                    };
+                    let email = body["granteeEmail"].as_str().unwrap_or("");
+                    let permission = body["permission"].as_str().unwrap_or("");
+                    if email.is_empty() {
+                        return problem(
+                            400,
+                            "granteeEmail and permission are required",
+                            None,
+                            &c,
+                            id,
+                        );
+                    }
+                    let mailbox = match sharing_primary_mailbox(&worker, &user_principal).await {
+                        Ok(Some(mailbox)) => mailbox,
+                        _ => return problem(500, "mailbox not found", None, &c, id),
+                    };
+                    return match sharing_grant(
+                        &worker,
+                        &user_principal,
+                        mailbox,
+                        email,
+                        permission,
+                        random,
+                    )
+                    .await
+                    {
+                        setjoin_pg::CommandOutcome::Committed(_) => empty(201, &c, id),
+                        setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, None, &c, id),
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
+                    };
+                }
+                match sharing_overview(&factory, &worker, &user_principal).await {
+                    Ok(v) => {
+                        crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
+                    }
+                    Err(_) => problem(500, "database error", None, &c, id),
+                }
+            }
+            .await;
+            if response.headers().contains_key("content-language") {
+                response.headers_mut().insert(
+                    "content-language",
+                    language.parse().expect("validated locale"),
+                );
+            }
+            response
+        })
+    }
+}
+async fn sharing_worker_read_json(
+    worker: &setjoin_pg::WorkerPool,
+    contract: &'static setjoin_pg::SqlContract,
+    values: &[&(dyn setjoin_pg::ToSql + Sync)],
+) -> Result<Value, setjoin_pg::StatementFailure> {
+    let mut tx = worker.begin_repeatable_read_only().await?;
+    let rows = tx.query_contract(contract, values).await?;
+    tx.commit().await?;
+    setjoin_drive::decode_json_rows(&rows)
+}
+
+async fn sharing_worker_write<T, P>(
+    worker: &setjoin_pg::WorkerPool,
+    contract: &'static setjoin_pg::SqlContract,
+    values: &[&(dyn setjoin_pg::ToSql + Sync)],
+    operation: [u8; 16],
+    project: P,
+) -> setjoin_pg::CommandOutcome<T, setjoin_pg::StatementFailure>
+where
+    P: FnOnce(&[setjoin_pg::Row]) -> Result<T, setjoin_pg::StatementFailure>,
+{
+    let op = setjoin_contracts::ids::OperationId(operation);
+    let mut tx = match worker.begin_read_write().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
+        }
+    };
+    let body: Result<T, setjoin_pg::StatementFailure> = async {
+        let rows = tx.query_contract(contract, values).await?;
+        project(&rows)
+    }
+    .await;
+    match body {
+        Ok(value) => tx.commit_outcome(op, value).await,
+        Err(f) => {
+            let _ = tx.rollback().await;
+            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(f))
+        }
+    }
+}
+
+fn sharing_id(rows: &[setjoin_pg::Row]) -> Result<Option<i64>, setjoin_pg::StatementFailure> {
+    rows.first()
+        .map(|row| row.try_get::<_, Option<i64>>(0))
+        .transpose()
+        .map(Option::flatten)
+        .map_err(|_| setjoin_pg::StatementFailure {
+            sqlstate: None,
+            message: "invalid sharing ownership identifier".into(),
+            hint: None,
+        })
+}
+
+async fn sharing_primary_mailbox(
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+) -> Result<Option<i64>, setjoin_pg::StatementFailure> {
+    let actor = user.user().get();
+    let mut tx = worker.begin_repeatable_read_only().await?;
+    let rows = tx
+        .query_contract(&setjoin_drive::sql::PRIMARY_MAILBOX, &[&actor])
+        .await?;
+    tx.commit().await?;
+    sharing_id(&rows)
+}
+
+async fn sharing_actor_domain(
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+) -> Result<Option<i64>, setjoin_pg::StatementFailure> {
+    let actor = user.user().get();
+    let mut tx = worker.begin_repeatable_read_only().await?;
+    let rows = tx
+        .query_contract(&setjoin_drive::sql::ACTOR_DOMAIN, &[&actor])
+        .await?;
+    tx.commit().await?;
+    sharing_id(&rows)
+}
+
+async fn sharing_grant(
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+    mailbox: i64,
+    email: &str,
+    permission: &str,
+    operation: [u8; 16],
+) -> setjoin_pg::CommandOutcome<Value, setjoin_pg::StatementFailure> {
+    if mailbox <= 0 {
+        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(
+            setjoin_pg::StatementFailure {
+                sqlstate: Some("BZ114".into()),
+                message: "mailbox not found".into(),
+                hint: None,
+            },
+        ));
+    }
+    let actor = user.user().get();
+    sharing_worker_write(
+        worker,
+        &setjoin_drive::sql::DELEGATE_GRANT,
+        &[&actor, &mailbox, &email, &permission],
+        operation,
+        |rows| {
+            if rows.is_empty() {
+                return Err(setjoin_pg::StatementFailure {
+                    sqlstate: Some("42501".into()),
+                    message: "authority changed".into(),
+                    hint: None,
+                });
+            }
+            Ok(Value::Null)
+        },
+    )
+    .await
+}
+
+async fn sharing_revoke(
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+    mailbox: i64,
+    grantee: i64,
+    operation: [u8; 16],
+) -> setjoin_pg::CommandOutcome<Value, setjoin_pg::StatementFailure> {
+    if mailbox <= 0 {
+        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(
+            setjoin_pg::StatementFailure {
+                sqlstate: Some("BZ114".into()),
+                message: "mailbox not found".into(),
+                hint: None,
+            },
+        ));
+    }
+    let actor = user.user().get();
+    sharing_worker_write(
+        worker,
+        &setjoin_drive::sql::DELEGATE_REVOKE,
+        &[&actor, &mailbox, &grantee],
+        operation,
+        |rows| {
+            if rows.is_empty() {
+                return Err(setjoin_pg::StatementFailure {
+                    sqlstate: Some("42501".into()),
+                    message: "authority changed".into(),
+                    hint: None,
+                });
+            }
+            Ok(Value::Null)
+        },
+    )
+    .await
+}
+
+async fn sharing_set_default(
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+    audience: &str,
+    audience_ref: i64,
+    level: &str,
+    operation: [u8; 16],
+) -> setjoin_pg::CommandOutcome<Value, setjoin_pg::StatementFailure> {
+    let actor = user.user().get();
+    sharing_worker_write(
+        worker,
+        &setjoin_drive::sql::USER_SET_DEFAULT,
+        &[&actor, &audience, &audience_ref, &level],
+        operation,
+        |rows| {
+            let id = rows
+                .first()
+                .and_then(|row| row.try_get::<_, i64>(0).ok())
+                .ok_or_else(|| setjoin_pg::StatementFailure {
+                    sqlstate: Some("42501".into()),
+                    message: "authority changed".into(),
+                    hint: None,
+                })?;
+            Ok(json!({ "id": id }))
+        },
+    )
+    .await
+}
+
+async fn sharing_clear_default(
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+    id: i64,
+    operation: [u8; 16],
+) -> setjoin_pg::CommandOutcome<Value, setjoin_pg::StatementFailure> {
+    let actor = user.user().get();
+    sharing_worker_write(
+        worker,
+        &setjoin_drive::sql::USER_CLEAR_DEFAULT,
+        &[&actor, &id],
+        operation,
+        |rows| {
+            if rows.is_empty() {
+                return Err(setjoin_pg::StatementFailure {
+                    sqlstate: Some("42501".into()),
+                    message: "authority changed".into(),
+                    hint: None,
+                });
+            }
+            Ok(Value::Null)
+        },
+    )
+    .await
+}
+
+async fn sharing_overview(
+    factory: &setjoin_authz::principals::TxFactory,
+    worker: &setjoin_pg::WorkerPool,
+    user: &setjoin_authz::principals::UserPrincipal,
+) -> Result<Value, setjoin_pg::StatementFailure> {
+    let uid = user.user().get();
+    let delegates =
+        sharing_worker_read_json(worker, &setjoin_drive::sql::OVERVIEW_DELEGATES, &[&uid]).await?;
+    let grants = sharing_worker_read_json(
+        worker,
+        &setjoin_drive::sql::OVERVIEW_CALENDAR_GRANTS,
+        &[&uid],
+    )
+    .await?;
+    let defaults =
+        sharing_worker_read_json(worker, &setjoin_drive::sql::OVERVIEW_DEFAULTS, &[&uid]).await?;
+    let enabled = factory
+        .run_public_read_contract(&setjoin_drive::sql::SHARING_DEFAULTS_ENABLED, &[])
+        .await?
+        .first()
+        .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false));
+    let rows = defaults
+        .as_array()
+        .ok_or_else(|| setjoin_pg::StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid sharing defaults JSON".into(),
+        })?;
+    let (own, inherited): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .cloned()
+        .partition(|r| r["ownerScope"] == "user");
+    Ok(json!({
+        "delegates": delegates,
+        "calendarGrants": grants,
+        "myDefaults": own,
+        "inheritedDefaults": inherited,
+        "defaultsEnabled": enabled
+    }))
+}
+
+async fn sharing_admin_proof(
+    factory: &setjoin_authz::principals::TxFactory,
+    auth: &setjoin_authz::Authorized,
+    client_ip: &str,
+    manage: bool,
+) -> Option<setjoin_authz::principals::AdminPermissionProof> {
+    if !auth.context().signed_admin() {
+        return None;
+    }
+    let required: &[&str] = if manage {
+        &["sharing.manage"]
+    } else {
+        &["sharing.manage", "sharing.read"]
+    };
+    factory
+        .mint_admin_from_authorized(auth, client_ip)
+        .await
+        .ok()
+        .and_then(|admin| admin.require_any_permission(required).ok())
+}
+
+fn empty(status: u16, c: &RequestContext, id: String) -> Response<Body> {
+    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id);
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    r.headers_mut().remove("content-type");
+    r
+}
+fn problem(
+    status: u16,
+    detail: &str,
+    path: Option<&str>,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    let status =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    let text = crate::problem::Problem::new(status.as_u16(), detail)
+        .instance(path.unwrap_or(""))
+        .body();
+    setjoin_http_wire::response::problem_response(
+        text,
+        status,
+        path.map(|_| "en"),
+        c.identity.proto,
+        &id,
+    )
+}
+fn rejected(
+    e: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>,
+    path: Option<&str>,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    let f = match e {
+        setjoin_pg::Rejection::Statement(f) | setjoin_pg::Rejection::Body(f) => Some(f),
+        _ => None,
+    };
+    let (status, detail) = match f.and_then(|f| f.sqlstate.as_deref()) {
+        Some("BZ114") => (404, "notFound"),
+        Some("BZ115" | "BZ117") => (400, f.map_or("invalid request", |f| f.message.as_str())),
+        Some("BZ116") => (403, f.map_or("forbidden", |f| f.message.as_str())),
+        _ => (500, "request failed"),
+    };
+    let mut r = problem(status, detail, path, c, id);
+    if let (Some(path), Some(f)) = (path, f) {
+        if let Some(code) = f
+            .sqlstate
+            .as_deref()
+            .filter(|v| matches!(*v, "BZ114" | "BZ115" | "BZ116" | "BZ117"))
+        {
+            let remediation=match code{"BZ114"=>"Refresh the target identifier and retry only if the resource still exists.","BZ116"=>"Complete the required authorization, approval, or recovery step before retrying.",_=>"Correct the request fields and retry."};
+            let kind = format!(
+                "https://setjoin.com/problems/reducer/{}",
+                code.to_lowercase()
+            );
+            let raw = crate::problem::Problem::new(status, detail)
+                .kind(&kind)
+                .instance(path)
+                .remediation(remediation)
+                .code(code)
+                .retryable(false)
+                .body();
+            crate::problem::set_body(&mut r, raw);
+        }
+    }
+    r
+}
+fn unknown(c: &RequestContext, id: String) -> Response<Body> {
+    problem(503, "commit outcome unknown", None, c, id)
+}
+
+fn decode_body(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {
+    let fields = setjoin_http_wire::input::parse_json::<Fields>(bytes).map_err(|_| ())?;
+    let mut out = serde_json::Map::new();
+    for (key, raw) in fields.0 {
+        if let Some((name, integer)) = known.iter().find(|(name, _)| **name == key) {
+            if raw.get() == "null" {
+                continue;
+            }
+            let value = if *integer {
+                json!(serde_json::from_str::<i64>(raw.get()).map_err(|_| ())?)
+            } else {
+                json!(serde_json::from_str::<String>(raw.get()).map_err(|_| ())?)
+            };
+            out.insert((*name).into(), value);
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn locale(headers: &hyper::HeaderMap) -> String {
+    let raw = headers
+        .get("accept-language")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split([',', ';'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut parts = raw.split('-');
+    let first = parts.next().unwrap_or("");
+    if first.is_empty()
+        || first.len() > 8
+        || !first.bytes().all(|b| b.is_ascii_alphabetic())
+        || !parts
+            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        "en".into()
+    } else {
+        raw.into()
+    }
+}
+
+/// Clamp any all-digit offset to the audit limit, including values too large
+/// for an i64. Missing, malformed or negative values start at the first row.
+fn audit_offset(value: &str) -> i64 {
+    const LIMIT: i64 = 1_000_000;
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    digits.parse::<i64>().unwrap_or(LIMIT).min(LIMIT)
+}
+
+fn query(r: &Request<Body>, key: &str) -> Option<String> {
+    for pair in r.uri().query().unwrap_or("").split('&') {
+        if pair.contains(';') {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Some(k), Some(v)) = (decode_query(k), decode_query(v)) else {
+            continue;
+        };
+        if k == key {
+            return Some(v);
+        }
+    }
+    None
+}
+use setjoin_http_wire::query::decode_query_component as decode_query;
+
+#[path = "drive_core.rs"]
+pub mod core;

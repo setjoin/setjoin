@@ -1,135 +1,97 @@
-# Approvals (F10, #269)
+# Approval governance (F10, #779)
 
-`setjoin-approvals` depends only on foundation crates. The gateway owns HTTP
-translation; canonical PL/pgSQL reducers own business mutations. Actor IDs come
-from shared authz or the verified approval-email capability. User and mailbox
-IDs are distinct. Request-owned IDs identify targets, never authority.
+The [HTTP adapter](../../admin-adapters/src/approvals.rs) translates verified
+actors and bounded inputs to [typed SQL contracts](src/sql.rs). A target ID
+never establishes authority. Keep mailbox and user IDs distinct. Resolve
+the principal through shared authz, including on a signed link.
 
 ## Scope and admission
 
-Tenant reads and writes run through `TxFactory` capability handles (`UserTx` /
-`MailboxTx` over `AppPool`, and `AdminReadTx` / `AdminWriteTx` over `WorkerPool`
-for governed policy administration) with static `SqlContract` definitions in
-`src/sql.rs` and same-statement ownership predicates. The executor installs
-mailbox/user GUCs from verified principals; `app.current_user_id` is required
-by approvals' FORCE RLS policies (`approval_requests`, `approval_delegations`).
-The global policy collection requires live governed approvals permissions.
-Signed permission or domain claims alone never grant policy authority.
-Unsupported credentials and unmirrored security gates forward the whole request
-before consuming its body or attempting a write, per ARCH-027.
+Use the app pool and a user-scoped transaction for personal views, policy
+administration and ordinary decisions. Keep FORCE RLS and same-statement
+ownership checks. Global policy writes require live, unrestricted
+`approvals.manage`. Audit readers need `approvals.view` or
+`approvals.manage`. Restrict them to the domain granted by a relevant
+assignment. A token cannot supply missing authority. Table visibility can
+be narrower than HTTP admission. Record a denied console request separately.
 
-## Verification
+The personal queue includes `mail.external_send`, `mail.group_moderation`,
+`rbac.jit_activation`, `guest.invite`, `drive.share`, `drive.export` and
+`drive.access`. Protected identity, upgrade and mailbox workflows use their
+own gates. New consumers require explicit admission. A pending request
+must remain unexpired and assigned to a current reviewer. Requesters cannot
+review their own items. Cancellation binds the authenticated requester.
 
-The `approvals` gateway integration target observes the real HTTP front door.
-Recording uses the assigned disposable full-schema DB, the app credential for
-HTTP tenant requests, and a frozen-Go coverage binary. Containers use the
-caller-supplied APPR1 prefix; ordinary replay starts no Go. Recordings use
-exclusive create and retain the frozen commit. Generated fixture IDs are
-validated before normalization. All twelve bundled registrations are ON after
-their recorded response/effect
-replays and deliberate adapter/reducer mutants pass. The route catalog binds
-exact no-Go replay selectors to immutable frozen-Go observations.
+## Commands
 
-## Cancellation and commit observations
+Read every row fallibly. Fail the entire response on any query or projection
+failure. Use interactive writes and validate the exact single result before
+commit. Reducers commit the decision, revision, consumer effects, audit and
+`approval_decided` notification together. The guest wrapper provisions the
+invite on the worker pool. Drive access retains the request limits unless
+the reviewer narrows them. An approval needs a canonical nonnegative string
+`expectedEpoch`. Reject Drive-only fields for other consumers.
 
-Cancellation calls frozen Go's `approval_request_cancel` with the sealed actor.
-Its same-WHERE requester/pending guard, core audit and approval_decided publish
-commit together. `run_receipted_command` adds only the foundation's opaque F10
-receipt; business-effect comparisons exclude that system metadata. Unknown
-returns 503 and X-Operation-ID, never success or forwarding after an attempt.
-BZ125 stays Go's opaque notFound response for foreign and repeated cancellation.
+Both held-mail wrappers require the worker pool for cross-mailbox delivery.
+Check DLP before submitting external mail for approval. Reject blocked mail
+without creating a request. Check the current policy again at release.
+A new block leaves the request pending.
+Neither an approval nor a preview can override a block in First Core GA.
+[#852](https://github.com/setjoin/setjoin/issues/852) tracks evaluation after GA.
 
-The lifecycle oracle captures complete changed request/mailbox rows, core audit
-rows and commit-ordered approval_decided. It verifies response bytes and headers
-before replacing generated fixture identifiers and timestamps. The initial
-cancel-success files retain an unnormalized audit occurred_at and are immutable
-historical recordings; the qualified success pair is the replay source. Test
-cleanup removes exact fixture requests, audits, accounts and new F10 receipts.
-
-Authenticated decisions use an explicit requester/active approver/governed
-viewer visibility predicate under user RLS, then call the consumer reducer.
-The reducer rechecks decision authority atomically. HR calls the existing
-hr_approval_decide, with receipts and Unknown handling as for cancellation.
-Go's BZ106/BZ108 conflict and BZ107 forbidden detail projection is allowlisted;
-BZ125 stays opaque. JSON decoding retains Go's case folding, null and duplicate
-field rules while rejecting unknown fields and trailing values. The gateway
-wires guest.invite through Guests #272's atomic preparation/delivery helper;
-domain crates have no dependency on each other.
+Only a validated `applied` mail release writes a durable
+`mail/external_send` or `mail/group_moderation` receipt. Group release requires
+at least one successful member delivery. An empty or failed distribution
+returns HTTP 503 (`BZ333`) and keeps the link retryable. A missing receipt
+rolls back the delivery. A lost commit returns 503 without replay. Include `X-Operation-ID` only for an uncertain release.
 
 ## Global policies
 
-Admin admission resolves current governed permissions and the narrowest live
-domain scope. Signed permission/scope claims supply no grants. Policy listing
-retains Go's manage-only table RLS even for callers admitted by approvals.view.
-The seven-type HTTP filter whitelist intentionally omits SQL-only protected
-identity/system-upgrade consumers. Permission denials reproduce the system
-console.denied audit with NULL actor and verified display email in before_state.
+The six editable consumer types are the personal list above excluding
+`drive.access`. Apply this filter even when no consumer was requested.
+Create takes `consumerType`, a nonblank `name`, object `conditions` and
+object `approverSpec`. Omitted `enabled` and `requiresApproval` default
+to false. PUT accepts a nonempty subset of the same fields excluding
+`consumerType`. Delete accepts no body. Reorder requires `consumerType`
+and a complete permutation of positive `orderedIds`, including disabled
+policies. Validate the effective policy against the locked stored consumer.
 
-The four `rust_approval_policy_*` commands are installed through the canonical reducer loader.
-Update/delete use their own guarded data reducers; reorder retains Go's two
-negative/positive passes and accepts missing IDs and empty lists as Go does.
+Each command calls a single policy reducer with the verified user and
+connection IP. It serializes on the consumer generation and commits the
+mutation, generation increment, core before/after audit and one durable
+`approval_policy_changed` event. An identical update or reorder still
+counts. A missing policy returns 404 and a referenced delete returns 409.
 
-`rust_approval_policy_create` reproduces Go's priority read and insert; a separate best-effort audit then
-records the committed policy with trusted actor/IP. This is frozen Go's two
-transaction contract, preserved under #269's explicit parity rule. Each Rust
-transaction has its own opaque receipt/operation ID; the secondary ID is a
-bijective bit flip of the request's random ID. Data Unknown returns 503 with the
-original operation ID and never runs an audit or forwards the request.
-## Email capability and notification worker
+## Inputs and links
 
-Email GET/POST use the server JWT secret as Go's padded-base64url HMAC-SHA256
-key; the verified tuple binds request, approver, decision and expiry. GET only
-reads and renders Go's confirmation HTML. POST retains Go's narrower consumer
-switch (HR, Drive access and Guests links render inactive). Session policy does
-not replace this independent capability. Visibility uses the verified approver;
-reducers recheck approver authority and pending status atomically.
+[Wire validation](../../admin-adapters/src/approvals/validation.rs) rejects
+duplicate decoded keys at any depth, unknown or null fields, malformed text
+and trailing data. Approval policy bodies are bounded to 1 MiB and decisions
+to 4 KiB. Cancellation has no body.
 
-`RUST_WORKERS_ON=approval-notify` starts the direct `approval_created` listener;
-configure `GO_WORKERS_OFF=approval-notify` on Go at the same transfer. The Rust
-worker uses `DB_WORKER_DSN` (fallback `DB_DSN`), never the direct listener DSN
-for data. Shutdown closes LISTEN and cancels in-flight work; lost connections
-reconnect. `JWT_SECRET`/`HOSTNAME` construct the same signed links as Go. Missing
-secret/base URL skips delivery. Only rbac.jit_activation is skipped by Go's
-consumer switch: other consumers, including HR, receive notification emails.
-The seed/one-event oracle verifies HMAC-bound links, full message columns,
-mailbox counters, unread/tag changes and changes-journal rows. Generated global
-IMAP modseq must advance exactly once before normalization.
+Use one [boot-configured approval secret](../../boot/DOX.md#host-configuration)
+on HTTP and worker hosts. HKDF-SHA256 uses the salt
+`setjoin/approval-email/v1` and info
+`setjoin/approval-email/signing/hmac-sha256`. The signer authenticates the
+padded base64url payload with HMAC-SHA256. Bind version, purpose, request,
+actor, decision, exclusive expiry, consumer and revision. A replacement key
+invalidates every outstanding link. No other key verifies these claims.
 
-## Qualification and rollback
+`RUST_WORKERS_ON=approval-notify` requires the dedicated root and a DNS
+`HOSTNAME`. The direct listener or shared hub receives `approval_created`.
+The worker looks up the exact request and consumer and sends only to live
+eligible reviewers with an active primary mailbox. Only held mail and Drive
+export or share support email review. GET and HEAD check eligibility without
+a decision. POST accepts only an empty body and no query. It locks the bound
+request and repeats eligibility in a new statement before calling the
+consumer reducer. Expiration is floored to seconds and never extended.
+A replay has no second effect. Do not log signed paths or return them in
+errors.
 
-The route catalog binds success, ownership/permission, malformed input and every
-mutator's repeat to immutable Go observations, including full response headers,
-request rows, core/Drive audits and commit-ordered notifications. Per-route
-changed-status adapters run real requests; family faults shadow only the
-canonical cancellation function in an owned disposable schema (missing audit,
-missing publish, removed requester predicate on the pre-flip owner credential,
-and an erroneous double mailbox bump). Observations are never edited to simulate
-faults. The executable suite checks all twelve registrations with bundled ON,
-`GATEWAY_ENABLED=false`, and a custom inventory demoting F10 to Go. F10 rollback
-keeps `/api` classification and its family proxy counter.
+## Verification
 
-Parity notes: HR requester fields are ignored and the token's user owns each
-new request, including repeated submissions; policy matching is a worker-owned
-function, so ordinary requesters can match policies. Unknown list/pagination
-query fields retain Go's ignored/default behavior. No accepted divergence is
-introduced. Guest decisions retain atomic apply/mint and best-effort delivery
-through the gateway-owned Guests integration (#272).
-
-Historical unqualified observations remain immutable for provenance: the first
-cancel success retained audit occurred_at, the first reorder success retained a
-generated orderedIds ID, the first update permission denial retained a path ID,
-the first HR success retained policy_id, and the first notifier tick retained a
-global modseq. Only the corrected `*-qualified` recordings enter the catalog or
-worker replay. Each replacement was re-recorded from the frozen binary.
-
-Additional edge recordings pin priority-collision 409, Go base64 signature CR/LF
-and pad-bit decoding, fractional expiry rounded down by Unix(), case-folded
-worker events, and mail/Drive error projection (including typed quota HINT and
-retryable infrastructure failure). Raw SQL messages/HINTs remain private except
-Go's explicit approval-message allowlist and classified remediation. The scoped
-executor's optional HINT field is transported without changing log summaries.
-Replay worker executors receive the same trusted audit keys as the executable
-and frozen Go pools. This remains required after earlier shared checks enable
-core audit-key enforcement; fixture setup must not depend on a permissive DB
-baseline. Serialize database test processes and reconcile abandoned owned
-fixtures before the full lane's empty-database bootstrap cases.
+Run the `approvals` and `guests` modules of `suite_admin`, the
+`approvals_startup` module of `suite_misc` and the Rust SQL contract guard
+in the isolated PostgreSQL lane. Cover audit and intent rollback, lost
+commits, replay, denial, late projection failure, DLP, queue and recipient
+state, actual notification delivery, link rotation and split-host startup.

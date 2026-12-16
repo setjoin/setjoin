@@ -26,9 +26,11 @@ use setjoin_contracts::{
     ids::{Digest, Generation, OperationId},
 };
 use setjoin_edge_contract::generated::{
-    AdminRuleInput, AdminRuleUpdateInput, RuleInput, RuleUpdateInput,
+    AdminDlpReplayInput, AdminDlpReplayResult, AdminRuleInput, AdminRuleUpdateInput,
+    AdminTransportReplayInput, AdminTransportReplayResult, DlpReplayAction, RuleInput,
+    RuleUpdateInput,
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure, ToSql};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
 use sha2::{Digest as _, Sha256};
 
@@ -81,14 +83,9 @@ fn rule(r: &Row) -> Result<String, StatementFailure> {
 }
 
 /// Format stored programs without projecting away legacy JSON fields.
-pub fn format_rules_json(rows: &[Row]) -> String {
-    done(format!(
-        "[{}]",
-        rows.iter()
-            .filter_map(|r| rule(r).ok())
-            .collect::<Vec<_>>()
-            .join(",")
-    ))
+pub fn format_rules_json(rows: &[Row]) -> Result<String, StatementFailure> {
+    let items = rows.iter().map(rule).collect::<Result<Vec<_>, _>>()?;
+    Ok(done(format!("[{}]", items.join(","))))
 }
 
 fn mailbox_envelope(
@@ -160,11 +157,27 @@ pub async fn personal_list(
 ) -> Result<String, StatementFailure> {
     let uid = user.user().get();
     let mut tx = tx_factory.begin_user_read(user).await?;
+    let rows = tx.query_contract(&sql::PERSONAL_LIST, &[&uid]).await?;
+    tx.finish().await?;
+    format_rules_json(&rows)
+}
+
+/// Run a candidate against the signed-in owner's mailbox in one read-only snapshot.
+pub async fn replay_personal(
+    factory: &TxFactory,
+    read: &setjoin_authz::principals::ReadCapability,
+    draft: &setjoin_edge_contract::RuleReplayInput,
+) -> Result<setjoin_edge_contract::RuleReplayResult, StatementFailure> {
+    let mailbox = read.mailbox().get();
+    let conditions = input::json(&draft.conditions)?;
+    let actions = input::json(&draft.actions)?;
+    let mut tx = factory.begin_mailbox_read(read).await?;
+    tx.cap_statement_timeout(REPLAY_TIMEOUT).await?;
     let rows = tx
-        .query_iterated_contract(&sql::PERSONAL_LIST, &[&uid])
+        .query_contract(&sql::PERSONAL_REPLAY, &[&mailbox, &conditions, &actions])
         .await?;
     tx.finish().await?;
-    Ok(format_rules_json(&rows))
+    serde_json::from_str(&project_text0(rows)?).map_err(|_| invalid())
 }
 
 /// Published limit for clients and checks. The personal create reducer enforces it.
@@ -303,17 +316,13 @@ async fn mailbox_write(
             deadline(),
             contract,
             values,
-            Some(ReceiptCommand {
-                family: "F09",
-                command: name,
-            }),
             project_text0,
         )
         .await
 }
 
 /// The reducer returns the existing sweep before enforcing the three-active-sweep
-/// limit under the mailbox lock. Cap rejection rolls back the operation receipt.
+/// limit under the mailbox lock. Cap rejection rolls back the command.
 pub async fn apply(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
@@ -369,17 +378,16 @@ pub async fn admin_list(
 ) -> Result<String, StatementFailure> {
     let mut tx = tx_factory.begin_admin_read(proof).await?;
     let rows = if forwarding {
-        tx.query_iterated_contract(&sql::ADMIN_FORWARDING_LIST, &[&mailbox])
+        tx.query_contract(&sql::ADMIN_FORWARDING_LIST, &[&mailbox])
             .await?
     } else if let Some(mb) = mailbox {
-        tx.query_iterated_contract(&sql::ADMIN_LIST_BY_MAILBOX, &[&mb])
+        tx.query_contract(&sql::ADMIN_LIST_BY_MAILBOX, &[&mb])
             .await?
     } else {
-        tx.query_iterated_contract(&sql::ADMIN_LIST_ALL, &[])
-            .await?
+        tx.query_contract(&sql::ADMIN_LIST_ALL, &[]).await?
     };
     tx.finish().await?;
-    Ok(format_rules_json(&rows))
+    format_rules_json(&rows)
 }
 
 pub async fn admin_get(
@@ -413,10 +421,6 @@ pub async fn admin_forwarding_save(
             deadline(),
             &sql::ADMIN_FORWARDING_SAVE,
             &[&mailbox, &id, &observed, &address, &keep],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "admin.forwarding_save",
-            }),
             |rows, audited| {
                 let value = project_text0(rows)?;
                 if audited || matches!(value.as_str(), "invalid" | "missing" | "conflict") {
@@ -528,10 +532,6 @@ async fn admin_write(
             deadline(),
             contract,
             values,
-            Some(ReceiptCommand {
-                family: "F09",
-                command: name,
-            }),
             |rows, audited| {
                 let value = project_text0(rows)?;
                 if audited || value == "false" {
@@ -544,28 +544,82 @@ async fn admin_write(
         .await
 }
 
-/// Dry-run a rule against up to the 20 most recent messages from the last 7 days
-/// via `rule_dry_run` (#267). Returns `Ok(None)` when the rule does not exist.
-pub async fn admin_test(
-    tx_factory: &TxFactory,
+/// Hard ceiling shared by HTTP admission and the server-side read transaction.
+pub const REPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A durable, content-free access audit must commit before reading any mail.
+/// The PG capability opens the worker transaction READ ONLY with a local deadline.
+async fn replay<T: serde::de::DeserializeOwned>(
+    factory: &TxFactory,
     proof: &AdminPermissionProof,
-    id: i64,
-) -> Result<Option<String>, StatementFailure> {
-    // The capability transaction owns session GUC configuration (statement::admit forbids
-    // direct set_config from domain SQL) and enforces its bounded statement
-    // timeout on the outer read transaction; rule_dry_run also bounds itself
-    // to 20 messages over 7 days and sets local statement_timeout for direct SQL callers.
-    let rows = tx_factory
-        .run_admin_read_contract(proof, &sql::ADMIN_TEST_DRY_RUN, &[&id])
+    ip: &str,
+    action: &'static str,
+    contract: &'static SqlContract,
+    values: &[&(dyn ToSql + Sync)],
+) -> Result<T, StatementFailure> {
+    let audit = setjoin_pg::AuditEvent::new(action, "mail_policy")
+        .map_err(|_| invalid())?
+        .with_ip(ip.to_owned());
+    let rows = factory
+        .run_admin_sensitive_read_with(proof, &audit, async move |tx| {
+            tx.cap_statement_timeout(REPLAY_TIMEOUT).await?;
+            tx.query_contract(contract, values).await
+        })
         .await?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
+    let raw: &str = rows
+        .first()
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())?;
+    serde_json::from_str(raw).map_err(|_| invalid())
+}
+
+pub async fn replay_dlp(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    ip: &str,
+    draft: &AdminDlpReplayInput,
+    confidence: f32,
+) -> Result<AdminDlpReplayResult, StatementFailure> {
+    let action = match draft.action {
+        DlpReplayAction::Block => "block",
+        DlpReplayAction::Quarantine => "quarantine",
+        DlpReplayAction::Warn => "warn",
+        DlpReplayAction::NotifyAdmin => "notify_admin",
     };
-    let raw: Option<String> = row.try_get(0).map_err(|_| invalid())?;
-    raw.map(|text| {
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-        let compact = serde_json::to_string(&value).map_err(|_| invalid())?;
-        Ok(done(compact))
-    })
-    .transpose()
+    replay(
+        factory,
+        proof,
+        ip,
+        "dlp.admin_replay",
+        &sql::ADMIN_DLP_REPLAY,
+        &[
+            &draft.regex_patterns,
+            &draft.keywords,
+            &confidence,
+            &draft.blocked_file_types,
+            &draft.max_attachment_size,
+            &action,
+        ],
+    )
+    .await
+}
+
+pub async fn replay_transport(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    ip: &str,
+    draft: &AdminTransportReplayInput,
+) -> Result<AdminTransportReplayResult, StatementFailure> {
+    let conditions = serde_json::to_string(&draft.conditions).map_err(|_| invalid())?;
+    let actions = serde_json::to_string(&draft.actions).map_err(|_| invalid())?;
+    replay(
+        factory,
+        proof,
+        ip,
+        "rules.admin_replay",
+        &sql::ADMIN_TRANSPORT_REPLAY,
+        &[&conditions, &actions],
+    )
+    .await
 }

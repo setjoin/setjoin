@@ -124,6 +124,11 @@ function validateRule(rule: ExpectedErrorRule): void {
 	}
 }
 
+// Match the original event. Diagnostics must never print an approval capability.
+function redactApprovalLink(message: string): string {
+	return message.replace(/\/approvals\/email\/[\w=.%-]+/g, '/approvals/email/[redacted]');
+}
+
 function describeRule(rule: ExpectedErrorRule): string {
 	const parts: string[] = [];
 	if (rule.pageerror !== undefined) parts.push(`pageerror=${String(rule.pageerror)}`);
@@ -156,6 +161,9 @@ function describeRule(rule: ExpectedErrorRule): string {
 export function createErrorGuard(): ErrorGuard {
 	const trackedRules: TrackedExpectedErrorRule[] = [];
 	const violations: ErrorGuardViolation[] = [];
+	const record = ({ kind, message }: ErrorGuardViolation) => {
+		violations.push({ kind, message: redactApprovalLink(message) });
+	};
 	const matchedHttpStatuses = new Set<number>();
 	let pendingBootstrap401ConsoleErrors = 0;
 
@@ -188,7 +196,7 @@ export function createErrorGuard(): ErrorGuard {
 					(matchesPattern(rule.pageerror, message) || matchesPattern(rule.pageerror, fullText)),
 			);
 			if (!matched) {
-				violations.push({ kind: 'pageerror', message });
+				record({ kind: 'pageerror', message });
 			}
 		},
 
@@ -206,14 +214,14 @@ export function createErrorGuard(): ErrorGuard {
 				}
 			}
 			if (event.status >= 500) {
-				violations.push({
+				record({
 					kind: 'http',
 					message: `${event.method.toUpperCase()} ${event.url} -> HTTP ${event.status}`,
 				});
 				return;
 			}
 			if (event.status === 404 && isStaticAssetUrl(event.url)) {
-				violations.push({
+				record({
 					kind: 'http',
 					message: `${event.method.toUpperCase()} ${event.url} -> HTTP 404 (static asset)`,
 				});
@@ -230,7 +238,7 @@ export function createErrorGuard(): ErrorGuard {
 			if (event.errorText === 'net::ERR_ABORTED' && !isStaticAssetUrl(event.url)) {
 				return;
 			}
-			violations.push({
+			record({
 				kind: 'requestfailed',
 				message: `${event.method.toUpperCase()} ${event.url} (${event.errorText})`,
 			});
@@ -264,7 +272,7 @@ export function createErrorGuard(): ErrorGuard {
 				}
 			}
 
-			violations.push({
+			record({
 				kind: 'console',
 				message: event.locationUrl ? `${event.text} [${event.locationUrl}]` : event.text,
 			});
@@ -289,7 +297,7 @@ export function createErrorGuard(): ErrorGuard {
 			if (testPassed) {
 				const unused = trackedRules.filter((entry) => entry.hitCount === 0);
 				if (unused.length > 0) {
-					const lines = unused.map((entry, i) => `  ${i + 1}. ${describeRule(entry.rule)}`);
+					const lines = unused.map((entry, i) => `  ${i + 1}. ${redactApprovalLink(describeRule(entry.rule))}`);
 					throw new Error(
 						`E2E fail-closed error guard detected ${unused.length} unused expected-error rule(s) (stale allowance):\n${lines.join('\n')}`,
 					);

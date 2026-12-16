@@ -2,15 +2,14 @@
 <script lang="ts">
 	import { Button, Badge, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
-	import HrEvidence from '$lib/components/HrEvidence.svelte';
 	import { t } from '$lib/i18n';
+	import { approvalConsumerLabels } from '$lib/types/approvals';
 	import type { ApprovalRequest, ApprovalStatus, DriveAccessApprovalPayload, DriveAccessDecisionInput } from '$lib/types/approvals';
 
 	interface Props {
 		request: ApprovalRequest | null;
 		deciding: 'approve' | 'deny' | 'cancel' | null;
 		decideError: string;
-		decideSuccess: string;
 		comment: string;
 		tab: 'pending' | 'my_requests';
 		onCommentChange: (v: string) => void;
@@ -20,7 +19,7 @@
 		onBack: () => void;
 	}
 
-	let { request, deciding, decideError, decideSuccess, comment, tab, onCommentChange, onApprove, onDeny, onCancel, onBack }: Props = $props();
+	let { request, deciding, decideError, comment, tab, onCommentChange, onApprove, onDeny, onCancel, onBack }: Props = $props();
 
 	// Live countdown
 	let now = $state(Date.now());
@@ -32,7 +31,7 @@
 	let timeLeft = $derived.by(() => {
 		if (!request) return '';
 		const diff = new Date(request.expiresAt).getTime() - now;
-		if (diff <= 0) return t('approvals.detail.expired');
+		if (!Number.isFinite(diff) || diff <= 0) return t('approvals.detail.expired');
 		const totalMin = Math.floor(diff / 60_000);
 		const h = Math.floor(totalMin / 60);
 		const m = totalMin % 60;
@@ -40,23 +39,27 @@
 		return `${m}m`;
 	});
 
-	let isExpired = $derived(request ? new Date(request.expiresAt).getTime() <= now : false);
+	let isExpired = $derived(request ? !(Date.parse(request.expiresAt) > now) : false);
 	let isDenyCommentRequired = $derived(tab === 'pending'); // comment required when denying
 	let canDeny = $derived(!isDenyCommentRequired || comment.trim().length > 0);
 	let isMail = $derived(request?.consumerType === 'mail.external_send' || request?.consumerType === 'mail.group_moderation');
 	let isRbac = $derived(request?.consumerType === 'rbac.jit_activation');
-	let isHR = $derived(request?.consumerType === 'hr.leave' || request?.consumerType === 'hr.expense');
 	let isGuestInvite = $derived(request?.consumerType === 'guest.invite');
 	let isDriveAccess = $derived(request?.consumerType === 'drive.access');
 	let driveCaps = $state<string[]>([]);
 	let drivePropagation = $state<'self' | 'children' | 'subtree'>('self');
 	let driveExpiresAt = $state('');
-	let driveMaxUses = $state('');
+	let driveMaxUses = $state<number | undefined>();
 	let initializedDriveRequest = $state<number | null>(null);
 
 	function drivePayload(): DriveAccessApprovalPayload | null {
 		if (!request?.payload || request.consumerType !== 'drive.access') return null;
-		return request.payload as unknown as DriveAccessApprovalPayload;
+		const payload = request.payload as Partial<DriveAccessApprovalPayload>;
+		if (!Array.isArray(payload.requestedCapabilities) ||
+			!payload.requestedCapabilities.every(value => typeof value === 'string') ||
+			!['self', 'children', 'subtree'].includes(payload.requestedPropagation ?? '') ||
+			typeof payload.requestedExpiresAt !== 'string') return null;
+		return payload as DriveAccessApprovalPayload;
 	}
 
 	function localDateTime(value: string): string {
@@ -72,7 +75,7 @@
 		driveCaps = [...payload.requestedCapabilities];
 		drivePropagation = payload.requestedPropagation;
 		driveExpiresAt = localDateTime(payload.requestedExpiresAt);
-		driveMaxUses = payload.requestedMaxUses == null ? '' : String(payload.requestedMaxUses);
+		driveMaxUses = payload.requestedMaxUses ?? undefined;
 		initializedDriveRequest = request.id;
 	});
 
@@ -82,37 +85,40 @@
 			: [...driveCaps, capability];
 	}
 
-	function approve() {
+	// Preserve the wire epoch as text. An ordinary JS number could round the
+	// value and apply the decision against a different Drive grant revision.
+	let driveDecision = $derived.by((): DriveAccessDecisionInput | null => {
 		const payload = drivePayload();
-		if (!payload) {
-			onApprove();
-			return;
-		}
-		const expiresAt = new Date(driveExpiresAt);
-		if (driveCaps.length === 0 || Number.isNaN(expiresAt.getTime())) return;
-		onApprove({
+		if (!payload || !driveCaps.length) return null;
+		const { expectedEpoch, requestedExpiresAt, requestedMaxUses } = payload;
+		if (typeof expectedEpoch !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(expectedEpoch) ||
+			(expectedEpoch.length === 19 && expectedEpoch > '9223372036854775807')) return null;
+		if (requestedMaxUses != null && (driveMaxUses == null || !Number.isInteger(driveMaxUses) ||
+			driveMaxUses < 1 || driveMaxUses > Math.min(2_147_483_647, requestedMaxUses))) return null;
+
+		// A datetime-local input hides seconds and the original offset. Keep
+		// the exact requested instant unless the reviewer changed the field.
+		const expires = driveExpiresAt === localDateTime(requestedExpiresAt)
+			? Date.parse(requestedExpiresAt) : Date.parse(driveExpiresAt);
+		if (!(expires > now && expires <= Date.parse(requestedExpiresAt))) return null;
+		return {
 			capabilities: driveCaps,
 			propagation: drivePropagation,
-			expiresAt: expiresAt.toISOString(),
-			...(driveMaxUses === '' ? {} : { maxUses: Number(driveMaxUses) }),
-			expectedEpoch: payload.expectedEpoch,
-		});
+			expiresAt: new Date(expires).toISOString(),
+			...(requestedMaxUses == null ? {} : { maxUses: driveMaxUses }),
+			expectedEpoch,
+		};
+	});
+
+	function approve() {
+		if (!isDriveAccess) onApprove();
+		else if (driveDecision) onApprove(driveDecision);
 	}
 
 	function statusVariant(status: ApprovalStatus): 'neutral' | 'success' | 'danger' {
 		if (status === 'approved' || status === 'applied') return 'success';
 		if (status === 'denied' || status === 'apply_failed') return 'danger';
 		return 'neutral';
-	}
-
-	function consumerLabel(type: string): string {
-		if (type === 'rbac.jit_activation') return t('approvals.consumer.rbac');
-		if (type === 'mail.external_send') return t('approvals.consumer.mail_external');
-		if (type === 'hr.leave') return t('approvals.consumer.hr_leave');
-		if (type === 'hr.expense') return t('approvals.consumer.hr_expense');
-		if (type === 'guest.invite') return t('approvals.consumer.guest_invite');
-		if (type === 'drive.access') return t('approvals.consumer.drive_access');
-		return t('approvals.consumer.mail_group');
 	}
 
 	function rbacPayload() {
@@ -165,7 +171,7 @@
 					<span class="ad-label">{t('approvals.detail.expires_in')}</span>
 					<span class="ad-value ad-value--countdown" class:ad-value--expired={isExpired}>{timeLeft}</span>
 				</div>
-				<span class="ad-consumer-pill">{consumerLabel(request.consumerType)}</span>
+				<span class="ad-consumer-pill">{t(approvalConsumerLabels[request.consumerType])}</span>
 			</div>
 
 			<div class="ad-divider"></div>
@@ -213,8 +219,6 @@
 							</div>
 						{/if}
 					{/if}
-				{:else if isHR}
-					<HrEvidence {request} />
 				{:else if isGuestInvite && request.payload}
 					<div class="ad-field">
 						<span class="ad-label">{t('approvals.detail.guest_email')}</span>
@@ -253,7 +257,7 @@
 									{#if drive.requestedPropagation === 'subtree'}<option value="subtree">{t('drive.access.scope.subtree')}</option>{/if}
 								</select></label>
 								<label>{t('approvals.drive.expiresAt')}<input type="datetime-local" max={localDateTime(drive.requestedExpiresAt)} bind:value={driveExpiresAt} /></label>
-								{#if drive.requestedMaxUses != null}<label>{t('approvals.drive.maxUses')}<input type="number" min="1" max={drive.requestedMaxUses} bind:value={driveMaxUses} /></label>{/if}
+								{#if drive.requestedMaxUses != null}<label>{t('approvals.drive.maxUses')}<input type="number" required min="1" max={drive.requestedMaxUses} bind:value={driveMaxUses} /></label>{/if}
 							</fieldset>
 						{/if}
 					{/if}
@@ -296,15 +300,9 @@
 						<span class="ad-hint">{t('approvals.comment.required_hint')}</span>
 					</div>
 
-					<!-- aria-live for decision results -->
-					<div aria-live="polite" class="ad-result">
-						{#if decideSuccess}
-							<span class="ad-result--ok">
-								<Icon name="CheckCircle" size={14} />
-								{decideSuccess}
-							</span>
-						{:else if decideError}
-							<span class="ad-result--err">{decideError}</span>
+					<div class="ad-result">
+						{#if decideError}
+							<span class="ad-result--err" role="alert">{decideError}</span>
 						{/if}
 					</div>
 
@@ -312,7 +310,7 @@
 						<Button
 							variant="danger"
 							size="md"
-							disabled={deciding !== null || !canDeny}
+							disabled={isExpired || deciding !== null || !canDeny}
 							aria-label={`${t('approvals.btn.deny')}: ${request.subject}`}
 							onclick={onDeny}
 						>
@@ -327,7 +325,7 @@
 							variant="primary"
 							size="md"
 							aria-label={`${t('approvals.btn.approve')}: ${request.subject}`}
-							disabled={deciding !== null || (isDriveAccess && driveCaps.length === 0)}
+							disabled={isExpired || deciding !== null || (isDriveAccess && !driveDecision)}
 							onclick={approve}
 						>
 							{#if deciding === 'approve'}
@@ -345,17 +343,15 @@
 			{#if tab === 'my_requests' && request.status === 'pending'}
 				<div class="ad-divider"></div>
 				<div class="ad-actions">
-					<div aria-live="polite" class="ad-result">
-						{#if decideSuccess}
-							<span class="ad-result--ok">{decideSuccess}</span>
-						{:else if decideError}
-							<span class="ad-result--err">{decideError}</span>
+					<div class="ad-result">
+						{#if decideError}
+							<span class="ad-result--err" role="alert">{decideError}</span>
 						{/if}
 					</div>
 					<Button
 						variant="secondary"
 						size="md"
-						disabled={deciding !== null}
+						disabled={isExpired || deciding !== null}
 						onclick={onCancel}
 					>
 						{#if deciding === 'cancel'}
@@ -390,7 +386,7 @@
 	.ad-empty__title {
 		margin: 0;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.ad-topbar {
 		display: flex;
@@ -503,7 +499,7 @@
 	.ad-section-title {
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-transform: uppercase;
 		letter-spacing: 0.06em;
 		margin: 0 0 var(--space-2) 0;
@@ -586,19 +582,14 @@
 	}
 	.ad-hint {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.ad-result {
 		min-height: 20px;
 		font-size: var(--text-sm);
 	}
-	.ad-result--ok {
-		display: flex;
-		align-items: center;
-		gap: var(--space-1);
-		color: var(--success-fg);
-	}
 	.ad-result--err {
+		overflow-wrap: anywhere;
 		color: var(--danger-fg);
 	}
 	.ad-btn-row {

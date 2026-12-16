@@ -31,10 +31,15 @@ DECLARE
 BEGIN
     PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
 
-    -- Validate message exists and belongs to p_mailbox_id (R1).
-    SELECT * INTO v_msg
-    FROM messages
-    WHERE id = p_message_id AND mailbox_id = p_mailbox_id;
+    -- A local ID alone is ambiguous if it occurs in multiple partitions.
+    SELECT m.id, m.received_at, m.is_draft, m.scheduled_at, m.submission_handed_off INTO v_msg
+      FROM public.messages m
+     WHERE m.id = p_message_id AND m.mailbox_id = p_mailbox_id
+       AND m.received_at = (
+           SELECT min(c.received_at) FROM public.messages c
+            WHERE c.mailbox_id = p_mailbox_id AND c.id = p_message_id HAVING count(*) = 1
+       )
+     FOR UPDATE;
 
     IF v_msg.id IS NULL THEN
         RAISE EXCEPTION 'Message not found'
@@ -60,6 +65,11 @@ BEGIN
     END IF;
 
     IF v_effective_send IS NOT NULL THEN
+        IF public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
+                v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
+            RAISE invalid_parameter_value USING MESSAGE = 'Message has already been submitted';
+        END IF;
+
         -- First fact: move the draft to the Scheduled tag (snooze exclusive group).
         IF v_drafts_tag IS NOT NULL THEN
             DELETE FROM message_tags
@@ -76,14 +86,24 @@ BEGIN
         -- Second fact: enqueue the deferred `send` action. dedup_key defaults to the
         -- action id (egress idempotency). payload carries the message reference + the
         -- undo flag so the submission view can derive undoSendBefore.
-        -- p_extra_payload (if provided) is merged in so callers can thread additional
-        -- flags through to the deferred handler without widening this function's
-        -- positional signature further.
+        -- Only worker submissions supply envelope and actor metadata.
+        -- No caller can replace the resolved copy or the undo decision.
+        IF jsonb_typeof(p_extra_payload) IS DISTINCT FROM 'object' THEN
+            p_extra_payload := '{}'::jsonb;
+        ELSIF NOT public.rls_caller_is_privileged() THEN
+            p_extra_payload := p_extra_payload - ARRAY[
+                'actor_user_id','webhook_envelope_from','webhook_envelope_rcpts'];
+        END IF;
         v_action_id := enqueue_scheduled_action(
             'send', v_effective_send,
-            jsonb_build_object('message_id', p_message_id, 'received_at', v_received_at, 'undo', v_is_undo)
-              || COALESCE(p_extra_payload, '{}'::JSONB),
+            p_extra_payload || jsonb_build_object(
+                'message_id', p_message_id, 'received_at', v_received_at, 'undo', v_is_undo),
             p_mailbox_id);
+
+        -- An old draft can predate the submission outcome column.
+        UPDATE public.messages SET submission_handed_off = false
+         WHERE mailbox_id = p_mailbox_id AND id = p_message_id AND received_at = v_received_at
+           AND submission_handed_off IS NULL;
     END IF;
 
     RETURN jsonb_build_object(
@@ -111,24 +131,43 @@ DECLARE
 BEGIN
     PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
 
-    SELECT * INTO v_msg
-    FROM messages
-    WHERE id = p_message_id AND mailbox_id = p_mailbox_id;
-
-    IF v_msg.id IS NULL THEN
+    SELECT min(m.received_at) INTO v_received_at FROM public.messages m
+     WHERE m.id = p_message_id AND m.mailbox_id = p_mailbox_id HAVING count(*) = 1;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'Message not found'
             USING ERRCODE = 'BZ020', HINT = jsonb_build_object('type', 'message_not_found', 'message_id', p_message_id)::TEXT;
     END IF;
 
-    v_received_at := v_msg.received_at;
+    -- Match the instant even if the caller uses a different time zone.
+    -- Claim the action before locking the copy, in the same order as dispatch.
+    DELETE FROM public.scheduled_actions a
+     WHERE a.mailbox_id = p_mailbox_id AND a.action_kind = 'send'
+       AND a.status IN ('pending','enqueued')
+       AND a.payload @> jsonb_build_object('message_id', p_message_id)
+       AND CASE WHEN pg_input_is_valid(a.payload->>'received_at','timestamptz')
+                THEN (a.payload->>'received_at')::timestamptz END = v_received_at;
+    GET DIAGNOSTICS v_cancelled = ROW_COUNT;
+    IF v_cancelled = 0 THEN
+        RETURN jsonb_build_object('cancelled', false, 'messageId', p_message_id::text);
+    END IF;
+
+    -- Multiple schedules can refer to the same copy. Removing a remaining
+    -- action never retracts a handoff that already committed.
+    SELECT m.is_draft, m.scheduled_at, m.submission_handed_off INTO v_msg
+      FROM public.messages m
+     WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id AND m.received_at = v_received_at
+     FOR UPDATE;
+    IF NOT FOUND OR public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
+            v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
+        RETURN jsonb_build_object('cancelled', true, 'messageId', p_message_id::text);
+    END IF;
+
+    UPDATE public.messages SET submission_handed_off = false
+     WHERE mailbox_id = p_mailbox_id AND id = p_message_id AND received_at = v_received_at
+       AND submission_handed_off IS NULL;
 
     SELECT id INTO v_scheduled_tag FROM tags WHERE mailbox_id = p_mailbox_id AND name = 'Scheduled';
     SELECT id INTO v_drafts_tag    FROM tags WHERE mailbox_id = p_mailbox_id AND name = 'Drafts';
-
-    -- Cancel the pending deferred send action (owner-scoped, R3).
-    v_cancelled := cancel_scheduled_action(
-        p_mailbox_id, 'send',
-        jsonb_build_object('message_id', p_message_id));
 
     -- Remove the Scheduled tag.
     DELETE FROM message_tags
@@ -151,7 +190,7 @@ BEGIN
     PERFORM notify_state_change(p_mailbox_id, NULL, p_message_id, 'updated');
 
     RETURN jsonb_build_object(
-        'cancelled', v_cancelled > 0,
+        'cancelled', true,
         'messageId', p_message_id::TEXT
     );
 END;
@@ -171,12 +210,17 @@ DECLARE
     v_received_at   TIMESTAMPTZ;
     v_deleted_queue INT;
     v_deleted_tag   INT;
+    v_legacy        BOOLEAN;
 BEGIN
     PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
 
     SELECT * INTO v_msg
-    FROM messages
-    WHERE id = p_message_id AND mailbox_id = p_mailbox_id;
+      FROM public.messages m
+     WHERE m.id = p_message_id AND m.mailbox_id = p_mailbox_id
+       AND m.received_at = (
+           SELECT min(c.received_at) FROM public.messages c
+            WHERE c.mailbox_id = p_mailbox_id AND c.id = p_message_id HAVING count(*) = 1
+       );
 
     IF v_msg.id IS NULL THEN
         RAISE EXCEPTION 'Message not found'
@@ -198,30 +242,53 @@ BEGIN
             USING ERRCODE = 'BZ022', HINT = jsonb_build_object('type', 'not_sent', 'message_id', p_message_id)::TEXT;
     END IF;
 
-    -- #259: enforce undo window expiry. The message must have either an unexpired
-    -- pending/enqueued deferred `send` action or an unexpired deferred outbound_queue
-    -- row belonging to this mailbox.
-    IF NOT EXISTS (
-        SELECT 1 FROM scheduled_actions sa
-        WHERE sa.mailbox_id = p_mailbox_id
-          AND sa.action_kind = 'send'
-          AND sa.status IN ('pending', 'enqueued')
-          AND sa.payload @> jsonb_build_object('message_id', p_message_id)
-          AND sa.fire_at > now()
-    ) AND NOT EXISTS (
-        SELECT 1 FROM outbound_queue oq
-        WHERE oq.mailbox_id = p_mailbox_id
-          AND oq.message_id = v_msg.message_id
-          AND oq.status = 'deferred'
-          AND oq.next_attempt_at > now()
-    ) THEN
+    -- Only rows written before the local key was introduced may fall
+    -- back to a wire ID, and then only if it identifies a single copy.
+    v_legacy := v_msg.submission_handed_off IS NULL AND NOT EXISTS (
+        SELECT 1 FROM public.messages m WHERE m.mailbox_id = p_mailbox_id
+          AND m.message_id = v_msg.message_id AND (m.id, m.received_at) <> (p_message_id, v_received_at)
+    );
+
+    -- Delete the still-undoable row before touching the message. The worker
+    -- claims that same queue row first. A concurrent claim makes this DELETE
+    -- recheck status and fail closed instead of retracting a released send.
+    DELETE FROM public.outbound_queue q
+     WHERE q.mailbox_id = p_mailbox_id AND q.message_id = v_msg.message_id
+       AND (q.message_pk = p_message_id OR (q.message_pk IS NULL AND v_legacy))
+       AND q.status = 'deferred' AND q.attempt_count = 0 AND q.next_attempt_at > now();
+    GET DIAGNOSTICS v_deleted_queue = ROW_COUNT;
+
+    DELETE FROM public.scheduled_actions sa
+     WHERE sa.mailbox_id = p_mailbox_id AND sa.action_kind = 'send'
+       AND sa.status IN ('pending', 'enqueued') AND sa.fire_at > now()
+       AND sa.payload @> jsonb_build_object('message_id', p_message_id)
+       AND (CASE WHEN pg_input_is_valid(sa.payload->>'received_at','timestamptz')
+                 THEN (sa.payload->>'received_at')::timestamptz END = v_received_at
+            OR (v_legacy AND v_deleted_queue > 0 AND NOT sa.payload ? 'received_at'));
+    IF NOT FOUND AND v_deleted_queue = 0 THEN
         RAISE EXCEPTION 'Undo window has expired'
             USING ERRCODE = 'BZ022', HINT = jsonb_build_object('type', 'undo_expired', 'message_id', p_message_id)::TEXT;
     END IF;
 
-    -- Cancel any still-pending deferred send action for this message.
-    PERFORM cancel_scheduled_action(p_mailbox_id, 'send',
-        jsonb_build_object('message_id', p_message_id));
+    -- Recheck after the queue/action lock. An earlier worker may have
+    -- completed a different action for this very copy while undo waited.
+    SELECT m.* INTO v_msg FROM public.messages m
+     WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id AND m.received_at = v_received_at
+     FOR UPDATE;
+    IF NOT FOUND OR public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
+            v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
+        RAISE EXCEPTION 'Undo window has expired'
+            USING ERRCODE = 'BZ022', HINT = jsonb_build_object('type', 'undo_expired', 'message_id', p_message_id)::TEXT;
+    END IF;
+
+    WITH deleted AS (
+        DELETE FROM public.outbound_queue_hot q
+         WHERE q.mailbox_id = p_mailbox_id AND q.message_id = v_msg.message_id
+           AND (q.message_pk = p_message_id OR (q.message_pk IS NULL AND v_legacy))
+           AND q.status = 'pending' AND q.attempt_count = 0
+        RETURNING 1
+    )
+    SELECT count(*) + v_deleted_queue INTO v_deleted_queue FROM deleted;
 
     -- Remove Sent tag.
     WITH deleted AS (
@@ -240,25 +307,8 @@ BEGIN
         ON CONFLICT (message_id, received_at, tag_id) DO NOTHING;
     END IF;
 
-    -- Delete any pending outbound queue entries that have not yet been dispatched.
-    WITH deleted AS (
-        DELETE FROM outbound_queue
-        WHERE message_id = v_msg.message_id
-          AND mailbox_id = p_mailbox_id  -- #476: never another tenant's row with the same Message-ID
-          AND status = 'deferred'
-          AND next_attempt_at > now()
-        RETURNING 1
-    )
-    SELECT count(*) INTO v_deleted_queue FROM deleted;
-
-    WITH deleted AS (
-        DELETE FROM outbound_queue_hot
-        WHERE message_id = v_msg.message_id
-          AND mailbox_id = p_mailbox_id  -- #476
-          AND status = 'pending'
-        RETURNING 1
-    )
-    SELECT count(*) + v_deleted_queue INTO v_deleted_queue FROM deleted;
+    UPDATE public.messages SET submission_handed_off = false
+     WHERE mailbox_id = p_mailbox_id AND id = p_message_id AND received_at = v_received_at;
 
     -- The Sent→Drafts tag swap is a visibility change. The counter trigger only
     -- bumps the per-tag tags.jmap_state; it does NOT advance

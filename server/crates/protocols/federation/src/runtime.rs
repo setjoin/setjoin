@@ -1,5 +1,4 @@
-//! Production federation composition. Native sockets; the existing Go named-worker
-//! switch stops the complete Go service, including dialing and accepting.
+//! Production federation composition for incoming and outgoing connections.
 use crate::{
     db::{FedDb, WorkerPool},
     log::Logger,
@@ -53,8 +52,7 @@ pub struct Runtime {
     flags: Arc<AtomicBool>,
 }
 impl Runtime {
-    /// No Rust routing switch. Complete static configuration requires systemd's
-    /// `federation` socket and Go's whole service off; absent config stays inert.
+    /// The peer service needs an inherited federation socket and complete static settings.
     pub fn prepare(
         listener: Option<TcpListener>,
         get: &dyn Fn(&str) -> Option<String>,
@@ -82,8 +80,7 @@ impl Runtime {
         let identity = match Identity::load(&cert, &key) {
             Ok(identity) => identity,
             Err(error) => {
-                // Frozen Go logs a bad leaf pair and leaves federation inert;
-                // it continues serving the rest of the process.
+                // A bad leaf pair disables federation while the rest of the host runs.
                 eprintln!("federation: load leaf cert/key failed — service not started: {error}");
                 return Ok(None);
             }
@@ -124,11 +121,11 @@ impl Runtime {
 }
 
 async fn refresh(db: &dyn FedDb, flags: &AtomicBool) {
-    // Go's registered default is false; a failed authoritative reload closes admission.
+    // Default to disabled and close admission on a failed authoritative reload.
     let enabled=db.query("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.federation'),false)",&[])
         .await.ok().and_then(|rows| rows.first().and_then(|r|r.try_get::<_,bool>(0).ok())).unwrap_or(false);
-    // Go's observer does not wake federation; its existing 20-second
-    // reconciliation cadence handles eviction, while admission reads this cache.
+    // Admission reads this cache immediately. The existing 20-second
+    // reconciliation cadence handles eviction.
     flags.store(enabled, Ordering::Relaxed);
 }
 async fn feature_cache(
@@ -167,8 +164,8 @@ async fn feature_cache(
                 backoff.as_secs()
             ));
         }
-        // A lost notification connection does not invalidate Go's existing
-        // snapshot. Only a failed authoritative reload does that (refresh).
+        // Keep the last snapshot through a lost notification connection.
+        // Only a failed authoritative reload invalidates it.
         tokio::select! {biased; _=ctx.cancelled()=>return, _=tokio::time::sleep(backoff)=>{}}
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }

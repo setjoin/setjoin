@@ -407,7 +407,7 @@
     ]
   },
   {
-    "name": "c-backup-create-pre-upgrade-required",
+    "name": "c-backup-create-worker-required",
     "args": [
       "backup",
       "create"
@@ -482,14 +482,14 @@
     "name": "c-backup-db-unknown-flag",
     "args": [
       "backup-db",
-      "--oracle-unknown"
+      "--unrecognized-option"
     ]
   },
   {
     "name": "c-restore-unknown-flag",
     "args": [
       "restore",
-      "--oracle-unknown"
+      "--unrecognized-option"
     ]
   },
   {

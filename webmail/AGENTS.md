@@ -1,6 +1,6 @@
 # Webmail — AGENTS.md (DOX child)
 
-Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway own authority. Preserve accessibility, focus-stack ownership, and async loading/error/success/duplicate-submit behavior (`ListSkeleton`, `ErrorFallback`, `AdminUnavailableState`, lazy capability-gated rail badges, zero native `alert`/`confirm`/`prompt`, `useUnsavedGuard`, identity-fenced 401 draft recovery).
+Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway own authority. Native mail storage requires bridge v2 with managed migration. Attachment prefetch commits through the enrolled gateway and native cache. Preserve accessibility, focus-stack ownership, and async loading/error/success/duplicate-submit behavior (`ListSkeleton`, `ErrorFallback`, `AdminUnavailableState`, lazy capability-gated rail badges, zero native `alert`/`confirm`/`prompt`, `useUnsavedGuard`, identity-fenced 401 draft recovery).
 
 ## Navigation Triggers
 
@@ -34,20 +34,20 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte)
-  - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte)
+  - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — create confirmation, board refresh and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)
-  - [Approvals (`src/routes/approvals/+page.svelte`)](DOX.md#approvals-srcroutesapprovalspagesvelte)
+  - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — supported requests, decision outcomes and mail delivery references
   - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only)
   - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording)
   - [Apps launcher (`src/routes/apps/+page.svelte`)](DOX.md#apps-launcher-srcroutesappspagesvelte)
   - [Downloads (`src/routes/downloads/+page.svelte`)](DOX.md#downloads-srcroutesdownloadspagesvelte)
-  - [User settings](DOX.md#user-settings)
-  - [Admin console (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+  - [User settings and live personal rule previews](DOX.md#user-settings)
+  - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
 - [5. Work Guidance](DOX.md#5-work-guidance)
   - [Architecture review (2026-06-19) — decisions & deferred candidates](DOX.md#architecture-review-2026-06-19--decisions--deferred-candidates)
 - [6. Verification](DOX.md#6-verification)
-- [7. Child DOX Index](DOX.md#7-child-dox-index)
+- [7. Child DOX Index](DOX.md#7-child-dox-index) — keyboard regions, approval workflows and browser evidence

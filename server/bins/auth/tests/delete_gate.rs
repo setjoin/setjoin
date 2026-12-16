@@ -554,7 +554,7 @@ async fn auth_matrix_matches_reviewed_outcomes() -> Result<(), Err> {
     c.execute("DELETE FROM users WHERE id=$1", &[&guest])
         .await?;
     fixture::remove(&c, &user).await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     fake.abort();
     let problems = outcome?;
     let hop_cells = expect.values().filter(|o| matches!(o, Hop(_))).count();

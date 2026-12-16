@@ -1,0 +1,79 @@
+-- Verify the live post-migration catalog after provisioning and reducer reload.
+BEGIN;
+SELECT plan(30);
+SELECT is((SELECT count(*) FROM schema_migrations WHERE version=336),1::bigint,'V336 applied once');
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+           AND relname ~ '^upgrade_' AND relname !~ '^upgrade_history($|_)'),0::bigint,
+          'no retired tables, indexes or sequences');
+SELECT is((SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace
+           AND (proname ~ '^upgrade_' OR proname IN ('apply_upgrade_ownership','trg_upgrade_policy_generation_fn'))),
+          0::bigint,'loader does not restore retired routines or their overloads');
+SELECT is((SELECT count(*) FROM pg_trigger WHERE tgname IN
+           ('trg_approval_policies_upgrade_generation','trg_upgrade_intent_events_append_only')),
+          0::bigint,'retired triggers are absent');
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
+           AND relname IN ('installation_identity','schema_migration_evidence','backup_recovery_sets','backup_restore_proofs')
+           AND relrowsecurity AND relforcerowsecurity AND relowner='setjoin_owner'::regrole),4::bigint,
+          'all four durable tables keep FORCE RLS and the DDL owner');
+SELECT ok(EXISTS(SELECT FROM admin_permissions WHERE permission_key='system.upgrade'),
+          'backup authority remains assignable');
+SELECT is((SELECT count(*) FROM feature_toggles WHERE key IN ('feature.transactional_upgrades_catalog',
+          'feature.transactional_upgrades_execution','feature.client_recovery_receipts',
+          'feature.client_recovery_cache','feature.client_recovery_ingest')),0::bigint,'V311 flags stay retired');
+SELECT is((SELECT count(*) FROM approval_policies WHERE consumer_type='system_upgrade'),0::bigint,
+          'no legacy policy can be edited');
+SELECT is((SELECT installation_id::text FROM installation_identity_read()),
+          (SELECT value#>>'{}' FROM system_config WHERE key='identity.deployment_id'),
+          'Exchange identity is the V154 deployment UUID');
+SELECT ok(NOT EXISTS (SELECT FROM pg_roles r CROSS JOIN pg_proc p
+          WHERE r.rolname='setjoin_updater' AND p.pronamespace='public'::regnamespace
+            AND p.proname IN ('backup_upgrade_input','installation_identity_read','backup_recovery_context_read',
+                'backup_recovery_set_read','backup_recovery_set_record','backup_restore_proof_record')
+            AND has_function_privilege(r.oid,p.oid,'EXECUTE')), 'no retired login can execute replacement routines');
+SELECT is((SELECT count(*) FROM pg_proc p WHERE pronamespace='public'::regnamespace
+           AND proname IN ('installation_identity_read','backup_recovery_context_read','backup_recovery_set_read',
+                           'backup_recovery_set_record','backup_restore_proof_record')
+           AND p.prosecdef AND p.proowner='setjoin_worker'::regrole
+           AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+           AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')),5::bigint,'bounded worker definers');
+SELECT ok(NOT EXISTS (SELECT FROM unnest(ARRAY['setjoin_app','setjoin_worker']) r
+          WHERE has_table_privilege(r,'public.upgrade_history','INSERT,UPDATE,DELETE,TRUNCATE')
+             OR NOT has_table_privilege(r,'public.upgrade_history','SELECT')
+             OR has_sequence_privilege(r,'public.upgrade_history_id_seq','USAGE,UPDATE')),
+          'V001 history stays read-only for runtime roles');
+
+SELECT ok(position('upgrade_intent_changed' IN pg_get_functiondef('public.app_notify(text,text)'::regprocedure))=0,
+          'notify enqueues all channels without an updater bypass');
+SET LOCAL ROLE setjoin_owner;
+SELECT lives_ok($$INSERT INTO public.schema_migration_evidence
+  (schema_version,release_id,manifest_digest,migration_id,migration_sha256)
+  VALUES(999999,'fixture',repeat('a',64),'fixture.sql',repeat('b',64))$$,
+  'owner writes provenance through FORCE RLS');
+SELECT is(backup_upgrade_input()->>'timelineId',(SELECT timeline_id::text FROM installation_identity_read()),
+          'owner sees the original timeline through FORCE RLS');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok('SELECT backup_upgrade_input()','42501',NULL,'worker cannot call owner reader');
+SELECT ok(has_table_privilege('setjoin_worker','public.schema_migration_evidence','SELECT') AND NOT has_table_privilege('setjoin_worker','public.schema_migration_evidence','INSERT,UPDATE,DELETE,TRUNCATE'),'worker has read-only SELECT on schema_migration_evidence for pg_dump');
+SELECT ok(has_sequence_privilege('setjoin_worker','public.upgrade_history_id_seq','SELECT') AND NOT has_sequence_privilege('setjoin_worker','public.upgrade_history_id_seq','USAGE,UPDATE'),'worker has read-only SELECT on upgrade_history_id_seq for pg_dump');
+SELECT throws_ok($$INSERT INTO public.schema_migration_evidence(schema_version,release_id,manifest_digest,migration_id,migration_sha256) VALUES(999998,'fixture',repeat('a',64),'fixture.sql',repeat('b',64))$$,'42501',NULL,'worker cannot insert owner evidence');
+SELECT throws_ok('DELETE FROM public.schema_migration_evidence','42501',NULL,'worker cannot delete owner evidence');
+SELECT is((SELECT count(*) FROM installation_identity_read()),1::bigint,'deletion worker sees one identity');
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM installation_identity_read()),1::bigint,'Exchange application sees one identity');
+SELECT throws_ok('SELECT backup_upgrade_input()','42501',NULL,'app cannot call owner reader');
+SELECT throws_ok('SELECT backup_require_authority(1)','42501',NULL,'authority helper is private');
+SELECT throws_ok('SELECT * FROM public.schema_migration_evidence','42501',NULL,'setjoin_app cannot read schema_migration_evidence');
+SELECT throws_ok('SELECT * FROM public.installation_identity','42501',NULL,'setjoin_app cannot read installation_identity');
+SELECT throws_ok('SELECT * FROM public.backup_recovery_sets','42501',NULL,'setjoin_app cannot read backup_recovery_sets');
+SELECT throws_ok('SELECT * FROM public.backup_restore_proofs','42501',NULL,'setjoin_app cannot read backup_restore_proofs');
+RESET ROLE;
+-- Guard against a future blanket SELECT grant as well as a missing ACL.
+GRANT SELECT ON installation_identity, schema_migration_evidence TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM installation_identity),0::bigint,'FORCE hides the populated singleton');
+SELECT is((SELECT count(*) FROM schema_migration_evidence),0::bigint,'FORCE hides signed provenance');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

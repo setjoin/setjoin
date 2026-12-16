@@ -1,58 +1,54 @@
-//! Outbound worker recordings replay without Go.
-use crate::support;
-use serde_json::Value;
+//! Real queue ticks against a loopback SMTP peer and persisted attempts.
+use crate::{commit::CommitCut, support};
 use support::replay;
 #[tokio::test]
-async fn delivered_and_repeated_tick_match_recorded_go() {
+async fn a_second_tick_does_not_duplicate_delivery() {
     replay(
-        include_str!("../oracle/outbound-go.json"),
+        include_str!("../oracle/outbound-requests.json"),
         "all-delivered-repeat",
     )
     .await
 }
 
 #[tokio::test]
-async fn partial_delivery_names_the_accepted_recipient_like_go() {
+async fn partial_delivery_names_the_accepted_recipient() {
     replay(
-        include_str!("../oracle/outbound-partial-go.json"),
+        include_str!("../oracle/outbound-partial-requests.json"),
         "partial-first-rejected",
     )
     .await
 }
 
 #[tokio::test]
-async fn failed_recipients_retry_and_bounce_with_go_backoff() {
-    let corpus = include_str!("../oracle/outbound-retry-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn failed_recipients_retry_and_bounce_on_schedule() {
+    let corpus = include_str!("../oracle/outbound-retry-requests.json");
+    for case in support::cases(corpus, 7) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn invalid_inputs_data_failures_and_mx_fallback_match_go() {
-    let corpus = include_str!("../oracle/outbound-errors-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn invalid_inputs_data_failures_and_mx_fallback() {
+    let corpus = include_str!("../oracle/outbound-errors-requests.json");
+    for case in support::cases(corpus, 12) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn starttls_and_admin_policy_match_recorded_go() {
-    let corpus = include_str!("../oracle/outbound-tls-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn starttls_capabilities_and_admin_policy() {
+    let corpus = include_str!("../oracle/outbound-tls-requests.json");
+    for case in support::cases(corpus, 6) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn oldest_ten_due_queue_items_deliver_concurrently_like_go() {
+async fn oldest_ten_due_queue_items_deliver_concurrently() {
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
         replay(
-            include_str!("../oracle/outbound-batch-go.json"),
+            include_str!("../oracle/outbound-batch-requests.json"),
             "oldest-ten-concurrent",
         ),
     )
@@ -61,13 +57,12 @@ async fn oldest_ten_due_queue_items_deliver_concurrently_like_go() {
 }
 
 #[tokio::test]
-async fn envelope_controls_are_rejected_before_any_mail_command_like_go() {
-    let corpus = include_str!("../oracle/outbound-envelope-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
+async fn envelope_controls_are_rejected_before_any_mail_command() {
+    let corpus = include_str!("../oracle/outbound-envelope-requests.json");
+    for case in support::cases(corpus, 3) {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            replay(corpus, case["case"]["name"].as_str().unwrap()),
+            replay(corpus, case["name"].as_str().unwrap()),
         )
         .await
         .unwrap()
@@ -75,13 +70,12 @@ async fn envelope_controls_are_rejected_before_any_mail_command_like_go() {
 }
 
 #[tokio::test]
-async fn remote_command_and_data_timeouts_match_go() {
-    let corpus = include_str!("../oracle/outbound-timeout-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
+async fn remote_command_and_data_timeouts_defer_the_queue() {
+    let corpus = include_str!("../oracle/outbound-timeout-requests.json");
+    for case in support::cases(corpus, 4) {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            replay(corpus, case["case"]["name"].as_str().unwrap()),
+            replay(corpus, case["name"].as_str().unwrap()),
         )
         .await
         .unwrap()
@@ -89,18 +83,17 @@ async fn remote_command_and_data_timeouts_match_go() {
 }
 
 #[tokio::test]
-async fn lost_database_connections_preserve_go_independent_statements() {
-    let corpus = include_str!("../oracle/outbound-db-fault-go.json");
-    let cases: Value = serde_json::from_str(corpus).unwrap();
-    for case in cases.as_array().unwrap() {
-        replay(corpus, case["case"]["name"].as_str().unwrap()).await
+async fn queue_and_trace_commit_together_across_connection_loss() {
+    let corpus = include_str!("../oracle/outbound-db-fault-requests.json");
+    for case in support::cases(corpus, 4) {
+        replay(corpus, case["name"].as_str().unwrap()).await
     }
 }
 
 #[tokio::test]
-async fn future_queue_backlog_and_admin_alerts_match_go() {
+async fn future_queue_backlog_notifies_administrators() {
     replay(
-        include_str!("../oracle/outbound-backlog-go.json"),
+        include_str!("../oracle/outbound-backlog-requests.json"),
         "future-backlog-alert",
     )
     .await
@@ -109,7 +102,7 @@ async fn future_queue_backlog_and_admin_alerts_match_go() {
 #[tokio::test]
 async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_missing_trace() {
     use futures_util::FutureExt;
-    let corpus = include_str!("../oracle/outbound-go.json");
+    let corpus = include_str!("../oracle/outbound-requests.json");
     for (table, action, body) in [
         ("delivery_attempts", "INSERT", "RETURN NULL;"),
         ("delivery_attempts", "INSERT", "NEW.recipient_email='wrong@dest.test'; RETURN NEW;"),
@@ -117,11 +110,11 @@ async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_mis
         ("message_trace", "INSERT", "RETURN NULL;"),
     ] {
         replay(corpus, "all-delivered-repeat").await;
-        let install = format!("CREATE FUNCTION public.gofree_smtp3_mutant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} END $$; CREATE TRIGGER gofree_smtp3_mutant BEFORE {action} ON {table} FOR EACH ROW EXECUTE FUNCTION public.gofree_smtp3_mutant();");
-        let result = std::panic::AssertUnwindSafe(support::replay_mutant(corpus, "all-delivered-repeat", &install)).catch_unwind().await;
+        let install = format!("CREATE FUNCTION public.test_smtp_observation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} END $$; CREATE TRIGGER test_smtp_observation BEFORE {action} ON {table} FOR EACH ROW EXECUTE FUNCTION public.test_smtp_observation();");
+        let result = std::panic::AssertUnwindSafe(support::replay_with_db_fault(corpus, "all-delivered-repeat", &install)).catch_unwind().await;
         let panic = result.expect_err("observer accepted a changed worker effect");
         let message = panic.downcast_ref::<String>().map(String::as_str).or_else(||panic.downcast_ref::<&str>().copied()).unwrap_or("");
-        assert!(message.contains("committed effects"), "a transport/setup error is not a rejected mutant: {message}");
+        assert!(message.contains("committed effects"), "a transport/setup error is not an observation mismatch: {message}");
     }
 }
 
@@ -130,6 +123,72 @@ async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_mis
 /// recipient on the subsequent retry tick.
 #[tokio::test]
 async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient() {
+    partial_delivery(Settlement::Normal).await;
+}
+
+#[tokio::test]
+async fn lost_settlement_commit_never_repeats_an_accepted_recipient() {
+    for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+        partial_delivery(Settlement::Cut(cut)).await;
+    }
+}
+
+#[tokio::test]
+async fn unresolved_settlement_cannot_authorize_a_retry() {
+    partial_delivery(Settlement::Unavailable).await;
+}
+
+#[tokio::test]
+async fn concurrent_ticks_can_only_claim_the_same_queue_version_once() {
+    partial_delivery(Settlement::Concurrent).await;
+}
+
+#[tokio::test]
+async fn refused_settlement_commit_defers_without_an_orphan_receipt_or_trace() {
+    let mut cases = support::cases(include_str!("../oracle/outbound-requests.json"), 1);
+    let case = &mut cases[0];
+    case["name"] = "receipt-commit-refused".into();
+    case["sql"] = format!(
+        "{} {}",
+        case["sql"].as_str().unwrap(),
+        "
+        REVOKE SELECT ON public.rust_operation_receipts FROM setjoin_worker;
+        CREATE FUNCTION public.smtp_refuse_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic private diagnostic' USING ERRCODE='23514'; END $$;
+        CREATE CONSTRAINT TRIGGER smtp_refuse_receipt AFTER INSERT ON public.rust_operation_receipts
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.family='smtp')
+          EXECUTE FUNCTION public.smtp_refuse_receipt();
+    "
+    )
+    .into();
+    case["teardown_sql"] = "
+        DROP TRIGGER smtp_refuse_receipt ON public.rust_operation_receipts;
+        DROP FUNCTION public.smtp_refuse_receipt();
+        GRANT SELECT ON public.rust_operation_receipts TO setjoin_worker;
+    "
+    .into();
+    replay(
+        &serde_json::to_string(&cases).unwrap(),
+        "receipt-commit-refused",
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Settlement {
+    Normal,
+    Concurrent,
+    Cut(CommitCut),
+    Unavailable,
+    RefusedTwice,
+}
+
+#[tokio::test]
+async fn partial_acceptance_survives_two_local_commit_refusals() {
+    partial_delivery(Settlement::RefusedTwice).await;
+}
+
+async fn partial_delivery(scenario: Settlement) {
     use futures_util::future::BoxFuture;
     use setjoin_pg::WorkerPool;
     use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
@@ -233,14 +292,121 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         }
     }
 
-    let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+    let lookup_available = scenario != Settlement::Unavailable;
+    let cut = match scenario {
+        Settlement::Unavailable => Some(CommitCut::BeforeCommit),
+        Settlement::Cut(cut) => Some(cut),
+        _ => None,
+    };
+    let proxy = if let Some(cut) = cut {
+        Some(crate::faults::proxy(db.worker_dsn(), cut, true).await)
+    } else {
+        None
+    };
+    let dsn = proxy
+        .as_ref()
+        .map_or_else(|| db.worker_dsn(), |p| p.0.as_str());
+    let worker = Arc::new(OutboundWorker::new(
+        WorkerPool::from_dsn(dsn, if proxy.is_none() { 2 } else { 1 }).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),
-    );
+    ));
+    let before = crate::smtp_receipts(&owner, "outbound").await;
+    if !lookup_available {
+        owner
+            .batch_execute("REVOKE SELECT ON public.rust_operation_receipts FROM setjoin_worker")
+            .await
+            .unwrap();
+    }
+    if scenario == Settlement::RefusedTwice {
+        // Sequence increments survive the two rolled-back transactions.
+        owner.batch_execute("
+            CREATE SEQUENCE smtp_local_attempt;
+            CREATE FUNCTION smtp_refuse_twice() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF nextval('smtp_local_attempt') <= 2 THEN
+                RAISE EXCEPTION 'settlement refused' USING ERRCODE='23514';
+              END IF;
+              RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER smtp_refuse_twice AFTER INSERT ON rust_operation_receipts
+              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.family='smtp' AND NEW.command='outbound')
+              EXECUTE FUNCTION smtp_refuse_twice();
+            GRANT USAGE ON SEQUENCE smtp_local_attempt TO setjoin_worker;
+        ").await.unwrap();
+    }
     // Tick 1: one@dest.test fails (450), two@dest.test succeeds (250).
-    worker.tick().await.unwrap();
+    if scenario == Settlement::Concurrent {
+        // Keep both workers behind the same row lock until each has read
+        // the original pending envelope.
+        owner
+            .batch_execute("BEGIN; SELECT FROM outbound_queue WHERE id=9350011 FOR UPDATE")
+            .await
+            .unwrap();
+        let tasks = [worker.clone(), worker.clone()]
+            .map(|worker| tokio::spawn(async move { worker.tick().await }));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = owner
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                       AND usename='setjoin_worker' AND wait_event_type='Lock'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting >= 2 {
+                    break;
+                }
+                owner
+                    .batch_execute("SELECT pg_stat_clear_snapshot()")
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("two pending queue claimants");
+        owner.batch_execute("COMMIT").await.unwrap();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+    } else {
+        worker.tick().await.unwrap();
+    }
+    if !lookup_available {
+        owner
+            .batch_execute("GRANT SELECT ON public.rust_operation_receipts TO setjoin_worker")
+            .await
+            .unwrap();
+    }
+    if scenario == Settlement::RefusedTwice {
+        let attempts: i64 = owner
+            .query_one("SELECT last_value FROM smtp_local_attempt", &[])
+            .await
+            .unwrap()
+            .get(0);
+        owner
+            .batch_execute(
+                "DROP TRIGGER smtp_refuse_twice ON rust_operation_receipts;
+            DROP FUNCTION smtp_refuse_twice(); DROP SEQUENCE smtp_local_attempt",
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts, 3);
+    }
+    if let Some((_, _, _, count)) = &proxy {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while count.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the wire cut must intercept settlement COMMIT");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
     let row = owner
         .query_one(
             "SELECT status, rcpt_addrs, attempt_count, last_error FROM outbound_queue WHERE id=9350011",
@@ -248,6 +414,27 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         )
         .await
         .unwrap();
+    if !lookup_available {
+        worker.tick().await.unwrap();
+        worker.close().await;
+        server.abort();
+        let (_, stop, task, _) = proxy.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            row.get::<_, String>(0),
+            "sending",
+            "stay unconfirmed until recovery"
+        );
+        assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(crate::smtp_receipts(&owner, "outbound").await, before);
+        assert_eq!(seen_rcpts.lock().unwrap().len(), 2);
+        owner
+            .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+            .await
+            .unwrap();
+        return;
+    }
     assert_eq!(row.get::<_, String>(0), "deferred");
     assert_eq!(row.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
     assert_eq!(row.get::<_, i32>(2), 1);
@@ -256,6 +443,11 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         .unwrap_or_default()
         .starts_with("partial delivery (1/2 failed): "));
 
+    assert_eq!(
+        crate::smtp_receipts(&owner, "outbound").await - before,
+        1,
+        "the first confirmed recipient has a committed settlement"
+    );
     // Make row due immediately and run tick 2.
     owner
         .execute(
@@ -267,6 +459,10 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
     worker.tick().await.unwrap();
     worker.close().await;
     server.abort();
+    if let Some((_, stop, task, _)) = proxy {
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
 
     let row2 = owner
         .query_one(
@@ -278,6 +474,11 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
     assert_eq!(row2.get::<_, String>(0), "delivered");
     assert_eq!(row2.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
 
+    assert_eq!(
+        crate::smtp_receipts(&owner, "outbound").await - before,
+        2,
+        "the remaining recipient settles under a new attempt identity"
+    );
     let seen = seen_rcpts.lock().unwrap().clone();
     assert_eq!(
         seen.iter()
@@ -298,4 +499,37 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
         .await
         .unwrap();
+}
+
+#[test]
+fn data_frame_preserves_line_boundaries_and_escapes_initial_dots() {
+    use setjoin_smtp::mail_auth::outbound_data_frame;
+    for (raw, wire) in [
+        ("", ".\r\n"),
+        ("abc", "abc\r\n.\r\n"),
+        ("abc\r\n", "abc\r\n.\r\n"),
+        ("abc\r\n\r\n", "abc\r\n\r\n.\r\n"),
+        (".abc\n.\r..end", "..abc\r\n..\r\n...end\r\n.\r\n"),
+    ] {
+        assert_eq!(
+            outbound_data_frame(raw.as_bytes()),
+            wire.as_bytes(),
+            "DATA framing of {raw:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn envelope_timeouts_preserve_the_failure_stage() {
+    let mut input =
+        support::cases(include_str!("../oracle/outbound-timeout-requests.json"), 4).remove(0);
+    for stage in ["mail", "rcpt"] {
+        let name = format!("timeout-{stage}");
+        input["name"] = name.clone().into();
+        input["hang_at"] = stage.into();
+        let corpus = serde_json::to_string(&[&input]).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), replay(&corpus, &name))
+            .await
+            .unwrap();
+    }
 }

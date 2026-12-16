@@ -5,12 +5,12 @@
 //! The actor and mailbox come from sealed principals (`UserPrincipal`, `MailboxPrincipal`,
 //! `AdminPermissionProof`); path ids, query strings and bodies name targets but never grant
 //! authority. Permissions and domain scope are resolved live per request via `TxFactory`.
-//! Responses render in `encoding/json` field order (structs) or sorted key order (maps),
-//! HTML-escaped, with the trailing newline of Go's `Encoder`.
+//! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
 pub mod certificate;
 pub mod dlp;
 pub mod dmarc;
+pub mod http;
 pub mod quarantine;
 pub mod queue;
 pub mod received;
@@ -21,6 +21,7 @@ pub mod sql;
 pub mod threat;
 pub mod tls;
 pub mod trace;
+pub mod worker;
 
 pub use sql::SQL_CONTRACTS;
 
@@ -31,12 +32,12 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, MailboxId, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F06";
 
-/// Go's `admin.ConsoleScopes[ConsoleMail]` in registration order (`requireMailPerm`, any-of).
+/// Any of these permissions grants mail console access.
 pub const MAIL_CONSOLE: [&str; 5] = [
     "domains.read",
     "queue.read",
@@ -44,7 +45,7 @@ pub const MAIL_CONSOLE: [&str; 5] = [
     "mail.pipeline",
     "mail.security",
 ];
-/// Go's `admin.ConsoleScopes[ConsoleLogs]` (`requireLogsPerm`); org-wide only.
+/// The logs console requires an organization-wide grant.
 pub const LOGS_CONSOLE: [&str; 1] = ["audit.read"];
 /// `requireMailSecurity` (`permissions.PermMailSecurity`).
 pub const MAIL_SECURITY: [&str; 1] = ["mail.security"];
@@ -105,14 +106,7 @@ pub(crate) fn mailbox_envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
-/// Go writes the same durable console-denial audit row, best effort.
+/// Record denied console access in the audit log.
 pub async fn console_denied(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -134,7 +128,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -146,14 +139,13 @@ pub async fn console_denied(
         .await
 }
 
-/// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
+/// Quote a text value as one JSON string.
 pub fn s(text: &str) -> String {
     serde_json::to_string(text).expect("string")
 }
-/// Go's `Encoder` output: escaped, with the trailing newline.
+/// End a rendered JSON response with one newline.
 pub fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 pub(crate) fn first_i64(rows: &[Row]) -> Result<i64, StatementFailure> {
     rows.first()

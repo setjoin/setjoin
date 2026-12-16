@@ -2,19 +2,19 @@
 
 Setjoin is a private, on-premise productivity suite for organizations with
 roughly 300–10,000 users. The monorepo contains the canonical Rust server
-binaries (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`,
-`setjoin-updater`), PostgreSQL PL/pgSQL reducers, SvelteKit webmail, native
-client shells, and self-hosted collaboration sidecars.
+binaries (`setjoind`, `mailctl`, `asrbotd`), PostgreSQL PL/pgSQL reducers,
+SvelteKit webmail, native client shells, and self-hosted collaboration
+sidecars.
 
 **A composable workplace. Choose your apps and providers. Keep control of your data.**
 
 **集合：可组合的企业办公平台。应用按需选，服务可替换，数据自主掌控。**
 
 This is our product direction: protected system apps with documented interfaces,
-optional integrations and qualified providers. The closed Collabora CODE
-install/recovery path and provider-neutral Office foundations exist today; the
-general extension platform remains planned, not a shipped marketplace or universal
-hot-reload guarantee. See [positioning and claim gates](docs/product-positioning.md)
+optional integrations and qualified providers. Managed Collabora installation
+and recovery are retired (`ARCH-042`) in favor of provider-neutral Office
+integration; the general extension platform remains planned, not a shipped
+marketplace or universal hot-reload guarantee. See [positioning and claim gates](docs/product-positioning.md)
 and [feature inventory](docs/features.md).
 
 For a fresh clone, follow the counted [clone-to-green contributor path](CONTRIBUTING.md#clone--green).

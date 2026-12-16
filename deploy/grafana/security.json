@@ -13,7 +13,7 @@
       }
     ]
   },
-  "description": "Security monitoring dashboard. Note: panels for db_replication_lag, mam_noncompliant_devices, and db_connections rely on future metrics not yet exported by the /metrics handler. These panels will show 'No data' until the corresponding gauges are added to mailserver/internal/metrics/handler.go.",
+  "description": "Security monitoring dashboard. Note: panels for db_replication_lag, mam_noncompliant_devices, and db_connections rely on future metrics not yet exported by the /metrics handler. These panels will show 'No data' until the corresponding gauges are added to the setjoind metrics handler.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,

@@ -257,10 +257,24 @@ DECLARE v_req approval_requests%ROWTYPE; v_detail drive_access_request_details%R
   v_uses integer; v_epoch bigint; v_grant_id bigint; v_group_generation bigint;
   v_bump record; v_idempotency text; v_action text;
 BEGIN
-  SELECT * INTO v_req FROM public.approval_requests WHERE id=p_request_id FOR UPDATE;
+  IF p_actor_user_id IS NULL OR (NOT public.rls_caller_is_privileged() AND
+      p_actor_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint) THEN
+    RAISE EXCEPTION 'actor is not authorized to decide this request' USING ERRCODE='BZ107';
+  END IF;
+  SELECT * INTO v_req FROM public.approval_requests
+   WHERE id=p_request_id AND consumer_type='drive.access'
+     AND (decided_by_user_id=p_actor_user_id OR requester_user_id=p_actor_user_id
+          OR (approver_kind='user' AND approver_ref=p_actor_user_id)
+          OR (approver_kind='role_group' AND EXISTS (
+            SELECT 1 FROM public.admin_role_assignments a
+             WHERE a.user_id=p_actor_user_id AND a.role_group_id=approver_ref)))
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'actor is not authorized to decide this request' USING ERRCODE='BZ107';
+  END IF;
   SELECT * INTO v_detail FROM public.drive_access_request_details
-   WHERE request_id=p_request_id FOR UPDATE;
-  IF NOT FOUND OR v_req.consumer_type<>'drive.access' THEN
+   WHERE request_id=p_request_id AND requester_user_id=v_req.requester_user_id FOR UPDATE;
+  IF NOT FOUND OR v_req.consumer_type IS DISTINCT FROM 'drive.access' THEN
     RAISE EXCEPTION 'Drive access approval not found'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict"}';
   END IF;
@@ -273,7 +287,7 @@ BEGIN
     RETURN jsonb_build_object('requestId',p_request_id::text,'status','denied',
       'replayed',true);
   END IF;
-  IF v_req.status='pending' AND v_req.expires_at<=now() THEN
+  IF v_req.status='pending' AND v_req.expires_at<=clock_timestamp() THEN
     RAISE EXCEPTION 'Drive access approval expired'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"approvalExpiry"}';
   END IF;
@@ -368,8 +382,16 @@ BEGIN
     applied_capabilities=v_caps,applied_propagation=v_prop,
     applied_expires_at=v_expires,applied_max_uses=v_uses,
     grant_id=v_grant_id,applied_at=clock_timestamp()
-   WHERE request_id=p_request_id;
-  UPDATE public.approval_requests SET status='applied' WHERE id=p_request_id;
+   WHERE request_id=p_request_id AND requester_user_id=v_req.requester_user_id AND grant_id IS NULL;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Drive access detail was not applied' USING ERRCODE = 'BZ254';
+  END IF;
+  UPDATE public.approval_requests ar SET status = 'applied'
+   WHERE ar.id = p_request_id AND ar.consumer_type = 'drive.access'
+     AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor_user_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+  END IF;
   v_action:=CASE WHEN v_detail.emergency THEN 'acl.emergency.grant' ELSE 'acl.approve' END;
   PERFORM public.drive_access_audit(p_actor_user_id,v_detail.space_id,v_action,
     'acl_grant',v_grant_id,NULL,jsonb_build_object('requestId',p_request_id::text,

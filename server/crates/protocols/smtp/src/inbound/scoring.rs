@@ -2,7 +2,7 @@ use regex::Regex;
 use setjoin_mime as mime;
 use std::sync::LazyLock;
 
-/// Go's four enabled deterministic ML signals, in their original additive order.
+/// Four additive metadata and body signals. Only decoded text is scored.
 pub(crate) fn detectors(
     data: &[u8],
     envelope: &str,
@@ -12,7 +12,7 @@ pub(crate) fn detectors(
     dkim: bool,
 ) -> (f64, Vec<String>) {
     let (mut score, mut symbols) = (0.0f64, Vec::new());
-    let norm = |s: &str| mime::go_lossy(&mime::to_lower(mime::trim_space(s.as_bytes())));
+    let norm = |s: &str| s.trim().to_lowercase();
     let (envelope, sender) = (norm(envelope), norm(sender));
     if !envelope.is_empty() && !sender.is_empty() && envelope != sender {
         let domain = |s: &str| {
@@ -36,7 +36,8 @@ pub(crate) fn detectors(
             headers.extend(
                 addresses
                     .into_iter()
-                    .map(|a| norm(&mime::go_lossy(&a.address))),
+                    .filter_map(|a| String::from_utf8(a.address).ok())
+                    .map(|addr| norm(&addr)),
             );
         }
     }
@@ -51,10 +52,8 @@ pub(crate) fn detectors(
         }
     }
     let mut counts = [0usize; 4];
-    for r in mime::go_lossy(&mime::extract_body_text(data))
-        .chars()
-        .map(u32::from)
-    {
+    let (plain, html) = crate::message::body(data);
+    for r in plain.chars().map(u32::from) {
         let script = match r {
             0x0400..=0x052f => Some(2),
             0x4e00..=0x9fff
@@ -112,7 +111,6 @@ pub(crate) fn detectors(
         })
         .collect()
     });
-    let html = mime::go_lossy(&mime::extract_body_html(data));
     let mut found = [false; 10];
     for (pattern, i) in HIDDEN.iter() {
         if pattern.is_match(&html) {

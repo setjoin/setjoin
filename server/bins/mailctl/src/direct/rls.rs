@@ -1,10 +1,9 @@
 //! `mailctl schema preflight` and `mailctl schema provision-roles` (#545, Wave 1.7).
 
-use setjoin_pg::operator::OperatorConnection;
+use setjoin_pg::operator::{LockedSchema, OperatorConnection};
 use setjoin_pg::rls_preflight::{
-    dsn_username, extract_dsn_password, inspect_rls_posture_operator,
-    provision_roles_and_verify_operator, redact_dsn, rewrite_dsn_credentials,
-    set_role_login_password, DsnRoleSummary, EnforcementMode, PostureContext, RlsPreflightReport,
+    dsn_username, extract_dsn_password, inspect_rls_posture_operator, redact_dsn,
+    rewrite_dsn_credentials, DsnRoleSummary, EnforcementMode, PostureContext, RlsPreflightReport,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -18,20 +17,6 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.is_empty())
 }
 
-fn resolve_owner_dsn() -> Result<String, String> {
-    for key in [
-        "DB_DIRECT_OWNER_DSN",
-        "DB_OWNER_DSN",
-        "DB_DIRECT_DSN",
-        "DB_DSN",
-    ] {
-        if let Some(dsn) = env_nonempty(key) {
-            return Ok(dsn);
-        }
-    }
-    Err("DB_DIRECT_OWNER_DSN, DB_OWNER_DSN, DB_DIRECT_DSN or DB_DSN environment variable is required".to_owned())
-}
-
 fn random_hex_24() -> Result<String, String> {
     use ring::rand::SecureRandom;
     let mut bytes = [0u8; 24];
@@ -42,19 +27,15 @@ fn random_hex_24() -> Result<String, String> {
 }
 
 pub async fn preflight(args: &[String]) -> Result<i32, String> {
-    let fs = crate::flags::parse("schema preflight", args, &[], &["json"], false);
+    let fs = crate::flags::parse("schema preflight", args, &["package"], &["json"], false);
+    if !fs.positional.is_empty() {
+        return Err("schema preflight accepts flags only".into());
+    }
+    if fs.set("package") {
+        return super::migration::execute(&fs, false).await;
+    }
     let has_owner_dsn =
         env_nonempty("DB_DIRECT_OWNER_DSN").is_some() || env_nonempty("DB_OWNER_DSN").is_some();
-    let connect_dsn = resolve_owner_dsn()?;
-    let db = OperatorConnection::connect(&connect_dsn)
-        .await
-        .map_err(|e| {
-            format!(
-                "connecting to database ({}): {}",
-                redact_dsn(&connect_dsn),
-                redact_dsn(&e)
-            )
-        })?;
     let dsn_roles = DsnRoleSummary::from_dsns(
         env_nonempty("DB_DSN").as_deref(),
         env_nonempty("DB_WORKER_DSN").as_deref(),
@@ -62,12 +43,16 @@ pub async fn preflight(args: &[String]) -> Result<i32, String> {
             .or_else(|| env_nonempty("DB_DIRECT_OWNER_DSN"))
             .as_deref(),
     );
-    let context = if has_owner_dsn {
-        PostureContext::OperatorOwner
+    let report = if has_owner_dsn {
+        let db = super::lock_owner().await?;
+        db.verify_ownership().await?;
+        db.posture(Some(dsn_roles)).await?
     } else {
-        PostureContext::RuntimeApp
+        let dsn = env_nonempty("DB_DSN")
+            .ok_or("read-only schema preflight requires DB_DSN or a direct DB_OWNER_DSN")?;
+        let db = OperatorConnection::connect(&dsn).await?;
+        inspect_rls_posture_operator(&db, PostureContext::RuntimeApp, Some(dsn_roles)).await?
     };
-    let report = inspect_rls_posture_operator(&db, context, Some(dsn_roles)).await?;
     let code = report.exit_code(EnforcementMode::FailClosedReleaseNPlus1);
     if fs.boolean("json") {
         println!(
@@ -76,6 +61,9 @@ pub async fn preflight(args: &[String]) -> Result<i32, String> {
         );
     } else {
         print_human_report(&report);
+        if !has_owner_dsn {
+            println!("Read-only runtime preflight. Migration owner readiness was not checked.");
+        }
     }
     Ok(code)
 }
@@ -112,7 +100,7 @@ pub fn print_human_report(report: &RlsPreflightReport) {
             "MISSING"
         }
     );
-    let failures = report.fail_closed_errors(false);
+    let failures = report.fail_closed_errors();
     if !failures.is_empty() {
         println!("FAILURES (Release N+1 fail-closed — server will refuse to start):");
         for err in &failures {
@@ -166,16 +154,6 @@ pub async fn provision_roles(args: &[String]) -> Result<i32, String> {
     } else {
         PathBuf::from("/etc/setjoin")
     };
-    let updater_dir = env_nonempty("UPDATER_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/setjoin-updater"));
-
-    // Refuse out-of-sync password rotation before mutating DB or files if the
-    // root-owned updater credential files exist on host.
-    if rotate_passwords {
-        check_updater_sync_guard(&updater_dir)?;
-    }
-
     if write_dsns {
         validate_deploy004_namespace(&config_dir)?;
     }
@@ -196,27 +174,15 @@ pub async fn provision_roles(args: &[String]) -> Result<i32, String> {
         opts.confirm(prompt).map_err(|_| "aborted".to_owned())?;
     }
 
-    let owner_dsn = resolve_owner_dsn()?;
-    let direct_owner_dsn = env_nonempty("DB_DIRECT_OWNER_DSN")
-        .or_else(|| env_nonempty("DB_DIRECT_DSN"))
-        .unwrap_or_else(|| owner_dsn.clone());
-    let mut db = OperatorConnection::connect(&owner_dsn).await.map_err(|e| {
-        format!(
-            "connecting to database ({}): {}",
-            redact_dsn(&owner_dsn),
-            redact_dsn(&e)
-        )
-    })?;
-
-    // Inspect pg_roles existence BEFORE running Pass 1 (T3: non-superuser CREATEROLE
-    // compatibility and pre-existing role password preservation).
-    let pre = inspect_rls_posture_operator(&db, PostureContext::OperatorOwner, None).await?;
+    let (owner_dsn, _) = super::owner_input()?;
+    let mut db = super::lock_owner().await?;
+    let pre = db.posture(None).await?;
     let mut preexisting: BTreeMap<String, (bool, Option<bool>)> = BTreeMap::new();
     for r in &pre.roles {
         preexisting.insert(r.name.clone(), (r.exists, r.has_password));
     }
 
-    let prov = provision_roles_and_verify_operator(&mut db, None).await?;
+    let prov = db.provision_and_verify().await?;
 
     let mut written_files: Vec<String> = Vec::new();
     let mut rotated_roles: Vec<String> = Vec::new();
@@ -224,7 +190,7 @@ pub async fn provision_roles(args: &[String]) -> Result<i32, String> {
 
     if write_dsns {
         let base_pooled = env_nonempty("DB_OWNER_DSN").unwrap_or_else(|| owner_dsn.clone());
-        let base_direct = direct_owner_dsn.clone();
+        let base_direct = owner_dsn;
 
         let existing_cfg = read_env_map_nofollow(&config_dir.join("config.env"))?;
         let existing_cred = read_env_map_nofollow(
@@ -337,7 +303,7 @@ pub async fn provision_roles(args: &[String]) -> Result<i32, String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn resolve_or_provision_role_password(
-    db: &mut OperatorConnection,
+    db: &mut LockedSchema,
     role: &str,
     base_dsn: &str,
     pre_state: (bool, Option<bool>),
@@ -349,7 +315,7 @@ async fn resolve_or_provision_role_password(
     let (preexisted, has_password) = pre_state;
     if rotate || !preexisted {
         let pw = random_hex_24()?;
-        set_role_login_password(db, role, &pw).await?;
+        db.set_runtime_password(role, &pw).await?;
         rotated_roles.push(role.to_owned());
         return Ok(pw);
     }
@@ -360,7 +326,7 @@ async fn resolve_or_provision_role_password(
             return Ok(pw);
         }
         if has_password == Some(false) {
-            set_role_login_password(db, role, &pw).await?;
+            db.set_runtime_password(role, &pw).await?;
             rotated_roles.push(role.to_owned());
             return Ok(pw);
         }
@@ -370,7 +336,7 @@ async fn resolve_or_provision_role_password(
     }
     if has_password == Some(false) {
         let pw = random_hex_24()?;
-        set_role_login_password(db, role, &pw).await?;
+        db.set_runtime_password(role, &pw).await?;
         rotated_roles.push(role.to_owned());
         return Ok(pw);
     }
@@ -416,25 +382,6 @@ fn validate_provision_flags(write_dsns: bool, rotate_passwords: bool) -> Result<
             "--rotate-passwords requires --write-dsns so rotated passwords are persisted to config files"
                 .to_owned(),
         );
-    }
-    Ok(())
-}
-
-/// Refuse `--rotate-passwords` when `/etc/setjoin-updater/*-dsn` exist on host
-/// so the root-only updater credential files are never left out of sync.
-pub fn check_updater_sync_guard(updater_dir: &Path) -> Result<(), String> {
-    let sensitive = ["updater-dsn", "app-worker-dsn", "owner-dsn"];
-    let found: Vec<String> = sensitive
-        .iter()
-        .map(|name| updater_dir.join(name))
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
-        .map(|p| p.display().to_string())
-        .collect();
-    if !found.is_empty() {
-        return Err(format!(
-            "refusing --rotate-passwords because host updater credential file(s) exist ({}) and would go out of sync; update them together via install.sh or refresh /etc/setjoin-updater/*-dsn before retrying",
-            found.join(", ")
-        ));
     }
     Ok(())
 }
@@ -516,9 +463,9 @@ pub fn validate_deploy004_namespace(config_dir: &Path) -> Result<(), String> {
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(&cred_file) {
-        if !meta.is_file() {
+        if !meta.is_file() || meta.nlink() != 1 {
             return Err(format!(
-                "DEPLOY-004 violation: {} is not a regular file",
+                "DEPLOY-004 violation: {} must be a regular single-link credential file",
                 cred_file.display()
             ));
         }
@@ -610,7 +557,7 @@ fn unquote_systemd_env_value(raw: &str) -> String {
     }
 }
 
-fn read_env_map_nofollow(path: &Path) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn read_env_map_nofollow(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let Some((content, _)) = read_string_nofollow(path)? else {
         return Ok(BTreeMap::new());
     };
@@ -621,7 +568,12 @@ fn read_env_map_nofollow(path: &Path) -> Result<BTreeMap<String, String>, String
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
-            map.insert(k.trim().to_owned(), unquote_systemd_env_value(v));
+            if map
+                .insert(k.trim().to_owned(), unquote_systemd_env_value(v))
+                .is_some()
+            {
+                return Err("duplicate entry in credential configuration".into());
+            }
         }
     }
     Ok(map)
@@ -1044,20 +996,6 @@ mod tests {
 
         // Re-validating passes DEPLOY-004 cleanly.
         validate_deploy004_namespace(&dir).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rotate_passwords_refuses_when_updater_dsn_files_exist() {
-        let dir = temp_dir("updater-guard");
-        check_updater_sync_guard(&dir).unwrap();
-        std::fs::write(
-            dir.join("app-worker-dsn"),
-            "postgres://setjoin_worker@127.0.0.1/db\n",
-        )
-        .unwrap();
-        let err = check_updater_sync_guard(&dir).unwrap_err();
-        assert!(err.contains("out of sync"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

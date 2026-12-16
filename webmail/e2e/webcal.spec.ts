@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from './fixtures/test';
+import { test, expect, type APIRequestContext, type Locator, type Page } from './fixtures/test';
 import { loginAsUser, apiToken, psql, reloadAfterServiceWorkerControl } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
 
@@ -17,7 +17,7 @@ import { TEST_USERS } from './fixtures/test-data';
  *
  * alice is the shared protagonist; this spec creates its own subscriptions
  * (never touching her seeded numbered messages) and tears down through the
- * real DELETE endpoint, with a psql fallback only if a test fails first.
+ * real DELETE endpoint, including after a failed test.
  */
 // The calendar sidebar (.calendar-list) only renders past a @container width
 // breakpoint (PimShell.svelte), and the primary pane is only a FRACTION of the
@@ -25,6 +25,20 @@ import { TEST_USERS } from './fixtures/test-data';
 // primary pane just under the 768px breakpoint. Widen further than
 // shared-mailbox.spec.ts's 1280 to comfortably clear it.
 test.use({ viewport: { width: 1920, height: 1200 } });
+
+async function unsubscribe(page: Page, row: Locator, id: number, name: string) {
+  await row.getByLabel('Unsubscribe').click();
+  const confirm = page.getByRole('dialog', { name: 'Unsubscribe' });
+  await expect(confirm).toContainText(name);
+  const deleted = page.waitForResponse((response) =>
+    response.request().method() === 'DELETE' &&
+    new URL(response.url()).pathname === '/api/calendar/subscriptions/' + id
+  );
+  await confirm.getByRole('button', { name: 'Unsubscribe', exact: true }).click();
+  expect((await deleted).status()).toBe(204);
+  await expect(confirm).toBeHidden();
+  await expect(row).not.toBeVisible({ timeout: 10000 });
+}
 
 const ts = Date.now();
 
@@ -105,9 +119,7 @@ test.describe('Webcal/ICS calendar subscribe @user', () => {
     await expect(row.locator('.cal-sub-dot--error')).toBeVisible();
 
     // Unsubscribe via the UI (confirm dialog accepted).
-    page.once('dialog', (d) => d.accept());
-    await row.getByLabel('Unsubscribe').click();
-    await expect(row).not.toBeVisible({ timeout: 10000 });
+    await unsubscribe(page, row, created.id, name);
     leakedSubId = 0;
 
     const after = await listSubscriptions(request, token);
@@ -165,9 +177,7 @@ test.describe('Webcal/ICS calendar subscribe @user', () => {
     expect(persisted).toBe('1');
 
     // Unsubscribe via the UI — cascades to remove the calendar + its events.
-    page.once('dialog', (d) => d.accept());
-    await row.getByLabel('Unsubscribe').click();
-    await expect(row).not.toBeVisible({ timeout: 10000 });
+    await unsubscribe(page, row, created.id, name);
     leakedSubId = 0;
 
     await expect(eventItem).not.toBeVisible();

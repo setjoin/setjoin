@@ -1,22 +1,15 @@
 //! Admin identity (F01) slice `user-lifecycle`: create, update, delete, password
 //! reset, CSV import rows, secure-account, sign-in history and app-password
 //! revocation. See the crate DOX for the contract.
-use super::{deadline, envelope, invalid, sql, FAMILY};
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 use sha2::{Digest, Sha256};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 pub const USERS_SUSPEND: [&str; 1] = ["users.suspend"];
 pub const USERS_DELETE: [&str; 1] = ["users.delete"];
 pub const USERS_PASSWORD_RESET: [&str; 1] = ["users.password_reset"];
-
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
 
 /// A refusal decided by a reducer, carried through the executor as a rolled-back body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,26 +121,15 @@ pub async fn load_policy(factory: &TxFactory, admin: &AdminPermissionProof) -> P
     }
 }
 
-/// Go's `strings.ToLower` applies the simple case mapping rune by rune.
-fn go_lower(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut lower = c.to_lowercase();
-            match (lower.next(), lower.next()) {
-                (Some(one), None) => one,
-                _ => 'i', // U+0130 is the only rune whose full mapping is two runes; Go maps it to 'i'.
-            }
-        })
-        .collect()
-}
-
 /// `pwhash.CheckCommonPassword`; fails closed on DB or decode error (#458).
 pub async fn is_common_password(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     password: &str,
 ) -> Result<bool, StatementFailure> {
-    let digest: Vec<u8> = Sha256::digest(go_lower(password.trim()).as_bytes()).to_vec();
+    // The persisted common-password index uses Unicode simple lowercase.
+    let normalized = setjoin_authz::address::lower(password.trim());
+    let digest: Vec<u8> = Sha256::digest(normalized.as_bytes()).to_vec();
     let rows = factory
         .run_admin_read_contract(admin, &sql::COMMON_PASSWORD_EXISTS, &[&digest])
         .await?;
@@ -415,7 +397,6 @@ pub async fn create(
                 &is_local_admin,
                 &domain_scope,
             ],
-            Some(command("user_create")),
             |rows, _audited| {
                 let v = verdict(&rows, 201)?;
                 Ok((
@@ -450,7 +431,6 @@ pub async fn reset_password(
             deadline(),
             &sql::USER_PASSWORD_RESET,
             &[&id, &domain_scope, &hash, &must_change],
-            Some(command("user_password_reset")),
             |rows, _audited| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -483,7 +463,6 @@ pub async fn secure(
             deadline(),
             &sql::USER_SECURE,
             &[&id, &ip, &domain_scope],
-            Some(command("user_secure")),
             |rows, _audited| {
                 if rows.len() == 1 {
                     Ok(())
@@ -521,13 +500,12 @@ pub async fn revoke_app_password(
             deadline(),
             &sql::APP_PASSWORD_REVOKE,
             &[&user, &app_password, &domain_scope, &ip, &email],
-            Some(command("app_password_revoke")),
             |rows, _audited| {
                 let found = flag(&rows)?;
                 if found {
                     Ok(true)
                 } else {
-                    // A miss changes nothing: roll back so no receipt is kept for it.
+                    // Roll back a miss without publishing a change.
                     Err(StatementFailure {
                         sqlstate: None,
                         hint: None,

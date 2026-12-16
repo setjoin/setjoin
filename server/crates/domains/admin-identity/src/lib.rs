@@ -3,8 +3,7 @@
 //! Foundation dependencies only. The actor and mailbox come from the sealed auth
 //! context / capability principals; request ids name targets but never grant
 //! authority. Permissions and domain scope are resolved live through `PolicyGate`.
-//! Responses are rendered in `encoding/json` field order (structs) or sorted key
-//! order (maps), HTML-escaped, with the trailing newline of Go's `Encoder`.
+//! JSON strings use standard JSON escaping. Clients read named fields.
 #![forbid(unsafe_code)]
 pub mod access_reviews;
 pub mod idv2;
@@ -30,7 +29,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 /// Receipt family identifier for F01 Admin Identity.
@@ -108,12 +107,6 @@ pub fn parse_alias_id(rows: &[Row]) -> Result<Option<i64>, StatementFailure> {
     }
 }
 
-/// Whether `USER_ALIAS_ADD` enforces that a domain-scoped admin binds only
-/// addresses of the mailbox's own domain (#373).
-pub fn alias_enforce_domain() -> bool {
-    !setjoin_contracts::mutants::on("alias-foreign-domain")
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -136,10 +129,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "console.denied",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -151,18 +140,68 @@ pub async fn console_denied(
         .await
 }
 
-/// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
+/// Result of enforcing an absent reason header. A refusal is durable only
+/// after the audit statement has committed.
+pub enum ReasonFailure {
+    Read,
+    Required,
+    Audit,
+    Unknown(OperationId),
+}
 
-/// Go's `encoding/json` key folding for the characters that fold across ASCII.
-pub(crate) use setjoin_http_wire::input::fold;
+pub async fn check_missing_reason(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    user: &UserPrincipal,
+    ip: &str,
+    permission: &str,
+    operation: [u8; 16],
+) -> Result<(), ReasonFailure> {
+    let (area, _) = permission.split_once('.').ok_or(ReasonFailure::Read)?;
+    let policy = factory
+        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
+        .await
+        .map_err(|_| ReasonFailure::Read)?;
+    let [row] = policy.as_slice() else {
+        return Err(ReasonFailure::Read);
+    };
+    if !row.try_get::<_, bool>(0).map_err(|_| ReasonFailure::Read)? {
+        return Ok(());
+    }
+    let actor = user.user().get();
+    let env = envelope(
+        user.user(),
+        user.generation(),
+        operation,
+        &format!("{ip}:{permission}"),
+    );
+    let result = factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            &sql::MISSING_REASON_AUDIT,
+            &[&actor, &ip, &permission],
+            // audit_write returns void. Only the row count is meaningful here.
+            |rows| match rows.len() {
+                1 => Ok(()),
+                _ => Err(invalid()),
+            },
+        )
+        .await;
+    Err(match result {
+        CommandOutcome::Committed(()) => ReasonFailure::Required,
+        CommandOutcome::RolledBack(_) => ReasonFailure::Audit,
+        CommandOutcome::Unknown { operation } => ReasonFailure::Unknown(operation),
+    })
+}
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
 pub(crate) fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 
 /// Escape LIKE/ILIKE metacharacters (`\`, `%`, `_`) so user queries match literals.
@@ -180,7 +219,18 @@ pub(crate) fn escape_like(q: &str) -> String {
     out
 }
 
-/// `GET /admin/users`: one page plus Go's best-effort manageable/self flags.
+/// A failed scan invalidates the entire response, including rows decoded before it.
+fn decode_rows<T>(
+    rows: &[Row],
+    decode: impl FnMut(&Row) -> Option<T>,
+) -> Result<Vec<T>, StatementFailure> {
+    rows.iter()
+        .map(decode)
+        .collect::<Option<_>>()
+        .ok_or_else(invalid)
+}
+
+/// Return the page only when every user has a matching flags row.
 pub async fn users(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -198,81 +248,40 @@ pub async fn users(
             &[&pattern, &domain_scope, &limit, &offset],
         )
         .await?;
-    struct Item {
-        id: i64,
-        text: [String; 3],
-        flags: Option<(bool, bool, Option<i64>)>,
-        department: Option<i64>,
-        enabled: bool,
-        admin: bool,
+    if rows.is_empty() {
+        return Ok(done("[]".into()));
     }
-    let mut items = Vec::new();
-    for row in &rows {
-        // Go skips a row that fails to scan (a NULL in a non-pointer column).
-        let (Ok(id), Ok(email), Ok(name), Ok(enabled), Ok(is_admin), Ok(created)) = (
-            row.try_get::<_, i64>(0),
-            row.try_get::<_, String>(1),
-            row.try_get::<_, String>(2),
-            row.try_get::<_, bool>(3),
-            row.try_get::<_, bool>(4),
-            row.try_get::<_, String>(6),
-        ) else {
-            continue;
-        };
-        items.push(Item {
-            id,
-            text: [email, name, created],
-            flags: None,
-            department: row.try_get::<_, Option<i64>>(5).ok().flatten(),
-            enabled,
-            admin: is_admin,
-        });
+    let ids = decode_rows(&rows, |row| row.try_get::<_, i64>(0).ok())?;
+    let flags = factory
+        .run_admin_read_contract(admin, &sql::USERS_FLAGS, &[&ids, &actor])
+        .await?;
+    if flags.len() != rows.len() {
+        return Err(invalid());
     }
-    if !items.is_empty() {
-        let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
-        let flags = factory
-            .run_admin_read_contract(admin, &sql::USERS_FLAGS, &[&ids, &actor])
-            .await;
-        // Go logs and serves the page without flags when this query fails.
-        if let Ok(flags) = flags {
-            for row in flags {
-                let (Ok(id), Ok(is_self), Ok(manageable)) = (
-                    row.try_get::<_, i64>(0),
-                    row.try_get::<_, bool>(1),
-                    row.try_get::<_, bool>(2),
-                ) else {
-                    continue;
-                };
-                let mailbox = row.try_get::<_, Option<i64>>(3).ok().flatten();
-                if let Some(item) = items.iter_mut().find(|i| i.id == id) {
-                    item.flags = Some((is_self, manageable, mailbox));
-                }
-            }
-        }
+    let mut by_id = std::collections::HashMap::with_capacity(flags.len());
+    for flag in flags {
+        let id: i64 = flag.try_get(0).map_err(|_| invalid())?;
+        let is_self: bool = flag.try_get(1).map_err(|_| invalid())?;
+        let manageable: bool = flag.try_get(2).map_err(|_| invalid())?;
+        let mailbox: Option<i64> = flag.try_get(3).map_err(|_| invalid())?;
+        by_id.insert(id, (is_self, manageable, mailbox));
     }
-    let out: Vec<String> = items
-        .iter()
-        .map(|i| {
-            let (is_self, manageable, mailbox) = i.flags.unwrap_or((false, false, None));
-            format!(
-                "{{\"id\":{},\"email\":{},\"displayName\":{},\"enabled\":{},\"isLocalAdmin\":{}{},\"createdAt\":{}{},\"manageable\":{},\"isSelf\":{}}}",
-                i.id,
-                s(&i.text[0]),
-                s(&i.text[1]),
-                i.enabled,
-                i.admin,
-                i.department
-                    .map(|d| format!(",\"departmentId\":{d}"))
-                    .unwrap_or_default(),
-                s(&i.text[2]),
-                mailbox
-                    .map(|m| format!(",\"mailboxId\":{m}"))
-                    .unwrap_or_default(),
-                manageable,
-                is_self
-            )
-        })
-        .collect();
+    let out = decode_rows(&rows, |row| {
+        let id = row.try_get::<_, i64>(0).ok()?;
+        let (is_self, manageable, mailbox) = by_id.remove(&id)?;
+        Some(format!(
+            "{{\"id\":{id},\"email\":{},\"displayName\":{},\"enabled\":{},\"isLocalAdmin\":{}{},\"createdAt\":{}{},\"manageable\":{manageable},\"isSelf\":{is_self}}}",
+            s(&row.try_get::<_, String>(1).ok()?),
+            s(&row.try_get::<_, String>(2).ok()?),
+            row.try_get::<_, bool>(3).ok()?,
+            row.try_get::<_, bool>(4).ok()?,
+            row.try_get::<_, Option<i64>>(5).ok()?
+                .map(|d| format!(",\"departmentId\":{d}"))
+                .unwrap_or_default(),
+            s(&row.try_get::<_, String>(6).ok()?),
+            mailbox.map(|m| format!(",\"mailboxId\":{m}")).unwrap_or_default()
+        ))
+    })?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -317,17 +326,14 @@ pub async fn aliases(
     let rows = factory
         .run_admin_read_contract(admin, &sql::USER_ALIASES, &[&id, &domain_scope])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(|r| {
-            Some(format!(
-                "{{\"email\":{},\"id\":{},\"isPrimary\":{}}}",
-                s(&r.try_get::<_, String>(1).ok()?),
-                r.try_get::<_, i64>(0).ok()?,
-                r.try_get::<_, bool>(2).ok()?
-            ))
-        })
-        .collect();
+    let out: Vec<String> = decode_rows(&rows, |r| {
+        Some(format!(
+            "{{\"email\":{},\"id\":{},\"isPrimary\":{}}}",
+            s(&r.try_get::<_, String>(1).ok()?),
+            r.try_get::<_, i64>(0).ok()?,
+            r.try_get::<_, bool>(2).ok()?
+        ))
+    })?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -363,26 +369,23 @@ pub async fn app_passwords(
     let rows = factory
         .run_admin_read_contract(admin, &sql::USER_APP_PASSWORDS, &[&id, &domain_scope])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(|r| {
-            let optional = |i: usize, key: &str| -> Option<String> {
-                r.try_get::<_, Option<String>>(i)
-                    .ok()?
-                    .map(|v| format!(",\"{key}\":{}", s(&v)))
-                    .or(Some(String::new()))
-            };
-            Some(format!(
-                "{{\"id\":{},\"name\":{},\"createdAt\":{}{}{}{}}}",
-                r.try_get::<_, i64>(0).ok()?,
-                s(&r.try_get::<_, String>(1).ok()?),
-                s(&r.try_get::<_, String>(2).ok()?),
-                optional(3, "lastUsedAt")?,
-                optional(4, "expiresAt")?,
-                optional(5, "revokedAt")?
-            ))
-        })
-        .collect();
+    let out: Vec<String> = decode_rows(&rows, |r| {
+        let optional = |i: usize, key: &str| -> Option<String> {
+            r.try_get::<_, Option<String>>(i)
+                .ok()?
+                .map(|v| format!(",\"{key}\":{}", s(&v)))
+                .or(Some(String::new()))
+        };
+        Some(format!(
+            "{{\"id\":{},\"name\":{},\"createdAt\":{}{}{}{}}}",
+            r.try_get::<_, i64>(0).ok()?,
+            s(&r.try_get::<_, String>(1).ok()?),
+            s(&r.try_get::<_, String>(2).ok()?),
+            optional(3, "lastUsedAt")?,
+            optional(4, "expiresAt")?,
+            optional(5, "revokedAt")?
+        ))
+    })?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -403,15 +406,12 @@ pub async fn app_access(
     let rows = factory
         .run_admin_read_contract(admin, &sql::USER_APP_ENTITLEMENTS, &[&id, &domain_scope])
         .await?;
-    let explicit: Vec<(String, bool)> = rows
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r.try_get::<_, String>(0).ok()?,
-                r.try_get::<_, bool>(1).ok()?,
-            ))
-        })
-        .collect();
+    let explicit: Vec<(String, bool)> = decode_rows(&rows, |r| {
+        Some((
+            r.try_get::<_, String>(0).ok()?,
+            r.try_get::<_, bool>(1).ok()?,
+        ))
+    })?;
     let out: Vec<String> = APPS
         .iter()
         .map(|app| {
@@ -447,10 +447,8 @@ pub async fn sessions(
     let rows = factory
         .run_admin_read_contract(admin, &sql::USER_SESSIONS, &[&id, &domain_scope])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(|r| {
-            Some(format!(
+    let out: Vec<String> = decode_rows(&rows, |r| {
+        Some(format!(
                 "{{\"id\":{},\"kind\":{},\"client_id\":{},\"device\":{},\"location\":{},\"last_used_at\":{},\"auth_method\":{}}}",
                 s(&r.try_get::<_, String>(0).ok()?),
                 s(&r.try_get::<_, String>(1).ok()?),
@@ -460,8 +458,7 @@ pub async fn sessions(
                 s(&r.try_get::<_, String>(5).ok()?),
                 s(&r.try_get::<_, String>(6).ok()?)
             ))
-        })
-        .collect();
+    })?;
     Ok(Some(done(format!("{{\"sessions\":[{}]}}", out.join(",")))))
 }
 
@@ -490,7 +487,7 @@ pub async fn alias_domain_allowed(
     mailbox: i64,
     email: &str,
 ) -> bool {
-    if domain_scope <= 0 || setjoin_contracts::mutants::on("alias-foreign-domain") {
+    if domain_scope <= 0 {
         return true;
     }
     factory

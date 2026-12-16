@@ -1,0 +1,71 @@
+-- #767. A condition match alone must never make a later reply into a rescue.
+BEGIN;
+SELECT plan(6);
+SELECT mk_account('skipped-actions') AS mb, mk_account('other-target') AS other_mb \gset
+SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id=:mb \gset
+INSERT INTO tags(mailbox_id,name) VALUES (:other_mb,'Other mailbox only');
+DELETE FROM tags WHERE mailbox_id=:mb AND name='Muted';
+UPDATE mailboxes SET litigation_hold=true WHERE id=:mb;
+INSERT INTO rules(mailbox_id,name,priority,actions,stop_processing) VALUES
+    (:mb,'missing folder',1,'[{"type":"move_to","params":{"folder":"Other mailbox only"}}]',false),
+    (:mb,'missing Muted',2,'[{"type":"mute_thread"}]',false),
+    (:mb,'held discard',3,'[{"type":"discard"}]',true),
+    (:mb,'stopped',4,'[{"type":"flag"}]',false);
+
+SET LOCAL ROLE setjoin_worker;
+SELECT deliver('raw-skipped','<skipped@shop.test>','sender@shop.test','Sender',:'addr',
+    '[]','[]','[]','Order',NULL,NULL,'body',NULL,100,false,now(),'pass','pass','pass',0.0,NULL)
+    AS msg \gset
+SELECT ok(rule_message_in_inbox(:mb,:msg,now())
+    AND (SELECT NOT is_flagged FROM messages WHERE mailbox_id=:mb AND id=:msg)
+    AND NOT EXISTS (SELECT 1 FROM rule_applications WHERE mailbox_id=:mb)
+    AND NOT EXISTS (SELECT 1 FROM rules WHERE mailbox_id=:mb AND
+                    (match_count<>0 OR last_matched_at IS NOT NULL))
+    AND NOT EXISTS (SELECT 1 FROM mailbox_audit_log WHERE mailbox_id=:mb AND action='rule.match'),
+    'delivery skips unavailable folders, missing Muted and held discard without credit while honoring stop');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'actor';
+SELECT rules_apply_retroactive(:mb,NULL,'all') AS sweep \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT rules_retro_execute_chunk(id,claim_generation,'skip')->>'status'
+           FROM work_queue_claim('skip',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'done','a sweep still completes when every action is suppressed');
+SELECT ok((SELECT processed=1 FROM rules_retro_sweeps WHERE mailbox_id=:mb AND id=:'sweep')
+    AND (SELECT NOT is_flagged FROM messages WHERE mailbox_id=:mb AND id=:msg)
+    AND NOT EXISTS (SELECT 1 FROM rule_applications WHERE mailbox_id=:mb)
+    AND NOT EXISTS (SELECT 1 FROM rules WHERE mailbox_id=:mb AND match_count<>0),
+    'the sweep visits the message without attributing a skipped action or running beyond stop');
+SELECT message_id AS sent FROM smtp_submission_send(:actor,:mb,'raw-sent','<answer@shop.test>',:'addr',
+    '[{"email":"sender@shop.test"}]','[]','[]','Re: Order','<skipped@shop.test>',NULL,
+    'Reply',NULL,100,false,NULL,'["sender@shop.test"]') \gset
+SELECT ok(:sent::bigint>0 AND NOT rule_was_rescued(:mb,:msg,now(),NULL)
+    AND NOT EXISTS (SELECT 1 FROM rules WHERE mailbox_id=:mb AND rescue_count<>0),
+    'a successful reply cannot rescue a message for a fully suppressed rule');
+
+-- An accepted companion still earns credit. Keep the retry fence even when
+-- the last action is suppressed and the saved order puts a discard first.
+UPDATE rules SET actions='[{"type":"discard"},{"type":"forward_to","params":{"address":"copy@shop.test"}}]'
+ WHERE mailbox_id=:mb AND name='held discard';
+SELECT deliver('raw-mixed','<mixed@shop.test>','sender@shop.test','Sender',:'addr',
+    '[]','[]','[]','Mixed',NULL,NULL,'body',NULL,100,false,now(),'pass','pass','pass',0.0,NULL)
+    AS mixed \gset
+SELECT apply_rules(:mixed,now(),:mb,'server');
+SELECT ok((SELECT count(*)=1 FROM outbound_queue WHERE message_id='<mixed@shop.test>')
+    AND (SELECT match_count=1 FROM rules WHERE mailbox_id=:mb AND name='held discard')
+    AND (SELECT count(*)=1 FROM rule_applications WHERE mailbox_id=:mb AND message_id=:mixed),
+    'forward before a held discard counts once and delivery replay cannot send a second copy');
+UPDATE rules SET actions='[{"type":"move_to","params":{"role":"Missing"}},{"type":"mark_read"},{"type":"discard"}]'
+ WHERE mailbox_id=:mb AND name='held discard';
+SELECT rules_apply_retroactive(:mb,NULL,'all') AS mixed_sweep \gset
+SELECT rules_retro_execute_chunk(id,claim_generation,'mixed')
+  FROM work_queue_claim('mixed',ARRAY['rules.retro_chunk'],1,60,NULL);
+SELECT ok((SELECT is_read FROM messages WHERE mailbox_id=:mb AND id=:mixed)
+    AND (SELECT count(*)=1 FROM rule_applications a JOIN rules r ON r.id=a.rule_id AND r.mailbox_id=a.mailbox_id
+         WHERE a.mailbox_id=:mb AND a.message_id=:mixed AND a.sweep_id=:'mixed_sweep' AND r.name='held discard'),
+    'the sweep credits a local action between suppressed actions');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

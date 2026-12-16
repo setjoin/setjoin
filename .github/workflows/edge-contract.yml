@@ -15,8 +15,15 @@ on:
       - 'server/crates/domains/**'
       - 'server/crates/contracts/**'
       - 'server/crates/pg/**'
-      - 'server/bins/gateway/**'
+      - 'server/bins/setjoind/**'
+      - 'server/crates/http-adapters/**'
+      - 'server/crates/admin-adapters/**'
+      - 'server/crates/worker-adapters/**'
       - 'scripts/guards/check-edge-contract-*'
+      - 'scripts/guards/edge_routes.py'
+      - 'scripts/guards/edge-routes.rs'
+      - 'scripts/guards/check-api-namespace.sh'
+      - 'scripts/api-pinned-prefixes.txt'
       - 'scripts/guards/check-openapi-proc-macro-ban*'
       - '.github/workflows/edge-contract.yml'
   pull_request:
@@ -29,8 +36,15 @@ on:
       - 'server/crates/domains/**'
       - 'server/crates/contracts/**'
       - 'server/crates/pg/**'
-      - 'server/bins/gateway/**'
+      - 'server/bins/setjoind/**'
+      - 'server/crates/http-adapters/**'
+      - 'server/crates/admin-adapters/**'
+      - 'server/crates/worker-adapters/**'
       - 'scripts/guards/check-edge-contract-*'
+      - 'scripts/guards/edge_routes.py'
+      - 'scripts/guards/edge-routes.rs'
+      - 'scripts/guards/check-api-namespace.sh'
+      - 'scripts/api-pinned-prefixes.txt'
       - 'scripts/guards/check-openapi-proc-macro-ban*'
       - '.github/workflows/edge-contract.yml'
   workflow_dispatch:
@@ -96,5 +110,8 @@ jobs:
         env:
           RATCHET_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
         run: |
+          rustc --version
+          bash scripts/guards/check-api-namespace.sh --self-test
+          bash scripts/guards/check-api-namespace.sh
           bash scripts/guards/check-edge-contract-ratchet-selftest.sh
           bash scripts/guards/check-edge-contract-ratchet.sh --diff-base "$RATCHET_DIFF_BASE"

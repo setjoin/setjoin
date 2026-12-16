@@ -6,9 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 autotests = false
 
-[features]
-oracle-mutants = []
-
 [dependencies]
 setjoin-threat = { path = "../../threat" }
 setjoin-tls = { path = "../../tls", default-features = false }

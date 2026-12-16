@@ -619,14 +619,14 @@ pub(crate) enum PurePipelineDecision {
 ///
 /// - Step 1 (`BEGIN`) `TransportError` -> `Unknown` + quarantine.
 /// - Step 1 (`BEGIN`) `DbError` -> always quarantine; `RolledBack(Unavailable)`
-///   only if every mutating step (3/4/5) also returned `DbError`, else
+///   only if every mutating step (business and optional audit) also returned `DbError`, else
 ///   `Unknown`.
-/// - Steps 2–5 first non-`Ok` observation:
+/// - Preamble through optional audit, first non-`Ok` observation:
 ///   - `DbError(first)` -> `RolledBack(Statement(first))` (never masked by
-///     downstream `25P02`); recycle only if step 6 (`COMMIT`) returned `Ok`
+///     downstream `25P02`); recycle only if `COMMIT` returned `Ok`
 ///     and `!client_closed`, else quarantine.
 ///   - `TransportError` -> `Unknown` + quarantine.
-/// - Step 6 (`COMMIT`) error -> `commit_failure_observation(sqlstate)`:
+/// - `COMMIT` error -> `commit_failure_observation(sqlstate)`:
 ///   - `RolledBack` -> `RolledBack(CommitRefused(code))`, recycle iff
 ///     `!client_closed`.
 ///   - `Unknown` -> `Unknown` + quarantine.
@@ -636,7 +636,6 @@ pub(crate) fn classify_write_pipeline_obs(
     preamble: &StepObs,
     business: &StepObs,
     audit: Option<&StepObs>,
-    receipt: Option<&StepObs>,
     commit: &StepObs,
     client_closed: bool,
 ) -> PurePipelineDecision {
@@ -646,10 +645,9 @@ pub(crate) fn classify_write_pipeline_obs(
         StepObs::DbError(_) => {
             // Server ErrorResponse on BEGIN: PG may have stayed Idle ('I').
             // ALWAYS quarantine. Only return RolledBack(Unavailable) if EVERY
-            // mutating step (3/4/5) also failed with a server ErrorResponse.
-            let mutating_all_db_err = business.is_db_error()
-                && audit.is_none_or(StepObs::is_db_error)
-                && receipt.is_none_or(StepObs::is_db_error);
+            // mutating step (business and optional audit) also failed with a server ErrorResponse.
+            let mutating_all_db_err =
+                business.is_db_error() && audit.is_none_or(StepObs::is_db_error);
 
             return if mutating_all_db_err {
                 PurePipelineDecision::RolledBack {
@@ -663,9 +661,9 @@ pub(crate) fn classify_write_pipeline_obs(
         StepObs::Ok => {}
     }
 
-    // 2. Steps 2..=5 in wire order (first error wins, never masked by 25P02).
+    // 2. Preamble through optional audit in wire order (first error wins, never masked by 25P02).
     let commit_ack = matches!(commit, StepObs::Ok);
-    let step_obs: [Option<&StepObs>; 4] = [Some(preamble), Some(business), audit, receipt];
+    let step_obs: [Option<&StepObs>; 3] = [Some(preamble), Some(business), audit];
     if let Some(first_err) = step_obs
         .into_iter()
         .flatten()
@@ -681,7 +679,7 @@ pub(crate) fn classify_write_pipeline_obs(
         };
     }
 
-    // 3. Step 6 (COMMIT) outcome when steps 1..=5 all succeeded.
+    // 3. COMMIT outcome after the transaction body succeeded.
     match commit {
         StepObs::Ok => PurePipelineDecision::Committed {
             recycle: !client_closed,
@@ -708,7 +706,6 @@ pub(crate) fn classify_write_pipeline(
     preamble_res: Result<Vec<Row>, tokio_postgres::Error>,
     business_res: Result<Vec<Row>, tokio_postgres::Error>,
     audit_res: Option<Result<Vec<Row>, tokio_postgres::Error>>,
-    receipt_res: Option<Result<Vec<Row>, tokio_postgres::Error>>,
     commit_res: Result<(), tokio_postgres::Error>,
     client_closed: bool,
 ) -> PipelineDecision {
@@ -716,7 +713,6 @@ pub(crate) fn classify_write_pipeline(
     let preamble_obs = StepObs::from_result(&preamble_res);
     let business_obs = StepObs::from_result(&business_res);
     let audit_obs = audit_res.as_ref().map(StepObs::from_result);
-    let receipt_obs = receipt_res.as_ref().map(StepObs::from_result);
     let commit_obs = StepObs::from_result(&commit_res);
 
     match classify_write_pipeline_obs(
@@ -724,7 +720,6 @@ pub(crate) fn classify_write_pipeline(
         &preamble_obs,
         &business_obs,
         audit_obs.as_ref(),
-        receipt_obs.as_ref(),
         &commit_obs,
         client_closed,
     ) {
@@ -740,7 +735,7 @@ pub(crate) fn classify_write_pipeline(
 }
 
 /// Execute a 1-RTT SQL-validated pipelined write transaction (`BEGIN READ
-/// WRITE`, merged preamble, business SQL, optional audit, optional receipt,
+/// WRITE`, merged preamble, business SQL, optional audit,
 /// and `COMMIT`) using `tokio::join!(biased; ...)`.
 ///
 /// All validation (`CommandEnvelope`, deadline, `statement::admit` including
@@ -755,7 +750,6 @@ pub(crate) async fn execute_write_pipeline<C, T, P>(
     preamble: &Preamble,
     mut business: EncodedStep,
     mut audit: Option<EncodedStep>,
-    mut receipt: Option<EncodedStep>,
     project: P,
 ) -> CommandOutcome<T, StatementFailure>
 where
@@ -790,9 +784,6 @@ where
         if let Some(a) = audit.as_mut() {
             to_prepare.push(a);
         }
-        if let Some(r) = receipt.as_mut() {
-            to_prepare.push(r);
-        }
         if let Err(err) =
             prepare_steps_before_begin(lease.managed_mut(), pool.prepared_mode, &mut to_prepare)
                 .await
@@ -817,8 +808,8 @@ where
     // 5. Enqueue entire transaction in deterministic wire order in 1 RTT.
     let client = lease.client();
     let wire_result = tokio::time::timeout(remaining, async {
-        match (&audit, &receipt) {
-            (None, None) => {
+        match &audit {
+            None => {
                 let (b, p, s, c) = tokio::join!(
                     biased;
                     client.batch_execute(&begin_sql),
@@ -826,9 +817,9 @@ where
                     business.execute(client),
                     client.batch_execute("COMMIT"),
                 );
-                (b, p, s, None, None, c)
+                (b, p, s, None, c)
             }
-            (Some(a), None) => {
+            Some(a) => {
                 let (b, p, s, ar, c) = tokio::join!(
                     biased;
                     client.batch_execute(&begin_sql),
@@ -837,38 +828,13 @@ where
                     a.execute(client),
                     client.batch_execute("COMMIT"),
                 );
-                (b, p, s, Some(ar), None, c)
-            }
-            (None, Some(r)) => {
-                let (b, p, s, rr, c) = tokio::join!(
-                    biased;
-                    client.batch_execute(&begin_sql),
-                    preamble_step.execute(client),
-                    business.execute(client),
-                    r.execute(client),
-                    client.batch_execute("COMMIT"),
-                );
-                (b, p, s, None, Some(rr), c)
-            }
-            (Some(a), Some(r)) => {
-                let (b, p, s, ar, rr, c) = tokio::join!(
-                    biased;
-                    client.batch_execute(&begin_sql),
-                    preamble_step.execute(client),
-                    business.execute(client),
-                    a.execute(client),
-                    r.execute(client),
-                    client.batch_execute("COMMIT"),
-                );
-                (b, p, s, Some(ar), Some(rr), c)
+                (b, p, s, Some(ar), c)
             }
         }
     })
     .await;
 
-    let Ok((begin_res, preamble_res, business_res, audit_res, receipt_res, commit_res)) =
-        wire_result
-    else {
+    let Ok((begin_res, preamble_res, business_res, audit_res, commit_res)) = wire_result else {
         // Timed out after flush: quarantine + bounded CancelRequest.
         lease.quarantine();
         return CommandOutcome::Unknown { operation };
@@ -879,7 +845,6 @@ where
         preamble_res,
         business_res,
         audit_res,
-        receipt_res,
         commit_res,
         lease.is_closed(),
     );

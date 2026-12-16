@@ -31,6 +31,8 @@ const mamOwner = vi.hoisted(() => ({
 const enrollment = new Map<string, string>();
 const nativeBindingMock = vi.hoisted(() => ({
   driveSetConfinement: vi.fn(),
+  attachmentCacheOffset: vi.fn(() => 1),
+  attachmentCacheAppend: vi.fn(() => 3),
   secureStoreGet: (key: string) => enrollment.get(key) ?? null,
   secureStoreSet: (key: string, value: string) => enrollment.set(key, value),
   mamClearWiped: vi.fn(), mamStoreDeviceId: vi.fn(), mamIsWiped: () => false,
@@ -91,9 +93,6 @@ vi.mock("./handlers/db", () => ({
 }));
 vi.mock("./handlers/drive", () => ({
   makeDriveHandlers: () => ({ "drive:import": () => {} }),
-}));
-vi.mock("./handlers/recoveryBlob", () => ({
-  makeRecoveryBlobHandlers: () => ({ "recovery-blob:begin": () => {} }),
 }));
 vi.mock("./handlers/os", () => ({
   makeOsHandlers: () => ({ "os:notify": () => {} }),
@@ -243,6 +242,9 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
       return handler({ senderFrame: { url: sender } } as Electron.IpcMainInvokeEvent, ...args);
     };
     const invoke = (channel: string, ...args: unknown[]) => dispatch("file://" + entry, channel, ...args);
+    for (const operation of ["write_begin","write_chunk","write_commit","write_abort","read_open","read_chunk","read_close","ref","unref"]) {
+      expect(() => invoke("recovery_blob_" + operation)).toThrow(/missing IPC handler/);
+    }
     const transfer = buildBridge(invoke).attachmentTransfer;
     await expect(transfer.context()).rejects.toThrow(/enrollment/);
     const origin = "https://gateway.example:9443";
@@ -281,6 +283,35 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     expect(Object.fromEntries(new Headers(getInit?.headers))).toEqual({
       authorization: "Bearer scoped", "if-range": etag, range: "bytes=1-2",
     });
+    // ARCH-042 #777. The only cache write input is a one-use request ID.
+    // Even the bundled renderer cannot supply arbitrary bytes to the host.
+    const cache = buildBridge(invoke).attachmentCache;
+    await expect(cache.offset(sha, 4)).resolves.toBe(1);
+    await expect(cache.commit(id)).rejects.toThrow(/staged/);
+    await expect(cache.stage(id, origin, {...range, length: 262145}, "proof")).rejects.toThrow(/invalid/);
+    await expect(cache.stage(id, "https://other.example", range, "proof")).rejects.toThrow(/server changed/);
+    await expect(dispatch("https://other.example", "attachment_cache_stage", id, origin, range)).rejects.toThrow(/sender origin/);
+    expect(nativeBindingMock.attachmentCacheAppend).not.toHaveBeenCalled();
+
+    const stage = async () => {
+      wire.mockResolvedValueOnce(Response.json(minted)).mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2]), { status: 206, headers: { ETag: etag, "Content-Range": "bytes 1-2/4" } }),
+      );
+      await cache.stage(id, origin, range, "proof");
+    };
+    await stage();
+    await transfer.cancel(id);
+    await expect(cache.commit(id)).rejects.toThrow(/staged/);
+    await stage();
+    vi.mocked(session.defaultSession.cookies.get).mockResolvedValueOnce([{ value: "another-session" } as Electron.Cookie]);
+    await expect(cache.commit(id)).rejects.toThrow(/session changed/);
+    await expect(cache.commit(id)).rejects.toThrow(/staged/);
+    expect(nativeBindingMock.attachmentCacheAppend).not.toHaveBeenCalled();
+    await stage();
+    await expect(cache.commit(id)).resolves.toBe(3);
+    expect(nativeBindingMock.attachmentCacheAppend).toHaveBeenCalledExactlyOnceWith(sha, 4, 1, Buffer.from([1, 2]));
+    await expect(cache.commit(id)).rejects.toThrow(/staged/);
+
     let running!: AbortSignal;
     wire.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
       running = init!.signal!;

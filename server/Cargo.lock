@@ -87,7 +87,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41ac571010bd60765c56085a4f1d412012a9be2663b1a2f2b19b49318653fd0d"
 dependencies = [
  "aes 0.9.3",
- "const-oid 0.10.2",
+ "const-oid",
 ]
 
 [[package]]
@@ -848,10 +848,10 @@ version = "0.3.0-pre.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "758d5272932ff167e96ec9641a04d96ab1901cccc5ea9f47c15b4cbaa6f9ea53"
 dependencies = [
- "const-oid 0.10.2",
- "der 0.8.3",
- "spki 0.8.1",
- "x509-cert 0.3.0",
+ "const-oid",
+ "der",
+ "spki",
+ "x509-cert",
 ]
 
 [[package]]
@@ -889,12 +889,6 @@ checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
 ]
-
-[[package]]
-name = "const-oid"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "const-oid"
@@ -1119,10 +1113,10 @@ dependencies = [
  "base64 0.23.1",
  "cbc",
  "cipher 0.5.2",
- "const-oid 0.10.2",
+ "const-oid",
  "crypto-common 0.2.2",
  "cts",
- "der 0.8.3",
+ "der",
  "digest 0.11.3",
  "ecdsa",
  "elliptic-curve",
@@ -1144,11 +1138,11 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "signature",
- "spki 0.8.1",
+ "spki",
  "subtle",
  "tracing",
  "uuid",
- "x509-cert 0.3.0",
+ "x509-cert",
  "zeroize",
 ]
 
@@ -1414,24 +1408,12 @@ dependencies = [
 
 [[package]]
 name = "der"
-version = "0.7.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
-dependencies = [
- "const-oid 0.9.6",
- "der_derive 0.7.3",
- "flagset",
- "zeroize",
-]
-
-[[package]]
-name = "der"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
- "const-oid 0.10.2",
- "der_derive 0.8.0",
+ "const-oid",
+ "der_derive",
  "flagset",
  "pem-rfc7468",
  "zeroize",
@@ -1463,17 +1445,6 @@ dependencies = [
  "num-bigint 0.4.6",
  "num-traits",
  "rusticata-macros",
-]
-
-[[package]]
-name = "der_derive"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1544,7 +1515,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
- "const-oid 0.10.2",
+ "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -1608,12 +1579,12 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
- "der 0.8.3",
+ "der",
  "digest 0.11.3",
  "elliptic-curve",
  "rfc6979",
  "signature",
- "spki 0.8.1",
+ "spki",
  "zeroize",
 ]
 
@@ -1787,16 +1758,6 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
-
-[[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
 
 [[package]]
 name = "find-msvc-tools"
@@ -3553,7 +3514,7 @@ checksum = "5c2ed4fa0ec7ec58b657d4184680c57da9e203e97771d29a566028869a5193e0"
 dependencies = [
  "cbc",
  "cms",
- "der 0.8.3",
+ "der",
  "des",
  "hex",
  "hmac 0.13.0",
@@ -3886,8 +3847,8 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
- "der 0.8.3",
- "spki 0.8.1",
+ "der",
+ "spki",
 ]
 
 [[package]]
@@ -3897,11 +3858,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8059bd79345d1d1c125656025814704bab5cdd204b1cefd5fab59b0fdd7476d2"
 dependencies = [
  "cms",
- "const-oid 0.10.2",
- "der 0.8.3",
+ "const-oid",
+ "der",
  "digest 0.11.3",
- "spki 0.8.1",
- "x509-cert 0.3.0",
+ "spki",
+ "x509-cert",
  "zeroize",
 ]
 
@@ -3914,12 +3875,12 @@ dependencies = [
  "aes 0.9.3",
  "aes-gcm 0.11.1",
  "cbc",
- "der 0.8.3",
+ "der",
  "pbkdf2 0.13.0",
  "rand_core 0.10.1",
  "scrypt",
  "sha2 0.11.1",
- "spki 0.8.1",
+ "spki",
 ]
 
 [[package]]
@@ -3928,10 +3889,10 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
- "der 0.8.3",
+ "der",
  "pkcs5",
  "rand_core 0.10.1",
- "spki 0.8.1",
+ "spki",
 ]
 
 [[package]]
@@ -4018,9 +3979,6 @@ dependencies = [
  "fallible-iterator",
  "jiff",
  "postgres-protocol",
- "serde_core",
- "serde_json",
- "uuid",
 ]
 
 [[package]]
@@ -4577,7 +4535,7 @@ version = "0.10.0-rc.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
 dependencies = [
- "const-oid 0.10.2",
+ "const-oid",
  "crypto-bigint",
  "crypto-primes",
  "digest 0.11.3",
@@ -4586,7 +4544,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha2 0.11.1",
  "signature",
- "spki 0.8.1",
+ "spki",
  "zeroize",
 ]
 
@@ -4878,7 +4836,7 @@ dependencies = [
  "curve25519-dalek",
  "data-encoding",
  "delegate",
- "der 0.8.3",
+ "der",
  "digest 0.11.3",
  "ecdsa",
  "ed25519-dalek",
@@ -4917,7 +4875,7 @@ dependencies = [
  "sha2 0.11.1",
  "sha3",
  "signature",
- "spki 0.8.1",
+ "spki",
  "ssh-encoding",
  "ssh-key",
  "subtle",
@@ -5204,7 +5162,7 @@ checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
 dependencies = [
  "base16ct",
  "ctutils",
- "der 0.8.3",
+ "der",
  "hybrid-array",
  "subtle",
  "zeroize",
@@ -5397,6 +5355,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-admin-adapters"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bcrypt",
+ "bytes",
+ "futures-util",
+ "html-escape",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "multer",
+ "negotiate-auth",
+ "percent-encoding",
+ "rand 0.10.3",
+ "reqwest",
+ "ring",
+ "rust-s3",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "setjoin-admin-identity",
+ "setjoin-agent",
+ "setjoin-approvals",
+ "setjoin-authz",
+ "setjoin-backup",
+ "setjoin-calendar",
+ "setjoin-conditional-access",
+ "setjoin-config-secret",
+ "setjoin-conformance",
+ "setjoin-contracts",
+ "setjoin-db",
+ "setjoin-devices",
+ "setjoin-directory-sync",
+ "setjoin-edge-contract",
+ "setjoin-guests",
+ "setjoin-http-adapters",
+ "setjoin-http-wire",
+ "setjoin-identity",
+ "setjoin-mail-security",
+ "setjoin-mailboxes",
+ "setjoin-pg",
+ "setjoin-platform",
+ "setjoin-rules",
+ "setjoin-static",
+ "setjoin-tls",
+ "setjoin-user-settings",
+ "setjoin-worker-adapters",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tz-rs",
+ "url",
+]
+
+[[package]]
 name = "setjoin-admin-identity"
 version = "0.0.0"
 dependencies = [
@@ -5443,7 +5461,7 @@ name = "setjoin-approvals"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "hmac 0.12.1",
+ "ring",
  "serde",
  "serde_json",
  "setjoin-authz",
@@ -5512,7 +5530,6 @@ dependencies = [
  "reqwest",
  "ring",
  "serde",
- "serde-saphyr",
  "serde_cbor_2",
  "serde_json",
  "setjoin-authz",
@@ -5521,14 +5538,16 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-directory-sync",
- "setjoin-gateway",
+ "setjoin-http-adapters",
  "setjoin-http-wire",
  "setjoin-identity",
  "setjoin-pg",
  "setjoin-schema",
  "setjoin-threat",
  "setjoin-tls",
+ "setjoind",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
@@ -5571,6 +5590,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 
@@ -5580,6 +5600,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "jiff",
+ "proptest",
  "reqwest",
  "ring",
  "serde",
@@ -5596,13 +5617,29 @@ dependencies = [
 name = "setjoin-blobs"
 version = "0.0.0"
 dependencies = [
+ "bytes",
+ "futures-util",
+ "getrandom 0.2.17",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "quick-xml",
+ "reqwest",
+ "rust-s3",
+ "serde",
  "serde_json",
  "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
+ "setjoin-mime",
  "setjoin-pg",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -5620,9 +5657,12 @@ dependencies = [
  "ring",
  "rust-s3",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "setjoin-authz",
  "setjoin-config-secret",
+ "setjoin-contracts",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-schema",
  "setjoin-tls",
@@ -5634,14 +5674,30 @@ dependencies = [
 name = "setjoin-calendar"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "hyper",
+ "jiff",
+ "mailparse",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "serde_json",
  "setjoin-authz",
+ "setjoin-calendar-format",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-edge-contract",
+ "setjoin-http-wire",
+ "setjoin-mime",
  "setjoin-pg",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
  "tokio",
  "tokio-postgres",
+ "tz-rs",
+ "url",
 ]
 
 [[package]]
@@ -5652,7 +5708,6 @@ dependencies = [
  "proptest",
  "serde_json",
  "setjoin-http-wire",
- "setjoin-mime",
  "tz-rs",
 ]
 
@@ -5661,7 +5716,7 @@ name = "setjoin-certificates"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "der 0.8.3",
+ "der",
  "p224",
  "p256",
  "p384",
@@ -5728,8 +5783,9 @@ dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "ring",
+ "serde",
  "serde_json",
- "setjoin-conformance",
+ "setjoin-contracts",
  "sm4",
  "zeroize",
 ]
@@ -5739,7 +5795,10 @@ name = "setjoin-conformance"
 version = "0.0.0"
 dependencies = [
  "futures-util",
+ "http",
+ "httpdate",
  "serde_json",
+ "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-jmap",
@@ -5756,6 +5815,9 @@ version = "0.0.0"
 dependencies = [
  "jiff",
  "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "uuid",
 ]
 
@@ -5826,7 +5888,6 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "setjoin-http-wire",
 ]
 
 [[package]]
@@ -5841,123 +5902,18 @@ dependencies = [
  "regex",
  "rustls-pki-types",
  "rustls-webpki",
- "serde_json",
- "setjoin-conformance",
- "setjoin-pg",
- "setjoin-tls",
- "tokio",
- "tokio-postgres",
- "tokio-rustls",
- "tokio-util",
- "url",
- "x509-parser 0.18.1",
-]
-
-[[package]]
-name = "setjoin-gateway"
-version = "0.0.0"
-dependencies = [
- "aes 0.8.4",
- "aes-gcm 0.10.3",
- "async_zip",
- "base64 0.22.1",
- "bcrypt",
- "bytes",
- "encoding_rs",
- "flate2",
- "futures-lite",
- "futures-util",
- "getrandom 0.2.17",
- "hickory-resolver",
- "hmac 0.12.1",
- "html-escape",
- "html5gum",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "ipnet",
- "jiff",
- "libc",
- "mailparse",
- "multer",
- "negotiate-auth",
- "p256",
- "percent-encoding",
- "prost",
- "quick-xml",
- "quoted_printable",
- "rand 0.10.3",
- "rcgen",
- "regex",
- "reqwest",
- "ring",
- "russh",
- "rust-s3",
- "rustls-native-certs",
- "scraper",
  "serde",
- "serde-saphyr",
  "serde_json",
- "setjoin-admin-identity",
- "setjoin-agent",
- "setjoin-approvals",
- "setjoin-authz",
- "setjoin-backup",
- "setjoin-blobs",
- "setjoin-boot",
- "setjoin-calendar",
- "setjoin-calendar-format",
- "setjoin-chat",
- "setjoin-compliance",
- "setjoin-conditional-access",
- "setjoin-config-secret",
  "setjoin-conformance",
  "setjoin-contracts",
- "setjoin-db",
- "setjoin-devices",
- "setjoin-directory-sync",
- "setjoin-drive",
- "setjoin-edge-contract",
- "setjoin-federation",
- "setjoin-gateway",
- "setjoin-guests",
- "setjoin-http-wire",
- "setjoin-identity",
- "setjoin-imap",
- "setjoin-jmap",
- "setjoin-mail-security",
- "setjoin-mailboxes",
- "setjoin-meet",
- "setjoin-mime",
- "setjoin-office",
  "setjoin-pg",
- "setjoin-platform",
- "setjoin-push",
- "setjoin-rules",
- "setjoin-schema",
- "setjoin-search",
- "setjoin-smtp",
- "setjoin-spam",
- "setjoin-static",
- "setjoin-threat",
  "setjoin-tls",
- "setjoin-user-settings",
- "setjoin-workqueue",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "sm4",
- "ssh-key",
- "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
- "tokio-tungstenite",
  "tokio-util",
- "tz-rs",
  "url",
  "x509-parser 0.18.1",
- "zeroize",
 ]
 
 [[package]]
@@ -5976,16 +5932,94 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-http-adapters"
+version = "0.0.0"
+dependencies = [
+ "async_zip",
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "futures-lite",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "html-escape",
+ "html5gum",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jiff",
+ "libc",
+ "mailparse",
+ "quick-xml",
+ "rand 0.10.3",
+ "regex",
+ "reqwest",
+ "ring",
+ "rust-s3",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "setjoin-authz",
+ "setjoin-backup",
+ "setjoin-blobs",
+ "setjoin-boot",
+ "setjoin-calendar",
+ "setjoin-calendar-format",
+ "setjoin-chat",
+ "setjoin-compliance",
+ "setjoin-config-secret",
+ "setjoin-conformance",
+ "setjoin-contracts",
+ "setjoin-directory-sync",
+ "setjoin-drive",
+ "setjoin-edge-contract",
+ "setjoin-federation",
+ "setjoin-http-wire",
+ "setjoin-identity",
+ "setjoin-jmap",
+ "setjoin-mail-security",
+ "setjoin-mailboxes",
+ "setjoin-meet",
+ "setjoin-mime",
+ "setjoin-office",
+ "setjoin-pg",
+ "setjoin-platform",
+ "setjoin-search",
+ "setjoin-smtp",
+ "setjoin-static",
+ "setjoin-threat",
+ "setjoin-tls",
+ "setjoin-worker-adapters",
+ "setjoin-workqueue",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-util",
+ "tz-rs",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "setjoin-http-wire"
 version = "0.0.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "getrandom 0.2.17",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff",
+ "multer",
  "serde",
  "serde_json",
+ "setjoin-contracts",
+ "setjoin-edge-contract",
  "tokio",
 ]
 
@@ -5993,12 +6027,10 @@ dependencies = [
 name = "setjoin-identity"
 version = "0.0.0"
 dependencies = [
- "aes 0.8.4",
  "base64 0.22.1",
  "bcrypt",
  "bergshamra-c14n",
  "bergshamra-xml",
- "cfb-mode",
  "data-encoding",
  "flate2",
  "form_urlencoded",
@@ -6020,8 +6052,10 @@ dependencies = [
  "serde_json",
  "setjoin-authz",
  "setjoin-config-secret",
+ "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-push",
  "setjoin-sql-catalog",
@@ -6043,6 +6077,7 @@ dependencies = [
  "futures-util",
  "proptest",
  "rcgen",
+ "serde",
  "serde_json",
  "setjoin-authz",
  "setjoin-conformance",
@@ -6061,14 +6096,40 @@ dependencies = [
 name = "setjoin-jmap"
 version = "0.0.0"
 dependencies = [
+ "async_zip",
+ "base64 0.22.1",
+ "bytes",
+ "futures-lite",
+ "futures-util",
+ "getrandom 0.2.17",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "rand 0.10.3",
+ "regex",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
  "setjoin-authz",
+ "setjoin-calendar-format",
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-edge-contract",
+ "setjoin-http-wire",
  "setjoin-pg",
+ "setjoin-smtp",
  "setjoin-sql-catalog",
+ "sha2 0.10.9",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -6096,20 +6157,33 @@ name = "setjoin-mail-security"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "flate2",
+ "hickory-resolver",
+ "hmac 0.12.1",
+ "http-body-util",
+ "hyper",
+ "jiff",
+ "mailparse",
  "regex",
+ "reqwest",
+ "serde",
  "serde_json",
  "setjoin-authz",
  "setjoin-certificates",
  "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-edge-contract",
  "setjoin-http-wire",
  "setjoin-mime",
  "setjoin-pg",
  "setjoin-spam",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
+ "tokio",
+ "url",
  "x509-parser 0.18.1",
 ]
 
@@ -6148,6 +6222,7 @@ dependencies = [
  "mailparse",
  "num-bigint 0.4.6",
  "pbkdf2 0.12.2",
+ "proptest",
  "reqwest",
  "ring",
  "rpassword",
@@ -6155,6 +6230,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "setjoin-backup",
+ "setjoin-contracts",
  "setjoin-pg",
  "setjoin-push",
  "setjoin-schema",
@@ -6174,12 +6250,28 @@ dependencies = [
 name = "setjoin-meet"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
  "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-edge-contract",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
@@ -6188,7 +6280,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
- "jiff",
+ "httpdate",
  "proptest",
  "serde_json",
 ]
@@ -6232,32 +6324,45 @@ version = "0.0.0"
 name = "setjoin-platform"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
  "getrandom 0.2.17",
  "hickory-resolver",
  "hmac 0.12.1",
+ "http-body-util",
+ "httpdate",
+ "hyper",
  "jiff",
+ "multer",
  "openssl",
+ "rand 0.10.3",
  "regex",
+ "reqwest",
+ "ring",
  "russh",
  "rustix",
  "serde",
  "serde_json",
  "setjoin-authz",
+ "setjoin-backup",
  "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-edge-contract",
  "setjoin-http-wire",
  "setjoin-pg",
- "setjoin-release-format",
  "setjoin-schema",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
  "ssh-encoding",
  "ssh-key",
  "tempfile",
  "tokio",
  "tokio-util",
+ "url",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]
@@ -6285,34 +6390,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "setjoin-release"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "jiff",
- "libc",
- "ring",
- "serde",
- "serde_json",
- "setjoin-release-format",
- "tempfile",
-]
-
-[[package]]
-name = "setjoin-release-format"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "jiff",
- "regex",
- "ring",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "setjoin-rules"
 version = "0.0.0"
 dependencies = [
@@ -6330,6 +6407,10 @@ dependencies = [
 [[package]]
 name = "setjoin-schema"
 version = "0.0.0"
+dependencies = [
+ "sqlparser",
+ "tempfile",
+]
 
 [[package]]
 name = "setjoin-search"
@@ -6369,23 +6450,20 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
- "form_urlencoded",
  "futures-util",
  "hickory-net",
  "hickory-resolver",
- "html-escape",
  "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
  "jiff",
  "mail-auth",
+ "mailparse",
  "multer",
  "openssl",
- "percent-encoding",
  "proptest",
  "psl",
- "quoted_printable",
  "rcgen",
  "regex",
  "reqwest",
@@ -6393,11 +6471,13 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "scraper",
+ "serde",
  "serde_json",
  "setjoin-authz",
  "setjoin-calendar-format",
  "setjoin-certificates",
  "setjoin-conformance",
+ "setjoin-contracts",
  "setjoin-mime",
  "setjoin-pg",
  "setjoin-spam",
@@ -6500,39 +6580,8 @@ version = "0.0.0"
 dependencies = [
  "rcgen",
  "rustls",
- "serde_json",
  "tokio",
  "tokio-rustls",
-]
-
-[[package]]
-name = "setjoin-updater"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "jiff",
- "libc",
- "rcgen",
- "reqwest",
- "ring",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "setjoin-backup",
- "setjoin-pg",
- "setjoin-release-format",
- "setjoin-schema",
- "setjoin-tls",
- "sqlparser",
- "tar",
- "tempfile",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "tokio-rustls",
- "uuid",
 ]
 
 [[package]]
@@ -6547,6 +6596,54 @@ dependencies = [
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "setjoin-worker-adapters"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "jiff",
+ "mailparse",
+ "prost",
+ "regex",
+ "reqwest",
+ "ring",
+ "scraper",
+ "serde",
+ "serde_json",
+ "setjoin-authz",
+ "setjoin-blobs",
+ "setjoin-boot",
+ "setjoin-calendar",
+ "setjoin-compliance",
+ "setjoin-config-secret",
+ "setjoin-contracts",
+ "setjoin-directory-sync",
+ "setjoin-guests",
+ "setjoin-http-wire",
+ "setjoin-mail-security",
+ "setjoin-meet",
+ "setjoin-mime",
+ "setjoin-pg",
+ "setjoin-platform",
+ "setjoin-push",
+ "setjoin-search",
+ "setjoin-smtp",
+ "setjoin-static",
+ "setjoin-tls",
+ "setjoin-workqueue",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tz-rs",
+ "url",
 ]
 
 [[package]]
@@ -6569,35 +6666,112 @@ dependencies = [
 name = "setjoind"
 version = "0.0.0"
 dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "async_zip",
  "base64 0.22.1",
  "bcrypt",
  "bytes",
+ "encoding_rs",
+ "flate2",
+ "futures-lite",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hickory-resolver",
+ "hmac 0.12.1",
+ "html-escape",
+ "html5gum",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
+ "ipnet",
+ "jiff",
  "libc",
+ "mailparse",
+ "multer",
+ "negotiate-auth",
+ "p256",
+ "percent-encoding",
+ "prost",
+ "quick-xml",
+ "quoted_printable",
+ "rand 0.10.3",
+ "rcgen",
+ "regex",
  "reqwest",
+ "ring",
+ "russh",
+ "rust-s3",
+ "rustls-native-certs",
+ "scraper",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "setjoin-admin-adapters",
+ "setjoin-admin-identity",
+ "setjoin-agent",
+ "setjoin-approvals",
  "setjoin-auth",
  "setjoin-authz",
+ "setjoin-backup",
+ "setjoin-blobs",
  "setjoin-boot",
+ "setjoin-calendar",
+ "setjoin-calendar-format",
+ "setjoin-chat",
+ "setjoin-compliance",
+ "setjoin-conditional-access",
  "setjoin-config-secret",
  "setjoin-conformance",
+ "setjoin-contracts",
+ "setjoin-db",
+ "setjoin-devices",
+ "setjoin-directory-sync",
+ "setjoin-drive",
  "setjoin-edge-contract",
- "setjoin-gateway",
+ "setjoin-federation",
+ "setjoin-guests",
+ "setjoin-http-adapters",
+ "setjoin-http-wire",
  "setjoin-identity",
+ "setjoin-imap",
+ "setjoin-jmap",
  "setjoin-mail-security",
+ "setjoin-mailboxes",
+ "setjoin-meet",
+ "setjoin-mime",
+ "setjoin-office",
  "setjoin-pg",
+ "setjoin-platform",
+ "setjoin-push",
+ "setjoin-rules",
  "setjoin-schema",
+ "setjoin-search",
+ "setjoin-smtp",
+ "setjoin-spam",
+ "setjoin-static",
  "setjoin-threat",
  "setjoin-tls",
+ "setjoin-user-settings",
+ "setjoin-worker-adapters",
+ "setjoin-workqueue",
+ "setjoind",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "sm2",
+ "sm4",
+ "ssh-key",
  "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tokio-util",
+ "tz-rs",
+ "url",
+ "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -6741,7 +6915,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a9d91aad47b30a5a5011032bed8d4b4192d7d5174ab3ed3e4dd22341ba8a5ac"
 dependencies = [
- "der 0.8.3",
+ "der",
  "elliptic-curve",
  "fiat-crypto",
  "primefield",
@@ -6812,22 +6986,12 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spki"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
-dependencies = [
- "base64ct",
- "der 0.7.10",
-]
-
-[[package]]
-name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
- "der 0.8.3",
+ "der",
  "digest 0.11.3",
  "sha2 0.11.1",
 ]
@@ -7212,17 +7376,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tar"
-version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
-dependencies = [
- "filetime",
- "libc",
- "xattr",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7412,20 +7565,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whoami",
-]
-
-[[package]]
-name = "tokio-postgres-rustls"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c2ad44aa0ae96db89c4742212ed41645b2f597311ff6e1945542a4d9fadc2fb"
-dependencies = [
- "rustls",
- "sha2 0.11.1",
- "tokio",
- "tokio-postgres",
- "tokio-rustls",
- "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -8418,27 +8557,15 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x509-cert"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
-dependencies = [
- "const-oid 0.9.6",
- "der 0.7.10",
- "spki 0.7.3",
- "tls_codec",
-]
-
-[[package]]
-name = "x509-cert"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "105ef4642d9cb137ef83d623d0e4bf08b8adf69e9918ca904a174adb6d3d038b"
 dependencies = [
- "const-oid 0.10.2",
- "der 0.8.3",
+ "const-oid",
+ "der",
  "sha1 0.11.0",
  "signature",
- "spki 0.8.1",
+ "spki",
  "tls_codec",
 ]
 
@@ -8475,16 +8602,6 @@ dependencies = [
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",
-]
-
-[[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
 ]
 
 [[package]]

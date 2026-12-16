@@ -1,24 +1,23 @@
-//! Slice `threat` (#326): Go's `admin.ThreatHandler.View` (four read-only threat views, JSON
-//! or CSV) and `admin.IPRulesHandler` (list, create, delete of admin-managed IP rules).
+//! Four read-only threat views in JSON or CSV, and admin-managed IP rules (#326).
 //!
 //! Every route sits behind a console gate the adapter checks first: `requireLogsPerm`
 //! (`audit.read`, organization-wide only) for the reads and `requireSecurityWrite` for the two
 //! writes. Table views and IP rule reads run via `AdminReadTx`; IP rule creates and deletes
 //! run via `AdminWriteTx` (`ReducerWritesCoreAudit`). The `lockouts` view uses the worker-only
 //! `lockout_count` / `lockout_list` accessors (`WorkerBypass`) via the gateway composition root.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
-/// Go's `admin.ConsoleScopes[ConsoleLogs]` (`requireLogsPerm`); organization-wide only.
+/// The logs console requires an organization-wide grant.
 pub const LOGS: [&str; 1] = ["audit.read"];
 
 pub const DEFAULT_LIMIT: i64 = 100;
 pub const MAX_LIMIT: i64 = 500;
-/// `httputil.NewInternalProblem` detail.
+/// Problem detail for an internal error.
 pub const INTERNAL_DETAIL: &str = "An unexpected error occurred. Please try again.";
 
-/// `strconv.Atoi`: `None` on any syntax or range error.
+/// Reject malformed or out-of-range decimal integers.
 fn atoi(text: &str) -> Option<i64> {
     let digits = text
         .strip_prefix('-')
@@ -51,7 +50,7 @@ pub enum View {
     RateCounters,
 }
 impl View {
-    /// Go's `viewRegistry` key lookup.
+    /// Resolve the route name to a registered view.
     pub fn named(name: &str) -> Option<View> {
         Some(match name {
             "attempts" => View::Attempts,
@@ -93,31 +92,12 @@ impl View {
     }
 }
 
-/// `strings.EqualFold` against an ASCII name: simple Unicode folding maps U+017F to `s` and
-/// U+212A to `k`.
-fn fold_eq(text: &str, ascii: &str) -> bool {
-    let fold = |c: char| match c {
-        '\u{17f}' => 's',
-        '\u{212a}' => 'k',
-        c => c.to_lowercase().next().unwrap_or(c),
-    };
-    let mut have = text.chars().map(fold);
-    let mut want = ascii.chars().map(fold);
-    loop {
-        match (have.next(), want.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if a == b => {}
-            _ => return false,
-        }
-    }
-}
-
 /// The allow-listed column the request names, if any (`resolveOrder` / `resolveAccessorSort`).
 fn sort_column(view: View, sort: &str) -> Option<&'static str> {
     view.sort_columns()
         .iter()
         .copied()
-        .find(|allowed| fold_eq(sort, allowed))
+        .find(|allowed| sort.eq_ignore_ascii_case(allowed))
 }
 
 /// Resolved `(column, dir)` arguments for `lockout_list`.
@@ -126,7 +106,7 @@ pub fn lockout_sort(query: &Query<'_>) -> (&'static str, &'static str) {
         None => ("", ""),
         Some(column) => (
             column,
-            if fold_eq(query.dir, "desc") {
+            if query.dir.eq_ignore_ascii_case("desc") {
                 "desc"
             } else {
                 "asc"
@@ -144,7 +124,7 @@ pub struct Query<'a> {
     pub dir: &'a str,
 }
 
-/// One rendered row: its JSON object and its CSV cells (Go's `fmt.Sprint` of each value).
+/// One rendered row with its JSON object and CSV cells.
 pub struct Item {
     pub json: String,
     pub cells: Vec<String>,
@@ -156,7 +136,7 @@ fn text(row: &Row, i: usize) -> Result<String, StatementFailure> {
 fn stamp(row: &Row, i: usize) -> Result<(String, String), StatementFailure> {
     Ok((text(row, i)?, text(row, i + 1)?))
 }
-/// A nullable timestamp: JSON `null` / CSV `<nil>` (Go's `fmt.Sprint(nil)`).
+/// Missing timestamps render as JSON `null` and CSV `<nil>`.
 fn maybe_stamp(row: &Row, i: usize) -> Result<(String, String), StatementFailure> {
     let json = row.try_get::<_, Option<String>>(i).map_err(|_| invalid())?;
     let cell = row
@@ -246,7 +226,7 @@ pub async fn rows(
     view: View,
     query: &Query<'_>,
 ) -> Result<(Vec<Item>, i64), StatementFailure> {
-    let desc = fold_eq(query.dir, "DESC");
+    let desc = query.dir.eq_ignore_ascii_case("DESC");
     let col = sort_column(view, query.sort);
     match view {
         View::Attempts => {
@@ -276,7 +256,10 @@ pub async fn rows(
                     &[&query.since, &query.q, &query.limit, &query.offset],
                 )
                 .await?;
-            Ok((rows.iter().filter_map(|r| attempt(r).ok()).collect(), total))
+            Ok((
+                rows.iter().map(attempt).collect::<Result<Vec<_>, _>>()?,
+                total,
+            ))
         }
         View::FeedBlocks => {
             let total = factory
@@ -296,7 +279,7 @@ pub async fn rows(
                 .run_admin_read_contract(admin, contract, &[&query.q, &query.limit, &query.offset])
                 .await?;
             Ok((
-                rows.iter().filter_map(|r| feed_block(r).ok()).collect(),
+                rows.iter().map(feed_block).collect::<Result<Vec<_>, _>>()?,
                 total,
             ))
         }
@@ -320,7 +303,9 @@ pub async fn rows(
                 .run_admin_read_contract(admin, contract, &[&query.q, &query.limit, &query.offset])
                 .await?;
             Ok((
-                rows.iter().filter_map(|r| rate_counter(r).ok()).collect(),
+                rows.iter()
+                    .map(rate_counter)
+                    .collect::<Result<Vec<_>, _>>()?,
                 total,
             ))
         }
@@ -328,7 +313,7 @@ pub async fn rows(
     }
 }
 
-/// `{rows, total, limit, offset}` as `map[string]any` renders it (sorted keys).
+/// Render the paginated view with row count, limit and offset.
 pub fn view_json(items: &[Item], total: i64, limit: i64, offset: i64) -> String {
     done(format!(
         "{{\"limit\":{limit},\"offset\":{offset},\"rows\":[{}],\"total\":{total}}}",
@@ -355,7 +340,7 @@ pub fn view_csv(view: View, items: &[Item]) -> String {
     out
 }
 
-/// Go's 404 detail for an unregistered view.
+/// 404 detail for an unregistered view.
 pub fn unknown_view_detail(name: &str) -> String {
     format!(
         "Unknown threat view: {name}. Valid views: attempts, lockouts, feed-blocks, rate-counters."
@@ -364,7 +349,7 @@ pub fn unknown_view_detail(name: &str) -> String {
 
 // ---- IP rules ----
 
-/// `GET /admin/threat/ip-rules`: `{rows, total, limit, offset}`; any failure is Go's 500.
+/// GET /admin/threat/ip-rules returns a page of rules. Any failure returns 500.
 pub async fn ip_rules_list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -402,8 +387,8 @@ pub async fn ip_rules_list(
     )))
 }
 
-/// `POST /admin/threat/ip-rules`: the row and Go's `ip_rule_create` audit row in one
-/// transaction. `created_by` is the verified actor. A rolled-back outcome is Go's 500.
+/// POST /admin/threat/ip-rules commits the rule and `ip_rule_create` audit together.
+/// `created_by` is the verified actor. A rollback returns 500.
 #[allow(clippy::too_many_arguments)]
 pub async fn ip_rule_create(
     factory: &TxFactory,
@@ -431,13 +416,12 @@ pub async fn ip_rule_create(
             deadline(),
             &sql::THREAT_IP_RULE_CREATE,
             &[&cidr, &action, &description, &expires, &ip],
-            Some(command("threat.ip_rule.create")),
             |rows, _| super::first_i64(&rows),
         )
         .await
 }
 
-/// `DELETE /admin/threat/ip-rules/{id}`: `Committed(false)` is Go's 404.
+/// DELETE /admin/threat/ip-rules/{id} returns 404 if no row was deleted.
 pub async fn ip_rule_delete(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -458,7 +442,6 @@ pub async fn ip_rule_delete(
             deadline(),
             &sql::THREAT_IP_RULE_DELETE,
             &[&id, &ip],
-            Some(command("threat.ip_rule.delete")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, bool>(0).ok())
@@ -473,225 +456,30 @@ pub fn created_body(id: i64) -> String {
     done(format!("{{\"id\":{id}}}"))
 }
 
-// ---- net/netip.ParsePrefix, with Go's exact error text ----
+/// IP rules accept an unscoped IP address and a canonical decimal prefix
+/// length. Keep host bits intact for the reducer. Never echo the submitted
+/// value or an implementation-specific parser diagnostic in a problem.
+pub fn parse_prefix(input: &str) -> Result<(), &'static str> {
+    use std::net::IpAddr;
 
-fn quote(text: &str) -> String {
-    setjoin_contracts::go_quote::quote(text.as_bytes())
-}
-
-fn addr_error(input: &str, msg: &str, at: Option<&str>) -> String {
-    match at.filter(|a| !a.is_empty()) {
-        Some(at) => format!("ParseAddr({}): {msg} (at {})", quote(input), quote(at)),
-        None => format!("ParseAddr({}): {msg}", quote(input)),
-    }
-}
-
-/// `parseIPv4Fields(in, off, end)`.
-fn ipv4_fields(input: &str, off: usize, end: usize) -> Result<(), String> {
-    let field = &input[off..end];
-    let b = field.as_bytes();
-    let (mut value, mut pos, mut digits) = (0u32, 0usize, 0usize);
-    for i in 0..b.len() {
-        match b[i] {
-            b'0'..=b'9' => {
-                if digits == 1 && value == 0 {
-                    return Err(addr_error(
-                        input,
-                        "IPv4 field has octet with leading zero",
-                        None,
-                    ));
-                }
-                value = value * 10 + u32::from(b[i] - b'0');
-                digits += 1;
-                if value > 255 {
-                    return Err(addr_error(input, "IPv4 field has value >255", None));
-                }
-            }
-            b'.' => {
-                if i == 0 || i == b.len() - 1 || b[i - 1] == b'.' {
-                    return Err(addr_error(
-                        input,
-                        "IPv4 field must have at least one digit",
-                        Some(&field[i..]),
-                    ));
-                }
-                if pos == 3 {
-                    return Err(addr_error(input, "IPv4 address too long", None));
-                }
-                pos += 1;
-                value = 0;
-                digits = 0;
-            }
-            _ => return Err(addr_error(input, "unexpected character", Some(&field[i..]))),
-        }
-    }
-    if pos < 3 {
-        return Err(addr_error(input, "IPv4 address too short", None));
-    }
-    Ok(())
-}
-
-/// `parseIPv6`; `Ok(true)` when the address carries a zone.
-fn ipv6(input: &str) -> Result<bool, String> {
-    let mut rest = input;
-    let mut zone = "";
-    if let Some(i) = rest.find('%') {
-        zone = &rest[i + 1..];
-        rest = &rest[..i];
-        if zone.is_empty() {
-            return Err(addr_error(input, "zone must be a non-empty string", None));
-        }
-    }
-    let mut ellipsis: i64 = -1;
-    if rest.starts_with("::") {
-        ellipsis = 0;
-        rest = &rest[2..];
-        if rest.is_empty() {
-            return Ok(!zone.is_empty());
-        }
-    }
-    let mut i = 0usize;
-    while i < 16 {
-        let b = rest.as_bytes();
-        let (mut off, mut acc) = (0usize, 0u32);
-        while off < b.len() {
-            let digit = match b[off] {
-                c @ b'0'..=b'9' => c - b'0',
-                c @ b'a'..=b'f' => c - b'a' + 10,
-                c @ b'A'..=b'F' => c - b'A' + 10,
-                _ => break,
-            };
-            acc = (acc << 4) + u32::from(digit);
-            if off > 3 {
-                return Err(addr_error(
-                    input,
-                    "each group must have 4 or less digits",
-                    Some(rest),
-                ));
-            }
-            if acc > 0xffff {
-                return Err(addr_error(input, "IPv6 field has value >=2^16", Some(rest)));
-            }
-            off += 1;
-        }
-        if off == 0 {
-            return Err(addr_error(
-                input,
-                "each colon-separated field must have at least one digit",
-                Some(rest),
-            ));
-        }
-        if off < b.len() && b[off] == b'.' {
-            if ellipsis < 0 && i != 12 {
-                return Err(addr_error(
-                    input,
-                    "embedded IPv4 address must replace the final 2 fields of the address",
-                    Some(rest),
-                ));
-            }
-            if i + 4 > 16 {
-                return Err(addr_error(
-                    input,
-                    "too many hex fields to fit an embedded IPv4 at the end of the address",
-                    Some(rest),
-                ));
-            }
-            let mut end = input.len();
-            if !zone.is_empty() {
-                end -= zone.len() + 1;
-            }
-            ipv4_fields(input, end - rest.len(), end)?;
-            rest = "";
-            i += 4;
-            break;
-        }
-        i += 2;
-        rest = &rest[off..];
-        if rest.is_empty() {
-            break;
-        }
-        if !rest.starts_with(':') {
-            return Err(addr_error(
-                input,
-                "unexpected character, want colon",
-                Some(rest),
-            ));
-        } else if rest.len() == 1 {
-            return Err(addr_error(
-                input,
-                "colon must be followed by more characters",
-                Some(rest),
-            ));
-        }
-        rest = &rest[1..];
-        if rest.starts_with(':') {
-            if ellipsis >= 0 {
-                return Err(addr_error(input, "multiple :: in address", Some(rest)));
-            }
-            ellipsis = i as i64;
-            rest = &rest[1..];
-            if rest.is_empty() {
-                break;
-            }
-        }
-    }
-    if !rest.is_empty() {
-        return Err(addr_error(
-            input,
-            "trailing garbage after address",
-            Some(rest),
-        ));
-    }
-    if i < 16 {
-        if ellipsis < 0 {
-            return Err(addr_error(input, "address string too short", None));
-        }
-    } else if ellipsis >= 0 {
-        return Err(addr_error(
-            input,
-            "the :: must expand to at least one field of zeros",
-            None,
-        ));
-    }
-    Ok(!zone.is_empty())
-}
-
-/// `netip.ParseAddr`: `(is_ipv6, has_zone)`.
-fn parse_addr(input: &str) -> Result<(bool, bool), String> {
-    for c in input.bytes() {
-        match c {
-            b'.' => return ipv4_fields(input, 0, input.len()).map(|()| (false, false)),
-            b':' => return ipv6(input).map(|zone| (true, zone)),
-            b'%' => return Err(addr_error(input, "missing IPv6 address", None)),
-            _ => {}
-        }
-    }
-    Err(addr_error(input, "unable to parse IP", None))
-}
-
-/// `netip.ParsePrefix`: `Err` carries Go's error text.
-pub fn parse_prefix(input: &str) -> Result<(), String> {
-    let wrap = |msg: &str| format!("netip.ParsePrefix({}): {msg}", quote(input));
-    let Some(slash) = input.rfind('/') else {
-        return Err(wrap("no '/'"));
+    let (address, length) = input
+        .split_once('/')
+        .ok_or("CIDR must include a prefix length")?;
+    let (limit, range_error) = match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => (32, "IPv4 prefix length must be between 0 and 32"),
+        Ok(IpAddr::V6(_)) => (128, "IPv6 prefix length must be between 0 and 128"),
+        Err(_) => return Err("CIDR must contain a valid IP address"),
     };
-    let (v6, zone) = parse_addr(&input[..slash]).map_err(|e| wrap(&e))?;
-    if v6 && zone {
-        return Err(wrap("IPv6 zones cannot be present in a prefix"));
+    if length.is_empty()
+        || (length.starts_with('0') && length.len() > 1)
+        || !length.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("CIDR prefix length must be decimal without leading zeros");
     }
-    let bits_text = &input[slash + 1..];
-    let bad_bits = || wrap(&format!("bad bits after slash: {}", quote(bits_text)));
-    if bits_text.len() > 1 && !matches!(bits_text.as_bytes()[0], b'1'..=b'9') {
-        return Err(bad_bits());
+    match length.parse::<u8>() {
+        Ok(n) if n <= limit => Ok(()),
+        _ => Err(range_error),
     }
-    let Some(bits) = atoi(bits_text).filter(|_| bits_text.bytes().all(|b| b.is_ascii_digit()))
-    else {
-        return Err(bad_bits());
-    };
-    if bits < 0 || bits > if v6 { 128 } else { 32 } {
-        return Err(wrap("prefix length out of range"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -699,17 +487,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefix_errors_match_frozen_go() {
-        let table: Vec<(String, Option<String>)> =
-            serde_json::from_str(include_str!("../tests/netip_prefix.json")).expect("fixture");
-        assert!(table.len() > 100);
-        for (input, expected) in table {
-            assert_eq!(parse_prefix(&input).err(), expected, "input {input:?}");
-        }
+    fn ipv4_and_ipv6_prefixes_require_an_explicit_canonical_length() {
+        // RFC 4632 §3.1 and RFC 4291 §2.3. The rule API excludes interface
+        // zones and padded or signed decimal lengths. These 28 examples were
+        // independently classified with Python's ipaddress.ip_interface.
+        let inputs: Vec<String> =
+            serde_json::from_str(include_str!("../tests/cidr_inputs.json")).expect("CIDR inputs");
+        assert_eq!(inputs.len(), 393);
+        assert_eq!(
+            inputs
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            393
+        );
+        let accepted: Vec<_> = inputs
+            .iter()
+            .filter(|s| parse_prefix(s).is_ok())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            accepted,
+            [
+                "1.2.3.4/32",
+                "1.2.3.4/0",
+                "1.2.3.4/24",
+                "10.0.0.0/8",
+                "0.0.0.0/0",
+                "255.255.255.255/32",
+                "::/0",
+                "::1/128",
+                "::1/64",
+                "2001:db8::/32",
+                "2001:db8::1/64",
+                "2001:DB8::1/64",
+                "::ffff:1.2.3.4/96",
+                "::ffff:1.2.3.4/120",
+                "::1.2.3.4/96",
+                "1::2:3:4:5:6:7/128",
+                "1:2:3:4:5:6:7:8/128",
+                "1:2:3:4:5:6:7::/128",
+                "1:2:3:4:5:6:1.2.3.4/128",
+                "::ffff:0:0/96",
+                "0:0:0:0:0:0:0:0/0",
+                "0000:0000::1/128",
+                "::0000:1/128",
+                "00:a:1:1:a:a:a:a/24",
+                "::a/24",
+                "255:256:1:a:0:256:a:1/128",
+                "255::0/128",
+                "1:a::a/128",
+            ]
+        );
     }
 
     #[test]
-    fn page_follows_go() {
+    fn page_caps_limit_and_defaults_invalid_numbers() {
         assert_eq!(page("", ""), (100, 0));
         assert_eq!(page("9999", "-3"), (500, 0));
         assert_eq!(page("+7", "5"), (7, 5));
@@ -718,12 +551,9 @@ mod tests {
     }
 
     #[test]
-    fn sort_columns_fold_like_go() {
+    fn sort_columns_accept_only_ascii_case_variants() {
         assert_eq!(sort_column(View::Attempts, "OUTCOME"), Some("outcome"));
-        assert_eq!(
-            sort_column(View::Attempts, "\u{17f}ource_ip"),
-            Some("source_ip")
-        );
+        assert_eq!(sort_column(View::Attempts, "\u{17f}ource_ip"), None);
         assert_eq!(sort_column(View::Attempts, "id"), None);
     }
 }

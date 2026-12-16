@@ -1,13 +1,13 @@
 -- approval_request_cancel.pg — pgTAP tests for the engine-level cancel reducer
--- (spec §10.1 gap, closes it for ALL consumers, not just HR).
+-- Only the requester can withdraw a live, pending personal request.
 BEGIN;
-SELECT plan(9);
+SELECT plan(11);
 
-INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (91200, 'hrcancel.test', TRUE);
+INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (91200, 'approval-cancel.test', TRUE);
 INSERT INTO users (id, username, domain_id, email, display_name, enabled) OVERRIDING SYSTEM VALUE VALUES
-  (91201, 'cnl_req',   91200, 'req@hrcancel.test',   'Requester', TRUE),
-  (91202, 'cnl_apr',   91200, 'apr@hrcancel.test',   'Approver',  TRUE),
-  (91203, 'cnl_other', 91200, 'oth@hrcancel.test',   'Other',     TRUE);
+  (91201, 'cnl_req',   91200, 'req@approval-cancel.test',   'Requester', TRUE),
+  (91202, 'cnl_apr',   91200, 'apr@approval-cancel.test',   'Approver',  TRUE),
+  (91203, 'cnl_other', 91200, 'oth@approval-cancel.test',   'Other',     TRUE);
 
 -- fixture: a fresh pending request
 INSERT INTO approval_requests (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
@@ -26,6 +26,13 @@ SELECT ok(
      AND target_id = (SELECT id FROM approval_requests WHERE subject='cancel test 1')) >= 1,
   'approval_cancelled audit written'
 );
+
+SELECT is((SELECT revision FROM approval_requests WHERE subject='cancel test 1'),
+          2::bigint, 'a requester cancellation advances one revision');
+SELECT is((SELECT count(*) FROM notify_intents n JOIN approval_requests ar
+           ON n.payload::jsonb = jsonb_build_object('request_id', ar.id, 'status', 'cancelled')
+           WHERE n.channel = 'approval_decided' AND ar.subject = 'cancel test 1'),
+          1::bigint, 'withdrawal emits one cancellation intent');
 
 -- double-cancel → BZ125 (already cancelled, no longer pending)
 SELECT throws_ok(

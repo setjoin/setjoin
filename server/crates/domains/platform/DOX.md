@@ -1,30 +1,50 @@
 # Platform (F08, #299)
 
-`setjoin-platform` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`,
-`schema`) and no other family crate. The gateway adapter `bins/gateway/src/platform.rs`
-translates HTTP; business authority stays in reducers. The actor and mailbox come from the
-sealed auth context; path ids and bodies name targets and never grant authority. Later
-Platform slices (webhooks #302, config/reload #414, TLS #413 and the rest) add modules here
-and arms to the adapter's action table; they reuse `authority`, `console_denied`, `scope`,
-`envelope`, `command` and the Go-JSON helpers in `lib.rs`.
+`setjoin-platform` depends on foundation crates. `src/http` owns method
+and path matching, permission tables, typed input and responses. The
+gateway authenticates the caller and supplies `TxFactory`, the verified
+principal, startup settings and narrow stores. Path IDs and bodies name
+targets and never grant authority. Business authority stays in reducers.
+Each configuration key keeps its own receipted transaction. An unknown
+commit returns the operation ID for lookup. Reads redact stored secrets.
 
-## Slice map (all 121 F08 inventory entries, exactly one slice each)
+`src/http/office_response.rs` projects reducer errors for curated apps and
+the gateway's [Office routes](../office/DOX.md). The callers keep their
+own permissions and success payloads. `--test office_responses` checks the
+shared SQLSTATE mapping, complete problem documents, HTTP status, request
+ID and 503 receipt header.
 
-Guard: `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint`.
+`src/discovery.rs`, `src/acme.rs`, `src/secevents.rs`, `src/health_alerts.rs`
+and `src/telemetry.rs` hold discovery, retired ACME preflight and event
+processing. Telemetry requires a numeric `device_id` and accepts optional
+measurements under their declared field names. Unknown fields, duplicate keys
+and trailing input fail decoding. The gateway manages connections and supervised task lifetimes.
+`cargo test -p setjoin-platform --test domain_seams` checks the public
+interfaces. `suite_serial_platform` and `suite_serial_drain` in
+`setjoind` check live HTTP and worker effects.
+
+## Slice map
 
 | Slice | Routes | State |
 | --- | --- | --- |
 | `system-features` (#299, this crate) | 27: `/admin/system/{version,schema-version,status,health,backup*,config*,welcome-email*,jit-defaults}`, `/admin/health`, `/admin/features*`, `/admin/dengbao/sod-mode`, `/admin/auth/methods*` | groups below |
-| `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 35: `/admin/system/upgrade*`, `/admin/system/upgrades*`, `/admin/system/recovery/*`, auto-update, maintenance window, `/admin/updates/*`, `/updates/*`, `/admin/deploy/*` | ON: all 35 registrations (#300, #455) |
-| `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 ON; storage execution (#459) is documented in [storage.DOX.md](storage.DOX.md) |
+| `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 9 client update and deployment operations, 1 history read and 7 compatibility responses | 17 registrations |
+| `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 active. Queue reads propagate failed rows. See the native checks and storage execution contract in [storage.DOX.md](storage.DOX.md) |
 | `webhooks` (#302) | 6: `/admin/webhooks*` | ON (`src/webhooks.rs`, `webhook_secret.rs`) |
-| `terms-remaining` (#303, `bins/gateway/src/platform_terms.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
-| `configuration` (#414, `bins/gateway/src/platform.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/gateway/DOX.md#gateway-configuration-414) |
+| `terms-remaining` (#303, `src/http/terms/mod.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
+| `configuration` (#414, `src/http/mod.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/setjoind/DOX.md#gateway-configuration-414) |
 | `secevents` (#304) | none: worker-only slice | n/a |
-| `acme-control` (#305) | 9: the ACME :80 listener and the unix setup control socket (3 ON, see below); the 6 federation test-harness routes stay OFF | 3 ON |
+| `acme-control` (#305) | Local Unix socket for setup, restore and operator backup evidence. ACME retired in #560. | Six local routes |
 
-F08 admin routes mount at `/api` (pinned in Go: `/setup`, `/updates`, `/terms`, `/.well-known`
-stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingly.
+Queue filters accept one status, one limit from 1 through 200 and one
+offset from 0 through 1,000,000. Ambiguous filters return 400. A failed
+read or retry transaction returns a database error. A no-op retry rolls
+back with no new receipt. See [storage execution](storage.DOX.md) for
+inventory, migration and recovery evidence.
+
+The platform admin intercepts mount at `/api/admin/`. The client feed and
+file intercepts use `/api/updates/`. Keep pinned compatibility paths in
+sync with `scripts/api-pinned-prefixes.txt`.
 
 ## Slice `system-features` groups
 
@@ -37,39 +57,51 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 
 ### Group `system`
 
-- Gates mirror Go: every read and the two 501 stubs `requireSystemPerm` (any of
-  `system.config|system.upgrade|backup.read|mail.offline_policy`), enqueue and delete
-  `requireBackupWrite`. A refusal writes Go's durable `console.denied` row and answers the
-  bare 403; none of these permissions is org-wide-only, so a domain-scoped admin is served.
-- `status` and `health` report the Rust process itself (pid, uptime, alive tokio tasks as
-  `goroutines`, resident MiB as `memory_mb`, local-time `started_at`). The oracle checks their
-  shape and masks their values; Go's own numbers are never comparable.
-- `schema-version` reads `MAX(version)` of `schema_migrations` (0 on SQLSTATE 42P01) and
-  compares with the compiled `setjoin_schema::MIGRATIONS`; a body over 2 KiB is sent chunked
-  as net/http does.
-- Backup enqueue is Go's whole transaction (one `INSERT` whose trigger notifies the worker),
-  so it is one receipted statement. The list renders Go's nullable counts and `time.Time`
-  strings; download and delete remain intentional 501 stubs (`backup_runs` has no local archive
-  path column; backup artifacts live in external storage managed by `mailctl backup`, #226).
+- Reads require a System console permission. Backup enqueue and delete require
+  `backup.write`. The adapter persists `console.denied` before returning 403.
+- Status and health expose process metrics. The HTTP tests check the process ID,
+  counters and start time against live measurements. Schema version reports
+  applied and compiled migrations and surfaces database errors. Only an
+  exact ordered ledger matching the compiled head is up to date.
+- GET and HEAD `/api/admin/system/version` require `SYSTEM_CONSOLE`.
+  `version` always comes from `setjoin_schema::BUILD_VERSION`. Each request
+  reads the host-published `/var/lib/setjoin/release-status.json` (16 KiB
+  limit, override `SETJOIN_RELEASE_STATUS_FILE`). The service only reads
+  the projection. It never activates a package or fetches a feed.
+  Show `stagedVersion` only for a matching running build with a newer
+  version, lowercase SHA-256 and unexpired staging metadata. Compare the
+  advisory channel to `/etc/setjoin/update-channel` (override
+  `SETJOIN_UPDATE_CHANNEL_FILE`, default `community` when absent).
+  A fresh match is `current` and a newer version is `update_available`.
+  Expired advisory metadata remains visible as `stale`. Missing, malformed,
+  mismatched, older or future metadata gives `unknown` with null fields.
+  The unpublished `0.0.0` build cannot be current.
+- Backup enqueue accepts an empty body or an empty JSON object. A single
+  receipted statement queues the job and notifies its worker. List returns
+  nullable counts and timestamps. Download and delete remain 501 responses.
 
 ### Group `config`
 
-- Reads need `requireSystemPerm`; put and import need `system.config`. Secret rows (the
-  `encrypted` column, a `_enc` suffix, `assist.api_key`) answer `[ENCRYPTED]` on every path.
-  List and get re-render the stored value as Go does after decoding into `any` (float64
-  numbers with Go's exponent thresholds, sorted object keys); export writes the value
-  verbatim, compacted.
-- Put is Go's whole transaction (one `INSERT .. ON CONFLICT`; the table trigger raises
-  `config_changed`): one receipted statement. Only the 18 writable keys are accepted;
-  `apps_caps_strict` additionally needs a boolean-like value. A missing `value` binds NULL and
-  is Go's 500.
-- Import streams like Go's `json.Decoder` over a 4 MiB `MaxBytesReader` and applies items one
-  transaction each, so earlier items persist when a later one fails. A disallowed key is a 403
-  with Go's `%q` quoting; skipped items (redacted placeholder, non-string value/description, or
-  DB rejection) log structured warnings without secret values (#226). An unknown commit outcome
-  answers 503 (Go has none).
-- Post-Go fix (#226): a stored `jsonb` value beyond `f64` range (e.g. `1e400`) logs a warning
-  and returns its compacted raw JSON text instead of silently decoding to `null`.
+- Reads require System console access. Writes require `system.config`.
+  Reads and exports return `[ENCRYPTED]` for encrypted data, names ending in
+  `_enc` and `assist.api_key`. Values retain PostgreSQL numeric precision.
+- PUT requires `value`, accepts an optional boolean `encrypted` and rejects
+  bodies larger than 1 MiB. `worm_legal_hold_enabled` accepts booleans and
+  the strings `1`, `0`, `true` and `false` without regard to case.
+- Import validates the complete document before any write. The limits are
+  4 MiB and 512 objects. Only the 17 keys in `config::WRITABLE` may change.
+  Direct import accepts values encoded as JSON inside a string and rejects
+  non-writable keys with 403. Webmail sends `?format=export` for files from
+  the export endpoint. This mode preserves typed JSON values and counts
+  read-only settings as skipped. Both modes skip redacted placeholders.
+  Invalid fields, duplicate keys, trailing input and malformed UTF-8 fail
+  before applying any item. Each accepted item has its own transaction and
+  receipt. A later database failure returns an error and leaves earlier
+  commits in place. Unknown commit outcomes return 503.
+- The live HTTP tests check exact headers, response fields, settings, job state,
+  audit history, receipts and notifications after each request and repeat.
+  Feature and SoD writes also check registry and toggle changes. A rejected
+  SoD transition uses the Edge `Admin.SodModeConflictBody` JSON contract.
 
 ## Slice `terms-remaining` groups
 
@@ -79,37 +111,35 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 | `domains` (`src/domains.rs`) | `/admin/domains` list, get, create, update, delete (5) | ON |
 | `alerts` (`src/alerts.rs`) | `/admin/alerts`, `ack`, `unsuppress`, `config` get/put (5) | ON |
 | `monitor` (`src/monitor.rs`) | `/admin/monitor/live`, `/admin/reports/summary` (2) | ON |
-| `apps` (`src/apps.rs`) | `/admin/apps`, `operations`, `recover` (3) | ON |
+| `apps` (`src/apps.rs`) | `GET /admin/apps` (read-only); `operations`, `recover` (410 Gone retired) | ON |
 | `federation` (`src/federation.rs`) | `/admin/federation/peers` list, upsert, delete (3) | ON |
 | `dns` (`src/dns.rs`) | `/admin/dns/records`, `/admin/dns/verify` (2) | ON |
 | `branding` (`src/branding.rs`) | `/admin/branding` get, post (2) | ON |
-| `setup` (#364, `platform_terms.rs`) | `GET /setup/status` (1) | ON |
+| `setup` (#364, `src/http/terms/mod.rs`) | `GET /setup/status` (1) | ON |
 | `terms` aliases (#363, `bins/auth/src/issuance.rs`) | `GET /terms/pending`, `POST /terms/accept` (2) | ON (`rust-auth`) |
 
-Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`bins/gateway/src/auth_admin.rs`).
+Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`crates/admin-adapters/src/auth_admin.rs`).
 
-`GET /setup/status` (#364) is public (no session, no gate) under Go's `setupLimit` (60 per
-minute per IP, the front-door bucket). It counts `users` on the worker credential
-(`DB_WORKER_DSN`, so a native-RLS request pool cannot make a configured system look empty):
-`{"initialized":false}` only for an empty table, the mux's bare 404 for any user or a failed
-count. Go pins `/setup` at the root and also serves it through the literal `/api` mount, so
-`inventory.rs` (`PINNED_AND_MOUNTED`) claims both spellings for the native row.
-All groups live behind one intercept, `bins/gateway/src/platform_terms.rs`, whose action table
-adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`.
+The public `GET /setup/status` route (#364) allows 60 requests per minute per IP at
+the front door. The worker checks the number of users before exposing the probe
+and reads again to cover initialization in flight. An existing account on the first
+read or a failure on either read returns 404. The JSON flag `initialized` is false
+after two empty reads and true if an account appeared between reads. The root
+and literal `/api` mounts use the same handler. HEAD omits the body.
+`crates/admin-adapters/src/platform_terms.rs` dispatches to the handlers in
+`src/http/terms/`.
 
 ### Group `terms`
 
-- Gates mirror `RequirePermAudited`: reads need `access.policy_read`, writes
-  `access.policy_write`; a refusal writes the durable `console.denied` row and answers the
-  bare 403. The oracle adapter is its own intercept (`PlatformTermsRoute`).
-- Create, update and delete are Go's whole transaction (row write plus core audit row), so
-  each is one reducer call (`rust_platform_tou_create|update|delete`, pgTAP
-  `rust_platform_tou.pg`). A database error (duplicate name/version/lang, an `int4`
-  overflowing `version`, a NUL byte) is Go's 500 `request failed`; a missing id is 404
-  `terms_of_use not found` with nothing written.
-- Bodies decode like `json.Decoder.Decode` (case-folded keys, `null` keeps the zero value,
-  only integer versions, first value only, 1 MiB cap). `created_at` renders as Postgres'
-  `created_at::text`. The oracle pins the next generated id at 9200 and seeds 9101+.
+- Reads require `access.policy_read` and writes require `access.policy_write`.
+  A refusal records `console.denied` and returns 403.
+- Each write uses its `rust_platform_tou_create`, `rust_platform_tou_update` or
+  `rust_platform_tou_delete` reducer to commit the document and audit together.
+  A missing document returns 404. A duplicate name, version and language fails
+  the transaction and returns 500. See `rust_platform_tou.pg`.
+- Require one UTF-8 object up to 1 MiB with exact field names, no duplicates,
+  no embedded NUL and a positive signed 32-bit integer version. Invalid input
+  returns 400. Render `created_at` with PostgreSQL's `created_at::text`.
 
 ### Groups added by #443 (all 27 system-features routes are ON)
 
@@ -125,7 +155,7 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
   shared across `/health` and `/admin/health` via one `setjoin_static::health::HealthGate`
   (#295). The ok-to-error `system.health_alert` goes through the optional `health::Alerts`
   observer that the gateway wires to the shared dispatcher (#457; one transition tracker shared
-  with the public `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`,
+  with the public `/health`, `bins/setjoind/tests/health_alerts_recorded.rs`). Probes (`sfu`,
   `egress`, `asr`) run when the LiveKit environment configures them; their error text is Rust's
   own. A `health_history` row with NULL `details` renders `""` instead of failing with 500
   (#236).
@@ -137,96 +167,113 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
 
 ## Slice `webhooks` (#302)
 
-Go's `admin.WebhooksHandler`. Reads gate on `requireSystemPerm`, create/delete/rotate on
-`requireSystemConfig` (a refusal writes `console.denied` and answers the bare 403). List and
-deliveries filter to `scope = 'organization' OR user_id = actor` (#240, pinned in
-`divergences.json`); delete and rotate are creator-only (`id AND user_id` in the same WHERE, so
-another admin's subscription is a 404). Non-numeric `{id}` segments on deliveries/delete/rotate
-return 400 `invalid webhook id` (#240). Responses use Go's struct order and
-`omitempty` rules (`userId`, `responseCode`, `latencyMs`; `errorMessage` only when non-NULL);
-`eventTypes` decodes like `json.Unmarshal` into `[]string` (non-string elements become `""`,
-anything but an array `null`). Create validates in Go's order, decodes with case-folded keys,
-and enforces SSRF/scheme URL validation (400 `invalid webhook url` for non-http(s), loopback,
-private, metadata, or `localhost` targets, #240).
+Reads require a System console permission. Mutations require `system.config`.
+Denials write `console.denied` and return a 403 problem. Lists and deliveries
+show organization-wide subscriptions and the actor's own subscriptions (#240).
+Delete and rotate require both the subscription ID and its creator. Other
+actors see 404. A malformed ID gives 400. Reads omit absent optional fields
+and preserve zero counters. A stored event list must be an array of strings.
+A malformed row fails the whole read.
+
+Create accepts exactly one JSON object with `url`, `eventTypes` and optional
+`scope`. It rejects duplicate or unknown keys, nulls, positional arrays,
+trailing data and non-string event names. URLs must pass the existing
+scheme and destination checks (#240).
 
 - **Secrets** (`webhook_secret.rs`): `SecretCodec` seals the generated 32-byte hex secret as an
   EK01 column envelope (`config-secret::seal_column`, master = `JWT_SECRET` raw bytes, key id
   `v1`); an unknown key id or empty master fails closed. The plaintext is returned once.
   `load_subscription_secret` reads sealed `secret_enc`/`prev_secret_enc` (`key_id = "v1"`) and fails
   closed on unsealed plaintext rows (`#758` retired lazy reseal). `sign` is the `v1,t=,sig=` HMAC header (secret >= 32 bytes).
-- **Rotate** keeps Go's outcomes with one fewer transaction: read the secret cells under the
-  actor, open and re-seal the previous value in Rust, then ONE `UPDATE` pinned to id, user and
+- **Rotate** reads the stored values under the
+  actor, seals the previous value in Rust, then issues one `UPDATE` pinned to id, user and
   the three cells read; a concurrent rotation matches nothing and the loop re-reads (5 tries,
   then 500), so rotations still serialize. A reducer cannot do this (the master key never
   enters SQL), so no new reducer and no bypass follow-up.
-- Delivery (dispatcher, executor, `webhook-publications`, `webhook-retry`) lives in the
-  gateway: `bins/gateway/DOX.md` "Webhook delivery".
-- Oracle: `tests/platform_webhooks.rs` (`platform_webhooks_oracle/`), goldens
-  `webhooks-<action>-<case>.json`; every stored envelope is opened and classified
-  (`<returned>`, `<seed:old>`, ...) so Go-sealed rows are opened by Rust.
-  Go quirks mirrored: a body that is not an object decodes to a 400 `url and eventTypes
-  required`; a url with markup renders `\u003c`-escaped.
+- `src/webhook.rs` owns dispatch, execution and both workers. Durable claims
+  must fit the executor's available slots and commit successfully before
+  secret lookup or delivery. Validate every ID, attempt, operation UUID and
+  request body before commit. Require nonblank URL and event identity, and
+  an object whose optional `id` and `type` match the claim. A malformed late
+  claim rolls back the batch.
+  If confirmation fails, a committed lease follows normal retry and expiry rules. The
+  gateway supplies SQL, sealed-secret decoding and the outbound HTTP client.
+- Legacy and durable delivery perform HTTP outside database locks. Under a
+  live lease, `webhook_delivery_settle` records a `webhook/dispatch` receipt
+  with its opaque digest in one row on a 2xx success. An unfollowed 302 ends delivery successfully
+  without a receipt. Refusals and failures never prove acceptance. The
+  [worker tests](../../../bins/setjoind/tests/webhook_workers_recorded.rs)
+  check each response and the total number of receipts per tick.
+- Webhook payloads keep JSON numbers and string content intact. Delivery
+  previews store up to 1024 bytes of UTF-8. They drop a partial character
+  at the byte limit and use `[non-text response]` for malformed or NUL data.
+- Native `platform_webhooks` cases check responses, persistence, receipts and
+  audit at each attempt. In isolated tests, rotation must preserve the exact
+  previous value, including on a second call. Never log returned values.
 
-## Oracle
+## Verification
 
-`tests/platform_oracle/mod.rs` is the shared harness: personas are governed role groups, the
-Go oracle runs behind the front door in record mode, goldens live in
-`tests/conformance/platform/goldens/`, faults are real triggers (no-audit, no-notify,
-double-bump) or planted rows (no-tenant-filter). Catalog entries are regenerated from the
-test files by the notes' `plat1/catalog.py` and `plat1b/catalog.py`; group 1b's per-action
-requests, seeds and recorded tables live in `tests/platform_oracle/b.rs`. Goldens replay byte
-for byte after masking run-specific values, except the reviewed Go map-derived storage
-topology ordering in `storage-order-review.json` (#459); that comparator only sorts the
-listed arrays and retains the raw Go response.
+The [gateway fixture](../../../bins/setjoind/tests/platform_oracle/mod.rs)
+seeds governed role groups and disposable accounts. Use
+[suite_serial_platform](../../../bins/setjoind/tests/suite_serial_platform.rs)
+for live requests through the mounted routes. Compare the complete reply,
+both accounts' rows, operation receipts, audit and notifications with the
+seed and the requested change. Check generated identifiers against their
+source records and verify refusal and recovery on the same listener.
+The [security checks](updates-security.DOX.md) cover deployment and airgap
+scope, input handling, remote command fencing and rollback floors.
 
 ## Slice `updates-deploy` (#300)
 
-Own adapter `bins/gateway/src/platform_updates.rs` (a separate intercept, so this slice and
-`system-features` own disjoint arms), `platform_upgrades.rs` for the upgrade console, and
-oracle cases through `tests/platform_oracle/updates.rs` (a table of requests, personas, seeds
-and the effect table; `{{timeline}}` and `{{now+Nh}}` body tokens; run-time timestamps,
-installation ids and preview digests are scrubbed). Gates: `requireSystemPerm`,
-`requireSystemConfig` (`SYSTEM_CONFIG`), `requireSystemUpgrade` (`SYSTEM_UPGRADE`); none is
-org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse it. Exception (#539): the jobs-storage scan/reconcile/migrate/cancel routes also need an organization-wide `system.config` grant (see storage.DOX.md).
+`src/http/updates.rs` handles a separate intercept with disjoint actions
+from `system-features`. The public transactional upgrade console was
+removed in #778. Host packages and `setjoinctl upgrade` own activation.
+The deploy wizard has no package activation privileges.
+The `setjoind` target `suite_serial_platform` uses the live gateway and PostgreSQL
+fixtures in `tests/platform_oracle/updates.rs`. Check the `platform_updates`
+cases for admin responses, database state, receipts, audit, notifications
+and successful reads on the same gateway after a failed request.
+History, summary and device reads require a System console permission.
+Auto-update and maintenance-window writes require `system.config`.
+Client push and retired check/apply/rollback calls require `system.upgrade`. Deploy and airgap
+upload also require organization-wide reach under [the route gates](updates-security.DOX.md).
+The separate [storage operations](storage.DOX.md) require an organization-wide
+`system.config` grant for scan, reconcile, migrate and cancel (#539).
 
 | Group | Routes | State |
 | --- | --- | --- |
 | `retired` (`platform_retired`) | auto-update and maintenance-window GET/PUT, upgrade check/apply/rollback: Go's typed 410 (7) | ON |
 | `updates` (`src/updates.rs`, `platform_updates`) | upgrade history, `/admin/updates/{summary,devices,push}` (4) | ON |
-| `upgrades` (`src/upgrades.rs`, `platform_upgrades`) | console, recovery-context, intent read/diagnostics/cancel/request, preview, challenge issue and complete, recovery-set, restore-proof (11) | ON |
-| recovery incidents (7), deploy wizard (3), appcast, airgap upload, `/updates/{slug}/{filename}` (#455) | 13 | ON |
+| deploy wizard (3), appcast, airgap upload, `/updates/{slug}/{filename}` (#455) | 6 | ON |
 
 - `retired`: the 410 problem carries Go's type, title, `instance` (the path without `/api`),
-  remediation and `Content-Language` from `Accept-Language`.
-- `updates`: upgrade history remains org-wide. Device summary/list reads honor a
-  domain-scoped caller's reach under the owner-approved #456/#512 security fix. The two
-  scoped replay cases retain hash-pinned Go baselines and exact reviewed expectations in
-  `tests/conformance/platform/divergences.json`; the shared `common::golden_doc` loader
-  validates the approval and baseline digest. Post-Go fixes (#238, pinned in `divergences.json`):
-  upgrade history treats NULL `downtime_ms` as 0 without truncating rows; `summary` coalesces
-  NULL `platform` to `"unknown"` with deterministic ordering; `devices` returns all paged rows
-  with independent nullable fields, real RFC 3339 `last_seen`, and `"devices":[]` when empty.
-  Push runs on the worker credential in one atomic CTE statement that enqueues a durable
-  `updates.push_notify` job via `work_enqueue` and emits `pg_notify('update_available', <count>)`,
-  answering 204 on commit (500 on rollback, 503 on unknown). Body cap is 16 MiB here.
-- `upgrades`: every route calls one `upgrade_*` reducer with the verified actor (never a
-  request field) and writes its JSONB verbatim, no trailing newline; SQL NULL is an empty 200
-  body. Writes are one receipted statement. Updater codes BZ242-BZ251 classify like
-  `reducererr.WriteClassified`; any other fault is the fixed 500. `requireReason` reads
-  `audit_policy.reason_required_areas` for `system` and writes the durable
-  `sensitive_action.reason_missing` row before its 400. The body decoder mirrors
-  `decodeUpgradeJSON` (64 KiB, one object, case-folded strict fields, RFC 3339 times,
-  Go `uuid.Parse` forms). `preview` success is recorded with a seeded release; challenge and
-  intent success need the preview digest of a live run and are recorded only as the reducer's
-  refusals (no signed catalog is seeded). `challenges/complete` ports Go's
-  `VerifyFreshAAL2` over the verified token (`acr` aal2, `jti`, `iat` within 5 min, `mfa`
-  marker, two known factors, at most 16 distinct `amr`) and the SHA-256 session and factor
-  bindings, so it needs no new token plumbing.
+  host package instructions and `Content-Language` from `Accept-Language`.
+- `GET /api/admin/system/upgrade/status` returns the 50 newest attempts
+  across the organization. An empty history is `[]`. A NULL `downtime_ms`
+  renders as zero and a NULL `completed_at` stays null.
+- `GET /api/admin/updates/summary` and `GET /api/admin/updates/devices`
+  cover only the caller's permitted domains (#456, #512). Summary counts
+  group missing versions and platforms as `"unknown"`. An empty fleet
+  has zero totals and null distributions. The device list returns
+  `"devices":[]` when empty. Missing text or `last_seen` values render as
+  empty strings. Present timestamps use RFC 3339.
+- All three reads require [complete results](../../pg/DOX.md#complete-query-results-760).
+  Statement, transaction or decoding failures return the HTTP 500
+  `database error` problem and discard any accumulated rows or counts.
+- `POST /api/admin/updates/push` accepts one UTF-8 JSON object up to 16 MiB.
+  Require a nonempty `device_ids` array of positive signed 64-bit integers.
+  Optional `version` and `message` strings default to empty when omitted.
+  Reject nulls, embedded NUL, unknown or repeated keys, and trailing values
+  with 400 before enqueueing. Field names are case-sensitive.
+  One atomic worker statement enqueues a durable `updates.push_notify` job
+  via `work_enqueue` and emits `pg_notify('update_available', <count>)`.
+  The response is 204 on commit, 500 on rollback and 503 on unknown outcome.
 
 ## Slice `jobs-storage` (#301)
 
-Gateway adapter `bins/gateway/src/platform_jobs.rs`; crate modules `jobs.rs` and
-`storage.rs`. Gates mirror Go: `requireMailPerm` (`MAIL_CONSOLE`, any of five) for the
+`src/http/jobs.rs` owns the handlers. `src/jobs.rs` and `src/storage.rs`
+supply the database operations. `src/storage_runtime.rs` drives on-demand
+work through the gateway's storage and worker adapters. Gates mirror Go: `requireMailPerm` (`MAIL_CONSOLE`, any of five) for the
 queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 `requireRolesManage` for bulk-role detail and retry. A refusal writes Go's
 `console.denied` row and answers the bare 403; handler errors are Go's `WriteProblem`
@@ -234,7 +281,7 @@ queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 
 - `jobs`: summary and list call the F3 reducers (`get_queue_summary`, `list_queue`) on the
   worker executor (cross-tenant by design). List items are the reducer's jsonb text,
-  compacted and HTML-escaped as `json.Marshal` renders a `RawMessage`; `limit` and
+  compacted without rewriting strings. `limit` and
   `offset` follow `ParseLimitOffset(50, 200)`. Journal retry is one receipted
   `repend_dead_journal_row` call (0 rows is 404). Bulk-role detail writes `row_to_json`
   bytes verbatim. Bulk-role retry is Go's `UPDATE .. WHERE id AND status='error'` plus the
@@ -246,228 +293,184 @@ queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 - Storage status, DR start/reconcile and migration start/cancel are owned by the process
   runtime (#459); lifecycle, transports and oracles: [storage.DOX.md](storage.DOX.md).
 
-## Slice `acme-control` (#305; ACME retired in #560)
+## Slice `acme-control` (#305)
 
-Auxiliary listener the gateway never mounts publicly (`listener` `control` in the inventory, ON as
-`local-rust`; its oracle is the Go-recorded goldens named in each entry's `oracle_goldens`, checked
-by `scripts/guards/check-gofree-oracle-adequacy.py` like the captions bot). Built-in ACME :80,
-`setjoin-acme.socket`, `crates/acme`, and the `acme-renewal` worker were retired in Release N+1
-(`#560`; `bins/gateway/src/acme.rs` now enforces a fail-closed startup error directing operators to
-`docs/guides/EDGE_TLS_ACME_MIGRATION.md`).
+`RUST_WORKERS_ON=setup-control` enables the local Unix socket. The gateway
+never mounts these handlers publicly. The listener in
+`crates/http-adapters/src/setup_control.rs` uses a 0600 socket, tightens a
+loose directory to 0750 and refuses relative paths, non-socket files and
+active sockets. For the two setup operations an unset token returns 503. The handler checks
+`X-Setup-Token` before reading the body. Both operations refuse a populated
+system and require primary storage.
 
-- **Setup control socket** (`bins/gateway/src/setup_control.rs`, restore engine in
-  `setjoin-backup::restore`): `RUST_WORKERS_ON=setup-control`. Socket 0600 (born 0700), directory
-  0750, refuses a relative path, a non-socket path and an active socket; `X-Setup-Token` compared
-  constant-time, empty token answers 503; preflight/restore refuse once any user exists.
+`src/setup_control.rs` accepts one JSON object up to 1 MiB. Keys are exact
+and case-sensitive. Malformed input, duplicate or unknown fields, positional
+arrays, nulls and incorrect types return 400 before any restore job. The
+`bucket`, `access_key` and `secret_key` strings are required, and `type` is
+`full`, `config` or `blobs`. The storage driver validates `provider`,
+`endpoint` and `region`. Omitted `hashes` selects the manifest inventory.
+
+Preflight reads the backup manifest without claiming a job. Restore uses
+`setjoin-backup::restore` to claim one job, apply eligible settings through
+`restore_config_apply` and copy verified objects. A configuration or
+manifest failure returns 500. Individual blob errors are reported in
+the 200 response and mark the job failed. See
+[the Unix socket tests](../../../bins/setjoind/tests/setup_control_recorded.rs)
+for response, job, quarantine, notification and object checks against
+disposable PostgreSQL and local storage.
+
+### Operator backup evidence (#778)
+
+The same Unix listener exclusively serves `GET /operator/backup/context`,
+`GET /operator/backup/recovery-sets/{id}`, `POST /operator/backup/recovery-sets`
+and `POST /operator/backup/restore-proofs`. The setup token, empty-system
+gate and primary store apply only to setup. The operator dispatcher requires
+kernel peer UID 0 or the service effective UID and one verified admin bearer.
+The HTTP host shares its verifier and transaction factory at startup. A
+workers-only process needs `AUTHSERVER_JWKS_URL` and `DB_DSN` in addition to
+the worker credential. Missing authentication configuration fails closed.
+
+Require live, unconfined global `system.upgrade` authority. Each reducer
+rechecks that authority. The authenticated principal binds the actor.
+Return the compiled `sourceReleaseId` in context. A missing UUID returns
+404. Accept canonical nonzero UUIDs and one strict JSON object up to 64 KiB
+per write. Require the exact same 8 to 1024 safe characters in `reason` and
+`X-Audit-Reason`. PostgreSQL owns freshness, exact replay, audit and
+notification. Verify the committed tuple through a separate read. The
+operator CLI owns full backup verification. A recovery point alone cannot
+attest to an isolated restore.
+
+The built-in ACME listener, `setjoin-acme.socket`, `crates/acme` and the
+`acme-renewal` worker were retired in Release N+1 (#560). `src/acme.rs`
+directs operators to `docs/guides/EDGE_TLS_ACME_MIGRATION.md`.
 
 ## Terms-remaining groups (#303)
 
-Shared: gates are Go's per-route middleware, resolved live by `authority()` (`MAIL_CONSOLE`,
-`DOMAINS_WRITE`, `LOGS_CONSOLE` (`audit.read`, org-wide only: a domain-scoped admin is refused
-with the durable `console.denied` row), `SECURITY_WRITE`, `APPS_VIEW`, `APPS_MANAGE`,
-`FEDERATION_MANAGE`, `MAIL_PIPELINE`). No new reducer: every write is Go's single statement or
-one existing reducer, run as a receipted command with the verified actor.
+Each handler resolves live permissions and runs its writes as receipted commands
+for the verified actor. Domain scope applies in both the handler and the SQL
+predicate. An organization-wide console denial records `console.denied`.
 
-- `domains`: Go writes through the pool with no audit; a domain-scoped principal is checked in
-  the handler and again in the write's WHERE (R3). Names are trimmed and lower-cased, then
-  `validate.ValidateDomain`. Post-Go fixes (#243, pinned in `divergences.json`): `Get` scans
-  nullable DNS columns (`dkim_selector`, `spf_record`, `dmarc_rua`, `dmarc_ruf`) as optional
-  fields and answers 200 instead of 500; `PUT` maps SQLSTATE `23505` unique violations
-  (duplicate name or second primary domain) to `409 Conflict`; `DELETE` of a missing id returns
-  `404 Not Found` instead of `204`.
-- `alerts`: reads are `audit.read`; `config` is one `jsonb_each` upsert standing for Go's pgx
-  batch (one implicit transaction); values are re-marshalled like `json.Marshal` of a decoded
-  `any`. Post-Go fixes (#243, pinned in `divergences.json`): `List` scans nullable `details`
-  as optional (omitting `lastError` instead of truncating the list) and propagates scan errors
-  as 500; `GetConfig` escapes `_` (`LIKE 'hc\_%' ESCAPE '\' OR key LIKE 'alert\_%' ESCAPE '\'`)
-  so `hcX*`/`alertX*` keys do not leak; `ack`/`unsuppress` enforce a 64 KiB body cap and
-  `SetConfig` enforces a 1 MiB body cap.
-- `monitor`: live counters run on the worker credential (`messages` is RLS) and ignore errors
-  as Go does (zero, `null` lists). Post-Go fix (#243): live threat counters query real schema
-  columns/tables (`auth_event_log` `event = 'login_failed'` on `occurred_at` for `authFailures`,
-  and `message_trace` `event = 'spam_filtered'` on `occurred_at` plus `messages.spam_headers`
-  `RBL_*` entries for `rblBlocks`) instead of nonexistent `traced_at` / invalid enum values.
-- `apps`: one reducer call per route; reads need `apps.view|apps.manage`, writes
-  `apps.manage` plus the `apps` required-reason policy. Bodies are strict (unknown field,
-  trailing value, 64 KiB cap), the raw `request` member is passed to the reducer verbatim.
-- `federation`: reads on the worker credential (the table is deny-all RLS), writes are the
-  existing `federation_peer_set` and `federation_peer_delete` reducers; the real X.509 parse
-  (`x509-parser`, Go's `pem.Decode` first-block rule) and the `FEDERATION_LOCAL_DOMAIN` refusal
-  stay in the adapter. The list writes its `federation_peers_list` audit row best effort.
-- `dns`: verification asks `dns::Resolver` (hickory; `/etc/resolv.conf` in production, one
-  fixed server in tests) and renders Go's `lookup <name> on <server>: <reason>` text.
-  Post-Go fix (#243, #303 item 3): DKIM selector reads join `domain_signing_keys.domain_id`
-  against `domains.id` (`lower(d.name) = lower($1)` and `active = true`) and propagate DB
-  errors as 500 instead of querying a nonexistent `domain` column and ignoring errors.
-- `branding`: multipart read as `ParseMultipartForm(2 MiB)` (query values come first; a bad
-  query escape fails the form), logo to `branding/logo` in object storage. Post-Go fix (#243,
-  pinned in `divergences.json`): `brand_name` and `brand_logo_url` are JSON-string-encoded
-  before upserting into `system_config.value` (`jsonb`), and DB errors / unknown commit outcomes
-  propagate instead of being silently ignored.
+- Domain names use lowercase ASCII with validated labels, including the V325
+  internationalized suffix form. Optional DNS columns may be null. Conflicting
+  names and a second primary domain return 409. Missing deletes return 404.
+- Alert reads require organization-wide `audit.read`. Missing details omit
+  `lastError`. Read or decode failures return 500. Config uses literal `hc_`
+  and `alert_` prefixes. One `jsonb_each` upsert preserves numeric precision.
+  Acknowledgement and unsuppression accept up to 64 KiB. Config accepts 1 MiB.
+- Monitor sections use exact comma-separated names. A missing or empty selector
+  requests all sections. The report period defaults to seven days and accepts
+  one integer from 1 through 90. Reject repeated or invalid selectors. Both
+  endpoints fail the request on any query or decode failure. The dashboard
+  timestamp is UTC. The published `goroutines` count measures live Tokio tasks.
+  Authentication failures come from `auth_event_log`. RBL counts use
+  `message_trace` and the messages' `RBL_*` headers.
+- Curated app reads require `apps.view` or `apps.manage`. Writes require
+  `apps.manage` and an audit reason under the apps policy. The 64 KiB request
+  accepts one typed object and preserves the raw `request` member for the reducer.
+- Federation requires `federation.manage`. A list requires a committed
+  `federation_peers_list` audit. Peer writes use `federation_peer_set` and
+  `federation_peer_delete`. The handler rejects the local domain and verifies
+  that a supplied anchor is one complete PEM-encoded X.509 certificate.
+- DNS reads require a single canonical domain. Verification uses the system
+  resolver and reports public errors. The active signing key joins by domain ID.
+  Test resolvers use assigned loopback UDP ports.
+- Branding requires a bounded multipart form. Upload the logo to `branding/logo`.
+  Save the name and URL as JSON strings. Propagate read, write and uncertain
+  commit results.
 
-Oracle (the `dns` cases need root for the fake zone server on 127.0.0.77:53): `tests/platform_oracle/<group>.rs` hold the case tables, `terms.rs::run` is the shared
-runner (placeholders `{a_domain}`..., run-specific ids/dates/uuids masked, fake zone server
-for DNS, fake S3 capture for branding). Pinned routes (`scripts/api-pinned-prefixes.txt`) are sent at the root (`api-alias` labels through `/api`); a `!` fill is a verbatim path, a subtree pattern takes the fill as its rest; `origin`/`authorization` case headers replace the defaults (empty omits; `{token-…}` markers expand to forged tokens); `rate-limit` cases spend Go's budget first (the replay installs the front door's route budgets); `setup`/`auth-admin` replays install the native root mux and assert nothing reached Go. `setup.rs` stages the empty table by moving `users` aside and the failed count with a raising view; cleanup restores both.
+The native platform tests use actual HTTP replies and PostgreSQL rows. They
+compare final state, audit, receipts, notifications and object writes for each
+request. Root and alias routes follow `scripts/api-pinned-prefixes.txt`.
+The local S3 fixture records the bytes sent by the branding handler.
 
 ## Security fix (#456, owner-approved 2026-11-05)
-`updates::summary` and `updates::devices` take `reach` (the caller's user id when it is domain scoped, else 0) and count only devices of users it reaches (`admin_can_reach_perm` with `SYSTEM_CONSOLE`); Go listed every tenant's devices. Mutant `updates-devices-unscoped`; test `secfix6.rs::update_devices_are_confined_to_the_callers_reach`. Upgrade intents are system objects, not tenant data, and stay readable by any `system.upgrade` holder.
-
-## Recovery administration (#455)
-
-`bins/gateway/src/platform_recovery_admin.rs` extends the existing updates-deploy adapter.
-The worker credential executes the existing recovery reducers; the verified token supplies
-its actor. Storage/continuity readiness comes from the same F16 startup configuration;
-`feature.client_recovery_ingest` also gates the handler. Permission middleware runs first.
-The incident list preserves Go's limit, cursor and status validation, raw JSONB bytes, and
-BZ003's historic send-as problem detail. Its five HTTP oracle cases live in
-`tests/platform_recovery_admin.rs` through the existing Platform harness (success, invalid
-limit, scoped denial, populated filtering and status mutant). These adapters are native and qualified by the individually selectable
-`platform_qualification` HTTP floors. All 35 updates-deploy registrations are ON.
-
-The native read adapter also serves continuity signals and incident artifacts using their
-worker-only reducers. The read oracle has ten tests, including the three floor cases and
-status mutants for every read, missing incidents, and Go's compact/URN/wrapped UUID aliases
-plus nil rejection. Identifier parsing is shared through `contracts::ids::go_uuid`; no
-family crate supplies this helper. All updates-deploy requests use native Rust adapters.
-
-
-Approval and closure are native writes through the same adapter. Go's reason-policy
-middleware runs before readiness; the handler then decodes one strict 1 MiB JSON object,
-validates the path/reason and calls one existing worker reducer through `upgrades::write`.
-The actor comes only from verified auth; a commit with unknown outcome uses the shared
-non-success response. Closure recordings include the active upload's abortion, the
-incident row, core audit and `mail_recovery_incident_changed`; repeated calls preserve
-Go's replay result and unchanged effects. The harness observes extra tables separately
-and normalizes user and mailbox identities using distinct currencies. The HTTP oracle checks the committed rows, audit and notifications for each write.
-
-Incident opening uses `mail_recovery_incident_open` with canonical mailbox
-scope and evidence, bounded expiry and the existing fresh two-factor AAL2 check. SHA-256
-binds the verified user, token id, issued time and canonical incident UUID using Go's
-recovery protocol string. Fourteen immutable Go cases cover scope/evidence failures,
-strong-auth refusal, approval, UUID canonicalization and replay. The harness verifies the
-stored binding and exact expiry against the sent bearer/body before masking dynamic data.
-Recovery HTTP cases also cover request and authority edge conditions.
-
-Artifact acceptance uses `mail_recovery_artifact_ingest`: a strict resolution
-and exact reason precede one receipted reducer call with the verified actor. Eleven Go
-cases include cross-domain refusal, malware/approval eligibility, fork consent and replay.
-Snapshots cover quarantine, ledger, messages, tags, tag membership, attachments, content
-blobs, mailbox state and JMAP journal, plus audit and both notification channels. The
-harness verifies newly generated message/audit references before normalizing them;
-preexisting fixture identities derive from BEFORE rows, and tied membership rows sort
-canonically. Frozen recordings remain immutable. Quota baseline is the fixture's two
-accounted ten-byte messages, matching Go's startup refresh.
-
-Recovery readiness now includes a process-local feature snapshot. Startup subscribes on
-`DB_DIRECT_DSN` before loading; each `config_changed` hint and reconnect reloads the
-worker's authoritative row (notification payloads never supply values). A failed reload
-closes admission; connection loss retains the last snapshot until reconciliation, as Go.
-The listener stops on adapter shutdown or last-owner drop and runs alongside Go's local
-cache until Go deletion. Recovery HTTP tests include disabled intake,
-silent notification loss, invalid cursor/status and a 4 KiB chunked list response (the
-shared JMAP response helper already owns Go's 2 KiB framing threshold).
+`updates::summary` and `updates::devices` take `reach` (caller user id
+for a scoped grant, otherwise 0). Count only devices within reach through
+`admin_can_reach_perm` and `SYSTEM_CONSOLE`. Use `suite_misc` group
+`secfix6::update_devices_are_confined_to_the_callers_reach`.
 
 ## Airgap updates (#455)
 
 `airgap::Store` owns the local `/var/lib/setjoin/updates` index. Startup reads the trimmed
 `OFFLINE_UPDATE_TRUST_ROOTS` path (default `/etc/setjoin/offline-update-roots.json`), using
-foundation `release-format` for purpose-separated Ed25519 verification. Missing roots
+`src/airgap/offline.rs` for detached Ed25519 verification of Go-compatible
+canonical target bytes. Only production `offline-update` roots are accepted.
+Server package roots have no role here. Missing roots
 leave an empty readable store; malformed roots disable the store. Sidecars enter the
 servable map only after signed metadata matches every persisted target field. Authenticated
 expired sidecars still raise the per-slug rollback floor. Consumption checks expiry again.
-The public appcast uses Go struct field order and HTML escaping; HEAD is Go's plain 405.
-`tests/platform_airgap.rs` records/replays a real independent ring-signed sidecar and byte
-fixture, scoped/public access and invalid method, plus a status mutant and unchanged disk
-snapshots. All three airgap routes are ON after their recorded qualification passes.
+The public appcast rejects HEAD with 405. The file adapter resolves only
+the admitted slug and filename, rechecks expiry and supports conditional
+requests and single and multipart ranges. HEAD returns 405. Stream at most 64 KiB per
+frame. Dropping the body closes the file.
 
-The native public file adapter resolves only the currently admitted slug/filename and
-rechecks signed expiry. It preserves Go's download headers, conditional requests and
-single/multipart byte ranges, streaming at most 64 KiB per frame. Gateway transport
-helpers supply the existing Go validator/date/range grammar; dropping the body closes
-the file. The five-test airgap suite includes nine file recordings (public scoped access,
-missing target, range/error, 304, HEAD, expired and tampered sidecars) and both status
-mutants. A separate HEAD recording checks the original Content-Length=19; the older
-invalid-method fixture retains its immutable normalized length.
-
-The native upload adapter requires live `system.upgrade` (Go permits a scoped holder),
-reads at most 100 MiB of multipart data through multer, and preserves query-value
-precedence, first file/value selection and Go's validation order. The store stages a
+Upload requires an organization-wide `system.upgrade` grant. Read at most
+100 MiB of multipart data. Query values take precedence. The store stages a
 0600 file, syncs it, proves size/hash and the offline signature, then holds its write lock
 while checking the per-slug version floor, 20 GiB quota and 10% filesystem reserve
 (safe rustix). Atomic rename publishes bytes and a synced 0640 sidecar; replaced filenames
-are removed and the newest three targets per platform retained. The in-memory floor
-survives pruning; restart rebuilds only from surviving sidecars, mirroring Go's known
-persistence defect. Sidecar-publication failure removes the new destination, matching Go.
-Seven HTTP tests pass over all three airgap routes, including twelve upload recordings,
-per-route status mutants, disk snapshots, signature/hash/rollback/refusal cases and a
-fresh frozen-Go verification run. No archive extraction or database mutation is involved.
+are removed and the newest three targets per platform retained. Persist
+the [rollback floor](updates-security.DOX.md) before exposing the upload.
+Restore the prior bundle if sidecar publication fails. `platform_airgap`
+checks an independently signed sidecar, response headers, file bytes,
+ranges, invalid inputs, scoped refusal, signatures, hashes and filesystem
+effects. Upload involves no archive extraction or database mutation.
 
 ## Deploy wizard (#455)
 
 `deploy::Wizard` restores `deployment_steps` through the worker credential at process
-startup and owns a process-local status snapshot. `system.upgrade` gates the HTTP read;
-Go permits scoped holders and ignores its query input. Restored running steps render as
-failed; any nonempty persisted output/error is replaced with Go's withheld-detail note.
-Restore does not mutate the stored rows or recover node credentials/start time. The
-five frozen-Go status cases cover restoration, empty state, scope, ignored invalid query
-and permission denial, plus the native status mutant.
-
+startup and owns a process-local status snapshot. Require organization-wide
+`system.upgrade` for status, start and cancel. Restored running steps render
+as failed. Suppress persisted output and error detail. Restore leaves stored
+rows unchanged and cannot recover node credentials or the start time.
+`platform_deploy` covers restored and empty status, invalid requests and
+permission checks.
 
 The native start/cancel adapter owns an asynchronous run beyond the HTTP response.
 Reset cancels and drains for ten seconds; unconfirmed remote termination fences future
-runs for the lifetime of the process. Dropping/shutting down the adapter cancels its run.
-The status projection never emits inline credentials. The existing one-statement worker
-upsert carries the verified actor; Go's `ok` status violates the table CHECK and is
-intentionally ignored, so successful progress remains process-local. No schema changes.
+runs across restarts through `deploy_remote_fence`. Shutdown cancels the
+active run. Status omits inline credentials. Worker writes carry the
+verified actor and persist successful steps as `done`.
 
 `deploy/ssh.rs` uses russh with an exact pinned OpenSSH public key or host certificate.
 Certificate algorithms are offered before bare keys, and failover known_hosts carries the
 same canonical configured pin. RSA private signing
 uses OpenSSL; ssh-key's RSA feature supplies public decoding/verification only. Seven
-stages use the frozen command strings and the three verbatim deployment assets in
+stages use the reviewed command strings and three deployment assets in
 `deploy/assets/`. The credentials callback re-reads the original operator configuration
 layers for each SeaweedFS configuration step without publishing a config reload.
 `tests/platform_oracle/deploy.rs` owns three SSH peers, checks the authenticated key,
 records commands without executing them, and can hold a command for cancellation/fence
-observations. Go recordings include full success, malformed key/nodes, scope and denial,
-and cancel during an active command, idle cancel, ignored body and fenced restart.
-All three deployment routes are ON. The 46-case `platform_qualification` target names
-success, scoped/cross-tenant and invalid-input floors for all thirteen #455 routes, plus
-repeated mutators. Replays use no Go upstream and assert the F08 proxy counter is zero.
-Each route also has a changed-status mutant; recovery open/close/accept plant real
-notification suppression and prove that the immutable effect oracle rejects it.
+observations. Check success, malformed nodes or keys, denied access,
+active and idle cancellation and fenced restart. Filter
+`suite_serial_platform` by `platform_qualification::` for individual
+success, cross-tenant, invalid-input and repeated mutation checks.
 
-Deployment JSON consumes Go's first value and preserves existing struct fields when a
-repeated `nodes` array omits them or supplies null. The duplicate-array recording checks
-both the public node projection and the resulting SSH commands and failed-step row.
-SSH output and failed-step/log strings retain raw bytes through structural redaction,
-exact-secret replacement and Go's 4096-byte retention limit. Status JSON uses Go's
-per-invalid-byte `\ufffd` escapes; the one-statement upsert binds bytes and validates them
-with PostgreSQL `convert_from(..., 'UTF8')`, preserving Go's rejection of invalid text.
+Deployment requests must be one UTF-8 object within 1 MiB, with exactly
+three named node objects. Reject duplicate fields, positional arrays and
+unknown properties before changing wizard state. Check verification output
+as UTF-8. Redact diagnostics before projection. Withhold malformed text in
+full and serialize status with ordinary JSON. Signed release bytes keep their
+own format.
 The RSA peer case authenticates only the public half of the checked-in 2048-bit
 `tests/conformance/platform/ssh/client-rsa.pem` test key, generated with OpenSSL. It runs
-all seven stages through Go and Rust; production RSA private operations stay in OpenSSL.
-Recovery transaction faults use the real PostgreSQL wire: each of open, approve, close
-and accept loses COMMIT before transmission and after PostgreSQL commits. HTTP remains
-503 with the operation ID; a fresh receipt lookup resolves the outcome without replay.
-Committed row/audit/notification effects match the Go success recording exactly; aborted
-transactions retain the seed and publish no audit or notifications. Every proxy is joined
-or aborted on cleanup.
-Late statement failures are injected immediately before each reducer's final success
-return, after its writes/audit/notify. All four routes must return500 and leave the seed,
-audit, notification streams and durable receipts unchanged. The harness restores and
-byte-checks the exact original function definition on cleanup; production SQL is unchanged.
-Airgap fixtures accept `GOFREE_AIRGAP_FIXTURE_ROOT` as their temporary parent on shared
-hosts. Both Go and Rust use the same real filesystem; every fixture has an owned nonce
-path, resource-ledger entry and Drop cleanup. Product paths, quota/free-space checks and
-immutable expectations remain the same.
-The legacy recovery-set and restore-proof UUIDs are authored fixture inputs and stay
-exact in effects, audit and notifications; the generated-UUID mask excludes only those
-two fixed values. A changed relationship therefore still fails the recorded oracle.
-Recovery-context replay validates the actual HTTP `schemaVersion` against the live
-`schema_migrations` maximum before projecting that environment value in comparison views.
-The projection applies symmetrically to immutable old recordings and Go verification;
-request/recovery-set schema fields stay exact. A real HTTP response mutant changes the
-version and must fail the independent DB binding before normalization.
+all seven stages through the test peers. Production RSA private operations
+stay in OpenSSL.
+
+The [client notification tests](../../../bins/setjoind/tests/platform_updates.rs)
+cut the connection before COMMIT and after PostgreSQL commits. Both require
+503 and an operation ID. A committed operation has exactly one matching
+receipt, queue entry and work notification. Failed writes to the receipt
+or outbox return 500 and roll back all effects. Read the durable state
+through a new database connection and check devices through a fresh
+gateway after each fault. Run `platform_updates::push_fault_` in
+`suite_serial_platform` on isolated databases.
+
+Airgap fixtures accept `GOFREE_AIRGAP_FIXTURE_ROOT` as the temporary
+parent. Each case owns its directory and cleanup.
+The [Unix socket tests](../../../bins/setjoind/tests/setup_control_recorded.rs)
+exercise role changes, denied peers, replay, read-back, proof linkage and
+the verified actor. The [retirement tests](../../../bins/setjoind/tests/platform_retired.rs)
+check public rejection through the host.
 
 Storage execution additions (#459): [storage contract](storage.DOX.md).

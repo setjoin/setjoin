@@ -1,5 +1,5 @@
-//! LIST, STATUS, CREATE, DELETE, RENAME, CLOSE and EXPUNGE (#345): a port of
-//! frozen Go's handlers of the same names, wire quirks included (DOX.md).
+//! Folder hierarchy and status, mutable folder operations and the
+//! selected mailbox's purge and close behavior (#345).
 use crate::session::{split_args, Session};
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, Rejection, StatementFailure, Type};
 use std::{
@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Bound for the one CLOSE/EXPUNGE/folder-mutation transaction (Go bounds it only by the pool).
+/// Bound for the one CLOSE/EXPUNGE/folder-mutation transaction.
 const PURGE_DEADLINE: Duration = Duration::from_secs(30);
 
 enum DeleteAbort {
@@ -22,7 +22,7 @@ impl From<StatementFailure> for DeleteAbort {
     }
 }
 
-/// `strings.EqualFold` (simple folding, approximated by lowercase equality).
+/// Case-insensitive comparison for selected names.
 pub(crate) fn equal_fold(a: &str, b: &str) -> bool {
     a.chars()
         .flat_map(char::to_lowercase)
@@ -55,8 +55,7 @@ impl Session {
             self.reply(tag, "NO Server error");
             return;
         };
-        // The settings read ignores its error and a missing row leaves Go's
-        // zero values (so no row means "show everything", not "subscribed only").
+        // Without a settings row, LIST includes all exposed folders.
         // Run under UserPrincipal (app.current_user_id only) so secondary owned
         // mailboxes' exposed tags remain visible under V287 FORCE RLS on `tags`.
         let (mut expose_all, mut sub_only, mut exposed, mut separator) =
@@ -181,13 +180,24 @@ impl Session {
             self.reply(tag, "NO Authentication required");
             return;
         }
-        let first = args.split(' ').next().unwrap_or("");
-        let folder = crate::session::canonical_mailbox(first.trim_matches('"'));
-        let wants_highestmodseq = args
-            .get(first.len()..)
-            .unwrap_or("")
-            .split(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
-            .any(|tok| tok.eq_ignore_ascii_case("HIGHESTMODSEQ"));
+        let Some((mailbox, items)) = args.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        else {
+            self.reply(tag, "BAD Missing STATUS items");
+            return;
+        };
+        let folder = crate::session::canonical_mailbox(mailbox.trim_end().trim_matches('"'));
+        if folder.is_empty() {
+            self.reply(tag, "NO No such mailbox");
+            return;
+        }
+        let items = items
+            .split_ascii_whitespace()
+            .map(str::to_ascii_uppercase)
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            self.reply(tag, "BAD Missing STATUS items");
+            return;
+        }
         let (Some(tx_factory), Some(user_principal)) = (self.tx_factory(), self.user_principal())
         else {
             self.reply(tag, "NO No such mailbox");
@@ -225,21 +235,27 @@ impl Session {
         if next < 1 {
             next = 1;
         }
-        if wants_highestmodseq {
-            // RFC 7162 §3.1: STATUS (... HIGHESTMODSEQ) is a CONDSTORE-enabling command.
-            // If a mailbox is already selected on first activation, emit untagged HIGHESTMODSEQ.
+        let mut data = Vec::with_capacity(items.len());
+        for item in &items {
+            let value = match item.as_str() {
+                "MESSAGES" => total,
+                "UNSEEN" => unread,
+                "UIDVALIDITY" => validity,
+                "UIDNEXT" => next,
+                "HIGHESTMODSEQ" => highest_modseq,
+                _ => {
+                    self.reply(tag, "BAD Unknown STATUS item");
+                    return;
+                }
+            };
+            data.push(format!("{item} {value}"));
+        }
+        if items.iter().any(|item| item == "HIGHESTMODSEQ") {
+            // RFC 7162 §3.1 enables CONDSTORE only for a valid request.
             self.activate_condstore().await;
         }
-        let line = if wants_highestmodseq {
-            format!(
-                "* STATUS \"{folder}\" (MESSAGES {total} UNSEEN {unread} UIDVALIDITY {validity} UIDNEXT {next} HIGHESTMODSEQ {highest_modseq}) \r\n"
-            )
-        } else {
-            format!(
-                "* STATUS \"{folder}\" (MESSAGES {total} UNSEEN {unread} UIDVALIDITY {validity} UIDNEXT {next}) \r\n"
-            )
-        };
-        self.out.extend_from_slice(line.as_bytes());
+        let folder = folder.replace('\\', "\\\\").replace('"', "\\\"");
+        self.reply("*", &format!("STATUS \"{folder}\" ({})", data.join(" ")));
         self.reply(tag, "OK STATUS completed");
     }
 
@@ -253,7 +269,7 @@ impl Session {
             self.reply(tag, "BAD Missing mailbox name");
             return;
         }
-        // Go refuses these five and nothing else (Junk and Starred pass).
+        // Reserve the five built-in system names.
         if is_system_name(&name.to_lowercase()) {
             self.reply(tag, "NO Cannot create system mailbox");
             return;
@@ -272,7 +288,6 @@ impl Session {
                 "INSERT INTO tags (mailbox_id, name, tag_type, sort_order, imap_expose) \
                  VALUES ($1, $2, 'user', 999, TRUE) ON CONFLICT (mailbox_id, name) DO NOTHING",
                 &[(&mailbox, Type::INT8), (&name, Type::TEXT)],
-                None,
                 |_| Ok(()),
             )
             .await;
@@ -388,7 +403,6 @@ impl Session {
                     (&mailbox, Type::INT8),
                     (&old, Type::TEXT),
                 ],
-                None,
                 |_| Ok(()),
             )
             .await;

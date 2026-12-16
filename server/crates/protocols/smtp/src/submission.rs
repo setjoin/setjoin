@@ -1,8 +1,7 @@
-//! SMTP submission (MSA, port 587): a port of frozen Go's `SubmissionServer`
-//! (#501). AUTH PLAIN/LOGIN only after STARTTLS, the shared threat gate (#420),
+//! SMTP submission (MSA, port 587): #501. AUTH PLAIN/LOGIN only after STARTTLS, the shared threat gate (#420),
 //! `PolicyGate` + `TxFactory` + `MailboxPrincipal` `SubmitCapability`
 //! enforcement, envelope-from ownership, `smtp_submission_send` and the
-//! post-commit event. There is no proxy and no switch back to Go.
+//! post-commit event.
 //!
 //! Authentication post-checks, principal minting (`UserPrincipal`,
 //! `MailboxPrincipal` -> `SubmitCapability`), sender authorization, and
@@ -11,7 +10,8 @@
 //! (which is explicitly `REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO
 //! setjoin_worker` for cross-mailbox local recipient delivery) and pre-auth
 //! credential/rate-limit bookkeeping run on `WorkerPool`.
-use crate::{framing, reducer_reply};
+use crate::{framing, message, reducer_reply};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use setjoin_authz::{
@@ -67,7 +67,6 @@ impl<F: Fn(&str) -> bool + Send + Sync> Flags for F {
 
 const MAX_RECIPIENTS: usize = 1000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-const CONTINUATION_CAP: usize = 8192;
 
 pub struct Submission {
     db: WorkerPool,
@@ -85,7 +84,7 @@ pub struct Submission {
 }
 
 impl Submission {
-    /// `Unwired` threat policy mirrors Go's nil interceptor (fixtures only); the
+    /// `Unwired` threat policy is only for fixtures. The
     /// gateway refuses to activate a listener without the shared gate and
     /// `TxFactory` (`with_tx_factory`).
     pub fn new(db: WorkerPool) -> Self {
@@ -156,7 +155,7 @@ impl Submission {
         self.starttls = Some(tls);
         self
     }
-    /// Go `SetTLS`: STARTTLS backed by `setjoin_tls::ReloadingPem` hot-reload.
+    /// STARTTLS backed by `setjoin_tls::ReloadingPem` hot-reload.
     pub fn with_starttls_files(mut self, cert: PathBuf, key: PathBuf) -> Result<Self, String> {
         self.starttls = Some(crate::tls::server_config(&cert, &key)?);
         Ok(self)
@@ -244,8 +243,7 @@ impl Submission {
             registry_release: None,
             closer: Arc::new(close_tx),
         };
-        // A registry revocation drops the whole session future, closing the socket
-        // like Go's `conn.Close()` from `ProtocolSessionRegistry`.
+        // A registry revocation drops the whole session future, closing the socket.
         tokio::select! {
             r = self.commands(&mut state) => r,
             _ = close_rx.changed() => Ok(()),
@@ -268,13 +266,15 @@ impl Submission {
                             c.reply(500, "5.5.2 Line too long").await?;
                             continue;
                         }
-                        Ok(framing::Line::Bytes(line)) => line,
+                        Ok(framing::Line::Invalid) => {
+                            c.reply(500, "5.5.2 Invalid command line").await?;
+                            continue;
+                        }
+                        Ok(framing::Line::Command(line)) => line,
                     },
                 };
-            let split = line.iter().position(|&b| b == b' ');
-            let cmd = String::from_utf8_lossy(&line[..split.unwrap_or(line.len())]).to_uppercase();
-            let arg: &[u8] = split.map(|i| &line[i + 1..]).unwrap_or(&[]);
-            match cmd.as_str() {
+            let (command, arg) = line.split_once(' ').unwrap_or((&line, ""));
+            match command.to_ascii_uppercase().as_str() {
                 "EHLO" => {
                     let mut text = String::from(
                         "250-mailserver\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n",
@@ -303,7 +303,7 @@ impl Submission {
                             .await?;
                         return Ok(());
                     };
-                    // Go replaces its textproto reader, discarding pipelined bytes.
+                    // Discard buffered plaintext at the TLS boundary.
                     let stream = std::mem::replace(
                         &mut c.io,
                         BufReader::new(Box::new(tokio::io::join(
@@ -331,8 +331,8 @@ impl Submission {
                     }
                     self.auth(c, arg).await?;
                 }
-                "MAIL" => self.mail(c, arg).await?,
-                "RCPT" => self.rcpt(c, arg).await?,
+                "MAIL" => self.mail(c, arg.as_bytes()).await?,
+                "RCPT" => self.rcpt(c, arg.as_bytes()).await?,
                 "DATA" => {
                     if !self.data(c).await? {
                         return Ok(());
@@ -354,63 +354,61 @@ impl Submission {
 
     // ---- AUTH ----------------------------------------------------------
 
-    async fn auth(&self, c: &mut State, arg: &[u8]) -> io::Result<()> {
-        let arg = String::from_utf8_lossy(arg).into_owned();
-        let mut fields = arg.split_whitespace();
+    async fn auth(&self, c: &mut State, arg: &str) -> io::Result<()> {
+        let mut fields = arg.split_ascii_whitespace();
         let Some(mech) = fields.next() else {
             return c.reply(501, "Syntax error").await;
         };
+        let response = fields.next();
+        if fields.next().is_some() {
+            return c.reply(501, "Syntax error").await;
+        }
         match mech.to_ascii_uppercase().as_str() {
-            "PLAIN" => {
-                // #309 item 4: accept `AUTH PLAIN` without trailing space (triggers 334
-                // continuation) and case-insensitive `auth plain <b64>`.
-                let b64 = fields.next().unwrap_or("").to_string();
-                self.auth_plain(c, b64).await
-            }
-            "LOGIN" => self.auth_login(c).await,
+            "PLAIN" => self.auth_plain(c, response).await,
+            "LOGIN" if response.is_none() => self.auth_login(c).await,
+            "LOGIN" => c.reply(501, "Syntax error").await,
             _ => c.reply(504, "Mechanism not supported").await,
         }
     }
 
-    async fn auth_plain(&self, c: &mut State, mut b64: String) -> io::Result<()> {
-        if b64.is_empty() {
-            c.reply(334, " ").await?;
-            b64 = c.continuation().await?.unwrap_or_default();
-        }
-        let Some(data) = decode_std(&b64) else {
+    async fn auth_plain(&self, c: &mut State, response: Option<&str>) -> io::Result<()> {
+        let encoded = match response {
+            Some(text) => Some(text.to_string()),
+            None => c.continuation("").await?,
+        };
+        let Some(data) = encoded.and_then(|s| STANDARD.decode(s).ok()) else {
             return c.reply(501, "Invalid base64").await;
         };
-        // RFC 4616: authzid\0authcid\0passwd
-        let text = String::from_utf8_lossy(&data).into_owned();
-        let parts: Vec<&str> = text.split('\0').collect();
-        if parts.len() != 3 {
+        // RFC 4616: optional authzid, non-empty authcid and non-empty password.
+        let Ok(data) = std::str::from_utf8(&data) else {
+            return c.reply(501, "Invalid PLAIN format").await;
+        };
+        let mut parts = data.split('\0');
+        let (Some(authzid), Some(email), Some(password), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return c.reply(501, "Invalid PLAIN format").await;
+        };
+        if email.is_empty() || password.is_empty() {
             return c.reply(501, "Invalid PLAIN format").await;
         }
-        if !parts[0].is_empty() && parts[0] != parts[1] {
+        if !authzid.is_empty() && authzid != email {
             return c.reply(501, "Authorization identity not supported").await;
         }
-        let (email, password) = (parts[1].to_string(), parts[2].to_string());
-        self.check_password(c, &email, &password).await
+        self.check_password(c, email, password).await
     }
 
     async fn auth_login(&self, c: &mut State) -> io::Result<()> {
-        c.reply(334, "VXNlcm5hbWU6").await?;
-        let user = c.continuation().await?.unwrap_or_default();
-        let username = decode_std(&user).unwrap_or_default();
-        c.reply(334, "UGFzc3dvcmQ6").await?;
-        let pass = c.continuation().await?.unwrap_or_default();
-        let password = decode_std(&pass).unwrap_or_default();
-        self.check_password(
-            c,
-            &String::from_utf8_lossy(&username),
-            &String::from_utf8_lossy(&password),
-        )
-        .await
+        let Some(username) = c.login_field("VXNlcm5hbWU6").await? else {
+            return c.reply(501, "Invalid LOGIN response").await;
+        };
+        let Some(password) = c.login_field("UGFzc3dvcmQ6").await? else {
+            return c.reply(501, "Invalid LOGIN response").await;
+        };
+        self.check_password(c, &username, &password).await
     }
 
-    /// `pwhash.LogAuthEvent`: unknown providers are never logged; a toggle
-    /// checker applies only where Go passed one.
-    #[allow(clippy::too_many_arguments)]
+    /// Persist the authentication outcome using a supported provider name.
     async fn log_event(
         &self,
         c: &mut State,
@@ -419,7 +417,6 @@ impl Submission {
         provider: &str,
         email: &str,
         ip: &str,
-        checked: bool,
     ) {
         let valid = matches!(
             provider,
@@ -437,7 +434,6 @@ impl Submission {
         if !valid {
             return;
         }
-        let _ = checked;
         let email = (!email.is_empty()).then_some(email);
         let ip = (!ip.is_empty()).then_some(ip);
         let _ = c
@@ -480,7 +476,7 @@ impl Submission {
             let (action, delay) = gate.intercept(&meta).await;
             match action {
                 ThreatAction::Reject => {
-                    self.log_event(c, None, "login_failed", "threat", email, &ip, true)
+                    self.log_event(c, None, "login_failed", "threat", email, &ip)
                         .await;
                     return c.reply(421, "Authentication temporarily unavailable").await;
                 }
@@ -488,19 +484,19 @@ impl Submission {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    self.log_event(c, None, "login_failed", "threat", email, &ip, true)
+                    self.log_event(c, None, "login_failed", "threat", email, &ip)
                         .await;
                     return c.reply(421, "Authentication temporarily unavailable").await;
                 }
                 ThreatAction::RateLimited => {
-                    self.log_event(c, None, "login_failed", "rate_limit", email, &ip, true)
+                    self.log_event(c, None, "login_failed", "rate_limit", email, &ip)
                         .await;
                     return c.reply(421, TOO_MANY).await;
                 }
                 ThreatAction::Allow => {}
             }
         }
-        // Defence-in-depth counters that Go keeps beside the interceptor.
+        // Apply account and source counters independently of the gate.
         let ip_key = format!("ip:{ip}");
         if let Ok(rows) = c
             .query(
@@ -526,24 +522,13 @@ impl Submission {
                 return c.reply(421, TOO_MANY).await;
             }
         }
-        // #393 item 1: route credential verification through the shared
-        // `setjoin_authz::basic::verify_with_dummy` check with TOTP refusal
-        // and constant-time dummy hashing (F7/N3).
+        // #393 item 1: shared TOTP refusal and constant-time dummy hashing.
         let Some(policy) = ProtocolSurface::SmtpSubmission.basic_policy() else {
             return c.reply(454, "4.7.0 Temporary authentication failure").await;
         };
-        let run_dummy = !crate::mutants::on("smtp-no-dummy-hash");
         let verdict = match self.tx_factory.as_ref() {
             Some(tx) => {
-                setjoin_authz::basic::verify_with_dummy(
-                    tx,
-                    &self.passwords,
-                    email,
-                    password,
-                    policy,
-                    run_dummy,
-                )
-                .await
+                setjoin_authz::basic::verify(tx, &self.passwords, email, password, policy).await
             }
             None => setjoin_authz::basic::Verdict::Refused,
         };
@@ -565,7 +550,6 @@ impl Submission {
                             "conditional_access",
                             email,
                             &ip,
-                            true,
                         )
                         .await;
                         c.clear_auth();
@@ -579,7 +563,7 @@ impl Submission {
             }
             setjoin_authz::basic::Verdict::AccountPassword(verified) => {
                 let user = verified.user_id;
-                self.log_event(c, Some(user), "login", "bcrypt", email, &ip, true)
+                self.log_event(c, Some(user), "login", "bcrypt", email, &ip)
                     .await;
                 self.webhook(true, email, "bcrypt", &ip).await;
                 c.clear_auth();
@@ -596,7 +580,6 @@ impl Submission {
                             "conditional_access",
                             email,
                             &ip,
-                            true,
                         )
                         .await;
                         c.clear_auth();
@@ -608,7 +591,7 @@ impl Submission {
                 self.admit(c, user, email, authenticated_at).await
             }
             setjoin_authz::basic::Verdict::Refused => {
-                self.log_event(c, None, "login_failed", "bcrypt", email, &ip, true)
+                self.log_event(c, None, "login_failed", "bcrypt", email, &ip)
                     .await;
                 self.webhook(false, email, "bcrypt", &ip).await;
                 if let Some(gate) = &self.gate {
@@ -641,7 +624,7 @@ impl Submission {
             }
         };
         // Wave 1.4 (#542) security fix: release any previous slot on re-AUTH
-        // before acquiring the new identity's slot (fixes Go's ConnTracker leak).
+        // before acquiring the new identity's slot.
         c.slot = None;
         match self.users.try_acquire(user) {
             Ok(slot) => {
@@ -809,7 +792,10 @@ impl Submission {
         if c.to.len() >= MAX_RECIPIENTS {
             return c.reply(452, "Too many recipients").await;
         }
-        c.to.push(mime::extract_addr(&arg[3..]));
+        let Ok(recipient) = String::from_utf8(mime::extract_addr(&arg[3..])) else {
+            return c.reply(501, "Syntax error").await;
+        };
+        c.to.push(recipient);
         c.reply(250, "OK").await
     }
 
@@ -825,7 +811,7 @@ impl Submission {
         }
         c.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
             .await?;
-        // No spill and no admission semaphore: Go reads the frame with io.ReadAll.
+        // Submission has its own connection limits and message cap.
         let unlimited = Arc::new(tokio::sync::Semaphore::new(
             tokio::sync::Semaphore::MAX_PERMITS,
         ));
@@ -862,8 +848,13 @@ impl Submission {
     /// True only when the send reducer committed; every failure replies itself.
     async fn submit(&self, c: &mut State, data: Vec<u8>) -> io::Result<bool> {
         let mut msg = data;
-        let subject = mime::go_lossy(&mime::extract_header(&msg, "Subject"));
-        let mut message_id = mime::go_lossy(&mime::extract_header(&msg, "Message-Id"));
+        let Some(headers) = message::Headers::parse(&msg) else {
+            c.reply(554, "5.6.0 Invalid message headers").await?;
+            return Ok(false);
+        };
+        let subject = headers.subject;
+        let mut message_id = headers.message_id;
+        let mut from_addr = headers.from;
         if message_id.is_empty() {
             use ring::rand::SecureRandom;
             let mut id = [0u8; 8];
@@ -891,7 +882,6 @@ impl Submission {
         let user = submit_cap.actor().get();
         let mailbox = submit_cap.mailbox().get();
         {
-            let (_, from_addr) = mime::parse_from(&mime::extract_header(&msg, "From"));
             let auth_email = tx_factory
                 .run_user_read_pipelined(
                     user_principal,
@@ -902,8 +892,7 @@ impl Submission {
                 .ok()
                 .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()));
             if let Some(auth_email) = auth_email.filter(|e| !e.is_empty()) {
-                let from_text = mime::go_lossy(&from_addr);
-                if !from_text.eq_ignore_ascii_case(&auth_email)
+                if !from_addr.eq_ignore_ascii_case(&auth_email)
                     && mime::extract_header(&msg, "Sender").is_empty()
                 {
                     let mut prefixed = format!("Sender: <{auth_email}>\r\n").into_bytes();
@@ -912,17 +901,18 @@ impl Submission {
                 }
             }
         }
-        let in_reply_to = mime::go_lossy(&mime::extract_header(&msg, "In-Reply-To"));
-        let references = mime::go_lossy(&mime::extract_header(&msg, "References"));
-        let to_addrs = mime::parse_address_list(&mime::extract_header(&msg, "To"));
-        let cc_addrs = mime::parse_address_list(&mime::extract_header(&msg, "Cc"));
-        let bcc_addrs = mime::parse_address_list(&mime::extract_header(&msg, "Bcc"));
-        let has_attachments = msg
-            .windows(31)
-            .any(|w| w == b"Content-Disposition: attachment");
+        let in_reply_to = headers.in_reply_to;
+        let references = headers.references;
+        let to_addrs = headers.to;
+        let cc_addrs = headers.cc;
+        let bcc_addrs = headers.bcc;
+        let dlp_attachments = message::attachments(&msg);
+        let has_attachments = !dlp_attachments.is_empty()
+            || msg
+                .windows(31)
+                .any(|w| w == b"Content-Disposition: attachment");
         let raw_ref = format!("blobs/{}", hex(&Sha256::digest(&msg)));
 
-        let (_, mut from_addr) = mime::parse_from(&mime::extract_header(&msg, "From"));
         if from_addr.is_empty() {
             let rows = tx_factory
                 .run_user_read_pipelined(
@@ -938,7 +928,7 @@ impl Submission {
                 Some(email)
             });
             match resolved {
-                Some(email) => from_addr = email.into_bytes(),
+                Some(email) => from_addr = email,
                 None => {
                     c.reply(554, "5.3.0 Failed to resolve sender address")
                         .await?;
@@ -946,7 +936,6 @@ impl Submission {
                 }
             }
         }
-        let from_addr = mime::go_lossy(&from_addr);
         if let Some(blobs) = &self.blobs {
             if blobs.put(&raw_ref, &msg).await.is_err() {
                 c.reply(451, "4.3.0 Temporary storage failure").await?;
@@ -986,10 +975,20 @@ impl Submission {
             }
         }
         let _ = tx.set_skip_guc(WorkerSkipGuc::Fts, false).await;
-        let rcpts: Vec<String> = c.to.iter().map(|r| mime::go_lossy(r)).collect();
-        let envelope = Value::from(rcpts.clone()).to_string();
-        let body_text = mime::go_lossy(&mime::extract_body_text(&msg));
-        let body_html = mime::go_lossy(&mime::extract_body_html(&msg));
+        if !dlp_attachments.is_empty() {
+            let attachments_json = Value::Array(dlp_attachments).to_string();
+            if tx
+                .set_smtp_dlp_attachments(&attachments_json)
+                .await
+                .is_err()
+            {
+                let _ = tx.rollback().await;
+                c.reply(554, "5.3.0 Internal error").await?;
+                return Ok(false);
+            }
+        }
+        let envelope = Value::from(c.to.clone()).to_string();
+        let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;
         let none: Option<&str> = None;
         let rows = tx
@@ -1026,8 +1025,19 @@ impl Submission {
                 return Ok(false);
             }
         };
-        // Never acknowledge a lost commit; a dropped connection rolls back.
-        if tx.commit().await.is_err() {
+        let result = match rows.as_slice() {
+            [row] => crate::DataResult::decode(row),
+            _ => None,
+        };
+        let Some(result) = result else {
+            let _ = tx.rollback().await;
+            c.reply(554, "5.3.0 Internal error").await?;
+            return Ok(false);
+        };
+        if crate::accept_data(tx, setjoin_pg::MailEffect::SmtpSubmission)
+            .await
+            .is_err()
+        {
             c.reply(554, "5.3.0 Internal error").await?;
             return Ok(false);
         }
@@ -1044,18 +1054,11 @@ impl Submission {
                 return Ok(false);
             }
         }
-        let Some(row) = rows.first() else {
-            return Ok(true);
-        };
-        let sent: Option<i64> = row.try_get(0).unwrap_or(None);
-        let user_subject: Option<i64> = row.try_get(1).unwrap_or(None);
-        let mailbox_subject: Option<i64> = row.try_get(2).unwrap_or(None);
-        let enrolled: bool = row.try_get(3).unwrap_or(false);
-        if sent.is_some() && !enrolled {
+        if result.message.is_some() && !result.enrolled {
             if let (Some(events), Some(user), Some(mailbox)) =
-                (&self.events, user_subject, mailbox_subject)
+                (&self.events, result.subject_user, result.subject_mailbox)
             {
-                for rcpt in &rcpts {
+                for rcpt in &c.to {
                     events.sent(user, mailbox, &from_addr, rcpt).await;
                 }
             }
@@ -1077,7 +1080,7 @@ struct State {
     user_principal: Option<UserPrincipal>,
     submit_cap: Option<SubmitCapability>,
     from: Vec<u8>,
-    to: Vec<Vec<u8>>,
+    to: Vec<String>,
     slot: Option<UserSlot>,
     registry_release: Option<setjoin_threat::registry::SessionRelease>,
     closer: Closer,
@@ -1105,19 +1108,27 @@ impl State {
     async fn reply(&mut self, code: u16, text: &str) -> io::Result<()> {
         self.write(format!("{code} {text}\r\n").as_bytes()).await
     }
-    /// One AUTH continuation line (Go ignores the read error and uses ""). Lines
-    /// beyond the cap are drained and refused as invalid base64 (Go kept them
-    /// all in memory; recorded in `oracle/divergences.json`).
-    async fn continuation(&mut self) -> io::Result<Option<String>> {
-        let line = tokio::time::timeout(COMMAND_TIMEOUT, framing::command(&mut self.io)).await;
-        Ok(match line {
-            Ok(Ok(framing::Line::Bytes(b))) if b.len() <= CONTINUATION_CAP => {
-                Some(String::from_utf8_lossy(&b).into_owned())
-            }
-            Ok(Ok(framing::Line::Bytes(_) | framing::Line::TooLong)) => Some("!".into()),
-            _ => None,
-        })
+    /// Continuations use the same command bound and framing as AUTH.
+    async fn continuation(&mut self, challenge: &str) -> io::Result<Option<String>> {
+        self.reply(334, challenge).await?;
+        match tokio::time::timeout(COMMAND_TIMEOUT, framing::command(&mut self.io)).await {
+            Ok(Ok(framing::Line::Command(line))) => Ok(Some(line)),
+            Ok(Ok(framing::Line::TooLong | framing::Line::Invalid)) => Ok(None),
+            Ok(Ok(framing::Line::Eof)) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        }
     }
+
+    async fn login_field(&mut self, challenge: &str) -> io::Result<Option<String>> {
+        Ok(self
+            .continuation(challenge)
+            .await?
+            .and_then(|s| STANDARD.decode(s).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .filter(|s| !s.is_empty() && !s.contains('\0')))
+    }
+
     /// Worker-pool query helper for pre-auth and submission bookkeeping.
     async fn query(
         &mut self,
@@ -1131,20 +1142,6 @@ impl State {
 
 fn has_prefix(arg: &[u8], prefix: &[u8]) -> bool {
     arg.len() >= prefix.len() && arg[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// Go `base64.StdEncoding.DecodeString`: padded, trailing bits tolerated.
-fn decode_std(text: &str) -> Option<Vec<u8>> {
-    use base64::{
-        alphabet,
-        engine::{general_purpose::GeneralPurposeConfig, GeneralPurpose},
-        Engine,
-    };
-    const STD: GeneralPurpose = GeneralPurpose::new(
-        &alphabet::STANDARD,
-        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-    );
-    STD.decode(text.as_bytes()).ok()
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -1,5 +1,5 @@
 //! Attribute identifiers are a closed map; only assertion values enter SQL
-//! parameters. Preserve Go's dropped unsupported terms and substring semantics.
+//! parameters. Undefined terms use SQL NULL, including under NOT.
 use ldap3_proto::proto::LdapFilter;
 pub fn sql(f: &LdapFilter, ou: &str, start: usize, values: &mut Vec<String>) -> String {
     match f {
@@ -43,9 +43,11 @@ pub fn sql(f: &LdapFilter, ou: &str, start: usize, values: &mut Vec<String>) -> 
                 .collect::<String>();
             assertion(ou, name, &value, false, true, start, values)
         }
-        // Go labels `(attr=*)` as "presence", which filterToSQL drops; >=/<=
-        // and unsupported matching rules are likewise ignored.
-        _ => String::new(),
+        LdapFilter::Present(name) if name.eq_ignore_ascii_case("objectClass") => "TRUE".into(),
+        LdapFilter::Present(name) => assertion(ou, name, "", false, false, start, values),
+        // Unknown matching rules are Undefined, so a negation remains
+        // Undefined and cannot turn an unsupported assertion into a match.
+        _ => "NULL::boolean".into(),
     }
 }
 fn assertion(
@@ -92,7 +94,7 @@ fn assertion(
         ("contacts", "title") => "c.job_title",
         ("contacts", "o" | "company") => "c.company",
         ("contacts", "ou" | "department") => "c.department",
-        _ => return String::new(),
+        _ => return "NULL::boolean".into(),
     };
     if value.is_empty() {
         return format!("{col} IS NOT NULL");

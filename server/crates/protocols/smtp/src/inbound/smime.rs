@@ -1,7 +1,6 @@
 //! Pristine detached-CMS verification, then recipient-owned best-effort harvest.
 //! OpenSSL performs signature/digest and chain verification; no custom crypto.
 use super::Pipeline;
-use base64::Engine as _;
 use openssl::{
     pkcs7::{Pkcs7, Pkcs7Flags},
     stack::{Stack, StackRef},
@@ -35,7 +34,7 @@ impl Pipeline {
         msg: &[u8],
         harvest: bool,
     ) -> Option<Verdict> {
-        self.smime_checked(pool_db, to, from, msg, harvest, true)
+        self.smime_checked(pool_db, to, from, msg, harvest)
             .await
             .map(|(v, _)| v)
     }
@@ -46,7 +45,6 @@ impl Pipeline {
         from: &str,
         msg: &[u8],
         harvest: bool,
-        revocation: bool,
     ) -> Option<(Verdict, Vec<u8>)> {
         let (content, signature) = extract(msg)?;
         let domain = match to.rsplit_once('@') {
@@ -87,21 +85,19 @@ impl Pipeline {
         .ok()?;
         if verdict.status == "valid" {
             let fp = fingerprint(&verdict.leaf);
-            let revoked = revocation
-                && !crate::mutants::on("inbound-smime-ignore-revocation")
-                && crate::worker_query(
-                    pool_db,
-                    "SELECT EXISTS(SELECT 1 FROM smime_revocation_blocklist WHERE fingerprint=$1)",
-                    &[(&fp, Type::TEXT)],
-                )
-                .await
-                .ok()
-                .is_some_and(|r| r[0].get::<_, bool>(0));
+            let revoked = crate::worker_query(
+                pool_db,
+                "SELECT EXISTS(SELECT 1 FROM smime_revocation_blocklist WHERE fingerprint=$1)",
+                &[(&fp, Type::TEXT)],
+            )
+            .await
+            .ok()
+            .is_some_and(|r| r[0].get::<_, bool>(0));
             if revoked {
                 verdict.status = "untrusted";
                 verdict.leaf.clear();
                 verdict.anchor.clear();
-            } else if harvest && !crate::mutants::on("inbound-no-smime-harvest") {
+            } else if harvest {
                 // #325: resolve recipient via alias -> direct mailbox -> catch-all.
                 let owner = crate::delivery::resolve_recipient_mailbox(pool_db, to)
                     .await
@@ -158,23 +154,21 @@ fn verify_inner(
             }
         }
     }
-    // Go parses every embedded certificate, including unused ones.
+    // Require each embedded certificate to parse, including unused ones.
     for cert in embedded {
         certificate::parse(&cert.to_der().map_err(|_| ())?)?;
     }
     let empty = Stack::new().map_err(|_| ())?;
     let integrity_roots = store(embedded.iter().map(|c| c.to_owned()).collect(), clock)?;
-    if !crate::mutants::on("inbound-smime-ignore-integrity") {
-        signed
-            .verify(
-                &empty,
-                &integrity_roots,
-                Some(content),
-                None,
-                Pkcs7Flags::BINARY | Pkcs7Flags::NOVERIFY,
-            )
-            .map_err(|_| ())?;
-    }
+    signed
+        .verify(
+            &empty,
+            &integrity_roots,
+            Some(content),
+            None,
+            Pkcs7Flags::BINARY | Pkcs7Flags::NOVERIFY,
+        )
+        .map_err(|_| ())?;
     let signers = signed
         .signers(&empty, Pkcs7Flags::empty())
         .map_err(|_| ())?;
@@ -196,9 +190,6 @@ fn verify_inner(
         ..Default::default()
     };
     let mut trusted = bundled().clone();
-    if crate::mutants::on("inbound-smime-ignore-trust") {
-        trusted.extend(embedded.iter().map(|c| c.to_owned()));
-    }
     trusted.extend(
         roots
             .iter()
@@ -215,7 +206,7 @@ fn verify_inner(
         for (index, cert) in path.iter().enumerate() {
             let bytes = cert.to_der().map_err(|_| ())?;
             let parsed = certificate::parse(&bytes)?;
-            // Go checks EmailProtection EKU on every chain certificate, but does
+            // Apply EmailProtection EKU across the entire chain. Do
             // not enforce OpenSSL's additional S/MIME keyUsage/Netscape policy.
             if parsed
                 .extended_key_usage()
@@ -225,9 +216,9 @@ fn verify_inner(
                 return Ok(verdict);
             }
             if index + 1 < path.len() {
-                // Go rejects MD2/MD5/SHA1 chain signatures (a trust anchor's own
+                // Reject MD2/MD5/SHA1 chain signatures (a trust anchor's own
                 // self-signature is not verified). OpenSSL auth_level=0 permits
-                // Go's supported small public keys, so retain this policy here.
+                // small public keys, so enforce signature policy separately.
                 let oid = parsed.signature_algorithm.algorithm.to_id_string();
                 if matches!(
                     oid.as_str(),
@@ -246,11 +237,10 @@ fn verify_inner(
             anchor = path.last().ok_or(())?.to_der().map_err(|_| ())?;
         }
     }
-    if !crate::mutants::on("inbound-smime-ignore-from")
-        && (from.trim().is_empty()
-            || !emails
-                .iter()
-                .any(|e| setjoin_authz::address::equal_fold(e.trim(), from.trim())))
+    if from.trim().is_empty()
+        || !emails
+            .iter()
+            .any(|e| setjoin_authz::address::equal_fold(e.trim(), from.trim()))
     {
         return Ok(verdict);
     }
@@ -315,27 +305,6 @@ fn emails(cert: &x509_parser::certificate::X509Certificate<'_>) -> Vec<String> {
     }
     values
 }
-/// The pre-#544 pick: the first line starting exactly `Content-Type:` (case-sensitive,
-/// folding ignored). Kept only for the `smime-line-boundary` mutant.
-fn legacy_boundary(headers: &[u8]) -> Option<Vec<u8>> {
-    let mut boundary = None;
-    for line in headers.split(|b| *b == b'\n') {
-        if line.starts_with(b"Content-Type:") {
-            for part in line.split(|b| *b == b';') {
-                let part = setjoin_mime::trim_space(part);
-                if let Some(value) = part.strip_prefix(b"boundary=") {
-                    boundary = Some(value.trim_ascii().strip_prefix(b"\"").unwrap_or(value));
-                    boundary = boundary.map(|v| v.strip_suffix(b"\"").unwrap_or(v));
-                    break;
-                }
-            }
-        }
-        if boundary.is_some() {
-            break;
-        }
-    }
-    boundary.map(<[u8]>::to_vec)
-}
 fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     data.windows(needle.len()).position(|w| w == needle)
 }
@@ -344,8 +313,7 @@ fn separator(data: &[u8]) -> Option<(usize, usize)> {
         .map(|p| (p, 4))
         .or_else(|| find(data, b"\n\n").map(|p| (p, 2)))
 }
-/// Go's extractor is case-sensitive and splits on the literal boundary substring.
-/// Keep its framing semantics rather than substituting a more permissive walker.
+/// Extract only the detached signed entity and its signature.
 fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let (header_end, header_sep) = separator(data)?;
     let headers = &data[..header_end];
@@ -354,9 +322,7 @@ fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     {
         return None;
     }
-    let boundary = if crate::mutants::on("smime-line-boundary") {
-        legacy_boundary(headers)
-    } else {
+    let boundary = {
         // #544 (owner-approved security fix 2026-11-05): the body walkers (link
         // rewriting, phish banners) take the first Content-Type, case-insensitive and
         // unfolded (`setjoin_mime::extract_header`). Pick the boundary exactly the same
@@ -383,13 +349,11 @@ fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let boundary = boundary.filter(|b| !b.is_empty())?;
     let mut delimiter = b"--".to_vec();
     delimiter.extend_from_slice(&boundary);
-    if !crate::mutants::on("smime-line-boundary") {
-        // The preamble precedes the first delimiter and is never signed: text there is
-        // rendered by a walker framing the message differently.
-        let body = data.get(header_end + header_sep..)?;
-        if !find(body, &delimiter).is_some_and(|first| body[..first].trim_ascii().is_empty()) {
-            return None;
-        }
+    // The preamble precedes the first delimiter and is never signed: text there is
+    // rendered by a walker framing the message differently.
+    let body = data.get(header_end + header_sep..)?;
+    if !find(body, &delimiter).is_some_and(|first| body[..first].trim_ascii().is_empty()) {
+        return None;
     }
     let mut content = None;
     let mut signature = None;
@@ -405,13 +369,11 @@ fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         // a second signature part is unsigned bytes riding on a valid signature
         // (replay with an extra part). Such a message is not fully signed: no verdict,
         // so it is processed like unsigned mail.
-        if !crate::mutants::on("smime-trailing-parts-ignored") {
-            if closed && !part.trim_ascii().is_empty() {
-                return None;
-            }
-            if trimmed.starts_with(b"--") && !trimmed[2..].trim_ascii().is_empty() {
-                return None;
-            }
+        if closed && !part.trim_ascii().is_empty() {
+            return None;
+        }
+        if trimmed.starts_with(b"--") && !trimmed[2..].trim_ascii().is_empty() {
+            return None;
         }
         if trimmed.starts_with(b"--") {
             closed = true;
@@ -431,20 +393,15 @@ fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         if find(&lower, b"application/pkcs7-signature").is_some()
             || find(&lower, b"application/x-pkcs7-signature").is_some()
         {
-            let body: Vec<u8> = part[sep + len..]
-                .iter()
-                .copied()
-                .filter(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
-                .collect();
-            let engine = base64::engine::GeneralPurpose::new(
-                &base64::alphabet::STANDARD,
-                base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-            );
-            if signature.is_some() && !crate::mutants::on("smime-trailing-parts-ignored") {
+            if signature.is_some() {
                 return None;
             }
-            signature = Some(engine.decode(body).ok()?);
-        } else if content.is_some() && !crate::mutants::on("smime-trailing-parts-ignored") {
+            signature = Some(
+                setjoin_mime::TransferEncoding::Base64
+                    .decode(&part[sep + len..])
+                    .ok()?,
+            );
+        } else if content.is_some() {
             return None;
         } else if content.is_none() {
             let part = part

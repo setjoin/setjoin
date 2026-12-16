@@ -1,21 +1,13 @@
-//! Frozen-Go TLS negotiation policy, including rejection alerts and cipher changes on resumption.
+//! ARCH-040, RFC 8446 and RFC 7301. Observe the selected suite, ALPN and
+//! alerts at a real client, including across resumed handshakes.
 use rustls::{
     crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx},
     pki_types::{pem::PemObject, CertificateDer, ServerName},
-    ClientConfig, SupportedCipherSuite,
+    AlertDescription, CipherSuite, ClientConfig, HandshakeKind, ProtocolVersion,
+    SupportedCipherSuite,
 };
-use serde_json::{json, Value};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-struct Work(PathBuf);
-impl Drop for Work {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 #[derive(Clone)]
 struct Case {
     name: &'static str,
@@ -24,7 +16,7 @@ struct Case {
     p384: bool,
     alpn: &'static str,
 }
-fn cases() -> Vec<Case> {
+fn cases() -> [Case; 9] {
     let base = |name, version, ciphers| Case {
         name,
         version,
@@ -95,6 +87,8 @@ fn cases() -> Vec<Case> {
     alpn.alpn = "smtp";
     cases.push(alpn);
     cases
+        .try_into()
+        .unwrap_or_else(|_| panic!("nine TLS client offers required"))
 }
 #[derive(Debug)]
 struct NoClientCert;
@@ -136,34 +130,38 @@ fn config(
     cfg.alpn_protocols = vec![c.alpn.as_bytes().to_vec()];
     cfg
 }
-async fn connect(address: &str, cfg: ClientConfig) -> Value {
+async fn connect(
+    address: &str,
+    cfg: ClientConfig,
+    version: u16,
+) -> Result<(CipherSuite, HandshakeKind), AlertDescription> {
     let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
     match tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
     {
         Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
-            Some(rustls::Error::AlertReceived(alert)) => json!({"alert": u8::from(*alert)}),
+            Some(rustls::Error::AlertReceived(alert)) => Err(*alert),
             _ => panic!("unexpected TLS error: {e}"),
         },
         Ok(mut tls) => {
             let state = tls.get_ref().1;
-            let value = json!({
-                "cipher": format!("{:?}", state.negotiated_cipher_suite().unwrap().suite()),
-                "version": format!("{:?}", state.protocol_version().unwrap()),
-                "alpn": String::from_utf8_lossy(state.alpn_protocol().unwrap_or_default()),
-                "resumed": state.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
-            });
+            assert_eq!(state.alpn_protocol(), Some(b"h2".as_slice()));
+            assert_eq!(
+                state.protocol_version(),
+                Some(ProtocolVersion::from(version))
+            );
+            let suite = state.negotiated_cipher_suite().unwrap().suite();
+            let kind = state.handshake_kind().unwrap();
             let mut body = vec![];
             tls.read_to_end(&mut body).await.unwrap();
             assert_eq!(body, b"ok\n");
-            value
+            Ok((suite, kind))
         }
     }
 }
 async fn native(
-    files: &Work,
-    _c: &Case,
+    files: &Path,
     aes: bool,
 ) -> (
     String,
@@ -172,8 +170,8 @@ async fn native(
 ) {
     let front = setjoin_tls::Frontend::from_env_with_aes(
         &|key| match key {
-            "TLS_CERT" => Some(files.0.join("cert.pem").display().to_string()),
-            "TLS_KEY" => Some(files.0.join("key.pem").display().to_string()),
+            "TLS_CERT" => Some(files.join("cert.pem").display().to_string()),
+            "TLS_KEY" => Some(files.join("key.pem").display().to_string()),
             _ => None,
         },
         aes,
@@ -208,33 +206,11 @@ async fn native(
     (address, stop, task)
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn negotiations_and_resumption_match_go_policy() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .unwrap();
-    let work = Work(
-        root.join("test-results/gofree-tlsfront")
-            .join(format!("policy-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(work.0.join("cache")).unwrap();
-    let fixture: Value = serde_json::from_slice(
-        &std::fs::read(root.join("server/tests/conformance/tlsfront/tls13-resumed.json")).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        work.0.join("cert.pem"),
-        fixture["certificate_pem"].as_str().unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        work.0.join("key.pem"),
-        fixture["public_test_key_pem"].as_str().unwrap(),
-    )
-    .unwrap();
+async fn negotiates_policy_and_resumes_only_the_same_cipher_suite() {
+    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/tlsfront");
     let mut roots = rustls::RootCertStore::empty();
     roots
-        .add(CertificateDer::from_pem_file(work.0.join("cert.pem")).unwrap())
+        .add(CertificateDer::from_pem_file(work.join("cert.pem")).unwrap())
         .unwrap();
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
@@ -243,38 +219,41 @@ async fn negotiations_and_resumption_match_go_policy() {
     .build()
     .unwrap();
     let auth = Arc::new(NoClientCert);
-    let mut rows = vec![];
+    let mut tested = std::collections::BTreeSet::new();
     for aes in [true, false] {
         for c in cases() {
-            let (address, stop, task) = native(&work, &c, aes).await;
+            assert!(tested.insert((c.name, aes)), "duplicate client offer");
+            let (address, stop, task) = native(&work, aes).await;
             let cfg = config(&c, verifier.clone(), auth.clone());
-            let observed = vec![connect(&address, cfg).await];
+            let observed = connect(&address, cfg, c.version).await;
             let _ = stop.send(());
             task.await.unwrap();
-            rows.push(json!({"case": c.name, "aes": aes, "observation": observed}));
+            use AlertDescription::{HandshakeFailure, NoApplicationProtocol};
+            use CipherSuite::{
+                TLS13_AES_128_GCM_SHA256 as AES, TLS13_CHACHA20_POLY1305_SHA256 as CHACHA,
+            };
+            let expected = match c.name {
+                "tls12-chacha-refused" | "tls12-p384-refused" | "tls13-p384-refused" => {
+                    Err(HandshakeFailure)
+                }
+                "unmatched-alpn-refused" => Err(NoApplicationProtocol),
+                "tls12-aes128" | "tls12-server-order" => {
+                    Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+                }
+                "tls13-server-order" => Ok(AES),
+                "tls13-client-chacha-preference" => Ok(CHACHA),
+                "tls13-hardware-preference" => Ok(if aes { AES } else { CHACHA }),
+                other => panic!("unknown client {other}"),
+            };
+            assert_eq!(
+                observed,
+                expected.map(|suite| (suite, HandshakeKind::Full)),
+                "{} (hardware AES={aes})",
+                c.name
+            );
         }
     }
-    let path = root.join("server/tests/conformance/tlsfront/policy.json");
-    let golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    // Filter out the two cases retired in Release N+1 (#560):
-    // - `cold-certificate-alert`: required built-in ACME empty DirCache.
-    // - `tls13-same-hash-cipher-resumption`: required the retired `state.rs`
-    //   hack mutating pinned `rustls = "=0.23.46"` internal ServerSessionValue
-    //   cipher bytes; standard `rustls` compares exact suite IDs on resumption
-    //   (verified directly by `tls13_same_suite_resumes_and_cross_suite_falls_back_cleanly`).
-    let expected: Vec<Value> = golden["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| {
-            !matches!(
-                row["case"].as_str(),
-                Some("cold-certificate-alert" | "tls13-same-hash-cipher-resumption")
-            )
-        })
-        .cloned()
-        .collect();
-    assert_eq!(json!(expected), json!(rows));
+    assert_eq!(tested.len(), 18);
 
     // Verify standard rustls in-process Ticketer behavior: same-suite TLS 1.3
     // resumes, while cross-suite (same HKDF hash) falls back cleanly to a full
@@ -286,28 +265,35 @@ async fn negotiations_and_resumption_match_go_policy() {
         p384: false,
         alpn: "h2",
     };
-    let (address, stop, task) = native(&work, &probe, true).await;
+    let (address, stop, task) = native(&work, true).await;
     let first_cfg = config(&probe, verifier.clone(), auth.clone());
     let resume = first_cfg.resumption.clone();
-    let first = connect(&address, first_cfg).await;
-    assert_eq!(first["resumed"], false, "initial handshake: {first}");
+    assert_eq!(
+        connect(&address, first_cfg, probe.version).await,
+        Ok((CipherSuite::TLS13_AES_128_GCM_SHA256, HandshakeKind::Full))
+    );
 
     let mut same_cfg = config(&probe, verifier.clone(), auth.clone());
     same_cfg.resumption = resume.clone();
-    let second = connect(&address, same_cfg).await;
-    assert_eq!(second["resumed"], true, "same-suite resumption: {second}");
-    assert_eq!(second["cipher"], "TLS13_AES_128_GCM_SHA256");
+    assert_eq!(
+        connect(&address, same_cfg, probe.version).await,
+        Ok((
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            HandshakeKind::Resumed
+        ))
+    );
 
     let mut cross = probe.clone();
     cross.ciphers = vec![cs::TLS13_CHACHA20_POLY1305_SHA256];
     let mut cross_cfg = config(&cross, verifier.clone(), auth.clone());
     cross_cfg.resumption = resume;
-    let third = connect(&address, cross_cfg).await;
     assert_eq!(
-        third["resumed"], false,
-        "standard rustls requires exact suite match for resumption: {third}"
+        connect(&address, cross_cfg, probe.version).await,
+        Ok((
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            HandshakeKind::Full
+        ))
     );
-    assert_eq!(third["cipher"], "TLS13_CHACHA20_POLY1305_SHA256");
 
     let _ = stop.send(());
     task.await.unwrap();

@@ -14,6 +14,7 @@ function checkDelivery(ruleId: number, address: string, keep: boolean) {
 		DO $check$
 		DECLARE
 			mb bigint; historical bigint; arriving bigint; job uuid; observed boolean;
+			sweep_rule bigint; sweep_status text;
 			sender text; queue_row outbound_queue%ROWTYPE;
 			original text := '${raw}';
 		BEGIN
@@ -26,16 +27,21 @@ function checkDelivery(ruleId: number, address: string, keep: boolean) {
 			UPDATE rules SET enabled=true,stop_processing=true WHERE id=${ruleId} AND mailbox_id=mb;
 			INSERT INTO rules(mailbox_id,name,priority,conditions,actions)
 				VALUES (mb,'Independent synthetic filter',100,'[{"field":"subject","op":"equals","value":"Forwarding check"}]','[{"type":"flag"}]');
-			job := rules_apply_retroactive(mb,${ruleId},'all');
-			PERFORM scheduled_action_rules_retro(sa) FROM scheduled_actions sa WHERE id=job;
-			SELECT is_flagged INTO STRICT observed FROM messages WHERE mailbox_id=mb AND id=historical;
-			IF observed THEN RAISE EXCEPTION 'single historical sweep changed prior mail'; END IF;
-			job := rules_apply_retroactive(mb,NULL,'all');
-			PERFORM scheduled_action_rules_retro(sa) FROM scheduled_actions sa WHERE id=job;
-			SELECT is_flagged INTO STRICT observed FROM messages WHERE mailbox_id=mb AND id=historical;
-			IF NOT observed OR EXISTS(SELECT 1 FROM outbound_queue WHERE message_id='<${message}-old@test.local>') THEN
-				RAISE EXCEPTION 'historical forwarding or independent rule mismatch';
-			END IF;
+			-- V321 and later enqueue WorkQueue chunks. Run only the sweep we just
+			-- enqueued, on this same transaction, first for the forward then all rules.
+			FOREACH sweep_rule IN ARRAY ARRAY[${ruleId}, NULL]::bigint[] LOOP
+				job := rules_apply_retroactive(mb,sweep_rule,'all');
+				SELECT rules_retro_execute_chunk(id, claim_generation, 'e2e-forward')->>'status'
+					INTO STRICT sweep_status
+					FROM work_queue_claim('e2e-forward', ARRAY['rules.retro_chunk'], 1, 60, NULL)
+					WHERE rules_retro_payload_sweep_id(payload) = job;
+				IF sweep_status IS DISTINCT FROM 'done' THEN RAISE EXCEPTION 'incomplete historical sweep: %', sweep_status; END IF;
+				SELECT is_flagged INTO STRICT observed FROM messages WHERE mailbox_id=mb AND id=historical;
+				IF observed IS DISTINCT FROM (sweep_rule IS NULL) THEN RAISE EXCEPTION 'independent rule mismatch'; END IF;
+				IF EXISTS(SELECT 1 FROM outbound_queue WHERE message_id='<${message}-old@test.local>') THEN
+					RAISE EXCEPTION 'historical mail forwarded';
+				END IF;
+			END LOOP;
 			arriving := deliver(original, '<${message}-new@test.local>', 'origin@sender.test','Origin','admin@test.local',
 				'[]','[]','[]','Forwarding check',NULL,NULL,'Original body',NULL,80,FALSE,now(),'pass','pass','pass',0.0,NULL);
 			SELECT * INTO STRICT queue_row FROM outbound_queue WHERE message_id='<${message}-new@test.local>';

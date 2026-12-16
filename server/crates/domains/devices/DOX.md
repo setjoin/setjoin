@@ -1,93 +1,75 @@
-# Devices (F07, #310–#312)
+# Device management (F07)
 
-`setjoin-devices` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`).
-The gateway translates HTTP (`bins/gateway/src/devices.rs`); PL/pgSQL reducers keep business
-authority. The actor and mailbox come from the sealed auth context; path ids name targets and
-never grant authority. MDM state and lifecycle rows (`mdm_device_state`, `devices`, `device_enroll_events`)
-stay reducer-owned. MAM evidence uses one scoped INSERT into `device_events` per Go
-transaction. Shared authz gates (#405: device trust, revocation, lockdown) read the
-authority rows exactly as Go leaves them; those gates are not here.
-
-## Slice map
-
-F07 has 36 routes in three slices; the inventory assigns every route to exactly one:
-`mdm` (11, this ticket: `/admin/mdm/*` and `/admin/devices*`), `mam` (10, #311: `/admin/mam/*`)
-and `offline` (15, #312: `/admin/offline/*`, `/offline/*`, and the MDM notify worker, which that
-ticket owns). MAM and offline extend this crate in their own modules.
+The [administration adapter](../../admin-adapters/DOX.md) authenticates the
+actor and resolves the active grant. Paths select resources. Read ownership
+and permissions from the database, including for writes from the worker pool.
+PL/pgSQL reducers own multi-statement state changes. The shared authorization
+gates for trusted devices, revocation and lockdown live in `setjoin-authz`.
 
 ## Slice mdm (#310)
 
-- Gates mirror Go's chain from the live governed grants (`authority`): `requireMamRead`
-  (`mam.read`) for reads, `requireMamWrite` (`mam.write`) for writes. A refusal writes Go's durable
-  `console.denied` audit row and answers the bare 403. The four policy writes also pass
-  `requireOrgWideSurface`: a domain-scoped principal gets a 403 and an audit row naming its domain.
-- MDM device list/get and the wipe arm carry the domain scope in the same statement (a scoped admin
-  sees only devices whose owner is in its domain; out of scope is `device not found`, 404). Reads run
-  in a `READ ONLY` transaction with the admin actor GUC, as Go's `RunUserScoped` did.
-- Writes: wipe calls the existing `mdm_device_wipe_arm` (state, core audit row, `device_events` row,
-  `device_policy` notify) and the lockdown transition invokes `device_enroll_transition` through
-  the invoker-rights `rust_device_enroll_transition` scope wrapper
-  (state, `device_enroll_events` row, core audit row, `conditional_access` notify on revoke); the
-  oracle shows identical effects. Policy create and update are one statement each; delete and reorder
-  call the new `rust_mdm_policy_delete` / `rust_mdm_policy_reorder` (Go's multi-statement
-  transactions). Follow-up: retire Go's copies once Go is deleted.
-- Request bodies decode with `gojson`: Go's `json.Decoder` error text is echoed by the policy routes
-  (`invalid JSON: ...`), so the syntax scanner and `UnmarshalTypeError` messages are ported
-  (unit-tested against Go output and recorded as goldens). Only the first value is read.
-  `gojson::fields` preserves earlier duplicate non-pointer scalar values on `null`; `pointer_fields`
-  / `fields_with_pointers` handle nullable pointer fields explicitly (#217).
-- Wave 4B fixes (#217): `MDM_UPDATE_POLICY` preserves `scope_id` via `COALESCE($6::bigint, scope_id)`
-  when omitted; `GET /api/admin/mdm/devices` enforces `status`, `platform`, and `user_id` query
-  filters (returning 400 on invalid/non-positive `user_id`); `rust_mdm_policy_delete` allows
-  deleting a disabled global policy while still refusing (409) to delete the last enabled global
-  policy. Remaining legacy query quirks: `?limit=` of the device queue is clamped to 500 (`Atoi`,
-  garbage means 100); transition ignores a malformed body (empty reason).
-- Row security: `rust_device_enroll_transition` preserves the caller's authenticated
+- Device state, enrollment and policy reads require `mam.read`. Changes
+  require `mam.write`. All four policy writes require organization-wide
+  authority. A denial records `console.denied` and returns HTTP 403.
+- Apply domain scope inside each list, lookup and wipe statement. Read
+  transactions carry the actor. For lookups, absence and out-of-scope rows
+  yield 404. Database or decoding failures yield 500.
+- `mdm_device_wipe_arm` records state, audit, a device event and a
+  `device_policy` notification. Repeating the same pending request is
+  idempotent. `rust_device_enroll_transition` invokes
+  `device_enroll_transition` with reach checked in the same statement.
+  Verify enrollment state, history, audit and the `conditional_access`
+  notification on revocation.
+- `src/input.rs` accepts one bounded JSON object with exact field names.
+  Reject invalid UTF-8, duplicate or unknown fields, trailing input and
+  incorrect types before executing the command. The transition reason may be
+  omitted. If supplied, it must be a string. Policy updates preserve omitted
+  fields, including `scope_id`. The queue defaults to 100 and caps at 500.
+- Use the shared RFC 9457 response. Project validation and wipe conflicts in
+  `invalid-params`. Keep raw database diagnostics out of HTTP responses.
+- The device list applies status, platform and user filters. An invalid or
+  non-positive user ID returns 400. `rust_mdm_policy_delete` permits deletion
+  of disabled global policies and rejects deleting the last enabled global
+  policy with 409. `rust_mdm_policy_reorder` updates priorities atomically.
+- For row security, `rust_device_enroll_transition` preserves the caller's authenticated
   `app.current_user_id` GUC under `setjoin_app` FORCE RLS (`transition_rls_own` succeeds, #217).
   Admin lockdown transitions (`lockdown::transition_admin`) run on `AdminWriteTx` (`worker` pool)
   after `admin_can_reach_perm` reach validation so admin transitions on other users' devices work
   under Release N+1 FORCE RLS.
-- Not here: the CAE, device-trust, revocation and lockdown request gates (#405), offline
-  devices and the MDM notify worker (#312).
 
-Security fix 2026-11-05 (#435, owner-approved divergence from Go): the lockdown console used to
-ignore the grant's domain scope. The approval queue, the per-user list and the transition are now
-confined to devices of users inside the caller's reach (`admin_can_reach_perm` over `mam.read` /
-`mam.write`: domain from the stored device owner, OU and scope-set narrowing included, an
-organization-wide grant reaches everyone). The transition computes the reach in its own statement and
-`rust_device_enroll_transition(.., p_in_scope)` answers a foreign device exactly like a missing one
-(BZ095 `device_not_found`, 409). Reviewed record: `tests/conformance/devices/divergences.json`.
+The lockdown queue, user list and transition apply `admin_can_reach_perm`
+to the stored device owner, including OU and scope-set narrowing (#435).
+Out-of-scope and missing transition targets return the same 409.
 
-Qualification and recorder usage: [HTTP oracle](../../../tests/conformance/devices/README.md).
+Run `suite_admin` with the `devices::` and `mam::` groups against PostgreSQL.
+These tests check both steps of retries, scoped access, HEAD framing,
+side effects and the outcome of lost commit acknowledgements.
 
 ## Slice mam (#311, default ON)
 
-`src/mam.rs` extends the existing family adapter. Global and group policy map
-writes call invoker-rights reducers reproducing Go's data transactions. A separate
-receipted notification transaction preserves Go's checked post-commit outcome:
-a notification failure reports 500 with policy data already committed. Each
-phase has its own operation ID; an unknown commit never reports success.
-Organization-wide policy configuration is gated by the live `mam.read`/`mam.write`
-grants, including domain-scoped grants, exactly as Go registers these routes.
-`rust_mam_global_policy_set` locks by `(hashtext('mam_global_policy'), hashtext(key))`
-in key order and updates existing `device_id IS NULL` rows in place instead of
-inserting duplicates (#217).
-MAM qualification: [HTTP oracle](../../../tests/conformance/mam/README.md).
+Each [MAM write](src/mam.rs) calls one [invoker-rights reducer](../../../../sql/DOX.md#rust-mam-data-transactions-311)
+with the verified actor GUC. Global and group policies accept live MAM
+grants including domain grants. Global writes serialize by key and update
+existing NULL-device rows in place. The global row count is the notification
+version. All other writes use version zero.
 
-The MAM device list projects registry ids and joins MDM state by owner and
-fingerprint. Per-device endpoints resolve those ids through the same owner to
-`devices.id`; registry-only devices have empty event history and refuse writes.
-Event reads/inserts and per-device policy UPSERTs carry domain reach in their own
-statements. Lock/unlock commit one evidence INSERT, then notify. Per-device map
-writes use `rust_mam_device_policy_set`, then a separately checked evidence INSERT,
-then notify, preserving both committed-policy and committed-evidence failure paths.
+Resolve registry ids through the stored owner and fingerprint. Registry-only
+devices have empty history and refuse writes. Repeat domain reach in each
+device mutation and evidence insert. Device set records one `policy_applied`
+event with the whole map, including an empty map. Lock and unlock record
+one event each. Missing deletes emit nothing. A failed reach check at
+evidence rolls back all keys with BZ081. Event or notification errors also
+abort the command. PostgreSQL delivers `device_policy` only on commit.
 
-MAM policy maps use Go field-name folding (including long-s/Kelvin), first-value
-JSON decoding, map merge across duplicate fields, and null string values. Shared
-`gojson::fields` preserves earlier non-pointer scalar values on duplicate `null`.
+Run [suite_admin MAM cases](../../../bins/setjoind/tests/mam.rs) with the
+[six-call JMAP test](../../../bins/setjoind/tests/jmap_batch_delegate.rs).
+Check unchanged receipts, exact notifications, evidence and denial audits.
+Both COMMIT cuts return 503 without an operation ID. Only the cut after
+COMMIT leaves a complete change.
 
-Event detail JSON preserves exact 64-bit integer precision (`i64`/`u64` above
-2^53) rather than float64 rounding (#217); it never rewrites stored details.
+MAM replacement maps must be present, non-null and correctly typed. Reject
+invalid group identifiers with HTTP 400. Read event details as stored JSON,
+preserving both 64-bit integers and high-precision decimal values.
 
 ## Slice offline (#312)
 
@@ -95,8 +77,7 @@ Event detail JSON preserves exact 64-bit integer precision (`i64`/`u64` above
 and user HTTP contracts. All JSON paths mount under `/api`, including
 `/api/offline/size-estimate` and `/api/offline/wipe-ack`. Policy routes require live `mail.offline_policy`; the
 pending queue requires `mam.read`. Raw JSONB reads preserve PostgreSQL's bytes
-without an Encoder newline. All 36 F07 routes now default ON after their complete corpora pass.
-Recorder/replay lives in `tests/offline.rs` and `tests/offline_oracle/` in the gateway.
+without an encoder newline. The gateway serves the device routes directly.
 
 Writes call `rust_offline_command` to invoke the canonical offline reducers: user
 `/api/offline/wipe-ack` preserves the caller's `app.current_user_id` GUC under
@@ -115,17 +96,18 @@ The gateway starts its cancellable process-local MDM observer task (`mdm_notify:
 which subscribes to PostgreSQL `LISTEN device_policy` via the shared `ListenHub`
 (or a dedicated `ListenHub` when `DB_DIRECT_DSN` is configured standalone) and logs
 committed `device_policy` JSON changes and malformed payloads cleanly until shutdown (#222).
-`RUST_WORKERS_ON=mdm-notify` remains an accepted handover catalog name.
+`RUST_WORKERS_ON=mdm-notify` remains an accepted worker name.
 
-`tests/mdm_notify_recorded.rs` launches `setjoin-server` with `DB_DIRECT_DSN`, publishes
-valid and malformed `device_policy` notifications, and verifies subscription activation,
-per-event logs, unchanged rows/audit, zero outbound requests, and clean SIGTERM drain.
+In `setjoind` target `suite_misc`, [mdm_notify_recorded](../../../bins/setjoind/tests/mdm_notify_recorded.rs)
+launches the host with `DB_DIRECT_DSN`, publishes valid and malformed
+`device_policy` notifications and checks subscription activation, event logs,
+unchanged rows and audit, zero outbound requests and clean SIGTERM drain.
 
-Offline qualification compares 144 immutable HTTP/effect observations, 15 route
-status mutants, real audit/notify/owner/extra-state mutants and eight before/after
-COMMIT cuts. The detailed branch map is
-[`COVERAGE.md`](../../../tests/conformance/offline/COVERAGE.md). The gateway
-preserves Go's >2KiB chunking and unsized HEAD behavior.
+In `suite_calendar_mail`, [offline](../../../bins/setjoind/tests/offline.rs)
+checks policy reads and writes, previews, device administration, size
+estimates and wipe acknowledgments. Compare complete responses, owned and
+unrelated rows, audit and notifications after each call. Check both sides
+of COMMIT for create, wipe and acknowledgment.
 
 Offline mail is installed. The retired admin enable endpoint returns 410 on writes.
 Policy writes and previews use the same MDM ceilings and device preferences.
@@ -134,9 +116,7 @@ prefetch settings when issuing the bearer and again on each continuation.
 
 ## Security fixes (#511)
 
-Owner-approved security fixes 2026-11-05 (ARCH-029 exception). Tests: gateway `tests/secfix5.rs`
-(foreign refused like missing / own allowed / organization-wide allowed), re-baselined goldens
-under each family's `security/`, mutants in `scripts/dev/test-secfix5-mutants.py`.
+Run gateway `secfix5` checks for missing, foreign and reachable devices.
 
 - #435 lockdown: see the mdm slice above.
 - #440 offline: `rust_offline_command(.., p_reach)` refuses approve/deny/revoke/wipe of a device

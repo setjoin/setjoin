@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `config`: `system_config` list, read, write and
 //! export (`/admin/system/config*`).
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -29,12 +29,12 @@ pub const WRITABLE: [&str; 17] = [
     "worm_legal_hold_enabled",
 ];
 
-/// Go's `isSecretConfigKey`: named bearer credentials and the `_enc` suffix.
+/// Redact named credentials and keys ending in `_enc`.
 pub fn is_secret_key(key: &str) -> bool {
     key == "assist.api_key" || key.ends_with("_enc")
 }
 
-/// Go's `validConfigValue`: boolean keys admit the JSON strings `1|true|0|false` in any case
+/// Boolean keys admit the JSON strings `1|true|0|false` in any case
 /// and JSON booleans; every other writable key is unconstrained.
 pub fn valid_value(key: &str, raw: &str) -> bool {
     if key != "worm_legal_hold_enabled" {
@@ -49,68 +49,20 @@ pub fn valid_value(key: &str, raw: &str) -> bool {
     }
 }
 
-/// `encoding/json` rendering of a float64 (Go's fixed versus exponent thresholds, explicit
-/// positive exponent sign).
-pub(crate) fn go_f64(number: f64) -> String {
-    let number = if number.is_finite() { number } else { 0.0 };
-    let absolute = number.abs();
-    if absolute != 0.0 && !(1e-6..1e21).contains(&absolute) {
-        let text = format!("{number:e}");
-        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        format!("{mantissa}e{exponent:+}")
-    } else {
-        format!("{number}")
-    }
-}
-
-/// `encoding/json` rendering of a value Go decoded into `any`: numbers are float64,
-/// object keys sorted.
-pub fn go_any(value: &Value) -> String {
-    match value {
-        Value::Number(number) => go_f64(number.as_f64().unwrap_or(0.0)),
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(go_any).collect::<Vec<_>>().join(",")
-        ),
-        Value::Object(values) => {
-            let mut keys: Vec<&String> = values.keys().collect();
-            keys.sort();
-            format!(
-                "{{{}}}",
-                keys.iter()
-                    .map(|k| format!("{}:{}", s(k), go_any(&values[*k])))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        other => other.to_string(),
-    }
-}
-
+/// Values come from a jsonb column. Preserve PostgreSQL decimal precision
+/// and never round a large integer through a floating-point conversion.
 fn shown(key: &str, text: &str, encrypted: bool) -> String {
     if encrypted || is_secret_key(key) {
         return s(REDACTED);
     }
-    match serde_json::from_str::<Value>(text) {
-        Ok(v) => go_any(&v),
-        Err(err) => {
-            // #226: valid jsonb values that exceed IEEE-754 f64 range (e.g. 1e400) fail
-            // serde_json::Value decoding; preserve compacted raw JSON instead of masking as null.
-            eprintln!(
-                "setjoin-platform: config value for key={key:?} failed JSON decode ({err}); returning raw jsonb text"
-            );
-            let raw = compact(text);
-            if raw.is_empty() {
-                "null".into()
-            } else {
-                raw
-            }
-        }
+    let raw = compact(text);
+    if raw.is_empty() {
+        "null".into()
+    } else {
+        raw
     }
 }
 
-/// `GET /admin/system/config[?prefix=]`.
 pub async fn list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -133,7 +85,7 @@ pub async fn list(
             row.try_get::<_, String>(1),
             row.try_get::<_, bool>(2),
         ) else {
-            continue;
+            return Err(invalid());
         };
         out.push(format!(
             "{{\"encrypted\":{encrypted},\"key\":{},\"value\":{}}}",
@@ -144,7 +96,7 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// `GET /admin/system/config/{key}`: `None` is Go's 404.
+/// `GET /admin/system/config/{key}`: `None` is a 404.
 pub async fn get(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -171,7 +123,7 @@ pub async fn set(
     user: &UserPrincipal,
     _admin: &AdminPermissionProof,
     key: &str,
-    value: Option<&str>,
+    value: &str,
     encrypted: bool,
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
@@ -188,7 +140,6 @@ pub async fn set(
             deadline(),
             &sql::CONFIG_SET,
             &[&key, &value, &encrypted],
-            Some(command("config_set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -240,7 +191,7 @@ pub async fn export(
             row.try_get::<_, bool>(2),
             row.try_get::<_, String>(3),
         ) else {
-            continue;
+            return Err(invalid());
         };
         let value = if encrypted || is_secret_key(&key) {
             s(REDACTED)
@@ -279,7 +230,6 @@ pub async fn import_item(
             deadline(),
             &sql::CONFIG_IMPORT_ITEM,
             &[&key, &value, &description],
-            Some(command("config_import_item")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -298,6 +248,10 @@ mod tests {
     #[test]
     fn shown_preserves_unrepresentable_jsonb_numbers_226() {
         assert_eq!(shown("normal", "42", false), "42");
+        assert_eq!(
+            shown("integer", "18446744073709551615", false),
+            "18446744073709551615"
+        );
         assert_eq!(shown("secret_enc", "42", false), "\"[ENCRYPTED]\"");
         assert_eq!(shown("secret", "42", true), "\"[ENCRYPTED]\"");
         // PostgreSQL jsonb allows arbitrary-precision decimals like 1e400 that overflow f64.

@@ -32,9 +32,14 @@ test.describe.serial('First-boot onboarding', () => {
 		}
 	});
 
-	test('local mailctl creates the only first administrator', async ({ page }) => {
+	test('local mailctl creates the only first administrator', async ({ page, allowExpectedErrors }) => {
 		test.skip(!MAILCTL_BIN || !OWNER_DSN, 'onboarding harness did not provide local mailctl and owner DSN');
 		await page.goto(`${SETUP_URL}/setup`);
+		await expect(page.getByRole('status')).toHaveText('Waiting for local setup to complete');
+		allowExpectedErrors({
+			reason: 'The setup probe retires when the first administrator is created locally',
+			http: { method: 'GET', url: /\/setup\/status$/, status: 404 },
+		});
 		const result = spawnSync(
 			MAILCTL_BIN!,
 			['bootstrap-admin', '--email', ADMIN_EMAIL, '--password-stdin'],
@@ -45,7 +50,8 @@ test.describe.serial('First-boot onboarding', () => {
 			},
 		);
 		expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-		await page.waitForURL('**/auth/login', { timeout: 10_000 });
+		await page.waitForURL(new URL('/', SETUP_URL).href, { timeout: 10_000 });
+		await expect(page.getByLabel(/email/i)).toBeVisible();
 	});
 
 	test('login with the locally created administrator', async ({ page }) => {

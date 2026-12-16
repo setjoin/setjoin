@@ -1,4 +1,5 @@
--- rule_dry_run.sql — Read-only dry-run evaluator for POST /admin/rules/{id}/test (#267).
+-- Legacy SQL-only evaluator for stored programs (#267). HTTP replay uses
+-- admin_transport_replay with an unsaved candidate and a separate access audit.
 -- Evaluates the target rule's conditions against up to the 20 most recent messages
 -- from the last 7 days (scoped to the rule's mailbox, or all mailboxes for NULL-mailbox
 -- transport rules) under a transaction-local 5-second statement_timeout, without mutating

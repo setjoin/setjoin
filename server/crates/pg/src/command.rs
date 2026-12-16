@@ -1,7 +1,7 @@
 //! Durable operation receipt metadata and operation ID formatting.
-use setjoin_contracts::ids::OperationId;
+use setjoin_contracts::ids::{ActorId, MailboxId, OperationId};
 
-/// The operation ID representation used in durable audit receipts.
+/// Lowercase hexadecimal operation ID for transaction correlation.
 pub fn operation_hex(operation: OperationId) -> String {
     operation
         .0
@@ -17,10 +17,39 @@ pub enum OperationLookup {
     Absent,
 }
 
-/// Stable catalog names for a Rust-owned receipt. These are code constants,
-/// never request fields. The receipt holds no tenant identity or result data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReceiptCommand {
-    pub family: &'static str,
-    pub command: &'static str,
+/// The same domain-separated key names the advisory lock and the opaque
+/// persisted marker. A bare operation UUID cannot establish mailbox scope.
+pub(crate) fn submission_key(mailbox: MailboxId, actor: ActorId, operation: OperationId) -> String {
+    format!(
+        "setjoin-jmap-submission:{}:{}:{}",
+        mailbox.get(),
+        actor.get(),
+        operation_hex(operation)
+    )
 }
+
+/// Accepted mail effects recorded in a worker transaction. JMAP submissions
+/// have their own scoped protocol, including the lock before any row locks.
+#[cfg(feature = "worker-pool")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailEffect {
+    SmtpSubmission,
+    SmtpInbound,
+    ExternalSendRelease,
+    GroupModerationRelease,
+}
+
+#[cfg(feature = "worker-pool")]
+impl MailEffect {
+    pub(crate) const fn catalog(self) -> (&'static str, &'static str) {
+        match self {
+            Self::SmtpSubmission => ("smtp", "submission"),
+            Self::SmtpInbound => ("smtp", "inbound"),
+            Self::ExternalSendRelease => ("mail", "external_send"),
+            Self::GroupModerationRelease => ("mail", "group_moderation"),
+        }
+    }
+}
+
+/// The dispatch receipt retains its envelope digest through log pruning.
+pub const WEBHOOK_DISPATCH: (&str, &str) = ("webhook", "dispatch");

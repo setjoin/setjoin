@@ -10,9 +10,8 @@
 --
 -- SECURITY DEFINER (ARCH-018 recipe, worker-owned): approval_policies is
 -- FORCE-RLS admin-only (approval_policies_admin_only), but this evaluator is
--- called by every NON-admin consumer path (hr_request_create by an employee,
--- drive_export_request/drive_member_grant/send outbound-external/group_moderation
--- by ordinary users, all SECURITY INVOKER). Under native-RLS the constrained
+-- evaluated for ordinary users submitting external mail, sharing or exporting
+-- Drive content and inviting guests. Under native RLS the constrained
 -- setjoin_app role sees ZERO policy rows through the admin-only USING clause →
 -- NOT EXISTS matched → required=false → SILENT approval bypass (the #A4 allow-side
 -- guard's flip-blocker). Matching is a fail-closed SYSTEM decision over org config,

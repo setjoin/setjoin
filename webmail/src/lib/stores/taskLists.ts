@@ -156,8 +156,8 @@ export async function deleteListTask(listId: string, id: string, refresh = true)
 }
 
 /** Refresh one captured list target without retargeting to the currently active view. */
-export async function refreshListTaskTarget(listId: string): Promise<boolean> {
-	return fetchAndPublishListTasks(listId, () => true);
+export async function refreshListTaskTarget(listId: string, isCurrent: () => boolean = () => true): Promise<boolean> {
+	return fetchAndPublishListTasks(listId, isCurrent);
 }
 
 /** Optimistic status update with rollback on failure — the assigned-to-me

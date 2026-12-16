@@ -1,0 +1,116 @@
+# Use a delegated, writable private cgroup subtree on the systemd-capable host.
+# The resident manager owns the rendered socket units throughout binary upgrades.
+services:
+  runtime:
+    image: ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}
+    entrypoint: ["/sbin/init"]
+    network_mode: host
+    cgroup: private
+    cap_add: [SYS_ADMIN]
+    stop_signal: SIGRTMIN+3
+    stop_grace_period: 60s
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /run/setjoin:/run/setjoin:rw
+      - /etc/setjoin/oci/units:/etc/systemd/system:ro
+      - /etc/setjoin/oci/projections:/etc/setjoin:ro
+      - /var/lib/setjoin:/var/lib/setjoin:ro
+      - /var/lib/setjoin/search:/var/lib/setjoin/search:rw
+
+  migrate:
+    profiles: ["upgrade"]
+    image: ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}
+    entrypoint: ["/candidate/mailctl"]
+    command: ["schema", "apply", "--yes", "--handoff", "--package", "/candidate"]
+    network_mode: host
+    restart: "no"
+    stdin_open: true
+    tty: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: /etc/setjoin/oci/recovery-store.env
+        required: false
+      - path: /etc/setjoin/oci/legacy-backup.env
+        required: false
+    environment:
+      BACKUP_ACCESS_KEY_FILE: /run/recovery/access
+      BACKUP_SECRET_KEY_FILE: /run/recovery/secret
+      RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
+      DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /var/lib/setjoin:/var/lib/setjoin:rw
+      - /etc/setjoin/release-roots.json:/etc/setjoin/release-roots.json:ro
+      - /etc/setjoin/oci/owner:/etc/setjoin/db-credentials.d:ro
+      - /etc/setjoin/oci/recovery:/run/recovery:ro
+
+  backup:
+    profiles: ["backup"]
+    image: ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}
+    user: "setjoin:setjoin"
+    entrypoint: ["/opt/setjoin/current/mailctl"]
+    network_mode: host
+    restart: "no"
+    tty: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: /etc/setjoin/oci/recovery-store.env
+        required: false
+      - path: /etc/setjoin/oci/backup/backup.env
+        required: false
+    environment:
+      SETJOIN_CONTROL_SOCKET: /run/setjoin/control.sock
+      BACKUP_ACCESS_KEY_FILE: /run/recovery/access
+      BACKUP_SECRET_KEY_FILE: /run/recovery/secret
+      RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
+      DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /run/setjoin:/run/setjoin:rw
+      - /etc/setjoin/oci/backup/mailctl:/var/lib/setjoin/.mailctl:ro
+      - /etc/setjoin/oci/backup/recovery:/run/recovery:ro
+      - /etc/setjoin/oci/backup/proofs:/run/proofs:ro
+
+  legacy-backup:
+    profiles: ["legacy-backup"]
+    image: ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}
+    user: "setjoin:setjoin"
+    entrypoint: ["/candidate/mailctl"]
+    network_mode: host
+    restart: "no"
+    tty: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: /etc/setjoin/oci/recovery-store.env
+        required: false
+      - path: /etc/setjoin/oci/backup/backup.env
+        required: false
+    environment:
+      SETJOIN_CONTROL_SOCKET: /run/setjoin/control.sock
+      BACKUP_ACCESS_KEY_FILE: /run/recovery/access
+      BACKUP_SECRET_KEY_FILE: /run/recovery/secret
+      RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
+      DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /run/setjoin:/run/setjoin:rw
+      - /etc/setjoin/release-roots.json:/etc/setjoin/release-roots.json:ro
+      - /etc/setjoin/oci/backup/mailctl:/var/lib/setjoin/.mailctl:ro
+      - /etc/setjoin/oci/backup/recovery:/run/recovery:ro
+      - /etc/setjoin/oci/backup/proofs:/run/proofs:ro

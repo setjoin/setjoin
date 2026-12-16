@@ -1,91 +1,85 @@
-# Transactional upgrade recovery
+# Package upgrade recovery
 
-This is the canonical break-glass guide for the root-owned Setjoin updater. It
-distinguishes executable rollback from data recovery. Never restore PostgreSQL,
-blob storage, or a whole-machine snapshot merely because a new binary failed:
-that can destroy mail accepted after the recovery point.
+Preserve `/opt/setjoin/.package-pending`, `/var/lib/setjoin/.activation-lock`
+coordination, the package-manager result, active and
+previous link targets, signed inventories, protected recovery evidence and
+`journalctl -u setjoind.service`. Record the phase, release IDs, manifest
+digest, schema version, PID and listener state. Redact credentials, tokens
+and customer data. An unpacked package or a healthy process alone does not
+prove successful activation.
 
-The installed read-only copy is
-`/opt/setjoin/current/share/docs/UPGRADE_RECOVERY.md`. U2 now requires exactly
-one recovery-guide artifact in every signed release, verifies its digest, and
-installs it at that fixed path. Production execution remains off until the
-remaining disposable-Ubuntu and U3 recovery-point gates pass.
+## Resume a package transition
 
-## Evidence to preserve first
+Run `setjoinctl status` as root. A blocked or incomplete activation exits
+nonzero. Never delete a receipt, remove maintenance conditions, rewrite
+the migration ledger or change links to clear an error.
 
-Do not delete, truncate, edit, or copy over these paths:
+| Phase | Operator action |
+| --- | --- |
+| staged | Check the signature, clock, space and backup profile. Run `mailctl backup create && setjoinctl upgrade` for missing or stale proof. A newer authenticated package can replace an expired one only before activation begins and while there is no shutdown evidence. |
+| draining | Keep the maintenance fence. Check drain logs and the original recovery set before retrying. If proof expired while stopped, arrange verified operator recovery. |
+| applying | The controller has reserved this candidate. SQL may already have committed. Keep the exact release and database evidence. Retry `setjoinctl upgrade` for locked reconciliation. For an additive upgrade, stop for operator review if shutdown evidence is missing. |
+| activating | Preserve both generations and listener registrations. Resolve storage or systemd faults, then retry the same release. |
+| confirming | Check the running executable, readiness, JWKS, schema and each socket. Retry to complete the acknowledgement. A healthy target can finish without a second restart when the controller can prove the previous shutdown and restart. |
 
-- `/var/lib/setjoin-updater/journal/events.jsonl`
-- `/var/lib/setjoin-updater/journal/snapshot.json`
-- `/var/lib/setjoin-updater/releases/<release-id>/manifest.json`
-- `/opt/setjoin/releases/<release-id>/{manifest.json,manifest.digest,installed.evidence.json,adoption.json}`
-- `/var/lib/setjoin-updater/recovery-evidence/*.json`
-- the PostgreSQL `upgrade_intents` and `upgrade_intent_events` rows
-- `journalctl -u setjoin-updater` and the affected Setjoin units
+If proof expires during the drain, the hook can restore the source only
+before authorizing SQL and while the locked source identity still matches.
+After that point preserve the fence until locked reconciliation succeeds.
 
-Record the intent ID, release ID, manifest digest, lease ID, state generation,
-last local hash, current/previous release targets, database schema version, and
-the application recovery-set ID. Do not include DSNs, credentials, entitlement
-documents, message content, or customer data in an ordinary support bundle.
+For an interrupted config change run `upgrade.sh recover` from the matching
+release. `upgrade.sh rollback` restores the prior configuration of that binary.
+Preserve conflicting receipts for investigation. Free space outside the
+protected generation and backup directories before retrying a failed write.
 
-## Entry states and fixed actions
+Only consider an earlier complete release after independently proving its
+schema, registry and signed provenance match the database. A previous link
+alone supplies no authorization. Prefer forward repair. For an incompatible
+schema coordinate a verified restore of the database, WAL, blobs, configuration
+and keys. Account for mail and external deliveries after the chosen cutoff.
 
-| Entry | Meaning | Safe action | Exit |
-|---|---|---|---|
-| `claimed`, `preflight`, `recovery_point`, `staged` | No irreversible maintenance boundary has completed | Restore DB connectivity and free space, verify the signed release tree and journal, then restart `setjoin-updater`; an explicit cancel may finish as `cancelled` | Resume to the next exact generation, `failed`, or `cancelled` |
-| `maintenance`, `migrations`, `switched`, `readiness`, `committed` | The installation is inside a fenced change; old and new components may no longer be freely mixed | Keep public writes fenced. Restore the failed dependency, then let the same lease resume. If the release's executable rollback rail remains compatible, activate only the verified previous release | `verified`, `rolled_back`, or `recovery_required` |
-| `rolling_back` | Executable artifacts are being returned to the verified previous release; customer data is not being restored | Resume the same rollback transaction and fixed health gates. Do not start an unrelated install | `rolled_back` or `recovery_required` |
-| `failed` | Failure occurred before the maintenance boundary | Correct the named preflight fault. Preserve the terminal evidence; request a new intent rather than rewriting the old one | New intent only after the one-active slot is free |
-| `rolled_back` | Previous executable release is active and passed its declared gates | Verify mail receive/send/fetch and worker health; retain both release trees and evidence until the incident closes | Normal service on previous release |
-| `recovery_required` | Both forward activation and executable rollback are unavailable or unsafe | Stop automated retries. Follow the recovery-required categories below. Data restore requires an explicit incident, current evidence, and operator decision | A new immutable recovery event plus validated service state; never an edited old event |
-| journal checksum/torn-write/unknown-version error | Local execution evidence cannot be trusted | Keep the files read-only, stop the updater, compare the database intent/event chain and signed support evidence. Do not hand-edit JSON | Vendor-supported journal repair or proven clean recovery path |
-| missing or digest-mismatched release tree | Intent no longer binds to available immutable bytes | Restore the exact signed release tree from the authorized Community/Enterprise source or offline bundle | Exact release ID and manifest digest verify again |
+### Additive restart failures
 
-## Recovery-required categories
+Keep `/opt/setjoin/.package-shutdown` with the pending receipt. It binds the
+original process and listener identities to the exact source and target.
+If present, preserve `/opt/setjoin/.package-shutdown-gate` and the
+`90-setjoin-shutdown.conf` file in `setjoind.service.d`. Leave cleanup to
+the controller. For Compose, inspect the runtime manager and the host's
+mounted unit directory.
 
-Before manual action, use only the fixed helper (the compatibility wrapper
-forwards these exact verbs):
+A nonzero exit, an unproven exit or an exit after 30 seconds prevents
+acknowledgement even if the replacement is answering requests. Check
+`setjoinctl status` and the service journal. Use the same authenticated
+candidate for a retry. Before the restart, the controller must still find
+the original source process and sockets. Afterward, it needs a recorded
+clean exit and a successful restart command. Starting a stopped target
+on retry also requires a previous successful health check.
 
-```bash
-sudo /usr/libexec/setjoin-recovery status --json
-sudo /usr/libexec/setjoin-recovery evidence \
-  --reason "capture evidence before recovery"
-sudo /usr/libexec/setjoin-recovery activate-previous \
-  --reason "new release failed readiness"
-```
+If a shutdown record survives without a pending receipt, if a staged
+receipt already has shutdown evidence, or if the recorded identities
+disagree, preserve the records and both releases. Do not verify a newer
+candidate to clear the condition. Have the operator reconcile the
+service, database and release records before any forward repair or
+coordinated restore. A healthy status from the service manager alone
+cannot resolve the discrepancy.
 
-Do not pass artifact paths or unit names; the helper has no such inputs.
-`activate-previous` stops the updater to acquire the same installation lock,
-switches only the recorded complete `previous` cohort, starts fixed core units,
-requires their readiness, appends a new local event, and calls the narrow
-`upgrade_intent_recover` reducer. A repeated exact invocation returns the
-existing evidence rather than switching again. If the local event was fsynced
-but the database response was lost, status reports
-`database_reconciliation_required`; the same command replays the exact reducer
-evidence and does not switch the release a second time. Updater restart failures
-are returned to the operator rather than hidden.
+### Before crossing V336
 
-### Migration or readiness timeout
-
-Keep the current maintenance fence. Check the exact failed gate and schema
-version. If the signed compatibility attestation permits the previous binaries
-against the current schema, use executable rollback. Otherwise restore service
-dependencies and resume forward. Do not apply ad-hoc SQL or run a different
-`mailctl` binary.
-
-### Rollback activation or health failure
-
-Do not restore data automatically. Preserve both release trees and the journal,
-then determine whether a fixed unit/configuration dependency caused both health
-failures. A release switch can be retried only with the same verified targets
-and lease evidence.
-
-### Disk full or filesystem I/O failure
-
-Stop retry loops. Preserve the journal filesystem and free space outside the
-protected current/previous/staged releases and application recovery point.
-Never delete the recovery point or previous verified release first. Replace or
-repair failing storage before resuming.
+Disable legacy execution, reconcile the last local journal event against
+the database and resolve all active intents and pending upgrade approvals.
+Include work requiring recovery. Preserve an independent copy of historical
+events and audit records before retirement. The first adoption requires a
+reviewed `legacySources` entry (`sourceReleaseId`, `schemaVersion` in
+`[schemaFloor, min(336, schemaVersion)]`, and unique `treeSha256`) in the
+signed `release.json` matching the pre-package installation tree, a
+qualified dedicated DDL owner and fresh proof. If the active installation
+lacks `release.json` and is not listed in `legacySources`, admission refuses
+it as an unqualified pre-package source. On a legacy source use the
+authenticated candidate CLI with
+`mailctl backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"`.
+The host checks predecessor inactivity before and after disabling the legacy
+unit, preserves evidence and removes its executable and obsolete credentials
+after provisioning. Preserve the original recovery keys, backup identities
+and client trust. Never drop a shared cluster role as a local cleanup step.
 
 ### Application data recovery
 
@@ -100,19 +94,77 @@ must not be reported as verified unless a provider adapter queried the exact
 snapshot identity. A manual operator attestation is displayed as an attestation,
 not machine verification.
 
-## Client-assisted continuity
+## Recovering mail after a storage incident
 
-Client upload is unavailable until the separately gated U5–U8 continuity rail
-is complete. A future recovery incident may accept only signed server receipts,
-encrypted raw MIME from an opted-in native cache, a proven newer server
-timeline, explicit user/operator authorization, quarantine validation, and an
-idempotent reducer. Never ask users to drag arbitrary mail files into an upgrade
-screen.
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Rewinding
+PostgreSQL alone can disagree with objects, protected configuration, the audit
+timeline and changes already observed by clients. Keep traffic stopped and
+preserve the original media. A desktop cache cannot reconcile those changes.
+
+Use a verified `mailctl backup` recovery set and follow the
+[isolated restore rehearsal](RESTORE_REHEARSAL.md) before a controlled
+cutover. Use PostgreSQL WAL/PITR with a tested base backup and a continuous
+WAL archive when the database needs a specific recovery time. Restore the
+corresponding object versions and protected configuration at the same cutoff.
+Reconcile accepted mail and external delivery after that cutoff before opening
+traffic. `mailctl restore` operates on its supported backup format. The
+pre-upgrade manifest binds a custom database dump for `pg_restore` and
+separate objects and keys. Verify all components.
+
+### Before crossing V333
+
+1. Disable intake on the old release. Restrict operator access and preserve a
+   verified, independently restorable copy of the old database, object store,
+   protected configuration and applicable incident or legal records.
+2. On that release, finish incident decisions and close incidents. Settle open
+   uploads, run terminal cleanup until every staged chunk is gone, then stop
+   old writers and workers. A closed incident alone does not prove cleanup.
+   After the drain, remove only `mail-recovery-cleanup` from the comma-separated
+   `RUST_WORKERS_ON` in the upgrade configuration. Check the resulting service
+   environment before restart. The installer carries old settings forward and
+   the new worker rejects the retired selector. Preserve every other worker
+   and the Exchange signing configuration.
+3. Reconcile object inventory and verify every accepted message and attachment.
+   V333 checks database references and disposition under lock. It cannot read
+   object bytes. An archive for held data requires the records owner's review.
+4. If the upgrade refuses a hold, an active lease, outstanding work, unresolved
+   history, missing references or an unexpected dependency, preserve the old
+   release and investigate. Do not bypass the check, remove a hold, edit the
+   migration ledger or delete objects to get through it.
+5. Run `setjoinctl upgrade` during the authorized maintenance window.
+   V333 removes the closed incident ledger and client-only staging state,
+   revokes the retired permission and removes its schedule. It preserves accepted
+   mail, shared attachments, the installation and timeline UUIDs and application
+   restore evidence. Recheck those records before starting the new service.
+   Object reclamation belongs to normal reference-aware garbage collection.
+
+### Before crossing V334
+
+1. On the old release, stop accepting HR leave and expense requests. Resolve
+   pending approvals and failed applications with the records owner. Only
+   applied, denied, cancelled, expired and skipped requests can be archived.
+   Keep the original decisions, audit history and applicable legal holds.
+2. Stop writers, notification drains and blob GC. Verify an independent
+   backup and restore, including every receipt's size and SHA-256 against the
+   actual object. SQL checks references and row images. It cannot read object
+   bytes. Preserve the original installation if any receipt is unavailable.
+3. Apply the migration through the maintenance command. It archives terminal
+   requests and decisions, policies, receipts, matching queued notifications
+   and the retired configuration. The transaction refuses inconsistent links,
+   ambiguous approval events, dependent workflows and an inventory above
+   25,000 records or 64 MiB of serialized row images. On refusal, retain the
+   previous installation. Reconcile the inventory or agree on a supervised
+   export and verification plan with the records owner before retrying.
+4. Compare counts, source keys, digests and receipt references in the
+   restricted archive against the pre-upgrade inventory. Rehearse restore
+   with those records present. Verify unrelated governance approvals and
+   feature settings, then restart. The worker can read archived records.
+   End users cannot download files through retired approvals. Keep the
+   retained copies until authorized disposition under the applicable policy.
 
 ## Verification before leaving recovery
 
-Verify the journal chain, manifest digest, one-active-intent invariant, database
-schema compatibility, gateway/auth readiness, mail send/receive/fetch, required
-workers, and the immutable audit/event generations. Record whether the outcome
-was forward verified, executable rollback, or explicit data recovery. A service
-restart alone is not proof.
+Verify release identity, exact schema, registry, readiness, the JWKS,
+listener set, mail send/receive/fetch, required workers and preserved audit
+records. Record the cutoff and whether recovery used a forward retry or
+a coordinated restore.

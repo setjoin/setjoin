@@ -21,6 +21,69 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 		vi.unstubAllGlobals();
 	});
 
+	describe('server discovery', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		function discoveries() {
+			return vi.mocked(fetch).mock.calls.map(([request]) =>
+				request instanceof Request ? request.url : String(request)
+			).filter(url => url.includes('/api/discover?'));
+		}
+
+		it('looks up only the current domain while editing', async () => {
+			render(LoginPage);
+			const input = screen.getByLabelText('Email');
+			await fireEvent.input(input, { target: { value: 'reader@old.test' } });
+			await fireEvent.input(input, { target: { value: 'reader@team.test' } });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(discoveries()).toEqual([expect.stringMatching(/\/api\/discover\?domain=team\.test$/)]);
+		});
+
+		it.each(['edit', 'leave'])('retires in-flight discovery on %s', async action => {
+			const view = render(LoginPage);
+			const input = screen.getByLabelText('Email');
+			let pending: AbortSignal | undefined;
+			vi.mocked(fetch).mockImplementation(async (request, init) => {
+				if (String(request).includes('/api/discover?')) {
+					pending = init?.signal ?? undefined;
+					return new Promise<Response>((_, reject) => {
+						pending?.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')));
+					});
+				}
+				return Response.json({});
+			});
+			await fireEvent.input(input, { target: { value: 'reader@team.test' } });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(pending?.aborted).toBe(false);
+			if (action === 'edit') {
+				await fireEvent.input(input, { target: { value: 'reader' } });
+			} else {
+				view.unmount();
+			}
+			expect(pending?.aborted).toBe(true);
+		});
+
+		it.each(['submit', 'leave'])('cancels pending discovery on %s', async action => {
+			const view = render(LoginPage);
+			const email = screen.getByLabelText('Email');
+			await fireEvent.input(email, { target: { value: 'reader@team.test' } });
+			if (action === 'submit') {
+				await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'example' } });
+				await fireEvent.submit(email.closest('form')!);
+			} else {
+				view.unmount();
+			}
+			await vi.advanceTimersByTimeAsync(500);
+			expect(discoveries()).toEqual([]);
+		});
+	});
+
 	// ── Layout & branding ──
 
 	it('renders wordmark <img> with setjoin alt text', () => {
@@ -621,6 +684,22 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 					expect(document.querySelector('a[href^="/auth/saml/"]')).toBeTruthy();
 				});
 				expect(document.querySelector('a[href^="/auth/oidc/login"]')).toBeNull();
+			});
+
+			it('offers only named providers and preserves the chosen name as a single query value', async () => {
+				vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url.endsWith('/auth/oidc/providers')) {
+						return Response.json({ providers: [null, {}, { name: 17 }, { name: ' ' }, { name: 'R&D + Asia' }] });
+					}
+					return Response.json({});
+				}));
+				render(LoginPage);
+				const link = await screen.findByRole('link', { name: 'OIDC' });
+				const href = new URL(link.getAttribute('href')!, 'https://mail.example.test');
+				expect(href.pathname).toBe('/auth/oidc/login');
+				expect([...href.searchParams.entries()]).toEqual([['provider', 'R&D + Asia']]);
+				expect(screen.getByLabelText('Password')).toBeEnabled();
 			});
 
 			it('renders provider-qualified OIDC link for a single configured provider', async () => {

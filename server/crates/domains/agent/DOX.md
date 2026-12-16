@@ -1,6 +1,6 @@
 # `setjoin-agent` (`server/crates/domains/agent`)
 
-Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#721`, `#722`, `#723`, `#724`, `#725`, [ARCH-039](../../../docs/adr/ARCH-039-agent-access-door.md)):
+Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#721`, `#722`, `#723`, `#724`, `#725`, [ARCH-039](../../../../docs/adr/ARCH-039-agent-access-door.md)):
 - Personal `AgentGrant` lifecycle (`grants.rs`): listing, step-up-gated creation (default `read`-only scopes, 30d default / 90d max / 14d idle expiry, SHA-256 hashed `sja_...` secret returned once), step-up-gated widening, immediate revocation, and metadata-only `agent_audit_log` listing under `UserPrincipal` (`ProtocolSurface::Http` ONLY).
 - Pending out-of-band confirmation (`actions.rs`): `*:act` operations stage immutable canonical JSON payload snapshots + `payload_sha256` (`agent_pending_actions`, `< 10` concurrent pending per grant under `SELECT ... FOR UPDATE`, 15m default / 60m org max TTL) via `agent_pending_action_stage`. Status polling (`agent_action_status`, `GET /api/v1/agent/actions/{actionId}`) uses `AgentPrincipal`; personal pending-action queue listing (`GET /api/v1/agent/actions`, `list_user_pending_actions`) and human preview/decision (`GET`/`POST /api/v1/agent/confirm/{actionId}`) require `ProtocolSurface::Http` (`UserPrincipal` for listing/preview/reject; `MailboxPrincipal` with `SubmitCapability`/`MutateCapability`/`CalendarCapability` for mail/calendar approvals, with `mail_send` local-recipient fan-out executing on `WorkerPool` via `gateway` after `SubmitCapability` proof), single-use `pending -> executing` claim, live `PolicyGate` grant revalidation, savepoint-guarded terminal outcomes (`executed` / `awaiting_org_approval` / `failed`), and dual-layer audit attribution (`agent_audit_log` + `mailbox_audit_log` / `calendar` / `drive_audit_log` / `chat_audit_log` / `approval_requests`).
 - SSRF-hardened CIMD client (`cimd.rs`): HTTPS-only URLs with path component, `Policy::none()`, `.no_proxy()`, `.pool_max_idle_per_host(0)`, dial-time `setjoin_authz::ssrf::blocked` DNS resolver (`PublicCimdDns`) blocking DNS rebinding, `application/json` + 64 KiB body + 5s timeout caps, strict `client_id` equality, and strict `redirect_uris` validation rejecting wildcards, fragments, `javascript:`, `data:`, and non-loopback `http://`.
@@ -13,6 +13,71 @@ Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#
 - Stateless Streamable HTTP MCP shell (`mcp.rs`) & REST `/api/v1/agent/{me,actions/*,mail/*,calendar/*,drive/*,chat/*}` (`ProtocolSurface::Agent` ONLY): `initialize`, `notifications/initialized`, `ping`, `tools/list` (with accurate `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`), `tools/call` (returning JSON-RPC `-32042` URL-mode elicitation on `*:act` staging and polling via `agent_action_status`), recording metadata-only `agent_audit_log` rows for every read, `write_local`, and `*:act` call without message/event/file bodies or token secrets. Human decisions hit `/api/v1/agent/confirm/{actionId}` (`ProtocolSurface::Http` ONLY).
 - Organization-wide Admin Portal governance & audit export (`admin.rs`, `#727`): `/api/admin/agent/{overview,feature,policy,clients,clients/revoke,grants,grants/{grantId}/revoke,audit,audit/export}` exposed exclusively on `ProtocolSurface::Http` (`AdminAgentRoute`) using `AdminRead`/`AdminSensitiveRead` (`audit_write(..., 'core')` before `BEGIN READ ONLY`)/`AdminWriteTx` (`ReducerWritesCoreAudit`) on `AdminWorkerPool`; enforces global-only RBAC for org feature/policy/allowlist changes, `admin_can_reach_perm` reach for user grant inspection/emergency revocation and `agent_audit_log` query/export (JSON & formula-escaped CSV via `setjoin_contracts::csv`), and `audit_policy` retention/`reason_required_areas`.
 - Typed SQL contracts (`sql.rs`, `SQL_CONTRACTS`) registered in `verify-sql-contracts`.
+
+## Agent request and error contracts
+
+The [Agent HTTP adapter](../../admin-adapters/src/agent.rs) reads at most
+1 MiB. REST commands follow the [Edge models](../../../../contracts/edge/modules/agent.tsp).
+Use named objects with exact field names, including each address and attendee.
+Optional fields may be null. Duplicate decoded names, invalid Unicode, trailing
+JSON, malformed form escapes and repeated query filters fail before dispatch
+to the command. Numeric filters must fit their declared integer types.
+
+OAuth consent accepts the browser's camelCase names and the OAuth snake_case
+names. Send each parameter once across both spellings. OAuth extensions and
+MCP metadata remain open. MCP checks the complete JSON document and requires
+a named object when `arguments` is supplied. Each tool accepts only its own
+fields, once across snake_case, camelCase and shorthand aliases. Omit unused
+arguments. Supplied values must match the tool type, including every array
+member and each named address or attendee. Integer fields require JSON
+integers within the target range. ID fields supporting decimal strings
+also check the positive signed 64-bit range. Check pagination, list bounds
+and enumerated choices before dispatch. Supplied timestamps, including
+calendar aliases, must pass strict RFC 3339 parsing before handler entry. Invalid fields return a tool
+`invalid_arguments` error. Non-object arguments return JSON-RPC `-32602`.
+
+REST errors use the shared [HTTP problem response](../../http-wire/DOX.md).
+Step-up challenges retain `required_factors`. Keep backend diagnostics out
+of public errors. Ordinary grant, consent, stage, rejection and administrative
+writes report an uncertain outcome without an operation ID. Keep the HTTP
+request ID and the MCP JSON-RPC ID for correlation.
+
+### Confirmation outcomes
+
+The [claim reducer](../../../../sql/reducers/agent_pending_action_claim_and_execute.sql)
+records one `agent` / `pending_action.execute` receipt in the same transaction
+as the winning effect and its audit. `executed` and `awaiting_org_approval`
+are distinct accepted states. A held request still needs organizational
+approval. Early denial, conflict, expiry, cancellation and execution failure
+leave no receipt. Decode the decision before committing on both app and worker
+connections. On an uncertain accepted commit, HTTP 503 carries
+`X-Operation-ID` derived from the canonical action UUID and the existing
+`confirm-approve` operation salt.
+
+Read the same action using the authenticated human preview or the original
+agent grant. The [status reducer](../../../../sql/reducers/agent_pending_action_get.sql)
+waits for an in-flight claim and checks current authority before returning
+the committed status. The action remains authoritative after receipt pruning.
+Only a still-pending action can be claimed again. Never automatically replay
+an uncertain execution or treat a missing receipt as proof of rollback.
+
+Verify with the `setjoin-agent` unit tests, the Agent route tests in
+`setjoin-admin-adapters`, and `suite_misc` cases under `agent_access`,
+`agent_admin_governance` and `agent_oauth21` against disposable PostgreSQL.
+
+## Reply drafts
+
+For `mail_upsert_draft`, omit `inReplyTo` (REST) or `in_reply_to` (MCP) to keep
+the current reply. An empty string clears it. A local Email id or unique
+Message-ID selects a new parent in the authorized mailbox. The reducer updates
+the thread, wire header and internal id and timestamp together. An unresolved
+edit clears the previous association.
+
+Confirmation binds the wire reference, References and exact local parent in
+the existing draft digest. Clients cannot supply the local key through the
+draft fields. An unchanged plain draft staged before V322 can still be sent.
+An older unbound reply requires fresh confirmation. See the
+[SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
 
 ## Security Invariants
 

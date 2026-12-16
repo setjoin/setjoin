@@ -53,9 +53,9 @@
 # installs a wrong-user/wrong-path unit) — plus the asr-bot two-pass hybrid
 # (render, THEN a separate User/Group sed pass), now a single render call
 # like every other unit:
-#   render_mailserver_unit / render_authserver_unit / render_sfu_unit /
+#   render_setjoind_unit / render_sfu_unit /
 #     render_valkey_unit — the render_egress_unit genre for
-#     mailserver.service.template / authserver.service.template /
+#     setjoind.service.template /
 #     setjoin-sfu.service.template / setjoin-valkey.service.template.
 # This file is no longer LiveKit-specific — it is the general deploy-unit
 # render library (kept as lib-livekit.sh; renaming would be a large-blast-
@@ -630,7 +630,7 @@ resolve_setting_yaml_path() {
   local config="${1:-}" cfg=""
   cfg=$(strip_env_quotes "${SETJOIN_CONFIG:-}")
   [ -n "$cfg" ] || env_file_try cfg "$config" SETJOIN_CONFIG || true
-  [ -n "$cfg" ] || env_file_try cfg "${GATEWAY_ENV:-}" SETJOIN_CONFIG || true
+  [ -n "$cfg" ] || env_file_try cfg "${SETJOIND_ENV:-}" SETJOIN_CONFIG || true
   printf '%s' "$cfg"
 }
 
@@ -651,8 +651,8 @@ yaml_section_try() {
   esac
 }
 
-# tls_import_cache_dir CONFIG_ENV — resolve Go's tls.autocert_cache_dir for
-# ProtectSystem=strict ReadWritePaths in setjoin-gateway.service.
+# tls_import_cache_dir CONFIG_ENV — resolve tls.autocert_cache_dir for
+# ProtectSystem=strict ReadWritePaths in setjoind.service.
 tls_import_cache_dir() {
   local config="${1:-}" cache="" cfg=""
   if env_file_try cache "$config" TLS_AUTOCERT_CACHE_DIR; then
@@ -669,129 +669,18 @@ tls_import_cache_dir() {
     yaml_section_try cache "$cfg" tls autocert_cache_dir || { [ $? -eq 1 ] || return 1; }
   fi
   if [ -z "$cache" ]; then
-    env_file_try cache "${GATEWAY_ENV:-}" TLS_AUTOCERT_CACHE_DIR || true
+    env_file_try cache "${SETJOIND_ENV:-}" TLS_AUTOCERT_CACHE_DIR || true
   fi
   printf '%s' "${cache:-/var/cache/mailserver/autocert}"
-}
-
-# render_gateway_unit TEMPLATE OUTFILE — the Rust front door (#264, ARCH-027).
-# Renders setjoin-gateway.service.template to OUTFILE and its sibling
-# setjoin-gateway.socket.template beside it (same directory, .socket), so the
-# compiled catalog keeps one row per service. Reads INSTALL_DIR and
-# GATEWAY_ENV (required); GATEWAY_LISTEN defaults to 127.0.0.1:8090 and must
-# be loopback: the gateway is plaintext and sits behind the TLS terminator.
-render_gateway_unit() {
-  local template="$1" outfile="$2"
-  [ -n "${INSTALL_DIR:-}" ] || { echo "render_gateway_unit: INSTALL_DIR is required" >&2; return 1; }
-  [ -n "${GATEWAY_ENV:-}" ] || { echo "render_gateway_unit: GATEWAY_ENV is required" >&2; return 1; }
-  local runtime_dir="${RUNTIME_DIR:-${INSTALL_DIR}/current}"
-  local listen="${GATEWAY_LISTEN:-127.0.0.1:8090}"
-  case "$listen" in
-    127.*:[0-9]*|\[::1\]:[0-9]*) ;;
-    *) echo "render_gateway_unit: GATEWAY_LISTEN must be a loopback host:port (got '$listen') — the plaintext front door sits behind the TLS terminator" >&2; return 1 ;;
-  esac
-  local socket_template="${template%.service.template}.socket.template"
-  local socket_outfile="${outfile%.service}.socket"
-  [ -f "$socket_template" ] || { echo "render_gateway_unit: missing $socket_template" >&2; return 1; }
-  local pair
-  for pair in "$template:$outfile" "$socket_template:$socket_outfile"; do
-    sed \
-      -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" \
-      -e "s#{{GATEWAY_ENV}}#${GATEWAY_ENV}#g" \
-      -e "s#{{TLS_ENV}}#${TLS_ENV:-${GATEWAY_ENV%/*}/tls.env}#g" \
-      -e "s#{{FEDERATION_ENV}}#${FEDERATION_ENV:-${GATEWAY_ENV%/*}/federation.env}#g" \
-      -e "s#{{STORAGE_ENV}}#${STORAGE_ENV:-${GATEWAY_ENV%/*}/storage.env}#g" \
-      -e "s#{{SMTP_ENV}}#${SMTP_ENV:-${GATEWAY_ENV%/*}/smtp.env}#g" \
-      -e "s#{{GATEWAY_LISTEN}}#${listen}#g" \
-      -e "s#{{USER|setjoin}}#setjoin#" \
-      -e "s#{{GROUP|setjoin}}#setjoin#" \
-      "${pair%%:*}" > "${pair#*:}"
-    if grep -q '{{' "${pair#*:}"; then
-      rm -f "$outfile" "$socket_outfile"
-      echo "render_gateway_unit: unresolved {{...}} placeholder(s) remain in ${pair#*:} — template/render drift, refusing to write a broken config" >&2
-      return 1
-    fi
-  done
-  local cache
-  cache=$(tls_import_cache_dir "${CONFIG_ENV:-}")
-  validate_tls_cache_dir "$cache" || return 1
-  printf '\n[Service]\nReadWritePaths=-%s\n' "$cache" >> "$outfile"
-  if tls_front_enabled "${CONFIG_ENV:-}" && [[ ",$(tls_front_value "$CONFIG_ENV" RUST_WORKERS_ON)," == *,http-tls,* ]]; then
-    local https_listen="${GATEWAY_HTTPS_LISTEN:-$(tls_front_value "$CONFIG_ENV" GATEWAY_HTTPS_LISTEN)}"
-    https_listen="${https_listen:-443}"
-    https_listen="${https_listen#:}"
-    case "$https_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid HTTPS listen address' >&2; return 1;; esac
-    sed -e "s#{{HTTPS_LISTEN}}#${https_listen}#g" "${template%/*}/setjoin-https.socket.template" > "${outfile%/*}/setjoin-https.socket"
-    cat >> "$outfile" <<'TLS'
-
-[Unit]
-Wants=setjoin-https.socket
-After=setjoin-https.socket
-
-[Install]
-Also=setjoin-https.socket
-TLS
-  fi
-  # The shared threat gate qualifies the complete IMAP listener (#420).
-  if imap_front_enabled "${CONFIG_ENV:-}"; then
-    local imap_kind imap_key imap_default imap_listen
-    for imap_kind in imap imaps; do
-      imap_key=IMAP_ADDR; imap_default=:143
-      if [ "$imap_kind" = imaps ]; then imap_key=IMAP_TLS_ADDR; imap_default=:993; fi
-      imap_listen=$(imap_front_listen "$CONFIG_ENV" "$imap_key" "$imap_default")
-      [ -n "$imap_listen" ] || continue
-      imap_listen="${imap_listen#:}"
-      case "$imap_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid IMAP listen address' >&2; return 1;; esac
-      sed -e "s#{{IMAP_LISTEN}}#${imap_listen}#g" "${template%/*}/setjoin-$imap_kind.socket.template" > "${outfile%/*}/setjoin-$imap_kind.socket"
-      printf '\n[Unit]\nWants=setjoin-%s.socket\nAfter=setjoin-%s.socket\n\n[Install]\nAlso=setjoin-%s.socket\n' "$imap_kind" "$imap_kind" "$imap_kind" >> "$outfile"
-    done
-  fi
-  # SMTP moves whole (#501): inbound :25, the implicit-TLS variant and
-  # submission, each a named systemd socket. The gateway only Wants= them, so an
-  # SMTP socket problem can never take the HTTPS front door down.
-  if smtp_front_enabled "${CONFIG_ENV:-}"; then
-    local smtp_kind smtp_key smtp_default smtp_listen
-    for smtp_kind in smtp smtps submission; do
-      case "$smtp_kind" in
-        smtp) smtp_key=SMTP_INBOUND_ADDR; smtp_default=:25 ;;
-        smtps) smtp_key=SMTP_INBOUND_TLS_ADDR; smtp_default= ;;
-        submission) smtp_key=SMTP_SUBMISSION_ADDR; smtp_default=:587 ;;
-      esac
-      smtp_listen=$(smtp_front_listen "$CONFIG_ENV" "$smtp_key" "$smtp_default")
-      [ -n "$smtp_listen" ] || continue
-      smtp_listen="${smtp_listen#:}"
-      case "$smtp_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid SMTP listen address' >&2; return 1;; esac
-      sed -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" -e "s#{{SMTP_LISTEN}}#${smtp_listen}#g" "${template%/*}/setjoin-$smtp_kind.socket.template" > "${outfile%/*}/setjoin-$smtp_kind.socket"
-      printf '\n[Unit]\nWants=setjoin-%s.socket\nAfter=setjoin-%s.socket\n\n[Install]\nAlso=setjoin-%s.socket\n' "$smtp_kind" "$smtp_kind" "$smtp_kind" >> "$outfile"
-    done
-  fi
-  # A configured federation leg moves whole, using an additional named socket.
-  if [ "${FEDERATION_ENABLED:-false}" = true ]; then
-    local fed_template="${template%/*}/setjoin-federation.socket.template"
-    local fed_out="${outfile%/*}/setjoin-federation.socket"
-    local fed_listen="${FEDERATION_LISTEN_ADDR:-:7443}"
-    fed_listen="${fed_listen#:}"
-    case "$fed_listen" in *$'\n'*|*'#'*|*'&'*) echo 'invalid federation listen address' >&2; return 1;; esac
-    sed -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" -e "s#{{FEDERATION_LISTEN}}#${fed_listen}#g" "$fed_template" > "$fed_out"
-    cat >> "$outfile" <<'FED'
-
-[Unit]
-Wants=setjoin-federation.socket
-After=setjoin-federation.socket
-
-[Install]
-Also=setjoin-federation.socket
-FED
-  fi
 }
 
 # render_federation_env OUTFILE CONFIG_ENV DB_CRED_FILE — a strict allowlist.
 # Copy literal EnvironmentFile assignments, never source the broad secret files.
 # Owner DSNs and unrelated worker switches must never reach the front door.
 # Also projects LIVEKIT_* sidecar credentials when present in config.env so
-# setjoin-gateway serves /rtc, /api/rtc, and /api/meet/* without loading config.env.
+# setjoind serves /rtc, /api/rtc, and /api/meet/* without loading config.env.
 render_federation_env() {
-  local outfile="$1" config="$2" credentials="$3" tmp key names allowed rc raw_val split_val trimmed_val matched_val
+  local outfile="$1" config="$2" credentials="$3" tmp names allowed rc raw_val split_val trimmed_val matched_val
   tmp="$(mktemp "${outfile}.XXXXXX")" || return 1
   (
     umask 027
@@ -813,25 +702,22 @@ render_federation_env() {
       grep -E '^DB_WORKER_DSN=' "$config" || rc=$?
       [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || exit 1
     fi
-    for key in GO_WORKERS_OFF RUST_WORKERS_ON; do
-      allowed='^(federation-residue-reap|cert-monitor|http-tls|http-h2c)$'
-      if [ "$key" = GO_WORKERS_OFF ]; then allowed='^(federation-(service|residue-reap)|cert-monitor|http-tls|http-h2c)$'; fi
-      names=""
-      if [ -e "$config" ]; then
-        raw_val="$(sed -n "s/^$key=//p" "$config")" || exit 1
-        raw_val="$(printf '%s\n' "$raw_val" | tail -1)" || exit 1
-        split_val="$(printf '%s\n' "$raw_val" | tr ',' '\n')" || exit 1
-        trimmed_val="$(printf '%s\n' "$split_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" || exit 1
-        matched_val=""
-        rc=0
-        matched_val="$(printf '%s\n' "$trimmed_val" | grep -E "$allowed")" || rc=$?
-        [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || exit 1
-        if [ -n "$matched_val" ]; then
-          names="$(printf '%s\n' "$matched_val" | paste -sd, -)" || exit 1
-        fi
+    allowed='^(federation-residue-reap|cert-monitor|http-tls|http-h2c)$'
+    names=""
+    if [ -e "$config" ]; then
+      raw_val="$(sed -n "s/^RUST_WORKERS_ON=//p" "$config")" || exit 1
+      raw_val="$(printf '%s\n' "$raw_val" | tail -1)" || exit 1
+      split_val="$(printf '%s\n' "$raw_val" | tr ',' '\n')" || exit 1
+      trimmed_val="$(printf '%s\n' "$split_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" || exit 1
+      matched_val=""
+      rc=0
+      matched_val="$(printf '%s\n' "$trimmed_val" | grep -E "$allowed")" || rc=$?
+      [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || exit 1
+      if [ -n "$matched_val" ]; then
+        names="$(printf '%s\n' "$matched_val" | paste -sd, -)" || exit 1
       fi
-      printf '%s=%s\n' "$key" "$names" || exit 1
-    done
+    fi
+    printf '%s=%s\n' "RUST_WORKERS_ON" "$names" || exit 1
   ) > "$tmp" || { rm -f "$tmp"; return 1; }
   chmod 0640 "$tmp" || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$outfile" || { rm -f "$tmp"; return 1; }
@@ -841,8 +727,17 @@ render_federation_env() {
 # EnvironmentFile (one pair of matching quotes, trailing blanks of an unquoted value).
 config_env_value() {
   [ -f "$1" ] || return 0
-  grep -E "^$2=" "$1" | tail -1 | sed -e "s/^$2=//" -e 's/[[:space:]]*$//' \
+  sed -n "s/^$2=//p" "$1" | tail -1 | sed -e 's/[[:space:]]*$//' \
     -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+
+# Mirror HostConfig's approval link root checks. Compare JWT bytes in hex
+# so embedded zeroes in a decoded approval key never enter a shell variable.
+validate_approval_link_secret() {
+  local LC_ALL=C key="$1" jwt="$2" jwt_hex
+  [[ "$key" =~ ^[0-9a-f]{64}$ && ! "$key" =~ ^0+$ && "$key" != "${jwt,,}" ]] || return 1
+  jwt_hex=$(printf '%s' "$jwt" | od -An -v -tx1 | tr -d '[:space:]') || return 1
+  [[ "$key" != "$jwt_hex" ]]
 }
 
 # link_protect_key SECRET VERSION — Go linkprotect.tokenKeyN, byte for byte:
@@ -893,7 +788,7 @@ render_storage_env() {
 
 # render_smtp_env OUTFILE CONFIG_ENV DB_CRED_FILE — SMTP's own allow-listed
 # environment (#501), loaded by the gateway unit beside federation.env. Literal
-# assignments only, never sourced: no owner/direct-owner DSN, no updater or
+# assignments only, never sourced: no owner/direct-owner DSN, no operator or
 # unrelated credential ever reaches the internet-facing SMTP listeners. The
 # worker DSN comes from the split credential file (or a pre-split config.env).
 render_smtp_env() {
@@ -926,10 +821,8 @@ render_smtp_env() {
   mv -f "$tmp" "$outfile"
 }
 
-# _append_gateway_common_env OUTFILE — shared gateway/setjoind env tail
-# (TLS cache dir, HOSTNAME, INTERNAL_DOMAINS, WORM_*, GO_LISTENERS_OFF, and
-# protocol-only threat/IMAP settings).
-_append_gateway_common_env() {
+# Project the effective TLS cache, trace identity, WORM and protocol settings.
+_append_setjoind_common_env() {
   local outfile="$1"
   local cache cfg="" host_name="" host_set=0 host_from_env=0 host_from_yaml=0
   local internal_domains="" internal_set=0 internal_from_yaml=0
@@ -939,7 +832,7 @@ _append_gateway_common_env() {
   systemd_env_line TLS_AUTOCERT_CACHE_DIR "$cache" >> "$outfile" || return 1
   cfg=$(resolve_setting_yaml_path "${CONFIG_ENV:-}")
 
-  # Trace server-identity hostnames (Go order: config.env -> exported env -> YAML).
+  # Trace server-identity hostnames in config.env, exported env, then YAML order.
   if env_file_try host_name "${CONFIG_ENV:-}" HOSTNAME; then
     host_set=1
     host_from_env=1
@@ -963,7 +856,7 @@ _append_gateway_common_env() {
     yaml_section_try internal_domains "$cfg" internal domains && { internal_set=1; internal_from_yaml=1; } || { [ $? -eq 1 ] || return 1; }
   fi
   if [ "$host_from_yaml" = 1 ] && [ -n "$host_name" ]; then
-    # Promoting YAML hostname into gateway.env must not overwrite Go's default internal.domains=localhost.
+    # Promoting YAML hostname into setjoind.env must preserve the default internal.domains=localhost.
     if [ "$internal_set" = 0 ] || { [ "$internal_from_yaml" = 1 ] && [ "$internal_domains" = localhost ]; }; then
       internal_domains=localhost
       internal_set=1
@@ -975,7 +868,7 @@ _append_gateway_common_env() {
     systemd_env_line INTERNAL_DOMAINS "$internal_domains" >> "$outfile" || return 1
   fi
 
-  # WORM retention & legal-hold switches (always emit WORM_MODE so systemd-activated gateway verifies render).
+  # Always emit WORM_MODE so the activated server can verify the projection.
   if env_file_try_any_ci worm_mode "${CONFIG_ENV:-}" WORM_MODE WORM__MODE; then
     :
   elif [ "${WORM__MODE+x}" = x ]; then
@@ -998,7 +891,7 @@ _append_gateway_common_env() {
   if [ "$worm_days_set" = 1 ]; then
     if [ -z "$worm_days" ]; then
       if [ -n "$worm_mode" ]; then
-        echo "render_gateway_env: WORM_RETENTION_DAYS must not be empty when WORM_MODE is set" >&2
+        echo "render_setjoind_env: WORM_RETENTION_DAYS must not be empty when WORM_MODE is set" >&2
         return 1
       fi
     else
@@ -1020,50 +913,21 @@ _append_gateway_common_env() {
   if [ "$legal_hold_set" = 1 ]; then
     systemd_env_line WORM_LEGAL_HOLD_ENABLED "$worm_legal_hold" >> "$outfile" || return 1
   fi
-  local off_names=""
-  if imap_front_enabled "${CONFIG_ENV:-}"; then off_names=imap; fi
-  if smtp_front_enabled "${CONFIG_ENV:-}"; then
-    if [ -n "$(smtp_front_listen "$CONFIG_ENV" SMTP_INBOUND_ADDR :25)$(smtp_front_listen "$CONFIG_ENV" SMTP_INBOUND_TLS_ADDR '')" ]; then off_names="${off_names:+$off_names,}smtp"; fi
-    if [ -n "$(smtp_front_listen "$CONFIG_ENV" SMTP_SUBMISSION_ADDR :587)" ]; then off_names="${off_names:+$off_names,}submission"; fi
-  fi
-  if [ -n "$off_names" ]; then
-    printf 'GO_LISTENERS_OFF=%s\n' "$off_names" >> "$outfile"
-    # Protocol-only settings; no broad config.env or owner credential exposure.
-    grep -E '^(THREAT_(FEED_ENABLED|SPRAY_WINDOW_SECS|SPRAY_MAX_USERS|SPRAY_LOCKOUT_MINS|CAPTCHA_WINDOW_MINS|CAPTCHA_THRESHOLD|TARPIT_WINDOW_MINS|TARPIT_THRESHOLD|RATE_LIMIT_PER_MIN)|GEO_BLOCK_(ENABLED|COUNTRIES)|GEOIP_DB_PATH|GEOIP_DB_SHA256|SPRAY_DETECT_ENABLED|CAPTCHA_ENABLED|TARPIT_ENABLED|IMAP_(MAX_CONNS|PER_USER_MAX_CONNS|TLS_CERT_FILE|TLS_KEY_FILE))=' "$CONFIG_ENV" >> "$outfile" || true
+  if [ -f "${CONFIG_ENV:-}" ]; then
+    python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-copy "$CONFIG_ENV" \
+      THREAT_FEED_ENABLED THREAT_SPRAY_WINDOW_SECS THREAT_SPRAY_MAX_USERS THREAT_SPRAY_LOCKOUT_MINS \
+      THREAT_CAPTCHA_WINDOW_MINS THREAT_CAPTCHA_THRESHOLD THREAT_TARPIT_WINDOW_MINS THREAT_TARPIT_THRESHOLD \
+      THREAT_RATE_LIMIT_PER_MIN GEO_BLOCK_ENABLED GEO_BLOCK_COUNTRIES GEOIP_DB_PATH GEOIP_DB_SHA256 \
+      SPRAY_DETECT_ENABLED CAPTCHA_ENABLED TARPIT_ENABLED IMAP_MAX_CONNS IMAP_PER_USER_MAX_CONNS \
+      IMAP_TLS_CERT_FILE IMAP_TLS_KEY_FILE RUST_WORKERS_ON GATEWAY_DB_POOL GATEWAY_MAX_CONNECTIONS \
+      SETJOIN_SEARCH_TIER2_ENABLED SETJOIN_SEARCH_TIER2_DIR SETJOIN_CONTROL_SOCKET \
+      TRUSTED_PROXY_IP TLS_EDGE_PROXY LOG_LEVEL DB_MAX_CONNS DNSSEC_ENABLED AD_SYNC_ENABLED KERBEROS_ENABLED \
+      MEET_GUEST_WRITE_RATE_LIMIT MEET_GUEST_READ_RATE_LIMIT VAPID_SUBJECT METRICS_ALLOW_UNAUTHENTICATED \
+      SETJOIN_DEV HA_NODE_INDEX HA_GATEWAY_PEERS >> "$outfile" || return 1
   fi
 }
 
-# render_gateway_env OUTFILE — the front door's own environment (no secrets).
-# GATEWAY_RUST_AUTH_UPSTREAM is AUTHSERVER_URL (setjoin-auth, required) and
-# must be the literal http://127.0.0.1:<port>: setjoin-auth trusts its peer
-# only as exactly 127.0.0.1 (TRUSTED_PROXY_IP). GATEWAY_TRUSTED_PROXIES is
-# the local TLS terminator's address (default 127.0.0.1).
-render_gateway_env() {
-  local outfile="$1"
-  [ -n "${AUTHSERVER_URL:-}" ] || { echo "render_gateway_env: AUTHSERVER_URL is required" >&2; return 1; }
-  [[ "$AUTHSERVER_URL" =~ ^http://127\.0\.0\.1:[0-9]{1,5}$ ]] || { echo "render_gateway_env: AUTHSERVER_URL must be http://127.0.0.1:<port> (got '$AUTHSERVER_URL')" >&2; return 1; }
-  local trusted="${GATEWAY_TRUSTED_PROXIES:-127.0.0.1}"
-  local cache
-  cache=$(tls_import_cache_dir "${CONFIG_ENV:-}")
-  validate_tls_cache_dir "$cache" || return 1
-  ( umask 022; cat > "$outfile" <<ENV
-# setjoin Rust front door (setjoin-gateway) — generated by deploy/scripts/install.sh.
-# ARCH-027 / #359: the TLS terminator forwards client traffic to the gateway socket
-# (setjoin-gateway.socket, ${GATEWAY_LISTEN:-127.0.0.1:8090}); the gateway serves all
-# routes natively and proxies /auth/* to setjoin-auth (GATEWAY_RUST_AUTH_UPSTREAM).
-# Rollback reinstalls the previous release with its matching units, sockets and configuration.
-GATEWAY_ENABLED=true
-GATEWAY_LISTEN=${GATEWAY_LISTEN:-127.0.0.1:8090}
-GATEWAY_RUST_AUTH_UPSTREAM=$AUTHSERVER_URL
-GATEWAY_TRUSTED_PROXIES=$trusted
-ENV
-  )
-  _append_gateway_common_env "$outfile"
-}
-
-# render_setjoind_env OUTFILE — unified single-box setjoind environment (#544).
-# Emits the full gateway env set (WORM/TLS/protocol/LISTEN_ADDR=127.0.0.1:0)
-# without GATEWAY_RUST_AUTH_UPSTREAM so InProcessAuthAuthority owns /auth/*.
+# render_setjoind_env OUTFILE -- public settings for the unified server.
 render_setjoind_env() {
   local outfile="$1"
   local trusted="${GATEWAY_TRUSTED_PROXIES:-127.0.0.1}"
@@ -1071,84 +935,96 @@ render_setjoind_env() {
   cache=$(tls_import_cache_dir "${CONFIG_ENV:-}")
   validate_tls_cache_dir "$cache" || return 1
   ( umask 022; cat > "$outfile" <<ENV
-# setjoin unified daemon (setjoind) — generated by deploy/scripts/upgrade.sh (#544).
-# In-process auth is active (--subsystems=all); no GATEWAY_RUST_AUTH_UPSTREAM hop.
-# LISTEN_ADDR=127.0.0.1:0 keeps auth config loopback-safe even under ACME with empty TLS_CERT.
-GATEWAY_ENABLED=true
 GATEWAY_LISTEN=${GATEWAY_LISTEN:-127.0.0.1:8090}
 GATEWAY_TRUSTED_PROXIES=$trusted
 LISTEN_ADDR=127.0.0.1:0
 ENV
   )
-  _append_gateway_common_env "$outfile"
+  _append_setjoind_common_env "$outfile"
 }
 
-# render_setjoind_auth_env OUTFILE [CONFIG_ENV] [DB_CRED_FILE] — root-only 0600
-# DB_WORKER_DSN-only env file for setjoind.service (#544). Never emits TLS_CERT=,
-# TLS_KEY=, LISTEN_ADDR=, or owner DSNs.
+# Root-owned, manager-readable private settings for the all-subsystems unit.
+# Keep credential values out of arguments and parse real EnvironmentFile quoting.
 render_setjoind_auth_env() {
-  local outfile="$1" config="${2:-}" credentials="${3:-}"
-  local worker_dsn="" tmp=""
-  if [ -n "$credentials" ] && { [ -L "$credentials" ] || [ -e "$credentials" ]; }; then
-    if [ -L "$credentials" ] || [ ! -f "$credentials" ] || [ ! -r "$credentials" ]; then
-      echo "render_setjoind_auth_env: credential file $credentials is a symlink, not a regular file, or unreadable" >&2
+  local outfile="$1" config="$2" credentials="$3" tmp path
+  for path in "$config" "$credentials"; do
+    if [ -L "$path" ] || [ ! -f "$path" ] || [ ! -r "$path" ]; then
+      echo "private settings require regular readable inputs: $path" >&2
       return 1
     fi
-    worker_dsn="$(grep -E '^DB_WORKER_DSN=' "$credentials" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
-  elif [ -n "$config" ] && [ -f "$config" ]; then
-    worker_dsn="$(grep -E '^DB_WORKER_DSN=' "$config" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
-  fi
-  tmp="$( ( umask 077; mktemp "${outfile}.XXXXXX" ) )" || return 1
-  if [ "$(id -u)" = 0 ]; then
-    chown root:root "$tmp" || { rm -f "$tmp"; return 1; }
-  fi
-  chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
-  cat > "$tmp" <<'ENV' || { rm -f "$tmp"; return 1; }
-# setjoind worker DB tier — generated by deploy/scripts/upgrade.sh (#544).
-# Root-only 0600 (read by systemd manager-side): carries DB_WORKER_DSN only.
-# Never sets TLS_CERT/TLS_KEY or exposes owner DSNs.
-ENV
-  if [ -n "$worker_dsn" ]; then
-    printf 'DB_WORKER_DSN=%s\n' "$worker_dsn" >> "$tmp" || { rm -f "$tmp"; return 1; }
-  fi
-  mv -f "$tmp" "$outfile" || { rm -f "$tmp"; return 1; }
+  done
+  tmp=$(mktemp "${outfile}.XXXXXX") || return 1
+  (
+    python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-copy "$config" \
+      APPROVAL_LINK_SECRET JWT_SECRET JWT_ISSUER JWT_EXPIRY JWT_REFRESH_EXPIRY JWT_SIGNING_ALG \
+      JWT_LINK_PROTECT_TOKEN_VERSION JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET \
+      JWT_MAIL_ATTACHMENT_SECRET JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET METRICS_TOKEN \
+      DRIVE_NATIVE_TOKEN_SECRET INTERNAL_API_KEY SM2_PRIVATE_KEY_FILE SM2_PUBLIC_KEY_FILE \
+      SAML_ENABLED SAML_CERT_FILE SAML_KEY_FILE SSO_ALLOW_SUPER_ADMIN_MAPPING JIT_ENABLED \
+      OIDC_ENABLED OIDC_PROVIDER_ENABLED OIDC_PROVIDER_PRIVATE_KEY_FILE OIDC_PROVIDER_PUBLIC_KEY_FILE \
+      OIDC_PROVIDER_ALLOWED_ORIGINS VAPID_PRIVATE_KEY WEBAUTHN_RP_ID WEBAUTHN_RP_NAME WEBAUTHN_RP_ORIGIN \
+      CRYPTO_ALGORITHM_PROFILE DB_ENCRYPTION_KEY AUDIT_HMAC_KEY SETJOIN_SETUP_TOKEN \
+      BACKUP_SIGNING_KEY_FILE BACKUP_PROVIDER BACKUP_REGION BACKUP_ENDPOINT BACKUP_ACCESS_KEY \
+      BACKUP_SECRET_KEY BACKUP_BUCKET BACKUP_REPLICA_PROVIDER BACKUP_REPLICA_ENDPOINT BACKUP_REPLICA_REGION \
+      BACKUP_REPLICA_BUCKET BACKUP_REPLICA_ACCESS_KEY BACKUP_REPLICA_SECRET_KEY RUST_BACKUP_ENGINE_ENABLED \
+      ASR_URL ASR_TOKEN MEET_EGRESS_ENABLED VALKEY_PASSWORD || exit 1
+    python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-copy "$credentials" DB_WORKER_DSN || exit 1
+  ) > "$tmp" || { rm -f "$tmp"; return 1; }
+  grep -Eq '^DB_WORKER_DSN=.+' "$tmp" || { echo "missing worker credential" >&2; rm -f "$tmp"; return 1; }
+  chmod 0600 "$tmp" && mv -f "$tmp" "$outfile" || { rm -f "$tmp"; return 1; }
 }
 
-# _repoint_socket_for_setjoind SRC DST RUNTIME_DIR [EXTRA_SED_ARGS...]
-# Renders a protocol socket template for setjoind.service, preserving its exact
-# FileDescriptorName=, setting Service=setjoind.service, and enforcing
-# ConditionPathExists=<RUNTIME_DIR>/setjoind.
-_repoint_socket_for_setjoind() {
-  local src="$1" dst="$2" runtime_dir="$3"
-  shift 3
-  sed "$@" \
-    -e "s#{{RUNTIME_DIR}}/setjoin-server#${runtime_dir}/setjoind#g" \
-    -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" \
-    -e "s#^Service=setjoin-gateway\.service\$#Service=setjoind.service#" \
-    "$src" > "$dst"
-  if ! grep -q '^ConditionPathExists=' "$dst"; then
-    local tmp="${dst}.tmp.$$"
-    awk -v cond="ConditionPathExists=${runtime_dir}/setjoind" '
-      /^\[Unit\]$/ { print; print cond; next }
-      { print }
-    ' "$dst" > "$tmp" && mv -f "$tmp" "$dst"
-  fi
-  if ! grep -q '^Service=' "$dst"; then
-    local tmp="${dst}.tmp.$$"
-    awk '
-      /^\[Socket\]$/ { print; print "Service=setjoind.service"; next }
-      { print }
-    ' "$dst" > "$tmp" && mv -f "$tmp" "$dst"
-  fi
-  if grep -q '{{' "$dst"; then
-    rm -f "$dst"
-    echo "_repoint_socket_for_setjoind: unresolved {{...}} placeholder(s) remain in $dst" >&2
+# Socket templates name the service and descriptor explicitly. Reject an
+# incomplete template before enabling any member of the rendered set.
+_render_setjoind_socket() {
+  local src="$1" dst="$2" runtime_dir="$3" service="$4" field="$5" address="$6" name
+  name="${dst##*/}"
+  name="${name%.socket}"
+  name="${name#setjoin-}"
+  if [ "$name" = setjoind ]; then name=http; fi
+  case "$address" in *[!a-zA-Z0-9.:\[\]-]*|'') echo "invalid $name listen address" >&2; return 1;; esac
+  sed -e "s#{{${field}}}#${address}#g" -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" "$src" > "$dst" || return 1
+  if grep -q '{{' "$dst" ||
+    [ "$(grep '^ConditionPathExists=' "$dst")" != "ConditionPathExists=$runtime_dir/setjoind" ] ||
+    [ "$(grep '^FileDescriptorName=' "$dst")" != "FileDescriptorName=$name" ] ||
+    [ "$(grep '^ListenStream=' "$dst")" != "ListenStream=$address" ] ||
+    [ "$(grep '^Accept=' "$dst")" != "Accept=no" ] ||
+    [ "$(grep '^Service=' "$dst")" != "Service=setjoind.service" ]; then
+    echo "invalid socket template: $src" >&2
     return 1
   fi
+  # Pin the service to the same endpoint independently of descriptor order.
+  printf '\n[Service]\nEnvironment=SETJOIND_SOCKET_%s=%s\n' "${name^^}" "$address" >> "$service"
 }
 
-# render_setjoind_unit TEMPLATE OUTFILE — renders setjoind.service and all
-# enabled sockets re-pointed to Service=setjoind.service (#544).
+# Ordinary lifecycle restart retains PID 1's listeners. A changed binding
+# or descriptor set requires a refresh with a rollback receipt.
+check_reinstall_listeners() (
+  local units="$1" CONFIG_ENV="$2" template="$3" tmp name
+  # Adoption can precede initial registration. Preserving data on uninstall
+  # also leaves current intact. Only a completely absent set may be rebuilt.
+  if [ ! -e "$units/setjoind.service" ] && [ ! -L "$units/setjoind.service" ]; then
+    for name in "${SETJOIN_SOCKETS[@]}"; do
+      if [ -e "$units/$name" ] || [ -L "$units/$name" ]; then
+        echo "listener $name has no matching service registration" >&2
+        return 1
+      fi
+    done
+    return 0
+  fi
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  render_setjoind_unit "$template" "$tmp/setjoind.service" || return 1
+  for name in "${SETJOIN_SOCKETS[@]}"; do
+    if [ -e "$units/$name" ] || [ -e "$tmp/$name" ]; then
+      cmp -s "$units/$name" "$tmp/$name" || {
+        echo "listener $name changed. Use deploy/scripts/upgrade.sh refresh-setjoind-env before reinstalling." >&2
+        return 1
+      }
+    fi
+  done
+)
+
 render_setjoind_unit() {
   local template="$1" outfile="$2"
   [ -n "${INSTALL_DIR:-}" ] || { echo "render_setjoind_unit: INSTALL_DIR is required" >&2; return 1; }
@@ -1157,18 +1033,24 @@ render_setjoind_unit() {
   [ -n "${SETJOIND_AUTH_ENV:-}" ] || { echo "render_setjoind_unit: SETJOIND_AUTH_ENV is required" >&2; return 1; }
   local runtime_dir="${RUNTIME_DIR:-${INSTALL_DIR}/current}"
   local listen="${GATEWAY_LISTEN:-127.0.0.1:8090}"
-  case "$listen" in
-    127.*:[0-9]*|\[::1\]:[0-9]*) ;;
-    *) echo "render_setjoind_unit: GATEWAY_LISTEN must be a loopback host:port (got '$listen')" >&2; return 1 ;;
-  esac
+  python3 - "$listen" <<'PY' || return 1
+import ipaddress, sys
+host, _, port = sys.argv[1].rpartition(":")
+try:
+    if not (host == "[::1]" or ipaddress.IPv4Address(host).is_loopback):
+        raise ValueError
+    if not (port.isascii() and port.isdecimal() and 0 < int(port) < 65536):
+        raise ValueError
+except ValueError:
+    sys.exit("GATEWAY_LISTEN must be a loopback host:port")
+PY
   local tmpl_dir="${template%/*}"
   local out_dir="${outfile%/*}"
-  local gw_socket_tmpl="$tmpl_dir/setjoin-gateway.socket.template"
+  local gw_socket_tmpl="$tmpl_dir/setjoind.socket.template"
   [ -f "$gw_socket_tmpl" ] || { echo "render_setjoind_unit: missing $gw_socket_tmpl" >&2; return 1; }
 
   sed \
     -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" \
-    -e "s#{{CONFIG_ENV}}#${CONFIG_ENV}#g" \
     -e "s#{{SETJOIND_ENV}}#${SETJOIND_ENV}#g" \
     -e "s#{{SETJOIND_AUTH_ENV}}#${SETJOIND_AUTH_ENV}#g" \
     -e "s#{{TLS_ENV}}#${TLS_ENV:-${SETJOIND_ENV%/*}/tls.env}#g" \
@@ -1177,16 +1059,16 @@ render_setjoind_unit() {
     -e "s#{{SMTP_ENV}}#${SMTP_ENV:-${SETJOIND_ENV%/*}/smtp.env}#g" \
     -e "s#{{USER|setjoin}}#setjoin#" \
     -e "s#{{GROUP|setjoin}}#setjoin#" \
-    "$template" > "$outfile"
+    "$template" > "$outfile" || return 1
   if grep -q '{{' "$outfile"; then
     rm -f "$outfile"
     echo "render_setjoind_unit: unresolved {{...}} placeholder(s) remain in $outfile" >&2
     return 1
   fi
 
-  _repoint_socket_for_setjoind \
-    "$gw_socket_tmpl" "$out_dir/setjoin-gateway.socket" "$runtime_dir" \
-    -e "s#{{GATEWAY_LISTEN}}#${listen}#g" || return 1
+  _render_setjoind_socket \
+    "$gw_socket_tmpl" "$out_dir/setjoind.socket" "$runtime_dir" \
+    "$outfile" GATEWAY_LISTEN "$listen" || return 1
 
   local cache
   cache=$(tls_import_cache_dir "${CONFIG_ENV:-}")
@@ -1197,10 +1079,9 @@ render_setjoind_unit() {
     local https_listen="${GATEWAY_HTTPS_LISTEN:-$(tls_front_value "$CONFIG_ENV" GATEWAY_HTTPS_LISTEN)}"
     https_listen="${https_listen:-443}"
     https_listen="${https_listen#:}"
-    case "$https_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid HTTPS listen address' >&2; return 1;; esac
-    _repoint_socket_for_setjoind \
+    _render_setjoind_socket \
       "$tmpl_dir/setjoin-https.socket.template" "$out_dir/setjoin-https.socket" "$runtime_dir" \
-      -e "s#{{HTTPS_LISTEN}}#${https_listen}#g" || return 1
+      "$outfile" HTTPS_LISTEN "$https_listen" || return 1
     cat >> "$outfile" <<'TLS'
 
 [Unit]
@@ -1220,10 +1101,9 @@ TLS
       imap_listen=$(imap_front_listen "$CONFIG_ENV" "$imap_key" "$imap_default")
       [ -n "$imap_listen" ] || continue
       imap_listen="${imap_listen#:}"
-      case "$imap_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid IMAP listen address' >&2; return 1;; esac
-      _repoint_socket_for_setjoind \
+      _render_setjoind_socket \
         "$tmpl_dir/setjoin-$imap_kind.socket.template" "$out_dir/setjoin-$imap_kind.socket" "$runtime_dir" \
-        -e "s#{{IMAP_LISTEN}}#${imap_listen}#g" || return 1
+        "$outfile" IMAP_LISTEN "$imap_listen" || return 1
       printf '\n[Unit]\nWants=setjoin-%s.socket\nAfter=setjoin-%s.socket\n\n[Install]\nAlso=setjoin-%s.socket\n' "$imap_kind" "$imap_kind" "$imap_kind" >> "$outfile"
     done
   fi
@@ -1239,10 +1119,9 @@ TLS
       smtp_listen=$(smtp_front_listen "$CONFIG_ENV" "$smtp_key" "$smtp_default")
       [ -n "$smtp_listen" ] || continue
       smtp_listen="${smtp_listen#:}"
-      case "$smtp_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid SMTP listen address' >&2; return 1;; esac
-      _repoint_socket_for_setjoind \
+      _render_setjoind_socket \
         "$tmpl_dir/setjoin-$smtp_kind.socket.template" "$out_dir/setjoin-$smtp_kind.socket" "$runtime_dir" \
-        -e "s#{{SMTP_LISTEN}}#${smtp_listen}#g" || return 1
+        "$outfile" SMTP_LISTEN "$smtp_listen" || return 1
       printf '\n[Unit]\nWants=setjoin-%s.socket\nAfter=setjoin-%s.socket\n\n[Install]\nAlso=setjoin-%s.socket\n' "$smtp_kind" "$smtp_kind" "$smtp_kind" >> "$outfile"
     done
   fi
@@ -1250,10 +1129,9 @@ TLS
   if [ "${FEDERATION_ENABLED:-false}" = true ]; then
     local fed_listen="${FEDERATION_LISTEN_ADDR:-:7443}"
     fed_listen="${fed_listen#:}"
-    case "$fed_listen" in *$'\n'*|*'#'*|*'&'*) echo 'invalid federation listen address' >&2; return 1;; esac
-    _repoint_socket_for_setjoind \
+    _render_setjoind_socket \
       "$tmpl_dir/setjoin-federation.socket.template" "$out_dir/setjoin-federation.socket" "$runtime_dir" \
-      -e "s#{{FEDERATION_LISTEN}}#${fed_listen}#g" || return 1
+      "$outfile" FEDERATION_LISTEN "$fed_listen" || return 1
     cat >> "$outfile" <<'FED'
 
 [Unit]
@@ -1264,139 +1142,6 @@ After=setjoin-federation.socket
 Also=setjoin-federation.socket
 FED
   fi
-}
-
-# render_updater_unit TEMPLATE OUTFILE — renders the root-owned transactional
-# updater. execution.json defaults disabled, preserving observer-only startup.
-# Credential values remain in root-owned 0600 files below a 0700 directory;
-# argv contains only their fixed paths, never secret material. Direct paths
-# work on both a normal host and systemd inside the supported deployment
-# rehearsal container, where LoadCredential can be silently unavailable.
-render_updater_unit() {
-  local template="$1" outfile="$2"
-  [ -n "${UPDATER_DATA_DIR:-}" ] || { echo "render_updater_unit: UPDATER_DATA_DIR is required" >&2; return 1; }
-  [ -n "${UPDATER_DSN_FILE:-}" ] || { echo "render_updater_unit: UPDATER_DSN_FILE is required" >&2; return 1; }
-	[ -n "${INSTALL_DIR:-}" ] || { echo "render_updater_unit: INSTALL_DIR is required" >&2; return 1; }
-	[ -n "${UPDATER_EXECUTION_CONFIG:-}" ] || { echo "render_updater_unit: UPDATER_EXECUTION_CONFIG is required" >&2; return 1; }
-	[ -n "${UPDATER_OWNER_DSN_FILE:-}" ] || { echo "render_updater_unit: UPDATER_OWNER_DSN_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_RECOVERY_ACCESS_FILE:-}" ] || { echo "render_updater_unit: UPDATER_RECOVERY_ACCESS_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_RECOVERY_SECRET_FILE:-}" ] || { echo "render_updater_unit: UPDATER_RECOVERY_SECRET_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_RECOVERY_HMAC_FILE:-}" ] || { echo "render_updater_unit: UPDATER_RECOVERY_HMAC_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_PROBE_CREDENTIAL_FILE:-}" ] || { echo "render_updater_unit: UPDATER_PROBE_CREDENTIAL_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_APP_WORKER_DSN_FILE:-}" ] || { echo "render_updater_unit: UPDATER_APP_WORKER_DSN_FILE is required" >&2; return 1; }
-	[ -n "${OFFICE_APP_MANIFEST:-}" ] || { echo "render_updater_unit: OFFICE_APP_MANIFEST is required" >&2; return 1; }
-	[ -n "${OFFICE_APP_STATE_DIR:-}" ] || { echo "render_updater_unit: OFFICE_APP_STATE_DIR is required" >&2; return 1; }
-
-  sed \
-    -e "s#{{UPDATER_DATA_DIR}}#${UPDATER_DATA_DIR}#g" \
-    -e "s#{{UPDATER_DSN_FILE}}#${UPDATER_DSN_FILE}#g" \
-		-e "s#{{INSTALL_DIR}}#${INSTALL_DIR}#g" \
-		-e "s#{{UPDATER_EXECUTION_CONFIG}}#${UPDATER_EXECUTION_CONFIG}#g" \
-		-e "s#{{UPDATER_OWNER_DSN_FILE}}#${UPDATER_OWNER_DSN_FILE}#g" \
-		-e "s#{{UPDATER_RECOVERY_ACCESS_FILE}}#${UPDATER_RECOVERY_ACCESS_FILE}#g" \
-		-e "s#{{UPDATER_RECOVERY_SECRET_FILE}}#${UPDATER_RECOVERY_SECRET_FILE}#g" \
-		-e "s#{{UPDATER_RECOVERY_HMAC_FILE}}#${UPDATER_RECOVERY_HMAC_FILE}#g" \
-		-e "s#{{UPDATER_PROBE_CREDENTIAL_FILE}}#${UPDATER_PROBE_CREDENTIAL_FILE}#g" \
-		-e "s#{{UPDATER_APP_WORKER_DSN_FILE}}#${UPDATER_APP_WORKER_DSN_FILE}#g" \
-		-e "s#{{OFFICE_APP_MANIFEST}}#${OFFICE_APP_MANIFEST}#g" \
-		-e "s#{{OFFICE_APP_STATE_DIR}}#${OFFICE_APP_STATE_DIR}#g" \
-    "$template" > "$outfile"
-
-  if grep -q '{{' "$outfile"; then
-    rm -f "$outfile"
-    echo "render_updater_unit: unresolved {{...}} placeholder(s) remain in $outfile — template/render drift, refusing to write a broken config" >&2
-    return 1
-  fi
-}
-
-# render_authserver_unit TEMPLATE OUTFILE — substitute placeholders in
-# authserver.service.template (Rust setjoin-auth, #359b). Reads INSTALL_DIR /
-# CONFIG_ENV / AUTH_ENV; the privileged credential file is deliberately not an
-# input (least privilege: auth.env carries only DB_WORKER_DSN);
-# RUNTIME_DIR defaults to INSTALL_DIR/current.
-# (all required). The two EnvironmentFile lines are order-sensitive in the
-# TEMPLATE itself (config.env's token appears first, auth.env's second) —
-# this function substitutes each token in place and never reorders lines,
-# so the precedence (later EnvironmentFile wins) is preserved by
-# construction, not by a fragile line-anchored sed pattern.
-render_authserver_unit() {
-  local template="$1" outfile="$2"
-  [ -n "${INSTALL_DIR:-}" ] || { echo "render_authserver_unit: INSTALL_DIR is required" >&2; return 1; }
-  [ -n "${CONFIG_ENV:-}" ] || { echo "render_authserver_unit: CONFIG_ENV is required" >&2; return 1; }
-  [ -n "${AUTH_ENV:-}" ] || { echo "render_authserver_unit: AUTH_ENV is required" >&2; return 1; }
-
-  local runtime_dir="${RUNTIME_DIR:-${INSTALL_DIR}/current}"
-
-  sed \
-    -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" \
-    -e "s#{{CONFIG_ENV}}#${CONFIG_ENV}#g" \
-    -e "s#{{AUTH_ENV}}#${AUTH_ENV}#g" \
-    -e "s#{{USER|setjoin}}#setjoin#" \
-    -e "s#{{GROUP|setjoin}}#setjoin#" \
-    "$template" > "$outfile"
-
-  if grep -q '{{' "$outfile"; then
-    rm -f "$outfile"
-    echo "render_authserver_unit: unresolved {{...}} placeholder(s) remain in $outfile — template/render drift, refusing to write a broken config" >&2
-    return 1
-  fi
-}
-
-# render_auth_env OUTFILE [CONFIG_ENV] [DB_CRED_FILE] — writes root-only 0600
-# auth.env via a fresh 0600 temp file and atomic rename (#359b least privilege).
-# Carries LISTEN_ADDR, empty TLS_CERT/TLS_KEY, TRUSTED_PROXY_IP=127.0.0.1, and
-# DB_WORKER_DSN (extracted from DB_CRED_FILE when split, else CONFIG_ENV), never
-# owner tiers or AUTHSERVER_GO_UPSTREAM.
-render_auth_env() {
-  local outfile="$1" config="${2:-}" credentials="${3:-}"
-  local listen="${AUTH_LISTEN:-}" url="${AUTHSERVER_URL:-}" worker_dsn="" tmp=""
-  if [ -z "$listen" ]; then
-    if [ -z "$url" ] && [ -n "$config" ] && [ -f "$config" ]; then
-      url="$(sed -n 's/^AUTHSERVER_URL=//p' "$config" 2>/dev/null | tail -1 || true)"
-    fi
-    if [ -n "$url" ]; then
-      listen="${url#http://}"
-      listen="${listen#https://}"
-      listen="${listen%%/*}"
-    elif [ -f "$outfile" ]; then
-      listen="$(sed -n 's/^LISTEN_ADDR=//p' "$outfile" 2>/dev/null | tail -1 || true)"
-    fi
-    listen="${listen:-127.0.0.1:8443}"
-  fi
-  [[ "$listen" =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]] || {
-    echo "render_auth_env: AUTH_LISTEN must be 127.0.0.1:<port> (got '$listen')" >&2
-    return 1
-  }
-  if [ -n "$credentials" ] && { [ -L "$credentials" ] || [ -e "$credentials" ]; }; then
-    if [ -L "$credentials" ] || [ ! -f "$credentials" ] || [ ! -r "$credentials" ]; then
-      echo "render_auth_env: credential file $credentials is a symlink, not a regular file, or unreadable" >&2
-      return 1
-    fi
-    worker_dsn="$(grep -E '^DB_WORKER_DSN=' "$credentials" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
-  elif [ -n "$config" ] && [ -f "$config" ]; then
-    worker_dsn="$(grep -E '^DB_WORKER_DSN=' "$config" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
-  fi
-  tmp="$( ( umask 077; mktemp "${outfile}.XXXXXX" ) )" || return 1
-  if [ "$(id -u)" = 0 ]; then
-    chown root:root "$tmp" || { rm -f "$tmp"; return 1; }
-  fi
-  chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
-  cat > "$tmp" <<ENV || { rm -f "$tmp"; return 1; }
-# setjoin-auth overrides — generated by deploy/scripts/install.sh.
-# Read by setjoin-auth.service after config.env (later file wins).
-# Root-only 0600 (read by systemd manager-side): carries DB_WORKER_DSN
-# without exposing owner tiers (#359b).
-LISTEN_ADDR=$listen
-# Plain HTTP on loopback: the gateway terminates TLS and proxies
-# AUTHSERVER_URL over http — auth must NOT inherit the gateway's cert.
-TLS_CERT=
-TLS_KEY=
-TRUSTED_PROXY_IP=127.0.0.1
-ENV
-  if [ -n "$worker_dsn" ]; then
-    printf 'DB_WORKER_DSN=%s\n' "$worker_dsn" >> "$tmp" || { rm -f "$tmp"; return 1; }
-  fi
-  mv -f "$tmp" "$outfile" || { rm -f "$tmp"; return 1; }
 }
 
 # render_sfu_unit TEMPLATE OUTFILE — substitute placeholders in
@@ -1787,13 +1532,16 @@ PY
 tls_front_set() {
   local config="$1" key="$2" value="$3" tmp
   tmp=$(mktemp "${config}.XXXXXX") || return 1
-  grep -v "^$key=" "$config" > "$tmp" || true
-  printf '%s=%s\n' "$key" "$value" >> "$tmp"
-  cat "$tmp" > "$config"
-  rm -f "$tmp"
+  if ! sed "/^$key=/d" "$config" > "$tmp" ||
+     ! printf '%s=%s\n' "$key" "$value" >> "$tmp" ||
+     ! chmod --reference="$config" "$tmp" ||
+     ! mv -f "$tmp" "$config"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 configure_tls_front() {
-  local config="$1" key names filtered worker additions is_edge_proxy=0
+  local config="$1" names filtered worker additions is_edge_proxy=0
   [ -f "$config" ] || return 0
   if tls_front_edge_proxy "$config"; then
     is_edge_proxy=1
@@ -1801,39 +1549,33 @@ configure_tls_front() {
   # Always strip retired Release N workers (#560) from existing config.env,
   # and strip http-tls/cert-monitor when TLS_EDGE_PROXY=true so a same-host
   # edge proxy (Caddy/Angie) owns :443 while Setjoin keeps TLS_CERT for mail/LDAP.
-  for key in GO_WORKERS_OFF RUST_WORKERS_ON; do
-    if grep -q "^$key=" "$config" 2>/dev/null; then
-      names=$(config_env_value "$config" "$key")
-      filtered=""
-      local _old_ifs="$IFS"
-      IFS=','
-      for worker in $names; do
-        worker="${worker#"${worker%%[![:space:]]*}"}"
-        worker="${worker%"${worker##*[![:space:]]}"}"
-        [ -n "$worker" ] || continue
-        case "$worker" in
-          tls-ticket-keys|http-port80) continue ;;
-          http-tls|cert-monitor)
-            if [ "$is_edge_proxy" = 1 ]; then continue; fi
-            ;;
-        esac
-        filtered="${filtered:+$filtered,}$worker"
-      done
-      IFS="$_old_ifs"
-      tls_front_set "$config" "$key" "$filtered" || return 1
-    fi
-  done
-  tls_front_enabled "$config" || return 0
-  # Reserve only an unused loopback socket; systemd owns the public TLS descriptor.
-  tls_front_set "$config" LISTEN_ADDR 127.0.0.1:0 || return 1
-  for key in GO_WORKERS_OFF RUST_WORKERS_ON; do
-    names=$(config_env_value "$config" "$key")
-    additions='cert-monitor http-tls http-h2c'
-    for worker in $additions; do
-      case ",$names," in *,$worker,*) ;; *) names="${names:+$names,}$worker" ;; esac
+  if grep -q "^RUST_WORKERS_ON=" "$config" 2>/dev/null; then
+    names=$(config_env_value "$config" "RUST_WORKERS_ON")
+    filtered=""
+    local _old_ifs="$IFS"
+    IFS=','
+    for worker in $names; do
+      worker="${worker#"${worker%%[![:space:]]*}"}"
+      worker="${worker%"${worker##*[![:space:]]}"}"
+      [ -n "$worker" ] || continue
+      case "$worker" in
+        tls-ticket-keys|http-port80) continue ;;
+        http-tls|cert-monitor)
+          if [ "$is_edge_proxy" = 1 ]; then continue; fi
+          ;;
+      esac
+      filtered="${filtered:+$filtered,}$worker"
     done
-    tls_front_set "$config" "$key" "$names" || return 1
+    IFS="$_old_ifs"
+    tls_front_set "$config" "RUST_WORKERS_ON" "$filtered" || return 1
+  fi
+  tls_front_enabled "$config" || return 0
+  names=$(config_env_value "$config" "RUST_WORKERS_ON")
+  additions='cert-monitor http-tls http-h2c'
+  for worker in $additions; do
+    case ",$names," in *,$worker,*) ;; *) names="${names:+$names,}$worker" ;; esac
   done
+  tls_front_set "$config" "RUST_WORKERS_ON" "$names" || return 1
 }
 render_tls_front_env() {
   local outfile="$1" config="$2" tmp
@@ -1951,7 +1693,7 @@ _is_empty_preserved_key() {
 # honoring explicit environment assignments without evaluating any value.
 tls_front_preserve_settings() {
   local config="$1" key value rc=0 line="" ordered="" extra_key="" seen=0 existing=""
-  local keys=(SETJOIN_CONFIG INTERNAL_DOMAINS SMTP_FRONT_ENABLED SMTP_INBOUND_ADDR SMTP_INBOUND_TLS_ADDR SMTP_SUBMISSION_ADDR SMTP_INBOUND_TLS_ENFORCE SMTP_INBOUND_MAX_CONNS SMTP_SUBMISSION_MAX_CONNS SMTP_PER_USER_MAX_CONNS SMTP_TLS_CERT_FILE SMTP_TLS_KEY_FILE IMAP_ADDR IMAP_TLS_ADDR IMAP_MAX_CONNS IMAP_PER_USER_MAX_CONNS IMAP_TLS_CERT_FILE IMAP_TLS_KEY_FILE TLS_AUTOCERT_CACHE_DIR TLS_EDGE_PROXY GATEWAY_HTTPS_LISTEN WORM_MODE WORM__MODE WORM_RETENTION_DAYS WORM_LEGAL_HOLD_ENABLED)
+  local keys=(SETJOIN_CONFIG INTERNAL_DOMAINS JWT_LINK_PROTECT_TOKEN_VERSION JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET SMTP_FRONT_ENABLED SMTP_INBOUND_ADDR SMTP_INBOUND_TLS_ADDR SMTP_SUBMISSION_ADDR SMTP_INBOUND_TLS_ENFORCE SMTP_INBOUND_MAX_CONNS SMTP_SUBMISSION_MAX_CONNS SMTP_PER_USER_MAX_CONNS SMTP_TLS_CERT_FILE SMTP_TLS_KEY_FILE IMAP_ADDR IMAP_TLS_ADDR IMAP_MAX_CONNS IMAP_PER_USER_MAX_CONNS IMAP_TLS_CERT_FILE IMAP_TLS_KEY_FILE TLS_AUTOCERT_CACHE_DIR TLS_EDGE_PROXY GATEWAY_HTTPS_LISTEN WORM_MODE WORM__MODE WORM_RETENTION_DAYS WORM_LEGAL_HOLD_ENABLED)
   if [ -f "$config" ]; then
     ordered=$(python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-order --ci-keys WORM_MODE,WORM__MODE,WORM_RETENTION_DAYS "$config" "${keys[@]}") || return 1
     while IFS= read -r key; do
@@ -2017,18 +1759,6 @@ imap_front_enabled() {
   [ -n "$(tls_front_value "$config" TLS_CERT)" ] && [ -n "$(tls_front_value "$config" TLS_KEY)" ] || return 1
   [ -n "$(imap_front_listen "$config" IMAP_ADDR :143)$(imap_front_listen "$config" IMAP_TLS_ADDR :993)" ]
 }
-configure_imap_front() {
-  local config="$1" names
-  imap_front_enabled "$config" || return 0
-  names=$(tls_front_value "$config" GO_LISTENERS_OFF)
-  case ",$names," in *,imap,*) ;; *) names="${names:+$names,}imap";; esac
-  tls_front_set "$config" GO_LISTENERS_OFF "$names"
-}
-
-# SMTP's whole-listener transfer (#501). Rust owns inbound :25, the implicit-TLS
-# variant and submission by default (#526); Go's
-# listeners are then off. There is no runtime switch back: rollback reinstalls
-# the previous release with its matching units, sockets and configuration.
 smtp_front_listen() {
   local config="$1" key="$2" fallback="$3"
   if [ "${!key+x}" = x ]; then printf '%s' "${!key}"
@@ -2039,19 +1769,24 @@ smtp_front_enabled() {
   local config="$1"
   [ -n "$config" ] && [ -f "$config" ] || return 1
   # The old opt-in marker is retired. Explicit empty addresses disable a
-  # listener; an old false marker must not strand upgrades on Go.
+  # listener. Selection is derived from addresses, never from old flags.
   [ -n "$(smtp_front_listen "$config" SMTP_INBOUND_ADDR :25)$(smtp_front_listen "$config" SMTP_INBOUND_TLS_ADDR '')$(smtp_front_listen "$config" SMTP_SUBMISSION_ADDR :587)" ]
 }
 configure_smtp_front() {
-  local config="$1" names
-  tls_front_set "$config" SMTP_FRONT_ENABLED true
-  smtp_front_enabled "$config" || return 0
-  names=$(tls_front_value "$config" GO_LISTENERS_OFF)
-  if [ -n "$(smtp_front_listen "$config" SMTP_INBOUND_ADDR :25)$(smtp_front_listen "$config" SMTP_INBOUND_TLS_ADDR '')" ]; then
-    case ",$names," in *,smtp,*) ;; *) names="${names:+$names,}smtp";; esac
+  tls_front_set "$1" SMTP_FRONT_ENABLED true
+}
+
+# Require real HTTP dispatch, auth readiness and a bounded public key set.
+# Probe native TLS only when this host owns that listener.
+verify_setjoind_readiness() {
+  local config="$1" base="http://$2" tls_url
+  local -a probe=(curl --noproxy '*' --fail --silent --show-error --max-time 5 --max-filesize 65536)
+  [ "$("${probe[@]}" "$base/_gateway/healthz")" = ok ] || return 1
+  [ "$("${probe[@]}" -o /dev/null -w '%{http_code}' "$base/ready")" = 200 ] || return 1
+  "${probe[@]}" "$base/.well-known/jwks.json" |
+    python3 -c 'import json, sys; keys=json.load(sys.stdin).get("keys"); sys.exit(0 if isinstance(keys,list) and keys else 1)' || return 1
+  if tls_front_enabled "$config"; then
+    tls_url=$(tls_front_probe_url "$config") || return 1
+    [ "$("${probe[@]}" -k "$tls_url")" = ok ] || return 1
   fi
-  if [ -n "$(smtp_front_listen "$config" SMTP_SUBMISSION_ADDR :587)" ]; then
-    case ",$names," in *,submission,*) ;; *) names="${names:+$names,}submission";; esac
-  fi
-  tls_front_set "$config" GO_LISTENERS_OFF "$names"
 }

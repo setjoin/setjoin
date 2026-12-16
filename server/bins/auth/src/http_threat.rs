@@ -1,7 +1,5 @@
-//! Native HTTP threat admission (#349a, #349b): frozen Go `shared/threat`
-//! Middleware for credential, factor-management, MFA completion, guest-invite,
-//! webpush and OIDC OP routes. Security divergences:
-//! tests/conformance/identity-threat/divergences.json.
+//! HTTP threat admission for credentials, factor management, MFA completion,
+//! guest invites, web push and OIDC provider routes (#349a, #349b).
 use super::*;
 #[cfg(test)]
 use setjoin_pg::Type;
@@ -76,13 +74,6 @@ enum Stage {
 
 /// Admission ran (`Some`) or was not mounted (`None`) for the handled request.
 pub(super) struct Admitted(Option<(Arc<Gate>, Box<setjoin_threat::ConnectionMeta>)>);
-
-impl Staged {
-    /// Request method, for preflight routing decisions.
-    pub(super) fn method(&self) -> &Method {
-        &self.parts.method
-    }
-}
 
 impl AuthServer {
     /// Stage 1 (Go Middleware through extractMeta): mount, OPTIONS, the 1 MiB body
@@ -162,8 +153,7 @@ impl AuthServer {
     }
 
     /// Divergence `threat-username-handler-decode` (F1): the lockout/spray username
-    /// is exactly what the route's handler decodes (Go's first-value decode, trailing
-    /// data tolerated), never a separate whole-body Unmarshal. Divergence
+    /// is exactly what the route's handler decodes from a complete document. Divergence
     /// `refresh-username-verified-token` (F2): refresh keys only the verified token.
     fn threat_username(&self, route: Route, raw: &[u8]) -> String {
         match route {
@@ -177,10 +167,7 @@ impl AuthServer {
     /// The `email` claim of a refresh token that verifies (signature, issuer,
     /// `typ=refresh`), as the refresh handler checks it; "" otherwise.
     fn refresh_username(&self, raw: &[u8]) -> String {
-        let token = ingress::fields(raw, &["refresh_token"])
-            .ok()
-            .and_then(|f| f.get("refresh_token").cloned())
-            .unwrap_or_default();
+        let token = ingress::refresh_token(raw).unwrap_or_default();
         if token.is_empty() {
             return String::new();
         }
@@ -421,12 +408,9 @@ impl AuthServer {
     }
 }
 
-/// The login handler's decode (`ingress::Login`): first JSON value, trailing data
-/// tolerated, folded names, the last non-null string wins.
+/// Use exactly the login handler's input and validation.
 pub(super) fn login_username(raw: &[u8]) -> String {
-    let decoded = ingress::go_decode_bytes(raw);
-    let mut stream = serde_json::Deserializer::from_slice(&decoded);
-    ingress::Login::deserialize(&mut stream)
+    ingress::login(raw)
         .map(|input| input.email)
         .unwrap_or_default()
 }
@@ -594,15 +578,18 @@ mod tests {
         username: "a@x",
     };
 
-    /// F1: the threat username is the handler's decode, trailing data included.
     #[test]
     fn route_usernames_use_the_handler_decode() {
         for (raw, want) in [
-            (r#"{"email":"a@x","password":"p"} x"#, "a@x"),
-            (r#"{"email":"a@x","password":"p"}{"email":"b@x"}"#, "a@x"),
-            (r#"{"email":"a@x"} {}"#, "a@x"),
-            (r#"{"EMAIL":"a@x","email":"b@x"}"#, "b@x"),
-            (r#"{"email":"a@x","email":null}"#, "a@x"),
+            (
+                r#"{"email":"a@x","password":"p","remember_device":true}"#,
+                "a@x",
+            ),
+            (r#"{"email":"a@x","password":"p"} x"#, ""),
+            (r#"{"email":"a@x","password":"p"}{"email":"b@x"}"#, ""),
+            (r#"{"email":"a@x"} {}"#, ""),
+            (r#"{"EMAIL":"a@x","email":"b@x"}"#, ""),
+            (r#"{"email":"a@x","email":null}"#, ""),
             (r#"{"password":"p"} x"#, ""),
             ("null", ""),
             ("[]", ""),
@@ -610,9 +597,10 @@ mod tests {
             assert_eq!(login_username(raw.as_bytes()), want, "{raw}");
         }
         for (raw, want) in [
-            (r#"{"email":"v@x","code":"1"} trailing"#, "v@x"),
-            (r#"{"email":"v@x","email":null}"#, "v@x"),
-            (r#"{"Email":"v@x"} {}"#, "v@x"),
+            (r#"{"email":"v@x","code":"1"}"#, "v@x"),
+            (r#"{"email":"v@x","code":"1"} trailing"#, ""),
+            (r#"{"email":"v@x","email":null}"#, ""),
+            (r#"{"Email":"v@x"} {}"#, ""),
             ("{", ""),
         ] {
             assert_eq!(field_username(raw.as_bytes()), want, "{raw}");

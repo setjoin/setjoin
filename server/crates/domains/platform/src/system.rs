@@ -1,11 +1,15 @@
 //! Platform slice `system-features`, group `system`: version, schema version, process
 //! status and the backup run queue (`/admin/system/*`).
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
-pub fn version() -> String {
-    done("{\"version\":\"v2.1.3\"}".into())
+mod release_status;
+
+pub use release_status::ReleaseStatusPaths;
+
+pub async fn version(paths: &ReleaseStatusPaths) -> String {
+    done(release_status::read(paths).await.to_string())
 }
 
 pub struct Process {
@@ -32,28 +36,38 @@ pub async fn schema_version(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
-    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
-    let current = match factory
+    let versions = match factory
         .run_admin_read_contract(admin, &sql::SYSTEM_SCHEMA_VERSION, &[])
         .await
     {
         Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, i64>(0).ok())
-            .ok_or_else(invalid)?,
-        Err(e) if e.sqlstate.as_deref() == Some("42P01") => 0,
+            .iter()
+            .map(|row| {
+                let value = row.try_get::<_, i64>(0).map_err(|_| invalid())?;
+                i32::try_from(value).map_err(|_| invalid())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Err(e) if e.sqlstate.as_deref() == Some("42P01") => Vec::new(),
         Err(e) => return Err(e),
     };
+    Ok(schema_document(&versions))
+}
+
+fn schema_document(versions: &[i32]) -> String {
+    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
+    let current = versions.last().copied().unwrap_or(0);
+    let up_to_date = setjoin_schema::compare_ledger(versions)
+        .is_ok_and(|ledger| ledger.current == ledger.expected);
     let pending: Vec<String> = setjoin_schema::MIGRATIONS
         .iter()
-        .filter(|m| i64::from(m.0) > current)
+        .filter(|m| versions.binary_search(&m.0).is_err())
         .map(|m| s(m.1))
         .collect();
-    Ok(done(format!(
+    done(format!(
         "{{\"current\":{current},\"expected\":{expected},\"pending\":[{}],\"up_to_date\":{}}}",
         pending.join(","),
-        current >= i64::from(expected)
-    )))
+        up_to_date
+    ))
 }
 
 /// `GET /admin/system/backup/list`: the 50 newest runs.
@@ -102,7 +116,6 @@ pub async fn backup_enqueue(
             deadline(),
             &sql::SYSTEM_BACKUP_ENQUEUE,
             &[],
-            Some(command("backup_enqueue")),
             |rows| match rows.as_slice() {
                 [row] => Ok(done(format!(
                     "{{\"run_id\":{},\"status\":\"enqueued\"}}",
@@ -112,4 +125,25 @@ pub async fn backup_enqueue(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_complete_catalog_is_up_to_date() {
+        let versions: Vec<i32> = setjoin_schema::MIGRATIONS.iter().map(|m| m.0).collect();
+        let current = |versions: &[i32]| {
+            let result: serde_json::Value =
+                serde_json::from_str(&schema_document(versions)).unwrap();
+            result["up_to_date"].as_bool().unwrap()
+        };
+        assert!(current(&versions));
+        assert!(!current(&versions[1..]));
+        let mut ahead = versions.clone();
+        ahead.push(versions.last().unwrap() + 1);
+        assert!(!current(&ahead));
+        assert!(!current(&[]));
+    }
 }

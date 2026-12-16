@@ -1,19 +1,11 @@
-//! Family seed: the immutable Go-recorded synthetic key, independent of test order.
+//! Use the same synthetic signing key for every fresh test account.
 //! Caller holds the family owner-connection advisory lock for the whole case.
 pub mod dpop;
-pub async fn signing_key(c: &tokio_postgres::Client) {
-    let f: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap();
-    let raw = f["envelope"].as_str().unwrap();
-    let envelope: Vec<u8> = (0..raw.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
-        .collect();
-    c.execute("DELETE FROM signing_keys", &[]).await.unwrap();
-    c.execute("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[&f["kid"].as_str().unwrap(),&f["jwks"]["keys"][0].to_string(),&envelope]).await.unwrap();
-}
+pub mod factors;
+pub mod http;
+pub mod listener;
+pub mod oidc;
+pub use setjoin_conformance::identity::signing_key;
 
 #[allow(dead_code)]
 pub fn fixture_keyset() -> setjoin_authz::signing_keys::KeySet {
@@ -40,74 +32,115 @@ pub fn sign_es256_fixture(claims_json: &str) -> String {
 }
 
 pub async fn receipt_ids(c: &tokio_postgres::Client) -> Vec<String> {
+    read_receipt_ids(c).await.unwrap()
+}
+
+async fn read_receipt_ids(
+    c: &tokio_postgres::Client,
+) -> Result<Vec<String>, tokio_postgres::Error> {
     c.query(
-        "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21'",
+        "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21' ORDER BY operation_id",
         &[],
     )
-    .await
-    .unwrap()
+    .await?
     .iter()
-    .map(|r| r.get(0))
+    .map(|r| r.try_get(0))
     .collect()
 }
-pub async fn restore_receipts(c: &tokio_postgres::Client, before: &[String]) {
-    c.execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND operation_id::text<>ALL($1::text[])",&[&before]).await.unwrap();
+
+// A fixture may start with historical rows. Ordinary commands must leave them
+// untouched and cannot add rows, even when the client lost the COMMIT reply.
+pub async fn check_receipts(
+    c: &tokio_postgres::Client,
+    before: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if read_receipt_ids(c).await? != before {
+        return Err("unexpected change in authentication operation receipts".into());
+    }
+    Ok(())
 }
 
-/// Security expectations are authored from the owner decision; immutable Go
-/// captures remain hash-pinned and are never rewritten from Rust responses.
-#[allow(dead_code)]
-pub fn security_expectation(baseline: &std::path::Path) -> serde_json::Value {
-    use sha2::{Digest, Sha256};
-    let family = baseline.parent().unwrap().parent().unwrap();
-    let entries: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(family.join("divergences.json")).unwrap())
-            .unwrap();
-    let relative = baseline.strip_prefix(family).unwrap().to_str().unwrap();
-    let entry = entries
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["baseline"] == relative)
-        .expect("reviewed security divergence");
-    assert_eq!(entry["reviewed"], true);
-    let reason = entry["reason"].as_str().unwrap();
+pub async fn assert_receipts_unchanged(c: &tokio_postgres::Client, before: &[String]) {
+    check_receipts(c, before).await.unwrap()
+}
+
+// Reverify the signed user and the durable revocation state on a clean pool.
+// Read the live account through the app role with that same principal.
+pub async fn active_session(
+    pool: &setjoin_pg::AppPool,
+    raw: &str,
+    expected_user: i64,
+) -> setjoin_authz::push::PushIdentity {
+    let actor =
+        setjoin_authz::push::authenticate_detailed(pool, &fixture_keyset(), "mailserver", raw)
+            .await
+            .expect("valid signed fixture access");
+    assert_eq!(actor.user_id(), expected_user);
+    assert!(!setjoin_authz::push::revocation(pool, &actor).await.unwrap());
+    actor
+}
+
+pub async fn assert_disabled(
+    c: &tokio_postgres::Client,
+    pool: &setjoin_pg::AppPool,
+    actor: &setjoin_authz::push::PushIdentity,
+) {
+    let db = setjoin_pg::AuthDb::app_only(pool.clone());
+    let user = actor.user_id();
+    let before = setjoin_identity::webauthn::factors_for_user(&db, user)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.execute("UPDATE users SET enabled=false WHERE id=$1", &[&user])
+            .await
+            .unwrap(),
+        1
+    );
+    let disabled = setjoin_identity::webauthn::factors_for_user(&db, user).await;
+    assert_eq!(
+        c.execute("UPDATE users SET enabled=true WHERE id=$1", &[&user])
+            .await
+            .unwrap(),
+        1
+    );
     assert!(
-        reason.contains("owner-approved security fix 2026-11-05")
-            || reason.contains("owner-approved Wave 5B fix 2026-11-29"),
-        "{relative}: unexpected divergence reason: {reason}"
+        disabled.is_err(),
+        "disabled user retained access to factor state"
     );
     assert_eq!(
-        entry["sha256"],
-        format!("{:x}", Sha256::digest(std::fs::read(baseline).unwrap()))
+        setjoin_identity::webauthn::factors_for_user(&db, user)
+            .await
+            .unwrap(),
+        before
     );
-    serde_json::from_str(
-        &std::fs::read_to_string(family.join(entry["expectation"].as_str().unwrap())).unwrap(),
-    )
-    .unwrap()
 }
 
-/// Expected document for `baseline`. A protected case (an owner-approved security
-/// divergence) is compared with its reviewed expectation instead of the frozen-Go
-/// baseline; `SECFIX3_WRITE_SECURITY=1` writes the expectation from the actual
-/// document (for human review against the baseline diff) and is never used in CI.
-#[allow(dead_code)]
-pub fn expected(
-    baseline: &std::path::Path,
-    protected: bool,
-    actual: &serde_json::Value,
-) -> serde_json::Value {
-    if !protected {
-        return serde_json::from_slice(&std::fs::read(baseline).unwrap()).unwrap();
-    }
-    if std::env::var_os("SECFIX3_WRITE_SECURITY").is_some() {
-        let family = baseline.parent().unwrap().parent().unwrap();
-        let dir = family.join("security");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut text = serde_json::to_string_pretty(actual).unwrap();
-        text.push('\n');
-        std::fs::write(dir.join(baseline.file_name().unwrap()), text).unwrap();
-        return actual.clone();
-    }
-    security_expectation(baseline)
+pub async fn assert_unavailable(
+    response: hyper::Response<setjoin_auth::Body>,
+    path: &str,
+    detail: &str,
+) -> String {
+    use http_body_util::BodyExt;
+    use setjoin_conformance::check;
+
+    assert_eq!(response.status(), 503);
+    check::header(response.headers(), "x-operation-id", None).unwrap();
+    check::header(response.headers(), "set-cookie", None).unwrap();
+    check::header(response.headers(), "location", None).unwrap();
+    check::header(
+        response.headers(),
+        "content-type",
+        Some("application/problem+json"),
+    )
+    .unwrap();
+    check::header(response.headers(), "cache-control", Some("no-store")).unwrap();
+    let raw = response.into_body().collect().await.unwrap().to_bytes();
+    let expected = check::problem(503, path, detail);
+    check::same(
+        "lost commit refusal",
+        &expected,
+        &serde_json::from_slice(&raw).unwrap(),
+    )
+    .unwrap();
+    String::from_utf8(raw.to_vec()).unwrap()
 }

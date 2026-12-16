@@ -1,0 +1,53 @@
+-- Retire the client MIME intake, including installations that never enabled it.
+-- Test deployed catalog behavior and the surviving GC/retention paths.
+BEGIN;
+SELECT plan(17);
+
+SELECT is((SELECT count(*) FROM public.schema_migrations WHERE version=333), 1::bigint,
+          'the client intake retirement is recorded once');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_class
+            WHERE relnamespace='public'::regnamespace
+              AND relname ~ '^(mail_recovery_|continuity_client_witness)'),
+          0::bigint,'no client receipt or incident relations, indexes or sequences remain');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_proc
+            WHERE pronamespace='public'::regnamespace
+              AND proname ~ '^(mail_recovery_|continuity_)'),
+          0::bigint,'all intake and witness overloads are absent');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_attribute
+            WHERE attrelid='public.installation_identity'::regclass
+              AND attnum > 0 AND NOT attisdropped
+              AND (attname='timeline_generation' OR attname ~ '^continuity_')),
+          0::bigint,'no client timeline or rollback fields remain');
+SELECT is((SELECT count(*) FROM public.admin_permissions WHERE permission_key='system.recovery'),
+          0::bigint,'operators cannot grant the retired permission');
+SELECT is((SELECT count(*) FROM public.admin_role_groups WHERE 'system.recovery'=ANY(permissions)),
+          0::bigint,'role groups have no client incident authority');
+SELECT is((SELECT count(*) FROM public.worker_schedules WHERE task_name='mail-recovery-cleanup'),
+          0::bigint,'no client upload cleanup lease survives');
+
+SELECT is(feature_registry_classify('feature.client_recovery_receipts'),'unknown',
+  'client_recovery_receipts retired in V311');
+SELECT is(feature_registry_classify('feature.client_recovery_cache'),'unknown',
+  'client_recovery_cache retired in V311');
+SELECT is(feature_registry_classify('feature.client_recovery_ingest'),'unknown',
+  'client_recovery_ingest retired in V311');
+
+SELECT ok(EXISTS(SELECT 1 FROM public.installation_identity
+                  WHERE singleton AND installation_id IS NOT NULL AND timeline_id IS NOT NULL),
+          'operator recovery keeps its installation and timeline');
+SELECT has_table('public','backup_recovery_sets','operator recovery sets survive');
+SELECT has_table('public','backup_restore_proofs','isolated restore evidence survives');
+
+SELECT mk_account('retired-intake') AS account_id \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(public.mailbox_core_retention_blockers(:account_id), '[]'::jsonb,
+          'a new mailbox has no retired blockers');
+SELECT is(public.blob_has_live_reference(repeat('b',64)),false,
+          'GC checks an unused hash without the client intake');
+SELECT is(cardinality(public.blob_gc_live_sources(repeat('b',64))),0,
+          'an unused hash has no live source');
+SELECT lives_ok($$SELECT count(*) FROM public.blob_live_catalog()$$,
+                'backup enumerates the live catalog after retirement');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

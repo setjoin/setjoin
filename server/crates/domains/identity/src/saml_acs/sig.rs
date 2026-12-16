@@ -20,11 +20,9 @@ const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 const SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 const SHA512: &str = "http://www.w3.org/2001/04/xmlenc#sha512";
-const SHA1_DIGEST: &str = "http://www.w3.org/2000/09/xmldsig#sha1";
 const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 const RSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384";
 const RSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512";
-const RSA_SHA1: &str = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
 const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
 
@@ -71,13 +69,13 @@ pub fn verify(raw: &str, keys: &[PinnedKey]) -> Result<Verified, Fail> {
         .descendants()
         .filter(|n| is_el(*n, SAML, "Assertion"))
         .collect();
-    if assertions.len() != 1 && !crate::mutants::on("saml-wrapping") {
+    if assertions.len() != 1 {
         return Err(fail("structure", "exactly one Assertion is required"));
     }
     let assertion = *assertions
         .first()
         .ok_or_else(|| fail("structure", "no Assertion"))?;
-    if assertion.parent() != Some(root) && !crate::mutants::on("saml-wrapping") {
+    if assertion.parent() != Some(root) {
         return Err(fail(
             "structure",
             "the Assertion is not a child of the Response",
@@ -91,20 +89,13 @@ pub fn verify(raw: &str, keys: &[PinnedKey]) -> Result<Verified, Fail> {
         .collect();
     let response_sig: Vec<_> = child_els(root, DS, "Signature").collect();
     let assertion_sig: Vec<_> = child_els(assertion, DS, "Signature").collect();
-    if (response_sig.len() > 1
+    if response_sig.len() > 1
         || assertion_sig.len() > 1
-        || signatures.len() != response_sig.len() + assertion_sig.len())
-        && !crate::mutants::on("saml-wrapping")
+        || signatures.len() != response_sig.len() + assertion_sig.len()
     {
         return Err(fail("structure", "misplaced or repeated Signature"));
     }
     if signatures.is_empty() {
-        if crate::mutants::on("saml-unsigned-ok") {
-            return Ok(Verified {
-                canonical: raw.to_owned(),
-                response_signed: true,
-            });
-        }
         return Err(fail("unsigned", "the message carries no signature"));
     }
     let twin = Twin::new(raw, &doc)?;
@@ -185,7 +176,7 @@ fn signed_info(si: Node<'_, '_>) -> Result<SignedInfo, Fail> {
         RSA_SHA512 => Alg::Rsa(Hash::S512),
         ECDSA_SHA256 => Alg::P256,
         ECDSA_SHA384 => Alg::P384,
-        RSA_SHA1 if crate::mutants::on("saml-sha1") => Alg::Rsa(Hash::S256),
+
         _ => return Err(fail("algorithm", "unsupported or weak signature algorithm")),
     };
     let reference = exactly_one(si, "Reference")?;
@@ -223,7 +214,7 @@ fn signed_info(si: Node<'_, '_>) -> Result<SignedInfo, Fail> {
         SHA256 => Hash::S256,
         SHA384 => Hash::S384,
         SHA512 => Hash::S512,
-        SHA1_DIGEST if crate::mutants::on("saml-sha1") => Hash::S256,
+
         _ => return Err(fail("algorithm", "unsupported or weak digest algorithm")),
     };
     let value = exactly_one(reference, "DigestValue")?;
@@ -249,7 +240,7 @@ fn canonical_info(bytes: &[u8]) -> Result<SignedInfo, Fail> {
 }
 
 fn agree(structural: &SignedInfo, covered: &SignedInfo) -> Result<(), Fail> {
-    if structural != covered && !crate::mutants::on("saml-signedinfo-raw") {
+    if structural != covered {
         return Err(fail(
             "structure",
             "SignedInfo reads differently in the signed bytes",
@@ -303,7 +294,7 @@ fn verify_signature(
     let parent = sig
         .parent()
         .ok_or_else(|| fail("structure", "orphan Signature"))?;
-    if target != parent && !crate::mutants::on("saml-reference-uri") {
+    if target != parent {
         return Err(fail(
             "structure",
             "the Reference does not name the enveloping element",
@@ -320,19 +311,8 @@ fn verify_signature(
         .ok_or_else(|| fail("structure", "cannot locate SignedInfo"))?;
     let signed = canonical_of(&twin.udoc, uinfo, None, &info.c14n_prefixes)?;
     let signature = decode_b64(&xml::text_of(value_node))?;
-    let mut trusted = keys.to_vec();
-    if crate::mutants::on("saml-keyinfo-trusted") {
-        // Restored defect: believe the certificate the message itself carries.
-        for node in sig
-            .descendants()
-            .filter(|n| is_el(*n, DS, "X509Certificate"))
-        {
-            trusted.extend(super::pin::parse(&xml::text_of(node)));
-        }
-    }
-    if !signature_valid(info.alg, &trusted, &signed, &signature)
-        && !crate::mutants::on("saml-signature-unchecked")
-    {
+
+    if !signature_valid(info.alg, keys, &signed, &signature) {
         return Err(fail(
             "signature",
             "signature does not verify under the pinned key",
@@ -349,9 +329,7 @@ fn verify_signature(
         Hash::S384 => Sha384::digest(&canonical).to_vec(),
         Hash::S512 => Sha512::digest(&canonical).to_vec(),
     };
-    if !bool::from(digest.ct_eq(&covered.digest_value))
-        && !crate::mutants::on("saml-digest-unchecked")
-    {
+    if !bool::from(digest.ct_eq(&covered.digest_value)) {
         return Err(fail("signature", "digest mismatch"));
     }
     let text = String::from_utf8(canonical)
@@ -416,9 +394,6 @@ fn signature_valid(alg: Alg, keys: &[PinnedKey], message: &[u8], signature: &[u8
     keys.iter().any(|key| match (alg, key) {
         (Alg::Rsa(hash), PinnedKey::Rsa(der)) => {
             let params: &'static s::RsaParameters = match hash {
-                Hash::S256 if crate::mutants::on("saml-weak-rsa") => {
-                    &s::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY
-                }
                 Hash::S256 => &s::RSA_PKCS1_2048_8192_SHA256,
                 Hash::S384 => &s::RSA_PKCS1_2048_8192_SHA384,
                 Hash::S512 => &s::RSA_PKCS1_2048_8192_SHA512,

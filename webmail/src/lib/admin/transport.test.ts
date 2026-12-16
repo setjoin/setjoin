@@ -114,11 +114,14 @@ describe('admin transport ownership boundaries', () => {
 			/^export(?:\s+type)?\s+\{([^}]+)\}\s+from/gm
 		)].flatMap((match) => match[1].split(',').map((name) => name.trim()));
 		const publicExports = [...directExports, ...compatibilityExports];
-		// 419: AdminRuleUpdateInput (#833 EdgeContract cutover for adminRuleUpdate)
-		// joined the public surface deliberately alongside adminPathSegment (418).
-		// Bump ONLY with a reviewed, named addition.
-		expect(publicExports).toHaveLength(419);
-		expect(new Set(publicExports).size).toBe(419);
+		// #778 replaces seven updater types and seven actions with one typed read,
+		// and retires adminOfficeAppInstall from the admin client surface.
+		expect(publicExports).toHaveLength(396);
+		expect(new Set(publicExports).size).toBe(396);
+		expect(publicExports).toEqual(expect.arrayContaining(['SystemVersion', 'adminSystemVersion']));
+		expect(publicExports).not.toContain('adminOfficeAppInstall');
+		expect(publicExports.filter(name => /^(?:admin)?Upgrade/.test(name))).toEqual([]);
+		expect(publicExports.filter(name => /^(?:admin)?MailRecovery/.test(name))).toEqual([]);
 		expect(compatibilityExports).toEqual([
 			'adminFetch',
 			'adminHealth',

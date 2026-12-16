@@ -32,7 +32,7 @@ describe('read path selector', () => {
 	let offline: typeof import('./state.svelte');
 	beforeEach(async () => {
 		vi.resetModules();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		const store = (await import('./store')).getStore()!;
 		await store.upsertMessage({ id: '1', threadId: 't', receivedAt: 5, flags: [], hasAttachment: false, cacheState: 'full', syncedAt: 0, from: 'a@x', to: 'b@y', cc: '', bcc: '', subject: 'Cached', preview: 'p', tagIds: ['Inbox'] });
 		offline = await import('./state.svelte');

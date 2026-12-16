@@ -9,7 +9,7 @@
 -- payload so the status endpoint can surface "applied to N messages".
 -- Returns the dispatcher status JSON {status:'ok'|..., note, processed, truncated}.
 CREATE OR REPLACE FUNCTION scheduled_action_rules_retro(p_action scheduled_actions)
-RETURNS JSONB AS $$
+RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     v_mailbox_id BIGINT := p_action.mailbox_id;
     v_rule_id    BIGINT;
@@ -59,7 +59,7 @@ BEGIN
             EXIT;
         END IF;
         -- organize_only=TRUE: send-time actions are no-ops (no mass re-send).
-        PERFORM apply_rules(v_msg.id, v_msg.received_at, v_mailbox_id, 'server', TRUE, v_rule_id);
+        PERFORM public.apply_rules(v_msg.id, v_msg.received_at, v_mailbox_id, 'server', TRUE, v_rule_id, p_action.id);
         v_processed := v_processed + 1;
     END LOOP;
 

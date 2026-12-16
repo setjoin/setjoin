@@ -57,8 +57,9 @@ cutover rather than looping. Keep the feature OFF on any mismatch. A rollback
 changes only the read mode; membership evidence is retained for diagnosis.
 
 ### Verification
-```bash
-go test ./internal/imap/... -v
-pg_prove -h 127.0.0.1 -p 5432 -U mail -d mailserver_test \
-  sql/tests/imap_membership_uid.pg
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Use the `setjoin-imap` library tests for message and command parsing.
+Run the integration command for CONDSTORE, QRESYNC, JMAP changes and TLS.
+Run the separate `imap_membership_uid.pg` TAP check on a disposable clone
+for membership UID allocation and repair.

@@ -10,6 +10,7 @@
 -- INPUT: p_subject, p_body_text, p_body_html (TEXT) — message content
 -- INPUT: p_size_bytes (BIGINT) — checked against check_quota()
 -- AUTHORIZATION: mailbox ownership + send_as delegation verified at lines 41-67
+-- deps: dlp_check_outbound
 CREATE OR REPLACE FUNCTION send(
   p_user_id         BIGINT,
   p_mailbox_id      BIGINT,    -- the sending mailbox (personal or shared)
@@ -37,7 +38,7 @@ CREATE OR REPLACE FUNCTION send(
   -- alerts, vacation auto-reply — both p_has_attachments=>FALSE) simply omit it.
   p_source_message_id   BIGINT DEFAULT NULL,
   p_source_received_at  TIMESTAMPTZ DEFAULT NULL
-) RETURNS BIGINT AS $$
+) RETURNS BIGINT SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_mailbox       RECORD;
   v_sent_folder   BIGINT;
@@ -47,9 +48,18 @@ DECLARE
   v_domain        TEXT;
   v_is_local      BOOL;
   v_sending_quota INT;
+  v_parent_id     BIGINT;
+  v_parent_at     TIMESTAMPTZ;
+  v_parent_thread TEXT;
   v_is_owner      BOOL;
   v_can_send_as   BOOL;
   v_can_on_behalf BOOL;
+  v_dlp_enabled   BOOL;
+  v_dlp_attachments JSONB;
+  v_has_att_snap  BOOL := FALSE;
+  v_smtp_att_raw  TEXT;
+  v_dlp_violation RECORD;
+  v_prev_timeout  TEXT := current_setting('statement_timeout', true);
 BEGIN
   -- Canonical lock order: users -> mailboxes.
   IF p_user_id IS NOT NULL THEN
@@ -156,6 +166,80 @@ BEGIN
       USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
   END IF;
 
+  -- Resolve once, before an approval can park this submission. During replay
+  -- only an exact live parent of the locked, approved request is eligible.
+  -- Missing and explicitly unresolved snapshots never fall back to a fresh
+  -- Message-ID lookup, even if that header is now unique.
+  IF v_is_owner AND NULLIF(p_in_reply_to, '') IS NOT NULL
+     AND NULLIF(current_setting('app.current_agent_grant_id', true), '') IS NULL THEN
+    IF p_skip_approval THEN
+      SELECT m.id, m.received_at, m.thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.approval_requests a
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          (a.payload #>> '{reply_parent,id}')::bigint,
+          (a.payload #>> '{reply_parent,received_at}')::timestamptz, p_in_reply_to) m
+       WHERE a.id = NULLIF(current_setting('app.mail_approval_request_id', true), '')::bigint
+         AND public.rls_caller_is_privileged()
+         AND a.consumer_type = 'mail.external_send' AND a.status = 'approved'
+         AND a.requester_user_id = p_user_id AND a.payload->>'p_mailbox_id' = p_mailbox_id::text
+         AND a.payload->>'p_message_id' = p_message_id AND a.payload->>'p_in_reply_to' = p_in_reply_to
+         AND a.payload->>'p_webhook_origin' IN ('jmap_submission','smtp_submission');
+    ELSIF p_source_message_id IS NOT NULL AND current_setting('app.webhook_origin', true) = 'jmap_submission' THEN
+      SELECT m.id, m.received_at, m.thread_id
+        INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.messages d
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          d.reply_parent_id, d.reply_parent_received_at, p_in_reply_to) m
+       WHERE d.mailbox_id = p_mailbox_id AND d.id = p_source_message_id
+         AND d.received_at = p_source_received_at AND d.in_reply_to = p_in_reply_to
+         AND d.reply_parent_id IS NOT NULL AND NOT d.is_deleted;
+    ELSIF p_source_message_id IS NULL AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
+      SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
+    END IF;
+  END IF;
+
+  v_dlp_enabled := current_setting('app.skip_dlp', true) IS DISTINCT FROM 'true'
+    AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.dlp'), TRUE);
+  IF v_dlp_enabled OR (NOT COALESCE(p_skip_approval, FALSE) AND p_has_attachments) THEN
+    IF COALESCE(p_skip_approval, FALSE)
+       AND NULLIF(current_setting('app.mail_approval_request_id', true), '') IS NOT NULL
+       AND public.rls_caller_is_privileged() THEN
+      SELECT (a.payload ? 'dlp_attachments'),
+             CASE WHEN jsonb_typeof(a.payload->'dlp_attachments') = 'array'
+                  THEN NULLIF(a.payload->'dlp_attachments', '[]'::jsonb) END
+        INTO v_has_att_snap, v_dlp_attachments
+        FROM public.approval_requests a
+       WHERE a.id = NULLIF(current_setting('app.mail_approval_request_id', true), '')::bigint
+         AND a.consumer_type = 'mail.external_send'
+         AND a.status = 'approved'
+         AND a.requester_user_id = p_user_id
+         AND a.payload->>'p_mailbox_id' = p_mailbox_id::text;
+      v_has_att_snap := COALESCE(v_has_att_snap, FALSE);
+    END IF;
+
+    IF NOT v_has_att_snap AND p_has_attachments
+       AND p_source_message_id IS NOT NULL AND p_source_received_at IS NOT NULL THEN
+      -- Bind attachment metadata strictly to this mailbox + exact source draft identity.
+      SELECT NULLIF(jsonb_agg(jsonb_build_object('filename', filename, 'size_bytes', size_bytes)), '[]'::jsonb)
+        INTO v_dlp_attachments
+      FROM message_attachments
+      WHERE message_id = p_source_message_id AND received_at = p_source_received_at
+        AND EXISTS (SELECT 1 FROM public.messages src WHERE src.id = p_source_message_id
+          AND src.received_at = p_source_received_at AND src.mailbox_id = p_mailbox_id);
+    END IF;
+
+    IF NOT v_has_att_snap AND v_dlp_attachments IS NULL AND p_has_attachments
+       AND public.rls_caller_is_privileged() THEN
+      v_smtp_att_raw := NULLIF(current_setting('app.smtp_dlp_attachments', true), '');
+      IF v_smtp_att_raw IS NOT NULL AND jsonb_typeof(v_smtp_att_raw::jsonb) = 'array' THEN
+        v_dlp_attachments := NULLIF(v_smtp_att_raw::jsonb, '[]'::jsonb);
+      END IF;
+    END IF;
+  END IF;
+  -- Clear any caller-supplied SMTP attachment metadata immediately so it cannot linger across calls.
+  PERFORM set_config('app.smtp_dlp_attachments', '', true);
+
   -- 2.6 Outbound external-send approval hold (T7). When approval.mail_external is on
   -- and a real user is sending to an external recipient, a matching policy can park the
   -- whole submission as an approval_request and RETURN NULL — BEFORE the Sent copy,
@@ -196,6 +280,16 @@ BEGIN
       LIMIT 1;
 
       IF v_ext_domain IS NOT NULL THEN
+        -- Enforce blocking outbound DLP before approval policy matching, reviewer
+        -- resolution, or persisting an external-send request (#840 / #843). Nonblocking
+        -- verdicts leave zero side effects here and run once on actual dispatch.
+        IF v_dlp_enabled THEN
+          PERFORM dlp_check_outbound(
+            p_mailbox_id, v_mailbox.domain_id,
+            p_subject, p_body_text, p_body_html, v_dlp_attachments, NULL
+          );
+        END IF;
+
         SELECT * INTO v_match FROM approval_match_policies(
           'mail.external_send',
           jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
@@ -236,6 +330,10 @@ BEGIN
                 'p_is_encrypted',    p_is_encrypted,
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
+                -- Private replay metadata, never a send() argument.
+                'dlp_attachments', v_dlp_attachments,
+                'reply_parent', CASE WHEN v_parent_id IS NOT NULL THEN
+                  jsonb_build_object('id', v_parent_id, 'received_at', v_parent_at) END,
                 -- Protocol wrappers set these transaction-local values before
                 -- calling send(). They are replay context only; send() itself
                 -- never publishes, and generic/system callers leave them NULL.
@@ -300,13 +398,13 @@ BEGIN
     mailbox_id, folder_id,
     message_id, subject, from_addr, from_name,
     to_addrs, cc_addrs, bcc_addrs,
-    in_reply_to, references_hdr,
+    in_reply_to, references_hdr, reply_parent_id, reply_parent_received_at,
     body_text, body_html,
     size_bytes, has_attachments,
     thread_id, raw_ref, sent_at,
     is_read, imap_uid,
     priority, sensitivity, read_receipt_requested, delivery_receipt_requested,
-    scheduled_at,
+    scheduled_at, submission_handed_off,
     crypto_type,
     held, received_at
   )
@@ -315,19 +413,20 @@ BEGIN
     p_message_id, p_subject, p_from_addr,
     (SELECT display_name FROM users WHERE id = p_user_id),
     p_to_addrs, p_cc_addrs, p_bcc_addrs,
-    p_in_reply_to, p_references_hdr,
+    p_in_reply_to, p_references_hdr, v_parent_id, v_parent_at,
     -- SP1 encrypted-at-rest: store NO cleartext for the Sent copy. raw_ref carries
     -- the ciphertext; the FTS trigger blanks body_tsv from a NULL body_text.
     -- subject stays. DLP at step 5a still scans the cleartext p_body_text args.
     CASE WHEN p_is_encrypted THEN NULL ELSE p_body_text END,
     CASE WHEN p_is_encrypted THEN NULL ELSE p_body_html END,
     p_size_bytes, p_has_attachments,
-    compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, p_mailbox_id),
+    COALESCE(v_parent_thread,
+      compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, p_mailbox_id)),
     p_raw_ref, coalesce(p_send_at, now()),
     TRUE,   -- sent messages are pre-read
     next_imap_uid_for_tag(v_sent_folder),
     0, NULL, FALSE, FALSE,
-    p_send_at,
+    p_send_at, FALSE,
     -- SP1: mark the encrypted-at-rest Sent copy so decrypt-on-read fires for the
     -- sender's own copy (encrypt-to-self). Same flag that nulled the body above.
     CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE NULL END,
@@ -343,6 +442,7 @@ BEGIN
   -- queue insert) — the user never sees a sent copy that never actually went out.
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
     PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, p_mailbox_id, 'outbound');
+    PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
 
     -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
     -- return channel back into this function's locals — a bcc/append_footer/
@@ -351,45 +451,24 @@ BEGIN
     -- see those mutations, not the stale pre-rule parameters, so the effect
     -- actually reaches the SMTP envelope / local deliver() fan-out. When no
     -- such action fired this is a no-op (re-reads back the same values).
-    SELECT to_addrs, cc_addrs, bcc_addrs, body_text, body_html
+    -- Preserve cleartext bodies when p_is_encrypted=TRUE so Step 5a DLP scans real
+    -- content while the Sent copy retains NULL body_text/body_html.
+    SELECT to_addrs, cc_addrs, bcc_addrs,
+           CASE WHEN p_is_encrypted THEN p_body_text ELSE body_text END,
+           CASE WHEN p_is_encrypted THEN p_body_html ELSE body_html END
     INTO p_to_addrs, p_cc_addrs, p_bcc_addrs, p_body_text, p_body_html
-    FROM messages WHERE id = v_message_id;
+    FROM messages WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
   END IF;
 
-  -- 5a. DLP check (skip if feature.dlp disabled)
-  IF current_setting('app.skip_dlp', true) IS DISTINCT FROM 'true' THEN
-    -- Set statement timeout to prevent catastrophic regex backtracking
-    PERFORM set_config('statement_timeout', '500ms', true);
-    DECLARE
-      v_violation   RECORD;
-      v_attachments JSONB;
-    BEGIN
-    -- BUG FIX: this used to hardcode NULL, so blocked_file_types/
-    -- max_attachment_size policies were dead at enforcement. The draft's real
-    -- attachment metadata already exists via p_source_message_id/received_at —
-    -- the SAME lookup deliver_group_vacation.sql uses (~line 304) to copy
-    -- message_attachments onto a local-delivery copy. NULL when there's
-    -- nothing to copy from (mirrors that same p_source_message_id gate).
-    IF p_has_attachments AND p_source_message_id IS NOT NULL THEN
-      SELECT jsonb_agg(jsonb_build_object('filename', filename, 'size_bytes', size_bytes))
-        INTO v_attachments
-      FROM message_attachments
-      WHERE message_id = p_source_message_id AND received_at = p_source_received_at;
-    END IF;
-
-    SELECT * INTO v_violation FROM dlp_check(
+  -- 5a. DLP check (skip if feature.dlp disabled or app.skip_dlp='true')
+  IF v_dlp_enabled THEN
+    SELECT * INTO v_dlp_violation FROM dlp_check_outbound(
       p_mailbox_id, v_mailbox.domain_id,
-      p_subject, p_body_text, p_body_html, v_attachments
+      p_subject, p_body_text, p_body_html, v_dlp_attachments, v_message_id
     ) LIMIT 1;
 
-    IF v_violation.violated THEN
-      INSERT INTO dlp_violations (policy_id, message_id, mailbox_id, violation_type, matched_text, action_taken)
-      VALUES (v_violation.policy_id, v_message_id, p_mailbox_id, 'content_match', v_violation.reason, v_violation.action);
-
-      CASE v_violation.action
-        WHEN 'block' THEN
-          RAISE EXCEPTION 'Message blocked by DLP policy'
-            USING ERRCODE = 'BZ005', HINT = jsonb_build_object('type', 'dlp_blocked', 'policy_id', v_violation.policy_id, 'reason', v_violation.reason)::TEXT;
+    IF v_dlp_violation.violated THEN
+      CASE v_dlp_violation.action
         WHEN 'quarantine' THEN
           -- Move to Spam through the single location seam. send() emits ONE
           -- notify_state_change at step 10, so suppress the per-swap push here
@@ -397,17 +476,11 @@ BEGIN
           PERFORM transition_message_location(v_message_id, now()::TIMESTAMPTZ, 'Spam', p_mailbox_id, 'dlp', FALSE);
         WHEN 'notify_admin' THEN
           UPDATE messages SET spam_headers = coalesce(spam_headers,'{}') || jsonb_build_object('dlp_flag', TRUE)
-          WHERE id = v_message_id;
+          WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
         ELSE NULL;
       END CASE;
     END IF;
-  END;
-  -- The 500ms cap guards regex backtracking inside the DLP check only;
-  -- restore the default so the rest of delivery (retention, journaling,
-  -- deliver() fan-out) does not inherit a per-statement budget it can
-  -- exceed under load.
-  PERFORM set_config('statement_timeout', '0', true);
-  END IF; -- app.skip_dlp
+  END IF; -- v_dlp_enabled
 
   -- 5b. Tag retention + enqueue journal copy per policy (no-op if none configured).
   IF current_setting('app.skip_retention', true) IS DISTINCT FROM 'true' THEN
@@ -461,6 +534,7 @@ BEGIN
           p_source_message_id => p_source_message_id,
           p_source_received_at => p_source_received_at
         );
+        PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
       ELSE
         v_external_rcpts := array_append(v_external_rcpts, v_rcpt);
       END IF;
@@ -478,6 +552,16 @@ BEGIN
           (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
         VALUES
           (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
+      END IF;
+    END IF;
+    -- The Sent copy is provisional until every recipient is handed off.
+    -- A local-only send has no undoable queue row, even with a future date.
+    IF cardinality(v_rcpts) > 0 AND
+       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
+      UPDATE public.messages SET submission_handed_off = true
+       WHERE mailbox_id = p_mailbox_id AND id = v_message_id AND received_at = now();
+      IF v_parent_id IS NOT NULL THEN
+        PERFORM public.rule_rescue(p_mailbox_id, v_parent_id, v_parent_at, 'reply', p_user_id);
       END IF;
     END IF;
   END;

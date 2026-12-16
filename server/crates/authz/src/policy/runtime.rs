@@ -78,7 +78,7 @@ impl Engine {
         // Owner-approved security fix 2026-11-05 (#499): an invalidation also
         // clears `loaded`, so a failed reload fails closed ("cache never loaded")
         // instead of judging by the stale classification.
-        if !setjoin_contracts::mutants::on("policy-invalidate-keeps-loaded") {
+        {
             s.loaded = false;
         }
         if let Ok(ids) = store::break_glass(&self.pool).await {
@@ -91,7 +91,7 @@ impl Engine {
         let mut s = self.state.lock().await;
         self.initialize_state(&mut s).await;
         s.cache = None;
-        if !setjoin_contracts::mutants::on("policy-invalidate-keeps-loaded") {
+        {
             s.loaded = false;
         }
         match store::break_glass(&self.pool).await {
@@ -201,7 +201,7 @@ impl Engine {
         // the checked failure path; Go turned it into a low-risk result.
         c.geo_tier = match store::resolve_geo(&self.pool, &c.country).await {
             Ok(tier) => tier,
-            Err(_) if setjoin_contracts::mutants::on("geo-error-is-low-risk") => "low".into(),
+
             Err(_) => return failure(&*self.state.lock().await),
         };
         c.score_band = risk_score(&c.geo_tier, c.feed_hits, c.vpn_score).1.into();
@@ -217,9 +217,9 @@ fn stamp_correlation(result: &mut Result) {
 }
 fn enforcing(actions: &serde_json::Value) -> bool {
     // Owner-approved security fix 2026-11-05 (#499): legacy `step_up` enforces.
-    let step_up = !setjoin_contracts::mutants::on("step-up-not-enforcing");
+
     let is = |kind: &str| {
-        (step_up && kind == "step_up")
+        (kind == "step_up")
             || matches!(
                 kind,
                 "block"

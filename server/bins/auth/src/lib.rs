@@ -27,7 +27,6 @@ pub use config::Config;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::Body as _;
 use hyper::{Method, Request, Response};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_identity::login;
 use std::sync::Arc;
@@ -173,14 +172,9 @@ pub fn load_reloading_tls_config(
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
     load_reloading_tls_config_with_pqc(cert_path, key_path, setjoin_tls::pqc_enabled())
 }
-/// Request-body cap shared by every JSON route (the mutant restores Go's none for
-/// the owner-approved #491 fix test).
+/// Shared request limit for all JSON routes (#491).
 fn body_cap() -> usize {
-    if setjoin_contracts::mutants::on("unbounded-request-bodies") {
-        usize::MAX
-    } else {
-        1 << 20
-    }
+    1 << 20
 }
 /// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
 /// optional SM2 profile keys for [`setjoin_authz::policy_runtime::PolicyRuntime`].
@@ -797,7 +791,7 @@ impl AuthServer {
         )
     }
     fn json(status: u16, v: Value) -> Response<Body> {
-        let text = setjoin_http_wire::go_json(&v);
+        let text = setjoin_http_wire::json_line(&v);
         finish_response(
             Response::builder()
                 .status(status)
@@ -896,8 +890,8 @@ impl AuthServer {
             {
                 Some("POST")
             }
-            "/auth/scim/disable" | "/auth/agent/token" | "/admin/reload"
-                if !self.config.internal_api_key.is_empty() =>
+            _ if !self.config.internal_api_key.is_empty()
+                && setjoin_boot::INTERNAL_ONLY_AUTH_PATHS.contains(&path) =>
             {
                 Some("POST")
             }
@@ -948,7 +942,7 @@ impl AuthServer {
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/login"
         {
-            return boxed(|| self.rp_login(req)).await;
+            return self.rp_login(req);
         }
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/callback"
@@ -1105,10 +1099,7 @@ impl AuthServer {
             return reply;
         }
         if self.config.internal_api_key.is_empty()
-            && matches!(
-                req.uri().path(),
-                "/admin/reload" | "/auth/scim/disable" | "/auth/agent/token"
-            )
+            && setjoin_boot::INTERNAL_ONLY_AUTH_PATHS.contains(&req.uri().path())
         {
             return Self::mux_reply(&req, None);
         }
@@ -1471,9 +1462,7 @@ impl AuthServer {
                 Self::json_no_store(status, json!({"error":detail}))
             }
             Err(setjoin_identity::password::Failure::Unknown(_)) => {
-                let mut r = Self::json_no_store(500, json!({"error":"internal error"}));
-                set_header(r.headers_mut(), "x-operation-id", &op.to_string());
-                r
+                Self::json_no_store(500, json!({"error":"internal error"}))
             }
         }
     }
@@ -1503,13 +1492,12 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let input = match ingress::fields(&raw, &["refresh_token"]) {
+        let token = match ingress::refresh_token(&raw) {
             Ok(v) => v,
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let token = input.get("refresh_token").map_or("", String::as_str);
         let Some(session) = setjoin_identity::session::Session::verify(
-            token,
+            &token,
             self.keys.as_deref(),
             self.legacy.as_ref(),
             &self.config.issuer,
@@ -1539,11 +1527,6 @@ impl AuthServer {
                 .await
             {
                 CommandOutcome::Committed(c) if c["status"] == "mint" => c,
-                CommandOutcome::Unknown { .. } => {
-                    let mut r = Self::failure(401, "invalid or revoked refresh token", &path);
-                    set_header(r.headers_mut(), "x-operation-id", &operation.to_string());
-                    return r;
-                }
                 _ => return Self::failure(401, "invalid or revoked refresh token", &path),
             };
             if risk.is_none() {
@@ -1622,11 +1605,6 @@ impl AuthServer {
                         200,
                         json!({"access_token":access,"refresh_token":refresh,"expires_in":self.config.access_seconds}),
                     );
-                }
-                CommandOutcome::Unknown { .. } => {
-                    let mut r = Self::failure(401, "invalid or revoked refresh token", &path);
-                    set_header(r.headers_mut(), "x-operation-id", &operation.to_string());
-                    return r;
                 }
                 _ => return Self::failure(401, "invalid or revoked refresh token", &path),
             }
@@ -1785,9 +1763,7 @@ impl AuthServer {
                     Self::failure(status, &detail, &path)
                 }
                 Err(setjoin_identity::password::Failure::Unknown(_)) => {
-                    let mut r = Self::failure(500, "internal error", &path);
-                    set_header(r.headers_mut(), "x-operation-id", &op.to_string());
-                    r
+                    Self::failure(500, "internal error", &path)
                 }
             };
         }
@@ -1805,11 +1781,6 @@ impl AuthServer {
                 .await;
             return match result {
                 setjoin_pg::CommandOutcome::Committed(_) => status_no_body(204),
-                setjoin_pg::CommandOutcome::Unknown { .. } => {
-                    let mut r = Self::failure(503, "session revocation failed", path);
-                    set_header(r.headers_mut(), "x-operation-id", &op.to_string());
-                    r
-                }
                 _ => Self::failure(503, "session revocation failed", path),
             };
         }
@@ -2020,9 +1991,7 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let decode = ingress::go_decode_bytes(&raw);
-        let mut stream = serde_json::Deserializer::from_slice(&decode);
-        let input = match ingress::Login::deserialize(&mut stream) {
+        let input = match ingress::login(&raw) {
             Ok(v) => v,
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
@@ -2263,13 +2232,7 @@ impl AuthServer {
                 return Self::failure(500, "An internal error occurred. Please try again.", &path)
             }
             setjoin_pg::CommandOutcome::Unknown { .. } => {
-                let mut response = Self::failure(
-                    503,
-                    "Token issuance outcome unavailable. Look up the operation before retrying.",
-                    &path,
-                );
-                set_header(response.headers_mut(), "x-operation-id", &family);
-                return response;
+                return Self::failure(503, "Token issuance outcome unavailable.", &path);
             }
         }
         login::record_success(
@@ -2850,12 +2813,20 @@ mod unit_tests {
         )
         .unwrap();
         let secret = b"unit-test-secret-at-least-32-bytes!";
-        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard).unwrap();
+        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard)
+            .unwrap();
         let ks = setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap();
-        let aks = AuthKeySource { keys: Arc::new(ks), profile: None };
+        let aks = AuthKeySource {
+            keys: Arc::new(ks),
+            profile: None,
+        };
         assert!(setjoin_authz::token::KeySource::profile_keys(&aks).is_none());
-        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test").await.is_some());
-        assert!(setjoin_authz::token::KeySource::key(&aks, "missing").await.is_none());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test")
+            .await
+            .is_some());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "missing")
+            .await
+            .is_none());
     }
 }
 

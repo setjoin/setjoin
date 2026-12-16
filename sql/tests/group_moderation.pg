@@ -6,7 +6,7 @@
 -- Seed ids in the 960xx/96xxx range — no conflict with other test files.
 
 BEGIN;
-SELECT plan(16);
+SELECT plan(24);
 
 -- ── Fixtures ──────────────────────────────────────────────────────────────
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (96000, 'modgrp.test', TRUE);
@@ -110,6 +110,27 @@ SELECT is(
   (SELECT COUNT(*)::int FROM messages WHERE mailbox_id IN (9602,9603) AND message_id='<modmsg1>'),
   0, 'hold does NOT expand to members (no delivery while held)');
 
+-- Exercise a separate hold through empty, all-failed and partial expansion.
+SELECT group_moderation_hold(9610,'retry@outside.test','mod-retry','{}',
+    deliver_params || '{"p_rcpt_addr":"openmod@modgrp.test","p_message_id":"<retry>","p_raw_ref":"mod-retry"}')
+  AS retry FROM held_inbound_messages WHERE group_id=9600 \gset
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,96001,''approve'',NULL)', :retry),
+    'BZ333','no group member received the held message','empty group cannot be released');
+SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests r ON r.id=h.approval_request_id
+    WHERE r.id=:retry AND r.status='pending' AND r.revision=1),'empty group preserves pending hold');
+INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES(9610,9602);
+SELECT quota_bytes AS previous_quota FROM mailboxes WHERE id=9602 \gset
+UPDATE mailboxes SET quota_bytes=used_bytes+1 WHERE id=9602;
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,96001,''approve'',NULL)', :retry),
+    'BZ333','no group member received the held message','no successful delivery refuses release');
+SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests r ON r.id=h.approval_request_id
+    WHERE r.id=:retry AND r.status='pending' AND r.revision=1),'failed delivery restores hold and revision');
+INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES(9610,9603);
+SELECT is(group_moderation_approval_decide(:retry,96001,'approve',NULL),'applied','partial delivery releases the hold');
+SELECT is((SELECT array_agg(mailbox_id) FROM messages WHERE message_id='<retry>' AND mailbox_id IN (9602,9603)),
+          ARRAY[9603::bigint],'only successful member has a copy');
+UPDATE mailboxes SET quota_bytes=:previous_quota WHERE id=9602;
+
 -- ── approve → deliver() replay: members get the post, verdict reused ────────
 
 SELECT is(
@@ -175,6 +196,14 @@ SELECT is(
      JOIN approval_requests r ON r.id=h.approval_request_id
     WHERE r.subject LIKE 'Moderate post from ext2@outside.test%'),
   0, 'deny drops the held_inbound_messages row');
+
+INSERT INTO approval_requests(consumer_type, subject, payload, approver_kind, approver_ref, expires_at)
+VALUES ('mail.group_moderation', 'Missing hold', '{}', 'user', 96001, now() + interval '1 hour')
+RETURNING id AS missing \gset
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,96001,''approve'',NULL)', :missing),
+          'BZ108', NULL, 'missing held mail cannot be released');
+SELECT is((SELECT status FROM approval_requests WHERE id = :missing), 'pending',
+          'a missing hold rolls back the attempted decision');
 
 SELECT * FROM finish();
 ROLLBACK;

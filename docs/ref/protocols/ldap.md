@@ -50,6 +50,8 @@
 - Do NOT return all attributes when client requests a specific subset
 
 ### Verification
-```bash
-go test ./internal/ldap/... -v
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Run the `setjoin-ldap` listener cases on a disposable database. They cover
+filters, directory scope, comparisons, attributes, result limits and refusal
+of write operations. The selected cases do not qualify an external AD server.

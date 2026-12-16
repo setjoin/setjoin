@@ -7,7 +7,9 @@
 -- federation_room_invite.sql, federation_room_fanout.sql (the promoted
 -- 5-arg version), chat_message.sql's HUB room arm.
 BEGIN;
-SELECT plan(23);
+SELECT plan(35);
+SELECT count(*) AS federation_baseline FROM rust_operation_receipts
+ WHERE family='federation' AND command='outbox' \gset
 
 -- ── fixture: one local org (alpha.test), one local user, TWO allow-listed
 -- peers (bravo.test / gamma.test) — the second peer exists solely to prove
@@ -50,6 +52,10 @@ SELECT ok((SELECT seq FROM chat_messages WHERE id = :msg_bravo_id) IS NOT NULL,
 -- seq is STRICTLY HIGHER (re-stamped), not just "delivered_at got set".
 SELECT seq FROM chat_messages WHERE id = :msg_bravo_id \gset pre_ack_
 
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$ SELECT federation_ack('bravo.test',1) $$, '42501', NULL,
+  'only worker authority can acknowledge another organization');
+RESET ROLE;
 SET LOCAL app.capture_notify = 'on';
 SELECT federation_ack('bravo.test', 1);
 
@@ -64,6 +70,10 @@ SELECT is(
 SELECT is(
   (SELECT acked_at FROM federation_outbox WHERE peer_domain = 'bravo.test' AND peer_seq = 1) IS NOT NULL, true,
   'the C0 ack behavior is unchanged: the outbox row is still marked acked');
+SELECT is((SELECT count(*) FROM rust_operation_receipts
+            WHERE family='federation' AND command='outbox'),
+          :federation_baseline::bigint+1,
+          'one committed federation outbox acknowledgement has a positive receipt');
 SELECT is(notify_count('sync'), 1,
   'the ack emits exactly one O(1) sync bell on the channel');
 SELECT is(
@@ -96,6 +106,15 @@ SELECT is(
 SELECT is(
   (SELECT delivered_at FROM chat_messages WHERE id = :msg_bravo_id), :'after1_delivered_at'::timestamptz,
   'a re-ack does not move delivered_at forward');
+
+SELECT is((SELECT count(*) FROM rust_operation_receipts
+            WHERE family='federation' AND command='outbox'),
+          :federation_baseline::bigint+1, 'a re-ack adds no operation receipt');
+SELECT is((SELECT count(*) FROM federation_outbox o
+             JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+            WHERE o.peer_domain='gamma.test' AND o.peer_seq=1
+              AND r.family='federation' AND r.command='outbox'),
+          0::bigint, 'a receipt for sequence 1 does not match the same sequence at another peer');
 
 -- ══════════════════════════════════════════════════════════════════════
 -- §3 cross-peer forgery: an outbox row whose stanza_id points at a message
@@ -198,6 +217,42 @@ SELECT is((SELECT acked_at FROM federation_outbox
 SELECT is(
   (SELECT delivered_at FROM chat_messages WHERE id = :msg_q10spoke_id), NULL::timestamptz,
   'Q10 spoke side: the hub acking a spoke room frame does NOT stamp delivered_at — only the content_type scope prevents it here');
+
+SELECT is((SELECT count(*) FROM federation_outbox o
+             JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+            WHERE r.family='federation' AND r.command='outbox'
+              AND o.peer_domain IN ('delta.test','epsilon-hub.test')),
+          2::bigint,'newly acknowledged room frames have receipts independently of direct chat ticks');
+
+-- Last-acked is already 99 for gamma. The first ACK for sequence 1 must
+-- still settle its own frame. Suppress insertion first to prove rollback.
+CREATE FUNCTION pg_temp.suppress_federation_receipt() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+CREATE TRIGGER suppress_federation_receipt BEFORE INSERT ON rust_operation_receipts
+ FOR EACH ROW WHEN (NEW.family='federation') EXECUTE FUNCTION pg_temp.suppress_federation_receipt();
+SELECT throws_ok($$SELECT federation_ack('gamma.test',1)$$,'BZ301',NULL,
+  'zero affected receipt rows fail the entire acknowledgement');
+SELECT is((SELECT acked_at FROM federation_outbox WHERE peer_domain='gamma.test' AND peer_seq=1),
+  NULL::timestamptz, 'missing receipt rolls back outbox acknowledgement');
+SELECT is((SELECT delivered_at FROM chat_messages WHERE id=:msg_gamma_id),
+  NULL::timestamptz, 'missing receipt never publishes a delivered tick');
+DROP TRIGGER suppress_federation_receipt ON rust_operation_receipts;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT federation_ack('gamma.test',1);
+RESET ROLE;
+SELECT ok((SELECT delivered_at IS NOT NULL FROM chat_messages WHERE id=:msg_gamma_id),
+  'an earlier first ACK still delivers its own tick after a newer ACK');
+SELECT is((SELECT last_acked_seq FROM federation_peers WHERE peer_domain='gamma.test'),
+          99::bigint,'late acknowledgement keeps the peer high-water mark');
+SELECT is((SELECT count(*) FROM rust_operation_receipts
+            WHERE family='federation' AND command='outbox'),
+          :federation_baseline::bigint+5, 'each of five acknowledged frames has one operation receipt');
+UPDATE federation_outbox SET payload='{"changed": true}' WHERE peer_domain='gamma.test' AND peer_seq=1;
+SELECT is((SELECT count(*) FROM federation_outbox o
+             JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+            WHERE o.peer_domain='gamma.test' AND o.peer_seq=1),
+          0::bigint, 'a changed body under a reused peer sequence cannot match a receipt');
 
 SELECT * FROM finish();
 ROLLBACK;

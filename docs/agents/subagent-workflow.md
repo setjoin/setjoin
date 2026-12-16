@@ -19,11 +19,11 @@ Canonical operating contract for orchestrating, delegating, planning, reviewing,
 Apply every matching precondition before coding and before reporting ready:
 
 - **When touching `auth/tokens`, `tenant isolation/ACL`, `crypto/keys/signing`, `user-data delete/move`, `migrations`, `data egress`, `production`, or concurrency/protocol design:** write a short `PLAN.md` (threats, invariant, failure cases—full quota, old/large data, mid-run restart, concurrency—abusable inputs, upgrade path, and required tests; keep `PLAN.md` out of commits) and pass a **fresh read-only plan review** before coding. Reviewer cases become required tests.
-- **When touching `server/`:** run Rust toolchain, clippy, family-isolation, and unwrap-ratchet checks (`bash scripts/guards/check-server-rust.sh`, `bash scripts/guards/check-rust-unwrap-ratchet.sh`); format only added/touched Rust files via `bash scripts/ci/fmt-added.sh` (never run workspace-wide `cargo fmt`).
+- **When touching `server/`:** run Rust toolchain, clippy, family-isolation, and unwrap-ratchet checks (`bash scripts/guards/check-server-rust.sh`, `bash scripts/guards/check-rust-unwrap-ratchet.sh`); format added and touched Rust files via `bash scripts/ci/fmt-added.sh --touched` / `--touched --check` (never run workspace-wide `cargo fmt`).
 - **When touching `sql/`:** run reducer, caller, schema, and xinchuang guards (`bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`, `bash scripts/guards/check-account-scope.sh`, `bash scripts/guards/check-xinchuang-matrix.sh`).
 - **When touching `contracts/edge/` or `server/crates/edge-contract/`:** run `bash scripts/guards/check-edge-contract-drift.sh`, `bash scripts/guards/check-edge-contract-ratchet.sh`, and `bash scripts/guards/check-openapi-proc-macro-ban.sh`; when `webmail/src/lib/edge/schema.d.ts` changes, also run `npm run check` in `webmail/`.
 - **When touching `**/AGENTS.md` or `docs/agents/*.md`:** run `bash scripts/guards/check-agent-context-budget.sh`, `bash scripts/guards/check-agent-docs.sh`, and `bash scripts/guards/check-dox-deleted-crates.sh`.
-- **When touching oracle/catalog files:** run `python3 scripts/guards/check-gofree-oracle-adequacy.py --preflight-only`.
+- **When touching the native Rust test lane**, run the [selector, JUnit and coverage checks](../guides/VERIFICATION_COMMANDS.md#build-and-verification) and `bash scripts/guards/check-test-gate-wiring.sh --self-test`.
 
 ## Risk areas & stop rule
 
@@ -35,7 +35,7 @@ Apply every matching precondition before coding and before reporting ready:
 
 - **CI-first:** run builds and tests on GitHub-hosted runners (`pr-precheck.yml` `aggregate` on PRs; `server-rust lane` on merge queue; manual `gh workflow run quick-check.yml -R setjoin/setjoin --ref <branch>` without a PR).
 - **Local Rust:** compile and run targeted tests locally when a Linux/WSL2 toolchain + PG17 is provisioned (prefer `-p <crate>` / `--lib`; see [TASK_EXECUTION_AND_CLEANUP.md](../guides/TASK_EXECUTION_AND_CLEANUP.md#windows--wsl2-hosts)); otherwise fall back to `rustfmt` + CI precheck.
-- **Standalone guards:** PR pre-check omits merge-queue `guards`, so run `bash scripts/run-guards.sh --no-db` and the path-matched guards above before opening a PR.
+- **Standalone guards:** PR pre-check omits merge-queue `guards`, so run `SERVER_RUST_STAGES=static RUN_GUARDS_JOBS=4 bash scripts/run-guards.sh --no-db --known-red scripts/guards-known-red.txt` and the path-matched guards above before opening a PR.
 - Search open issues and branches before fixing a failing test.
 - **Flake rule:** rerun a failing test alone (passes = flake, file + re-gate once; fails twice = real failure).
 

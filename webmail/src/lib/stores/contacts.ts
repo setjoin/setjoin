@@ -9,7 +9,7 @@ import {
 	galSearch
 } from '$lib/jmap/client';
 import type { DuplicateCluster } from '$lib/jmap/client';
-import type { AddressBook, ContactCard, JmapMethodResponse } from '$lib/types/jmap';
+import type { AddressBook, ContactCard } from '$lib/types/jmap';
 
 export const addressBooks = writable<AddressBook[]>([]);
 export const contacts = writable<ContactCard[]>([]);
@@ -80,17 +80,56 @@ export async function searchGAL(text: string, signal?: AbortSignal): Promise<voi
 	galResults.set(list);
 }
 
-export async function createContact(contactData: Partial<ContactCard>): Promise<string | undefined> {
-	const result = (await contactSet({ k1: contactData }, null, null)) as JmapMethodResponse;
-	return result.created?.k1?.id;
+// Contact reducers return numeric ID lists for update and destroy. Also accept
+// the JMAP updated map, where null means success with no extra properties.
+function contactId(value: unknown): string | undefined {
+	if (typeof value === 'string' && value.trim()) return value;
+	if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
+}
+
+function includesId(values: unknown, id: string): boolean {
+	return Array.isArray(values) && values.some((value) => contactId(value) === id);
+}
+
+function checkRejection(
+	errors: Record<string, { type: string; description: string }> | undefined,
+	key: string
+): void {
+	if (!errors || !Object.hasOwn(errors, key)) return;
+	const failure = errors[key];
+	if (failure?.description === 'avatar unavailable') {
+		throw new Error('The photo is unavailable. Choose the photo again before saving.');
+	}
+	if (failure?.type === 'notFound') throw new Error('This contact no longer exists.');
+	throw new Error('The contact change was rejected. Check the details and try again.');
+}
+
+export async function createContact(contactData: Partial<ContactCard>): Promise<string> {
+	const result = await contactSet({ k1: contactData }, null, null);
+	checkRejection(result.notCreated, 'k1');
+	const id = contactId(result.created?.k1?.id);
+	if (!id) throw new Error('Creation was not confirmed. Check your contacts before retrying.');
+	return id;
 }
 
 export async function updateContact(id: string, contactData: Partial<ContactCard>): Promise<void> {
-	await contactSet(null, { [id]: contactData }, null);
+	const result = await contactSet(null, { [id]: contactData }, null);
+	checkRejection(result.notUpdated, id);
+	const updated = result.updated;
+	if (includesId(updated, id)) return;
+	if (updated && !Array.isArray(updated) && Object.hasOwn(updated, id)) {
+		const item = updated[id];
+		if (item === null || (typeof item === 'object' && !Array.isArray(item))) return;
+	}
+	throw new Error('The server did not confirm the edit. Please try again.');
 }
 
 export async function deleteContact(id: string): Promise<void> {
-	await contactSet(null, null, [id]);
+	const result = await contactSet(null, null, [id]);
+	checkRejection(result.notDestroyed, id);
+	if (!includesId(result.destroyed, id)) {
+		throw new Error('Deletion was not confirmed. Check your contacts before retrying.');
+	}
 }
 
 // Detect duplicate clusters and fetch the involved contacts' details in one hop

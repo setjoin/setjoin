@@ -94,14 +94,6 @@ model ServiceUnavailableProblem {
 }
 
 @error
-model UnknownOutcomeProblem {
-  @statusCode statusCode: 503;
-  @header("content-type") contentType: "application/problem+json";
-  @header("X-Operation-ID") operationId?: string;
-  @body body: ProblemDetails;
-}
-
-@error
 model ConflictProblem {
   @statusCode statusCode: 409;
   @header("content-type") contentType: "application/problem+json";

@@ -10,8 +10,8 @@
 # BYPASSRLS-only writes — e.g. user_risk, session_activity), needs NO entry
 # at all: it is auto-excluded every run, nothing to hand-maintain.
 #
-# This file only says, per REQUIRED table, whether a genuine as-setjoin_app
-# ALLOW-flow proof exists yet, and if so, where.
+# Each required table needs one entry. Additional proofs for live FORCE
+# targets are verified even if no current reducer writes the table.
 #
 # An "allow-flow proof" is NOT "the policy exists" or "a foreign tenant is
 # denied" (that's check-rls-denial.sh's job) — it is a pgTAP case that runs
@@ -39,8 +39,8 @@
 #                   name the bug and point at the owning file/reducer).
 #
 # The guard verifies, for every COVERED row: <file> exists under
-# sql/tests/, contains <substring>, AND contains a SET [LOCAL]
-# ROLE line — a deleted/gutted/renamed test re-fails the guard.
+# sql/tests/, contains <substring> in a SQL literal, and switches to
+# setjoin_app. A deleted or renamed test fails the guard.
 #
 # PENDING rows do NOT fail the guard (that is how a fresh gap is seeded
 # green — same convention as rls-denial-allowlist.txt); they DO show up in
@@ -81,6 +81,7 @@ terms_of_use_acceptance	COVERED	rls_allow_backfill.pg	record_tou_acceptance: app
 focus_sender_overrides	COVERED	rls_allow_backfill.pg	set_message_focus: app role focuses its own message under setjoin_app (focus_sender_overrides ALLOW)	set_message_focus() upserts as setjoin_app, row read back (rls_denial_extra.pg only proved the DENIAL side).
 vip_senders	COVERED	rls_allow_backfill.pg	vip_sender_set: app role VIPs a sender for itself under setjoin_app (vip_senders ALLOW)	vip_sender_set() INSERTs as setjoin_app, row read back (this table's DENIAL side is ALSO still PENDING — see rls-denial-allowlist.txt — a pre-existing gap this guard did not close, out of territory).
 devices	COVERED	rls_allow_backfill.pg	offline_device_register: app role registers its own native device under setjoin_app (devices + user_devices ALLOW)	offline_device_register() INSERTs both devices and user_devices as setjoin_app under the resolved user's own GUC, both rows read back.
+device_registry	COVERED	rls_allow_backfill.pg	rust_threat_device: owner reads back the updated device_registry row	rust_threat_device() inserts and updates the device for a non-admin user under setjoin_app. The owner reads back the count after each call and the updated country.
 user_devices	COVERED	rls_allow_backfill.pg	the user_devices row is readable back by the same GUC	same offline_device_register() call as the devices row above (single reducer, two tables, one proof).
 device_enroll_events	COVERED	rls_allow_backfill.pg	device_enroll_transition: app role enrolls its own device under setjoin_app (device_enroll_events ALLOW)	device_enroll_transition() INSERTs an audit row as setjoin_app, read back.
 session_revocations	COVERED	rls_allow_backfill.pg	revoke_user_sessions: app role inserts a revocation row under setjoin_app (session_revocations ALLOW — user-scoped self policy)	V289 closed legacy open policies; revoke_user_sessions() + user-scoped read-back verified under real setjoin_app with app.current_user_id.
@@ -100,15 +101,13 @@ chat_polls	COVERED	rls_allow_backfill.pg	chat_poll_create: an owner creates a po
 chat_poll_options	COVERED	rls_allow_backfill.pg	both poll options are readable back by the creator GUC	SAME chat_poll_create() call — both option rows INSERTed as setjoin_app, read back.
 chat_poll_votes	COVERED	rls_allow_backfill.pg	chat_poll_vote: a member votes under setjoin_app (chat_poll_votes ALLOW)	chat_poll_vote() INSERTs as setjoin_app under the voter's own GUC, row read back.
 
-# ── Transactional continuity + Drive ACL governance proofs. ───────────────
-continuity_client_witnesses	COVERED	mail_recovery_continuity.pg	setjoin_app records and reads its own continuity witness under FORCE RLS	The authenticated mailbox GUC calls the witness reducer as setjoin_app and reads the resulting row back through the FORCE-RLS policy.
+# ── Drive ACL governance proofs. ───────────────
 drive_access_request_policies	COVERED	drive_access_governance.pg	drive.manage app role updates the request policy under FORCE RLS	A drive.manage principal updates the bounded request policy through the reducer as setjoin_app and reads the exact row back.
 
 # ── PENDING — required (FORCE'd + reducer writer + write-capable policy),
 # but no as-setjoin_app allow-flow proof exists yet. ────────────────────────
 booking_requests	PENDING	-	-	booking_create() (the only writer) is called from the PUBLIC unauthenticated /book/<slug> handler with NO per-tenant caller identity to set app.current_mailbox_id from — the same reasoning rls-denial-allowlist.txt already records for this table's DENIAL side (reducer-level slug/token checks are the trust boundary, not RLS, per booking.PublicHandler's own doc comment). An allow-flow proof would need to run on the worker/BYPASSRLS pool the real public route actually uses, which is a different (already-covered-by-design) posture than this guard's setjoin_app+GUC shape — tracked here rather than faked.
 webhook_publications	PENDING	-	-	V211 is a worker-only durable publication queue. Production writers and claim/settle reducers run on DB_WORKER_DSN; setjoin_app is deliberately denied and therefore cannot have the app-role allow-flow this guard normally requires. The denial side is covered in webhook_publication_outbox.pg.
-hr_expense_receipts	COVERED	rls_allow_backfill.pg	hr_request_create: NON-admin employee files an expense under setjoin_app	FLIP-BLOCKER FOUND then FIXED by this guard (arch #A4/#80): hr_request_create (SECURITY INVOKER) calls approval_match_policies() over approval_policies (FORCE-RLS admin-only, V070/V073), so a non-admin employee saw ZERO policy rows under setjoin_app → required=false → RETURN NULL (silent approval bypass, no receipt row). Fix: approval_match_policies is now SECURITY DEFINER + worker-owned (approval_match_policies.sql) — matching is a fail-closed SYSTEM decision returning only a decision, never policy rows, so a non-admin gets policies APPLIED without reading them, fixing this at the choke point for ALL five consumers (hr/drive_export/drive_member_grant/send-external/group_moderation). Proof runs the reducer as setjoin_app under a NON-admin requester's GUC and reads the receipt row back — the exact production shape that returned NULL before.
 
 # ── 2026-09-16 guard re-run: the V254 MDM and V234 m365 allow-flow proofs
 # already shipped inside their own migration pgTAP files; recorded here
@@ -212,3 +211,29 @@ agent_pending_actions	COVERED	agent_pending_actions.pg	Alice has 10 open pending
 
 # ── V304 Rule template visibility admin allow-flow (#833). ────────────────────
 rule_template_visibility	COVERED	rule_personal_and_template_crud.pg	ALLOW rule_template_visibility: setjoin_app admin write succeeds	V304 (#833): admin-authorized setjoin_app write and read-back on rule_template_visibility under FORCE RLS.
+
+# V114 Drive. The app creator and an unrelated account use the installed grants.
+drive_spaces	COVERED	rls_drive_flows.pg	creator reads the new private space	drive_space_create establishes the user as owner.
+drive_space_members	COVERED	rls_drive_flows.pg	creator reads the seeded manager membership	drive_space_create seeds the owner as manager.
+drive_nodes	COVERED	rls_drive_flows.pg	creator reads the new file node	drive_node_create creates the private file.
+drive_files	COVERED	rls_drive_flows.pg	creator reads the advanced file head	drive_file_put_version advances the new file head.
+drive_file_versions	COVERED	rls_drive_flows.pg	creator reads the saved version digest	drive_file_put_version stores the content digest.
+drive_chunks	COVERED	rls_drive_flows.pg	uploader reads the registered chunk	App calls worker-owned drive_chunk_register and reads the registered chunk before claim consumption.
+drive_version_chunks	COVERED	rls_drive_flows.pg	creator reads the first manifest entry	drive_file_put_version maps the first manifest entry to the chunk.
+drive_upload_claims	COVERED	rls_drive_flows.pg	uploader reads the new claim	App calls worker-owned drive_chunk_register and reads the claim before the version consumes it.
+drive_changes	COVERED	rls_drive_flows.pg	creator reads the file creation change	drive_notify_change journals the file write.
+drive_watches	COVERED	rls_drive_flows.pg	creator reads the new watch	drive_watch_set creates a private subscription.
+drive_audit_log	COVERED	rls_drive_flows.pg	creator reads the version audit attribution	drive_file_put_version records the author through drive_access_audit.
+
+# V201 policies restrict both predicates to setjoin_worker. These write-capable
+# tables still qualify under the guard rule. A worker write is not an app flow.
+sender_feedback_outbox	PENDING	-	-	V201 sender_feedback_outbox_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_outbox	PENDING	-	-	V201 mail_work_outbox_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_notification_deliveries	PENDING	-	-	V201 mail_work_notification_deliveries_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_notification_rate_windows	PENDING	-	-	V201 mail_work_notification_rate_windows_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_consumer_effects	PENDING	-	-	V201 mail_work_consumer_effects_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_metric_conversations	PENDING	-	-	V201 mail_work_metric_conversations_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_metric_actors	PENDING	-	-	V201 mail_work_metric_actors_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+
+# V328 ContactCard photo provenance.
+blob_dedup_uploads	COVERED	jmap_contact_photo.pg	uploader sees one deduplicated upload with their own user ID	The second uploader calls blob_upload_account and reads the dedup receipt as setjoin_app.

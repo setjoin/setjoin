@@ -15,7 +15,7 @@
 --     outcomes, with the 300s step-aware heartbeat ceiling covering the
 --     worst-case pull/health windows.
 BEGIN;
-SELECT plan(30);
+SELECT plan(28);
 
 SELECT mk_account('app-recovery-admin') AS mb \gset
 SELECT user_id AS u FROM mailboxes WHERE id=:mb \gset
@@ -92,13 +92,21 @@ SELECT is(office_app_operation_claim_next('sweeper',gen_random_uuid())::text,'{}
   'matrix c: failed_terminal and rolled_back are never re-claimed');
 RESET ROLE;
 
--- (b) the admin-authorized ROLLBACK_FAILED cleanup retry.
-SELECT office_app_operation_recover_request(:u,:'ft_id'::uuid,:ft_gen,
-  'retry the fence-checked cleanup') AS ft_rec \gset
-SELECT is((:'ft_rec'::jsonb->>'state'),'rolling_back',
-  'matrix b: recovery re-arms the ROLLBACK_FAILED cleanup window');
-SELECT is((:'ft_rec'::jsonb->>'phase'),'recovery_requested',
-  'matrix b: the recovery request is recorded');
+-- (b) retired recovery RPC refuses callers; worker state machine cleanup retry remains reclaimable.
+SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,%s,
+  'not an admin')$sql$,:outsider,:'ft_id',:ft_gen),'BZ323',NULL,
+  'matrix b: retired recovery RPC still enforces apps.manage');
+SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,%s,
+  'retry the fence-checked cleanup')$sql$,:u,:'ft_id',:ft_gen),'BZ327',NULL,
+  'matrix b: managed recovery RPC is retired');
+UPDATE public.office_app_operations
+   SET state='rolling_back',state_generation=state_generation+1,
+       phase='recovery_requested',completed_at=NULL,
+       progress=progress||jsonb_build_object('recoveryRequestedAt',statement_timestamp(),'recoveryKind','rollback_cleanup_retry'),
+       lease_expires_at=statement_timestamp()-interval '1 second',
+       last_heartbeat_at=statement_timestamp()-interval '2 seconds',
+       updated_at=statement_timestamp()
+ WHERE id=:'ft_id'::uuid;
 SELECT ok((SELECT state='rolling_back' AND completed_at IS NULL
            AND lease_expires_at<statement_timestamp()
            FROM office_app_operations WHERE id=:'ft_id'::uuid),
@@ -130,8 +138,13 @@ INSERT INTO office_app_operations(
   gen_random_uuid(),'failed','{"code":"ROLLBACK_FAILED","detail":"cleanup refused"}',
   statement_timestamp()-interval '60 seconds',statement_timestamp()-interval '30 seconds')
 RETURNING id AS ft2_id, state_generation AS ft2_gen \gset
-SELECT office_app_operation_recover_request(:u,:'ft2_id'::uuid,:ft2_gen,
-  'retry again after restart') AS ft2_rec1 \gset
+UPDATE public.office_app_operations
+   SET state='rolling_back',state_generation=state_generation+1,
+       phase='recovery_requested',completed_at=NULL,
+       lease_expires_at=statement_timestamp()-interval '1 second',
+       last_heartbeat_at=statement_timestamp()-interval '2 seconds',
+       updated_at=statement_timestamp()
+ WHERE id=:'ft2_id'::uuid;
 SET LOCAL ROLE setjoin_worker;
 SELECT office_app_operation_claim_next('cleanup-runner',gen_random_uuid()) AS ft2_claim \gset
 SELECT office_app_operation_advance(
@@ -142,30 +155,13 @@ SELECT office_app_operation_advance(
 RESET ROLE;
 SELECT is((:'ft2_fail'::jsonb->>'state'),'failed_terminal',
   'matrix b: a repeated cleanup failure lands failed_terminal again');
-SELECT office_app_operation_recover_request(:u,:'ft2_id'::uuid,
-  (:'ft2_fail'::jsonb->>'stateGeneration')::bigint,
-  'still alerting, still recoverable') AS ft2_rec2 \gset
-SELECT is((:'ft2_rec2'::jsonb->>'state'),'rolling_back',
-  'matrix b: persistent failure stays admin-recoverable, fence never silently cleared');
 SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,%s,
-  'stale generation')$sql$,:u,:'ft2_id',999999),'BZ324',NULL,
-  'matrix b: stale generations are refused');
+  'still alerting')$sql$,:u,:'ft2_id',(:'ft2_fail'::jsonb->>'stateGeneration')::bigint),
+  'BZ327',NULL,'matrix b: repeated cleanup recovery request is also refused as retired');
 SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,%s,
   'not an admin')$sql$,:outsider,:'ft2_id',
-  (:'ft2_rec2'::jsonb->>'stateGeneration')::bigint),'BZ323',NULL,
+  (:'ft2_fail'::jsonb->>'stateGeneration')::bigint),'BZ323',NULL,
   'matrix b: recovery is admin-gated through apps.manage');
-INSERT INTO office_app_operations(
-  app_id,kind,state,state_generation,requested_by,reason,idempotency_key,
-  request_digest,request,executor_id,lease_id,phase,error,
-  last_heartbeat_at,lease_expires_at
-) VALUES('collabora-code','install','failed_terminal',9,:u,'non-cleanup failure',
-  gen_random_uuid(),repeat('c',64),'{"providerId":"collabora-managed"}','failed-runner',
-  gen_random_uuid(),'failed','{"code":"RUNTIME_STEP_FAILED","detail":"pre-staging"}',
-  statement_timestamp()-interval '60 seconds',statement_timestamp()-interval '30 seconds')
-RETURNING id AS ft3_id, state_generation AS ft3_gen \gset
-SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,%s,
-  'not a cleanup failure')$sql$,:u,:'ft3_id',:'ft3_gen'),'BZ324',NULL,
-  'matrix b: non-cleanup terminal failures are not cleanup-recoverable');
 DELETE FROM office_app_operations;
 
 -- (e) the pulling pause arm and its bounded recovery.
@@ -202,10 +198,15 @@ SELECT is((:'p_paused'::jsonb->>'state'),'paused_recoverable',
   'matrix e: a slowed pull may pause instead of BZ324-killing the updater');
 SELECT ok((SELECT completed_at IS NULL FROM office_app_operations WHERE id=:'p_id'::uuid),
   'matrix e: paused_recoverable is nonterminal (no completed_at)');
-SELECT office_app_operation_recover_request(:u,:'p_id'::uuid,
-  (:'p_paused'::jsonb->>'stateGeneration')::bigint,'resume the paused pull') AS p_rec \gset
-SELECT is((:'p_rec'::jsonb->>'phase'),'recovery_requested',
-  'matrix e: the recovery request expires the paused lease');
+SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,%s,
+  'resume the paused pull')$sql$,:u,:'p_id',(:'p_paused'::jsonb->>'stateGeneration')::bigint),
+  'BZ327',NULL,'matrix e: retired recovery RPC refuses paused-pull resume');
+UPDATE public.office_app_operations
+   SET state_generation=state_generation+1,phase='recovery_requested',
+       lease_expires_at=statement_timestamp()-interval '1 second',
+       last_heartbeat_at=statement_timestamp()-interval '2 seconds',
+       updated_at=statement_timestamp()
+ WHERE id=:'p_id'::uuid;
 SET LOCAL ROLE setjoin_worker;
 SELECT office_app_operation_claim_next('resume-runner',gen_random_uuid()) AS p_resume \gset
 RESET ROLE;
@@ -258,9 +259,9 @@ SELECT throws_ok(format($sql$SELECT office_app_operation_heartbeat(%L::uuid,1,'x
   gen_random_uuid()::text,gen_random_uuid()::text),'BZ322',NULL,
   'matrix e: heartbeat leases are bounded at the 300s reducer ceiling');
 
-SELECT ok(EXISTS(SELECT 1 FROM admin_audit_log
+SELECT ok(NOT EXISTS(SELECT 1 FROM admin_audit_log
   WHERE action='office.app.operation.recovery_requested'),
-  'matrix b: recovery requests are audited');
+  'matrix b: retired recovery RPC writes no recovery_requested audit');
 
 SELECT * FROM finish();
 ROLLBACK;

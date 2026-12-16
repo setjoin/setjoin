@@ -1,485 +1,334 @@
-//! Outbound-interaction oracle: the bot process (frozen Go, or the Rust binary on replay)
-//! driven through `/start` against the fake LiveKit and FunASR peripherals; what it sent to
-//! each peripheral is normalised and compared with the Go recording.
-//!
-//! Record: GOFREE_RECORD_ASRBOT_GO_BINARY=<asrbotd> cargo test -p setjoin-asrbot --test outbound_oracle -- --test-threads=1
+//! LiveKit signalling v17, lossy captions and FunASR two-pass frames at the
+//! compiled process boundary. Fixtures own the speaker, track and PCM input.
 
 use crate::support;
-
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
-use support::backend::{free_port, spawn, wait_ready, Backend};
+use std::collections::BTreeSet;
+use std::time::Duration;
+use support::backend::{free_port, spawn, wait_ready, Proc};
 use support::fake_funasr::{FakeFunasr, Frame};
-use support::fake_sfu::{FakeSfu, SfuOptions, SignalObs};
+use support::fake_sfu::{FakeSfu, SfuOptions, SignalObs, SPEAKER_IDENTITY, SPEAKER_TRACK_SID};
 use support::raw_http::{self, Request};
 
-const TOKEN: &str = "oracle-token";
-const ROOM_TOKEN: &str = "room-token-for-the-oracle";
+const TOKEN: &str = "test-control-token";
+const ROOM_TOKEN: &str = "test-room-token";
+const QUERY: &str = "version=2.18.1&protocol=17&&auto_subscribe=1&sdk=go&os=linux";
+const AGENT: &str = "Go-http-client/1.1";
+const WS_HEADERS: [&str; 7] = [
+    "authorization",
+    "connection",
+    "host",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "upgrade",
+    "user-agent",
+];
 
-async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn control(port: u16, method: &str, path: &str, body: &str) -> u16 {
-    let headers = [("Authorization", "Bearer oracle-token")];
-    let request = Request {
-        method,
-        path,
-        headers: &headers,
-        body: body.as_bytes(),
-    };
-    raw_http::send(port, &request)
-        .await
-        .expect("control request")
-        .status
-}
-
-fn golden(name: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/goldens")
-        .join(format!("{name}.json"))
-}
-
-fn check(backend: &Backend, name: &str, actual: Value) {
-    let path = golden(name);
-    if backend.recording() {
-        let text = serde_json::to_string_pretty(&actual).expect("json") + "\n";
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap_or_else(|e| panic!("{}: goldens are exclusive-create: {e}", path.display()));
-        std::io::Write::write_all(&mut file, text.as_bytes()).expect("write");
-        return;
-    }
-    let want: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("golden"))
-        .expect("golden json");
-    assert_eq!(
-        want, actual,
-        "{name}: outbound interactions differ from the Go recording"
-    );
-    println!("GOLDEN-REPLAY: asrbot outbound :: {name}");
-}
-
-fn normalise(sfu: &FakeSfu, funasr: &FakeFunasr) -> Value {
-    let o = sfu.observed.lock().unwrap();
-    let upgrade = o.upgrade.clone().expect("the bot dialled /rtc");
-    // Names are the contract; values are run-specific except the bearer token and the query.
-    let mut header_names: Vec<String> = upgrade
-        .headers
-        .iter()
-        .map(|(k, _)| k.to_ascii_lowercase())
-        .collect();
-    header_names.sort();
-    let authorization: Vec<&String> = upgrade
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "authorization")
-        .map(|(_, v)| v)
-        .collect();
-
-    // Signalling: the ordered non-trickle messages, and which trickle targets appeared.
-    let mut ordered = Vec::new();
-    let mut targets = std::collections::BTreeSet::new();
-    for s in &o.signals {
-        match s {
-            SignalObs::Trickle { target } => {
-                targets.insert(*target);
-            }
-            other => ordered.push(format!("{other:?}")),
-        }
-    }
-    let mut channels: Vec<(String, bool)> = o
-        .channels
-        .iter()
-        .map(|c| (c.label.clone(), c.ordered))
-        .collect();
-    channels.sort();
-    let packets: Vec<Value> = o
-        .data
-        .iter()
-        .map(|d| json!({ "channel": d.channel, "kind": d.kind, "sequence": d.sequence, "topic": d.topic, "destinations": d.destinations }))
-        .collect();
-    let mut distinct_packet_shapes: Vec<Value> = Vec::new();
-    for p in packets {
-        if !distinct_packet_shapes.contains(&p) {
-            distinct_packet_shapes.push(p);
-        }
-    }
-    let frames: Vec<String> = o
-        .data
-        .iter()
-        .map(|d| String::from_utf8_lossy(&d.payload).into_owned())
-        .filter(|f| !f.contains("\"hb\""))
-        .collect();
-
-    let f = funasr.observed.lock().unwrap();
-    let texts: Vec<&str> = f
-        .frames
-        .iter()
-        .filter_map(|(_, fr)| {
-            if let Frame::Text(t) = fr {
-                Some(t.as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut binary_sizes: Vec<usize> = f
-        .frames
-        .iter()
-        .filter_map(|(_, fr)| {
-            if let Frame::Binary(n) = fr {
-                Some(*n)
-            } else {
-                None
-            }
-        })
-        .collect();
-    binary_sizes.sort_unstable();
-    binary_sizes.dedup();
-
-    let funasr_upgrades: Vec<Value> = f
-        .upgrades
-        .iter()
-        .map(|(target, headers)| {
-            let mut names: Vec<String> = headers
-                .iter()
-                .map(|(k, _)| k.to_ascii_lowercase())
-                .collect();
-            names.sort();
-            let agent: Vec<&String> = headers
-                .iter()
-                .filter(|(k, _)| k == "user-agent")
-                .map(|(_, v)| v)
-                .collect();
-            json!({ "target": target, "header_names": names, "user_agent": agent })
-        })
-        .collect();
-    let livekit_agent: Vec<&String> = upgrade
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "user-agent")
-        .map(|(_, v)| v)
-        .collect();
-
-    json!({
-        "livekit": {
-            "upgrade": { "path_and_query": upgrade.path_and_query, "header_names": header_names, "authorization": authorization, "user_agent": livekit_agent },
-            "signals": ordered,
-            "trickle_targets": targets,
-            "data_channels": channels,
-            "data_packet_shapes": distinct_packet_shapes,
-            "caption_frames": frames,
-        },
-        "funasr": { "connections": f.connections, "upgrades": funasr_upgrades, "text_frames": texts, "binary_frame_sizes": binary_sizes },
-    })
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bot_process_interactions_match_recorded_go() {
-    let backend = Backend::from_env();
-    let funasr = FakeFunasr::start("ni hao", "ni hao.").await;
-    let sfu = FakeSfu::start(SfuOptions::default()).await;
-    let port = free_port();
-    let env = vec![
-        ("ASR_LISTEN".to_owned(), format!("127.0.0.1:{port}")),
-        ("ASR_TOKEN".to_owned(), TOKEN.to_owned()),
-        ("LIVEKIT_URL".to_owned(), sfu.url()),
-        ("FUNASR_URL".to_owned(), funasr.url()),
-    ];
-    let proc = spawn(&backend, &env);
-    wait_ready(port).await;
-
-    assert_eq!(
-        control(
-            port,
-            "POST",
-            "/start",
-            &format!("{{\"room\":\"meeting-1\",\"token\":\"{ROOM_TOKEN}\"}}")
-        )
-        .await,
-        200
-    );
-    wait_for("a final caption", || {
-        sfu.observed
-            .lock()
-            .unwrap()
-            .data
-            .iter()
-            .any(|d| String::from_utf8_lossy(&d.payload).contains("\"final\":true"))
-    })
-    .await;
-    assert_eq!(
-        control(port, "POST", "/stop", "{\"room\":\"meeting-1\"}").await,
-        200
-    );
-    wait_for("the room leave", || sfu.observed.lock().unwrap().left).await;
-    wait_for("the room to release", || {
-        // Polled below; a blocking status read is not available here.
-        true
-    })
-    .await;
-    // The room is released once the runner returns; allow the leave to drain.
-    for _ in 0..100 {
-        let headers = [("Authorization", "Bearer oracle-token")];
-        let request = Request {
-            method: "GET",
-            path: "/status",
-            headers: &headers,
-            body: b"",
-        };
-        let status = raw_http::send(port, &request).await.expect("status");
-        if status.body.contains("\"rooms\":[]") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    proc.kill().await;
-    check(&backend, "outbound-captions", normalise(&sfu, &funasr));
-}
-
-// ---- further scenarios, each recorded from Go ----
-
-/// Start the bot process, run `/start`, wait for `done`, stop it and return its status polling result.
 struct Run {
     port: u16,
-    proc: Option<support::backend::Proc>,
+    proc: Proc,
 }
 
 impl Run {
-    async fn start(backend: &Backend, livekit_url: String, funasr_url: String) -> Self {
+    async fn start(livekit_url: String, funasr_url: String) -> Self {
         let port = free_port();
-        let env = vec![
-            ("ASR_LISTEN".to_owned(), format!("127.0.0.1:{port}")),
-            ("ASR_TOKEN".to_owned(), TOKEN.to_owned()),
-            ("LIVEKIT_URL".to_owned(), livekit_url),
-            ("FUNASR_URL".to_owned(), funasr_url),
-        ];
-        let proc = spawn(backend, &env);
+        let proc = spawn(&[
+            ("ASR_LISTEN".into(), format!("127.0.0.1:{port}")),
+            ("ASR_TOKEN".into(), TOKEN.into()),
+            ("LIVEKIT_URL".into(), livekit_url),
+            ("FUNASR_URL".into(), funasr_url),
+        ]);
         wait_ready(port).await;
-        Self {
-            port,
-            proc: Some(proc),
-        }
+        let run = Self { port, proc };
+        let start = json!({"room":"meeting-1","token":ROOM_TOKEN});
+        assert_eq!(
+            run.call("POST", "/start", &start.to_string()).await,
+            json!({})
+        );
+        run
     }
 
-    async fn rooms(&self) -> String {
-        let headers = [("Authorization", "Bearer oracle-token")];
-        let request = Request {
-            method: "GET",
-            path: "/status",
-            headers: &headers,
-            body: b"",
-        };
-        raw_http::send(self.port, &request)
-            .await
-            .expect("status")
-            .body
+    async fn call(&self, method: &str, path: &str, body: &str) -> Value {
+        let auth = format!("Bearer {TOKEN}");
+        let response = raw_http::send(
+            self.port,
+            &Request {
+                method,
+                path,
+                headers: &[("Authorization", &auth)],
+                body: body.as_bytes(),
+            },
+        )
+        .await
+        .expect("control");
+        assert_eq!(response.status, 200, "{path}");
+        serde_json::from_str(&response.body).expect("control response")
     }
 
-    async fn wait_released(&self) {
-        for _ in 0..200 {
-            if self.rooms().await.contains("\"rooms\":[]") {
-                return;
+    async fn finish(self) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let rooms = self.call("GET", "/status", "").await;
+                if rooms == json!({"rooms":[]}) {
+                    break;
+                }
+                assert_eq!(rooms, json!({"rooms":["meeting-1"]}));
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .await
+        .expect("room failed to release");
+        self.proc.terminate();
+        let (code, events) = self.proc.finish().await;
+        assert_eq!(code, 0);
+        assert_eq!(events.first().unwrap()["msg"], "asrbotd listening");
+        assert_eq!(
+            events.last().unwrap(),
+            &json!({"level":"INFO","msg":"shutting down"})
+        );
+        for event in &events {
+            let text = event.to_string();
+            assert!(
+                !text.contains(ROOM_TOKEN) && !text.contains(TOKEN) && !text.contains("ni hao"),
+                "logs must omit credentials and transcripts"
+            );
         }
-        panic!("the room was never released");
-    }
-
-    async fn finish(mut self) -> Vec<String> {
-        let proc = self.proc.take().expect("proc");
-        proc.kill().await;
-        Vec::new()
+        events
     }
 }
 
-fn caption_frames(sfu: &FakeSfu) -> Vec<String> {
-    let o = sfu.observed.lock().unwrap();
-    o.data
+fn handshake(headers: &[(String, String)], livekit: bool) {
+    let mut names: Vec<_> = headers.iter().map(|(k, _)| k.as_str()).collect();
+    names.sort_unstable();
+    let mut expected = WS_HEADERS;
+    if !livekit {
+        expected[0] = "accept-encoding";
+    }
+    assert_eq!(names, expected);
+    let value = |name| headers.iter().find(|(k, _)| k == name).unwrap().1.as_str();
+    assert_eq!(value("user-agent"), AGENT);
+    assert_eq!(value("sec-websocket-version"), "13");
+    assert!(value("upgrade").eq_ignore_ascii_case("websocket"));
+    if livekit {
+        assert_eq!(value("authorization"), format!("Bearer {ROOM_TOKEN}"));
+    } else {
+        assert_eq!(value("accept-encoding"), "gzip");
+    }
+}
+
+fn verify_livekit(sfu: &FakeSfu, reconnect: bool) {
+    let seen = sfu.observed.lock().unwrap();
+    let upgrade = seen.upgrade.as_ref().expect("LiveKit handshake");
+    assert_eq!(upgrade.path_and_query, format!("/rtc?{QUERY}"));
+    handshake(&upgrade.headers, true);
+    let mut targets = BTreeSet::new();
+    let mut ordered = vec![];
+    for signal in &seen.signals {
+        match signal {
+            SignalObs::Trickle { target } => {
+                targets.insert(*target);
+            }
+            message => ordered.push(message.clone()),
+        }
+    }
+    assert_eq!(targets, BTreeSet::from([0, 1]));
+    assert_eq!(
+        ordered,
+        [
+            SignalObs::Answer("answer".into()),
+            SignalObs::Offer("offer".into()),
+            SignalObs::Leave {
+                reason: 1,
+                action: 0,
+                can_reconnect: false
+            }
+        ]
+    );
+    let mut channels: Vec<_> = seen
+        .channels
         .iter()
-        .map(|d| String::from_utf8_lossy(&d.payload).into_owned())
-        .filter(|f| !f.contains("\"hb\""))
-        .collect()
+        .map(|ch| (ch.label.as_str(), ch.ordered))
+        .collect();
+    channels.sort_unstable();
+    assert_eq!(channels, [("_lossy", false), ("_reliable", true)]);
+    let mut captions = vec![];
+    for packet in &seen.data {
+        assert_eq!(
+            (
+                packet.channel.as_str(),
+                packet.kind,
+                packet.sequence,
+                packet.topic.as_ref(),
+                packet.destinations
+            ),
+            ("_lossy", 0, 0, None, 0)
+        );
+        let frame: Value = serde_json::from_slice(&packet.payload).unwrap();
+        if frame != json!({"t":"cc","hb":true}) {
+            captions.push(frame);
+        }
+    }
+    let caption = |text: &str, last: bool| json!({"t":"cc","sid":SPEAKER_TRACK_SID,"p":SPEAKER_IDENTITY,"text":text,"final":last});
+    let mut expected = vec![caption("ni hao", false)];
+    if reconnect {
+        expected.push(caption("ni hao", false));
+    }
+    expected.push(caption("ni hao.", true));
+    assert_eq!(captions, expected);
+}
+
+fn verify_funasr(funasr: &FakeFunasr, reconnect: bool) {
+    let f = funasr.observed.lock().unwrap();
+    let count = if reconnect { 2 } else { 1 };
+    assert_eq!(f.connections, count);
+    assert_eq!(f.upgrades.len(), count);
+    for (target, headers) in &f.upgrades {
+        assert_eq!(target, "/");
+        handshake(headers, false);
+    }
+    let config = json!({"mode":"2pass","chunk_size":[5,10,5],"chunk_interval":10,"wav_name":SPEAKER_TRACK_SID,"wav_format":"pcm","audio_fs":16000,"is_speaking":true});
+    let mut frames = f.frames.iter().peekable();
+    for index in 1..=count {
+        let Some((id, Frame::Text(text))) = frames.next() else {
+            panic!("expected config")
+        };
+        assert_eq!(*id, index);
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), config);
+        // 20 ms of mono, 16 kHz PCM16.
+        let mut audio = 0;
+        while let Some((id, Frame::Binary(size))) = frames.peek() {
+            assert_eq!((*id, *size), (index, 640));
+            frames.next();
+            audio += 1;
+        }
+        assert!(audio > 0);
+        if index < count {
+            assert_eq!(audio, 10, "the fake closed after 10 packets");
+        } else {
+            let Some((id, Frame::Text(stop))) = frames.next() else {
+                panic!("expected end of speech")
+            };
+            assert_eq!(*id, index);
+            assert_eq!(
+                serde_json::from_str::<Value>(stop).unwrap(),
+                json!({"is_speaking":false})
+            );
+        }
+    }
+    assert!(frames.next().is_none(), "frames after final close");
+}
+
+async fn captions(options: SfuOptions, reconnect: bool) {
+    let server_stop = options.leave_after_audio;
+    let funasr = FakeFunasr::start_with("ni hao", "ni hao.", reconnect.then_some(10)).await;
+    let sfu = FakeSfu::start(options).await;
+    let run = Run::start(sfu.url(), funasr.url()).await;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if sfu
+                .observed
+                .lock()
+                .unwrap()
+                .data
+                .iter()
+                .any(|d| serde_json::from_slice::<Value>(&d.payload).unwrap()["final"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("missing final caption");
+    if !server_stop {
+        assert_eq!(
+            run.call("POST", "/stop", r#"{"room":"meeting-1"}"#).await,
+            json!({})
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sfu.observed.lock().unwrap().left {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("client must send Leave");
+    let events = run.finish().await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["msg"] == "funasr session degraded, reconnecting")
+            .count(),
+        usize::from(reconnect)
+    );
+    verify_livekit(&sfu, reconnect);
+    verify_funasr(&funasr, reconnect);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_process_delivers_partial_and_final_captions() {
+    captions(SfuOptions::default(), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_participant_info_defers_the_track_until_the_speaker_is_known() {
-    let backend = Backend::from_env();
-    let funasr = FakeFunasr::start("ni hao", "ni hao.").await;
-    let sfu = FakeSfu::start(SfuOptions {
-        late_participant_info: true,
-        ..SfuOptions::default()
-    })
+    captions(
+        SfuOptions {
+            late_participant_info: true,
+            ..SfuOptions::default()
+        },
+        false,
+    )
     .await;
-    let run = Run::start(&backend, sfu.url(), funasr.url()).await;
-    assert_eq!(
-        control(
-            run.port,
-            "POST",
-            "/start",
-            &format!("{{\"room\":\"meeting-1\",\"token\":\"{ROOM_TOKEN}\"}}")
-        )
-        .await,
-        200
-    );
-    wait_for("a final caption", || {
-        caption_frames(&sfu)
-            .iter()
-            .any(|f| f.contains("\"final\":true"))
-    })
-    .await;
-    assert_eq!(
-        control(run.port, "POST", "/stop", "{\"room\":\"meeting-1\"}").await,
-        200
-    );
-    wait_for("the room leave", || sfu.observed.lock().unwrap().left).await;
-    run.wait_released().await;
-    run.finish().await;
-    check(
-        &backend,
-        "outbound-late-participant",
-        normalise(&sfu, &funasr),
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn server_initiated_leave_releases_the_room_without_a_client_leave() {
-    let backend = Backend::from_env();
-    let funasr = FakeFunasr::start("ni hao", "ni hao.").await;
-    let sfu = FakeSfu::start(SfuOptions {
-        leave_after_audio: true,
-        ..SfuOptions::default()
-    })
+async fn server_initiated_leave_releases_the_room_without_a_stop_request() {
+    captions(
+        SfuOptions {
+            leave_after_audio: true,
+            ..SfuOptions::default()
+        },
+        false,
+    )
     .await;
-    let run = Run::start(&backend, sfu.url(), funasr.url()).await;
-    assert_eq!(
-        control(
-            run.port,
-            "POST",
-            "/start",
-            &format!("{{\"room\":\"meeting-1\",\"token\":\"{ROOM_TOKEN}\"}}")
-        )
-        .await,
-        200
-    );
-    wait_for("a final caption", || {
-        caption_frames(&sfu)
-            .iter()
-            .any(|f| f.contains("\"final\":true"))
-    })
-    .await;
-    // No /stop: the server ended the room, and the bot's registry entry must clear by itself.
-    run.wait_released().await;
-    run.finish().await;
-    check(&backend, "outbound-server-leave", normalise(&sfu, &funasr));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn funasr_drop_reconnects_with_a_fresh_config_frame() {
-    let backend = Backend::from_env();
-    let funasr = FakeFunasr::start_with("ni hao", "ni hao.", Some(10)).await;
-    let sfu = FakeSfu::start(SfuOptions::default()).await;
-    let run = Run::start(&backend, sfu.url(), funasr.url()).await;
-    assert_eq!(
-        control(
-            run.port,
-            "POST",
-            "/start",
-            &format!("{{\"room\":\"meeting-1\",\"token\":\"{ROOM_TOKEN}\"}}")
-        )
-        .await,
-        200
-    );
-    wait_for("a final caption", || {
-        caption_frames(&sfu)
-            .iter()
-            .any(|f| f.contains("\"final\":true"))
-    })
-    .await;
-    assert_eq!(
-        control(run.port, "POST", "/stop", "{\"room\":\"meeting-1\"}").await,
-        200
-    );
-    wait_for("the room leave", || sfu.observed.lock().unwrap().left).await;
-    run.wait_released().await;
-    run.finish().await;
-    let mut actual = normalise(&sfu, &funasr);
-    // Which connection carried how many frames depends on timing; the contract is the
-    // sequence of config/closing frames and that audio continued on the new connection.
-    let f = funasr.observed.lock().unwrap();
-    let per_connection: Vec<Value> = (1..=f.connections)
-        .map(|c| {
-            let texts: Vec<&str> = f
-                .frames
-                .iter()
-                .filter(|(i, _)| *i == c)
-                .filter_map(|(_, fr)| {
-                    if let Frame::Text(t) = fr {
-                        Some(t.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let has_audio = f
-                .frames
-                .iter()
-                .any(|(i, fr)| *i == c && matches!(fr, Frame::Binary(_)));
-            json!({ "text_frames": texts, "has_audio": has_audio })
-        })
-        .collect();
-    actual["funasr"]["per_connection"] = json!(per_connection);
-    check(&backend, "outbound-funasr-reconnect", actual);
+    captions(SfuOptions::default(), true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn refused_livekit_join_is_diagnosed_with_a_validate_request() {
-    let backend = Backend::from_env();
     let livekit =
         support::refusing_livekit::RefusingLiveKit::start("401 Unauthorized", "invalid token")
             .await;
     let funasr = FakeFunasr::start("ni hao", "ni hao.").await;
-    let run = Run::start(&backend, livekit.url(), funasr.url()).await;
+    let run = Run::start(livekit.url(), funasr.url()).await;
+    let events = run.finish().await;
+    let requests = livekit.seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (r, path) in requests.iter().zip(["/rtc", "/rtc/validate"]) {
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.target, format!("{path}?{QUERY}"));
+        assert_eq!(r.authorization, [format!("Bearer {ROOM_TOKEN}")]);
+        assert_eq!(r.user_agent, [AGENT]);
+    }
+    assert_eq!(requests[0].header_names, WS_HEADERS);
     assert_eq!(
-        control(
-            run.port,
-            "POST",
-            "/start",
-            &format!("{{\"room\":\"meeting-1\",\"token\":\"{ROOM_TOKEN}\"}}")
-        )
-        .await,
-        200
+        requests[1].header_names,
+        ["accept-encoding", "authorization", "host", "user-agent"]
     );
-    run.wait_released().await;
-    let proc = run.proc;
-    let seen = livekit.seen.lock().unwrap().clone();
-    let (code_and_lines, _) = match proc {
-        Some(mut p) => {
-            p.terminate().await;
-            let (code, lines) = p.finish(Duration::from_secs(30)).await;
-            ((code, lines), ())
-        }
-        None => unreachable!(),
-    };
-    let failure_logs: Vec<String> = code_and_lines
-        .1
-        .into_iter()
-        .filter(|l| l.contains("livekit connect failed"))
-        .map(|l| l.replace(ROOM_TOKEN, "<room-token>"))
-        .collect();
-    let requests: Vec<Value> = seen
+    let failures: Vec<_> = events
         .iter()
-        .map(|s| json!({ "method": s.method, "target": s.target, "header_names": s.header_names, "authorization": s.authorization, "user_agent": s.user_agent }))
+        .filter(|e| e["msg"] == "livekit connect failed")
         .collect();
-    check(
-        &backend,
-        "outbound-livekit-refused",
-        json!({ "requests": requests, "failure_logs": failure_logs }),
+    assert_eq!(
+        failures,
+        [
+            &json!({"level":"ERROR","msg":"livekit connect failed","room":"meeting-1","err":"unauthorized: invalid token"})
+        ]
     );
+    assert_eq!(funasr.observed.lock().unwrap().connections, 0);
 }

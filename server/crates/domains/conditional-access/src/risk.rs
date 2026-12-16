@@ -1,7 +1,7 @@
 //! Conditional access (F03) slice `remaining`: the user-risk dashboard routes. Both run on
 //! `AdminWorkerPool` via `TxFactory` (`AdminReadTx` / `AdminWriteTx<Unaudited -> Audited>`).
 use super::policies::compact;
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{AuditEvent, CommandOutcome, Rejection, StatementFailure};
 
@@ -12,7 +12,7 @@ pub async fn list(
     limit: i64,
 ) -> Result<String, StatementFailure> {
     let rows = factory
-        .run_admin_read_contract(admin, &sql::USER_RISK_LIST, &[&limit])
+        .run_admin_read_contract(admin, &sql::USER_RISK_LIST, &[&limit, &admin.actor().get()])
         .await?;
     let bad = |_| invalid();
     let mut out = Vec::new();
@@ -31,7 +31,7 @@ pub async fn list(
 }
 
 /// `POST /admin/user-risk/{id}/reset`: `true` when a row was reset (and audited), `false` for
-/// Go's 404 `user_risk not found`.
+/// a missing or out-of-scope row (404 `user_risk not found`).
 pub async fn reset(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -50,7 +50,10 @@ pub async fn reset(
         Ok(tx) => tx,
         Err(r) => return CommandOutcome::RolledBack(r),
     };
-    let rows = match tx.query_contract(&sql::USER_RISK_RESET, &[&user]).await {
+    let rows = match tx
+        .query_contract(&sql::USER_RISK_RESET, &[&user, &admin.actor().get()])
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             let _ = tx.rollback().await;
@@ -72,14 +75,10 @@ pub async fn reset(
     if !ip.is_empty() {
         audit = audit.with_ip(ip);
     }
-    let mut tx = match tx.record_audit(&audit).await {
+    let tx = match tx.record_audit(&audit).await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
     };
-    if let Err(e) = tx.record_receipt(command("user_risk_reset")).await {
-        let _ = tx.rollback().await;
-        return CommandOutcome::RolledBack(Rejection::Statement(e));
-    }
     match tx.commit().await {
         CommandOutcome::Committed(()) => CommandOutcome::Committed(true),
         CommandOutcome::RolledBack(r) => CommandOutcome::RolledBack(r),

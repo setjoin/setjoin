@@ -124,7 +124,7 @@ SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel='sync' AND p
 
 SELECT throws_ok(format($$SELECT public.rule_personal_create(%s,%s,'Missing folder',true,0,'server',
     '[]','[{"type":"move_to"}]',false)$$, :mb, :actor),
-    '22P02', 'move_to requires folder or role', 'save-time validation rejects missing action parameters');
+    '22P02', 'move_to requires exactly one of folder or role', 'save-time validation rejects missing action parameters');
 
 INSERT INTO public.rules(mailbox_id,name)
 SELECT :mb, 'Cap fixture ' || n FROM generate_series(1,99) n;

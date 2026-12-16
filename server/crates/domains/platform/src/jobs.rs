@@ -1,7 +1,6 @@
 //! Platform slice `jobs-storage`, group `jobs`: the Background Jobs console reads and the
 //! two retry actions (`/admin/jobs/*`).
-use super::{command, deadline, done, envelope, invalid, sql};
-use crate::config::compact;
+use super::{deadline, done, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -19,7 +18,7 @@ pub fn known_queue(queue: &str) -> bool {
     matches!(queue, "journal" | "outbound" | "scheduled" | "bulk_role")
 }
 
-/// `GET /admin/jobs/summary/{queue}`: `map[string]int`, so sorted keys.
+/// `GET /admin/jobs/summary/{queue}`.
 pub async fn summary(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -54,9 +53,8 @@ pub async fn list(
         .await?;
     let items: Vec<String> = rows
         .iter()
-        .filter_map(|r| r.try_get::<_, String>(0).ok())
-        .map(|t| compact(&t))
-        .collect();
+        .map(|row| row.try_get(0).map_err(|_| invalid()))
+        .collect::<Result<_, _>>()?;
     Ok(done(format!("[{}]", items.join(","))))
 }
 
@@ -81,7 +79,6 @@ pub async fn retry_journal(
             deadline(),
             &sql::JOBS_RETRY_JOURNAL,
             &[&id],
-            Some(command("jobs.journal_retry")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i32>(0).ok())
@@ -92,17 +89,18 @@ pub async fn retry_journal(
         .await
 }
 
-/// `GET /admin/jobs/bulk_role/{id}`: `row_to_json` bytes, written verbatim. `None` is Go's 404.
+/// Use the stored JSON projection. Only an absent row represents a missing job.
 pub async fn bulk_detail(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
-) -> Option<String> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(admin, &sql::JOBS_BULK_DETAIL, &[&id])
-        .await
-        .ok()?;
-    rows.first()?.try_get::<_, String>(0).ok()
+        .await?;
+    rows.first()
+        .map(|row| row.try_get(0).map_err(|_| invalid()))
+        .transpose()
 }
 
 /// `POST /admin/jobs/bulk_role/{id}/retry`: calls owning `rust_admin_bulk_role_job_retry`
@@ -127,7 +125,6 @@ pub async fn bulk_retry(
             deadline(),
             &sql::JOBS_BULK_RETRY,
             &[&id, &ip],
-            Some(command("jobs.bulk_role_retry")),
             |rows, _audited| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, bool>(0).ok())

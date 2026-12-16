@@ -1,4 +1,4 @@
-//! Frozen Go `internal/spam`: keyed feature extraction and sealed FTRL-Proximal models.
+//! Keyed feature extraction and sealed FTRL-Proximal models.
 use regex::bytes::Regex;
 use setjoin_mime::{decode_rune, trim_space};
 use std::{
@@ -36,7 +36,7 @@ fn to_lower(mut bytes: &[u8]) -> Vec<u8> {
             .binary_search_by_key(&r, |pair| pair.0)
             .map(|i| unicode15::LOWER[i].1)
             .unwrap_or(r);
-        let c = char::from_u32(lower).expect("Go Unicode scalar");
+        let c = char::from_u32(lower).expect("Unicode scalar");
         let mut encoded = [0; 4];
         out.extend_from_slice(c.encode_utf8(&mut encoded).as_bytes());
     }
@@ -224,7 +224,7 @@ fn parsed_host(host: &[u8]) -> Option<Vec<u8>> {
         Some(_) => None,
         None => {
             if let Some(colon) = host.iter().position(|b| *b == b':') {
-                // Go 1.26's default strict-colon rule for http/https.
+                // Preserve strict port parsing for persisted URL features.
                 if !valid_port(&host[colon..]) {
                     return None;
                 }

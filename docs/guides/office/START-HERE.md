@@ -45,61 +45,28 @@ mailctl office diagnostics --json
 The CLI reports the server's feature-registry facts only; it does not expose
 provider credentials or replace this repository-level verification front door.
 
-## Connect or install a test editor
+## Connect a test editor
 
 The provider-neutral path and the managed CODE test path use the same Office
 authority but remain separate operations:
 
 ```bash
 mailctl office status
-mailctl office configure --provider collabora --base-url https://office.example.test --reason "lab setup"
-mailctl office qualify --provider collabora --reason "lab qualification"
-mailctl office activate --provider collabora --reason "approved lab route"
-
-mailctl office install --app collabora-code --reason "install pinned test editor"
+mailctl office configure --generation 0 --discovery-url https://office.example.test/hosting/discovery --wopi-base-url https://mail.example.test --editor-url https://office.example.test --reason "lab setup"
+# Reference an existing synthetic receipt on an isolated verification fixture:
+QUALIFICATION_ID="$(mailctl office qualify --json -- --generation 1 --synthetic-receipt "$SYNTHETIC_RECEIPT_ID" --reason "lab qualification" | jq -r '.qualificationId')"
+mailctl office activate --yes -- --generation 1 --qualification "$QUALIFICATION_ID" --scope '{}' --reason "approved lab route"
 ```
 
-Administrators can perform the same tasks in `/admin/office` and `/admin/apps`.
-The managed card is explicitly `测试版`: it requests installation of only the
-root-controlled, digest-pinned manifest in
-`config/office-managed-app-v1.json`. The updater pulls and verifies that digest,
-starts the fixed Docker profile on `127.0.0.1:9980`, probes Collabora discovery,
-records the immutable revision and stops at `connected_inactive`. Installation
-never activates Office routing. A failed stage/start/health check records
-rollback and removes only the manifest-owned test resources.
-
-For the dedicated worker mode, provide only the worker DSN and pinned manifest:
-
-```bash
-setjoin-updater --office-app-only --office-app-execution \
-  --office-app-worker-dsn-file /run/credentials/setjoin-updater.service/app-worker-dsn \
-  --office-app-manifest /etc/setjoin/office-managed-app-v1.json
-```
-
-The worker receives no Drive/object-store or migration-owner credentials. V227
-admits `feature.office_managed_delivery`; the standard updater service starts the
-closed runner with the worker credential and pinned manifest. Install still ends
-inactive, and legal/support, capacity/HA, domestic-platform and independent-operator
-evidence continue to gate release claims and provider activation policy.
-
-The retained executable install proofs are:
-
-```bash
-bash scripts/dev/e2e-office-managed-install.sh
-cd mailserver
-SETJOIN_LIVE_COLLABORA=1 go test -v ./internal/appmarket -run '^TestLiveDockerCollaboraInstall$' -count=1
-```
-
-Successful focused runs retain a manifest beneath
-`test-results/office-foundation/<run-id>/`. Verify a retained run with:
-
-```bash
-bash scripts/ci/verify-office-foundation.sh evidence test-results/office-foundation/<run-id>/manifest.json
-```
+Use a separately provisioned provider. Managed delivery is unavailable.
+Leave `feature.office_managed_delivery` off and reconcile outstanding
+operations and provider resources before adopting a package. Preserve
+operation history. The host lifecycle has no Office execution or forwarding
+path. Keep Office and WOPI disabled until separately qualified.
 
 ## Product boundaries
 
-- The pre-release defaults are ON for the implemented Office/Drive path. The relevant controls are
+- The relevant Office and Drive controls are
   `feature.drive`, `feature.drive_history`, `feature.office_editing`, and
   `feature.office_local_open`; operators can still disable each independently.
 - Drive remains the only authority for bytes, versions, branches, locks,

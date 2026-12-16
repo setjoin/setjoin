@@ -48,7 +48,8 @@ jobs:
       - name: Enforce changed-code coverage
         if: always()
         env:
-          COVERAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # Dispatch has no before SHA. Compare branches to the fetched main and main to its parent.
+          COVERAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before || (github.ref == 'refs/heads/main' && 'HEAD^' || 'refs/remotes/origin/main') }}
         run: node scripts/ci/report-changed-coverage.mjs --mode enforce
       - name: Upload Webmail verification evidence
         if: always()

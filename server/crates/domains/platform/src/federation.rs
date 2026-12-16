@@ -1,6 +1,5 @@
-//! Platform slice `terms-remaining`, group `federation`: the admin federation allow-list
-//! console (`/admin/federation/peers*`), Go's `FederationHandler`.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+//! Administrative federation peers and change notifications.
+use super::{deadline, done, envelope, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -39,10 +38,7 @@ pub async fn list(
             let value: Value = serde_json::from_str(&text).map_err(bad)?;
             let object = value.as_object().ok_or_else(invalid)?;
             let number = |key: &str| -> Result<i64, StatementFailure> {
-                let found = object
-                    .iter()
-                    .find(|(k, _)| crate::fold_key(k) == crate::fold_key(key))
-                    .map(|(_, v)| v);
+                let found = object.get(key);
                 match found {
                     None | Some(Value::Null) => Ok(0),
                     Some(Value::Number(n)) => n.as_i64().ok_or_else(invalid),
@@ -61,7 +57,7 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// The audited read: Go writes `federation_peers_list` after the reads and ignores a failure.
+/// A list result may be returned only after this audit entry commits.
 pub async fn audit_list(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -83,7 +79,6 @@ pub async fn audit_list(
             deadline(),
             &sql::FEDERATION_AUDIT_LIST,
             &[&actor_id, &ip],
-            Some(command("federation_peers_list")),
             |_| Ok(()),
         )
         .await
@@ -127,7 +122,6 @@ pub async fn set(
             deadline(),
             &sql::FEDERATION_PEER_SET,
             &[&domain, &anchor, &scope_name, &enabled],
-            Some(command("federation_peer_set")),
             |rows, _audited| {
                 if rows.len() == 1 {
                     Ok(())
@@ -159,7 +153,6 @@ pub async fn delete(
             deadline(),
             &sql::FEDERATION_PEER_DELETE,
             &[&domain],
-            Some(command("federation_peer_delete")),
             |rows, _audited| {
                 rows.first()
                     .filter(|_| rows.len() == 1)

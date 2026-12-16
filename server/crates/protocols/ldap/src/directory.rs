@@ -1,4 +1,4 @@
-//! Directory reads mirror frozen Go. People visibility is reducer-owned and
+//! People visibility is reducer-owned and
 //! keyed by the authenticated principal's primary mailbox (never the base DN).
 use super::{result, BoundPrincipal, Server};
 use ldap3_proto::{control::LdapControl, proto::*};
@@ -12,6 +12,9 @@ pub fn base(domain: &str) -> String {
         .join(",")
 }
 pub fn ou(dn: &str, base: &str) -> String {
+    if dn.is_empty() || dn.eq_ignore_ascii_case(base) {
+        return "root".into();
+    }
     let dn = dn.to_lowercase();
     let suffix = format!(",{}", base.to_lowercase());
     let dn = dn.strip_suffix(&suffix).unwrap_or(&dn);
@@ -20,11 +23,7 @@ pub fn ou(dn: &str, base: &str) -> String {
             return ou.into();
         }
     }
-    if dn.is_empty() {
-        "root".into()
-    } else {
-        String::new()
-    }
+    String::new()
 }
 pub fn rdn(dn: &str, name: &str) -> String {
     let prefix = format!("{name}=");
@@ -62,15 +61,15 @@ fn attr(
     request: &LdapSearchRequest,
     name: &str,
     values: &[&str],
-    force: bool,
 ) {
-    let defaults = ["cn", "mail", "displayName", "objectClass"];
-    let accepted = if request.attrs.is_empty() {
-        defaults.iter().any(|a| a.eq_ignore_ascii_case(name))
-    } else {
-        request.attrs.iter().any(|a| a.eq_ignore_ascii_case(name))
-    };
-    if force || accepted {
+    // RFC 4511 section 4.5.1.8. An empty list or "*" requests all
+    // available user attributes. A named list applies to photos too.
+    if request.attrs.is_empty()
+        || request
+            .attrs
+            .iter()
+            .any(|a| a == "*" || a.eq_ignore_ascii_case(name))
+    {
         entry.attributes.push(LdapPartialAttribute {
             atype: name.into(),
             vals: if request.typesonly {
@@ -119,7 +118,6 @@ impl Server {
                     request,
                     "objectClass",
                     &["top", "dcObject", "organization"],
-                    true,
                 );
                 let dc = request
                     .base
@@ -128,20 +126,19 @@ impl Server {
                     .unwrap_or_default()
                     .strip_prefix("dc=")
                     .unwrap_or_else(|| request.base.split(',').next().unwrap_or_default());
-                attr(&mut e, request, "dc", &[dc], true);
-                attr(&mut e, request, "o", &[&self.domain], true);
+                attr(&mut e, request, "dc", &[dc]);
+                attr(&mut e, request, "o", &[&self.domain]);
                 ops.push(LdapOp::SearchResultEntry(e));
             } else if request.scope == LdapSearchScope::OneLevel {
                 for name in ["People", "Groups", "Resources", "Contacts"] {
-                    let mut e = entry(format!("ou={name},{}", request.base));
+                    let mut e = entry(format!("ou={name},{base}"));
                     attr(
                         &mut e,
                         request,
                         "objectClass",
                         &["top", "organizationalUnit"],
-                        true,
                     );
-                    attr(&mut e, request, "ou", &[name], true);
+                    attr(&mut e, request, "ou", &[name]);
                     ops.push(LdapOp::SearchResultEntry(e));
                 }
             }
@@ -149,10 +146,9 @@ impl Server {
             return Ok(ops);
         }
         if kind.is_empty() {
-            return Ok(vec![
-                LdapOp::SearchResultEntry(entry(request.base.clone())),
-                LdapOp::SearchResultDone(result(LdapResultCode::Success)),
-            ]);
+            return Ok(vec![LdapOp::SearchResultDone(result(
+                LdapResultCode::NoSuchObject,
+            ))]);
         }
         if kind == "groups" {
             return self.search_groups(principal, request).await;
@@ -183,14 +179,11 @@ impl Server {
         let offset = 0i64;
         for control in controls {
             if let LdapControl::SimplePagedResults { size, .. } = control {
-                limit = if *size <= 0 || *size > 1000 {
-                    1000
-                } else {
-                    *size
-                };
-                // Go's asn1 struct expects a context-specific cookie tag [4].
-                // Standard RFC 2696 OCTET STRING cookies are ignored. The Go
-                // listener also emits no response control/continuation cookie.
+                if *size > 0 {
+                    limit = limit.min(*size);
+                }
+                // A requested page can only tighten the search limit. This
+                // listener provides no continuation or response cookie.
                 break;
             }
         }
@@ -286,30 +279,29 @@ fn person(row: &Row, base: &str, r: &LdapSearchRequest) -> Result<LdapSearchResu
         r,
         "objectClass",
         &["top", "person", "organizationalPerson", "inetOrgPerson"],
-        false,
     );
-    attr(&mut e, r, "cn", &[local], false);
+    attr(&mut e, r, "cn", &[local]);
     if r.scope == LdapSearchScope::Base {
-        attr(&mut e, r, "mail", &[email], false);
-        attr(&mut e, r, "displayname", &[display], false);
+        attr(&mut e, r, "mail", &[email]);
+        attr(&mut e, r, "displayname", &[display]);
         return Ok(e);
     }
-    attr(&mut e, r, "displayname", &[display], false);
-    attr(&mut e, r, "givenname", &[first], false);
-    attr(&mut e, r, "sn", &[last], false);
-    attr(&mut e, r, "mail", &[email], false);
+    attr(&mut e, r, "displayname", &[display]);
+    attr(&mut e, r, "givenname", &[first]);
+    attr(&mut e, r, "sn", &[last]);
+    attr(&mut e, r, "mail", &[email]);
     if !phone.is_empty() {
-        attr(&mut e, r, "telephonenumber", &[phone], false)
+        attr(&mut e, r, "telephonenumber", &[phone])
     }
     if !title.is_empty() {
-        attr(&mut e, r, "title", &[title], false)
+        attr(&mut e, r, "title", &[title])
     }
     if !dept.is_empty() {
-        attr(&mut e, r, "ou", &[dept], false);
-        attr(&mut e, r, "department", &[dept], false)
+        attr(&mut e, r, "ou", &[dept]);
+        attr(&mut e, r, "department", &[dept])
     }
     if !avatar.is_empty() {
-        attr(&mut e, r, "jpegPhoto", &[&format!("/blobs/{avatar}")], true)
+        attr(&mut e, r, "jpegPhoto", &[&format!("/blobs/{avatar}")])
     }
     Ok(e)
 }
@@ -327,9 +319,12 @@ impl Server {
         let Some(tx_factory) = &self.tx_factory else {
             return LdapResultCode::OperationsError;
         };
+        let Ok(value) = std::str::from_utf8(&r.val) else {
+            return LdapResultCode::InvalidAttributeSyntax;
+        };
         let kind = ou(&r.dn, &base(&self.domain));
         if kind != "people" {
-            return self.compare_other(principal, &kind, r, &cn).await;
+            return self.compare_other(principal, &kind, r, &cn, value).await;
         }
         let Some(read_cap) = principal
             .mailbox
@@ -340,7 +335,6 @@ impl Server {
         };
         let mailbox = read_cap.mailbox().get();
         let query="SELECT LOWER(v.display_name),LOWER(v.email),COALESCE(LOWER(v.last_name),''),COALESCE(LOWER(v.first_name),''),COALESCE(LOWER(v.phone),''),COALESCE(LOWER(v.job_title),''),EXISTS(SELECT 1 FROM jsonb_array_elements(v.addresses) asserted WHERE LOWER(asserted->>'email')=LOWER($3)) FROM directory_visible_users($1) v WHERE LOWER(v.display_name)=LOWER($2) OR EXISTS(SELECT 1 FROM jsonb_array_elements(v.addresses) address WHERE LOWER(SPLIT_PART(address->>'email','@',1))=LOWER($2) OR LOWER(address->>'email')=LOWER($2)) LIMIT 1";
-        let value = String::from_utf8_lossy(&r.val).to_string();
         let Ok(rows) = tx_factory
             .run_mailbox_read_pipelined(
                 &read_cap,
@@ -400,13 +394,13 @@ impl Server {
                 continue;
             };
             let mut e = entry(format!("cn={},ou=Groups,{base}", escape(&name)));
-            attr(&mut e, r, "objectClass", &["top", "groupOfNames"], false);
-            attr(&mut e, r, "cn", &[&name], false);
+            attr(&mut e, r, "objectClass", &["top", "groupOfNames"]);
+            attr(&mut e, r, "cn", &[&name]);
             if r.scope != LdapSearchScope::Base {
-                attr(&mut e, r, "displayname", &[&name], false);
+                attr(&mut e, r, "displayname", &[&name]);
             }
             if !email.is_empty() {
-                attr(&mut e, r, "mail", &[&email], false)
+                attr(&mut e, r, "mail", &[&email])
             }
             ops.push(LdapOp::SearchResultEntry(e));
         }
@@ -436,19 +430,13 @@ impl Server {
                 continue;
             };
             let mut e = entry(format!("cn={},ou=Resources,{base}", escape(&name)));
-            attr(
-                &mut e,
-                r,
-                "objectClass",
-                &["top", "room", "inetOrgPerson"],
-                false,
-            );
-            attr(&mut e, r, "cn", &[&name], false);
+            attr(&mut e, r, "objectClass", &["top", "room", "inetOrgPerson"]);
+            attr(&mut e, r, "cn", &[&name]);
             if r.scope != LdapSearchScope::Base {
-                attr(&mut e, r, "displayname", &[&name], false);
+                attr(&mut e, r, "displayname", &[&name]);
             }
             if !email.is_empty() {
-                attr(&mut e, r, "mail", &[&email], false)
+                attr(&mut e, r, "mail", &[&email])
             }
             ops.push(LdapOp::SearchResultEntry(e));
         }
@@ -491,20 +479,19 @@ impl Server {
                 r,
                 "objectClass",
                 &["top", "person", "organizationalPerson", "inetOrgPerson"],
-                false,
             );
-            attr(&mut e, r, "cn", &[&v[0]], false);
-            attr(&mut e, r, "displayname", &[&v[0]], false);
+            attr(&mut e, r, "cn", &[&v[0]]);
+            attr(&mut e, r, "displayname", &[&v[0]]);
             if r.scope != LdapSearchScope::Base {
-                attr(&mut e, r, "givenname", &[&v[1]], false);
-                attr(&mut e, r, "sn", &[&v[2]], false);
+                attr(&mut e, r, "givenname", &[&v[1]]);
+                attr(&mut e, r, "sn", &[&v[2]]);
                 for (index, name) in [(3, "o"), (4, "title"), (5, "department")] {
                     if !v[index].is_empty() {
-                        attr(&mut e, r, name, &[&v[index]], false)
+                        attr(&mut e, r, name, &[&v[index]])
                     }
                 }
                 if !v[6].is_empty() {
-                    attr(&mut e, r, "jpegPhoto", &[&format!("/blobs/{}", v[6])], true)
+                    attr(&mut e, r, "jpegPhoto", &[&format!("/blobs/{}", v[6])])
                 }
             }
             ops.push(LdapOp::SearchResultEntry(e));
@@ -533,6 +520,7 @@ impl Server {
         kind: &str,
         r: &LdapCompareRequest,
         cn: &str,
+        value: &str,
     ) -> LdapResultCode {
         let Some(tx_factory) = &self.tx_factory else {
             return LdapResultCode::OperationsError;
@@ -571,7 +559,7 @@ impl Server {
         if actual.is_empty() {
             return LdapResultCode::NoSuchAttribute;
         }
-        if actual == String::from_utf8_lossy(&r.val).to_lowercase() {
+        if actual == value.to_lowercase() {
             LdapResultCode::CompareTrue
         } else {
             LdapResultCode::CompareFalse

@@ -1,12 +1,26 @@
 -- pgTAP: ca_state_migration.pg — V026 state enum + exclude columns + sync trigger + F6 CHECK + break-glass seed.
 BEGIN;
-SELECT plan(11);
+SELECT plan(14);
 
 -- columns exist with the right types/defaults
 SELECT has_column('conditional_access_policies', 'state',          'state column added');
 SELECT has_column('conditional_access_policies', 'exclude_users',  'exclude_users column added');
 SELECT has_column('conditional_access_policies', 'exclude_groups', 'exclude_groups column added');
 SELECT col_default_is('conditional_access_policies', 'state', 'off', 'state defaults off');
+
+-- The state-only insert must survive the legacy enabled-to-state trigger.
+SELECT col_default_is('conditional_access_policies', 'enabled', 'false',
+  'the compatibility flag defaults to false');
+INSERT INTO conditional_access_policies (id, priority, name, scope_type, conditions, actions)
+  VALUES (700002, 7002, 'mig-default', 'global', '{}', '{"action":"allow"}');
+SELECT ok(
+  (SELECT state = 'off' AND NOT enabled FROM conditional_access_policies WHERE id = 700002),
+  'omitting both flags leaves a policy off');
+INSERT INTO conditional_access_policies (id, priority, name, state, scope_type, conditions, actions)
+  VALUES (700003, 7003, 'mig-state', 'on', 'global', '{}', '{"action":"allow"}');
+SELECT ok(
+  (SELECT state = 'on' AND enabled FROM conditional_access_policies WHERE id = 700003),
+  'an explicit on state activates a policy');
 
 -- back-fill: an enabled row reads state='on', a disabled row reads state='off'
 INSERT INTO conditional_access_policies (id, priority, name, enabled, scope_type, conditions, actions)

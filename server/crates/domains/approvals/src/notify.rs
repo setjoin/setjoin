@@ -1,75 +1,73 @@
 //! approval-notify system worker. Only its explicit worker DSN can cross tenants.
+use setjoin_contracts::json::{parse_json, Object};
 use std::future::Future;
 use tokio_postgres::{types::Type, NoTls};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 pub struct ApprovalNotify {
     dsn: String,
-    secret: Vec<u8>,
+    key: crate::email::LinkKey,
     base: String,
 }
 impl ApprovalNotify {
-    pub fn new(dsn: String, secret: Vec<u8>, base: String) -> Self {
-        Self { dsn, secret, base }
+    pub fn new(dsn: String, key: crate::email::LinkKey, base: String) -> Self {
+        Self { dsn, key, base }
     }
-    /// One committed approval_created event, matching Go's best-effort fan-out.
+    /// One committed approval_created event for best-effort delivery.
     pub async fn tick(&self, payload: &str) -> Result<(), Error> {
-        if self.secret.is_empty() || self.base.is_empty() {
+        if self.base.is_empty() {
             return Ok(());
         }
-        let Ok(event) = serde_json::from_str::<Event>(payload) else {
+        let Ok(Object(event)) = parse_json::<Object<Event>>(payload.as_bytes()) else {
             return Ok(());
         };
-        let request = event.request_id;
-        let consumer = event.consumer_type;
-        if consumer == "rbac.jit_activation" {
+        if event.request_id <= 0 || !crate::email::supports(&event.consumer_type) {
             return Ok(());
         }
         let (client, connection) = tokio_postgres::connect(&self.dsn, NoTls).await?;
         let driver = tokio::spawn(connection);
+        let result = self.deliver(&client, &event).await;
+        drop(client);
+        driver.await??;
+        result
+    }
+
+    async fn deliver(&self, client: &tokio_postgres::Client, event: &Event) -> Result<(), Error> {
+        let request = event.request_id;
+        let consumer = &event.consumer_type;
         let rows = client
             .query_typed(
                 crate::sql::NOTIFY_REQUEST_LOOKUP.sql,
-                &[(&request, Type::INT8)],
+                &[(&request, Type::INT8), (consumer, Type::TEXT)],
             )
             .await?;
-        let Some(row) = rows.first() else {
-            return Ok(());
-        };
-        let kind: String = row.get(0);
-        let approver: i64 = row.get(1);
-        let subject: String = row.get(2);
-        let expiry: i64 = row.get(3);
-        let expiration: String = row.get(4);
-        let users = match kind.as_str() {
-            "user" => vec![approver],
-            "role_group" => client
-                .query_typed(
-                    crate::sql::NOTIFY_ROLE_GROUP_USERS.sql,
-                    &[(&approver, Type::INT8)],
-                )
-                .await?
-                .iter()
-                .map(|r| r.get::<_, i64>(0))
-                .collect(),
-            _ => return Ok(()),
-        };
-        for user in users {
-            let rows = client
-                .query_typed(crate::sql::NOTIFY_USER_EMAIL.sql, &[(&user, Type::INT8)])
-                .await?;
-            let Some(email) = rows.first().map(|r| r.get::<_, String>(0)) else {
-                continue;
-            };
-            let approve = format!(
-                "{}/approvals/email/{}",
-                self.base,
-                crate::email::sign(request, user, "approve", expiry, &self.secret)
-            );
-            let deny = format!(
-                "{}/approvals/email/{}",
-                self.base,
-                crate::email::sign(request, user, "deny", expiry, &self.secret)
-            );
+        // Validate the entire batch before sending any mail.
+        let recipients = rows
+            .iter()
+            .map(|row| -> Result<_, Error> {
+                let user: i64 = row.try_get(0)?;
+                let email: String = row.try_get(1)?;
+                let subject: String = row.try_get(2)?;
+                let expiry: i64 = row.try_get(3)?;
+                let expiration: String = row.try_get(4)?;
+                let revision: i64 = row.try_get(5)?;
+                let link = |decision: &str| {
+                    crate::email::sign(
+                        request, user, decision, expiry, consumer, revision, &self.key,
+                    )
+                    .map(|token| format!("{}/approvals/email/{token}", self.base))
+                    .ok_or("invalid approval recipient")
+                };
+                Ok((
+                    user,
+                    email,
+                    subject,
+                    expiration,
+                    link("approve")?,
+                    link("deny")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (user, email, subject, expiration, approve, deny) in recipients {
             let text=format!("You have an approval request pending action.\n\nRequest: {subject}\n\nApprove: {approve}\n\nDeny: {deny}\n\nThis link expires at {expiration}.");
             let escaped = subject
                 .replace('&', "&amp;")
@@ -104,8 +102,8 @@ impl ApprovalNotify {
             let to = serde_json::json!([{"email":email,"name":""}]).to_string();
             let size = (text.len() + html.len()) as i64;
             let title = format!("Approval required: {subject}");
-            // Go's entire delivery transaction is this canonical reducer call. Do not retry an unknown commit.
-            if client
+            // The reducer owns delivery. Do not retry an unknown commit.
+            let delivery = client
                 .query_typed(
                     crate::sql::NOTIFY_DELIVER.sql,
                     &[
@@ -120,14 +118,14 @@ impl ApprovalNotify {
                         (&size, Type::INT8),
                     ],
                 )
-                .await
-                .is_err()
-            {
-                eprintln!("approval notify: delivery failed");
+                .await?;
+            let [row] = delivery.as_slice() else {
+                return Err("unexpected approval delivery result".into());
+            };
+            if row.try_get::<_, i64>(0)? <= 0 {
+                return Err("approval delivery failed".into());
             }
         }
-        drop(client);
-        driver.await??;
         Ok(())
     }
     /// Direct LISTEN; cancellation closes the owned connection, reconnects after loss.
@@ -179,55 +177,9 @@ impl ApprovalNotify {
     }
 }
 
-#[derive(Default)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Event {
     request_id: i64,
     consumer_type: String,
-}
-impl<'de> serde::Deserialize<'de> for Event {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = Event;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("approval_created object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Event, E> {
-                Ok(Event::default())
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut fields: M,
-            ) -> Result<Event, M::Error> {
-                let mut event = Event::default();
-                while let Some(key) = fields.next_key::<String>()? {
-                    let folded = key
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect::<String>();
-                    match folded.as_str() {
-                        "request_id" => {
-                            if let Some(id) = fields.next_value::<Option<i64>>()? {
-                                event.request_id = id;
-                            }
-                        }
-                        "consumer_type" => {
-                            if let Some(value) = fields.next_value::<Option<String>>()? {
-                                event.consumer_type = value;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = fields.next_value()?;
-                        }
-                    }
-                }
-                Ok(event)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
 }

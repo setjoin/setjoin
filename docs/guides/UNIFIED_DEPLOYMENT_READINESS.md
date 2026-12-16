@@ -6,7 +6,13 @@ disposable production-shaped Ubuntu stacks. It is a release rehearsal, not a
 production installer and not authorization to enable gated features in
 production.
 
-The completed execution record is
+The July 2026 execution record is historical. Its results apply only to
+the earlier build. For this revision, use [single-node setup](SINGLE_NODE_SETUP.md)
+and the [upgrade runbook](UPGRADE.md) with the selected media. Record
+[package activation](#package-activation) and [application recovery](#application-recovery)
+separately for [#803](https://github.com/setjoin/setjoin/issues/803).
+
+The original execution record is
 `retired-docs:superpowers/plans/archive/2026-07-29-unified-deployment-readiness.md`;
 terminal evidence is
 `retired-docs:verification/2026-07-29-unified-deployment-readiness.md`.
@@ -45,11 +51,15 @@ Run the local contracts first:
 ```bash
 bash scripts/guards/check-unified-deployment-contracts-selftest.sh
 bash scripts/guards/check-unified-deployment-contracts.sh
-cd mailserver
-go test ./cmd/mailserverd ./internal/federation ./internal/admin ./internal/ad ./internal/ldapsync
-cd ../mailctl
-go test ./...
+python3 scripts/deploy/test-systemd-render.py
 ```
+
+Follow the [development build](VERIFICATION_COMMANDS.md#development-build)
+and [focused protocol checks](VERIFICATION_COMMANDS.md#focused-protocol-checks).
+Use the [full server lane](VERIFICATION_COMMANDS.md#build-and-verification)
+with its disposable database for `setjoind`, `mailctl`, federation, admin and
+directory sync. The focused checks alone do not exercise the three-stack
+journeys or the elapsed-time gates below.
 
 The structural guard prevents recurrent rehearsal failures from regressing:
 
@@ -156,40 +166,30 @@ sync timestamps, and phase checkpoints are durable below:
 test-results/deployment-readiness/${RUN_PREFIX}/
 ```
 
-### Transactional updater and client-assisted continuity (A/B only)
+### Package activation
 
-U5–U8 use the same exact-prefix Ubuntu controller but need only stacks A and B.
-The dedicated wrapper preserves the already-proven provisioning, updater,
-status, and cleanup behavior and adds resumable continuity checkpoints:
+Use disposable systemd guests for [package handoff](../../deploy/DOX.md#disposable-guest-verification).
+Record each delivery digest, schema, PID and listener identity. Exercise
+automatic, deferred and manual activation under traffic. Check opt-out with
+`--staged` and repeat around `setjoinctl upgrade` without that flag. For a
+major or destructive boundary verify missing proof blocks before the drain.
+Keep OCI, offline delivery and browser reconnect results distinct.
 
-```bash
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh provision
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh updater
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" REWIND_ATTEMPT=attempt-1 \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh rewind
-RUN_PREFIX="$RUN_PREFIX" FORCE=1 \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh deterministic
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh cleanup
-```
+### Application recovery
 
-Use `resume-provision` only for the guarded installer retry. If rewind fails,
-preserve the successful A/B and updater state and retry with a new lowercase
-`REWIND_ATTEMPT`; use that same attempt for `status` and `cleanup`. Portable
-rewind and both simulator rows are now CLOSED. `full` is the terminal U8 command
-after the remaining physical-device and operator rows close; until then it fails
-at `hardware-gate` and every client-recovery feature remains OFF. See
-[Client-assisted mail recovery](CLIENT_ASSISTED_MAIL_RECOVERY.md).
+D2 recreates the disposable target database. Reapply database-local grants
+as its object creator before loading migrations, then again after loading
+reducers. The first pass establishes default privileges. The final pass
+restricts installed objects. Keep the cluster-wide role setup separate.
 
-The portable snapshot covers PostgreSQL, protected config, object index/data,
-updater journal, release links, and continuity state at one coherent boundary.
-It preserves xattrs, ACLs, and numeric ownership. Nested Podman/Egress storage
-is archived separately and its exact image identity is verified after restore;
-it is reconstructible sidecar state, not business authority. Ubuntu 24.04 also
-needs the split `clamdscan` package and a loopback clamd socket; the rehearsal
-configures both rather than relying on a developer host.
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Record
+the evidence from an [isolated restore](RESTORE_REHEARSAL.md). Verify
+`mailctl backup` separately from a PostgreSQL WAL/PITR rehearsal, and
+coordinate the object and configuration cutoff. Keep any platform snapshot
+attestation separate. Historical client rewind exercises do not qualify
+a build for recovery or hardware approval.
+
+### Directory and authentication evidence
 
 `d4 verify-window` must not pass until the database itself proves seven
 completed directory batches with no nonterminal batch and at least 24 hours
@@ -210,31 +210,21 @@ committed evidence. A fixture clock or compressed timer is not accepted.
 
 ## Candidate binary upgrade order
 
-Never replace the gateway binary and restart it against an older schema:
+1. Record the source revision and authenticate the whole delivery, including
+   the matching `setjoind`, `mailctl`, Webmail assets and migration inventory.
+2. Verify the recovery point, schema impact and package identity using the
+   [upgrade runbook](UPGRADE.md). For deferred activation, stage the
+   authenticated package with automatic restart disabled.
+3. Exercise the package hook or `setjoinctl upgrade` on one stack at a time.
+   The candidate CLI applies the schema before activation. Keep the package
+   receipt and previous generation available for [recovery](UPGRADE_RECOVERY.md).
+4. Confirm the service PID, systemd sockets, `/health`, `/ready`, key discovery
+   and client synchronization before continuing. A timeout or schema
+   mismatch blocks the rehearsal. Use [the handoff probe](../../deploy/DOX.md#disposable-guest-verification)
+   for the listener and drain evidence.
 
-1. sync the exact candidate source or release artifact;
-2. build and retain the new `mailctl` and `mailserverd`;
-3. apply every pending migration with the owner/operator DSN;
-4. verify the recorded schema version;
-5. install the candidate binaries;
-6. restart one stack;
-7. require `/ready` before continuing to the next stack;
-8. keep the previous binary until the rolling restart completes.
-
-The gateway intentionally refuses startup on schema drift. That refusal is a
-safety control, not permission to bypass the version check.
-
-In a rehearsal container the candidate source may be mounted read-only at
-`/mnt/repo-src`. Build web assets from a writable temporary copy, and run the
-upgrade helper from the first existing location:
-`/opt/setjoin/deploy/scripts/upgrade.sh` for an installed release or
-`/mnt/repo-src/deploy/scripts/upgrade.sh` for this retained-source
-layout. Do not copy a new binary over the running installation before the
-schema step merely because the installed helper is absent.
-
-The gateway must also log `gateway stopped cleanly` during a normal restart.
-A restart that waits for `TimeoutStopSec` indicates an overseer/listener
-teardown regression and blocks the rehearsal.
+`upgrade.sh refresh-setjoind-env` refreshes installed configuration for
+the same binary version. Do not use it to replace a release.
 
 ## Evidence rules
 
@@ -315,8 +305,7 @@ state so an old build cannot turn a small source sync into a multi-gigabyte copy
 ```text
 .git node_modules target test-results .claude .svelte-kit coverage
 /build/ /clients/desktop/electron/release/
-/webmail/build/ /gateway /authserver/authserverd /asrbot/asrbotd
-/mailctl/mailctl
+/webmail/build/ /server/setjoind /server/mailctl /server/asrbotd
 ```
 
 The installer now creates the `setjoin` group and user before the first

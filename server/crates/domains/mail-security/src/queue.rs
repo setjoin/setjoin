@@ -62,24 +62,23 @@ pub async fn list(
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = match status {
         "" | "all" => {
-            tx.query_iterated_contract(&sql::QUEUE_LIST_ALL, &[&limit, &offset])
+            tx.query_contract(&sql::QUEUE_LIST_ALL, &[&limit, &offset])
                 .await?
         }
         "failed" => {
-            tx.query_iterated_contract(&sql::QUEUE_LIST_FAILED, &[&limit, &offset])
+            tx.query_contract(&sql::QUEUE_LIST_FAILED, &[&limit, &offset])
                 .await?
         }
         "held" => {
-            tx.query_iterated_contract(&sql::QUEUE_LIST_HELD, &[&limit, &offset])
+            tx.query_contract(&sql::QUEUE_LIST_HELD, &[&limit, &offset])
                 .await?
         }
         _ => {
-            tx.query_iterated_contract(&sql::QUEUE_LIST_STATUS, &[&status, &limit, &offset])
+            tx.query_contract(&sql::QUEUE_LIST_STATUS, &[&status, &limit, &offset])
                 .await?
         }
     };
     tx.finish().await?;
-    // Go skips a row whose Scan fails; every column here is scannable.
-    let items = rows.iter().filter_map(|r| item(r).ok()).collect::<Vec<_>>();
+    let items = rows.iter().map(item).collect::<Result<Vec<_>, _>>()?;
     Ok(super::done(format!("[{}]", items.join(","))))
 }

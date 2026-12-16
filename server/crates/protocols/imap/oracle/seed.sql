@@ -1,5 +1,4 @@
--- Disposable gofree_e2e_imap1 only. Fixed divergent IDs 9343xxx; the recorder
--- and the Rust replay load this file and then oracle/password-hashes.json.
+-- Disposable IMAP fixture 1 only. Fixed IDs 9343xxx. Apply the synthetic password hashes after seeding.
 INSERT INTO domains(id,name,is_local) VALUES (9343001,'imap1.test',true);
 INSERT INTO users(id,username,email,display_name,domain_id,password_hash,enabled) VALUES
  (9343011,'alice','alice@imap1.test','Alice',9343001,'x',true),

@@ -1,8 +1,8 @@
 //! Frozen-Go WebAuthn profile. Only sealed authentication proofs select owners.
 use crate::session::Session;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use setjoin_contracts::ids::{ActorId, OperationId};
-use setjoin_pg::{AuthDb, CommandOutcome, StatementFailure, Type};
+use setjoin_contracts::ids::ActorId;
+use setjoin_pg::{AuthDb, StatementFailure, Type};
 
 pub async fn list(exec: &AuthDb, session: &Session) -> Result<String, StatementFailure> {
     let Ok(actor) = ActorId::new(session.user()) else {
@@ -46,23 +46,18 @@ pub async fn name(
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(session.user()) else {
         return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
     };
-    exec.clone()
-        .with_user_receipt(setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command: "webauthn-name",
-        })
-        .run_user_command_contract(
-            actor,
-            setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),
-            &crate::sql::WEBAUTHN_L41,
-            &[
-                (&name, Type::TEXT),
-                (&id, Type::BYTEA),
-                (&session.user(), Type::INT8),
-            ],
-            |_| Ok(()),
-        )
-        .await
+    exec.run_user_command_contract(
+        actor,
+        setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),
+        &crate::sql::WEBAUTHN_L41,
+        &[
+            (&name, Type::TEXT),
+            (&id, Type::BYTEA),
+            (&session.user(), Type::INT8),
+        ],
+        |_| Ok(()),
+    )
+    .await
 }
 
 /// Go-stored raw COSE verification. Core0.6 remains unmodified. The facts-check
@@ -662,11 +657,6 @@ impl RelyingParty {
             .map_err(|_| refuse("no rows in result set"))?;
         let op = setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
         match exec
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "webauthn-counter",
-            })
             .run_user_command_contract(
                 actor,
                 op,
@@ -700,9 +690,6 @@ impl RelyingParty {
             setjoin_pg::CommandOutcome::Committed(detail) => Err(refuse(&detail)),
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 Err(LoginFailure::Unknown(operation))
-            }
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure)) => {
-                Err(refuse(&statement_error(&failure)))
             }
             _ => Err(refuse("database error")),
         }
@@ -913,33 +900,19 @@ impl LoginProof {
                 .expect("server family")
                 .as_bytes(),
         );
-        exec.clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "webauthn-mint",
-            })
-            .run_user_command_contract(
-                actor,
-                op,
-                &crate::sql::WEBAUTHN_L746,
-                &[
-                    (&self.user, Type::INT8),
-                    (&Sha256::digest(refresh.as_bytes()).to_vec(), Type::BYTEA),
-                    (&expiry, Type::INT8),
-                    (&family, Type::TEXT),
-                ],
-                |rows| {
-                    rows.first()
-                        .and_then(|r| r.try_get::<_, String>(0).ok())
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                        .ok_or_else(|| StatementFailure {
-                            sqlstate: None,
-                            hint: None,
-                            message: "invalid mint result".into(),
-                        })
-                },
-            )
-            .await
+        exec.run_user_command_contract(
+            actor,
+            op,
+            &crate::sql::WEBAUTHN_L746,
+            &[
+                (&self.user, Type::INT8),
+                (&Sha256::digest(refresh.as_bytes()).to_vec(), Type::BYTEA),
+                (&expiry, Type::INT8),
+                (&family, Type::TEXT),
+            ],
+            mint_result,
+        )
+        .await
     }
 }
 
@@ -973,7 +946,7 @@ impl RelyingParty {
         let Ok(actor) = setjoin_contracts::ids::ActorId::new(session.user()) else {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
         };
-        exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand{family:"F21",command:"webauthn-register-begin"}).run_user_command_contract(actor,setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),&crate::sql::WEBAUTHN_L798,&[(&session.user(),Type::INT8),(&claims,Type::TEXT),(&token_hash,Type::TEXT),(&challenge_hash,Type::TEXT),(&candidate.as_slice(),Type::BYTEA)],|rows|{
+        exec.run_user_command_contract(actor,setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),&crate::sql::WEBAUTHN_L798,&[(&session.user(),Type::INT8),(&claims,Type::TEXT),(&token_hash,Type::TEXT),(&challenge_hash,Type::TEXT),(&candidate.as_slice(),Type::BYTEA)],|rows|{
             let outcome:serde_json::Value=reducer_json(rows)?;
             if outcome["status"]!="created"{return Ok(RegistrationBegin{outcome,options:None,session:None});}
             let handle=hex_bytes(outcome["handle"].as_str().unwrap_or("")).ok_or_else(bad_result)?;
@@ -1285,47 +1258,42 @@ impl RelyingParty {
         let Ok(actor) = setjoin_contracts::ids::ActorId::new(session.user()) else {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
         };
-        exec.clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "webauthn-register-finish",
-            })
-            .run_user_proof_command_contract(
-                actor,
-                setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),
-                &crate::sql::WEBAUTHN_L1035,
-                &[(&session.user(), Type::INT8), (&claims, Type::TEXT)],
-                |rows| {
-                    let result: serde_json::Value = reducer_json(rows)?;
-                    if result["status"] != "ready" {
-                        return Ok(ProvenContract::new(&crate::sql::ECHO_TEXT)
-                            .bind(result.to_string(), Type::TEXT));
-                    }
-                    let handle = hex_bytes(result["handle"].as_str().unwrap_or(""))
-                        .ok_or_else(bad_result)?;
-                    let credential =
-                        self.verify_registration(&handle, &transport, raw)
-                            .map_err(|detail| StatementFailure {
-                                sqlstate: None,
-                                hint: Some("webauthn-verification".into()),
-                                message: detail,
-                            })?;
-                    Ok(ProvenContract::new(&crate::sql::WEBAUTHN_L1040)
-                        .bind(session.user(), Type::INT8)
-                        .bind(claims.clone(), Type::TEXT)
-                        .bind(token_hash, Type::TEXT)
-                        .bind(challenge_hash, Type::TEXT)
-                        .bind(credential.id, Type::BYTEA)
-                        .bind(credential.key, Type::BYTEA)
-                        .bind(credential.attestation, Type::TEXT)
-                        .bind(credential.count, Type::INT4)
-                        .bind(credential.uv, Type::BOOL)
-                        .bind(ip.to_owned(), Type::TEXT)
-                        .bind(credential.backup_eligible, Type::BOOL))
-                },
-                reducer_json,
-            )
-            .await
+        exec.run_user_proof_command_contract(
+            actor,
+            setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),
+            &crate::sql::WEBAUTHN_L1035,
+            &[(&session.user(), Type::INT8), (&claims, Type::TEXT)],
+            |rows| {
+                let result: serde_json::Value = reducer_json(rows)?;
+                if result["status"] != "ready" {
+                    return Ok(ProvenContract::new(&crate::sql::ECHO_TEXT)
+                        .bind(result.to_string(), Type::TEXT));
+                }
+                let handle =
+                    hex_bytes(result["handle"].as_str().unwrap_or("")).ok_or_else(bad_result)?;
+                let credential =
+                    self.verify_registration(&handle, &transport, raw)
+                        .map_err(|detail| StatementFailure {
+                            sqlstate: None,
+                            hint: Some("webauthn-verification".into()),
+                            message: detail,
+                        })?;
+                Ok(ProvenContract::new(&crate::sql::WEBAUTHN_L1040)
+                    .bind(session.user(), Type::INT8)
+                    .bind(claims.clone(), Type::TEXT)
+                    .bind(token_hash, Type::TEXT)
+                    .bind(challenge_hash, Type::TEXT)
+                    .bind(credential.id, Type::BYTEA)
+                    .bind(credential.key, Type::BYTEA)
+                    .bind(credential.attestation, Type::TEXT)
+                    .bind(credential.count, Type::INT4)
+                    .bind(credential.uv, Type::BOOL)
+                    .bind(ip.to_owned(), Type::TEXT)
+                    .bind(credential.backup_eligible, Type::BOOL))
+            },
+            reducer_json,
+        )
+        .await
     }
 }
 
@@ -1343,90 +1311,21 @@ pub async fn revoke(
     let claims = serde_json::Value::Object(session.claims().clone()).to_string();
     let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
     let target = URL_SAFE_NO_PAD.encode(id);
-    exec.clone()
-        .with_user_receipt(setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command: "webauthn-revoke",
-        })
-        .run_user_command_contract(
-            actor,
-            setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),
-            &crate::sql::WEBAUTHN_L1069,
-            &[
-                (&session.user(), Type::INT8),
-                (&claims, Type::TEXT),
-                (&token_hash, Type::TEXT),
-                (&target, Type::TEXT),
-                (&id, Type::BYTEA),
-                (&ip, Type::TEXT),
-            ],
-            reducer_json,
-        )
-        .await
-}
-
-/// Code-owned receipt categories; caller input never chooses a SQL command name.
-#[derive(Clone, Copy)]
-pub enum Operation {
-    Name,
-    Counter,
-    Mint,
-    RegisterBegin,
-    RegisterFinish,
-    Revoke,
-}
-impl Operation {
-    fn command(self) -> &'static str {
-        match self {
-            Self::Name => "webauthn-name",
-            Self::Counter => "webauthn-counter",
-            Self::Mint => "webauthn-mint",
-            Self::RegisterBegin => "webauthn-register-begin",
-            Self::RegisterFinish => "webauthn-register-finish",
-            Self::Revoke => "webauthn-revoke",
-        }
-    }
-}
-/// Receipt recovery revalidates a fresh authenticated user and durable revocation.
-pub async fn lookup_operation(
-    exec: &AuthDb,
-    session: &Session,
-    operation: OperationId,
-    kind: Operation,
-) -> Result<bool, StatementFailure> {
-    let invalid = || StatementFailure {
-        sqlstate: None,
-        hint: None,
-        message: "WebAuthn lookup authority unavailable".into(),
-    };
-    if !matches!(session.text("typ"), "access" | "mfa_pending") || session.bound() {
-        return Err(invalid());
-    }
-    let actor = ActorId::new(session.user()).map_err(|_| invalid())?;
-    let op = setjoin_pg::operation_hex(operation);
-    let claims = serde_json::Value::Object(session.claims().clone()).to_string();
-    let result = exec
-        .run_user_command_contract(
-            actor,
-            operation,
-            &crate::sql::USER_OPERATION_LOOKUP,
-            &[
-                (&session.user(), Type::INT8),
-                (&op, Type::TEXT),
-                (&kind.command(), Type::TEXT),
-                (&claims, Type::TEXT),
-            ],
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await;
-    match result {
-        CommandOutcome::Committed(found) => Ok(found),
-        _ => Err(invalid()),
-    }
+    exec.run_user_command_contract(
+        actor,
+        setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes()),
+        &crate::sql::WEBAUTHN_L1069,
+        &[
+            (&session.user(), Type::INT8),
+            (&claims, Type::TEXT),
+            (&token_hash, Type::TEXT),
+            (&target, Type::TEXT),
+            (&id, Type::BYTEA),
+            (&ip, Type::TEXT),
+        ],
+        reducer_json,
+    )
+    .await
 }
 
 /// The CTAP decoder reads one value and limits nested maps/arrays to 16 (#286).
@@ -1520,117 +1419,8 @@ fn safetynet_policy(
     auth: &[u8],
     client: &[u8],
 ) -> Result<(), String> {
-    #[cfg(feature = "oracle-mutants")]
-    if setjoin_contracts::mutants::on("safetynet-accepted") {
-        return verify_safetynet(statement, auth, client);
-    }
     let _ = (statement, auth, client);
     Err("Invalid attestation format".into())
-}
-
-/// Frozen Go's SafetyNet profile, kept only so the test-only mutant can restore it.
-#[cfg(feature = "oracle-mutants")]
-/// Leaf JWT signature, hostname, nonce, CTS and
-/// timestamp; Go does not anchor the supplied leaf in a trusted certificate chain.
-/// DER parsing, DNS validation and RSA verification remain library-owned.
-fn verify_safetynet(
-    statement: Option<&serde_cbor_2::Value>,
-    auth: &[u8],
-    client: &[u8],
-) -> Result<(), String> {
-    use rsa::pkcs8::DecodePublicKey;
-    use rsa::traits::PublicKeyParts;
-    use serde_cbor_2::Value as C;
-    use sha2::{Digest, Sha256};
-    use subtle::ConstantTimeEq;
-    let invalid = || "Invalid attestation data".to_owned();
-    let Some(C::Map(m)) = statement else {
-        return Err("Invalid attestation format".into());
-    };
-    if !matches!(m.get(&C::Text("ver".into())),Some(C::Text(s)) if !s.is_empty()) {
-        return Err("Invalid attestation format".into());
-    }
-    let Some(C::Bytes(raw)) = m.get(&C::Text("response".into())) else {
-        return Err("Invalid attestation format".into());
-    };
-    let token = std::str::from_utf8(raw).map_err(|_| invalid())?;
-    let parts: Vec<_> = token.split('.').collect();
-    if parts.len() != 3 {
-        return Err(invalid());
-    }
-    let header: serde_json::Value =
-        serde_json::from_slice(&decode_url(parts[0]).ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-    let claims: serde_json::Value =
-        serde_json::from_slice(&decode_url(parts[1]).ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-    if header["alg"] != "RS256" {
-        return Err(invalid());
-    }
-    let cert =
-        decode_standard(header["x5c"][0].as_str().ok_or_else(invalid)?).ok_or_else(invalid)?;
-    let (_, parsed) = x509_parser::parse_x509_certificate(&cert).map_err(|_| invalid())?;
-    // Owner-approved security fix 2026-11-05 (#504): a self-signed (self-issued)
-    // leaf proves nothing about Google's attestation service, so it is refused.
-    if parsed.issuer().as_raw() == parsed.subject().as_raw() {
-        return Err(invalid());
-    }
-    let der = cert.as_slice().into();
-    let leaf = webpki::EndEntityCert::try_from(&der).map_err(|_| invalid())?;
-    leaf.verify_is_valid_for_subject_name(&"attest.android.com".try_into().map_err(|_| invalid())?)
-        .map_err(|_| invalid())?;
-    let key =
-        rsa::RsaPublicKey::from_public_key_der(parsed.public_key().raw).map_err(|_| invalid())?;
-    if key.n().bits() < 1024 {
-        return Err(invalid());
-    }
-    key.verify(
-        rsa::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
-        &Sha256::digest(format!("{}.{}", parts[0], parts[1]).as_bytes()),
-        &decode_url(parts[2]).ok_or_else(invalid)?,
-    )
-    .map_err(|_| invalid())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| invalid())?
-        .as_secs_f64();
-    for (name, before) in [("exp", false), ("nbf", true)] {
-        if let Some(value) = claims.get(name) {
-            let n = value.as_f64().ok_or_else(invalid)?;
-            if if before { now < n } else { now >= n } {
-                return Err(invalid());
-            }
-        }
-    }
-    let mut message = auth.to_vec();
-    message.extend_from_slice(&Sha256::digest(client));
-    let nonce =
-        decode_standard(claims["nonce"].as_str().ok_or_else(invalid)?).ok_or_else(invalid)?;
-    if !bool::from(Sha256::digest(&message)[..].ct_eq(&nonce)) || claims["ctsProfileMatch"] != true
-    {
-        return Err(invalid());
-    }
-    let timestamp = claims
-        .get("timestampMs")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
-    if (timestamp / 1000.0).trunc() > now {
-        return Err(invalid());
-    }
-    // The response must be fresh (one minute, as Go enforces only with metadata
-    // enabled). Owner-approved security fix 2026-11-05 (#504): always enforced.
-    if (timestamp / 1000.0).trunc() < now - 60.0 {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-/// Match pgx's PostgreSQL error rendering at the frozen public error seam.
-pub fn statement_error(failure: &StatementFailure) -> String {
-    match &failure.sqlstate {
-        Some(code) => format!("ERROR: {} (SQLSTATE {code})", failure.message),
-        None => failure.message.clone(),
-    }
 }
 
 /// Go RawURLEncoding accepts unused trailing bits and CR/LF, but no padding.
@@ -1957,5 +1747,39 @@ mod wave5b_tests {
         );
         let good_ed = serde_cbor_2::to_vec(&good_ed_val).unwrap();
         assert!(validate_cose_key(&good_ed_val, &good_ed));
+    }
+}
+
+fn mint_result(rows: &[setjoin_pg::Row]) -> Result<serde_json::Value, StatementFailure> {
+    rows.first()
+        .and_then(|r| r.try_get::<_, String>(0).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .ok_or_else(|| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid mint result".into(),
+        })
+}
+
+#[cfg(test)]
+pub(super) fn check_mint_projection(
+    valid: &[setjoin_pg::Row],
+    malformed: &[setjoin_pg::Row],
+    wrong_type: &[setjoin_pg::Row],
+    null: &[setjoin_pg::Row],
+) {
+    assert_eq!(
+        mint_result(valid).unwrap(),
+        serde_json::json!({"status":"ready","sequence":3})
+    );
+    for rows in [&[][..], malformed, wrong_type, null] {
+        assert_eq!(
+            mint_result(rows),
+            Err(StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "invalid mint result".into(),
+            })
+        );
     }
 }

@@ -24,11 +24,11 @@ Metadata selects the first Redirect endpoint, otherwise the first POST endpoint.
 Non-empty stored `idp_sso_url` and `sp_acs_url` are validated and honored over
 the metadata/default URLs (#315).
 
-Frozen Go's middleware paths did not match its registrations, so its ACS and
-metadata routes answered 404. Rust implements both a verified ACS (#546,
-[ACS.md](ACS.md)) and `GET/HEAD /auth/saml/{idp}/metadata` serving SAML 2.0
-`SPSSODescriptor` XML (`application/samlmetadata+xml`, `Cache-Control: no-store`,
-#315). Both divergences are hash-pinned in `identity-saml/divergences.json`.
+The verified [ACS](ACS.md) accepts signed assertions (#546).
+`GET/HEAD /auth/saml/{idp}/metadata` serves SAML 2.0 `SPSSODescriptor`
+XML with `application/samlmetadata+xml` and `Cache-Control: no-store` (#315).
+The [SAML tests](../../../tests/conformance/identity-saml/README.md) check
+both endpoints through the Auth and gateway listeners.
 
 XML canonicalization and DOM parsing use pinned `bergshamra-c14n` and
 `bergshamra-xml` 0.11.1 (`bergshamra-dsig`, `bergshamra-keys`, and `kryptering`
@@ -78,9 +78,13 @@ COMMIT acknowledgement allows publication of the encrypted root-path flow and
 signed AuthnRequest. An unknown outcome returns 503/operation ID with neither
 cookie nor redirect. The OIDC callback still rejects a SAML-kind flow; the ACS completes it with
 `open_saml` and `rust_identity_saml_link_finish`.
+The same-site `GET /auth/saml/{idp}/link/complete` rejects repeated
+query names and malformed UTF-8 before consuming a held assertion.
 
 Shared unlink requires fresh AAL2 and CSRF admission before decoding the target
-and the first JSON value (16KiB, Go field folding and trailing-value behavior).
+and a complete JSON object with exactly one nonempty `reason` string.
+The 16 KiB limit covers every byte. Unknown fields, duplicate keys, extra
+values and oversized requests return 400 before the reducer runs.
 `identity_links::unlink` uses the verified session owner on the user-scoped
 app credential; the `SECURITY DEFINER` canonical reducer requires the verified
 actor and owns all effects. Its private receipt commits
@@ -103,8 +107,8 @@ failed subscription, detected disconnect, or reload error clears cached
 registrations until a fully successful reload. The driver observes connection
 loss and clears registrations under the same lock used to publish them. A reload
 captures its generation when requested, before queuing. After loss, only a reload
-requested after the next confirmed LISTEN can publish. The frozen-Go seed/tick
-corpus verifies removal of a disabled registration. The auth process regression
+requested after the next confirmed LISTEN can publish. `suite_misc` group
+`saml_worker` checks disabling a registration. The auth process test
 deletes a registration with empty worker flags and checks that login is refused
 after reload. Private-literal and private-DNS metadata tests observe zero TCP
 connections and verify that a healthy sibling becomes available after the failing
@@ -113,24 +117,18 @@ entry is removed.
 SAML configuration JSON retains Go field folding (including Unicode folds into
 ASCII), exact known-field types, unknown-field skipping and duplicate-null
 no-op behavior. It uses serde visitors, never a separate JSON tokenizer. This
-applies to the config-change `key` and group-mapping structs. The recorded
+applies to the config-change `key` and group-mapping structs. The
 worker JSON case suppresses only its fixture update's notification trigger,
 then sends the mixed-case key explicitly, so a table trigger cannot hide an
 ignored notification. Mixed-case group fields remain valid after reload.
 
-Legacy-key oracle: a synthetic existing RSA1024 SP fixture is loaded by frozen
-Go, with independently ring-verified Redirect/tracking signatures and an
-existing signed SP session. Native replay retains that key and session through
-the swap. The default RSA2048 Redirect/POST oracle continues to verify ring
-signatures and strict XML-DSig. Test certificates/private keys are synthetic,
-untrusted fixtures; no runtime code generates or rewrites SP credentials.
+In `setjoin-auth`, `suite_misc` group `saml_legacy` exercises an existing
+RSA1024 service-provider key. `suite_auth_catalog` group `saml_oracle`
+checks signed Redirect and POST requests, cookies and XML signatures.
+Certificates and keys are synthetic fixtures. Runtime code never generates
+or rewrites service-provider credentials.
 
-A verified JWT preserves Go's raw `uid`; it does not prove the integer is
-positive. Shared unlink checks that typed-command precondition without a panic.
-A nonpositive owner gets the recorded Go BZ234 conflict and no command/receipt
-or owned/foreign effects. The HTTP oracle signs that credential with the actual
-fixture first-party key and compares frozen Go's response and full effects.
-
-DPoP-bound management admission retains the existing common forwarding owner
-#405. Ordinary unbound first-party access sessions are native here; the SAML
-public flow never acquires a user principal from a request field or assertion.
+Shared unlink requires a positive owner. Check refusal without command,
+receipt or changes for either account. Management uses common session
+and DPoP admission. Never take a user principal from a request field or
+an unverified assertion.

@@ -19,7 +19,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F02";
@@ -64,13 +64,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -93,7 +86,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -106,9 +98,7 @@ pub async fn console_denied(
 }
 
 /// encoding/json output: HTML escapes applied, RawMessage fields compacted.
-pub use setjoin_http_wire::go_json;
-
-pub use setjoin_http_wire::go_escape;
+pub use setjoin_http_wire::json_line;
 
 fn compact(text: &str) -> String {
     let (mut out, mut quoted, mut escaped) = (String::with_capacity(text.len()), false, false);
@@ -180,7 +170,7 @@ pub async fn config(
         let text = config_text(&key, &value, encrypted);
         out.insert(key, Value::String(text));
     }
-    Ok(go_json(&Value::Object(out)))
+    Ok(json_line(&Value::Object(out)))
 }
 
 pub async fn sync_log(
@@ -221,12 +211,7 @@ pub async fn sync_log(
         let text = serde_json::to_string(&Value::Object(item)).map_err(|_| invalid())?;
         out.push(text.replace("\"\\u0000details\"", &compact(&details)));
     }
-    Ok(go_escape(&format!("[{}]", out.join(","))) + "\n")
-}
-
-/// Test-only (feature `oracle-mutants`, mutant `dirsync-conflicts-unscoped`).
-fn conflicts_unscoped() -> bool {
-    setjoin_contracts::mutants::on("dirsync-conflicts-unscoped")
+    Ok(format!("[{}]", out.join(",")) + "\n")
 }
 
 /// Owner-approved security fix 2026-11-05 (#510): only the conflicts of users the caller reaches.
@@ -235,7 +220,7 @@ pub async fn conflicts(
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let unscoped = conflicts_unscoped();
+    let unscoped = false;
     let rows = factory
         .run_admin_read_contract(admin, &sql::CONFLICTS_LIST, &[&actor_id, &unscoped])
         .await?;
@@ -251,7 +236,7 @@ pub async fn conflicts(
             "detectedAt": row.try_get::<_, String>(6).map_err(|_| invalid())?,
         }));
     }
-    Ok(go_json(&Value::Array(items)))
+    Ok(json_line(&Value::Array(items)))
 }
 
 pub fn resolution(wire: &str) -> Option<&'static str> {
@@ -278,7 +263,7 @@ pub async fn resolve_conflict(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let unscoped = conflicts_unscoped();
+    let unscoped = false;
     let env = envelope(
         user.user(),
         user.generation(),
@@ -292,7 +277,6 @@ pub async fn resolve_conflict(
             deadline(),
             &sql::CONFLICT_RESOLVE_ONE,
             &[&actor_id, &id, &resolution, &unscoped],
-            Some(command("ad_conflict_resolve")),
             |rows| count(&rows),
         )
         .await
@@ -306,7 +290,7 @@ pub async fn resolve_all(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let unscoped = conflicts_unscoped();
+    let unscoped = false;
     let env = envelope(
         user.user(),
         user.generation(),
@@ -320,7 +304,6 @@ pub async fn resolve_all(
             deadline(),
             &sql::CONFLICT_RESOLVE_ALL,
             &[&actor_id, &resolution, &unscoped],
-            Some(command("ad_conflict_resolve_all")),
             |rows| count(&rows),
         )
         .await
@@ -333,13 +316,7 @@ pub async fn field_policy(
     user: i64,
 ) -> Result<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let contract = if setjoin_contracts::mutants::on("fieldpolicy-get-foreign") {
-        &sql::FIELD_POLICY_GET_FOREIGN
-    } else if setjoin_contracts::mutants::on("fieldpolicy-any-grant") {
-        &sql::FIELD_POLICY_GET_ANY_GRANT
-    } else {
-        &sql::FIELD_POLICY_GET_PERM
-    };
+    let contract = &sql::FIELD_POLICY_GET_PERM;
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&user, &actor_id])
         .await?;
@@ -349,7 +326,7 @@ pub async fn field_policy(
         let policy: String = row.try_get(1).map_err(|_| invalid())?;
         out.insert(field, Value::String(policy));
     }
-    Ok(go_json(&Value::Object(out)))
+    Ok(json_line(&Value::Object(out)))
 }
 
 /// Go's pre-check `admin_can_reach(actor, target)`.
@@ -374,9 +351,6 @@ pub async fn reach_perm(
     target: i64,
     perms: &[&str],
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on("fieldpolicy-any-grant") {
-        return reach(factory, admin, target).await;
-    }
     let actor_id = admin.actor().get();
     let perms: Vec<String> = perms.iter().map(|p| (*p).to_owned()).collect();
     let rows = factory
@@ -402,7 +376,7 @@ pub async fn set_field_policy(
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
     let managed = policy == "ad_managed";
-    let any_grant = setjoin_contracts::mutants::on("fieldpolicy-any-grant");
+    let any_grant = false;
     let env = envelope(
         user.user(),
         user.generation(),
@@ -417,7 +391,6 @@ pub async fn set_field_policy(
                 deadline(),
                 &sql::FIELD_POLICY_DELETE,
                 &[&actor_id, &target, &field, &any_grant],
-                Some(command("ad_field_policy_clear")),
                 |rows| count(&rows),
             )
             .await
@@ -429,7 +402,6 @@ pub async fn set_field_policy(
                 deadline(),
                 &sql::FIELD_POLICY_UPSERT,
                 &[&actor_id, &target, &field, &policy, &any_grant],
-                Some(command("ad_field_policy_set")),
                 |rows| count(&rows),
             )
             .await
@@ -473,7 +445,6 @@ pub async fn set_principal(
             deadline(),
             &sql::PRINCIPAL_SET,
             &[&target, &new_principal, &old_principal, &ip],
-            Some(command("ad_principal_set")),
             |rows, _audited| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

@@ -1,15 +1,9 @@
-//! Secure-behaviour tests for the owner-approved OIDC provider security fixes
-//! (2026-11-05, #523). Each test fails against the matching frozen-Go defect
-//! restored by `scripts/dev/test-secfix7-mutants.py` (feature `oracle-mutants`).
-#[allow(unused_imports)]
-use crate::common;
-include!("oidc_oracle/harness.rs");
-#[path = "oidc_oracle/grants.rs"]
-mod grants;
-#[path = "oidc_oracle/tokens.rs"]
-mod tokens;
+//! OIDC provider behavior approved in #523.
+use crate::provider::{grants, request, tokens, SERIAL};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use grants::{Env, CLIENT, OTHER};
+use serde_json::{json, Value};
+use setjoin_conformance::harness::Db;
 
 const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -102,11 +96,7 @@ async fn legacy_cfb_tokens_are_dead_and_every_token_is_bound_to_its_stored_row()
         assert_eq!(userinfo(&env, &legacy).await, 401, "legacy CFB token accepted");
         assert_eq!(introspect(&env, CLIENT, &legacy).await["active"], false);
         // 2. A validly signed token whose subject is not the stored row's user.
-        let op = setjoin_identity::oidc::SigningKey::load(
-            corpus().join("op-private.pem").to_str().unwrap(),
-            corpus().join("op-public.pem").to_str().unwrap(),
-        )
-        .unwrap();
+        let op = crate::common::oidc::signing_key().unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

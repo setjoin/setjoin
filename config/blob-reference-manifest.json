@@ -9,10 +9,10 @@
       "notes": "FK to public.blobs(sha256); message attachment references."
     },
     {
-      "table": "hr_expense_receipts",
+      "table": "retired_approval_records",
       "column": "blob_sha256",
-      "predicate": "her.blob_sha256 = p_sha256",
-      "notes": "FK to public.blobs(sha256); HR expense receipt blobs."
+      "predicate": "ar.blob_sha256 = p_sha256",
+      "notes": "The blob foreign key preserves archived receipts independently of active requests."
     },
     {
       "table": "chat_link_previews",
@@ -31,24 +31,6 @@
       "column": "avatar_sha256",
       "predicate": "c.avatar_sha256 = p_sha256",
       "notes": "FK to public.blobs(sha256); contact avatar blobs (previously lacked ref_count triggers)."
-    },
-    {
-      "table": "mail_recovery_upload_items",
-      "column": "object_ref",
-      "predicate": "mrui.status = 'verified' AND mrui.object_ref = p_sha256",
-      "notes": "Verified client-recovery item canonical 64-hex S3 object reference."
-    },
-    {
-      "table": "mail_recovery_quarantine_artifacts",
-      "column": "raw_ref",
-      "predicate": "mrqa.status NOT IN ('rejected', 'tampered') AND mrqa.raw_ref = p_sha256",
-      "notes": "Active recovery quarantine artifact canonical raw MIME 64-hex S3 reference."
-    },
-    {
-      "table": "mail_recovery_quarantine_artifacts",
-      "column": "blob_inventory",
-      "predicate": "mrqa.status NOT IN ('rejected', 'tampered') AND jsonb_array_elements(mrqa.blob_inventory) sha256/objectRef = p_sha256",
-      "notes": "Active recovery quarantine artifact JSONB array of attachment/inline blob sha256/objectRef entries."
     },
     {
       "table": "messages",
@@ -97,6 +79,11 @@
       "table": "blobs",
       "column": "minio_ref",
       "reason": "Internal S3 object reference column on the canonical blobs catalog table."
+    },
+    {
+      "table": "blob_dedup_uploads",
+      "column": "blob_sha256",
+      "reason": "Proof of a verified duplicate upload cascades on blob deletion and never keeps an object alive."
     },
     {
       "table": "blob_user_charges",
@@ -196,11 +183,6 @@
       "reason": "MinIO journal/-prefixed structured MIME journal report key (V030__journal_reports.sql); never stores a bare 64-hex public.blobs key."
     },
     {
-      "table": "mail_recovery_upload_chunks",
-      "column": "object_key",
-      "reason": "Recovery staging chunk key under recovery-quarantine/... prefix; governed by recovery_worker.rs."
-    },
-    {
       "table": "meeting_presentations",
       "column": "annotation_snapshot_ref",
       "reason": "Meet presentation annotation snapshot storage plane; independent of public.blobs."
@@ -208,7 +190,7 @@
     {
       "table": "meeting_recordings",
       "column": "staging_key",
-      "reason": "Meet LiveKit Egress recording staging key; governed by meet_worker.rs."
+      "reason": "Meet LiveKit Egress recording staging key; governed by setjoin_meet::worker and the meet_worker.rs adapter."
     }
   ],
   "non_blob_digest": [
@@ -216,11 +198,6 @@
       "table": "agent_pending_actions",
       "column": "payload_sha256",
       "reason": "Canonical JSON payload integrity digest for human confirmation drift detection, not an S3 blob."
-    },
-    {
-      "table": "continuity_client_witnesses",
-      "column": "token_sha256",
-      "reason": "32-byte witness token digest; authentication token hash, not an S3 blob."
     },
     {
       "table": "exchange_assessment_artifacts",
@@ -246,41 +223,6 @@
       "table": "identity_source_quarantines",
       "column": "object_key",
       "reason": "External directory source principal key (AD/LDAP/SCIM), not an S3 object key."
-    },
-    {
-      "table": "mail_recovery_incident_accounts",
-      "column": "evidence_token_sha256",
-      "reason": "32-byte recovery evidence token digest, not an S3 blob."
-    },
-    {
-      "table": "mail_recovery_quarantine_artifacts",
-      "column": "lineage_sha256",
-      "reason": "32-byte continuity lineage digest, not an S3 blob."
-    },
-    {
-      "table": "mail_recovery_quarantine_artifacts",
-      "column": "raw_mime_sha256",
-      "reason": "32-byte integrity digest matching raw_ref; the live root is raw_ref."
-    },
-    {
-      "table": "mail_recovery_upload_chunks",
-      "column": "sha256",
-      "reason": "32-byte chunk integrity digest; staged S3 object is tracked by object_key."
-    },
-    {
-      "table": "mail_recovery_upload_items",
-      "column": "sha256",
-      "reason": "32-byte declared item integrity digest; live S3 root is object_ref once verified."
-    },
-    {
-      "table": "mail_recovery_upload_sessions",
-      "column": "lineage_sha256",
-      "reason": "32-byte continuity lineage digest, not an S3 blob."
-    },
-    {
-      "table": "mail_recovery_upload_sessions",
-      "column": "raw_mime_sha256",
-      "reason": "32-byte declared raw MIME integrity digest before verification."
     },
     {
       "table": "meeting_presentation_annotations",
@@ -323,7 +265,7 @@
       "reason": "Release binary verification digest, not an S3 blob."
     },
     {
-      "table": "upgrade_schema_migration_evidence",
+      "table": "schema_migration_evidence",
       "column": "migration_sha256",
       "reason": "Schema migration SQL file checksum, not an S3 blob."
     }

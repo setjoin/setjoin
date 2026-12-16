@@ -19,62 +19,31 @@
 
 ## 安装与部署
 
-### Q: 如何在麒麟 Kylin V10 上安装 SetJoin？
+### 首次单机安装从哪里开始？
 
-麒麟 Kylin V10 基于 openEuler/rpm 系，推荐使用编译安装：
+先查阅[中文部署指南](deployment-guide.md)，再按[同一版本的单机安装手册](../guides/SINGLE_NODE_SETUP.md)依次准备数据库、连接池、对象存储和可信交付物。首个 Core GA 目标为 Ubuntu 24.04 LTS x86_64、PostgreSQL 18、PgBouncer 和本机 SeaweedFS。已安装的主机请走[升级流程](../guides/UPGRADE.md)。
 
-```bash
-# 安装 Go 编译环境
-sudo dnf install -y golang
+### 为什么找不到独立的网关或认证服务？
 
-# 编译 authserver
-cd /opt/setjoin/authserver
-go build -o authserver ./cmd/authserver
+本版本由 Rust 编写的 `setjoind` 同时提供 Webmail、登录、邮件协议和后台任务。用 `sudo setjoinctl status` 查看已注册的服务，核对 `setjoind.service` 和 `setjoind.socket`。早期 Release-N 的独立启动器已退役。管理和备份使用 `mailctl`，会议字幕才需要 `asrbotd`。
 
-# 编译 gateway
-cd /opt/setjoin/mailserver/gateway
-go build -o gateway ./cmd/gateway
+### 如何从源码验证？缺少 Webmail 怎么办？
 
-# 安装 PostgreSQL 或数据库
-sudo dnf install -y postgresql16-server
-```
+在选定提交的干净副本上按[开发构建步骤](../guides/VERIFICATION_COMMANDS.md#development-build)操作。源码安装脚本需要同一版本的服务端及 Webmail 静态文件。请先安装 Webmail 的 npm 依赖，否则构建脚本会跳过前端。使用[协议检查](../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)核对实际选中的测试。开发测试用 PostgreSQL 17 的结果不能替代发布环境验收。
 
-### Q: 如何在统信 UOS V20 上安装 SetJoin？
+### 无法直接访问 GitHub，如何准备离线安装？
 
-统信 UOS V20 基于 Debian，推荐使用 apt：
-
-```bash
-sudo apt install -y golang postgresql-16
-```
-
-其余步骤与标准 Debian/Ubuntu 安装相同。
-
-### Q: 国内服务器无法访问 GitHub，如何获取源码？
-
-- 使用 Gitee 镜像或内部 Git 服务器
-- 通过国内 CDN 下载预编译的二进制包
-- 使用离线安装包（包含所有依赖的 Go modules）
-
----
+通过组织批准的渠道获取[签名介质、清单和签名](../ref/TRANSACTIONAL_RELEASE.md)。从独立渠道取得受信任的发布密钥并先验证交付物。手工复制的开发二进制文件不能作为已签名的安装包。
 
 ## 数据库配置
 
-### Q: 如何使用 PolarDB for PostgreSQL？
+### 如何排查数据库连接问题？
 
-PolarDB for PostgreSQL 基于 PostgreSQL，天然兼容：
+核对[连接配置和端口](../guides/SINGLE_NODE_SETUP.md#2-provision-postgresql-and-pgbouncer)。应用和工作进程分别以 `setjoin_app`、`setjoin_worker` 连接 PgBouncer。数据库通知使用应用角色直连 PostgreSQL。迁移使用独立的 `setjoin_owner`，禁止将其凭据传入服务。检查端口、凭据和角色是否匹配，不要把所有连接改为同一管理员账号。
 
-```bash
-DB_DSN="postgres://mail:password@polardb-server:54321/mailserver"
-DB_DIRECT_DSN="postgres://mail:password@polardb-server:54321/mailserver"
-```
+### 能否直接换用 PolarDB for PostgreSQL？
 
-### Q: 在中国电信/联通/移动网络下，数据库连接不稳定怎么办？
-
-建议：
-- 使用 PgBouncer 连接池减少连接数
-- 增加连接超时时间：`server_idle_timeout=600`
-- 启用连接健康检查
-- 使用内网 IP 而非公网 IP 连接数据库
+请按实际产品、版本和部署模式核对[数据服务验证要求](../design/release-maturity-and-first-ga-boundary.md#data-service-profiles)。需要单独验证扩展、事务、通知、行级安全和备份恢复。详见[信创平台说明](xinchuang-overview.md)。
 
 ---
 
@@ -114,42 +83,17 @@ DB_DIRECT_DSN="postgres://mail:password@polardb-server:54321/mailserver"
 - **天威诚信 (iTrusChina)**：国内 CA
 - 阿里云 SSL 证书、腾讯云 SSL 证书、华为云 SSL 证书
 
-### Q: 如何配置 SM2 国密证书？
+### 如何部署和更新证书？
 
-```bash
-# .env 配置
-TLS_SIGN_CERT="/etc/setjoin/certs/sm2_sign.pem"
-TLS_SIGN_KEY="/etc/setjoin/certs/sm2_sign_key.pem"
-TLS_ENC_CERT="/etc/setjoin/certs/sm2_enc.pem"
-TLS_ENC_KEY="/etc/setjoin/certs/sm2_enc_key.pem"
-```
-
-SM2 证书需要向支持国密的 CA 申请（如 CFCA 国密证书）。
+按[证书部署手册](../guides/EDGE_TLS_ACME_MIGRATION.md)提供服务器所需的 PEM 文件，核对 HTTPS、SMTP 和 IMAP 各自使用的证书。SM2 签名算法的测试不能证明特定国密 TLS 证书、浏览器或代理组合可用。
 
 ---
 
 ## 邮件发送与接收
 
-### Q: 如何通过阿里云邮件推送服务发送邮件？
+### 如何评估第三方 SMTP 中继？
 
-阿里云邮件推送（DirectMail）支持 SMTP 协议：
-
-```bash
-# 配置 SetJoin 通过阿里云 SMTP 中继外发邮件
-SMTP_RELAY_HOST="smtpdm.aliyun.com"
-SMTP_RELAY_PORT="465"
-SMTP_RELAY_USER="你的阿里云 DirectMail 发信地址"
-SMTP_RELAY_PASSWORD="阿里云 DirectMail SMTP 密码"
-```
-
-### Q: 如何通过腾讯云邮件推送服务发送邮件？
-
-```bash
-SMTP_RELAY_HOST="smtp.qcloudmail.com"
-SMTP_RELAY_PORT="465"
-SMTP_RELAY_USER="你的腾讯云邮件推送发信地址"
-SMTP_RELAY_PASSWORD="腾讯云邮件推送 SMTP 密码"
-```
+先核对供应商支持的协议、TLS 要求和组织发信政策。用测试邮件验证发件身份、回执和退信路径。第三方供应商的配置示例不能替代[本版本的 SMTP 契约](../../server/crates/protocols/smtp/DOX.md)。
 
 ### Q: 如何从网易企业邮/腾讯企业邮/阿里企业邮迁移到 SetJoin？
 
@@ -200,37 +144,15 @@ SetJoin 支持钉钉 OIDC 协议。在钉钉开放平台创建应用后：
 
 ## 国产化平台适配
 
-### Q: 信创认证需要哪些准备？
+### 能否在麒麟、统信 UOS、鲲鹏或飞腾平台部署？
 
-信创 (Xinchuang) 认证需要满足：
-1. **操作系统**：麒麟 Kylin V10 或统信 UOS V20
-2. **数据库**：PolarDB for PostgreSQL
-3. **CPU 架构**：支持鲲鹏 920 (ARM64)、飞腾 2000/2500 (ARM64)、海光 (x86_64)
-4. **密码算法**：SM2/SM3/SM4 国密算法 (Stage 3.2)
-5. **浏览器**：360 安全浏览器、奇安信可信浏览器
-6. **中间件**：东方通 TongWeb 或中创中间件（可选，SetJoin 内置 Go HTTP 服务器）
-
-### Q: 是否支持在鲲鹏/飞腾处理器上运行？
-
-支持。Go 原生支持 ARM64 架构编译：
-
-```bash
-GOOS=linux GOARCH=arm64 go build -o authserver ./cmd/authserver
-GOOS=linux GOARCH=arm64 go build -o gateway ./cmd/gateway
-```
-
----
+请先核对[构建目标和实测范围](xinchuang-overview.md)。ARM64 是构建目标之一。麒麟、统信 UOS 及各具体硬件组合需要独立的实机验证。记录 CPU、操作系统版本、数据库、密码算法、浏览器和实测结果后，再按客户采购或认证要求核验。
 
 ## 性能优化
 
-### Q: 3000 用户的部署需要什么配置？
+### 如何评估 3000 用户的部署容量？
 
-推荐配置：
-- CPU：16 核 (x86_64 或 ARM64)
-- 内存：32 GB
-- 磁盘：1 TB NVMe SSD
-- 数据库连接池：50 个连接
-- 负载均衡：2-3 个 Gateway 实例
+单机安装手册面向少于 100 名用户的场景。规划更大部署时，请结合[高可用设计](../guides/HA_OVERVIEW.md)，以实际并发、邮件量、存储、备份窗口和容量测试结果为依据。
 
 ### Q: 邮件搜索很慢怎么办？
 
@@ -243,27 +165,11 @@ GOOS=linux GOARCH=arm64 go build -o gateway ./cmd/gateway
 
 ## 备份与恢复
 
-### Q: 如何备份到阿里云 OSS？
+### 如何验证备份可以恢复？能否使用 OSS 或 OBS？
 
-```bash
-# .env 配置
-BACKUP_PROVIDER="oss"
-BACKUP_ENDPOINT="https://oss-cn-hangzhou.aliyuncs.com"
-BACKUP_BUCKET="setjoin-backup"
-BACKUP_ACCESS_KEY="你的阿里云 AccessKey ID"
-BACKUP_SECRET_KEY="你的阿里云 AccessKey Secret"
-BACKUP_REGION="cn-hangzhou"
-```
+按[升级手册](../guides/UPGRADE.md)创建并验证恢复集，再按[隔离还原演练](../guides/RESTORE_REHEARSAL.md)核对数据库、附件、配置和恢复后服务。单独的数据库转储不能证明应用可恢复。不要单独回退未同步的数据库虚拟机快照。
 
-### Q: 如何备份到华为云 OBS？
-
-```bash
-BACKUP_PROVIDER="s3"          # OBS 兼容 S3 协议
-BACKUP_ENDPOINT="https://obs.cn-north-4.myhuaweicloud.com"
-BACKUP_BUCKET="setjoin-backup"
-BACKUP_ACCESS_KEY="你的华为云 AK"
-BACKUP_SECRET_KEY="你的华为云 SK"
-```
+首个 Core GA 目标使用本机 SeaweedFS。外部对象存储需要对照[数据服务要求](../design/release-maturity-and-first-ga-boundary.md#data-service-profiles)验证实际版本、接口能力和恢复行为。
 
 ---
 
@@ -280,12 +186,17 @@ BACKUP_SECRET_KEY="你的华为云 SK"
 
 ### Q: 如何配置 DLP 防止个人信息泄露？
 
-在管理后台 → **功能开关** → DLP 中启用，然后配置规则：
+具有 `mail.security` 权限的管理员可在管理后台的 **Rules** 页面打开 **DLP patterns**，填写名称和正则表达式，选择严重级别和启用状态后保存。[策略预览](../ref/RULES.md#preview-an-unsaved-policy)中的关键词、置信度、附件类型和大小仅用于预览。
+
+下列正则表达式可用于初步匹配。请用测试数据核对误报和漏报。
+
 - 身份证号正则：`[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx]`
 - 手机号正则：`1[3-9]\d{9}`
 - 银行卡号正则：`\d{16,19}`
 
-违反 DLP 规则的邮件将被拦截或隔离。
+[外发策略](../../sql/DOX.md#dlp)可按严重级别执行拦截（`block`）、隔离已发送副本（`quarantine`）、标记管理员通知（`notify_admin`）或警告（`warn`）。只有 `block` 会拒绝发送。
+
+首个 Core GA [不提供 DLP 豁免](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)。提交时命中拦截策略的邮件不会进入外发审批队列，也不会通知审批人。普通审批和管理员预览都不能放行此类邮件。发送前会根据当前策略重新检查最终内容。此时若命中拦截策略，系统会撤销本次审批决定，原申请保持待审批，邮件不会发出。
 
 ### Q: 邮件需要留存多久？
 

@@ -1,4 +1,4 @@
-//! Browser login reaches the decoder after Go's connection/forwarded-header CSRF derivation.
+//! Browser login reaches the decoder after connection and forwarded-header CSRF derivation.
 use http_body_util::BodyExt;
 use hyper::Request;
 use setjoin_auth::{body, AuthServer, ConnectionMeta};
@@ -7,11 +7,7 @@ use setjoin_auth::{body, AuthServer, ConnectionMeta};
 async fn browser_login_uses_direct_tls_and_sanitizes_forwarded_host() {
     let db =
         setjoin_conformance::harness::Db::for_case("IDLOGIN2-csrf").expect("TEST_DB_DSN required");
-    let dsn = db.dsn;
-    let (c, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    let driver = tokio::spawn(conn);
+    let c=db.connect().await.unwrap();
     c.query_one(
         "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
         &[],
@@ -21,37 +17,32 @@ async fn browser_login_uses_direct_tls_and_sanitizes_forwarded_host() {
     let flags: String = c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]')::text FROM feature_toggles t WHERE key=ANY($1::text[])", &[&vec!["feature.rate_limit","feature.conditional_access","feature.device_trust_enforcement"]]).await.unwrap().get(0);
     c.batch_execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.conditional_access',false),('feature.device_trust_enforcement',false) ON CONFLICT(key) DO UPDATE SET enabled=false").await.unwrap();
     let server = AuthServer::new_with_worker(
-        setjoin_pg::AppPool::from_dsn(&dsn, 2).unwrap(),
-        setjoin_pg::AdminWorkerPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap(),
+        setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
     )
-    .with_threat_gate(&dsn)
+    .with_threat_gate(db.worker_dsn())
     .await
     .unwrap();
-    let mut results = Vec::new();
-    let golden: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/identity-login/security/csrf.json"
-    ))
-    .unwrap();
-    let ipv6: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/identity-login/security/csrf-ipv6.json"
-    ))
-    .unwrap();
-    for (from_ipv6, case) in golden["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| (false, c))
-        .chain(ipv6["cases"].as_array().unwrap().iter().map(|c| (true, c)))
-    {
-        let tls = case["tls"].as_bool().unwrap();
-        let proto = case["proto"].as_str().unwrap();
-        let host = case["host"].as_str().unwrap();
-        let mut req = Request::post("/auth/login")
-            .header("host", case["request_host"].as_str().unwrap_or("mail.test"))
-            .header(
-                "origin",
-                case["origin"].as_str().unwrap_or("https://mail.test"),
-            )
+    // Each accepted origin proceeds to the deliberately malformed JSON.
+    // Include equivalent bracketed IPv6 origins with and without default port.
+    for (tls,proto,host,request_host,origin,allowed) in [
+        (true,"","","mail.test","https://mail.test",true),
+        (true,"garbage","","mail.test","https://mail.test",true),
+        (true," httpS ","","mail.test","https://mail.test",true),
+        (false,"https","bad.example,mail.test","mail.test","https://mail.test",true),
+        (false,"https","bad host","mail.test","https://mail.test",true),
+        (false,"https","mail.test/evil","mail.test","https://mail.test",true),
+        (false,"https","mail.test","mail.test","https://mail.test",true),
+        (false,"https","","[::1]","https://[::1]:443",true),
+        (false,"https","","[::1]:443","https://[::1]",true),
+        (false,"https","","[::1]:443","https://[::1]:443",true),
+        (false,"https","","[::1]:8443","https://[::1]",false),
+        (false,"http","","mail.test","https://mail.test",false),
+        (true,"","foreign.test","mail.test","https://mail.test",false),
+    ] {
+        let mut req=Request::post("/auth/login")
+            .header("host",request_host)
+            .header("origin",origin)
             .header("x-forwarded-proto", proto)
             .header("x-forwarded-host", host)
             .body(body("{"))
@@ -61,38 +52,26 @@ async fn browser_login_uses_direct_tls_and_sanitizes_forwarded_host() {
             tls,
         });
         let resp = server.handle(req).await;
-        let status = resp.status().as_u16();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        results.push((
-            from_ipv6,
-            case,
-            status,
-            String::from_utf8(bytes.to_vec()).unwrap(),
-        ));
+        let expected=if allowed{400}else{403};
+        assert_eq!(resp.status(),expected);
+        use setjoin_conformance::check;
+        check::header(resp.headers(),"content-type",Some("application/problem+json")).unwrap();
+        check::header(resp.headers(),"cache-control",allowed.then_some("no-store")).unwrap();
+        check::header(resp.headers(),"set-cookie",None).unwrap();
+        let body=resp.into_body().collect().await.unwrap().to_bytes();
+        let wanted=if allowed{check::problem(400,"/auth/login","invalid JSON")}else{
+            crate::common::http::csrf(false).1
+        };
+        check::same("login origin",&wanted,&serde_json::from_slice(&body).unwrap()).unwrap();
     }
     c.batch_execute("DELETE FROM feature_toggles WHERE key IN ('feature.rate_limit','feature.conditional_access','feature.device_trust_enforcement')").await.unwrap();
     c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&flags]).await.unwrap();
-    drop(c);
-    driver.abort();
-    const INVALID_JSON_BODY: &str = "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid JSON\",\"instance\":\"/auth/login\"}\n";
-    for (from_ipv6, case, status, body) in results {
-        if from_ipv6 {
-            // #272: portless IPv6 `[::1]` and default-port `[::1]:443` now
-            // normalize consistently and pass CSRF to the JSON decoder (400),
-            // fixing frozen Go's recorded 403 mismatch in csrf-ipv6.json.
-            assert_eq!(status, 400, "{case}");
-            assert_eq!(body, INVALID_JSON_BODY, "{case}");
-        } else {
-            assert_eq!(status, case["status"].as_u64().unwrap() as u16, "{case}");
-            assert_eq!(body, case["body"].as_str().unwrap());
-        }
-    }
 }
 
 #[tokio::test]
 async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host() {
     use serde_json::{json, Value};
-    use setjoin_conformance::{fixture, golden, harness::Db};
+    use setjoin_conformance::{check,fixture, harness::Db};
     let db = Db::for_case("IDLOGIN2-csrf-success").unwrap();
     let c = db.connect().await.unwrap();
     c.query_one(
@@ -105,13 +84,7 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let envelope = f["envelope"].as_str().unwrap();
-    let envelope: Vec<u8> = (0..envelope.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&envelope[i..i + 2], 16).unwrap())
-        .collect();
-    c.execute("DELETE FROM signing_keys", &[]).await.unwrap();
-    c.execute("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[&f["kid"].as_str().unwrap(),&f["jwks"]["keys"][0].to_string(),&envelope]).await.unwrap();
+    crate::common::signing_key(&c).await;
     let a = fixture::account(&c, "idlogin2-csrf").await.unwrap();
     let email: String = c
         .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
@@ -126,81 +99,24 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
     .unwrap();
     let flags:String=c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]')::text FROM feature_toggles t WHERE key='feature.rate_limit'",&[]).await.unwrap().get(0);
     c.batch_execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false").await.unwrap();
-    let receipts: Vec<String> = c
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let receipts = crate::common::receipt_ids(&c).await;
     let server = AuthServer::load(
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap(),
         setjoin_auth::Config::for_secret(f["secret"].as_str().unwrap().into()),
     )
     .await
     .unwrap()
-    .with_threat_gate(&db.dsn)
+    .with_threat_gate(db.worker_dsn())
     .await
     .unwrap();
-    let record = std::env::var_os("GOFREE_RECORD_CSRF_SUCCESS").is_some();
     let keys = crate::common::fixture_keyset();
-    let mut observations = Vec::new();
+    let mut families=std::collections::HashSet::new();
     for (tls, proto, forwarded_host) in [
         (true, "", ""),
         (false, "https", "bad.example,mail.test"),
         (false, "https", "bad host"),
     ] {
         let input = json!({"email":email,"password":"Password1!"}).to_string();
-        let (status, raw) = if record {
-            let url = if tls {
-                "https://127.0.0.1:48433/auth/login"
-            } else {
-                "http://127.0.0.1:48432/auth/login"
-            };
-            let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/gofree-idlogin2-tools/tls.crt");
-            let output = std::process::Command::new("curl")
-                .args([
-                    "--silent",
-                    "--show-error",
-                    "--cacert",
-                    ca.to_str().unwrap(),
-                    "-i",
-                    "-X",
-                    "POST",
-                    url,
-                    "-H",
-                    "Host: mail.test",
-                    "-H",
-                    "Origin: https://mail.test",
-                    "-H",
-                    &format!("X-Forwarded-Proto: {proto}"),
-                    "-H",
-                    &format!("X-Forwarded-Host: {forwarded_host}"),
-                    "--data-binary",
-                    &input,
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let wire = String::from_utf8(output.stdout).unwrap();
-            let (head, raw) = wire.split_once("\r\n\r\n").unwrap();
-            (
-                head.split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .parse::<u16>()
-                    .unwrap(),
-                raw.to_owned(),
-            )
-        } else {
             let mut req = Request::post("/auth/login")
                 .header("host", "mail.test")
                 .header("origin", "https://mail.test")
@@ -213,12 +129,13 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
                 tls,
             });
             let resp = server.handle(req).await;
-            let status = resp.status().as_u16();
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            (status, String::from_utf8(bytes.to_vec()).unwrap())
-        };
-        assert_eq!(status, 200, "{raw}");
-        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(resp.status(),200);
+        check::header(resp.headers(),"content-type",Some("application/json")).unwrap();
+        let (parts,body)=resp.into_parts();
+        let value:Value=serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+        let token=value["access_token"].as_str().unwrap();
+        check::header(&parts.headers,"set-cookie",Some(&format!("access_token={token}; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Strict"))).unwrap();
+        check::same("login",&json!({"access_token":token,"refresh_token":value["refresh_token"],"expires_in":3600}),&value).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -232,10 +149,17 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
         assert_eq!(access["uid"], a.user);
         assert_eq!(refresh["uid"], a.user);
         assert_eq!(access["fam"], refresh["fam"]);
-        observations.push(json!({"tls":tls,"proto":proto,"forwarded_host":forwarded_host,"status":status,"access_type":access["typ"],"refresh_type":refresh["typ"],"verified_principal":true,"same_family":true}));
+        assert_eq!(access["typ"],"access");
+        assert_eq!(refresh["typ"],"refresh");
+        assert_eq!(access["email"],email);
+        assert_eq!(refresh["email"],email);
+        assert!(families.insert(access["fam"].as_str().unwrap().to_owned()));
+        let stored:bool=c.query_one("SELECT EXISTS(SELECT 1 FROM oauth_tokens WHERE user_id=$1 AND family_id::text=$2 AND token_hash=sha256(convert_to($3,'UTF8')) AND token_type='refresh')",
+            &[&a.user,&refresh["fam"].as_str().unwrap(),&value["refresh_token"].as_str().unwrap()]).await.unwrap().get(0);
+        assert!(stored);
     }
     drop(server);
-    c.execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND operation_id::text<>ALL($1::text[])",&[&receipts]).await.unwrap();
+    crate::common::assert_receipts_unchanged(&c, &receipts).await;
     c.execute("DELETE FROM auth_event_log WHERE user_id=$1", &[&a.user])
         .await
         .unwrap();
@@ -247,13 +171,4 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
         .await
         .unwrap();
     c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&flags]).await.unwrap();
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/identity-login/security/csrf-success.json");
-    let value = json!({"format":1,"go_source":f["go_source"],"route":"POST /auth/login","cases":observations});
-    if record && !path.exists() {
-        golden::record(&path, &value).unwrap();
-    } else {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        golden::compare(&expected, &value).unwrap();
-    }
 }

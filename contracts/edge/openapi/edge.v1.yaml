@@ -14,6 +14,7 @@ tags:
   - name: AdminMailSecurity
   - name: AdminSwitches
   - name: Auth
+  - name: Chat
   - name: Drive
   - name: Sharing
   - name: Agent
@@ -110,11 +111,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -229,11 +225,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -296,11 +287,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -371,11 +357,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1136,11 +1117,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1153,6 +1129,68 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.SodModeSetRequest'
+  /api/admin/dlp/replay:
+    post:
+      operationId: AdminRulesOperations_replayAdminDlpPolicy
+      description: Global mail.security only. Audit before reading the same bounded 90-day sample. Maximum request size is 64 KiB. Patterns and terms are limited to 1,000 characters each.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminDlpReplayResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.AdminDlpReplayInput'
   /api/admin/guest-profile-domains:
     get:
       operationId: AdminGuestsApi_listGuestProfileDomains
@@ -1282,11 +1320,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1410,11 +1443,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1478,11 +1506,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1578,11 +1601,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/json:
               schema:
@@ -1700,11 +1718,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1763,11 +1776,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1832,11 +1840,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1901,11 +1904,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1980,11 +1978,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/json:
               schema:
@@ -2114,11 +2107,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2183,11 +2171,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2296,11 +2279,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2429,11 +2407,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2552,11 +2525,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2625,11 +2593,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2697,11 +2660,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2777,11 +2735,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -3413,6 +3366,68 @@ paths:
               anyOf:
                 - $ref: '#/components/schemas/Rules.AdminRuleCreateBody'
                 - type: 'null'
+  /api/admin/rules/replay:
+    post:
+      operationId: AdminRulesOperations_replayAdminTransportRule
+      description: Global mail.pipeline only. Audit before reading the 1,000 most recent messages in 90 days under a two-second deadline. Maximum request size is 64 KiB.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminTransportReplayResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.AdminTransportReplayInput'
   /api/admin/rules/{id}:
     get:
       operationId: AdminRulesOperations_getAdminRule
@@ -3679,67 +3694,6 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Rules.ForwardingEdit'
-  /api/admin/rules/{id}/test:
-    post:
-      operationId: AdminRulesOperations_testAdminRule
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: integer
-            format: int64
-      responses:
-        '200':
-          description: The request has succeeded.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Rules.AdminRuleTestResult'
-        '400':
-          description: The server could not understand the request due to invalid syntax.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '401':
-          description: Access is unauthorized.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '403':
-          description: Access is forbidden.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '404':
-          description: The server cannot find the requested resource.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '429':
-          description: Client error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '500':
-          description: Server error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '503':
-          description: Service unavailable.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-      tags:
-        - Rules
   /api/admin/switches:
     get:
       operationId: AdminSwitchesApi_listSwitches
@@ -3828,11 +3782,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -3895,6 +3844,92 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - AdminRoles
+  /api/chat/channels/{id}/changes:
+    get:
+      operationId: ChatApi_changes
+      description: Page through visible changes in sequence order. A stale cursor requires a fresh channel snapshot.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: since
+          in: query
+          required: false
+          description: Last seen sequence, default zero.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          description: Page size, default 200. The server caps it at 1000.
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chat.ChannelChanges'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chat.ChannelResync'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Chat
   /api/drive/acl-grants/{id}:
     delete:
       operationId: DriveApi_revokeNodeGrant
@@ -7977,11 +8012,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8040,11 +8070,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8103,11 +8128,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8166,11 +8186,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8489,6 +8504,69 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Rules
+  /api/settings/rules/replay:
+    post:
+      operationId: RulesOperations_replayRule
+      summary: Preview a personal rule without changing mail or saving the program
+      description: Up to 1,000 newest messages in 90 days, two-second deadline, 64 KiB body. Personal program limits apply.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.RuleReplayResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.RuleReplayInput'
   /api/settings/rules/{id}:
     put:
       operationId: RulesOperations_updateRule
@@ -8986,6 +9064,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Agent.AgentAuditListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
         '401':
           description: Access is unauthorized.
           content:
@@ -11483,11 +11567,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -11500,6 +11579,174 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.MfaReauthRequest'
+  /auth/oidc/link/complete:
+    get:
+      operationId: AuthApi_completeOidcLink
+      description: Finish an OIDC link in the same browser session that initiated it.
+      parameters:
+        - name: provider
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '303':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
+  /auth/oidc/op/complete:
+    post:
+      operationId: AuthApi_completeOidcAuthorization
+      description: Submit the signed-in user's confirmation and continue at the authorization callback. The encoded form is limited to 8192 bytes.
+      parameters: []
+      responses:
+        '302':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/Auth.OidcCompletionForm'
+  /auth/oidc/providers:
+    get:
+      operationId: AuthApi_listOidcProviders
+      description: List the configured OIDC provider names for the sign-in screen.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Auth.OidcProviderList'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/password-policy:
     get:
       operationId: AuthApi_getPasswordPolicy
@@ -11619,6 +11866,84 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.AuthRefreshRequest'
+  /auth/saml/{idp}/link/complete:
+    get:
+      operationId: AuthApi_completeSamlLink
+      description: Finish a SAML link in the same browser session that initiated it.
+      parameters:
+        - name: idp
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '303':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/totp/confirm:
     post:
       operationId: AuthApi_confirmTotp
@@ -13131,8 +13456,11 @@ components:
               format: int64
             - type: 'null'
         grantedBy:
-          type: integer
-          format: int64
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+          description: Administrator ID, or null for an SSO assignment.
         grantedAt:
           type: string
         expiresAt:
@@ -13360,6 +13688,7 @@ components:
         reason:
           type: string
       description: Request to enable or disable feature.agent_access organization-wide.
+      additionalProperties: false
     Agent.AdminAgentFeatureSetResponse:
       type: object
       required:
@@ -13441,6 +13770,7 @@ components:
         reason:
           type: string
       description: Optional justification for admin emergency revocation of a user AgentGrant.
+      additionalProperties: false
     Agent.AdminAgentGrantRevokeResponse:
       type: object
       required:
@@ -13542,6 +13872,7 @@ components:
         reason:
           type: string
       description: Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
+      additionalProperties: false
     Agent.AdminAgentOAuthClientRevokeResponse:
       type: object
       required:
@@ -13580,6 +13911,7 @@ components:
         reason:
           type: string
       description: Request to add or update an admin-allowlisted OAuth 2.1 client.
+      additionalProperties: false
     Agent.AdminAgentOrgPolicy:
       type: object
       required:
@@ -13695,6 +14027,7 @@ components:
         reason:
           type: string
       description: Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
+      additionalProperties: false
     Agent.AdminAgentPolicySetResponse:
       type: object
       required:
@@ -13794,6 +14127,7 @@ components:
           type: string
         role:
           type: string
+      additionalProperties: false
     Agent.AgentCalendarBusyInterval:
       type: object
       required:
@@ -13987,6 +14321,7 @@ components:
         mailboxId:
           type: integer
           format: int64
+      additionalProperties: false
     Agent.AgentCalendarFreeBusyResponse:
       type: object
       required:
@@ -14071,6 +14406,7 @@ components:
           type: integer
           format: int32
       description: Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
+      additionalProperties: false
     Agent.AgentCalendarMutateResponse:
       type: object
       required:
@@ -14357,6 +14693,7 @@ components:
           type: integer
           format: int32
       description: Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
+      additionalProperties: false
     Agent.AgentConfirmDecisionRequest:
       type: object
       required:
@@ -14370,6 +14707,7 @@ components:
         reason:
           type: string
       description: Human confirmation decision on a PendingAgentAction (approve or reject).
+      additionalProperties: false
     Agent.AgentConfirmDecisionResponse:
       type: object
       required:
@@ -14442,6 +14780,7 @@ components:
           type: integer
           format: int32
       description: Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+      additionalProperties: false
     Agent.AgentDriveReadTextResponse:
       type: object
       required:
@@ -14531,6 +14870,7 @@ components:
           type: integer
           format: int32
       description: Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
+      additionalProperties: false
     Agent.AgentDriveSearchResponse:
       type: object
       required:
@@ -14568,6 +14908,7 @@ components:
           type: integer
           format: int32
       description: Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+      additionalProperties: false
     Agent.AgentDriveWriteDraftRequest:
       type: object
       required:
@@ -14592,6 +14933,7 @@ components:
         note:
           type: string
       description: Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
+      additionalProperties: false
     Agent.AgentDriveWriteDraftResponse:
       type: object
       required:
@@ -14708,6 +15050,7 @@ components:
           type: string
         email:
           type: string
+      additionalProperties: false
     Agent.AgentMailAttachmentMeta:
       type: object
       required:
@@ -14758,6 +15101,7 @@ components:
         snoozeUntil:
           type: string
       description: Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
+      additionalProperties: false
     Agent.AgentMailOrganizeResponse:
       type: object
       required:
@@ -14855,6 +15199,7 @@ components:
           type: integer
           format: int32
       description: Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
+      additionalProperties: false
     Agent.AgentMailSearchResponse:
       type: object
       required:
@@ -14908,6 +15253,7 @@ components:
           type: integer
           format: int32
       description: Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+      additionalProperties: false
     Agent.AgentMailThreadMessage:
       type: object
       required:
@@ -14999,6 +15345,7 @@ components:
           type: integer
           format: int32
       description: Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+      additionalProperties: false
     Agent.AgentMailUpsertDraftRequest:
       type: object
       properties:
@@ -15028,6 +15375,7 @@ components:
         references:
           type: string
       description: Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
+      additionalProperties: false
     Agent.AgentMailUpsertDraftResponse:
       type: object
       required:
@@ -15357,6 +15705,7 @@ components:
         reauthToken:
           type: string
       description: Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
+      additionalProperties: false
     Agent.CreateAgentGrantResponse:
       type: object
       required:
@@ -15393,6 +15742,7 @@ components:
         reauthToken:
           type: string
       description: Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
+      additionalProperties: false
     Auth.AuthAccountType:
       type: string
       enum:
@@ -15705,6 +16055,34 @@ components:
         expires_in:
           type: integer
           format: int64
+    Auth.OidcCompletionForm:
+      type: object
+      required:
+        - id
+        - csrf
+      properties:
+        id:
+          type: string
+          description: Pending authorization request ID, up to 256 UTF-8 bytes.
+        csrf:
+          type: string
+          description: Token from the confirmation form, bound to this request and browser session.
+    Auth.OidcProvider:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+    Auth.OidcProviderList:
+      type: object
+      required:
+        - providers
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Auth.OidcProvider'
     Auth.PasskeyCredential:
       type: object
       required:
@@ -16019,6 +16397,70 @@ components:
           $ref: '#/components/schemas/Auth.WebAuthnAttestationPayload'
         reauth_token:
           type: string
+    Chat.ChannelChange:
+      type: object
+      required:
+        - seq
+        - op
+        - messageId
+      properties:
+        seq:
+          type: integer
+          format: int64
+        op:
+          $ref: '#/components/schemas/Chat.ChannelChangeKind'
+        messageId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        message:
+          type: object
+          additionalProperties: {}
+          description: Visible message projection. Absent when the message has been removed.
+    Chat.ChannelChangeKind:
+      type: string
+      enum:
+        - created
+        - updated
+        - destroyed
+        - pinned
+        - unpinned
+        - resync
+    Chat.ChannelChanges:
+      type: object
+      required:
+        - channelId
+        - oldState
+        - newState
+        - hasMoreChanges
+        - changes
+        - tombstoneFloorExceeded
+      properties:
+        channelId:
+          type: integer
+          format: int64
+        oldState:
+          type: string
+        newState:
+          type: string
+        hasMoreChanges:
+          type: boolean
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chat.ChannelChange'
+        tombstoneFloorExceeded:
+          type: boolean
+    Chat.ChannelResync:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - cannotCalculateChanges
     Common.CursorPageMeta:
       type: object
       required:
@@ -18266,6 +18708,73 @@ components:
             - type: 'null'
       additionalProperties: {}
       description: User view preferences JSON document (preserves additional sibling preference keys and explicit nulls).
+    Rules.AdminDlpReplayInput:
+      type: object
+      required:
+        - regexPatterns
+        - keywords
+        - minConfidence
+        - blockedFileTypes
+        - maxAttachmentSize
+        - action
+      properties:
+        regexPatterns:
+          type: array
+          items:
+            type: string
+          maxItems: 20
+        keywords:
+          type: array
+          items:
+            type: string
+          maxItems: 100
+        minConfidence:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        blockedFileTypes:
+          type: array
+          items:
+            type: string
+          maxItems: 100
+        maxAttachmentSize:
+          type: integer
+          format: int64
+          minimum: 0
+        action:
+          $ref: '#/components/schemas/Rules.DlpReplayAction'
+      additionalProperties: false
+      x-setjoin-strict: true
+    Rules.AdminDlpReplayResult:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - hurtCount
+        - hurtBreakdown
+        - reasons
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
+        hurtBreakdown:
+          $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.DlpReplayReason'
+          maxItems: 4
+      description: Counts grouped by first matching reason. No samples, text or filenames.
+      additionalProperties: false
+      x-setjoin-strict: true
     Rules.AdminRule:
       type: object
       required:
@@ -18366,7 +18875,6 @@ components:
         - receivedAt
         - fromAddr
         - subject
-        - wouldMatch
       properties:
         messageId:
           type: integer
@@ -18377,33 +18885,6 @@ components:
           type: string
         subject:
           type: string
-        wouldMatch:
-          type: boolean
-    Rules.AdminRuleTestResult:
-      type: object
-      required:
-        - ruleId
-        - conditions
-        - actions
-        - matches
-      properties:
-        ruleId:
-          type: integer
-          format: int64
-        conditions:
-          anyOf:
-            - $ref: '#/components/schemas/Rules.RuleConditionProgram'
-            - type: 'null'
-        actions:
-          anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleAction'
-            - type: 'null'
-        matches:
-          type: array
-          items:
-            $ref: '#/components/schemas/Rules.AdminRuleMatch'
     Rules.AdminRuleUpdateInput:
       type: object
       properties:
@@ -18434,6 +18915,53 @@ components:
         isTransportRule:
           type: boolean
       x-setjoin-non-null-optionals: true
+    Rules.AdminTransportReplayInput:
+      type: object
+      required:
+        - conditions
+        - actions
+      properties:
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+      description: Unsaved org-wide transport rule, evaluated without executing any actions.
+      additionalProperties: false
+      x-setjoin-strict: true
+    Rules.AdminTransportReplayResult:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - hurtCount
+        - hurtBreakdown
+        - sampleMatches
+        - hurtMatches
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
+        hurtBreakdown:
+          $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
+        sampleMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.AdminRuleMatch'
+          maxItems: 25
+        hurtMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.AdminRuleMatch'
+          maxItems: 25
     Rules.ApplyJobStatus:
       type: string
       enum:
@@ -18484,6 +19012,35 @@ components:
           type: integer
           format: int64
       description: Identifier of a newly created rule.
+    Rules.DlpReasonKind:
+      type: string
+      enum:
+        - regex
+        - keywords
+        - attachment_type
+        - attachment_size
+    Rules.DlpReplayAction:
+      type: string
+      enum:
+        - block
+        - quarantine
+        - warn
+        - notify_admin
+    Rules.DlpReplayReason:
+      type: object
+      required:
+        - reasonKind
+        - matchCount
+        - hurtCount
+      properties:
+        reasonKind:
+          $ref: '#/components/schemas/Rules.DlpReasonKind'
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
     Rules.ForwardingCreate:
       type: object
       required:
@@ -18528,6 +19085,70 @@ components:
           type: string
         category:
           type: string
+    Rules.PolicyHurtBreakdown:
+      type: object
+      required:
+        - replied
+        - marked
+        - trusted
+        - rescued
+      properties:
+        replied:
+          type: integer
+          format: int32
+        marked:
+          type: integer
+          format: int32
+        trusted:
+          type: integer
+          format: int32
+        rescued:
+          type: integer
+          format: int32
+    Rules.PolicyReplayCounts:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - hurtCount
+        - hurtBreakdown
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
+        hurtBreakdown:
+          $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
+    Rules.ProtectedRuleMatch:
+      type: object
+      required:
+        - messageId
+        - receivedAt
+        - fromAddr
+        - subject
+        - reasons
+      properties:
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        fromAddr:
+          type: string
+        subject:
+          type: string
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleProtectionReason'
+          minItems: 1
+          maxItems: 4
     Rules.ResolvedRuleTemplate:
       type: object
       required:
@@ -18668,6 +19289,87 @@ components:
           type: boolean
       description: Payload to create a personal mail rule.
       x-setjoin-non-null-optionals: true
+    Rules.RuleProtectionReason:
+      type: string
+      enum:
+        - replied
+        - marked
+        - trusted
+        - rescued
+    Rules.RuleReplayInput:
+      type: object
+      required:
+        - conditions
+        - actions
+      properties:
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+      description: Only the proposed personal program is required. The primary mailbox comes from the authenticated user.
+      additionalProperties: false
+      x-setjoin-strict: true
+    Rules.RuleReplayMatch:
+      type: object
+      required:
+        - messageId
+        - receivedAt
+        - fromAddr
+        - subject
+      properties:
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        fromAddr:
+          type: string
+        subject:
+          type: string
+    Rules.RuleReplayResult:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - sampleMatches
+        - hurtCount
+        - hurtMatches
+        - suggestedException
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1000
+        sampleMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleReplayMatch'
+          maxItems: 25
+        hurtCount:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1000
+        hurtMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.ProtectedRuleMatch'
+          maxItems: 25
+        suggestedException:
+          anyOf:
+            - $ref: '#/components/schemas/Rules.RuleConditionGroup'
+            - type: 'null'
+          description: Append this NOT group to the top-level conjunction to exclude currently protected mail. Null when no collision was found.
+      additionalProperties: false
+      x-setjoin-strict: true
     Rules.RuleTemplate:
       type: object
       required:

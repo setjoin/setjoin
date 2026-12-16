@@ -1,8 +1,5 @@
-//! The explicit #420 (threat) and #302 (webhook) seams. Frozen Go's threat
-//! interceptor needs feeds, lockout state and policy rows, so these cases are
-//! authored from `handleLogin` rather than recorded; the policy goldens that
-//! replay through the listener belong to #420. They pin the ORDER of calls and
-//! the wire/audit outcome for each decision.
+//! Gate and webhook call order at the IMAP socket. The database-backed
+//! policy checks in signin.rs exercise the same boundaries with a live gate.
 use crate::common;
 use common::*;
 use futures_util::future::BoxFuture;
@@ -157,10 +154,9 @@ impl Rig {
 }
 
 #[tokio::test]
-async fn threat_decisions_gate_login_in_gos_order() {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-threat-hook") else {
-        return;
-    };
+async fn threat_decisions_gate_login_before_and_after_verification() {
+    let db = setjoin_conformance::harness::Db::for_case("imap-threat-hook")
+        .expect("disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     seed(&owner).await;
     let hashes: serde_json::Value =
@@ -295,9 +291,8 @@ async fn threat_decisions_gate_login_in_gos_order() {
 
 #[tokio::test]
 async fn org_enabled_drop_and_protocol_disabled_denial() {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-org-switch-762") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("imap-org-switch-762")
+        .expect("disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))

@@ -437,8 +437,8 @@ BEGIN
         SELECT 1 FROM public.message_attachments ma
          WHERE ma.blob_sha256 = p_sha256
     ) OR EXISTS (
-        SELECT 1 FROM public.hr_expense_receipts her
-         WHERE her.blob_sha256 = p_sha256
+        SELECT 1 FROM public.retired_approval_records ar
+         WHERE ar.blob_sha256 = p_sha256
     ) OR EXISTS (
         SELECT 1 FROM public.chat_link_previews clp
          WHERE clp.image_blob_sha256 = p_sha256
@@ -448,19 +448,6 @@ BEGIN
     ) OR EXISTS (
         SELECT 1 FROM public.contacts c
          WHERE c.avatar_sha256 = p_sha256
-    ) OR EXISTS (
-        SELECT 1 FROM public.mail_recovery_upload_items mrui
-         WHERE mrui.status = 'verified'
-           AND mrui.object_ref = p_sha256
-    ) OR EXISTS (
-        SELECT 1 FROM public.mail_recovery_quarantine_artifacts mrqa
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
-           AND mrqa.raw_ref = p_sha256
-    ) OR EXISTS (
-        SELECT 1 FROM public.mail_recovery_quarantine_artifacts mrqa
-        CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
-           AND (elem->>'sha256' = p_sha256 OR elem->>'objectRef' = p_sha256)
     ) OR EXISTS (
         SELECT 1 FROM public.messages m
          WHERE m.raw_ref = p_sha256
@@ -499,10 +486,10 @@ $$;
 -- Set-based, owner- and worker-callable live blob catalog (#551).
 -- Replaces legacy `SELECT ... FROM blobs WHERE ref_count > 0` across backup,
 -- recovery, storage migration, and DR scan readers in O(total_roots) using a
--- single UNION CTE across all 14 manifest live-root tables joined once to
+-- single UNION CTE across all manifest live-root tables joined once to
 -- public.blobs (excluding rows currently in gc_state = 'purging').
 -- Owned by setjoin_worker (SECURITY DEFINER, BYPASSRLS) so non-superuser
--- setjoin_owner backup/upgrade paths read all 14 roots cleanly without BZ003.
+-- setjoin_owner backup/upgrade paths read all live roots cleanly without BZ003.
 -- Strictly revoked from PUBLIC and setjoin_app.
 CREATE OR REPLACE FUNCTION blob_live_catalog()
 RETURNS TABLE (
@@ -518,7 +505,8 @@ AS $$
     WITH live_shas(sha256) AS (
         SELECT ma.blob_sha256 FROM public.message_attachments ma
         UNION
-        SELECT her.blob_sha256 FROM public.hr_expense_receipts her
+        SELECT ar.blob_sha256 FROM public.retired_approval_records ar
+         WHERE ar.blob_sha256 IS NOT NULL
         UNION
         SELECT clp.image_blob_sha256 FROM public.chat_link_previews clp
          WHERE clp.image_blob_sha256 IS NOT NULL
@@ -528,27 +516,6 @@ AS $$
         UNION
         SELECT c.avatar_sha256 FROM public.contacts c
          WHERE c.avatar_sha256 IS NOT NULL
-        UNION
-        SELECT mrui.object_ref FROM public.mail_recovery_upload_items mrui
-         WHERE mrui.status = 'verified' AND mrui.object_ref IS NOT NULL
-        UNION
-        SELECT mrqa.raw_ref FROM public.mail_recovery_quarantine_artifacts mrqa
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
-           AND mrqa.raw_ref IS NOT NULL
-        UNION
-        SELECT elem->>'sha256'
-          FROM public.mail_recovery_quarantine_artifacts mrqa
-          CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
-           AND elem->>'sha256' IS NOT NULL
-           AND elem->>'sha256' <> ''
-        UNION
-        SELECT elem->>'objectRef'
-          FROM public.mail_recovery_quarantine_artifacts mrqa
-          CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
-           AND elem->>'objectRef' IS NOT NULL
-           AND elem->>'objectRef' <> ''
         UNION
         SELECT m.raw_ref FROM public.messages m
          WHERE length(m.raw_ref) = 64 AND m.raw_ref ~ '^[0-9a-f]{64}$'
@@ -633,8 +600,8 @@ BEGIN
     IF EXISTS (SELECT 1 FROM public.message_attachments ma WHERE ma.blob_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'message_attachments.blob_sha256');
     END IF;
-    IF EXISTS (SELECT 1 FROM public.hr_expense_receipts her WHERE her.blob_sha256 = p_sha256) THEN
-        v_sources := array_append(v_sources, 'hr_expense_receipts.blob_sha256');
+    IF EXISTS (SELECT 1 FROM public.retired_approval_records ar WHERE ar.blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'retired_approval_records.blob_sha256');
     END IF;
     IF EXISTS (SELECT 1 FROM public.chat_link_previews clp WHERE clp.image_blob_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'chat_link_previews.image_blob_sha256');
@@ -644,26 +611,6 @@ BEGIN
     END IF;
     IF EXISTS (SELECT 1 FROM public.contacts c WHERE c.avatar_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'contacts.avatar_sha256');
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM public.mail_recovery_upload_items mrui
-         WHERE mrui.status = 'verified' AND mrui.object_ref = p_sha256
-    ) THEN
-        v_sources := array_append(v_sources, 'mail_recovery_upload_items.object_ref');
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM public.mail_recovery_quarantine_artifacts mrqa
-         WHERE mrqa.status NOT IN ('rejected', 'tampered') AND mrqa.raw_ref = p_sha256
-    ) THEN
-        v_sources := array_append(v_sources, 'mail_recovery_quarantine_artifacts.raw_ref');
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM public.mail_recovery_quarantine_artifacts mrqa
-        CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
-           AND (elem->>'sha256' = p_sha256 OR elem->>'objectRef' = p_sha256)
-    ) THEN
-        v_sources := array_append(v_sources, 'mail_recovery_quarantine_artifacts.blob_inventory');
     END IF;
     IF EXISTS (
         SELECT 1 FROM public.messages m

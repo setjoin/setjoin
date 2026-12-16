@@ -1368,9 +1368,9 @@
 			<div class="opt-group">
 				<span class="field-sublabel">{t('calendar.scheduling.working_hours')}</span>
 				<div class="time-row">
-					<Input type="time" bind:value={workStart} onchange={persistWorkHours} />
+					<Input type="time" aria-label={t('calendar.scheduling.work_start')} bind:value={workStart} onchange={persistWorkHours} />
 					<span class="time-sep">&ndash;</span>
-					<Input type="time" bind:value={workEnd} onchange={persistWorkHours} />
+					<Input type="time" aria-label={t('calendar.scheduling.work_end')} bind:value={workEnd} onchange={persistWorkHours} />
 				</div>
 			</div>
 			<div class="opt-group">
@@ -1879,11 +1879,11 @@
 				]} />
 			</div>
 			<div class="form-group">
-				<span class="field-sublabel">Working hours</span>
+				<span class="field-sublabel">{t('calendar.scheduling.working_hours')}</span>
 				<div class="time-row">
-					<Input type="time" bind:value={schedulingWorkStart} />
+					<Input type="time" aria-label={t('calendar.scheduling.work_start')} bind:value={schedulingWorkStart} />
 					<span class="time-sep">&ndash;</span>
-					<Input type="time" bind:value={schedulingWorkEnd} />
+					<Input type="time" aria-label={t('calendar.scheduling.work_end')} bind:value={schedulingWorkEnd} />
 				</div>
 			</div>
 		</div>
@@ -2227,7 +2227,7 @@
 		text-align: center;
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		border-bottom: 1px solid var(--border-default);
 	}
 	.month-cell {
@@ -2239,7 +2239,7 @@
 	}
 	.month-cell.other-month {
 		background: var(--surface-sunken);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 	.month-cell.today {
 		background: var(--surface-selected);

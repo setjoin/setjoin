@@ -1,7 +1,6 @@
 //! Handshake and admission behaviour of the dial and accept sides, without a
 //! database: identities come from the committed fixture CAs and the reducer
-//! calls are stubbed. (Wire parity with the frozen Go listener lives in
-//! tests/replay.rs.)
+//! calls are stubbed. The peer scripts also verify the database effects.
 use crate::common;
 use common::*;
 use setjoin_federation::{

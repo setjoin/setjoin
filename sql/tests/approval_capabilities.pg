@@ -1,0 +1,89 @@
+-- The existing personal approval inbox is discoverable only when it has
+-- relevant work or the signed-in user has a request of their own.
+BEGIN;
+SELECT plan(11);
+SELECT mk_account('approval-requester') AS ma, mk_account('approval-direct') AS mb,
+       mk_account('approval-role') AS mc, mk_account('approval-expired') AS md,
+       mk_account('approval-guest') AS me, mk_account('approval-other') AS mf \gset
+SELECT user_id AS ua FROM mailboxes WHERE id = :ma \gset
+SELECT user_id AS ub FROM mailboxes WHERE id = :mb \gset
+SELECT user_id AS uc FROM mailboxes WHERE id = :mc \gset
+SELECT user_id AS ud FROM mailboxes WHERE id = :md \gset
+SELECT user_id AS ue FROM mailboxes WHERE id = :me \gset
+SELECT user_id AS uf FROM mailboxes WHERE id = :mf \gset
+INSERT INTO guest_accounts (user_id, invited_email, invited_by, invited_by_email, host_domain_id, status)
+  SELECT user_id, email, :ua, (SELECT email FROM mailboxes WHERE id = :ma), domain_id, 'active'
+  FROM mailboxes WHERE id = :me;
+INSERT INTO admin_role_groups(name) VALUES ('Approval capability reviewers') RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by, expires_at)
+  VALUES (:uc, :grp, :ua, NULL), (:ud, :grp, :ua, now() - interval '1 minute');
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+  VALUES ('mail.group_moderation', :ua, 'Direct', '{}', 'user', :ub, now() + interval '1 hour'),
+         ('rbac.jit_activation', :ua, 'Group', '{}', 'role_group', :grp, now() + interval '1 hour'),
+         ('mail.group_moderation', NULL, 'Guest', '{}', 'user', :ue, now() + interval '1 hour');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT set_config('app.current_mailbox_id', :ma::text, true);
+SELECT is(effective_capabilities(:ma) #>> '{apps,approvals}', 'true',
+  'requester can find their own requests');
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT is(effective_capabilities(:mb) #>> '{apps,approvals}', 'true',
+  'assigned reviewer can find pending work');
+SELECT set_config('app.current_user_id', :uc::text, true);
+SELECT set_config('app.current_mailbox_id', :mc::text, true);
+SELECT is(effective_capabilities(:mc) #>> '{apps,approvals}', 'true',
+  'active group reviewer sees pending work');
+SELECT set_config('app.current_user_id', :ud::text, true);
+SELECT set_config('app.current_mailbox_id', :md::text, true);
+SELECT is(effective_capabilities(:md) #>> '{apps,approvals}', 'false',
+  'expired assignment has no pending work');
+SELECT set_config('app.current_user_id', :ue::text, true);
+SELECT set_config('app.current_mailbox_id', :me::text, true);
+SELECT is(effective_capabilities(:me) #>> '{apps,approvals}', 'false',
+  'guests do not receive the member application');
+SELECT set_config('app.current_user_id', :uf::text, true);
+SELECT set_config('app.current_mailbox_id', :mf::text, true);
+SELECT is(effective_capabilities(:mf) #>> '{apps,approvals}', 'false',
+  'unrelated account does not see a queue');
+RESET ROLE;
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'rbac.jit';
+UPDATE admin_role_assignments SET eligible = TRUE
+  WHERE user_id = :uc AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :uc::text, true);
+SELECT set_config('app.current_mailbox_id', :mc::text, true);
+SELECT is(effective_capabilities(:mc) #>> '{apps,approvals}', 'false',
+  'eligible membership must be activated when JIT is on');
+RESET ROLE;
+UPDATE admin_role_assignments SET activated_until = now() + interval '30 minutes'
+  WHERE user_id = :uc AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT is(effective_capabilities(:mc) #>> '{apps,approvals}', 'true',
+  'active JIT assignment opens the queue');
+RESET ROLE;
+UPDATE approval_requests SET status = 'denied', decided_by_user_id = :ub, decided_at = now()
+  WHERE requester_user_id = :ua AND approver_kind = 'user' AND approver_ref = :ub;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT is(effective_capabilities(:mb) #>> '{apps,approvals}', 'false',
+  'a completed assignment alone does not open the pending queue');
+RESET ROLE;
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+VALUES ('mailbox.purge', :uf, 'protected request', '{}', 'user', :ub, now() + interval '1 hour'),
+       ('identity.transition', :uf, 'protected decision', '{}', 'user', :ub, now() + interval '1 hour'),
+       ('guest.invite', :ua, 'expired pending decision', '{}', 'user', :ub, now());
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :uf::text, true);
+SELECT set_config('app.current_mailbox_id', :mf::text, true);
+SELECT is(effective_capabilities(:mf) #>> '{apps,approvals}', 'false',
+  'dedicated requests do not open the generic requester inbox');
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT is(effective_capabilities(:mb) #>> '{apps,approvals}', 'false',
+  'protected and expired assignments do not open the generic decision inbox');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

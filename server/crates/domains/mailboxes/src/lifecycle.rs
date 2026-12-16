@@ -2,13 +2,11 @@
 //!
 //! Every route is one reducer call on `TxFactory`; the reducers own the audit,
 //! state and notify effects. Reads return the reducer's `jsonb` text verbatim,
-//! as Go writes the raw bytes. A write runs in one receipted command, so a
-//! refusal (BZ business error) rolls back with no receipt and an Unknown
-//! outcome never reports success.
-use super::{command, deadline, envelope, invalid, sql};
+//! as Go writes the raw bytes. A reducer refusal (BZ business error) rolls back
+//! the command. An unknown COMMIT outcome never reports success.
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
-use sha2::{Digest as _, Sha256};
 
 fn text(rows: &[Row]) -> Result<String, StatementFailure> {
     match rows {
@@ -57,15 +55,8 @@ pub async fn parity(
     )
 }
 
-/// Go's `json.Marshal` string: HTML-escaped, ` `/` ` escaped.
-use setjoin_http_wire::go_string;
-
-fn digest(json: &str) -> String {
-    Sha256::digest(json.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use setjoin_contracts::command::request_digest_v1 as digest;
+use setjoin_http_wire::json_string;
 
 /// The decoded body of `POST /admin/mailboxes/{id}/lifecycle`.
 #[derive(Default, Clone)]
@@ -88,10 +79,10 @@ impl TransitionRequest {
     pub fn digest(&self) -> String {
         let mut out = format!(
             "{{\"action\":{},\"expectedGeneration\":{},\"idempotencyKey\":{},\"reason\":{}",
-            go_string(&self.action),
-            go_string(&self.expected_generation),
-            go_string(&self.idempotency_key),
-            go_string(&self.reason)
+            json_string(&self.action),
+            json_string(&self.expected_generation),
+            json_string(&self.idempotency_key),
+            json_string(&self.reason)
         );
         for (name, value) in [
             ("targetUserId", &self.target_user_id),
@@ -103,7 +94,7 @@ impl TransitionRequest {
             ("redirectAddress", &self.redirect_address),
         ] {
             if !value.is_empty() {
-                out += &format!(",\"{name}\":{}", go_string(value));
+                out += &format!(",\"{name}\":{}", json_string(value));
             }
         }
         digest(&(out + "}"))
@@ -124,11 +115,11 @@ impl PurgeRequest {
     pub fn digest(&self) -> String {
         digest(&format!(
             "{{\"expectedGeneration\":{},\"previewDigest\":{},\"idempotencyKey\":{},\"reason\":{},\"approverUserId\":{}}}",
-            go_string(&self.expected_generation),
-            go_string(&self.preview_digest),
-            go_string(&self.idempotency_key),
-            go_string(&self.reason),
-            go_string(&self.approver_user_id)
+            json_string(&self.expected_generation),
+            json_string(&self.preview_digest),
+            json_string(&self.idempotency_key),
+            json_string(&self.reason),
+            json_string(&self.approver_user_id)
         ))
     }
 }
@@ -137,8 +128,8 @@ impl PurgeRequest {
 pub fn keyed_digest(idempotency_key: &str, reason: &str) -> String {
     digest(&format!(
         "{{\"idempotencyKey\":{},\"reason\":{}}}",
-        go_string(idempotency_key),
-        go_string(reason)
+        json_string(idempotency_key),
+        json_string(reason)
     ))
 }
 
@@ -198,7 +189,6 @@ pub async fn transition(
                 &t.auth_time,
                 &t.delivery,
             ],
-            Some(command("mailbox.lifecycle.transition")),
             |rows, _| answer(&rows),
         )
         .await
@@ -241,7 +231,6 @@ pub async fn purge_schedule(
                 &p.reason,
                 &p.approver,
             ],
-            Some(command("mailbox.purge.schedule")),
             |rows, _| answer(&rows),
         )
         .await
@@ -269,7 +258,6 @@ pub async fn purge_approval(
             deadline(),
             &sql::LIFECYCLE_PURGE_APPROVAL,
             &[&request, &actor, &decision, &comment],
-            Some(command("mailbox.purge.approval")),
             |rows| answer(&rows),
         )
         .await
@@ -296,7 +284,6 @@ pub async fn purge_execute(
             deadline(),
             &sql::LIFECYCLE_PURGE_EXECUTE,
             &[&purge, &key, &digest],
-            Some(command("mailbox.purge.execute")),
             |rows, _| answer(&rows),
         )
         .await
@@ -324,7 +311,6 @@ pub async fn purge_cancel(
             deadline(),
             &sql::LIFECYCLE_PURGE_CANCEL,
             &[&purge, &key, &digest, &reason],
-            Some(command("mailbox.purge.cancel")),
             |rows, _| answer(&rows),
         )
         .await
@@ -408,7 +394,7 @@ mod tests {
 
     // Reference values come from frozen Go's `json.Marshal` + SHA-256 of the same structs.
     #[test]
-    fn request_digests_equal_go_json_marshal() {
+    fn persisted_v1_request_digests_are_stable() {
         let plain = TransitionRequest {
             action: "suspend".into(),
             expected_generation: "1".into(),

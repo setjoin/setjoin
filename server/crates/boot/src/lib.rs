@@ -5,12 +5,16 @@ use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, Po
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
 pub mod geoip;
+mod host_config;
+mod internal_path;
 pub mod notify_drain;
 mod secrets;
 mod storage;
 pub mod subsystems;
 mod upgrade;
 
+pub use host_config::HostConfig;
+pub use internal_path::{AuthPath, INTERNAL_ONLY_AUTH_PATHS};
 pub use subsystems::Subsystems;
 
 /// A refused boot always exits non-zero (exit 1 after #297). Keeps the process
@@ -132,24 +136,23 @@ pub async fn run_for_subsystems(
         Some(worker_dsn.as_deref().unwrap_or(&dsn)),
         raw_owner_dsn.as_deref(),
     );
-    let rows = db
+    const PROBE_ERROR: &str = "schema-version probe failed — cannot verify the database schema";
+    let versions = match db
         .run_public_read_pipelined(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            "SELECT version FROM schema_migrations ORDER BY version",
             &[],
         )
-        .await;
-    let actual = match rows {
-        Ok(rows) => rows[0].get::<_, i32>(0),
-        Err(error) if error.sqlstate.as_deref() == Some("42P01") => 0,
-        Err(_) => {
-            return Err(refuse(
-                1,
-                "schema-version probe failed — cannot verify the database schema",
-            ))
-        }
+        .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .map(|row| row.try_get::<_, i32>(0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| refuse(1, PROBE_ERROR))?,
+        Err(error) if error.sqlstate.as_deref() == Some("42P01") => Vec::new(),
+        Err(_) => return Err(refuse(1, PROBE_ERROR)),
     };
-    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
-    verify_schema_version(actual, expected, strict_schema)?;
+    verify_schema_ledger(&versions, strict_schema)?;
     log("INFO", "database schema version verified");
     let store = if subsystems.workers || subsystems.http {
         Some(
@@ -242,7 +245,13 @@ pub async fn run_for_subsystems(
     let live_digest: String = reg_row.get(1);
     let unknown_rows: i64 = reg_row.get(2);
     let compiled_digest = compiled_registry_digest();
-    verify_registry_state(&reg_mode, &live_digest, unknown_rows, &compiled_digest, strict_schema)?;
+    verify_registry_state(
+        &reg_mode,
+        &live_digest,
+        unknown_rows,
+        &compiled_digest,
+        strict_schema,
+    )?;
 
     let flags = db.run_public_read_pipelined("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
         .map_err(|error| refuse_detail(1,"toggle init failed", &error.message))?;
@@ -269,7 +278,7 @@ pub async fn run_for_subsystems(
             .iter()
             .any(|row| row.get::<_, Option<String>>(0).as_deref() == Some(key))
         {
-            return Err(refuse(1, "security toggle seed check failed"));
+            return Err(refuse_detail(1, "security toggle seed check failed", key));
         }
     }
     if subsystems.auth || subsystems.workers {
@@ -290,11 +299,7 @@ pub async fn run_for_subsystems(
 fn compiled_registry_digest() -> String {
     let payload = setjoin_schema::feature_registry::registry_digest_payload();
     let digest = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
-    digest
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn verify_registry_state(
@@ -324,6 +329,17 @@ fn verify_registry_state(
             "toggle init failed",
             "toggle registry digest mismatch in strict_schema mode",
         ));
+    }
+    Ok(())
+}
+
+fn verify_schema_ledger(versions: &[i32], strict: bool) -> Result<(), Refusal> {
+    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
+    let actual = versions.last().copied().unwrap_or_default();
+    verify_schema_version(actual, expected, strict)?;
+    if strict {
+        setjoin_schema::compare_ledger(versions)
+            .map_err(|_| refuse(1, "incomplete or invalid schema ledger — refusing to start"))?;
     }
     Ok(())
 }
@@ -412,7 +428,7 @@ async fn report(db: &WorkerPool, result: &str) {
 async fn assert_rls(db: &AppPool, dsn_roles: DsnRoleSummary) -> Result<BootPosture, String> {
     let report =
         inspect_rls_posture_app_pool(db, PostureContext::RuntimeApp, Some(dsn_roles)).await?;
-    let errors = report.fail_closed_errors(false);
+    let errors = report.fail_closed_errors();
     if !errors.is_empty() {
         for err in &errors {
             log("ERROR", &format!("native-RLS boot check: {err}"));
@@ -636,6 +652,16 @@ mod tests {
         assert!(verify_registry_state("enforce", "other", 0, &d, false).is_err());
         assert!(verify_registry_state("enforce", &d, 1, &d, false).is_err());
         assert!(verify_registry_state("bad", &d, 0, &d, false).is_err());
+    }
+
+    #[test]
+    fn strict_schema_checks_every_ledger_row() {
+        let mut versions: Vec<_> = setjoin_schema::MIGRATIONS.iter().map(|m| m.0).collect();
+        assert!(super::verify_schema_ledger(&versions, true).is_ok());
+        versions.remove(1);
+        assert!(super::verify_schema_ledger(&versions, true).is_err());
+        versions.insert(1, 1);
+        assert!(super::verify_schema_ledger(&versions, true).is_err());
     }
 
     #[test]

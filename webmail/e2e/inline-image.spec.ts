@@ -2,15 +2,15 @@ import { test, expect, type Page } from './fixtures/test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { TEST_USERS } from './fixtures/test-data';
-import { loginAsUser } from './helpers';
+import { loginAsUser, sandboxedSnapshot } from './helpers';
 
 // e2e/fixtures/inline-image.png — a tiny real PNG for the paste-a-file path.
 const INLINE_PNG = fileURLToPath(new URL('./fixtures/inline-image.png', import.meta.url));
 
 /**
  * Expand EVERY message card in the open reading-pane conversation stack and
- * assert EACH renders its inline image via `/api/blobs/<sha>` (never a raw
- * `cid:` src). A self-send produces TWO copies of the same message — the Sent
+ * assert EACH decodes the exact uploaded bytes in the sandbox. The member
+ * page fetches them from `/api/blobs/<sha>` after resolving the inline CID. A self-send produces TWO copies of the same message — the Sent
  * copy and the locally-delivered Inbox copy — that TIE on `receivedAt` (both
  * rows are written inside the same DB transaction, so `now()` is identical for
  * both). ReadingPane auto-expands only `cards[cards.length - 1]` ("the newest
@@ -21,7 +21,7 @@ const INLINE_PNG = fileURLToPath(new URL('./fixtures/inline-image.png', import.m
  * on a given run. Expanding every card and checking every frame removes that
  * coin flip and asserts the Inbox copy explicitly rather than trusting it.
  */
-async function assertEveryCardRendersInlineImage(page: Page) {
+async function assertEveryCardRendersInlineImage(page: Page, expectedPng: string) {
   const cards = page.locator('.sj-msg-card');
   // loadThread (Thread/get + Email/get) runs async right after the row click —
   // the subject heading appears from the click's synchronous context, but the
@@ -49,8 +49,11 @@ async function assertEveryCardRendersInlineImage(page: Page) {
     // immediate isVisible()/count() snapshot right after expanding the card
     // races the re-render and can miss it.
     await card.getByRole('button', { name: 'Show HTML' }).click();
+    await expect(card.locator('.sj-reading-body__html-frame')).toHaveAttribute('sandbox', '');
     const frame = card.frameLocator('.sj-reading-body__html-frame');
-    await expect(frame.locator('img')).toHaveAttribute('src', /\/api\/blobs\//, { timeout: 10000 });
+    const image = frame.locator('img');
+    await expect(image).toHaveAttribute('src', 'data:image/png;base64,' + expectedPng, { timeout: 10000 });
+    await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBeGreaterThan(0);
   }
 }
 
@@ -68,10 +71,13 @@ async function assertEveryCardRendersInlineImage(page: Page) {
  * own RichTextEditor.handlePaste reads `event.clipboardData.files` directly,
  * so this exercises the exact same code path a real OS-clipboard paste would.
  */
-test.use({ viewport: { width: 1280, height: 2000 } });
+// Playwright's registration blocker reads navigator.serviceWorker in
+// every frame, including opaque sandboxed email. Use the real worker here.
+test.use({ serviceWorkers: 'allow', viewport: { width: 1280, height: 2000 } });
 
 test.describe('Compose inline image @user', () => {
-  test('paste a PNG into the body sends inline; the reading pane renders it via /api/blobs', async ({ page }, testInfo) => {
+  test('paste a PNG into the body sends inline; the reading pane renders it via /api/blobs', async ({ page, allowExpectedErrors }, testInfo) => {
+    if (testInfo.project.use.trace && testInfo.project.use.trace !== 'off') allowExpectedErrors(sandboxedSnapshot);
     const subject = `E2E inline image ${testInfo.project.name} ${Date.now()}`;
     const pngBase64 = readFileSync(INLINE_PNG).toString('base64');
 
@@ -102,7 +108,10 @@ test.describe('Compose inline image @user', () => {
       const evt = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
       el.dispatchEvent(evt);
     }, pngBase64);
-    await uploadAck;
+    const uploaded = await uploadAck;
+    expect(uploaded.ok()).toBe(true);
+    const blobPath = new URL(uploaded.url()).pathname;
+    expect(blobPath).toMatch(/^\/api\/blobs\/[a-f0-9]{64}$/);
 
     // The placeholder <img> is in the body, tagged with its upload id.
     await expect(body.locator('img[data-upload-id]')).toBeVisible({ timeout: 10000 });
@@ -118,7 +127,11 @@ test.describe('Compose inline image @user', () => {
     await page.getByRole('button', { name: /^sent/i }).click();
     await page.getByRole('button', { name: new RegExp(subject) }).first().click();
     await expect(page.getByRole('heading', { name: subject })).toBeVisible({ timeout: 35000 });
-    await assertEveryCardRendersInlineImage(page);
+    const downloaded = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === blobPath && response.request().method() === 'GET' && response.ok()
+    );
+    await assertEveryCardRendersInlineImage(page, pngBase64);
+    expect((await downloaded).headers()['content-type']).toMatch(/^image\/png\b/);
 
     // Also open the SAME message from the Inbox view explicitly — the locally-
     // delivered copy send()'s deliver() fan-out wrote — rather than inferring its
@@ -126,6 +139,6 @@ test.describe('Compose inline image @user', () => {
     await page.getByRole('button', { name: /^inbox/i }).click();
     await page.getByRole('button', { name: new RegExp(subject) }).first().click();
     await expect(page.getByRole('heading', { name: subject })).toBeVisible({ timeout: 35000 });
-    await assertEveryCardRendersInlineImage(page);
+    await assertEveryCardRendersInlineImage(page, pngBase64);
   });
 });

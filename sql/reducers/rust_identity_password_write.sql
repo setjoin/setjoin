@@ -35,10 +35,6 @@ BEGIN
         END IF;
         v_phase:='revoke';
         PERFORM revoke_user_sessions(p_user_id,'all','credential_change',NULL,NULL,NULL);
-        IF NULLIF(current_setting('app.rust_operation_id',true),'') IS NOT NULL THEN
-            INSERT INTO rust_operation_receipts(operation_id,family,command)
-            VALUES(current_setting('app.rust_operation_id')::uuid,'F21',CASE WHEN p_reset THEN 'password-reset' ELSE 'password-change' END);
-        END IF;
         RETURN jsonb_build_object('status','ok');
     EXCEPTION WHEN OTHERS THEN
         -- The exception subtransaction rolls back EVERY credential/revocation effect.

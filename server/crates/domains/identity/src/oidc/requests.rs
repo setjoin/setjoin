@@ -108,21 +108,16 @@ pub async fn bind_code(
     };
     let actor = setjoin_contracts::ids::ActorId::new(user).expect("positive stored user");
     let hash = Sha256::digest(code.as_bytes()).to_vec();
-    exec.clone()
-        .with_user_receipt(setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command: "oidc-code",
-        })
-        .run_user_command_contract(
-            actor,
-            operation,
-            &crate::sql::OIDC_REQUESTS_L88,
-            &[
-                (&request.id, Type::TEXT),
-                (&user, Type::INT8),
-                (&hash, Type::BYTEA),
-            ],
-            |rows| Ok(rows.len() == 1),
-        )
-        .await
+    exec.run_user_command_contract(
+        actor,
+        operation,
+        &crate::sql::OIDC_REQUESTS_L88,
+        &[
+            (&request.id, Type::TEXT),
+            (&user, Type::INT8),
+            (&hash, Type::BYTEA),
+        ],
+        |rows| Ok(rows.len() == 1),
+    )
+    .await
 }

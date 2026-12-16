@@ -306,7 +306,8 @@ test.describe('Accessibility basics (admin routes) @admin', () => {
       await expect(page.locator('main [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
 
       await expectAccessible(page, `admin ${route.path} (forced-colors)`);
-      const focusTarget = page.locator('main button, main input, main select, main a').first();
+      // The mobile hamburger is mounted but hidden at desktop widths.
+      const focusTarget = page.locator('main :is(button, input, select, a):visible').first();
       await expect(focusTarget).toBeVisible();
       await expectVisibleFocusOutline(page, focusTarget);
     });
@@ -364,6 +365,11 @@ test.describe('Accessibility basics (authenticated overlays) @user', () => {
       await expect(page.getByTestId('compose-screen')).toBeVisible();
       await expect(page.locator('.ProseMirror')).toBeVisible();
       await expectAccessible(page, `compose window (${theme})`);
+      await page.emulateMedia({ forcedColors: 'active' });
+      const compose = page.getByTestId('compose-screen');
+      await expectVisibleFocusOutline(page, compose.locator('.cp-input--select'));
+      await expectVisibleFocusOutline(page, compose.locator('.cp-input--subject'));
+      await expectVisibleFocusOutline(page, compose.locator('.cp-reveal-btn').first());
     });
   }
 });

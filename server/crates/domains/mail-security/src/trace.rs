@@ -1,6 +1,4 @@
-//! Slice `trace` (#327): Go's `admin.TraceHandler` (`List`, `Export`, `Timeline`) and
-//! `user.TraceHandler` (`GET /messages/{emailId}/trace`), with the shared
-//! `internal/delivery` read contract.
+//! Admin trace list, export and timeline, plus the mailbox delivery trace (#327).
 //!
 //! `message_trace` and `outbound_queue` carry no tenant column: the admin routes sit behind
 //! the console gate the adapter checks (`requireMailPerm` for list and timeline,
@@ -13,7 +11,7 @@ use setjoin_authz::principals::{AdminPermissionProof, ReadCapability, TxFactory}
 use setjoin_pg::{Row, StatementFailure};
 use std::collections::HashMap;
 
-/// `httputil.ParseLimitOffset(r, 50, 200)`.
+/// Trace pages default to 50 rows and are capped at 200.
 pub fn page(limit: &str, offset: &str) -> (i64, i64) {
     let limit = match atoi(limit) {
         Some(n) if (1..=200).contains(&n) => n,
@@ -23,7 +21,7 @@ pub fn page(limit: &str, offset: &str) -> (i64, i64) {
     (limit, offset)
 }
 
-/// `strconv.Atoi`: `None` on any syntax or range error.
+/// Reject malformed or out-of-range decimal integers.
 fn atoi(text: &str) -> Option<i64> {
     let digits = text
         .strip_prefix('-')
@@ -35,68 +33,8 @@ fn atoi(text: &str) -> Option<i64> {
     text.strip_prefix('+').unwrap_or(text).parse().ok()
 }
 
-/// Go's `time.Parse(time.RFC3339, text)`: the instant as a PostgreSQL timestamptz literal
-/// (fraction cut to microseconds as pgx encodes), `None` when Go would refuse it.
-pub fn go_rfc3339(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let digits = |from: usize, len: usize| -> Option<u32> {
-        let part = text.get(from..from + len)?;
-        part.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
-    let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => 28 + u32::from(leap),
-        _ => return None,
-    };
-    if day < 1 || day > days || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let mut at = 19;
-    let mut fraction = String::new();
-    if matches!(b[at], b'.' | b',') && b.get(at + 1).is_some_and(u8::is_ascii_digit) {
-        at += 1;
-        while b.get(at).is_some_and(u8::is_ascii_digit) {
-            fraction.push(b[at] as char);
-            at += 1;
-        }
-        fraction.truncate(6);
-    }
-    let zone = text.get(at..)?;
-    let valid = zone == "Z"
-        || (zone.len() == 6
-            && matches!(zone.as_bytes()[0], b'+' | b'-')
-            && zone.as_bytes()[3] == b':'
-            && zone[1..3].bytes().all(|c| c.is_ascii_digit())
-            && zone[4..6].bytes().all(|c| c.is_ascii_digit())
-            && zone[1..3].parse::<u32>().ok()? <= 23
-            && zone[4..6].parse::<u32>().ok()? <= 59);
-    if !valid {
-        return None;
-    }
-    let fraction = if fraction.is_empty() {
-        String::new()
-    } else {
-        format!(".{fraction}")
-    };
-    Some(format!("{}{fraction}{zone}", &text[..19]))
-}
-
-/// The seven query-string filters shared by list and export (decoded text).
+/// List and export share these filters. The HTTP adapter supplies validated
+/// UTC timestamps at PostgreSQL microsecond precision for any date bounds.
 #[derive(Default)]
 pub struct Filters {
     pub from: String,
@@ -104,8 +42,8 @@ pub struct Filters {
     pub subject: String,
     pub event: String,
     pub status: String,
-    pub date_from: String,
-    pub date_to: String,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
 }
 
 struct BoundFilters {
@@ -114,8 +52,6 @@ struct BoundFilters {
     event: String,
     status: String,
     subject_pat: String,
-    date_from: Option<String>,
-    date_to: Option<String>,
 }
 
 fn bind_filters(f: &Filters) -> BoundFilters {
@@ -137,16 +73,10 @@ fn bind_filters(f: &Filters) -> BoundFilters {
         } else {
             format!("%{}%", f.subject)
         },
-        date_from: (!f.date_from.is_empty())
-            .then(|| go_rfc3339(&f.date_from))
-            .flatten(),
-        date_to: (!f.date_to.is_empty())
-            .then(|| go_rfc3339(&f.date_to))
-            .flatten(),
     }
 }
 
-/// `json.RawMessage` as `json.Marshal` writes it: whitespace outside strings removed.
+/// Compact the details JSON without changing whitespace inside strings.
 fn compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut in_string, mut escaped) = (false, false);
@@ -170,7 +100,7 @@ fn compact(text: &str) -> String {
     out
 }
 
-/// `GET /admin/trace`: `{records, total, limit, offset}`; any query error is Go's 500.
+/// GET /admin/trace returns a page of records. A query failure returns 500.
 pub async fn admin_list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -189,8 +119,8 @@ pub async fn admin_list(
                 &b.event,
                 &b.status,
                 &b.subject_pat,
-                &b.date_from,
-                &b.date_to,
+                &filters.date_from,
+                &filters.date_to,
             ],
         )
         .await?
@@ -199,7 +129,7 @@ pub async fn admin_list(
         .ok_or_else(invalid)?;
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::TRACE_ADMIN_LIST,
             &[
                 &b.from_pat,
@@ -207,8 +137,8 @@ pub async fn admin_list(
                 &b.event,
                 &b.status,
                 &b.subject_pat,
-                &b.date_from,
-                &b.date_to,
+                &filters.date_from,
+                &filters.date_to,
                 &limit,
                 &offset,
             ],
@@ -217,9 +147,8 @@ pub async fn admin_list(
     tx.finish().await?;
     let mut records = vec![];
     for row in &rows {
-        // Go skips a row whose Scan fails; every column here is scannable.
         let Ok(id) = row.try_get::<_, i64>(0) else {
-            continue;
+            return Err(invalid());
         };
         let (Ok(message), Ok(event), Ok(from), Ok(rcpt), Ok(host), Ok(details), Ok(at)) = (
             row.try_get::<_, String>(1),
@@ -230,7 +159,7 @@ pub async fn admin_list(
             row.try_get::<_, Option<String>>(6),
             row.try_get::<_, String>(7),
         ) else {
-            continue;
+            return Err(invalid());
         };
         let mut record = format!(
             "{{\"id\":{id},\"messageId\":{},\"event\":{},\"fromAddr\":{},\"rcptAddr\":{}",
@@ -254,8 +183,8 @@ pub async fn admin_list(
     )))
 }
 
-/// `GET /admin/trace/export`: Go's CSV (header row written as is, data cells
-/// formula-neutralised), capped at 10 000 rows.
+/// GET /admin/trace/export returns a fixed CSV header and up to 10,000 rows
+/// with formula-neutralised cells.
 pub async fn admin_export(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -264,7 +193,7 @@ pub async fn admin_export(
     let b = bind_filters(filters);
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::TRACE_ADMIN_EXPORT,
             &[
                 &b.from_pat,
@@ -272,28 +201,16 @@ pub async fn admin_export(
                 &b.event,
                 &b.status,
                 &b.subject_pat,
-                &b.date_from,
-                &b.date_to,
+                &filters.date_from,
+                &filters.date_to,
             ],
         )
-        .await;
-    let _ = tx.finish().await;
-    let rows = match rows {
-        Ok(rows) => rows,
-        // pgx prepares the statement before binding: a data exception (invalid UTF-8 or NUL in a
-        // filter) surfaces on the iteration Go never checks, so the download is header only.
-        Err(e) if e.sqlstate.as_deref().is_some_and(|c| c.starts_with("22")) => vec![],
-        Err(e) => return Err(e),
-    };
-    Ok(export_csv(&rows))
+        .await?;
+    tx.finish().await?;
+    export_csv(&rows)
 }
 
-/// The header-only download Go sends when the query fails during iteration.
-pub fn export_empty() -> String {
-    export_csv(&[])
-}
-
-fn export_csv(rows: &[Row]) -> String {
+fn export_csv(rows: &[Row]) -> Result<String, StatementFailure> {
     let header: Vec<String> = [
         "message_id",
         "event",
@@ -317,7 +234,7 @@ fn export_csv(rows: &[Row]) -> String {
             row.try_get::<_, Option<String>>(5),
             row.try_get::<_, String>(6),
         ) else {
-            continue;
+            return Err(invalid());
         };
         let cells: Vec<String> = [
             message,
@@ -333,7 +250,7 @@ fn export_csv(rows: &[Row]) -> String {
         .collect();
         out += &setjoin_contracts::csv::record(&cells);
     }
-    out
+    Ok(out)
 }
 
 // ---- internal/delivery ----
@@ -342,12 +259,12 @@ struct Latest {
     mx_host: Option<String>,
     code: Option<i32>,
     text: Option<String>,
-    at: Option<String>,
+    at: String,
     outcome: String,
 }
 struct Attempt {
     n: i32,
-    at: Option<String>,
+    at: String,
     mx_host: Option<String>,
     code: Option<i32>,
     text: Option<String>,
@@ -405,7 +322,7 @@ fn attempt_json(a: &Attempt) -> String {
     format!(
         "{{\"n\":{},\"at\":{},\"mxHost\":{},\"smtpCode\":{},\"smtpText\":{},\"outcome\":{},\"tls\":{}}}",
         a.n,
-        opt_str(&a.at),
+        s(&a.at),
         opt_str(&a.mx_host),
         opt_num(a.code),
         opt_str(&a.text),
@@ -427,7 +344,7 @@ fn recipient_json(r: &Recipient) -> String {
     )
 }
 
-fn decode_latest(rows: &[Row]) -> HashMap<String, Latest> {
+fn decode_latest(rows: &[Row]) -> Result<HashMap<String, Latest>, StatementFailure> {
     let mut out = HashMap::new();
     for row in rows {
         let (Ok(email), Ok(mx_host), Ok(code), Ok(text), Ok(at), Ok(outcome)) = (
@@ -435,10 +352,10 @@ fn decode_latest(rows: &[Row]) -> HashMap<String, Latest> {
             row.try_get::<_, Option<String>>(1),
             row.try_get::<_, Option<i32>>(2),
             row.try_get::<_, Option<String>>(3),
-            row.try_get::<_, Option<String>>(4),
+            row.try_get::<_, String>(4),
             row.try_get::<_, String>(5),
         ) else {
-            return out;
+            return Err(invalid());
         };
         out.insert(
             email,
@@ -451,23 +368,23 @@ fn decode_latest(rows: &[Row]) -> HashMap<String, Latest> {
             },
         );
     }
-    out
+    Ok(out)
 }
 
-fn decode_history(rows: &[Row]) -> HashMap<String, Vec<Attempt>> {
+fn decode_history(rows: &[Row]) -> Result<HashMap<String, Vec<Attempt>>, StatementFailure> {
     let mut out: HashMap<String, Vec<Attempt>> = HashMap::new();
     for row in rows {
         let (Ok(email), Ok(n), Ok(at), Ok(mx_host), Ok(code), Ok(text), Ok(outcome), Ok(tls)) = (
             row.try_get::<_, String>(0),
             row.try_get::<_, i32>(1),
-            row.try_get::<_, Option<String>>(2),
+            row.try_get::<_, String>(2),
             row.try_get::<_, Option<String>>(3),
             row.try_get::<_, Option<i32>>(4),
             row.try_get::<_, Option<String>>(5),
             row.try_get::<_, String>(6),
             row.try_get::<_, bool>(7),
         ) else {
-            return out;
+            return Err(invalid());
         };
         out.entry(email).or_default().push(Attempt {
             n,
@@ -479,35 +396,29 @@ fn decode_history(rows: &[Row]) -> HashMap<String, Vec<Attempt>> {
             tls,
         });
     }
-    out
+    Ok(out)
 }
 
 async fn read_latest_admin(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     pk: i64,
-) -> HashMap<String, Latest> {
-    match factory
+) -> Result<HashMap<String, Latest>, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::TRACE_DELIVERY_LATEST_ADMIN, &[&pk])
-        .await
-    {
-        Ok(rows) => decode_latest(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_latest(&rows)
 }
 
 async fn read_history_admin(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     pk: i64,
-) -> HashMap<String, Vec<Attempt>> {
-    match factory
+) -> Result<HashMap<String, Vec<Attempt>>, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::TRACE_DELIVERY_HISTORY_ADMIN, &[&pk])
-        .await
-    {
-        Ok(rows) => decode_history(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_history(&rows)
 }
 
 async fn read_latest_user(
@@ -515,14 +426,11 @@ async fn read_latest_user(
     cap: &ReadCapability,
     pk: i64,
     mailbox: i64,
-) -> HashMap<String, Latest> {
-    match factory
+) -> Result<HashMap<String, Latest>, StatementFailure> {
+    let rows = factory
         .run_mailbox_read_contract(cap, &sql::TRACE_DELIVERY_LATEST_USER, &[&pk, &mailbox])
-        .await
-    {
-        Ok(rows) => decode_latest(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_latest(&rows)
 }
 
 async fn read_history_user(
@@ -530,20 +438,16 @@ async fn read_history_user(
     cap: &ReadCapability,
     pk: i64,
     mailbox: i64,
-) -> HashMap<String, Vec<Attempt>> {
-    match factory
+) -> Result<HashMap<String, Vec<Attempt>>, StatementFailure> {
+    let rows = factory
         .run_mailbox_read_contract(cap, &sql::TRACE_DELIVERY_HISTORY_USER, &[&pk, &mailbox])
-        .await
-    {
-        Ok(rows) => decode_history(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_history(&rows)
 }
 
 // ---- GET /admin/trace/{messageId} ----
 
-/// The ordered delivery timeline of one message. Any read error before the recipients is
-/// Go's 500; the per-recipient reads degrade.
+/// A timeline is complete only after its events and recipient history are available.
 pub async fn timeline(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -562,7 +466,7 @@ pub async fn timeline(
             row.try_get::<_, Option<String>>(4),
             row.try_get::<_, String>(5),
         ) else {
-            continue;
+            return Err(invalid());
         };
         events.push(format!(
             "{{\"event\":{},\"rcptAddr\":{},\"fromAddr\":{},\"remoteHost\":{},\"details\":{},\"occurredAt\":{}}}",
@@ -591,7 +495,7 @@ pub async fn timeline(
     let bad = |_| invalid();
     let status: String = row.try_get(0).map_err(bad)?;
     let attempts: i32 = row.try_get(1).map_err(bad)?;
-    let next: Option<String> = row.try_get(2).map_err(bad)?;
+    let next: String = row.try_get(2).map_err(bad)?;
     let last: Option<String> = row.try_get(3).map_err(bad)?;
     let rcpts: Vec<String> = row.try_get(4).map_err(bad)?;
     let queued: String = row.try_get(5).map_err(bad)?;
@@ -599,7 +503,7 @@ pub async fn timeline(
     out += &format!(
         "\"queue\":{{\"status\":{},\"attemptCount\":{attempts},\"nextAttemptAt\":{},\"lastError\":{},\"rcptAddrs\":[{}],\"queuedAt\":{}}},\"multiRecipient\":{}",
         s(&status),
-        opt_str(&next),
+        s(&next),
         opt_str(&last),
         rcpts.iter().map(|r| s(r)).collect::<Vec<_>>().join(","),
         s(&queued),
@@ -607,8 +511,8 @@ pub async fn timeline(
     );
     if let Some(pk) = pk {
         let overall = overall_status(&status);
-        let latest = read_latest_admin(factory, admin, pk).await;
-        let history = read_history_admin(factory, admin, pk).await;
+        let latest = read_latest_admin(factory, admin, pk).await?;
+        let history = read_history_admin(factory, admin, pk).await?;
         let (recipients, expired) = if latest.is_empty() && is_terminal(&overall) {
             (vec![], true)
         } else {
@@ -675,7 +579,7 @@ fn recipients(
                 r.code = l.code;
                 r.text = l.text;
                 if r.status == "delivered" {
-                    r.delivered_at = delivered.cloned().or(l.at);
+                    r.delivered_at = delivered.cloned().or(Some(l.at));
                 }
                 if r.status == "deferred" {
                     r.next_attempt_at = next.cloned();
@@ -697,8 +601,8 @@ pub struct Owned {
     pub subject: String,
 }
 
-/// `ResolveOwnedMessage`: the message only when it sits in one of the user's mailboxes
-/// (R1); `Ok(None)` is Go's IDOR-safe 404.
+/// Only read messages owned by one of the user's mailboxes (R1).
+/// Missing and inaccessible messages both return 404.
 pub async fn owned(
     factory: &TxFactory,
     cap: &ReadCapability,
@@ -721,25 +625,25 @@ pub async fn owned(
     }))
 }
 
-/// `isSentMessage`: any error reads as inbound.
-pub async fn is_sent(factory: &TxFactory, cap: &ReadCapability, om: &Owned) -> bool {
-    let at = om.received_at;
-    let Ok(rows) = factory
+/// The absence of a Sent label means inbound only after a successful lookup.
+pub async fn is_sent(
+    factory: &TxFactory,
+    cap: &ReadCapability,
+    om: &Owned,
+) -> Result<bool, StatementFailure> {
+    let rows = factory
         .run_mailbox_read_contract(
             cap,
             &sql::TRACE_USER_IS_SENT,
-            &[&om.pk, &at, &om.mailbox_id],
+            &[&om.pk, &om.received_at, &om.mailbox_id],
         )
-        .await
-    else {
-        return false;
-    };
+        .await?;
     rows.first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false)
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())
 }
 
-/// `user.sanitizeFilename`: every rune outside `[A-Za-z0-9._-]` becomes `_`, 100 bytes max.
 fn sanitize_filename(subject: &str) -> String {
     let mut out: String = subject
         .chars()
@@ -769,32 +673,31 @@ pub fn download_url(base: &str, om: &Owned) -> String {
 }
 
 /// `writeOutbound`: the per-recipient delivery view of a Sent message.
-pub async fn outbound(factory: &TxFactory, cap: &ReadCapability, om: &Owned, base: &str) -> String {
-    // readOutboundQueue
+pub async fn outbound(
+    factory: &TxFactory,
+    cap: &ReadCapability,
+    om: &Owned,
+    base: &str,
+) -> Result<String, StatementFailure> {
     let queue = factory
         .run_mailbox_read_contract(
             cap,
             &sql::TRACE_USER_OUTBOUND_QUEUE,
             &[&om.pk, &om.mailbox_id],
         )
-        .await
-        .ok()
-        .and_then(|rows| {
-            let row = rows.first()?;
-            Some((
-                row.try_get::<_, String>(0).ok()?,
-                row.try_get::<_, Option<String>>(1).ok()?,
-                row.try_get::<_, Option<String>>(2).ok()?,
-                row.try_get::<_, Vec<String>>(3).ok()?,
-            ))
-        });
-    let found = queue.is_some();
-    let (mut overall, next, delivered, rcpts) = match queue {
-        Some((status, next, delivered, rcpts)) => (overall_status(&status), next, delivered, rcpts),
-        None => (String::new(), None, None, vec![]),
+        .await?;
+    let found = !queue.is_empty();
+    let (mut overall, next, delivered, rcpts) = if let Some(row) = queue.first() {
+        let status: String = row.try_get(0).map_err(|_| invalid())?;
+        let next: String = row.try_get(1).map_err(|_| invalid())?;
+        let delivered: Option<String> = row.try_get(2).map_err(|_| invalid())?;
+        let rcpts: Vec<String> = row.try_get(3).map_err(|_| invalid())?;
+        (overall_status(&status), Some(next), delivered, rcpts)
+    } else {
+        (String::new(), None, None, vec![])
     };
-    let latest = read_latest_user(factory, cap, om.pk, om.mailbox_id).await;
-    let history = read_history_user(factory, cap, om.pk, om.mailbox_id).await;
+    let latest = read_latest_user(factory, cap, om.pk, om.mailbox_id).await?;
+    let history = read_history_user(factory, cap, om.pk, om.mailbox_id).await?;
     let list = if found && latest.is_empty() && is_terminal(&overall) {
         vec![]
     } else {
@@ -812,12 +715,12 @@ pub async fn outbound(factory: &TxFactory, cap: &ReadCapability, om: &Owned, bas
     if overall.is_empty() {
         overall = derive_overall(&list).to_owned();
     }
-    done(format!(
+    Ok(done(format!(
         "{{\"direction\":\"outbound\",\"auth\":{{}},\"raw\":{{\"url\":{},\"sizeBytes\":0}},\"overallStatus\":{},\"recipients\":[{}]}}",
         s(&download_url(base, om)),
         s(&overall),
         list.iter().map(recipient_json).collect::<Vec<_>>().join(",")
-    ))
+    )))
 }
 
 /// `deriveOverallStatus`, worst first.
@@ -849,23 +752,6 @@ mod tests {
         assert_eq!(page("201", "-3"), (50, 0));
         assert_eq!(page("+5", "9999999"), (5, 1_000_000));
         assert_eq!(page("0x10", "1e3"), (50, 0));
-    }
-
-    #[test]
-    fn go_rfc3339_follows_time_parse() {
-        assert_eq!(
-            go_rfc3339("2026-10-01T10:00:00Z").as_deref(),
-            Some("2026-10-01T10:00:00Z")
-        );
-        assert_eq!(
-            go_rfc3339("2026-10-01T10:00:00.123456789+02:00").as_deref(),
-            Some("2026-10-01T10:00:00.123456+02:00")
-        );
-        assert_eq!(go_rfc3339("2026-02-30T10:00:00Z"), None);
-        assert_eq!(go_rfc3339("2026-10-01 10:00:00Z"), None);
-        assert_eq!(go_rfc3339("2026-10-01T10:00:60Z"), None);
-        assert_eq!(go_rfc3339("2026-10-01T10:00:00"), None);
-        assert_eq!(go_rfc3339("2026-10-01T10:00:00+24:00"), None);
     }
 
     #[test]

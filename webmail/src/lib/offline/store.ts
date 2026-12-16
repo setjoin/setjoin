@@ -1,4 +1,4 @@
-import type { OfflineDbBridge } from '$lib/native/types';
+import { BRIDGE_VERSION, type OfflineDbBridge } from '$lib/native/types';
 import { makeNativeStore } from './store-native';
 import type { CommitMailPage } from './mailPagePersistence';
 import type { SyncCheckpoint } from './work-contract';
@@ -126,10 +126,12 @@ export interface OfflineStore {
 
 function nativeDb(): OfflineDbBridge | null {
 	if (typeof window === 'undefined') return null;
-	return window.setjoinNative?.db ?? null;
+	const bridge = window.setjoinNative;
+	if (bridge?.version !== BRIDGE_VERSION || !bridge.capabilities?.includes('mailDb')) return null;
+	return bridge.db ?? null;
 }
 
-/** True only in a native shell that injected the db bridge. Browser => false. */
+/** Requires the current native mail bridge, including the managed store contract. Browser => false. */
 export function isOfflineAvailable(): boolean {
 	return nativeDb() !== null;
 }

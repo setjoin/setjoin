@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+case "$1" in
+configure)
+	exec /usr/local/lib/setjoin/package-postinstall.sh /usr/lib/setjoin/packages/@VERSION@-@ARCH@
+	;;
+esac

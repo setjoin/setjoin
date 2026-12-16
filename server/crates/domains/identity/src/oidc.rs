@@ -6,20 +6,11 @@ mod requests;
 pub use requests::{bind_code, request, Authorization};
 mod crypto;
 pub use crypto::CodeCipher;
-mod grants;
-mod operations;
-pub use operations::{lookup_authorization, lookup_operation, Operation};
 mod consumers;
+mod grants;
 pub use consumers::{access, authenticate, end_session, introspect, revoke, userinfo};
 pub use grants::{code_exchange, refresh_exchange, OAuthError, TokenReply};
 use setjoin_pg::{AuthDb, Type};
-
-/// Go schema's scalar decoder uses the last value, unlike URL.Query.Get.
-pub fn form_last(raw: &str) -> std::collections::BTreeMap<String, String> {
-    form_urlencoded::parse(raw.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
-}
 
 /// Go url.Values.Encode ordering and application/x-www-form-urlencoded bytes.
 pub fn query_response(uri: &str, fields: &[(&str, &str)], fragment: bool) -> String {
@@ -30,9 +21,7 @@ pub fn query_response(uri: &str, fields: &[(&str, &str)], fragment: bool) -> Str
     let mut pairs: Vec<(String, String)> = if fragment {
         Vec::new()
     } else {
-        form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect()
+        setjoin_http_wire::query::parse_query(Some(query)).0
     };
     pairs.retain(|(k, _)| !fields.iter().any(|(name, _)| *name == k));
     pairs.extend(
@@ -121,10 +110,6 @@ pub async fn create_request(
     exec.run_protocol_command_contract(
         &format!("oidc-client:{}", client.id),
         operation,
-        setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command: "oidc-authorize",
-        },
         &crate::sql::OIDC_L104,
         &[
             (&id, Type::TEXT),
@@ -175,25 +160,20 @@ pub async fn complete_request(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    exec.clone()
-        .with_user_receipt(setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command: "oidc-complete",
-        })
-        .run_user_command_contract(
-            actor,
-            operation,
-            &crate::sql::OIDC_L139,
-            &[
-                (&id, Type::TEXT),
-                (&session.user(), Type::INT8),
-                (&time, Type::TIMESTAMPTZ),
-                (&acr, Type::TEXT),
-                (&amr, Type::TEXT_ARRAY),
-            ],
-            |rows| Ok(rows.len() == 1),
-        )
-        .await
+    exec.run_user_command_contract(
+        actor,
+        operation,
+        &crate::sql::OIDC_L139,
+        &[
+            (&id, Type::TEXT),
+            (&session.user(), Type::INT8),
+            (&time, Type::TIMESTAMPTZ),
+            (&acr, Type::TEXT),
+            (&amr, Type::TEXT_ARRAY),
+        ],
+        |rows| Ok(rows.len() == 1),
+    )
+    .await
 }
 
 pub fn valid_origins(configured: &str) -> bool {
@@ -295,13 +275,7 @@ pub fn metadata(hostname: &str) -> String {
 }
 
 pub fn discovery(hostname: &str) -> String {
-    discovery_values(hostname)
-        .to_string()
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    discovery_values(hostname).to_string()
 }
 fn discovery_values(hostname: &str) -> serde_json::Value {
     let base = format!("https://{hostname}");

@@ -25,7 +25,7 @@ pub use setjoin_edge_contract::generated::{
     AdminAgentFeatureSetRequest, AdminAgentGrantRevokeRequest, AdminAgentOAuthClientRevokeRequest,
     AdminAgentOAuthClientUpsertRequest, AdminAgentPolicySetRequest,
 };
-use setjoin_pg::{AuditEvent, CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{AuditEvent, CommandOutcome, Rejection, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 use crate::actions::validate_uuid_param;
@@ -86,13 +86,6 @@ fn envelope(
     }
 }
 
-fn receipt(command: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command,
-    }
-}
-
 fn invalid_result(message: &str) -> StatementFailure {
     StatementFailure {
         sqlstate: None,
@@ -105,9 +98,7 @@ fn map_outcome<T>(outcome: CommandOutcome<T, StatementFailure>) -> Result<T, Age
     match outcome {
         CommandOutcome::Committed(value) => Ok(value),
         CommandOutcome::RolledBack(rej) => Err(map_rejection(rej)),
-        CommandOutcome::Unknown { operation } => Err(AgentError::Unavailable(format!(
-            "command outcome unknown: {operation:?}"
-        ))),
+        CommandOutcome::Unknown { operation } => Err(AgentError::UnknownOutcome(operation)),
     }
 }
 
@@ -132,14 +123,16 @@ fn map_failure(failure: StatementFailure) -> AgentError {
 }
 
 fn parse_json_rows<T: DeserializeOwned>(rows: &[Row]) -> Result<T, StatementFailure> {
-    let row = rows
-        .first()
-        .ok_or_else(|| invalid_result("missing reducer response row"))?;
+    use setjoin_contracts::json::{parse_json, Object};
+    let [row] = rows else {
+        return Err(invalid_result("expected one reducer response row"));
+    };
     let raw: String = row
         .try_get(0)
         .map_err(|_| invalid_result("invalid reducer text column"))?;
-    serde_json::from_str::<T>(&raw)
-        .map_err(|e| invalid_result(&format!("invalid reducer JSON payload: {e}")))
+    parse_json::<Object<T>>(raw.as_bytes())
+        .map(|Object(value)| value)
+        .map_err(|_| invalid_result("invalid reducer JSON payload"))
 }
 
 fn trim_opt(s: Option<&str>) -> Option<String> {
@@ -221,7 +214,6 @@ pub async fn set_feature(
             deadline(),
             &sql::ADMIN_FEATURE_SET,
             &[&req.enabled, &reason, &ip_opt],
-            Some(receipt("agent_admin_feature_set")),
             |rows, _audited| parse_json_rows::<AdminAgentFeatureSetResponse>(&rows),
         )
         .await;
@@ -293,7 +285,6 @@ pub async fn set_policy(
                 &reason,
                 &ip_opt,
             ],
-            Some(receipt("agent_admin_policy_set")),
             |rows, _audited| parse_json_rows::<AdminAgentPolicySetResponse>(&rows),
         )
         .await;
@@ -345,7 +336,6 @@ pub async fn upsert_client(
                 &reason,
                 &ip_opt,
             ],
-            Some(receipt("agent_admin_oauth_client_upsert")),
             |rows, _audited| parse_json_rows::<AdminAgentOAuthClientResponse>(&rows),
         )
         .await;
@@ -381,7 +371,6 @@ pub async fn revoke_client(
             deadline(),
             &sql::ADMIN_OAUTH_CLIENT_REVOKE,
             &[&client_id, &revoke_active_grants, &reason, &ip_opt],
-            Some(receipt("agent_admin_oauth_client_revoke")),
             |rows, _audited| parse_json_rows::<AdminAgentOAuthClientRevokeResponse>(&rows),
         )
         .await;
@@ -458,7 +447,6 @@ pub async fn revoke_grant(
             deadline(),
             &sql::ADMIN_GRANT_REVOKE,
             &[&perms_owned, &grant_id, &reason, &ip_opt],
-            Some(receipt("agent_admin_grant_revoke")),
             |rows, _audited| parse_json_rows::<AdminAgentGrantRevokeResponse>(&rows),
         )
         .await;
@@ -573,6 +561,22 @@ pub fn audit_entries_to_csv(entries: &[AdminAgentAuditEntry]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unknown_admin_and_personal_operations_preserve_the_same_identifier() {
+        let operation = OperationId([0xab; 16]);
+        let error = map_outcome::<()>(CommandOutcome::Unknown { operation })
+            .expect_err("unknown admin commit");
+        let personal = crate::unwrap_user_outcome::<()>(CommandOutcome::Unknown { operation })
+            .expect_err("unknown personal commit");
+        assert_eq!(error, personal);
+        assert_eq!(personal, AgentError::UnknownOutcome(operation));
+        let other = map_outcome::<()>(CommandOutcome::Unknown {
+            operation: OperationId([0xcd; 16]),
+        })
+        .expect_err("different unknown admin commit");
+        assert_ne!(error, other);
+    }
 
     #[test]
     fn csv_export_escapes_spreadsheet_formulas() {

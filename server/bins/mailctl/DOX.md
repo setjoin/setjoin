@@ -1,280 +1,279 @@
-# Rust mailctl — process-boundary ports (#352–#355)
+# mailctl
 
-Standalone `mailctl` binary; `main.rs` only dispatches to the library. Rust replaces the shipped CLI in #355; frozen Go
-`mailctl/` remains an oracle source. No runtime
-fallback invokes Go. Database access uses setjoin-pg; no server-family dependencies belong here.
+`main.rs` dispatches to the standalone CLI library. This binary uses setjoin-pg
+for operator database access. Server-family dependencies belong in the server.
 
-## Fixed command split
+## Commands
 
-The issue is read-only for this implementer; this is the fixed scope handoff for
-#352/#353 (27 Go REST groups, with backup assigned separately):
-
-- Part A (#352), 13 groups, all actions: `user`, `domain`, `health`, `webhook`,
-  `config`, `migration`, `auto-update`, `system`, `tls`, `spam`, `storage`, `ad`,
+- Part A (#352), 12 groups, all actions `user`, `domain`, `health`, `webhook`,
+  `config`, `migration`, `system`, `tls`, `spam`, `storage`, `ad`,
   `ldap`. Also the argv/help/version shell and shared REST/config reader.
-- Part B (#353), 13 groups, all actions: `mailbox`, `upgrade`, `ca`, `eap`,
+- Part B (#353), 12 groups, all actions `mailbox`, `ca`, `eap`,
   `device`, `policy`, `quarantine`, `identity`, `feature`, `office`, `audit`,
-  `approval`, `role`; also `login` and `logout` (credential configuration).
+  `approval`, `role`, plus `login` and `logout` (credential configuration).
 - #354: direct DB (`schema`, `bootstrap-admin`, `scim`, `smime`, `push`, `sources`).
 - #355: `backup`, `backup-db`, `restore`, backup worker and release replacement.
 - #355 also owns all offline tools: `dane`, `entitlement`, `exchange-a0`, `exchange`.
 
-Full top-level and subcommand help deliberately retain Go's surface (including
-its obsolete argv-password examples). Production builds and releases use this
-whole binary; they never invoke the frozen Go CLI.
+## API and operator configuration
 
-## Process oracle
+REST requests use `/api` except for explicit absolute route prefixes.
+Bearer precedence is `MAILCTL_TOKEN`, `MAILCTL_API_KEY`, config token, then
+config API key. Requests do not accept credentials in argv. The client retains
+bounded RFC 9457 problem details for command-specific exit codes. Responses
+that require JSON must contain a single valid UTF-8 document with unique object
+keys. Ordinary JSON uses serde_json and keeps wide integer IDs exact. Unicode,
+`<`, `>` and `&` print literally in ordinary JSON. Human output uses unquoted
+strings and JSON for structured values. Signed artifacts have their own byte
+contracts described below.
 
-`cargo test -p setjoin-mailctl --test oracle` launches `tests/oracle.py replay`
-against the compiled Rust binary. No Go toolchain or database is needed. Each
-case runs against a loopback fake HTTP server and compares
-argv-to-request (method, path, end-to-end headers, exact body), stdout, stderr
-and exit status with frozen-Go recordings under `tests/goldens/`.
-Transport headers (Host/port, User-Agent, Accept, Accept-Encoding, Connection,
-Content-Length) are excluded; auth and Content-Type remain compared. Only the
-private home path, assigned loopback port and explicitly selected random private
-artifact basename are normalized in diagnostics.
-Nondeterministic multi-column Go map-table order is compared by column identity;
-JSON bytes and all deterministic text remain exact.
+`~/.mailctl/config.yaml` uses the OS account home and falls back to `HOME`.
+Login disables terminal echo for the password and writes mode 0600. Logout
+clears auth fields. The serde-saphyr decoder maps YAML null to empty fields.
+See `client::tests` for multiple documents, tab placement and version directives.
+Global flags consume the leading post-action prefix. A command-local flag
+ends that prefix and preserves any applied global flags. Command flags stop
+at the first positional argument except that `user password` allows flags
+after the email. Some commands require `--yes -- <local flags>`.
 
-`MAILCTL_CASE=<name>` selects one tracer slice. Record only with:
-`python3 tests/oracle.py record /absolute/go-mailctl --output /new/empty/dir`.
-The recorder refuses a populated directory; replay cannot change recordings.
-Build the unmodified Go source with `CGO_ENABLED=0` (as cross-builds do).
-Go resolves the OS account home through `/etc/passwd` before falling back to
-`HOME`. The original config-home cases record that it ignores an overridden
-HOME for an existing account. Actual private-config cases use UID 65532 with no
-passwd entry, so both binaries use the disposable HOME. These cases require
-Linux/root (the verification image's normal user); absence fails rather than
-skipping. Temp directories explicitly use `/tmp`, since inherited TMPDIR may be
-under `/root`. Fixtures contain synthetic credentials only. No test writes an
-operator config; the original-account cases require no pre-existing config.
-Keep receipt hashes of the Go source/binary and corpus.
+`src/part_b.rs` dispatches Part B, including the identity commands owned by
+`src/identity.rs`. Generation checks, idempotency keys, step-up challenges,
+polling, structured problem exits and bounded downloads run through the API.
+`identity_checks.rs` and `identity_source_doc.rs` validate identity documents.
+Exports and diagnostics verify checksums and refuse non-regular destinations
+and symlinks. Publication uses a same-directory temporary file, chmod 0600,
+fsync, atomic publication and cleanup.
 
-## Contracts
+`wire_b.rs` defines typed output fields, null defaults, omissions and raw JSON
+slots. Edit it and the runtime flag declarations directly. `flags_b.json`
+defines 91 local flag sets. Keep flag type, help, exit code and stream behavior
+covered for each command. `ca_schema.rs` owns offline CA validation and
+`ca_errors.json` supplies the operator diagnostics.
 
-REST uses `/api` except Go's pinned prefixes, bearer precedence
-`MAILCTL_TOKEN` > `MAILCTL_API_KEY` > config token > config API key, JSON bodies
-and Go's bounded RFC7807 errors. Request credentials never come from argv.
-The CLI reads `~/.mailctl/config.yaml`. Login reads the password from a terminal
-with echo disabled and writes the Go-compatible YAML at mode 0600; logout clears
-its auth fields. Both use the OS account home before the HOME fallback.
-The config decoder is `serde-saphyr` (safe Rust; `serde_yaml`/`unsafe-libyaml`
-removed, #388). It decodes as Go's yaml.v3 does, YAML nulls included, except
-three pinned edge cases (multiple documents, a tab before a block key,
-`%YAML 1.2`). `client::tests` holds the Go-recorded table.
-Global flags parse only leading post-action arguments, including Go's partial
-parse before an unknown subcommand flag. Command-local flagsets stop at the
-first positional except `user password`, whose flags may follow the email.
-Confirmation prompts and per-command quiet/JSON quirks follow frozen Go.
+## User commands
 
-## Verification and provenance
+`user create` maps `--display` to `displayName`. Read the password from
+`--password-file` (a regular 0600 file) or `--password-stdin`. The
+`user password` command uses the corresponding `--new-password-file` and
+`--new-password-stdin` options.
 
-The corpus covers every Part A and Part B action, global JSON/quiet variants, top-level
-and command-local help, incomplete/invalid arguments, HTTP denials, confirmation
-and cancellation, partial CSV failure, password-file permissions/symlinks and
-stdin bounds, credential precedence, JSON escaping, typed zero fields and Go's
-human numeric formatting. `process_oracle_rejects_request_stdout_and_exit_mutants`
-executes request, stdout, exit-status and file-permission mutants against real
-recordings to prove discrimination.
+`src/users.rs` resolves the email supplied to `user delete`, `user password` and
+`user quota` using the caller's scoped `GET /api/admin/users` directory.
+Directory access and the requested operation each require their own grants.
+The search includes display names and partial matches, so the CLI checks every
+page for exactly one complete email match ignoring ASCII case. Missing,
+ambiguous and invalid IDs stop the command before a write.
 
-Frozen source: commit `9ea7da184425b52ca7ab2555493028ba17b0cb84`, unmodified
-`mailctl/` and `shared/`. Build: `CGO_ENABLED=0 go build -o <oracle> .` in
-`mailctl/`, using `setjoin-ci-linux-tc:local-amd64` (Go 1.26.6).
-Exact recording inputs and corpus hashes: [tests/recording.json](tests/recording.json).
-Rust replays never need that Go binary; it is an ignored recording-time artifact.
+`user bulk-create` reads [UTF-8 CSV records](../../crates/contracts/DOX.md#csv-records).
+The first column is `email`. Include `password` and optionally `display_name`,
+`is_local_admin` or `quota_bytes`. The matching camelCase column names
+`displayName`, `isLocalAdmin` and `quotaBytes` are also accepted. The CLI
+sends one user creation request per valid row. Positive quota bytes require
+a separate PUT to the quota endpoint using the new user ID. A failed quota
+update leaves that account in place. Correct its quota with `user quota set`.
+The summary counts the created account and reports its failed quota update
+separately. Row failures go to stderr. The CLI continues with subsequent rows
+and exits unsuccessfully if any row failed.
 
-Verification: the workspace includes this crate automatically in
-`bash scripts/guards/check-server-rust.sh`. Also run `cargo fmt --check` and
-`cargo clippy -p setjoin-mailctl --all-targets -- -D warnings` in the workspace,
-and `bash scripts/guards/check-agent-context-budget.sh` at the repository root.
+## Process tests
+
+Run the server workspace checks including `cargo fmt --check` and
+`cargo clippy -p setjoin-mailctl --all-targets -- -D warnings`.
+`cargo test -p setjoin-mailctl --test suite_misc -- --test-threads=1` launches
+the compiled CLI and the independent search and work-queue database cases.
+Use the assigned disposable database and Linux verification image. Tests use
+only synthetic credentials. Do not run against an existing operator config.
+
+`tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
+followed by the absolute binary path. The three input files `cases.json`,
+`cases-b.json` and `cases-c.json` supply 274, 984 and 31 invocations.
+The command checks use loopback HTTP peers and verify the method, route,
+authorization, content type, audit and idempotency headers, exact request
+bytes, exit code, streams and file effects. Host, port and HTTP transport
+headers are outside the command contract. Check UUIDv4 values and matching
+header/body use before substituting generated values in diagnostics.
+`tests/operator_help.py` checks option inventories independently from
+shipped help descriptions. Denials must make no unexpected requests or writes.
+
+The eight account and PTY cases require Linux root in an isolated image and
+a free UID 65532 without a passwd entry. Use a private directory under `/tmp`
+so that UID can open it. Exercise both account-home precedence and the HOME
+fallback. Missing prerequisites fail the run. The self-test alters fresh
+observations to ensure an incorrect request, stream, status or mode fails.
+`wire_checks.py` covers malformed JSON and wide IDs in addition to those inputs.
 
 ## Direct database commands (#354)
 
-The process-boundary oracle in `tests/direct_db.py` replays frozen Go against an
-explicit disposable TEST_DB_DSN. `MAILCTL_DB_CASE` selects a tracer case.
-The shared setjoin-schema crate embeds migrations from the canonical Go SQL directory;
-the standalone binary needs no source checkout. Local operator credentials,
-selected with frozen Go's per-command precedence, supply administrative authority;
-these commands are never exposed as authenticated HTTP request adapters.
+Operator credentials are command-specific. Keep these operations outside
+authenticated HTTP request adapters. Run
+`cargo test -p setjoin-mailctl --test direct_db -- --test-threads=1` with
+`REQUIRE_DB=1` and an explicit disposable `TEST_DB_DSN`. Use Python 3,
+PostgreSQL 17 client tools, OpenSSL, libcrypto and libnghttp2. Run all DB
+lanes serially on the assigned database. `tests/direct_db.py verify <mailctl>`
+runs all 121 inputs in `direct_cases.py`. The self-test rejects altered database
+effects, stdout, stderr and exit status.
 
-SCIM calls `scim_token_create`/`scim_token_list` under the operator's DB_DSN.
-Bearer tokens are random 32-byte lowercase hex, bcrypt cost 10 (`$2a$`) plus
-an indexed SHA-256 lookup hash. Only stdout receives plaintext. The oracle
-checks both the stored bcrypt verifier and lookup against the printed token
-before replacing the random value; expiry is checked against argv before
-normalizing its timestamp. These writes have no audit/notify in frozen Go.
+SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
+The 32-byte token appears as lowercase hex only on stdout. Check both printed
+copies, the cost-10 bcrypt verifier, the SHA-256 lookup, source, policy and
+expiry against the database. Listings distinguish paused, revoked and expired
+tokens.
 
-Bootstrap calls `ensure_default_admin` under owner-first credentials, retaining
-its advisory lock and governed Super Admin grant. Password policy and reserved
-names match Go. Interactive input is hidden; noninteractive stdin is one bounded
-line. The oracle snapshots every public root table, comparing added/removed rows
-with bijective row-content-based generated-ID placeholders (including every FK)
-and verified-password/time placeholders. The initial quota date is checked
-against database CURRENT_DATE before normalization; certificate dates stay exact.
-Its only creation fixture requires an empty disposable database. It saves a full
-snapshot, then restores that same database's public schema after the case (plain
-pg_restore --clean cannot remove inherited partition constraints). No other
-database, role, container or operator configuration is modified.
+Bootstrap uses `ensure_default_admin` under owner-first credentials, retaining
+its advisory lock and governed Super Admin grant. Interactive input is hidden.
+Stdin accepts one bounded line. Tests require an empty disposable database
+and verify the stored password, grant, sender control, lifecycle, mailbox,
+address, folders, tag groups and quota reset date against `CURRENT_DATE`.
+Compare raw row multisets before inspecting generated IDs and timestamps.
+Refusal and rollback must leave every root table unchanged.
 
-`sources status|doctor` is read-only: connectivity-profile resolution, fixed-path
-Ubuntu/APT/Docker inventory and credential-presence-only external provider
-posture. `get_system_config` uses only DB_DSN; unavailable assist posture remains
-Go's warning. Repository resolution never chooses a public accelerator. Host
-files are size bounded and leaf symlinks are reported without following them.
-Cleanup defers SIGINT/SIGTERM until fixture restoration finishes. Run database
-lanes serially on the assigned database. Tests compare exact human/JSON output and verify fixture files are unchanged.
+`sources status|doctor` inventories Ubuntu, APT, Docker and connectivity
+profiles without writing files or configuration. Report only credential
+presence and redacted locations. `get_system_config` uses `DB_DSN`. Missing
+assist posture warns and doctor fails on blocking checks. Repository
+selection never picks a public accelerator automatically. Bound host file
+sizes and report leaf symlinks without following them.
 
-S/MIME imports keep Go's independent autocommit upsert and optional per-user
-set-default UPDATE. A failed default update warns after the cert has committed;
-there is no new transaction spanning those writes. Private keys use
-`pgp_sym_encrypt` with DB_ENCRYPTION_KEY as a bind parameter, never a session GUC.
-The oracle decrypts stored fixture keys byte-for-byte, preserves certificate
-validity dates and checks that another user's default/cert is untouched. Dry-run
-validates files without opening the database or resolving users, as Go actually
-does. All PEM/key material under `tests/fixtures` is synthetic test data.
+S/MIME import commits the upsert independently of the optional set-default
+update. A failed update warns after the certificate has committed. Bind
+`DB_ENCRYPTION_KEY` to `pgp_sym_encrypt`. The tests decrypt synthetic private
+keys, derive certificate validity dates with OpenSSL, and ensure the other
+user's certificate and default remain unchanged. Dry-run validates files
+without opening the database or resolving users.
 
-Push uses the shared setjoin-push transports. Device resolution runs in a single
-transaction with transaction-local `app.encryption_key`; only the selected user's
-unrevoked devices are decrypted. The transaction commits before outbound I/O.
-Unreadable devices are counted and logged without exposing tokens; sends have no
-DB write effects. Provider absence, OAuth diagnostics, partial send failures and
-zero-delivery exit status follow Go. No background worker changes belong here.
-
-The direct oracle requires Python 3, PostgreSQL client tools (`psql`, `pg_dump`,
-`pg_restore`), OpenSSL and system libcrypto/libnghttp2. It serializes by disposable
-DSN and restores its owned fixtures. Run `cargo test -p setjoin-mailctl --test
-direct_db` with REQUIRE_DB=1 and the assigned TEST_DB_DSN. Missing prerequisites,
-unavailable DB or unmatched selectors fail. Its `self-test` mode checks a matching
-baseline then proves DB-effect, stdout and exit-status mutants are rejected.
-Record only to a new directory; provenance is `tests/direct-recording.json`.
-
-Push peers are local, never forwarding proxies: OAuth JWT signatures are verified,
-APNs uses HTTP/2 with verified client-certificate authentication, and Web Push is
-authenticated/decrypted under RFC 8291 and its VAPID signature verified. A Go
-build overlay (`tests/record_overlay.py`) changes only APNs dial destination and
-the injected Web Push HTTP transport. Rust's matching `oracle-loopback` feature
-is enabled by a dev dependency only; ordinary builds ignore both fixture env vars.
-Go's production Web Push SSRF rejection is also recorded without the injection.
-Frozen Go advertises an empty VAPID public key and prepends `mailto:` even to its
-default `mailto:` subject; preserve these observed quirks until a separately
-approved behavior change. All fixture credentials, certificates and keys are
-synthetic; no real push endpoints receive test traffic.
-HTTP peers buffer complete replies for status-only FCM clients and join all
-request handlers before checking captured I/O and peer errors. Recorded requests,
-database effects and process outputs stay exact.
-
-## Part B process clients (#353)
-
-`src/part_b.rs` implements all Part B groups; `src/identity.rs` owns the identity
-subcommands. Part B remains an API client: it adds no database queries, gateway
-adapters, worker transfers or binary replacement. All API commands in the fixed
-split execute locally in Rust. Direct DB work belongs to #354; offline/backup
-work keeps its later-ticket owner.
-
-Identity clients preserve Go's validation, generation CAS, idempotency headers,
-step-up challenges, polling, structured problem exits and bounded downloads.
-`identity_checks.rs` and `identity_source_doc.rs` mirror Go's wire/document
-validators. Exported reports and diagnostics verify the documented checksums,
-refuse symlink/non-regular destinations, honor replacement confirmation and use
-same-directory private temporary files, explicit chmod 0600, fsync, atomic publish
-and cleanup. Upgrade diagnostics preserve Go's create-only publication behavior.
-
-`wire_b.rs` translates frozen Go's typed wire shapes. Field declaration order,
-null defaults, nil slices, omitempty, raw JSON and float formatting are observable.
-Generic JSON numbers use Go's float64 conversion; typed IDs remain int64. Embedded
-RawMessage values retain their lexical key order. `flags_b.json` records 96 local
-flagsets, their help, flag types and Go's individual parse/error modes. Global
-flags parse only the initial argument prefix; a local unknown flag preserves
-Go's partially applied globals. Use `--yes -- <local flags>` where Go requires it.
-`ca_schema.rs` mirrors offline CA validation; `ca_errors.json` retains Go's literal
-operator dictionary. The HTTP client keeps structured status/problem fields for
-command-specific exit mapping and preserves streaming versus bounded JSON reads.
-
-`tests/cases-b.json` adds 1,030 cases without changing Part A's 270 goldens. Cases
-cover every action, all 96 help/unknown-flag seams, JSON/quiet variants, HTTP
-denials, confirmations, invalid arguments, polling, exports and credential writes.
-The oracle can compare exact file bytes/modes and binary requests/downloads,
-exercise login over a PTY and run private config cases as UID 65532. Generated
-mutation keys must be canonical UUIDv4 with equal body/header values before
-replacement by `$UUID`. Artifact cases assert temporary-file cleanup.
-
-Part B provenance: [tests/recording-b.json](tests/recording-b.json). Go is needed
-only when deliberately recording new cases or deriving metadata. Derive into new
-files, compare, then review before replacing checked-in declarations:
-
-```
-python3 tests/derive_models.py --output /tmp/new-mailctl-wire.rs
-rustfmt --edition 2021 /tmp/new-mailctl-wire.rs
-python3 tests/derive_flags.py --go-binary /absolute/go-mailctl --output /tmp/new-mailctl-flags.json
-```
-
-Run from this crate; generators resolve source paths relative to themselves.
-They refuse existing output files. Models derive from Go's declarations; the flag
-recipe combines Go's flag definitions with actual process help recordings.
-Replays and CI need neither generator nor Go. Keep old recordings immutable and
-record each new slice against frozen Go before changing Rust.
+Push resolves unrevoked devices for the selected user in a transaction
+with transaction-local `app.encryption_key`. Commit before outbound I/O.
+Log counts of unreadable devices without exposing tokens. The push command
+never changes stored devices. Local peers independently check OAuth JWT
+signatures, APNs HTTP/2 client certificates, connection reuse and RFC 8291
+Web Push authentication and decryption. Join peer handlers before checking
+errors and captured requests. The dev-only `test-loopback` feature routes
+APNs and Web Push to those peers. Ordinary builds ignore both fixture
+environment variables. Keep the no-override URL refusal, empty VAPID public
+key parameter and existing `mailto:` prefix behavior covered.
 
 ## Offline tools (#355)
 
-Offline dispatch constructs no API client or database connection. DANE retains
-Go's uint8 flag conversion, certificate/SPKI selectors, matching algorithms and
-DNS zone-name grammar. Entitlement verification retains canonical Go JSON,
-Ed25519 purpose-separated production roots, installation/channel/time checks and
-private atomic publication. Exchange A0 stays non-importable; V1 binds registry,
-catalog, support cell, collector, artifact digests and probe denominator before
-explicit import constructs an authenticated client. Reports and receipts retain
-Go's bytes, HTML escaping, checksums, modes and create-only publication.
-`tests/cases-c.json` and `tests/recording-c.json` extend the process oracle with
-unmodified Go recordings. Generated import keys are validated UUIDv4 headers;
-Exchange uses a header-only idempotency key rather than duplicating it in JSON.
+Offline dispatch creates no API client or database connection. DANE uses the
+8-bit certificate and SPKI selectors, matching algorithms and DNS zone-name
+grammar. Entitlements bind purpose-specific Ed25519 roots, installation,
+channel and time. Keep canonical signed JSON separate from console rendering.
+Replacement checks the displaced inode before deletion and restores an
+intervening target on a race. Preserve that entry on rollback failure.
+
+Exchange A0 reports cannot be imported. V1 validates registry, catalog,
+support cell, collector, artifact digests and probe denominator before
+explicit authenticated import. A0 raw JSON facts retain lexical order and
+explicit nulls. V1 fact hashing retains its historical binary64 conversion.
+Receipts and reports retain their byte, HTML, digest, mode and create-only
+publication contracts. Validate the UUIDv4 header-only import key.
 
 ## Database backups and restore (#355)
 
-`backup-db` preserves Go's owner-first DSN precedence, refuses argv secrets,
+Unsynchronized rollback of a hypervisor database VM snapshot is unsupported.
+Use `mailctl backup` and `mailctl restore`, or use PostgreSQL WAL/PITR with
+coordinated blobs, configuration and keys. Verify the result on an isolated
+target. See the [evidence definitions](../../crates/backup/DOX.md#application-recovery).
+
+`backup-db` preserves owner-first DSN precedence, refuses argv secrets,
 separates URL/keyword conninfo passwords and sets only the child's PGPASSWORD.
 It validates a complete custom-format dump, uploads canonical and archival copies
 with individually bound HMAC sidecars, and removes private temporary files on
-all exits. `restore` uses only the local Unix control socket: preview is read-only;
+all exits. `restore` uses only the local Unix control socket. Preview is read-only and
 execution requires --yes or typed RESTORE. Full restore first requests blob
 recovery, atomically rechecks empty users under an exclusive lock and replaces
 public, verifies the published dump binding, then runs external pg_restore with
-ownership and grants retained. Authenticated dump verification precedes replay.
-Transport, worker and harness contracts: [backup crate](../../crates/backup/DOX.md).
-The round-trip oracle's separate disposable DSN and PostgreSQL lock-capacity
-preflight are documented there; other CLI DB suites retain `TEST_DB_DSN`.
+ownership and grants retained. Authenticated dump verification precedes pg_restore.
+See the [backup crate](../../crates/backup/DOX.md) for
+the separate disposable DSN, capacity preflight and real pg_dump tests.
+Other CLI database checks retain `TEST_DB_DSN`.
 
-`backup create/verify --pre-upgrade` binds authenticated installation/timeline,
-immutable gateway blob/config backup, a repeatable-read exported owner snapshot,
-restore list, counts, feature-toggle digest and external protected-key evidence.
-Every artifact and inventory blob is read and hashed before the HMAC manifest is
-published last. Verification enforces identity and 24-hour freshness before
-registering evidence through the authenticated API. No PostgreSQL tools or DSN
-are needed to verify. `tests/recovery_oracle.py` records the complete Go process
-boundary and independently restores the exported dump; denial cases cover bad
-HMAC, stale timeline/freshness, corrupted components and mismatched protected keys.
-The ticket's env-only-password rule also applies to the pre-upgrade pg_dump;
-frozen Go passes an env-sourced raw DSN here, unlike its ordinary backup command.
+Use `backup create [--json]` and `backup verify [--json] <uuid>`. Both still
+accept `--pre-upgrade`. Create requires a separate direct `DB_BACKUP_DSN` for
+a read-only `setjoin_worker` snapshot. It compares the gateway backup with
+the exported snapshot, runs pg_dump and pg_restore --list and verifies the
+uploaded components before publishing the signed manifest. Verify needs no
+PostgreSQL tools or DSNs. It can register a fully verified set after interrupted
+publication. Check the registration acknowledgement and read back the tuple.
 
-Offline raw JSON facts retain lexical key order and accept explicit null where
-Go's RawMessage does; generic V1 facts retain Go's float64 conversion before
-origin digests. Private artifact creation shares the existing CLI publisher.
-Entitlement replacement swaps and checks the displaced inode before deletion,
-restoring an intervening target on a race; a failed rollback preserves that
-entry. Process cases check artifact bytes, 0600 modes and temporary-file cleanup.
+Use an authenticated operator account with unconfined `system.upgrade` and
+the private `/operator/backup/` API on `/run/setjoin/control.sock`. Override
+the socket with `--unix-socket` or `SETJOIN_CONTROL_SOCKET`. Only an adjacent
+signed candidate matching the complete pre-V336 installation tree selects
+the legacy API. The predecessor command is
+`mailctl backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"`.
+Transport and authorization errors fail the command.
+`backup record-restore-proof --file FILE [--json]` submits an operator's
+isolated rehearsal evidence. Include proofId, recoverySetId, targetId,
+provedAt, reason and true checks for isolated, schema, login, mail, blob,
+protectedConfig and productionEndpointsAbsent. Recording evidence does
+not perform a rehearsal. See [the process cases](tests/recovery.py).
 
-The owner schema-reset/exported-snapshot connection honors PGPASSFILE and the
-operator's default .pgpass, matching external PostgreSQL tools. The credential
-file stays in the environment; no password is added to argv. A protocol peer
-checks this fallback without querying or mutating a database.
+Keep `BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET`, `BACKUP_ACCESS_KEY_FILE`,
+`BACKUP_SECRET_KEY_FILE`, `RECOVERY_SET_HMAC_KEY_FILE` and `DB_ENCRYPTION_KEY_FILE`
+in the operator profile. Set `RECOVERY_PROTECTED_KEY_ID` there if the key ID
+differs from `db-encryption-key`. Keep private files mode 0600. PostgreSQL clients can
+use PGPASSFILE or the operator's default .pgpass. Keep passwords out of argv.
 
-The #354 schema recordings use V275 and its predecessor. `tests/direct_db.py`
-substitutes the expected versions and migration filename from the canonical
-catalog and compares CLI output, exit status and committed version changes.
-When V314 is pending, the fixture installs the two worker-owned Office shims.
-Both must survive a check, cancellation and a version-insert failure, and both
-must disappear after a successful apply. Teardown restores the saved ledger
-rows with their original timestamps.
+## Package verification and schema handoff (#778)
+
+`version` prints the shared build version. Run the candidate's
+`package verify [--package DIR] --json` under the host install lock.
+The default inventory is adjacent to the CLI. The verifier needs no account
+or database. It verifies two independent Ed25519 signatures with
+`/etc/setjoin/release-roots.json`, the exact release inventory, webmail build,
+embedded SQL classifications and compiled registry. A separately signed
+advisory is optional. Discard invalid or rolled-back advisory metadata and
+retain authenticated expired dates for the stale status. The root-controlled
+`/var/lib/setjoin` holds the durable release-high-water.json and private
+quarantine directories. Keep signed release metadata in digest-keyed
+`release-<sha256>` directories there even after payload pruning. V336 and
+later migration rows are checked against their original manifests. Rejections retain safe metadata and copy regular
+payloads from `/usr/lib/setjoin/packages/<generation>` without execute bits.
+The host owns staging, the pending receipt and switching `/opt/setjoin/current`
+to a relative `releases/<generation>` target.
+
+`schema preflight` retains the RLS report. With `--package DIR --json` it
+prints the locked migration plan. Exit 0 means ready, 1 means a validation
+or operational failure and 2 means missing or unusable recovery evidence.
+For exit 2 run `mailctl backup create && setjoinctl upgrade`. The migration
+job reads registered evidence directly without an admin token. Legacy
+selection additionally needs the isolated backup worker connection.
+
+Use direct `DB_OWNER_DSN` for DDL. A legacy split store must provide its
+direct `DB_DIRECT_OWNER_DSN` when the owner URL is pooled. The login must
+be the database owner setjoin_owner without superuser or RLS bypass.
+Managed changes use `schema apply --yes --handoff --package DIR`. One session
+holds advisory lock (21322, 21840) through provisioning and activation.
+Each NDJSON line is limited to 16 KiB. Match manifestSha256 on prepared,
+continue, schemaReady and activated, in that order. Diagnostics go to stderr.
+The first legacy cutover, major or destructive SQL and crossed major releases
+require a verified recovery point. Recheck the registration and clocks after
+drain. Apply the protected range atomically. Independent additive steps can
+resume only with exact package evidence. Retry provisioning after a committed
+range without repeating its SQL.
+
+## Schema and upgrade rehearsals
+
+The setjoin-schema crate embeds migrations from `sql/dbschema`. Direct schema
+tests derive the current and previous migrations from that catalog, check CLI
+output, preflight diagnostics and committed versions, and require rollback.
+Use `TEST_OWNER_DSN` for a provisioned login. A dormant owner with no password
+is enabled temporarily under the same advisory lock (21322, 545) used by
+the pg role tests. The fixture restores its prior database ownership and
+dormant login on cleanup. The direct suite rebuilds the actual predecessor from the numbered files in
+[an isolated fixture](tests/schema_preimage.py) on the assigned loopback
+`TEST_DB_DSN`. It checks the database name, test marker and complete versions,
+preserves and restores the fixture, and requires eight client tables at V332
+and zero at V333. Never simulate an older schema by deleting its latest stamp.
+For the historical V314 rehearsal, verify both worker-owned Office shims,
+their OIDs and the ledger across rollback and success.
+
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use
+`mailctl backup`, [restore proof](../../../docs/guides/RESTORE_REHEARSAL.md)
+and coordinated PostgreSQL WAL/PITR. Check [V333 disposition](../../../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v333)
+before destructive migration. Operator backup, restore and platform attestation
+are separate evidence. No client MIME upload participates in recovery.
 
 For the V313 upgrade rehearsal, run `python3 tests/direct_db.py v314-upgrade <mailctl>`
 from the mailctl crate with the V314 binary and an explicit `TEST_DB_DSN` for
@@ -292,13 +291,33 @@ owner connection and supply the same database's `DB_APP_DSN` and `DB_WORKER_DSN`
 The rehearsal verifies the V319 shadow and dependency rollbacks, V320 ownership
 rollbacks, and both replay consistency checks. It applies the embedded
 migrations and creates a personal rule, enqueues a sweep and executes its first
-chunk before replaying the migrations. The fixture database ends at V321.
+chunk before replaying the migrations. It checks V322 match counters, a real
+app-role Inbox return and sender replay. A second mailbox receives a message
+whose missing move target must earn no match. The archive rule earns one
+match and one rescue across two app-role Quick Step calls. The V323 rehearsal
+seeds a completed reply with a second schedule and a retracted copy with
+a stale action. Both remain unchanged. Only the completed reply counts.
+Two real pending submissions lose their draft keyword on opposite sides
+of upgrade. Both remain pending and outside replay. Submitting an older
+draft with a success patch that retains the source counts just its new Sent
+copy. The app and both worker previews recheck these outcomes after migration
+replay. V324 also previews the flagged and rescued message as its owner in a
+read-only transaction and applies its returned exception before and after
+replay. A leased sweep must leave a pending draft untouched. A transport
+conversion that retains the personal exception must fail, even with a global
+pipeline grant. Check all six V324 reducer blocks. The final ledger must
+reach the highest contiguous migration and remain unchanged on replay.
+Digests pin V321 and V322 history. Each current reducer is compared
+byte-for-byte with its latest `-- Source:` block in the forward migrations,
+including each function in a partial-file delivery. A direct replay of V328
+must refuse to recreate the existing table and preserve its OID and the
+ledger. V333 must reject an unwrapped replay. Use one transaction so its
+opening lock protects all disposition checks.
 
-Bootstrap-oracle teardown reuses backup_oracle.py's bounded fixture reset before
-restoring every saved table, sequence and grant. Each generated drop runs in its
-own psql autocommit, releasing locks before the remaining schema is recreated
-(#266). Keep the strict full-dump restore and disposable-DSN/empty-user guards;
-do not replace it with pg_restore --clean or change shared cluster settings.
-The product restore keeps its exclusive-lock atomic schema reset. On cleanup
-failure the direct-DB harness retains its private bootstrap dump and reports
-MCTL3_RETAINED_SNAPSHOT instead of deleting the only original copy.
+Bootstrap teardown uses the bounded fixture reset from `tests/backup_support.py`.
+Each generated drop runs in its own psql autocommit to release locks before
+recreating the schema (#266). Restore all rows, sequences and grants from the
+saved dump. Plain `pg_restore --clean` cannot remove inherited partition
+constraints here. Keep the product's exclusive-lock atomic schema reset.
+The direct database harness retains its private dump on cleanup failure
+and reports `MCTL3_RETAINED_SNAPSHOT`.

@@ -55,6 +55,14 @@ pub struct OAuthError {
 }
 
 impl OAuthError {
+    pub fn unknown_outcome() -> Self {
+        Self {
+            status: 503,
+            error: "server_error",
+            description: "operation outcome unknown".into(),
+        }
+    }
+
     pub fn invalid_request(desc: impl Into<String>) -> Self {
         Self {
             status: 400,
@@ -138,7 +146,10 @@ impl OAuthError {
             }
             AgentError::NotFound(msg) => Self::invalid_grant(msg),
             AgentError::StepUpRequired { .. } => Self::access_denied(403, "step-up required"),
-            AgentError::Unavailable(msg) => Self::server_error(msg),
+            AgentError::UnknownOutcome(_) | AgentError::UnknownExecution(_) => {
+                Self::unknown_outcome()
+            }
+            AgentError::Unavailable(_) => Self::server_error(crate::SERVICE_UNAVAILABLE_DETAIL),
         }
     }
 
@@ -223,18 +234,36 @@ pub struct ResolvedOAuthClient {
     pub source_kind: String,
 }
 
-#[derive(Clone, Debug)]
+// Consent accepts both OAuth parameter names and the browser's Edge JSON
+// spellings. Aliases share one slot, so supplying both is a duplicate.
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct AuthorizeParams {
+    #[serde(alias = "clientId")]
     pub client_id: String,
+    #[serde(alias = "redirectUri")]
     pub redirect_uri: String,
+    #[serde(alias = "responseType")]
     pub response_type: String,
     pub resource: String,
+    #[serde(alias = "codeChallenge")]
     pub code_challenge: String,
+    #[serde(alias = "codeChallengeMethod")]
     pub code_challenge_method: String,
     pub scope: Option<String>,
     pub state: Option<String>,
+    #[serde(
+        default,
+        alias = "allowDelegatedMailboxes",
+        deserialize_with = "optional_delegation"
+    )]
     pub allow_delegated_mailboxes: bool,
+    #[serde(alias = "reauthToken")]
     pub reauth_token: Option<String>,
+}
+
+fn optional_delegation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let value: Option<bool> = serde::Deserialize::deserialize(d)?;
+    Ok(value.unwrap_or(false))
 }
 
 #[derive(Clone, Debug)]
@@ -472,7 +501,6 @@ pub async fn resolve_oauth_client(
                     &doc_json,
                     &fetched.cache_ttl_seconds,
                 ],
-                None,
                 |rows| parse_reducer_json(&rows),
             )
             .await;
@@ -632,7 +660,6 @@ pub async fn authorize_issue(
                 &session_claims_json,
                 &step_up_hash,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -729,7 +756,6 @@ pub async fn exchange_code(
                 &grant_name,
                 &client_ip,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -794,7 +820,6 @@ pub async fn rotate_refresh_token(
                 &scopes_opt,
                 &client_ip,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -899,6 +924,18 @@ async fn finish_token_minting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_consent_outcome_is_distinct_from_a_failed_request() {
+        let operation = setjoin_contracts::ids::OperationId([0xab; 16]);
+        let error = unwrap_user_outcome::<()>(setjoin_pg::CommandOutcome::Unknown { operation })
+            .expect_err("unknown commit is never success");
+        let oauth = OAuthError::from_agent_error(error);
+        assert_eq!(oauth.status, 503);
+        assert_eq!(oauth, OAuthError::unknown_outcome());
+        assert_eq!(oauth.error, "server_error");
+        assert_eq!(oauth.description, "operation outcome unknown");
+    }
 
     #[test]
     fn pkce_s256_challenge_and_constant_time_verify() {

@@ -9,13 +9,17 @@ The spec-writing contract for `webmail/e2e/`. Parent: `webmail/AGENTS.md`. Refer
 
 ## Stack
 
-The gateway verifies the test authserver’s ES256 user tokens through its instance-local `/.well-known/jwks.json` endpoint.
+By default one `setjoind --subsystems=all` process hosts HTTP, auth, mail protocols and workers. Readiness checks both `/health` and `/.well-known/jwks.json`. Only the web-root swap rehearsal uses two processes. It keeps `--subsystems=auth` running and replaces `--subsystems=http,protocols,workers` while verifying ES256 sessions with the same loopback JWKS endpoint.
 
-`scripts/start-test-stack.sh` builds the Webmail SPA first, then builds instance-scoped gateway/authserver/mailctl binaries below `${TMPDIR}/setjoin-e2e-<db>-<gateway-port>`, reloads `mailserver_e2e` from the collapsed baseline + forward migrations + reducers, creates the catalog-derived current/next monthly partitions **before** `fixtures/seed.sql` can place current-month rows in a DEFAULT partition, starts SeaweedFS S3, and runs the servers in the FOREGROUND under an overseer. Building before the database reset prevents stale `build/` output from testing an older product; `E2E_SKIP_WEBMAIL_BUILD=1` is allowed only when the caller already built and verified the same output, and the script refuses that override when `build/index.html` is absent. The default gateway/auth/S3 ports are `8080`/`8443`/`9000`; the disposable SMTP inbound/submission/IMAP listeners bind only `127.0.0.1` on `1025`/`1587`/`1143`, preserving the production IMAP TLS fence without exposing test authentication. Each has a matching `E2E_*_PORT` override. The reaper kills only this exact instance's binaries/Seaweed children and refuses non-E2E port owners, so isolated stacks can coexist. Pass the matching `E2E_SERVER=http://localhost:<gateway-port>` to Playwright; config, setup, helpers, and seeded `authserver.public_url` then share that browser-visible origin. Ordinary mode passes empty `LIVEKIT_*` values even if the parent shell previously ran a meeting gate; `E2E_MEET_LIVE=1` alone starts the pinned LiveKit container and wires the SFU. Poll `/health` for HTTP 200 — never a blind sleep or body-agnostic curl; child exit, degraded health, or timeout fails and cleans every sibling.
+`scripts/start-test-stack.sh` builds the Webmail SPA first, then builds instance-scoped `setjoind` and `mailctl` binaries below `${TMPDIR}/setjoin-e2e-<db>-<gateway-port>`, reloads `mailserver_e2e` from the collapsed baseline + forward migrations + reducers, creates the catalog-derived current/next monthly partitions **before** `fixtures/seed.sql` can place current-month rows in a DEFAULT partition, starts SeaweedFS S3, and supervises the server in the foreground. Building before the database reset prevents stale `build/` output from testing an older product; `E2E_SKIP_WEBMAIL_BUILD=1` is allowed only when the caller already built and verified the same output, and the script refuses that override when `build/index.html` is absent. The default HTTP/S3 ports are `8080`/`9000`. The swap rehearsal also uses port `8443` for auth; the disposable SMTP inbound/submission/IMAP listeners bind only `127.0.0.1` on `1025`/`1587`/`1143`, preserving the production IMAP TLS fence without exposing test authentication. Each has a matching `E2E_*_PORT` override. The reaper kills only this exact instance's binaries/Seaweed children and refuses non-E2E port owners, so isolated stacks can coexist. Pass the matching `E2E_SERVER=http://localhost:<gateway-port>` to Playwright; config, setup, helpers, and seeded `authserver.public_url` then share that browser-visible origin. A standalone ordinary stack clears inherited `LIVEKIT_*` values. The complete ordinary matrix (`E2E_BROWSER_COMPLETE=1`) and live meeting stack (`E2E_MEET_LIVE=1`) each start a pinned disposable SFU. Poll `/health` for HTTP 200 — never a blind sleep or body-agnostic curl; child exit, degraded health, or timeout fails and cleans every sibling.
 
-The split gateway verifies ES256 test sessions through the auth process's loopback JWKS endpoint. The local core request budget defaults to 100,000 per minute so serial browser journeys can load the SPA assets. Specs that exercise throttling can set `CORE_RATE_LIMIT` explicitly.
+The complete browser run starts a disposable LiveKit instance and the email address policy, migration and calendar subscription workers. Ordinary phases leave the organization Meet and guest access toggles at their seeded values. Only the live Meet fixture enables both. The stack passes connection details for its own disposable database to the test helpers, including when it uses a nondefault port.
 
-The complete front door is `bash scripts/verify-all.sh browser-complete` (or `bash scripts/dev/e2e-browser-complete.sh`). It runs default serial user/admin (`main`), worker-isolated `user-parallel`, live CA/device (`ca`), strict CSP (`csp`), uninitialized onboarding (`onboarding`), and real LiveKit (`meet`) phases with separate JSON reports below `test-results/browser-complete/`. `check-complete-browser-evidence.mjs` rejects failures, retry-flakes, unexpected gated/`user-parallel` skips, and any default skip not discharged by a passing real phase. The sole browser-honesty exclusion is the active native offline-mail journey. Coverage policy and the feature/dimension ledger live in `COVERAGE.md`.
+The local core request budget defaults to 100,000 per minute so serial browser journeys can load the SPA assets. Specs that exercise throttling can set `CORE_RATE_LIMIT` explicitly.
+
+Every new run clears prior phase reports after validating its arguments. A test failure marks the run failed while the other phases continue collecting results. Stack startup failures stop the run. Every phase must supply fresh evidence. The ordinary, parallel, CA and Meet invocations keep independent traces and screenshots under `test-results/browser-complete/artifacts/<phase>/` because Playwright clears each output directory when it starts. The CSP and onboarding configurations use dedicated output directories.
+
+The complete front door is `bash scripts/verify-all.sh browser-complete` (or `bash scripts/dev/e2e-browser-complete.sh`). It runs default serial user/admin (`main`), worker-isolated `user-parallel`, live CA/device (`ca`), strict CSP (`csp`), uninitialized onboarding (`onboarding`), and real LiveKit (`meet`) phases with separate JSON reports below `test-results/browser-complete/`. `check-complete-browser-evidence.mjs` rejects failures, retry-flakes, skips in dedicated phases, and any unmatched default skip. The manifest identifies project-specific duplicates and the two separate client and Docker gates described below. Coverage policy and the feature/dimension ledger live in `COVERAGE.md`.
 
 `admin-route-matrix.spec.ts` is the catalog-derived admin shell/readiness gate:
 every canonical route must render its heading and either complete all initial
@@ -28,8 +32,11 @@ The evidence checker runs each phase's Playwright `--list --reporter=json`
 selector and compares every listed case by exact source file, source line,
 project, and title with the retained result report. A non-empty narrowed report,
 an extra project, or a same-title pass in another project fails closed. Every
-main-phase skip has an exact gate rule in that manifest; native and
-not-applicable exclusions carry an explicit reason. The live gateway browser
+main-phase skip must match the manifest. Native and not-applicable exclusions
+carry a reason. A separately run installer must match one file, project, title
+and Playwright skip reason, with its own command and prerequisites under
+`externalGates`. It stays in the source inventory and skipped count. Its
+installation result must come from that dedicated lane. The live gateway browser
 run sets `E2E_CSP_REQUIRE_GATEWAY_HEADER=1` so `csp.spec.ts` checks the actual
 `Content-Security-Policy` response header; the standalone static CSP run checks
 only the meta policy and always starts a fresh loopback server through
@@ -40,7 +47,7 @@ only the meta policy and always starts a fresh loopback server through
 Webmail browser CI uses a two-tier posture:
 
 1. **PR static gate (`.github/workflows/webmail.yml`):** runs on `pull_request` and `push` to `main` on `ubuntu-24.04`. Enforces `svelte-check`, ESLint, Stylelint, Vitest coverage thresholds + changed-code coverage, static SPA server unit tests, `test:e2e:csp` (meta CSP on static build), `test:e2e:pr` (mocked/static PR browser gate), and `test:e2e:selftest`, without provisioning PostgreSQL, SeaweedFS, Rust services, or LiveKit.
-2. **Full-stack nightly & manual gate (`.github/workflows/browser-complete.yml`):** runs `scripts/dev/e2e-browser-complete.sh` on `schedule` (`0 4 * * *`) and `workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners (`timeout-minutes: 90`, `persist-credentials: false`, no `pull_request` or `merge_group` triggers). Provisions disposable PostgreSQL 17 (bootstrapped via `scripts/ci/e2e-test-db-guard.sh --bootstrap`), pinned SeaweedFS (`weed`), prebuilt `setjoin-auth`/`setjoin-gateway`/`setjoin-mailctl` binaries (`E2E_SKIP_RUST_BUILD=1`), and pinned `livekit/livekit-server:v1.13.5`, emits per-phase runtime and retry-flake telemetry to `$GITHUB_STEP_SUMMARY` via `webmail/e2e/scripts/summarize-browser-complete.mjs`, and retains reports, traces, and failure screenshots for 14 days.
+2. **Full-stack nightly & manual gate (`.github/workflows/browser-complete.yml`):** runs `scripts/dev/e2e-browser-complete.sh` on `schedule` (`0 4 * * *`) and `workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners (`timeout-minutes: 90`, `persist-credentials: false`, no `pull_request` or `merge_group` triggers). Provisions disposable PostgreSQL 17 (bootstrapped via `scripts/ci/e2e-test-db-guard.sh --bootstrap`), pinned SeaweedFS (`weed`), prebuilt `setjoind`/`setjoin-mailctl` binaries (`E2E_SKIP_RUST_BUILD=1`), and pinned `livekit/livekit-server:v1.13.5`, emits per-phase runtime and retry-flake telemetry to `$GITHUB_STEP_SUMMARY` via `webmail/e2e/scripts/summarize-browser-complete.mjs`, and retains reports, traces, and failure screenshots for 14 days.
 
 Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four explicit graduation criteria:
 
@@ -66,24 +73,65 @@ Every spec MUST import `test`, `expect`, and Playwright types from `./fixtures/t
 
 alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `user-parallel` workers), passwords and `WORKER_USERS` / `workerAuthFile` in `fixtures/test-data.ts`. The seed also carries the active, enabled, mailbox-less `e2e-drive-guest@external.test` identity used only to prove that employee directory search does not disclose guest principals. alice has 3 numbered inbound messages (`E2E seeded message 1..3` — 1 belongs to email-to-task, 2 to labels-apply, 3 to inbox-read's exact count), one HTML message, and `E2E pile probe` (focused-other's pile-move fixture). Do not repurpose another spec's message; seed your own (via the `deliver()` reducer in seed.sql) or create data through the UI/API with `Date.now()`-unique names.
 
+### Approval workflows
+
+`fixtures/seed.sql` creates a static moderated group and a recipient under `moderation.test`. Both mailboxes are hidden and have no login. The seed refreshes the moderator reference to `admin@test.local`. Each `fixtures/approvals.ts` arrangement calls `group_moderation_hold` with a fresh message reference and sender. Look up state by the captured request, assigned user and recipient. Keep terminal requests, delivery evidence and audits in the disposable database. Avoid cleanup by subject or queue-wide counts.
+
+- `approvals-app.spec.ts` exercises decisions, keyboard access and the required denial reason. The group cases assert a consumed hold, the new revision and exactly one or zero recipient deliveries.
+- `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
+- `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
+
 ## The rules that keep the suite deterministic
+
+`rule-replay.spec.ts` delivers eight messages to the current `@user-parallel`
+worker. The preview must count seven protected messages, including separate
+examples for each signal, a rescued sender's next message, a flagged safe
+sender and a message with all four signals. Each overlap counts once.
+Check keyboard narrowing, advisory saves and reopening. The completed sweep
+reports all inspected messages and archives only the ordinary match. Restore
+the sender list, delete the acknowledged rule and remove the test messages
+through the JMAP Trash and destroy steps.
+
+`admin-policy-replay.spec.ts` uses six worker messages for each `@admin`
+journey. Transport and blocking DLP previews find six matches and five
+protected messages. Narrowing the DLP regex to the ordinary and flagged
+subjects must report two matches and one collision in both the total and
+the regex breakdown. Check limited-admin denials, cancellation of preview-only
+criteria and persisted values after editing. Only the captured, disabled
+transport rule is saved and removed through the product API.
 
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.
 3. **Tear down through the product API, strictly.** Raw SQL teardown fights product invariants (primary-mailbox trigger, FK webs). Capture created ids from the create ACK response and `request.delete(...)` in `afterEach`, asserting 204 — a broken delete path is a product bug the spec must surface (admin-crud found three).
 4. **psql for arrange/assert, not teardown.** `helpers.psql(sql)` hits the live DB synchronously — great for seeding preconditions and asserting persisted rows (remember: JMAP destroy is trash-first, then tombstone via `deleted_at`; count live rows with `deleted_at IS NULL`).
-5. **Run-generated data is hygiene-cleaned per run** (`global.setup.ts` deletes `E2E %`/`e2e-%`/`dbg-%`-named reminders/events/tasks/tags/contacts, cleans `reminders`, `calendar_events`, `tasks`, user `tags`, `contacts`, `rules`, `booking_pages`, and `email_templates` owned by `e2e-w0`..`e2e-w3`, resets only `@test.local` login events, immediately restores one deterministic success + failure per seeded test user, and removes only the Alice→Bob/Admin delegation rows owned by this suite). Reminders are removed before their source events so an interrupted prior run cannot leave a fixed overlay over the next run; login-history assertions must retain their seeded failure evidence; delegation reset likewise makes an interrupted grant/revoke journey rerunnable. Name artifacts with those prefixes + `Date.now()`.
+5. **Run-generated data is hygiene-cleaned per run** (`global.setup.ts` deletes `E2E %`/`e2e-%`/`dbg-%`-named reminders/events/tasks/tags/contacts, cleans `reminders`, `calendar_events`, `tasks`, user `tags`, `contacts`, `rules`, `rule_applications`, `user_sender_list`, `booking_pages`, and `email_templates` owned by `e2e-w0`..`e2e-w3`, resets only `@test.local` login events, immediately restores one deterministic success + failure per seeded test user, and removes only the Alice→Bob/Admin delegation rows owned by this suite). Reminders are removed before their source events so an interrupted prior run cannot leave a fixed overlay over the next run; login-history assertions must retain their seeded failure evidence; delegation reset likewise makes an interrupted grant/revoke journey rerunnable. Name artifacts with those prefixes + `Date.now()`.
 6. **Toasts pause on hover.** Playwright's cursor rests where it last clicked; a toast under it never auto-dismisses (and interrupts clicks through it). `page.mouse.move(0, 0)` before waiting a toast out.
 7. **Unique per-project fixtures.** Untagged specs run in BOTH projects concurrently as the same account — include `testInfo.project.name` in generated names or tag the spec.
 8. **Async jobs: poll the job-status endpoint, don't race the worker.** A background worker's tick interval (eapjobs = 3s, slower on a cold stack) beats any fixed-timeout UI assertion. Capture the enqueue ACK's job id, `expect.poll` the same status endpoint the page itself polls until the job settles, then assert the UI's done state (`email-address-policies.spec.ts` is the reference).
 9. **Do not bypass append-only evidence for cosmetic cleanup.** If a product has no delete endpoint and its audit FK intentionally prevents raw space deletion, use a unique run name and retain the bounded test artifact. Drive's member-picker journey revokes the added member through the product API, but retains its empty space because `drive_audit_log` is immutable.
 10. **Serial main vs worker-isolated `user-parallel`.** The `chromium`/`admin-chromium` projects share seeded Alice/Admin identities, feature toggles, and visual baselines; `playwright.config.ts` therefore keeps `workers: 1` as default. Stateless/self-seeding specs tagged `@user-parallel` run in the `user-parallel` project with `fullyParallel: true` and per-worker `e2e-w0`..`e2e-w3` accounts (`workerUser` fixture). Do not raise `chromium`/`admin-chromium` workers or move specs that mutate shared state (`setFeature()`, Alice inbox rows, delegations, or `*-chromium.png` snapshots) into `@user-parallel`. A test that creates an active reminder must dismiss it through the product UI before returning.
+    Inbox reading and reconnect tests scroll the Messages grid to the seeded rows. New mail from earlier cases can put older rows outside the virtualized window.
+
 11. **Visual baselines protect layout, not host rasterization.** `guest-invite-accept-ui.spec.ts` is the first release-gated pixel baseline. It uses the production build, self-hosted fonts, fixed locale/timezone/viewport/theme, disabled animation, and mocked pre-auth disclosure/policy responses. `playwright.config.ts` deliberately omits the host OS from the snapshot path and allows only a small antialiasing delta; do not raise that tolerance to hide real spacing, wrapping, overflow, focus, or hierarchy drift. Regenerate a baseline only after a reviewed intentional UI change, then inspect the new PNG before accepting it.
 12. **Install first-document state before the first navigation.** Specs that control local/session storage for first-run behavior authenticate with `apiLogin`, register `page.addInitScript`, and then navigate once. The canonical `chromium` and `admin-chromium` feature projects block service workers so unrelated product journeys cannot race the first-install `clients.claim()` handoff. The real SW lifecycle remains mandatory in `webmail-performance.spec.ts`, whose explicit browser contexts use the browser default and prove cold/warm navigation plus the CacheStorage public-data boundary. Persistence journeys still use `page = await reloadAfterServiceWorkerControl(page)`; it preserves page-scoped routes, init scripts, viewport/emulation, cookies, origin storage, and server state and also fences the handoff when a caller deliberately enables service workers. Neither helper retries a journey or assertion.
 
 The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unchecked forwarding rule through the browser, reload and edit the saved preference, and verify delivery and both historical sweeps in a rolled-back transaction. Each case deletes its captured rule through the product API.
 
 The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted.
+
+## Browser coverage details
+
+- `server-version.spec.ts` checks both System and the read-only server deep link on the PR static build, including nullable metadata, staged guidance, and the absence of server upgrade controls and requests.
+- `restart-continuity.spec.ts` covers two distinct layers in an unchanged document: (1) a mocked browser-harness continuity check (`Restart continuity (browser harness)`) using a local loopback SPA/SSE server and Playwright `routeWebSocket` for both member WS and guest SSE stream drops (used in `pr-browser` and `main`, not live server proof), and (2) a live `setjoind` `SyncCoordinator` WebSocket continuity test (`Live server SyncCoordinator continuity`, `main` only) proxied to real `setjoind` via `socket.connectToServer()` that verifies `ScopeAttachResponse`, gap message catch-up by cursor across a reconnect, and subsequent live `SyncWakeup` delivery. When `E2E_RESTART_CMD` is set, the live test executes that command to perform a real `setjoind` restart while the browser holds active `SyncCoordinator` subscriptions and waits for `/health` before reconnection; when `E2E_RESTART_CMD` is unset, it drops the live WebSocket connection to exercise browser-level disconnect/reconnect against `setjoind`. Real process and socket ownership checks belong to the deployment rehearsal.
+
+
+The contact photo journey checks both a confirmed edit and a rejected edit after concurrent deletion. The draft must remain visible on rejection. Forced-colors checks cover thread headers, composer fields and reveal buttons, and Drive folder rows and controls under keyboard focus.
+
+- The CA phase registers a fresh desktop for the dedicated device member. The test administrator enrolls and approves that device through the console API, then revokes it in teardown. The member sends one authenticated Core/echo. Plain-browser rejection, report-only success and the visible banner remain separate checks. This exercises the server contract using a test client. Packaged native client qualification is separate.
+- With no external Assist provider, the summary test requires the specific unconfigured-provider response and the visible failure message in the Summary panel.
+- The admin route matrix derives the list from the console catalog. DMARC, MAM, Terms, Drive and System require successful initial reads and matching rendered content after loading.
+- The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.
+- The inline-image spec checks the uploaded path, authenticated download, exact PNG bytes and decoded width in both copies of a self-send. The inline-image and trusted-sender specs use the real service worker. Both assert an empty iframe sandbox. When tracing, only Chromium's exact refusal to execute the Playwright DOM snapshot in that opaque frame is expected. A local PNG responds at the test sender's image URL. The test counts requests before consent, after consent, after reload and after removal.
 
 ## Helpers (helpers.ts)
 
@@ -104,8 +152,10 @@ authority flow: two headless Chromium members + a guest context, fake
 media, against a live SFU-provisioned stack) is `MEET_LIVE_UI=1`-gated and
 SKIPS in an ordinary run — the default e2e stack has no LiveKit sidecar.
 It launches its own Chromium instances (fake-media flags), needs
-`feature.meet` ON + seeded users + a reachable `psql`, and takes
+both `feature.meet` and `meet.guest_access` enabled, seeded users and a reachable `psql`. It takes
 `MEET_LIVE_UI_BASE`/`MEET_LIVE_UI_DSN`/`MEET_LIVE_UI_EVIDENCE` overrides.
+Only the disposable `E2E_MEET_LIVE=1` stack enables both switches. It rejects
+an occupied container name and stops only the container ID it started.
 The complete front door provisions `livekit/livekit-server:v1.13.5` using
 `fixtures/livekit.e2e.yaml`; callers do not pre-provision an SFU.
 First run 2026-07-16 (linux-ci-host) found 7 real product bugs — see
@@ -125,16 +175,7 @@ bytes, versions, and History remain available, then restores every feature OFF.
 It uses a test-only proof-disabled provider solely inside the disposable DB;
 renderer fidelity remains the separately declared live Collabora/corpus gate.
 
-`office-managed-install.spec.ts` is the gated real-install continuation. With
-`E2E_MANAGED_OFFICE=1`, it configures an inactive provider, clicks the curated
-Apps card, proves the reducer queue reaches the updater/Docker runner, waits via
-the admin API for `connected_inactive`, checks the browser-visible terminal
-state, live discovery and the manifest-bound revision digest, then restores the
-toggle and removes only fixed test runtime resources. The source-bound front
-door is `bash scripts/dev/e2e-office-managed-install.sh`. An external runner may be
-used through `E2E_MANAGED_OFFICE_EXTERNAL_RUNNER=1` when a supported browser is
-connected to a separate Linux Docker host; that mode never runs or cleans Docker
-on the browser host.
+`office-managed-install.spec.ts` verifies that the real `GET /api/admin/apps` endpoint reports `managedDeliveryEnabled: false` without `install` in `allowedActions`, and that `/admin/apps` renders the read-only retired managed-installation notice, keeps revisions and operations history readable without any Install button or dialog, and navigates cleanly to `/admin/office`.
 
 `identity-model.spec.ts` is the live-stack Identity Model release-evidence lane. It requires all three identity behavior flags to remain OFF, renders the source/person/conflict/transition/audit console from normalized shadow evidence, proves preview fails closed with actionable BZ234 remediation while admission is off, checks mobile overflow, and retains desktop/mobile screenshots. Source generation and link-count assertions must tolerate legitimate evidence retained by earlier isolated canary/rollback drills; the test may not weaken the OFF-toggle assertion or mutate a production database.
 
@@ -154,7 +195,8 @@ order. Run it only through `bash scripts/verify-all.sh onboarding`, which uses
 `playwright.onboarding.config.ts` without the ordinary seeded login setup
 projects. It first proves that the browser surface is read-only and every former
 public setup mutation is 404, then invokes the built local `mailctl
-bootstrap-admin` against the owner DSN with the password on stdin. After that
+bootstrap-admin` against the owner DSN with the password on stdin. The test waits for the open status probe before invoking the CLI, then checks
+the retired probe's GET 404 and the login form at the root URL. After
 atomic local bootstrap, the instance is intentionally terminally initialized
 for the rest of the login journey.
 The onboarding project retries up to twice only under `CI`, matching the main

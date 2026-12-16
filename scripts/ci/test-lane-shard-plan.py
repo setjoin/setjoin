@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ci/lane-shard-plan.py.
+"""Public contract for the hosted nextest shard planner."""
 
-python3 scripts/ci/test-lane-shard-plan.py
-"""
-import importlib.util
 import json
 import re
 import subprocess
@@ -12,179 +9,150 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tomllib
+
 SCRIPT = Path(__file__).with_name("lane-shard-plan.py")
-ROOT = Path(__file__).resolve().parents[2]
 
 
-def load_planner():
-    spec = importlib.util.spec_from_file_location("lane_shard_plan", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def make_suite(listener, method, path, family, command, cases):
-    route_name = f"{method} {path}" + (f" {command}" if command else "")
-    suite = {
-        "listener": listener,
-        "method": method,
-        "path": path,
-        "family": family,
-        "cases": [
-            {"replay": {"package": pkg, "target": tgt, "test": test}}
-            for pkg, tgt, test in cases
-        ],
+def build_list(binaries):
+    return {
+        "test-count": sum(len(names) for names in binaries.values()),
+        "rust-suites": {
+            binary: {
+                "status": "listed",
+                "binary-id": binary,
+                "binary-path": f"/target/debug/deps/{binary}",
+                "testcases": {
+                    name: {
+                        "kind": "test",
+                        "ignored": False,
+                        "filter-match": {"status": "matches"},
+                    }
+                    for name in names
+                },
+            }
+            for binary, names in binaries.items()
+        },
     }
-    if command:
-        suite["command"] = command
-    return route_name, suite
 
 
-class LaneShardPlanUnit(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.mod = load_planner()
-
-    def test_partition_exactness_and_shared_components(self):
-        # Entries 0, 1, 2 form one connected component via shared tests t_shared_01 and t_shared_12.
-        # Entries 3 and 4 have the SAME route_name ("GET /health") on different listeners (auth vs gateway).
-        suites = [
-            make_suite("gateway", "POST", "/a", "F1", "", [("pkg", "s1", "a_ok"), ("pkg", "s1", "t_shared_01")]),
-            make_suite("gateway", "POST", "/b", "F1", "", [("pkg", "s1", "t_shared_01"), ("pkg", "s1", "t_shared_12")]),
-            make_suite("gateway", "POST", "/c", "F1", "", [("pkg", "s1", "t_shared_12"), ("pkg", "s2", "c_err")]),
-            make_suite("auth", "GET", "/health", "F2", "", [("auth", "s1", "auth_health")]),
-            make_suite("gateway", "GET", "/health", "F2", "", [("gw", "s1", "gw_health")]),
-            make_suite("gateway", "POST", "/jmap", "F3", "Mail/get", [("gw", "jmap", "m1"), ("gw", "jmap", "m2")]),
-            make_suite("gateway", "POST", "/jmap", "F3", "Mail/set", [("gw", "jmap", "m3"), ("gw", "jmap", "m4")]),
-        ]
-        all_tests = {
-            (f"{c['replay']['package']}::{c['replay']['target']}", c["replay"]["test"])
-            for _, s in suites
-            for c in s["cases"]
+class Plan(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "lane-list.json"
+        self.binaries = {
+            "setjoin-auth": ["unit::success", "unit::deny"],
+            "setjoind::bin/setjoind": ["unit::success"],
+            "setjoind::suite_misc": ["nested::success", "unit::success"],
         }
-        # Add 30 non-coverage tests across multiple binaries.
-        for i in range(30):
-            all_tests.add((f"unit::bin{i % 4}", f"mod::test_{i}"))
+        self.path.write_text(json.dumps(build_list(self.binaries)))
 
-        num_shards = 4
-        plan = self.mod.plan_shards(all_tests, suites, num_shards)
+    def plan(self, *args, error=None):
+        result = subprocess.run(
+            [sys.executable, SCRIPT, "--lane-list", self.path, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(error, result.stderr)
+        return result.stdout
 
-        # Union of shard tests == exact all_tests (0 missing, 0 duplicates).
-        seen_tests = []
-        for s_tests in plan["shard_tests"]:
-            seen_tests.extend(s_tests)
-        self.assertEqual(len(seen_tests), len(all_tests))
-        self.assertEqual(set(seen_tests), all_tests)
+    def filter_for(self, shard):
+        self.plan("--shard", shard, "--out-dir", self.root)
+        return tomllib.loads((self.root / "shard-filter.toml").read_text())["profile"][
+            "lane"
+        ]["default-filter"]
 
-        # Union of shard coverage entries == exact 0..len(suites)-1 (0 missing, 0 duplicates).
-        seen_eids = []
-        for s_eids in plan["shard_eids"]:
-            seen_eids.extend(s_eids)
-        self.assertEqual(len(seen_eids), len(suites))
-        self.assertEqual(set(seen_eids), set(range(len(suites))))
-
-        # Entries 0, 1, 2 share tests -> MUST land on the exact same shard!
-        shard_of_eid = {eid: s for s, eids in enumerate(plan["shard_eids"]) for eid in eids}
-        self.assertEqual(shard_of_eid[0], shard_of_eid[1])
-        self.assertEqual(shard_of_eid[1], shard_of_eid[2])
-
-        # Every coverage entry's cases are 100% contained in the entry's own shard.
-        for eid, (_, suite) in enumerate(suites):
-            s = shard_of_eid[eid]
-            for c in suite["cases"]:
-                key = (f"{c['replay']['package']}::{c['replay']['target']}", c["replay"]["test"])
-                self.assertIn(key, plan["shard_tests"][s])
-
-        # Total tests per shard are balanced within +/- 1.
-        counts = [len(s) for s in plan["shard_tests"]]
-        self.assertLessEqual(max(counts) - min(counts), 1)
-
-        # Same route_name on auth vs gateway stay distinct entries (3 and 4).
-        with tempfile.TemporaryDirectory(prefix="shard-plan-") as d:
-            all_entries_emitted = []
-            all_tsv_rows = []
-            for k in range(1, num_shards + 1):
-                sub = Path(d) / f"s{k}"
-                self.mod.write_shard_outputs(sub, k, num_shards, plan, suites, "deadbeef")
-                toml_text = (sub / "shard-filter.toml").read_text()
-                self.assertIn("[profile.lane]", toml_text)
-                self.assertIn("default-filter = '''", toml_text)
-                entries_doc = json.loads((sub / "shard-coverage-entries.json").read_text())
-                self.assertEqual(entries_doc["shard"], f"{k}/{num_shards}")
-                self.assertEqual(entries_doc["manifest_hash"], "deadbeef")
-                all_entries_emitted.extend(entries_doc["entries"])
-                for line in (sub / "coverage-cases.tsv").read_text().splitlines():
-                    all_tsv_rows.append(line.split("\t"))
-            self.assertEqual(sorted(e["entry_idx"] for e in all_entries_emitted), list(range(len(suites))))
-            health_entries = [e for e in all_entries_emitted if e["route_name"] == "GET /health"]
-            self.assertEqual(sorted(e["key"]["listener"] for e in health_entries), ["auth", "gateway"])
-            # Shared test t_shared_01 maps to both 0 and 1 on a single shard.
-            shared_rows = [r for r in all_tsv_rows if r[1] == "t_shared_01"]
-            self.assertEqual(len(shared_rows), 1)
-            self.assertEqual(shared_rows[0][2], "0,1")
-
-    def test_missing_coverage_case_fails_closed(self):
-        suites = [make_suite("gateway", "GET", "/x", "F1", "", [("pkg", "s1", "missing_test")])]
-        with self.assertRaises(ValueError) as ctx:
-            self.mod.plan_shards({("pkg::s1", "other_test")}, suites, 2)
-        self.assertIn("absent from lane-list.json", str(ctx.exception))
-
-    def test_regex_escaping_and_chunking(self):
-        tests = {("pkg::bin", f"mod::test_{i}") for i in range(self.mod.REGEX_CHUNK_SIZE + 5)}
-        tests.add(("pkg::bin", "mod::a+b.c(d)[e]/f"))
-        toml_text = self.mod.build_filter_toml(tests, "1/2")
-        self.assertIn(r"mod::a\+b\.c\(d\)\[e\]\/f", toml_text)
-        # Should split into 2 regex chunks for > REGEX_CHUNK_SIZE tests in one binary.
-        self.assertEqual(len(re.findall(r"test\(/\^\(\?:", toml_text)), 2)
-
-    def test_real_manifest_synthetic_lane_list_all_1096_entries(self):
-        """Exercise the real repository manifest (1,096 coverage entries) with a synthetic lane-list
-        containing all real coverage cases plus 13,000 non-coverage tests."""
-        adequacy = self.mod.load_adequacy_module(ROOT)
-        inv = json.loads((ROOT / "server/bins/gateway/route-inventory.json").read_text())
-        cat = json.loads((ROOT / "server/tests/conformance/route-catalog.json").read_text())
-        _, suites = adequacy.check(ROOT, inv, cat)
-        self.assertGreaterEqual(len(suites), 1096)
-
-        rust_suites = {}
-        for _, suite in suites:
-            for c in suite["cases"]:
-                b = f"{c['replay']['package']}::{c['replay']['target']}"
-                rust_suites.setdefault(b, {"testcases": {}})["testcases"][c["replay"]["test"]] = {}
-        for i in range(13000):
-            b = f"unit-crate-{i % 20}::lib"
-            rust_suites.setdefault(b, {"testcases": {}})["testcases"][f"unit::case_{i}"] = {}
-
-        with tempfile.TemporaryDirectory(prefix="shard-plan-real-") as d:
-            lane_list = Path(d) / "lane-list.json"
-            lane_list.write_text(json.dumps({"rust-suites": rust_suites}))
-            res = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", str(ROOT), "--lane-list", str(lane_list),
-                 "--shards", "8", "--validate"],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("lane-shard-plan validate OK", res.stdout)
-            self.assertIn("spread=1", res.stdout)
-
-            # Emit all 8 shards and verify disjoint union of entries & tests across files.
-            seen_entries = []
-            seen_cov_cases = set()
-            for k in range(1, 9):
-                out_dir = Path(d) / f"shard-{k}"
-                r = subprocess.run(
-                    [sys.executable, str(SCRIPT), "--root", str(ROOT), "--lane-list", str(lane_list),
-                     "--shard", f"{k}/8", "--out-dir", str(out_dir)],
-                    capture_output=True, text=True, check=False,
+    def test_balanced_partition_is_exact_across_binaries(self):
+        self.assertIn("5 tests", self.plan("--validate", "--shards", "2"))
+        selectors = [(b, name) for b, names in self.binaries.items() for name in names]
+        planned = []
+        for k in (1, 2):
+            expr = self.filter_for(f"{k}/2")
+            matches = []
+            for binary, pattern in re.findall(
+                r"binary_id\(=([^)]+)\) & test\(/(.+?)/\)", expr
+            ):
+                matches.extend(
+                    t for t in selectors if t[0] == binary and re.search(pattern, t[1])
                 )
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                entries_doc = json.loads((out_dir / "shard-coverage-entries.json").read_text())
-                seen_entries.extend(e["entry_idx"] for e in entries_doc["entries"])
-                for line in (out_dir / "coverage-cases.tsv").read_text().splitlines():
-                    b, t, _ = line.split("\t")
-                    self.assertNotIn((b, t), seen_cov_cases)
-                    seen_cov_cases.add((b, t))
-            self.assertEqual(sorted(seen_entries), list(range(len(suites))))
+            self.assertEqual(len(matches), 3 if k == 1 else 2)
+            planned.extend(matches)
+        self.assertCountEqual(planned, selectors)
+
+    def test_only_the_catalog_probe_shard_fetches_offline_build_inputs(self):
+        package = "setjoin-schema::migration_catalog"
+        case = "external_manifest_rescans_backdated_checkouts_with_a_shared_target"
+        tests = {package: [case, f"other::{case}"], "other": [case]}
+        self.path.write_text(json.dumps(build_list(tests)))
+        plan = self.root / "shard-cargo.txt"
+        # Reuse the directory so both positive and negative plans must overwrite it.
+        results = []
+        for k in (1, 2, 3, 1):
+            expr = self.filter_for(f"{k}/3")
+            expected = (
+                "catalog-probe"
+                if f"binary_id(={package}) & test(/^(?:{case})$/)" in expr
+                else "none"
+            )
+            self.assertEqual(plan.read_text().strip(), expected)
+            results.append(expected)
+        self.assertCountEqual(results[:3], ["none", "none", "catalog-probe"])
+
+    def test_unfiltered_build_list_rejects_missing_or_ambiguous_assignments(self):
+        self.path.write_text('{"rust-suites":{},"rust-suites":{}}')
+        self.plan("--validate", error="duplicate JSON key")
+        valid = json.dumps(build_list(self.binaries))
+        for before, after, why in (
+            ('"unit::deny":', '"unit::deny": {}, "unit::deny":', "duplicate JSON key"),
+            ('"unit::deny"', '""', "test name"),
+            ('"binary-id": "setjoin-auth"', '"binary-id": "other"', "binary-id"),
+            ('"status": "listed"', '"status": "skipped"', "suite status"),
+            ('"testcases": {', '"testcases": null, "x": {', "testcases"),
+            ('"ignored": false', '"ignored": true', "ignored"),
+            ('"ignored": false', '"ignored": 0', "ignored"),
+            ('"ignored": false, ', "", "ignored"),
+            ('"filter-match"', '"missing"', "filter-match"),
+            ('"matches"', '"mismatch"', "filter-match"),
+            ('"test-count": 5', '"test-count": 4', "test-count"),
+            (
+                '"binary-path": "/target/debug/deps/setjoin-auth"',
+                '"binary-path": ""',
+                "binary-path",
+            ),
+        ):
+            with self.subTest(why=why, before=before):
+                self.path.write_text(valid.replace(before, after, 1))
+                self.plan("--validate", "--shards", "2", error=why)
+        self.path.write_text(json.dumps(build_list({"empty::target": []})))
+        self.plan("--validate", error="zero runnable")
+
+    def test_every_shard_is_nonempty_and_in_range(self):
+        for bad in ("0/2", "3/2", "1/0", "1/-1", "01/3", "1/2/3"):
+            self.plan("--shard", bad, "--out-dir", self.root, error="K/N")
+        for bad in ("0", "-1", "6", "13"):
+            self.plan("--validate", "--shards", bad, error="shard count")
+
+    def test_large_suite_permutations_preserve_bounded_anchored_filters(self):
+        names = [f"mod::test_{i}" for i in range(16000)] + ["mod::a+b.c(d)[e]/f"]
+        self.path.write_text(json.dumps(build_list({"setjoin-auth::suite": names})))
+        self.assertIn("spread=1", self.plan("--validate", "--shards", "8"))
+        expr = self.filter_for("1/1")
+        self.assertIn(r"mod::a\+b\.c\(d\)\[e\]\/f", expr)
+        chunks = re.findall(r"test\(/(\^\(\?:.+?\)\$)/\)", expr)
+        self.assertEqual(len(chunks), 81)
+        self.assertTrue(all(chunk.count("|") < 200 for chunk in chunks))
+        first = self.filter_for("4/8")
+        self.path.write_text(
+            json.dumps(build_list({"setjoin-auth::suite": names[::-1]}))
+        )
+        self.assertEqual(self.filter_for("4/8"), first)
 
 
 if __name__ == "__main__":

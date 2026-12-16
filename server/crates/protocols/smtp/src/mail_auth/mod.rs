@@ -1,4 +1,4 @@
-//! Frozen-Go mail authentication policy over injectable DNS and audited crypto.
+//! Mail authentication policy over injectable DNS and audited crypto.
 mod bridge;
 mod dkim;
 mod dmarc;
@@ -111,16 +111,15 @@ impl MailAuth {
     ) -> &'static str {
         spf::check(self.dns.as_ref(), domain, ip, sender, helo).await
     }
-    pub(crate) async fn mail_from(&self, sender: &[u8], helo: &str, ip: &str) -> &'static str {
+    pub(crate) async fn mail_from(&self, sender: &str, helo: &str, ip: &str) -> &'static str {
         if !self.features.spf {
             return "none";
         }
-        let sender = setjoin_mime::go_lossy(sender);
         let domain = if sender.is_empty() || sender == "<>" {
             helo
         } else {
             sender.rsplit_once('@').map_or("", |(_, d)| d)
         };
-        self.check_spf(domain, ip, &sender, helo).await
+        self.check_spf(domain, ip, sender, helo).await
     }
 }

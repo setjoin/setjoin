@@ -1,13 +1,9 @@
-//! RFC 3909 request value. BER parsing stays in the unmodified codec library;
-//! the protocol errors retain frozen Go's messages for recorded invalid forms.
+//! RFC 3909 cancellation uses a SEQUENCE of one LDAP MessageID.
 use ldap3_lber::{common::TagClass, parse::Parser, structure::PL};
 pub const OID: &str = "1.3.6.1.1.8";
 pub fn target(value: Option<&[u8]>) -> Result<i64, String> {
     let value = value.ok_or_else(|| "cancel request: missing requestValue".to_string())?;
-    let decode_error = || {
-        "cancel request: failed to decode requestValue: asn1: syntax error: sequence truncated"
-            .to_string()
-    };
+    let decode_error = || "cancel request: malformed requestValue".to_string();
     let (rest, tag) = Parser::new(4).parse(value).map_err(|_| decode_error())?;
     if !rest.is_empty() {
         return Err("cancel request: trailing data after requestValue".into());
@@ -18,7 +14,7 @@ pub fn target(value: Option<&[u8]>) -> Result<i64, String> {
     let PL::C(children) = tag.payload else {
         return Err(decode_error());
     };
-    let Some(integer) = children.first() else {
+    let [integer] = children.as_slice() else {
         return Err(decode_error());
     };
     if integer.class != TagClass::Universal || integer.id != 2 {
@@ -27,7 +23,11 @@ pub fn target(value: Option<&[u8]>) -> Result<i64, String> {
     let PL::P(bytes) = &integer.payload else {
         return Err(decode_error());
     };
-    if bytes.is_empty() || bytes.len() > 8 {
+    if bytes.is_empty()
+        || bytes.len() > 4
+        || matches!(bytes.as_slice(), [0, next, ..] if next & 0x80 == 0)
+        || matches!(bytes.as_slice(), [255, next, ..] if next & 0x80 != 0)
+    {
         return Err(decode_error());
     }
     let mut id = if bytes[0] & 0x80 == 0 { 0i64 } else { -1i64 };

@@ -1,14 +1,25 @@
 # sql — DOX child AGENTS.md
 
-Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Reducers commit authorization/data/state/audit/notify atomically. Preserve authenticated identity currency and same-statement ownership. Reducer bodies use CREATE OR REPLACE, p_/v_, registered BZ errors and no NOT NULL function parameters; schema, seed, and upgraded reducer changes require forward V*.sql migrations (mailctl schema apply embeds only sql/dbschema/V*.sql). Do not hand-edit the collapsed baseline. Loader is deterministic fixed-point, failing loudly. Preserve Mark-and-Sweep blob GC live-root manifest (`config/blob-reference-manifest.json`, V292/V293) and domain-specific RLS. Query work requires docs/standards/DATABASE_SECURITY.md; RLS helpers require ARCH-018-force-rls-scope-helper-recipe.md. Read owning reducers/README.md + local contract, then pgTAP/consumer proofs. Child: `sql/auth/AGENTS.md`.
+Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Reducers commit authorization/data/state/audit/notify atomically. Preserve authenticated identity currency and same-statement ownership. Reducer bodies use CREATE OR REPLACE, p_/v_, registered BZ errors and no NOT NULL function parameters; schema, seed, and upgraded reducer changes require forward V*.sql migrations (mailctl schema apply embeds only sql/dbschema/V*.sql). Do not hand-edit the collapsed baseline. Loader is deterministic fixed-point, failing loudly. Preserve Mark-and-Sweep blob GC live-root manifest (`config/blob-reference-manifest.json`, V292/V293) and domain-specific RLS. Query work requires docs/standards/DATABASE_SECURITY.md; RLS helpers require ARCH-018-force-rls-scope-helper-recipe.md. Read owning reducers/README.md + local contract, then pgTAP/consumer proofs.
 
 ## DOX sections
 
-- [Purpose](DOX.md#purpose) — schema ownership, baseline collapse (ARCH-007), and transactional authority (V178–V182, V229/V232, #336).
+- [Purpose](DOX.md#purpose) — schema ownership, baseline collapse (ARCH-007), and transactional authority and recovery (V229/V232, V333–V336).
 - [Ownership](DOX.md#ownership) — PostgreSQL role privileges, RLS enforcement, and table ownership (`config/table-ownership-manifest.json`).
 - [Local Contracts](DOX.md#local-contracts) — [Reducer conventions](DOX.md#reducer-conventions-non-negotiable), [Schema conventions](DOX.md#schema-conventions), [Queue failure contract (F1)](DOX.md#queue-failure-contract-f1--enforced-by-scriptsguardscheck-queue-contractsh), [ARCH-007 baseline rules](DOX.md#schema-truth-rule-post-collapse--arch-007), [Migration numbering](DOX.md#migration-numbering), [Test load recipe](DOX.md#schema-load-recipe-test-environment), [Key files](DOX.md#key-files).
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
-- [Retroactive rule sweeps](DOX.md#retroactive-rule-sweeps) — caller-bound enqueue, chunk fencing, settlement, and legacy handles.
+- [Live RLS coverage](DOX.md#live-rls-coverage) — ordered DDL, denial and legitimate writer tests.
+- [Authentication and threat reducers](DOX.md#authentication-and-threat-reducers) — lockout, recovery, device and sign-in authority, worker grants, and pgTAP coverage.
+- [MAM policy transactions](DOX.md#rust-mam-data-transactions-311) cover scoped commands, evidence and commit-time notifications.
+- [Drive version checkouts](DOX.md#drive-version-checkouts) — serialize saves with checkout changes and replay conflicts by actor, source ref and base.
+- [Operation receipts](DOX.md#rust-operation-receipts-v276) — single-row webhook replay evidence and federation acknowledgements.
+- [Approval governance](DOX.md#approval-governance) — policy commands, delegation, request revisions, protected workflows, retention and expiry.
+- [Upgrade and application recovery](DOX.md#upgrade-and-application-recovery) — V333 and V336 retirement checks, durable installation identity, owner evidence and operator [backup reducers](reducers/README.md#backup-recovery).
+- [Guest invitation expiry](DOX.md#guest-invitation-expiry) — bound lifetimes and preserve pending invitations on error.
+- [Policy replay and protection](DOX.md#policy-replay-and-protection) — read-only personal previews, live protection exclusions, scope conversion, worker-only org previews, submission eligibility and scoped sender checks.
+- [Retroactive rule sweeps](DOX.md#retroactive-rule-sweeps) — caller-bound enqueue, message eligibility, bounded progress, chunk fencing, settlement, and legacy handles.
 - [Work Guidance](DOX.md#work-guidance)
 - [Verification](DOX.md#verification)
+- [Domain names](DOX.md#schema-conventions) — encoded suffixes and DNS label limits.
+- [Rule attribution and rescue](DOX.md#rule-attribution-and-rescue) — admitted actions, owner Inbox returns, draft and approval identity, mailbox-scoped replay and expiry.
 - [Child DOX Index](DOX.md#child-dox-index)

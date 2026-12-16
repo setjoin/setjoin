@@ -319,25 +319,25 @@ setup fails fast instead of mid-migration
 
 ## Live-run status
 
-`ews_client_e2e_test.go`'s `TestEWSRealServer` (build tag `e2e`) exercises the
-full surface above — `TestConnection`, `DiscoverFolders`, `FetchAllMail`,
-`CalendarItems`, `ContactItems`, `Impersonation`, `NTLMAuth`, and
-`DeltaSyncInbox` — against a real Exchange server named via the
-`TEST_EWS_CONFIG` environment variable. Confirmed this pass:
+The [Rust EWS fixture checks](VERIFICATION_COMMANDS.md#focused-protocol-checks)
+exercise local HTTPS provider interactions. They cannot establish compatibility
+with a particular Exchange deployment. A real Exchange run needs a separately
+approved environment, migration rehearsal and
+[customer qualification evidence](https://github.com/setjoin/setjoin/issues/1).
+There is no equivalent live-server result in this guide.
 
-```
+### Historical EWS run
+
+The retired Go test covered connection setup, folder discovery, mail, calendar,
+contacts, impersonation, authentication and delta sync. Its recorded invocation
+skipped because the environment lacked credentials. Preserve that result as a
+skip and do not use the historical command on the current revision.
+
+```text
 go test -tags e2e -run TestEWSRealServer ./mailserver/internal/migration/ -v
 --- SKIP: TestEWSRealServer (0.00s)
     ews_client_e2e_test.go:37: TEST_EWS_CONFIG not set
 ```
-
-The test compiles and skip-guards correctly with no credentials configured —
-it has **not** been run against a live Exchange 2016/2019 box in this
-environment (none is available here). Running it against a real box is
-**operator-deferred to cutover**, the same way the client-unification
-program's mobile e2e was deferred: point `TEST_EWS_CONFIG` at a real Exchange
-server + service account before a live on-prem-Exchange customer migration and
-capture the output as that customer's go-live evidence.
 
 ---
 

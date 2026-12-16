@@ -1,6 +1,6 @@
 -- Office qualification/activation and managed-CODE operation authority.
 BEGIN;
-SELECT plan(49);
+SELECT plan(55);
 
 SELECT has_table('public','office_provider_qualifications','qualification receipts are durable');
 SELECT has_table('public','office_provider_health_observations','provider health observations are durable');
@@ -66,19 +66,27 @@ SELECT hasnt_function('public', 'office_app_revision_record',
   ARRAY['uuid','bigint','text','uuid','text','text','jsonb','jsonb'],
   'the split revision writer is removed');
 
-SELECT office_app_operation_request(:u,'install','collabora-managed',1,gen_random_uuid(),
-  '{"profile":"managed-wildcard","ingress":{"hostname":"office.example"},"catalogRevision":"code-v1"}',
-  'install managed CODE test editor') AS operation \gset
-SELECT is((:'operation'::jsonb->>'state'),'requested','install request is durable and inert');
-SELECT is((SELECT request->>'wopiPublicBaseUrl' FROM office_app_operations
-            WHERE id=(:'operation'::jsonb->>'operationId')::uuid),'https://setjoin.example',
-  'install operation binds the server-owned WOPI origin');
 SELECT throws_ok(format($sql$SELECT office_app_operation_request(%s,'install','collabora-managed',1,
-  gen_random_uuid(),'{"profile":"managed-wildcard","ingress":{},"command":"sh"}',
-  'reject command')$sql$,:u),'BZ322',NULL,'raw command input is rejected by the closed plan');
-SELECT throws_ok(format($sql$SELECT office_app_operation_request(%s,'install','collabora-managed',1,
-  gen_random_uuid(),'{"profile":"managed-wildcard","ingress":{}}','parallel install')$sql$,:u),
-  'BZ327',NULL,'a second active app operation is rejected');
+  %L::uuid,'{"profile":"managed-wildcard","ingress":{"hostname":"office.example"},"catalogRevision":"code-v1"}',
+  'install managed CODE test editor')$sql$,:u,gen_random_uuid()),
+  'BZ327',NULL,'managed Office delivery refuses new install requests even when enabled');
+SELECT is((SELECT count(*)::int FROM office_app_operations),0,
+  'retired install request creates no operation row');
+SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE action='office.app.operation.requested'),0,
+  'retired install request writes no audit row');
+SELECT is((office_app_admin_list(:u)->'app'->>'managedDeliveryEnabled')::boolean,false,
+  'admin list projects managedDeliveryEnabled=false even when legacy toggle is true');
+SELECT is((office_app_admin_list(:u)->'app'->'allowedActions')::text,'[]',
+  'admin list offers no managed install actions');
+
+INSERT INTO public.office_app_operations(
+  app_id,kind,state,requested_by,reason,idempotency_key,request_digest,request
+) VALUES('collabora-code','install','requested',:u,'seeded legacy op',gen_random_uuid(),
+  repeat('9',64),jsonb_build_object(
+    'profile','managed-wildcard','providerId','collabora-managed','providerGeneration',1,
+    'providerConfigSha256',:'configured'::jsonb->>'configSha256',
+    'wopiPublicBaseUrl','https://setjoin.example','transportMode','https'))
+RETURNING id AS seeded_op_id \gset
 
 SELECT throws_ok(format($sql$SELECT office_provider_configure(%s,'http-rejected',0,
   'existing-provider','evaluation','code-test',
@@ -94,7 +102,7 @@ SET LOCAL ROLE setjoin_worker;
 SELECT office_app_operation_claim_next('office-runner',gen_random_uuid()) AS claim \gset
 RESET ROLE;
 SELECT is((:'claim'::jsonb->>'state'),'claimed','worker claims the oldest request');
-SELECT is((:'claim'::jsonb->>'operationId'),(:'operation'::jsonb->>'operationId'),
+SELECT is((:'claim'::jsonb->>'operationId'),:'seeded_op_id',
   'claim returns the requested operation');
 SET LOCAL ROLE setjoin_worker;
 SELECT office_app_operation_advance(
@@ -143,6 +151,8 @@ SELECT is((SELECT image_digest FROM office_app_revisions ORDER BY revision DESC 
   'sha256:'||repeat('a',64),'revision persists the accepted image digest');
 SELECT is((office_app_admin_list(:u)->'operations'->0->>'state'),'connected_inactive',
   'admin list projects the completed managed install state');
+SELECT is((office_app_admin_list(:u)->'operations'->0->'allowedActions')::text,'[]',
+  'admin list offers no recovery action on historical operations');
 
 INSERT INTO office_app_operations(
   app_id,kind,state,state_generation,requested_by,reason,idempotency_key,
@@ -151,9 +161,23 @@ INSERT INTO office_app_operations(
   repeat('d',64),'{"providerId":"collabora-managed"}','old-runner',gen_random_uuid(),
   'runtime_interrupted',now()-interval '2 seconds',now()+interval '30 seconds')
 RETURNING id,lease_id AS old_lease \gset
-SELECT office_app_operation_recover_request(:u,:'id'::uuid,5,'operator approved recovery') AS recover_requested \gset
-SELECT is((:'recover_requested'::jsonb->>'phase'),'recovery_requested',
-  'operator recovery request expires the old lease under CAS');
+SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,5,'operator approved recovery')$sql$,:u,:'id'),
+  'BZ327',NULL,'managed Office recovery requests are retired');
+UPDATE public.feature_toggles SET enabled=true WHERE key='feature.office_managed_delivery';
+SELECT is((office_admin_list(:u)->'features'->>'officeManagedDelivery'),'false',
+  'office_admin_list keeps officeManagedDelivery disabled even when historical toggle is on');
+SELECT is((office_admin_list(:u)->'operations'->0->>'state'),'paused_recoverable',
+  'office_admin_list retains historical paused_recoverable operation read-only');
+SELECT is((office_admin_list(:u)->'operations'->0->'allowedActions')::text,'[]',
+  'office_admin_list advertises no recovery actions for paused_recoverable operation');
+SELECT is((office_admin_list(:u)->'operations'->0->'recovery')::text,'null',
+  'office_admin_list omits recovery remediation object under ARCH-042 retirement');
+UPDATE public.office_app_operations
+   SET state_generation=state_generation+1,phase='recovery_requested',
+       lease_expires_at=statement_timestamp()-interval '1 second',
+       last_heartbeat_at=LEAST(last_heartbeat_at,statement_timestamp()-interval '2 seconds'),
+       updated_at=statement_timestamp()
+ WHERE id=:'id'::uuid;
 SET LOCAL ROLE setjoin_worker;
 SELECT office_app_operation_claim_next('replacement-runner',gen_random_uuid()) AS recovered_claim \gset
 SELECT throws_ok(format($sql$SELECT office_app_operation_advance(%L::uuid,5,'old-runner',%L::uuid,
@@ -216,8 +240,9 @@ RESET ROLE;
 
 SELECT ok(EXISTS(SELECT 1 FROM admin_audit_log WHERE action='office.provider.activated'),
   'activation is audited');
-SELECT ok(EXISTS(SELECT 1 FROM admin_audit_log WHERE action='office.app.operation.requested'),
-  'managed install request is audited');
+SELECT ok(NOT EXISTS(SELECT 1 FROM admin_audit_log
+  WHERE action IN ('office.app.operation.requested','office.app.operation.recovery_requested')),
+  'retired managed request/recovery entry points write no audits');
 
 SELECT * FROM finish();
 ROLLBACK;

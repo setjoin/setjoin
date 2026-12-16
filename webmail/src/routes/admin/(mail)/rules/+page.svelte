@@ -14,11 +14,14 @@
 	import { extractSafeErrorDetails, parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
-		Card, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input, Select,
+		Card, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input,
 		EmptyState, ListSkeleton, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
+	import DlpEditor from './DlpEditor.svelte';
+	import type { DlpPattern } from '$lib/admin/policy-replay';
+	import TransportEditor from './TransportEditor.svelte';
 
 	type BadgeVariant = 'neutral' | 'success' | 'warning' | 'danger' | 'info' | 'accent';
 
@@ -26,6 +29,10 @@
 	let loading = $state(true);
 	let error = $state('');
 	let toggling = $state<Set<number>>(new Set());
+	let deletingRule = $state(false);
+	let ruleSwitchGen = $state(0);
+	let dlpSwitchGen = $state(0);
+	let rulesRefreshGen = 0;
 
 
 	let canManageForwarding = $state(false);
@@ -34,15 +41,19 @@
 	const canForward = $derived(canManageForwarding && /^[1-9][0-9]*$/.test(primary) && !!primaryAccount
 		&& hasPermission($adminPermissions, 'mail.pipeline'));
 	let forwarding = $state(false);
+	let transport = $state<AdminRule | null>();
+	let transportSaving = $state(false);
+	const canEditTransport = $derived(hasPermission($adminPermissions, 'mail.pipeline'));
 	let editingRule = $state<AdminRule | null>(null);
 	let forwardAddress = $state('');
 	let keepOriginal = $state(true);
 	let forwardSaving = $state(false);
 	let forwardError = $state('');
 	let forwardErrorNode = $state<HTMLElement>();
+	const ruleMutating = $derived(transportSaving || toggling.size > 0 || deletingRule || forwardSaving);
 
 	function openForward(row: AdminRule | null) {
-		if (!canForward) return;
+		if (!canForward || ruleMutating) return;
 		const action = Array.isArray(row?.actions) ? row.actions.find(a => a?.type === 'forward_to') : null;
 		editingRule = row;
 		forwardAddress = action?.params?.address ?? '';
@@ -53,7 +64,7 @@
 
 	async function saveForward(event: SubmitEvent) {
 		event.preventDefault();
-		if (!canForward || !forwarding || forwardSaving) return;
+		if (!canForward || !forwarding || ruleMutating) return;
 		const row = editingRule;
 		forwardSaving = true;
 		forwardError = '';
@@ -82,23 +93,17 @@
 
 	// DLP tab state
 	let tab = $state<'rules' | 'dlp'>('rules');
-	let dlpPatterns = $state<DLPPattern[]>([]);
+	let dlpPatterns = $state<DlpPattern[]>([]);
 	let dlpLoading = $state(false);
+	let dlpLoaded = $state(false);
+	let dlpSaving = $state(false);
 	let dlpError = $state('');
-	let showDlpForm = $state(false);
-	let dlpFormName = $state('');
-	let dlpFormRegex = $state('');
-	let dlpFormSeverity = $state('medium');
-	let dlpFormEnabled = $state(true);
+	const canEditDlp = $derived(hasPermission($adminPermissions, 'mail.security'));
+	let editingPattern = $state<number>();
+	const canWriteDlp = $derived(canEditDlp && dlpLoaded && !dlpLoading && !dlpSaving);
+	const canStartDlpEdit = $derived(canWriteDlp && editingPattern === undefined);
 	let dlpTestText = $state('');
 	let dlpTestResults = $state<string[]>([]);
-
-	interface DLPPattern {
-		name: string;
-		regex: string;
-		severity: string;
-		enabled: boolean;
-	}
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'rules', label: 'Mail rules' },
@@ -123,82 +128,110 @@
 		{ key: 'actions', label: '', sortable: false },
 	];
 
-	const SEVERITY_OPTIONS = [
-		{ value: 'critical', label: 'Critical — Block' },
-		{ value: 'high', label: 'High — Quarantine' },
-		{ value: 'medium', label: 'Medium — Notify admin' },
-		{ value: 'low', label: 'Low — Warn' },
-	];
-
 	onMount(async () => {
 		await refreshRules();
 	});
 
 	async function refreshRules() {
+		const gen = ++rulesRefreshGen;
 		loading = true;
 		try {
 			const list = await adminForwardingList();
+			if (gen !== rulesRefreshGen) return;
 			rules = list.rules;
 			canManageForwarding = list.canManage;
 		} catch (e) {
+			if (gen !== rulesRefreshGen) return;
 			canManageForwarding = false;
 			error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (gen === rulesRefreshGen) loading = false;
 		}
 	}
 
 	async function loadDLP() {
+		if (dlpLoading) return;
+		// PUT replaces the entire list. A failed or partial read must never
+		// become the empty starting point for a new write.
 		dlpLoading = true;
+		dlpLoaded = false;
 		dlpError = '';
+		dlpTestResults = [];
 		try {
 			const res = await adminFetch('/admin/dlp/patterns');
-			dlpPatterns = await res.json();
-		} catch (e) {
-			dlpError = parseError(e).message;
+			if (!res.ok) throw new Error();
+			const list: unknown = await res.json();
+			if (!Array.isArray(list) || !list.every(p => p && typeof p.name === 'string'
+				&& typeof p.regex === 'string' && typeof p.enabled === 'boolean'
+				&& ['critical', 'high', 'medium', 'low'].includes(p.severity))) throw new Error();
+			dlpPatterns = list;
+			dlpLoaded = true;
+		} catch {
+			dlpPatterns = [];
+			dlpError = t('policyReplay.dlpLoadFailed');
 		} finally {
 			dlpLoading = false;
 		}
 	}
 
-	async function saveDLP() {
-		if (dlpLoading) return;
-		dlpLoading = true;
+	function httpStatus(err: unknown): number | undefined {
+		if (typeof err === 'object' && err !== null && 'status' in err) {
+			const s = (err as { status?: unknown }).status;
+			if (typeof s === 'number' && Number.isFinite(s)) return s;
+		}
+		return undefined;
+	}
+
+	async function replacePatterns(rows: DlpPattern[]): Promise<boolean> {
+		if (!canWriteDlp) return false;
+		dlpSaving = true;
+		dlpError = '';
 		try {
-			await adminFetch('/admin/dlp/patterns', {
+			const res = await adminFetch('/admin/dlp/patterns', {
 				method: 'PUT',
-				body: JSON.stringify(dlpPatterns)
+				body: JSON.stringify(rows)
 			});
+			if (!res.ok) {
+				throw Object.assign(new Error(), { status: res.status });
+			}
 			await loadDLP();
-		} catch (e) {
-			dlpError = parseError(e).message;
+			return true;
+		} catch (err) {
+			const status = httpStatus(err);
+			if (status !== undefined && status >= 400 && status < 500) {
+				// Deterministic 4xx validation/conflict leaves editor drafts loaded for retry;
+				// table toggles revert their uncommitted Switch state.
+				if (editingPattern === undefined) {
+					dlpSwitchGen += 1;
+					dlpError = t('policyReplay.dlpFailed');
+				}
+				return false;
+			}
+			// A lost or 5xx response leaves the replacement outcome unknown.
+			dlpLoaded = false;
+			dlpError = t('policyReplay.dlpLoadFailed');
+			return false;
 		} finally {
-			dlpLoading = false;
+			dlpSaving = false;
 		}
 	}
 
 	function toggleDlpPattern(idx: number) {
-		dlpPatterns[idx].enabled = !dlpPatterns[idx].enabled;
-		saveDLP();
+		if (!canStartDlpEdit || !dlpPatterns[idx]) return;
+		void replacePatterns(dlpPatterns.map((row, i) => i === idx ? { ...row, enabled: !row.enabled } : row));
 	}
 
 	function removeDlpPattern(idx: number) {
-		dlpPatterns.splice(idx, 1);
-		saveDLP();
+		if (!canStartDlpEdit || !dlpPatterns[idx]) return;
+		void replacePatterns(dlpPatterns.filter((_, i) => i !== idx));
 	}
 
-	function addDlpPattern() {
-		if (!dlpFormName.trim() || !dlpFormRegex.trim()) return;
-		dlpPatterns = [...dlpPatterns, {
-			name: dlpFormName.trim(),
-			regex: dlpFormRegex.trim(),
-			severity: dlpFormSeverity,
-			enabled: dlpFormEnabled
-		}];
-		dlpFormName = '';
-		dlpFormRegex = '';
-		showDlpForm = false;
-		saveDLP();
+	async function savePattern(index: number, pattern: DlpPattern) {
+		if (index !== editingPattern || (index !== -1 && !dlpPatterns[index])) throw new Error();
+		const rows = [...dlpPatterns];
+		if (index === -1) rows.push(pattern);
+		else rows[index] = pattern;
+		if (!await replacePatterns(rows)) throw new Error();
 	}
 
 	function testDlpPattern() {
@@ -224,15 +257,21 @@
 		}
 	}
 
-	$effect(() => { if (tab === 'dlp') loadDLP(); });
+	function selectTab(id: string) {
+		if (id === tab || ruleMutating || dlpSaving || (id !== 'rules' && id !== 'dlp')) return;
+		editingPattern = undefined;
+		tab = id;
+		if (tab === 'dlp' && !dlpSaving) void loadDLP();
+	}
 
 	async function toggleRule(r: AdminRule) {
-		if (toggling.has(r.id)) return;
+		if (ruleMutating) return;
 		toggling = new Set([...toggling, r.id]);
 		try {
 			await adminRuleUpdate(r.id, { enabled: !r.enabled });
 			await refreshRules();
 		} catch (e) {
+			ruleSwitchGen += 1;
 			error = parseError(e).message;
 		} finally {
 			const next = new Set(toggling);
@@ -242,12 +281,17 @@
 	}
 
 	async function removeRule(id: number) {
+		if (ruleMutating) return;
+		deletingRule = true;
 		try {
 			await adminRuleDelete(id);
+			if (transport && transport.id === id) transport = undefined;
 			await refreshRules();
 			showToast('Rule deleted');
 		} catch (e) {
 			error = parseError(e).message;
+		} finally {
+			deletingRule = false;
 		}
 	}
 
@@ -272,15 +316,22 @@
 </header>
 
 <h2 class="sr-only">{tab === 'rules' ? 'Mailbox and transport rules' : 'Data-loss-prevention patterns'}</h2>
-<Tabs items={TAB_ITEMS} active={tab} onChange={(id: string) => (tab = id as 'rules' | 'dlp')} />
+<Tabs items={TAB_ITEMS} active={tab} disabled={ruleMutating || dlpSaving} onChange={selectTab} />
 
 {#if error}
 	<p class="rules-error" role="alert">{error}</p>
 {/if}
 
 {#if tab === 'rules'}
+	{#if canEditTransport}
+		{#if transport !== undefined}
+			<TransportEditor rule={transport} close={() => transport = undefined} saved={refreshRules} onBusyChange={busy => (transportSaving = busy)} disabled={ruleMutating && !transportSaving} />
+		{:else}
+			<Button size="sm" disabled={ruleMutating} onclick={() => transport = null}>{t('policyReplay.newRule')}</Button>
+		{/if}
+	{/if}
 	{#if canForward && !forwarding}
-		<Button size="sm" onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
+		<Button size="sm" disabled={ruleMutating} onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
 	{/if}
 	{#if canForward && forwarding}
 		<Card title={editingRule ? t('rules.forwardEdit') : t('rules.forwardIncoming')}>
@@ -288,13 +339,13 @@
 				<form class="forward-form" onsubmit={saveForward}>
 					<p>{t('rules.forwardMailbox', { mailbox: primaryAccount?.name || $jmapSession?.username || primary })}</p>
 					{#if !editingRule}<p>{t('rules.forwardNewMail')}</p>{/if}
-					<Input label={t('rules.forwardTo')} type="text" inputmode="email" required bind:value={forwardAddress} disabled={forwardSaving}/>
-					<Checkbox label={t('rules.forwardKeep')} checked={keepOriginal} onchange={e => keepOriginal = e.currentTarget.checked} disabled={forwardSaving}/>
+					<Input label={t('rules.forwardTo')} type="text" inputmode="email" required bind:value={forwardAddress} disabled={ruleMutating}/>
+					<Checkbox label={t('rules.forwardKeep')} checked={keepOriginal} onchange={e => keepOriginal = e.currentTarget.checked} disabled={ruleMutating}/>
 					<p>{t('rules.forwardRemoval')}</p>
 					{#if forwardError}<p role="alert" tabindex="-1" bind:this={forwardErrorNode}>{forwardError}</p>{/if}
 					<div>
-						<Button type="submit" size="sm" disabled={forwardSaving}>{t('common.save')}</Button>
-						<Button type="button" variant="ghost" size="sm" onclick={() => forwarding = false} disabled={forwardSaving}>{t('common.cancel')}</Button>
+						<Button type="submit" size="sm" disabled={ruleMutating}>{t('common.save')}</Button>
+						<Button type="button" variant="ghost" size="sm" onclick={() => { if (!ruleMutating) forwarding = false; }} disabled={ruleMutating}>{t('common.cancel')}</Button>
 					</div>
 				</form>
 			{/snippet}
@@ -326,14 +377,19 @@
 						{:else if col.key === 'priority'}
 							{r.priority}
 						{:else if col.key === 'enabled'}
-							<Switch checked={r.enabled} onchange={() => toggleRule(r)} disabled={toggling.has(r.id) || !hasPermission($adminPermissions, 'mail.pipeline')} />
+							{#key `${r.id}-${ruleSwitchGen}`}
+								<Switch checked={r.enabled} onchange={() => toggleRule(r)} disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline')} />
+							{/key}
 						{:else if col.key === 'conditions'}
 							<code class="cond-code">{formatConditions(r.conditions)}</code>
 						{:else if col.key === 'actions'}
-							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
-								<Button size="sm" variant="ghost" onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
+							{#if r.isTransportRule && canEditTransport}
+								<Button size="sm" variant="ghost" disabled={transport !== undefined || ruleMutating} onclick={() => transport = r}>{t('policyReplay.editRule')}</Button>
 							{/if}
-							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={!hasPermission($adminPermissions, 'mail.pipeline')} onclick={() => removeRule(r.id)}>
+							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
+								<Button size="sm" variant="ghost" disabled={ruleMutating} onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
+							{/if}
+							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={ruleMutating || !hasPermission($adminPermissions, 'mail.pipeline') || transport?.id === r.id} onclick={() => removeRule(r.id)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}
@@ -345,34 +401,33 @@
 {:else}
 	{#if dlpError}
 		<p class="rules-error" role="alert">{dlpError}</p>
+		<Button variant="secondary" size="sm" disabled={dlpSaving || dlpLoading || editingPattern !== undefined}
+			onclick={loadDLP}>{t('common.retry')}</Button>
 	{/if}
 
 	<Card title="DLP patterns">
 		{#snippet actions()}
-			<Button variant="secondary" size="sm" disabled={!hasPermission($adminPermissions, 'mail.security')} onclick={() => (showDlpForm = !showDlpForm)}>
+			<Button variant="secondary" size="sm" disabled={!canStartDlpEdit} onclick={() => (editingPattern = -1)}>
 				<Icon name="Plus" size={14} strokeWidth={1.75} />
-				Add pattern
+				{t('policyReplay.addPattern')}
 			</Button>
 		{/snippet}
 		{#snippet children()}
-			{#if showDlpForm}
-				<div class="dlp-form">
-					<div class="dlp-form-field"><Input type="text" placeholder="Pattern name" bind:value={dlpFormName} /></div>
-					<div class="dlp-form-field"><Input type="text" placeholder="Regex pattern" mono={true} bind:value={dlpFormRegex} /></div>
-					<div class="dlp-form-field"><Select options={SEVERITY_OPTIONS} bind:value={dlpFormSeverity} /></div>
-					<Switch checked={dlpFormEnabled} label="Enabled" onchange={(e) => (dlpFormEnabled = (e.target as HTMLInputElement).checked)} />
-					<Button variant="primary" size="sm" disabled={!hasPermission($adminPermissions, 'mail.security')} onclick={addDlpPattern}>Save</Button>
-				</div>
+			{#if editingPattern !== undefined && canEditDlp}
+				{@const index = editingPattern}
+				{#key index}
+					<DlpEditor pattern={dlpPatterns[index]} canSave={canWriteDlp} save={row => savePattern(index, row)} close={() => (editingPattern = undefined)} />
+				{/key}
 			{/if}
 
 			{#if dlpLoading}
 				<ListSkeleton rows={4} variant="table" label="Loading patterns…" />
-			{:else if dlpPatterns.length === 0}
+			{:else if dlpLoaded && dlpPatterns.length === 0}
 				<EmptyState title="No DLP patterns configured." />
-			{:else}
+			{:else if dlpLoaded}
 				<Table columns={DLP_COLUMNS} rows={dlpRows}>
 					{#snippet cell(row, col)}
-						{@const p = row as unknown as DLPPattern}
+						{@const p = row as unknown as DlpPattern}
 						{@const idx = dlpPatterns.indexOf(p)}
 						{#if col.key === 'name'}
 							{p.name}
@@ -381,9 +436,16 @@
 						{:else if col.key === 'severity'}
 							<Badge variant={severityVariant(p.severity)} label={p.severity} />
 						{:else if col.key === 'enabled'}
-							<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!hasPermission($adminPermissions, 'mail.security')} />
+							{#key `${idx}-${dlpSwitchGen}`}
+								<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!canStartDlpEdit} />
+							{/key}
 						{:else if col.key === 'actions'}
-							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!hasPermission($adminPermissions, 'mail.security')} onclick={() => removeDlpPattern(idx)}>
+							{#if canEditDlp}
+								<IconButton label={t('policyReplay.editPattern')} variant="ghost" size="sm" disabled={!canStartDlpEdit} onclick={() => (editingPattern = idx)}>
+									<Icon name="Pencil" size={14} strokeWidth={1.75} />
+								</IconButton>
+							{/if}
+							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!canStartDlpEdit} onclick={() => removeDlpPattern(idx)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}
@@ -395,7 +457,7 @@
 				<h3 class="dlp-test-head">Test patterns</h3>
 				<div class="dlp-test">
 					<div class="dlp-test-field"><Input type="text" placeholder="Paste sample text to test…" bind:value={dlpTestText} /></div>
-					<Button variant="secondary" size="md" onclick={testDlpPattern}>Check</Button>
+					<Button variant="secondary" size="md" disabled={!dlpLoaded || dlpSaving} onclick={testDlpPattern}>Check</Button>
 				</div>
 				{#if dlpTestResults.length > 0}
 					<div class="dlp-results">
@@ -449,21 +511,6 @@
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		color: var(--text-tertiary);
-	}
-
-	.dlp-form {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 10px;
-		align-items: center;
-		padding-bottom: 14px;
-		margin-bottom: 14px;
-		border-bottom: 1px solid var(--border-subtle);
-	}
-
-	.dlp-form-field {
-		flex: 1 1 180px;
-		min-width: 140px;
 	}
 
 	.dlp-test-section {

@@ -47,8 +47,9 @@ test.describe('Focused/Other split @user', () => {
     await expect(page.getByText(subject)).toBeVisible({ timeout: 10000 });
 
     // The action cluster is display:none until the row is hovered.
-    const row = page.getByRole('button', { name: new RegExp(`message from .*${subject}`) });
-    await row.hover();
+    const message = page.getByRole('button', { name: new RegExp(`message from .*${subject}`) });
+    const row = page.getByRole('gridcell').filter({ has: message });
+    await message.hover();
     await row.getByRole('button', { name: 'Move to Other' }).click();
 
     // Optimistic move: gone from Focused, present under Other.

@@ -116,6 +116,36 @@ FROM users u
 CROSS JOIN domains d
 WHERE d.name = 'test.local' AND u.email LIKE '%@test.local';
 
+-- Moderated mail uses an isolated static group and a hidden recipient.
+-- Neither has a login or shares a mailbox with a behavioral or visual spec.
+-- Refresh the moderator after the normal @test.local account reset.
+INSERT INTO domains (name, is_primary, is_local)
+VALUES ('moderation.test', false, true)
+ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO mailboxes (domain_id, email, display_name, type, is_primary, hidden_from_gal)
+SELECT d.id, fixture.address, fixture.label, 'personal', false, true
+FROM domains d CROSS JOIN (VALUES
+  ('review@moderation.test', 'Review group'),
+  ('member@moderation.test', 'Review member')
+) AS fixture(address, label)
+WHERE d.name = 'moderation.test'
+ON CONFLICT (lower(email)) DO NOTHING;
+
+INSERT INTO distribution_groups (mailbox_id, moderated, allow_external_senders, moderator_mailbox_id)
+SELECT mb.id, true, true, reviewer.id
+FROM mailboxes mb CROSS JOIN mailboxes reviewer
+WHERE mb.email = 'review@moderation.test' AND reviewer.email = 'admin@test.local'
+ON CONFLICT (mailbox_id) DO UPDATE
+  SET moderator_mailbox_id = EXCLUDED.moderator_mailbox_id;
+
+INSERT INTO distribution_group_members (group_id, mailbox_id)
+SELECT g.id, recipient.id
+FROM distribution_groups g JOIN mailboxes mb ON mb.id = g.mailbox_id
+CROSS JOIN mailboxes recipient
+WHERE mb.email = 'review@moderation.test' AND recipient.email = 'member@moderation.test'
+ON CONFLICT (group_id, mailbox_id) DO NOTHING;
+
 -- E2E auth: the test users must log in via /auth/login without an MFA challenge
 -- or a forced password change. Otherwise /auth/login returns an mfa_required /
 -- force_pw_change token (still HTTP 200), and global.setup silently saves an
@@ -236,16 +266,8 @@ SELECT 99002, 'e2e-require-risk', 'on', TRUE, 'user', u.id::text, '{}'::jsonb,
        jsonb_build_object('action', 'require_risk_remediation')
 FROM users u WHERE u.email = 'risky@test.local';
 
--- ── Device-lockdown: an enrolled+approved device for device@ with a known HMAC ──
--- secret. The device-lockdown spec flips the two toggles ON and proves
--- X-Device-HMAC(id:timestamp) → 200 / no-proof → 403 BZ095. Fixed id + secret so
--- the spec can sign without an extra round-trip.
-INSERT INTO devices (id, user_id, device_name, platform, fingerprint, hmac_secret, enroll_state, credential_kind)
-SELECT 990001, u.id, 'E2E Approved Device', 'test', 'e2e-device-fp-990001',
-       'e2e-device-hmac-secret-990001', 'approved', 'hmac'
-FROM users u WHERE u.email = 'device@test.local'
-ON CONFLICT (id) DO UPDATE SET enroll_state = 'approved', revoked_at = NULL, hmac_secret = EXCLUDED.hmac_secret;
-SELECT setval(pg_get_serial_sequence('devices', 'id'), GREATEST((SELECT MAX(id) FROM devices), 990001));
+-- Device lockdown uses a fresh public registration and administrator
+-- enrollment, approval and revocation in device-lockdown.spec.ts.
 
 -- ── Seed inbound messages to alice's inbox so the mail surface (list, reading
 --    pane, reply/forward, triage, snooze) is exercisable end to end. deliver() is

@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { CONSOLES, navForConsoles, type ConsoleId } from './consoles';
+import { CAPABILITIES } from './capabilityCatalog';
+import * as adminClient from './client';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';
@@ -44,7 +46,6 @@ const EXISTING_ADMIN_ROUTES = [
 	'/admin/updates',
 	'/admin/logs',
 	'/admin/webhooks',
-	'/admin/recovery',
 	// Logs & threats console pages (B6 threat read-APIs + auth log + alerts)
 	'/admin/threats',
 	'/admin/alerts',
@@ -151,15 +152,16 @@ describe('consoles', () => {
 		expect(access!.items.some((i) => i.path === '/admin/roles')).toBe(true);
 	});
 
-	it('system.recovery is reachable only through the access console', () => {
-		const access = CONSOLES.find((c) => c.id === 'access')!;
-		const system = CONSOLES.find((c) => c.id === 'system')!;
-		expect(access.items.find((i) => i.path === '/admin/recovery')).toMatchObject({
-			perm: 'system.recovery',
-			icon: 'RotateCcw',
-		});
-		expect(system.items.some((i) => i.path === '/admin/recovery')).toBe(false);
-		expect(navForConsoles(['access'])[0].items.some((i) => i.path === '/admin/recovery')).toBe(true);
+	it('keeps operator backup while retiring mail recovery from every console and client', () => {
+		expect(CAPABILITIES.find((cap) => cap.perm === 'backup.write')).toBeDefined();
+		expect(CAPABILITIES.find((cap) => cap.perm === 'system.recovery')).toBeUndefined();
+		const all = navForConsoles(CONSOLES.map((console) => console.id));
+		expect(all.flatMap((console) => console.items).find((item) => item.path === '/admin/recovery')).toBeUndefined();
+		expect(Object.keys(adminClient).filter((name) => name.startsWith('adminMailRecovery'))).toEqual([]);
+	});
+
+	it.each(Object.entries({ en, zh, de }))('removes the retired mail recovery controls in %s', (_, messages) => {
+		expect(Object.keys(messages).filter((key) => /^(?:settings|admin)\.recovery\.|^admin\.sidebar\.recovery$/.test(key))).toEqual([]);
 	});
 
 	it('drive.view surfaces live in the ACCESS console, never system (consolidated-review fix)', () => {
@@ -224,8 +226,9 @@ describe('consoles', () => {
 		expect(true).toBe(true);
 	});
 
-	it('does not advertise the retired server-update mutation surface in navigation', () => {
+	it('keeps System and client fleet navigation without a duplicate version entry', () => {
 		const paths = CONSOLES.flatMap((console) => console.items.map((item) => item.path));
+		expect(paths).toEqual(expect.arrayContaining(['/admin/system', '/admin/updates']));
 		expect(paths).not.toContain('/admin/updates/server');
 	});
 

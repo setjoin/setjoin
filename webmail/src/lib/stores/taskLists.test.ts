@@ -128,6 +128,22 @@ describe('captured-list action seam', () => {
 		expect(taskListTasks).not.toHaveBeenCalled();
 	});
 
+	it.each(['success', 'failure'])('does not publish a late %s after the create owner is gone', async (outcome) => {
+		activeView.set({ kind: 'list', listId: 'L1' });
+		listTasks.set([taskRow('current')]);
+		const pending = Promise.withResolvers<{ list: Task[]; state: string }>();
+		taskListTasks.mockReturnValueOnce(pending.promise);
+		let current = true;
+		const reading = refreshListTaskTarget('L1', () => current);
+		current = false;
+		if (outcome === 'success') pending.resolve({ list: [taskRow('old')], state: '4' });
+		else pending.reject(new Error('old list read'));
+		await expect(reading).resolves.toBe(false);
+		expect(get(listTasks)).toEqual([taskRow('current')]);
+		expect(get(listState)).toBe('0');
+		expect(get(listLoadError)).toBeNull();
+	});
+
 	it('refreshes the captured list but does not overwrite a different current view', async () => {
 		listTasks.set([taskRow('current')]);
 		activeView.set({ kind: 'personal' });

@@ -10,7 +10,7 @@ DECLARE
     v_keep BOOLEAN;
     v_reverse BOOLEAN := FALSE;
 BEGIN
-    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id AND user_id = p_actor AND is_primary FOR SHARE;
+    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id AND user_id = p_actor AND is_primary FOR UPDATE;
     IF NOT FOUND THEN
         RETURN 'missing';
     END IF;

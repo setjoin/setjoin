@@ -12,7 +12,7 @@ use tokio_postgres::{types::Type, Client};
 /// (`docs/adr/ARCH-018-force-rls-scope-helper-recipe.md`).
 ///
 /// `apply_worker_ownership()` is invoked ONLY on these 8 helpers (and strictly
-/// BEFORE Pass 2 of `provision-roles.sql`) so worker-only/updater-only
+/// BEFORE Pass 2 of `provision-roles.sql`) so worker-only
 /// `REVOKE ALL ... FROM setjoin_app` carve-outs always win last.
 pub const CANONICAL_ARCH018_SCOPE_HELPERS: &[&str] = &[
     "public.drive_member_role(bigint,bigint)",
@@ -26,12 +26,7 @@ pub const CANONICAL_ARCH018_SCOPE_HELPERS: &[&str] = &[
 ];
 
 /// Expected cluster-global Setjoin database roles.
-pub const EXPECTED_ROLES: &[&str] = &[
-    "setjoin_app",
-    "setjoin_worker",
-    "setjoin_owner",
-    "setjoin_updater",
-];
+pub const EXPECTED_ROLES: &[&str] = &["setjoin_app", "setjoin_worker", "setjoin_owner"];
 
 /// Release N vs Release N+1 enforcement mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +45,9 @@ pub enum EnforcementMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostureContext {
-    /// Tenant-facing runtime (`setjoin-server` / `setjoin-auth` `DB_DSN`).
+    /// Tenant-facing runtime (setjoind `DB_DSN`).
     RuntimeApp,
-    /// Operator / updater connection (`DB_OWNER_DSN` / `DB_DIRECT_OWNER_DSN`).
+    /// Operator connection (`DB_OWNER_DSN` / `DB_DIRECT_OWNER_DSN`).
     OperatorOwner,
 }
 
@@ -179,7 +174,10 @@ impl RlsPreflightReport {
 
     pub fn all_roles_exist_with_expected_attrs(&self) -> bool {
         self.roles.len() == EXPECTED_ROLES.len()
-            && self.roles.iter().all(|r| r.exists && r.attributes_ok)
+            && EXPECTED_ROLES.iter().all(|name| {
+                self.role(name)
+                    .is_some_and(|role| role.exists && role.attributes_ok)
+            })
             && self.owner_has_worker_membership
     }
 
@@ -187,23 +185,13 @@ impl RlsPreflightReport {
         self.roles.iter().find(|r| r.name == name)
     }
 
-    /// Single source of truth for Release N+1 (`#547`) fail-closed enforcement
-    /// across `boot`, `auth`, `mailctl`, and `updater`.
-    ///
-    /// When `allow_unreadable_config_env` is `true` (used by `setjoin-updater`
-    /// preflight when running without read access to `0600 setjoin:setjoin`
-    /// `config.env`), the `EACCES` unreadable-config notice is excluded while
-    /// every DB-side error/warning and every readable DSN finding still fails
-    /// closed.
-    pub fn fail_closed_errors(&self, allow_unreadable_config_env: bool) -> Vec<String> {
-        let mut out = self.hard_errors.clone();
-        for warning in &self.warnings {
-            if allow_unreadable_config_env && warning == CONFIG_ENV_UNREADABLE_WARNING {
-                continue;
-            }
-            out.push(warning.clone());
-        }
-        out
+    /// All findings block Release N+1 startup and schema preflight.
+    pub fn fail_closed_errors(&self) -> Vec<String> {
+        self.hard_errors
+            .iter()
+            .chain(&self.warnings)
+            .cloned()
+            .collect()
     }
 
     fn effective_dsn_roles<'a>(
@@ -583,7 +571,7 @@ fn role_attributes_expected(
     rolcreaterole: bool,
 ) -> bool {
     match name {
-        "setjoin_app" | "setjoin_updater" => {
+        "setjoin_app" => {
             rolcanlogin && !rolsuper && !rolbypassrls && !rolcreatedb && !rolcreaterole
         }
         "setjoin_worker" => {
@@ -1578,28 +1566,57 @@ pub async fn inspect_rls_posture_client(
     Ok(report)
 }
 
+pub(crate) async fn check_schema_session(
+    client: &impl tokio_postgres::GenericClient,
+    pid: i32,
+    database: &str,
+) -> Result<(), String> {
+    let row = client
+        .query_typed_one(
+            "SELECT pg_catalog.pg_backend_pid() = $1 AND current_database() = $2
+                AND current_user = 'setjoin_owner' AND session_user = current_user
+                AND EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = current_user
+                    AND rolcanlogin AND NOT (rolsuper OR rolbypassrls OR rolcreatedb))
+                AND EXISTS (SELECT FROM pg_catalog.pg_locks
+                    WHERE locktype = 'advisory' AND pid = $1 AND granted
+                      AND classid = 21322 AND objid = 21840 AND objsubid = 2
+                      AND mode = 'ExclusiveLock')",
+            &[(&pid, Type::INT4), (&database, Type::TEXT)],
+        )
+        .await
+        .map_err(pg_error)?;
+    if !row.try_get::<_, bool>(0).map_err(pg_error)? {
+        return Err(
+            "lost schema migration lock or owner backend, inspect again on a new direct connection"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Split-pass role/grant provisioner on an [`OperatorConnection`].
 #[cfg(feature = "operator")]
-pub async fn provision_roles_and_verify_operator(
+pub(crate) async fn provision_roles_and_verify_operator(
     conn: &mut OperatorConnection,
-    dsn_roles: Option<DsnRoleSummary>,
+    pid: i32,
+    database: &str,
 ) -> Result<ProvisionReport, String> {
-    provision_roles_and_verify_client(conn.client_mut(), dsn_roles).await
+    provision(conn.client_mut(), None, Some((pid, database))).await
 }
 
 /// Split-pass role/grant provisioner safe for BOTH superuser/CREATEROLE admins
-/// and non-superuser `setjoin_owner` (e.g. `setjoin-updater` `apply_migrations`):
+/// and non-superuser `setjoin_owner`:
 ///
 /// 1. **Pass 1 (Cluster-global role DDL):** runs `PROVISION_ROLES_CLUSTER_SQL`
 ///    with bounded retry on `42710`/`XX000` when caller is superuser (or roles
 ///    are missing/drifted and caller has `CREATEROLE`). When caller is non-super
-///    (e.g. `setjoin_owner`) and all 4 roles already exist with expected
+///    (e.g. `setjoin_owner`) and all three roles already exist with expected
 ///    attributes + `setjoin_worker` membership, Pass 1 is **verify-only** (never
 ///    fails with `42501`).
 /// 2. **ARCH-018 scope-helper repair (BEFORE Pass 2):** invokes
 ///    `public.apply_worker_ownership(...)` **only** on the 8 canonical ARCH-018
 ///    scope helpers (and re-pins `search_path = pg_catalog, public` if drifted)
-///    **before** Pass 2 runs so Pass 2's ~30 worker-only/updater-only
+///    **before** Pass 2 runs so Pass 2's ~30 worker-only
 ///    `REVOKE ALL ... FROM setjoin_app` carve-outs always win last!
 /// 3. **Pass 2 (Owner-safe DB-local pass):** runs `PROVISION_ROLES_DB_LOCAL_SQL`.
 /// 4. **Post-verify:** re-runs `inspect_rls_posture_client` and verifies no hard
@@ -1607,6 +1624,14 @@ pub async fn provision_roles_and_verify_operator(
 pub async fn provision_roles_and_verify_client(
     client: &mut Client,
     dsn_roles: Option<DsnRoleSummary>,
+) -> Result<ProvisionReport, String> {
+    provision(client, dsn_roles, None).await
+}
+
+async fn provision(
+    client: &mut Client,
+    dsn_roles: Option<DsnRoleSummary>,
+    locked: Option<(i32, &str)>,
 ) -> Result<ProvisionReport, String> {
     let pre = inspect_rls_posture_client(client, PostureContext::OperatorOwner, dsn_roles.clone())
         .await?;
@@ -1617,6 +1642,9 @@ pub async fn provision_roles_and_verify_client(
     let mut pass1_executed = false;
     let mut pass1_attempts = 0u32;
     let roles_ready = pre.all_roles_exist_with_expected_attrs();
+    if locked.is_some() && (pre.current_role.rolsuper || !roles_ready) {
+        return Err("locked schema provisioning requires the three pre-provisioned roles".into());
+    }
     if pre.current_role.rolsuper || (!roles_ready && pre.current_role.rolcreaterole) {
         const MAX_ATTEMPTS: u32 = 6;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -1657,7 +1685,7 @@ pub async fn provision_roles_and_verify_client(
 
     // Step 2 (atomic transaction): repair ONLY the 8 canonical ARCH-018 scope
     // helpers BEFORE Pass 2 of `provision-roles.sql` so Pass 2's ~30 worker-only
-    // and updater-only `REVOKE ALL ... FROM setjoin_app` carve-outs always win
+    // `REVOKE ALL ... FROM setjoin_app` carve-outs always win
     // last. On PG 15+, a non-superuser schema owner transferring object ownership
     // (`ALTER FUNCTION/MATERIALIZED VIEW ... OWNER TO setjoin_worker`) requires
     // the target role to hold `CREATE` on schema `public` during the statement;
@@ -1670,6 +1698,9 @@ pub async fn provision_roles_and_verify_client(
             redact_dsn(&pg_error(e))
         )
     })?;
+    if let Some((pid, database)) = locked {
+        check_schema_session(&tx, pid, database).await?;
+    }
     let worker_already_has_create: bool = tx
         .query_typed(
             "SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE')",
@@ -1678,19 +1709,18 @@ pub async fn provision_roles_and_verify_client(
         .await
         .map_err(|e| redact_dsn(&pg_error(e)))?[0]
         .get(0);
-    let caller_owns_public: bool = tx
-        .query_typed(
-            "SELECT EXISTS ( \
-               SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner \
-               WHERE n.nspname = 'public' AND r.rolname = current_user \
-             )",
+    // The default public schema is owned by pg_database_owner on PG15+.
+    let can_grant_create: bool = tx
+        .query_typed_one(
+            "SELECT has_schema_privilege(current_user,'public','CREATE WITH GRANT OPTION')",
             &[],
         )
         .await
-        .map_err(|e| redact_dsn(&pg_error(e)))?[0]
-        .get(0);
+        .map_err(pg_error)?
+        .try_get(0)
+        .map_err(pg_error)?;
     let granted_transient_create =
-        !pre.current_role.rolsuper && !worker_already_has_create && caller_owns_public;
+        !pre.current_role.rolsuper && !worker_already_has_create && can_grant_create;
     if granted_transient_create {
         tx.batch_execute("GRANT CREATE ON SCHEMA public TO setjoin_worker")
             .await
@@ -1773,6 +1803,9 @@ pub async fn provision_roles_and_verify_client(
                     redact_dsn(&pg_error(e))
                 )
             })?;
+    }
+    if let Some((pid, database)) = locked {
+        check_schema_session(&tx, pid, database).await?;
     }
     tx.commit().await.map_err(|e| {
         format!(
@@ -2003,17 +2036,6 @@ mod tests {
                 attributes_ok: true,
             },
             RolePosture {
-                name: "setjoin_updater".to_owned(),
-                exists: true,
-                rolcanlogin: true,
-                rolsuper: false,
-                rolbypassrls: false,
-                rolcreatedb: false,
-                rolcreaterole: false,
-                has_password: Some(true),
-                attributes_ok: true,
-            },
-            RolePosture {
                 name: "setjoin_worker".to_owned(),
                 exists: true,
                 rolcanlogin: true,
@@ -2059,7 +2081,7 @@ mod tests {
             warnings: Vec::new(),
         };
         report.evaluate_findings();
-        let errors = report.fail_closed_errors(false);
+        let errors = report.fail_closed_errors();
         assert!(
             errors
                 .iter()
@@ -2080,7 +2102,7 @@ mod tests {
         ));
         report.evaluate_findings();
         assert!(report
-            .fail_closed_errors(false)
+            .fail_closed_errors()
             .iter()
             .any(|e| e.contains("DB_DSN and DB_WORKER_DSN share role")));
 
@@ -2094,9 +2116,9 @@ mod tests {
         ));
         report.evaluate_findings();
         assert!(
-            report.fail_closed_errors(false).is_empty(),
+            report.fail_closed_errors().is_empty(),
             "{:?}",
-            report.fail_closed_errors(false)
+            report.fail_closed_errors()
         );
         let ok_posture =
             BootPosture::from_report(report.clone(), EnforcementMode::FailClosedReleaseNPlus1);
@@ -2105,23 +2127,21 @@ mod tests {
         report.context = PostureContext::OperatorOwner;
         report.evaluate_findings();
         assert!(report
-            .fail_closed_errors(false)
+            .fail_closed_errors()
             .iter()
             .any(|e| e.contains("expected 'setjoin_app'")));
 
-        // 4. Updater allow_unreadable_config_env=true skips ONLY EACCES notice,
-        //    while still failing closed on DB-side findings (e.g. PG version).
+        // 4. An unreadable config always fails, alongside DB-side findings.
         let unreadable = DsnRoleSummary {
             config_env_unreadable: true,
             ..Default::default()
         };
         report.dsn_roles = Some(unreadable);
         report.evaluate_findings();
-        assert_eq!(report.fail_closed_errors(false).len(), 1);
-        assert!(report.fail_closed_errors(true).is_empty());
+        assert_eq!(report.fail_closed_errors().len(), 1);
 
         report.pg_version_ok = false;
         report.evaluate_findings();
-        assert_eq!(report.fail_closed_errors(true).len(), 1);
+        assert_eq!(report.fail_closed_errors().len(), 2);
     }
 }

@@ -49,7 +49,7 @@ refuse() {
 
 mode_of() {
   # Portable file-mode octal (BSD stat first, then GNU).
-  stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
 }
 
 # ── 0. threat toggles use the names every reader reads (#359a) ──────────────
@@ -124,7 +124,7 @@ STUB
 chmod +x "$stub_bin/pg_dump"
 
 run_backup() {
-  STUB_ARGS_FILE="$args_file" DATA_DIR="$data_dir" \
+  env -u DB_NAME STUB_ARGS_FILE="$args_file" DATA_DIR="$data_dir" \
     DB_PASSWORD="s3cr3t-test-password" PATH="$stub_bin:$PATH" bash "$BACKUP_SH"
 }
 
@@ -184,5 +184,19 @@ if [ "$(mode_of "$seed")" != "600" ]; then
   echo "deploy hardening: pre-existing backup lost its 0600 mode" >&2
   exit 1
 fi
+
+# Monitoring must query the same HTTP port and route as the production socket.
+zabbix="$(dirname "$BACKUP_SH")/../zabbix/userparameter_setjoin.conf"
+require 'setjoind readiness over the primary socket' 'http://127.0.0.1:8090/ready' "$zabbix"
+require 'metrics on the primary socket' 'http://127.0.0.1:8090/metrics' "$zabbix"
+refuse 'implicit port 80 metrics' 'http://127.0.0.1/metrics' "$zabbix"
+launcher="$(dirname "$BACKUP_SH")/../../scripts/deploy/deploy-and-test.sh"
+require 'one server' '--subsystems=all' "$launcher"
+require 'bootstrap only on the dedicated DB' 'TEST_DB_DSN' "$launcher"
+require 'owned PID receives readiness notification' 'NOTIFY_SOCKET' "$launcher"
+refuse 'retired server command' 'setjoin-server' "$launcher"
+refuse 'broad process cleanup' 'pgrep' "$launcher"
+refuse 'database reset' 'DELETE FROM' "$launcher"
+refuse 'role rewrite' 'ALTER ROLE' "$launcher"
 
 echo "deploy hardening: PASS (sample three-role posture; backup.sh 0600 atomic PGPASSWORD-only behavior)"

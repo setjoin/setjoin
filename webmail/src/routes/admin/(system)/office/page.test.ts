@@ -162,4 +162,46 @@ describe("Office provider qualification UI", () => {
       "enable controlled test cohort",
     ));
   });
+  it("never exposes retired managed delivery controls, install links, or recovery actions", async () => {
+    api.get.mockResolvedValue({
+      ...structuredClone(state),
+      operations: [
+        {
+          operationId: "operation-1",
+          appId: "collabora-code",
+          kind: "install",
+          state: "paused_recoverable",
+          stateGeneration: 4,
+          phase: "recover",
+          progress: { step: 4, steps: 7 },
+          error: { code: "EXECUTION_INTERRUPTED" },
+          allowedActions: ["recover"],
+          recovery: {
+            problem: "EXECUTION_INTERRUPTED",
+            effect: "provider routing remains unchanged",
+            remedy: "run the guarded recovery action after inspecting runtime state",
+          },
+          createdAt: "2026-08-25T00:00:00Z",
+          updatedAt: "2026-08-25T00:02:00Z",
+        },
+      ],
+      features: {
+        officeEditing: false,
+        officeLocalOpen: false,
+        officeManagedDelivery: true,
+      },
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage", "system.config"]);
+
+    expect(
+      await screen.findByRole("button", { name: "Connect existing editor" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /install/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/managed code delivery/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /recover/i })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Enable" })).toHaveLength(2);
+    expect(screen.getByText("Web editing")).toBeInTheDocument();
+    expect(screen.getByText("App local open")).toBeInTheDocument();
+  });
 });

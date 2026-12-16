@@ -13,10 +13,13 @@ name = "setjoin_contracts"
 path = "src/lib.rs"
 
 [features]
-oracle-mutants = []
+json = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
+serde = { version = "=1.0.230", optional = true }
+serde_json = { version = "=1.0.157", optional = true }
 jiff = { version = "=0.2.39", default-features = false, features = ["alloc"] }
+sha2 = "=0.10.9"
 uuid = { version = "=1.29.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]

@@ -7,19 +7,24 @@
 //! (`booking_*`, `calendar_free_busy_multi`); this crate only calls them the way
 //! frozen Go does and returns their JSON text unchanged.
 #![forbid(unsafe_code)]
+pub mod booking_mail;
 pub mod carddav;
 pub mod contacts;
 pub mod dav;
+pub mod http;
+mod ical_wire;
+pub mod imip;
 pub mod sql;
+pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
     command::CommandEnvelope,
-    ids::{ActorId, Digest, Generation, OperationId},
+    ids::{Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 /// Go's `maxCalendarSubscriptionsPerUser` (`mailserverd/main.go`).
@@ -38,13 +43,6 @@ pub(crate) fn invalid() -> StatementFailure {
 
 pub(crate) fn deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(30)
-}
-
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: "F17",
-        command: name,
-    }
 }
 
 pub(crate) fn calendar_envelope(
@@ -81,16 +79,6 @@ pub(crate) fn user_envelope(
         payload_digest: Digest(Sha256::digest(payload.as_bytes()).into()),
         command: (),
     }
-}
-
-/// Derive the actor-bound receipt operation ID so another actor cannot probe
-/// whether an operation ID committed for a different user.
-pub(crate) fn actor_scoped_op(actor: ActorId, operation: OperationId) -> OperationId {
-    let hex = setjoin_pg::operation_hex(operation);
-    let digest = Sha256::digest(format!("{hex}:{}", actor.get()).as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    OperationId(bytes)
 }
 
 pub fn decode_text0(rows: &[Row]) -> Result<String, StatementFailure> {
@@ -180,7 +168,6 @@ pub async fn page_upsert(
             deadline(),
             &sql::PAGE_UPSERT,
             &[&mailbox, &page],
-            Some(command("booking_page_upsert")),
             |rows| decode_text0(&rows),
         )
         .await
@@ -202,7 +189,6 @@ pub async fn page_delete(
             deadline(),
             &sql::PAGE_DELETE,
             &[&mailbox, &id],
-            Some(command("booking_page_delete")),
             |rows| decode_text0(&rows),
         )
         .await
@@ -274,15 +260,9 @@ pub async fn subscription_count(
     user: &UserPrincipal,
 ) -> Result<i64, StatementFailure> {
     let uid = user.user().get();
-    let rows = if setjoin_contracts::mutants::on("subscription-cap-unscoped") {
-        tx_factory
-            .run_public_read_contract(&sql::SUBSCRIPTION_COUNT_UNSCOPED_MUTANT, &[&uid])
-            .await?
-    } else {
-        tx_factory
-            .run_user_read_contract(user, &sql::SUBSCRIPTION_COUNT, &[&uid])
-            .await?
-    };
+    let rows = tx_factory
+        .run_user_read_contract(user, &sql::SUBSCRIPTION_COUNT, &[&uid])
+        .await?;
     rows.first()
         .and_then(|r| r.try_get(0).ok())
         .ok_or_else(invalid)
@@ -307,7 +287,6 @@ pub async fn subscribe(
             deadline(),
             &sql::SUBSCRIBE,
             &[&mailbox, &uid, &name, &url],
-            Some(command("subscription_create")),
             |rows| match rows.as_slice() {
                 [row] => Ok((
                     row.try_get(0).map_err(|_| invalid())?,
@@ -337,7 +316,6 @@ pub async fn unsubscribe(
             deadline(),
             &sql::UNSUBSCRIBE,
             &[&uid, &id],
-            Some(command("subscription_delete")),
             |rows| match rows.as_slice() {
                 [row] => Ok(row.try_get::<_, i64>(0).map_err(|_| invalid())? > 0),
                 _ => Err(invalid()),

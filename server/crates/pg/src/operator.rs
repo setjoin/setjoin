@@ -1,6 +1,6 @@
 //! Standalone operator connections. Authority is the explicitly selected local
-//! database credential, never an HTTP-supplied identity. No SET ROLE or session
-//! GUCs. Parameters and statements use the unnamed protocol, including DB_DSN.
+//! database credential, never an HTTP-supplied identity. Schema changes
+//! use a dedicated, locked backend. No shared pool impersonates a role.
 use crate::{Param, Row};
 use tokio_postgres::{Client, NoTls};
 
@@ -10,6 +10,25 @@ pub struct OperatorConnection {
 }
 
 use crate::rls_preflight::pg_error as error;
+
+mod schema;
+pub use schema::{LockedSchema, MigrationEvidence, MigrationRelease, RecoveryContext};
+
+/// Obtain the expected database from the selected explicit owner endpoint.
+/// The connected backend must independently prove its authority.
+pub fn schema_database(dsn: &str) -> Result<String, String> {
+    let config = dsn
+        .parse::<tokio_postgres::Config>()
+        .map_err(|_| "invalid schema owner DSN".to_owned())?;
+    if config.get_user() != Some("setjoin_owner") {
+        return Err("schema changes require a dedicated setjoin_owner login".into());
+    }
+    config
+        .get_dbname()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "schema owner DSN must name the target database".into())
+}
 
 impl OperatorConnection {
     pub(crate) fn client(&self) -> &Client {
@@ -143,7 +162,7 @@ impl OperatorConnection {
         Ok((user, devices, unreadable))
     }
 
-    /// Owner-only repeatable-read snapshot, kept alive while external pg_dump
+    /// Direct repeatable-read snapshot, kept alive while external pg_dump
     /// imports its exported snapshot identifier.
     pub async fn backup_snapshot(&mut self) -> Result<OperatorSnapshot<'_>, String> {
         let tx = self
@@ -188,25 +207,6 @@ impl OperatorConnection {
         tx.commit()
             .await
             .map_err(|e| format!("commit restore schema reset: {}", error(e)))
-    }
-
-    /// Embedded DDL applies each canonical migration in its own transaction.
-    /// Each migration retains Go's one transaction and fails closed on COMMIT.
-    pub async fn apply_migration(&mut self, name: &str, sql: &str) -> Result<(), String> {
-        let tx = self
-            .client
-            .transaction()
-            .await
-            .map_err(|e| format!("begin tx for {name}: {}", error(e)))?;
-        tx.batch_execute(sql).await.map_err(|e| {
-            format!(
-                "{name} failed (rolled back, schema unchanged): {}",
-                error(e)
-            )
-        })?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit {name}: {}", error(e)))
     }
 }
 

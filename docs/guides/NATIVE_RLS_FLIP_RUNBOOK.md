@@ -1,8 +1,8 @@
 # Native-RLS Runbook (Release N+1 Fail-Closed Baseline)
 
 Database-enforced tenant isolation is **mandatory and fail-closed** in
-Release N+1 (`#547`). `setjoin-server` and `setjoin-auth` unconditionally
-refuse to start (exit `1`) before binding any listener whenever the runtime
+Release N+1 (`#547`). `setjoind` unconditionally
+refuses to start (exit `1`) before binding any listener whenever the runtime
 PostgreSQL role, PostgreSQL version, RLS table posture, or ARCH-018 scope
 helpers fail verification.
 
@@ -22,11 +22,11 @@ Starting in **Release N+1** (`#547`):
 
 - **PostgreSQL version floor (CVE-2026-14666):** PostgreSQL must be **`>= 17.11`**
   (on the 17.x branch) or **`>= 18.6`** (on 18.x+). PG `< 17.11` and `18.0–18.5`
-  are **refused fail-closed** across `mailctl`, `setjoin-updater`,
-  `setjoin-server`, `setjoin-auth`, `install.sh`, and `upgrade.sh`.
+  are **refused fail-closed** across `mailctl`,
+  `setjoind`, `install.sh`, and `upgrade.sh`.
 - **Unconditional fail-closed startup (`FailClosedReleaseNPlus1`):**
-  - Zero production bypass flags exist. `setjoin-server` and `setjoin-auth`
-    refuse to start (exit `1`) on any violation: superuser or `BYPASSRLS`
+  - Zero production bypass flags exist. `setjoind`
+    refuses to start (exit `1`) on any violation: superuser or `BYPASSRLS`
     runtime `DB_DSN`, direct or inherited (`pg_has_role(..., 'MEMBER')`)
     ownership of any `FORCE ROW LEVEL SECURITY` table, shared `DB_DSN` /
     `DB_WORKER_DSN` (or explicitly shared `DB_OWNER_DSN`), vulnerable PG
@@ -36,31 +36,20 @@ Starting in **Release N+1** (`#547`):
   - When all checks pass, `GET /health` reports `200 {"status":"ok"}` and
     `GET /admin/health` appends the three redacted check rows
     (`db_rls_posture`, `pg_version_cve_2026_14666`, `rls_scope_helpers`).
-- **Pre-stop upgrade gate:** `upgrade.sh` runs `mailctl schema preflight`
-  **before** stopping services, swapping binaries, or running migrations so
-  misconfigured hosts fail with zero downtime, and re-runs it post-migration
-  as defense-in-depth (rolling back on any non-zero exit).
-- **Automated CLI workflow:**
-  1. Inspect live posture (exit `0` clean, `1` failure — exit code `2` is retired):
-     ```bash
-     DB_DIRECT_OWNER_DSN=... DB_DSN=... DB_WORKER_DSN=... mailctl schema preflight [--json]
-     ```
-  2. Provision roles, grants, ARCH-018 scope-helper ownership, and atomically
-     write split DSN files (`config.env` preserving `setjoin:setjoin`,
-     `db-credentials.d/db-credentials.env` `0600 root:root`, timestamped `0600`
-     backup, and derived `auth.env` / `federation.env` / `smtp.env` sync after
-     live login probes):
-     ```bash
-     DB_DIRECT_OWNER_DSN=... mailctl schema provision-roles --write-dsns --yes
-     ```
-     Pass `--rotate-passwords` only when intentionally rotating passwords
-     (refused automatically if `/etc/setjoin-updater/*-dsn` exist on host so
-     updater credentials cannot drift out of sync).
-  3. Post-migration automation: both `mailctl schema apply` and
-     `setjoin-updater` `apply_migrations` automatically run the owner-safe
-     post-migration role/grant & ARCH-018 scope-helper pass (verify-only Pass 1
-     when running as non-superuser `setjoin_owner`, with zero `/etc/setjoin`
-     writes from the zero-capability updater sandbox).
+- **Configuration refresh** runs `mailctl schema preflight` before closing
+  listeners. Any nonzero result blocks refresh.
+- **Package activation** uses the candidate's verified `mailctl` under the
+  host lock. The private direct `DB_OWNER_DSN` identifies `setjoin_owner`.
+  A validated split store may supply `DB_DIRECT_OWNER_DSN`. Never substitute
+  an app, listener or worker connection. One locked owner session checks the
+  complete catalog, migration evidence, authorities and recovery eligibility,
+  repairs grants and verifies the target even on a provisioning retry.
+- For the RLS-only check use `mailctl schema preflight --json`. The separate
+  package preflight may return 2 for missing recovery evidence. This blocks
+  activation. Use `mailctl schema provision-roles --yes` for explicit repair
+  from the protected owner environment. Use `--write-dsns` only for planned
+  credential changes and `--rotate-passwords` only for intentional rotation.
+  Refresh the six service projections after credential changes.
 
 ## 1. What native RLS enforces
 
@@ -172,7 +161,7 @@ Do not proceed unless every one of these is true:
 6. **Verify fail-closed refusal and clean recovery.** In staging, verify
    `mailctl schema preflight` exits `0` before upgrading to Release N+1.
    Pointing `DB_DSN` at a superuser or owner credential is no longer a valid
-   rollback posture — `setjoin-server` and `setjoin-auth` refuse to start
+   rollback posture — `setjoind` refuses to start
    (exit `1`) until `DB_DSN` uses `setjoin_app` and `DB_WORKER_DSN` uses
    `setjoin_worker`. If a Release N+1 upgrade needs to be reverted to an older
    binary, use the binary/release rollback procedure in `UPGRADE_RECOVERY.md`

@@ -36,6 +36,7 @@ BEGIN
         (depth > 8 AND NOT (node ? 'field')) OR jsonb_typeof(node) <> 'object'
         OR CASE WHEN node ? 'field' THEN
             node - ARRAY['field','op','value'] <> '{}'::jsonb
+            OR (NOT p_personal AND node->>'field' = 'protected')
             OR jsonb_typeof(node->'field') IS DISTINCT FROM 'string'
             OR jsonb_typeof(node->'op') IS DISTINCT FROM 'string'
             OR (node ? 'value' AND jsonb_typeof(node->'value') NOT IN ('string','number','boolean'))
@@ -118,8 +119,11 @@ BEGIN
         CASE v_kind
             WHEN 'move_to' THEN
                 v_keys := ARRAY['folder','role'];
-                IF NOT (v_params ?| v_keys) THEN
-                    RAISE invalid_text_representation USING MESSAGE = 'move_to requires folder or role';
+                IF (v_params ? 'folder') = (v_params ? 'role') THEN
+                    RAISE invalid_text_representation USING MESSAGE = 'move_to requires exactly one of folder or role';
+                END IF;
+                IF lower(btrim(COALESCE(v_params->>'folder', v_params->>'role', ''))) = 'archive' THEN
+                    RAISE invalid_text_representation USING MESSAGE = 'use the archive action instead of move_to Archive';
                 END IF;
             WHEN 'forward_to', 'redirect', 'bcc' THEN
                 v_keys := ARRAY['address'];

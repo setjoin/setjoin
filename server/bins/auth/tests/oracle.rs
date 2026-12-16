@@ -1,43 +1,16 @@
-//! Frozen Go -> actual Rust front door recording; native replay has no Go upstream.
+//! Login, credential changes and refresh rotation on live HTTP listeners.
 use crate::common;
 use crate::revoke;
-use http_body_util::BodyExt;
+use common::http::{digest, fresh_id, timestamp};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
-/// #353: new captures stamp the dispatching commit (R0 provenance); replays read it back.
-fn recorded_source(golden: &std::path::Path, recording: bool) -> Result<String, Err> {
-    if golden.exists() {
-        let doc: Value = serde_json::from_str(&std::fs::read_to_string(golden)?)?;
-        return Ok(doc["go_source"]
-            .as_str()
-            .ok_or("golden without go_source")?
-            .to_owned());
-    }
-    if !recording {
-        return Err(format!("missing golden {}", golden.display()).into());
-    }
-    let source = std::env::var("GOFREE_GO_SOURCE")?;
-    if source.len() != 40
-        || !source
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err("GOFREE_GO_SOURCE must be 40 lowercase hex".into());
-    }
-    Ok(source)
-}
-
-/// Fable 353-2: no case (and above all no Go recording) may run against a
-/// replaced is_guest_account. Restore from the reducer source, or fail hard.
+// Fault cases temporarily replace a reducer in this case’s isolated database.
 async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> {
     async fn def(c: &tokio_postgres::Client) -> Result<String, tokio_postgres::Error> {
         c.query_one(
@@ -64,89 +37,7 @@ async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> 
         Err("is_guest_account is not pristine after restore; refusing to run".into())
     }
 }
-struct Server {
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
-    addr: std::net::SocketAddr,
-}
-impl Server {
-    async fn close(mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.task).await;
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-async fn auth_server(server: Arc<AuthServer>) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(setjoin_auth::serve_until(server, listener, None, async {
-        let _ = rx.await;
-    }));
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn gateway(
-    auth: std::net::SocketAddr,
-    record: Option<String>,
-    default_inventory: bool,
-) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    if record.is_some() || !default_inventory {
-        inventory["routes"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["listener"] == "auth");
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-            r["upstream"] = json!(if record.is_some() {
-                "go-auth"
-            } else {
-                "rust-auth"
-            });
-        }
-    }
-    let gw = Gateway::new(
-        setjoin_gateway::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
-            upstream_header_timeout: std::time::Duration::from_secs(30),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
-            )),
-        },
-        RouteTable::proxy_all(),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(gw.serve_until(listener, async {
-        let _ = rx.await;
-    }));
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
+use common::listener::{auth_server,gateway};
 async fn request(
     addr: std::net::SocketAddr,
     method: &str,
@@ -160,33 +51,14 @@ async fn request(
     let mut req = Request::builder()
         .method(method)
         .uri(format!("http://{addr}{path}"))
-        .header("host", "auth.idlogin1.test")
+        .header("host", "auth.idlogin1.test").header("x-request-id","auth-contract")
         .header("content-type", "application/json")
         .header("user-agent", "IDLOGIN1 oracle");
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "set-cookie",
-        "x-content-type-options",
-        "www-authenticate",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    if method == "HEAD" {
-        if let Some(v) = resp.headers().get("content-length") {
-            hs.insert("content-length".into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok((status, Value::Object(hs), raw))
+    common::http::receive(resp,method).await
 }
 struct Seed {
     a: fixture::Account,
@@ -195,7 +67,6 @@ struct Seed {
     foreign: String,
     flags: String,
     since: String,
-    hashes: [String; 2],
 }
 async fn seed(c: &tokio_postgres::Client, id: &str) -> Result<Seed, Err> {
     common::signing_key(c).await;
@@ -252,16 +123,7 @@ async fn seed(c: &tokio_postgres::Client, id: &str) -> Result<Seed, Err> {
         .query_one("SELECT email FROM users WHERE id=$1", &[&b.user])
         .await?
         .get(0);
-    let hashes = [
-        c.query_one("SELECT password_hash FROM users WHERE id=$1", &[&a.user])
-            .await?
-            .get(0),
-        c.query_one("SELECT password_hash FROM users WHERE id=$1", &[&b.user])
-            .await?
-            .get(0),
-    ];
     Ok(Seed {
-        hashes,
         a,
         b,
         email,
@@ -293,173 +155,26 @@ async fn cleanup(c: &tokio_postgres::Client, s: &Seed) -> Result<(), Err> {
     c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&s.flags]).await?;
     Ok(())
 }
-async fn snapshot(c: &tokio_postgres::Client, s: &Seed) -> Result<Value, Err> {
-    let users = vec![s.a.user, s.b.user];
-    let q="SELECT jsonb_build_object('oauth',coalesce((SELECT jsonb_agg(to_jsonb(t)-'created_at'-'last_used_at'-'rotated_at'-'revoked_at' ORDER BY t.user_id,t.id) FROM oauth_tokens t WHERE user_id=ANY($1::bigint[])),'[]'), 'sessions',coalesce((SELECT jsonb_agg(to_jsonb(t)-'created_at'-'last_seen_at' ORDER BY t.user_id,t.id) FROM sessions t WHERE user_id=ANY($1::bigint[])),'[]'),'signins',coalesce((SELECT jsonb_agg(to_jsonb(t)-'occurred_at'-'id' ORDER BY t.user_id,t.id) FROM login_events t WHERE user_id=ANY($1::bigint[]) OR (user_id IS NULL AND occurred_at >= $2::text::timestamptz)),'[]'))::text";
-    let raw: String = c.query_one(q, &[&users, &s.since]).await?.get(0);
-    let effects: Value = serde_json::from_str(&raw)?;
-    let raw:String=c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)-'id'-'created_at' ORDER BY t.id),'[]')::text FROM auth_event_log t WHERE email=ANY($1::text[])",&[&vec![s.email.clone(),s.foreign.clone(),"nobody@idlogin1.test".into(),"�".into()]]).await?.get(0);
-    Ok(json!({"effects":effects,"audit":serde_json::from_str::<Value>(&raw)?,"notify":[]}))
-}
-fn normalize(v: &mut Value, s: &Seed, tokens: &[(String, String, Value)]) {
-    match v {
-        Value::Object(m) => {
-            let domain_label = match m.get("user_id") {
-                Some(v) if *v == s.a.user || v.as_str() == Some("<actor>") => "<actor-domain>",
-                Some(v) if *v == s.b.user || v.as_str() == Some("<foreign>") => "<foreign-domain>",
-                _ => "<domain>",
-            };
-            for (k, val) in m.iter_mut() {
-                if k == "domain_id" && !val.is_null() {
-                    *val = json!(domain_label);
-                    continue;
-                }
-                if matches!(
-                    k.as_str(),
-                    "created_at"
-                        | "not_before"
-                        | "expires_at"
-                        | "last_seen"
-                        | "updated_at"
-                        | "occurred_at"
-                        | "issued_at"
-                ) {
-                    if !val.is_null() {
-                        *val = json!("<time>");
-                    }
-                    continue;
-                }
-                if k == "body" {
-                    if let Some(raw) = val.as_str() {
-                        if let Ok(profile) = serde_json::from_str::<Value>(raw) {
-                            if let Some(uid) = profile.get("user_id").and_then(Value::as_i64) {
-                                *val = json!(raw.replace(
-                                    &format!("\"user_id\":{uid}"),
-                                    "\"user_id\":\"<actor>\""
-                                ));
-                            }
-                        }
-                    }
-                }
-                if k == "password_hash" {
-                    if let Some(raw) = val.as_str() {
-                        if raw.starts_with("$2") && raw.len() >= 7 {
-                            *val = json!(format!("{}<hash>", &raw[..7]));
-                        } else if raw.starts_with("$sm3$") {
-                            *val = json!(format!(
-                                "$sm3${}$<salt>$<hash>",
-                                raw.split('$').nth(2).unwrap_or("")
-                            ));
-                        }
-                    }
-                    continue;
-                }
-                if k == "previous_token_hash" && !val.is_null() {
-                    *val = json!("<previous-token-hash>");
-                    continue;
-                }
-                if k == "token_hash" {
-                    *val = json!("<token-hash>");
-                    continue;
-                }
-                if k == "id"
-                    && val
-                        .as_str()
-                        .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    *val = json!("<jti>");
-                    continue;
-                }
-                if k == "id" && val.is_number() {
-                    *val = json!("<row-id>");
-                    continue;
-                }
-                if matches!(k.as_str(), "iat" | "nbf") {
-                    *val = json!("<time>");
-                    continue;
-                }
-                if k == "exp" {
-                    *val = json!("<expiry>");
-                    continue;
-                }
-                if k == "jti" {
-                    *val = json!("<jti>");
-                    continue;
-                }
-                if k == "family_id" || k == "fam" {
-                    if !val.is_null() {
-                        *val = json!("<family>");
-                    }
-                    continue;
-                }
-                normalize(val, s, tokens);
-            }
-        }
-        Value::Array(a) => {
-            for x in a.iter_mut() {
-                normalize(x, s, tokens);
-            }
-        }
-        Value::Number(n) => {
-            if n.as_i64() == Some(s.a.user) {
-                *v = json!("<actor>");
-            } else if n.as_i64() == Some(s.b.user) {
-                *v = json!("<foreign>");
-            }
-        }
-        Value::String(x) => {
-            for (field, token, claims) in tokens {
-                *x = x.replace(
-                    token,
-                    &format!(
-                        "<{}>",
-                        if field == "presented_access_token" {
-                            "access_token"
-                        } else {
-                            field
-                        }
-                    ),
-                );
-                if let Some(jti) = claims.get("jti").and_then(Value::as_str) {
-                    if x == jti {
-                        *x = "<jti>".into();
-                    }
-                }
-            }
-            *x = x
-                .replace(&s.email, "actor@<domain>")
-                .replace(&s.foreign, "foreign@<domain>");
-            for domain in [
-                s.email.split_once('@').map(|v| v.1),
-                s.foreign.split_once('@').map(|v| v.1),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                *x = x.replace(domain, "<domain>");
-            }
-            if *x == s.a.user.to_string() {
-                *x = "<actor>".into();
-            } else if *x == s.b.user.to_string() {
-                *x = "<foreign>".into();
-            }
-        }
-        _ => {}
+#[path = "oracle/account.rs"]
+mod account;
+#[path = "oracle/reply.rs"]
+mod reply;
+
+async fn run(id:&str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    let mounts:&[bool]=if id.starts_with("change-password-"){
+        &[true]
+    }else if ["password-","reset-","health-","ready-"].iter().any(|prefix|id.starts_with(prefix)){
+        &[false]
+    }else{
+        &[false,true]
+    };
+    for &public in mounts{
+        run_on(id,public).await.map_err(|e|format!("{id} public={public}: {e}"))?;
     }
+    Ok(())
 }
-#[derive(Clone, Copy)]
-enum Mutation {
-    Status,
-    NoAudit,
-    NoTenantFilter,
-    DoubleBump,
-    NoNotify,
-}
-async fn run(id: &str) -> Result<(), Err> {
-    run_mutated(id, None).await
-}
-async fn run_mutated(id: &str, mutation: Option<Mutation>) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
+async fn run_on(id:&str,public:bool)->Result<(),Err>{
     let db = Db::for_case(id).unwrap();
     let c = db.connect().await?;
     c.query_one(
@@ -479,19 +194,6 @@ async fn run_mutated(id: &str, mutation: Option<Mutation>) -> Result<(), Err> {
     let saved_policy:String=c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]')::text FROM system_config t WHERE key='password_min_length'",&[]).await?.get(0);
     let mut mfa_function = None;
     let mut fault_function = None;
-    let notify_function = if matches!(mutation, Some(Mutation::NoNotify)) {
-        let original: String = c
-            .query_one(
-                "SELECT pg_get_functiondef('app_notify(text,text)'::regprocedure)",
-                &[],
-            )
-            .await?
-            .get(0);
-        c.batch_execute("CREATE OR REPLACE FUNCTION app_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $$BEGIN RETURN; END$$").await?;
-        Some(original)
-    } else {
-        None
-    };
     let mut role = None;
     let fault = match id {
         "login-mint-fenced" => Some((
@@ -574,13 +276,10 @@ async fn run_mutated(id: &str, mutation: Option<Mutation>) -> Result<(), Err> {
     if id == "login-store-fault" {
         c.batch_execute(&format!("CREATE FUNCTION gofree_idlogin1_reject_mint() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'gofree-idlogin1 store fault' USING ERRCODE='23514'; END$$; CREATE TRIGGER gofree_idlogin1_reject_mint BEFORE INSERT ON oauth_tokens FOR EACH ROW WHEN (NEW.user_id={}) EXECUTE FUNCTION gofree_idlogin1_reject_mint()",s.a.user)).await?;
     }
-    let result = run_case(id, &db, &c, &s, mutation).await;
+    let result = run_case(id, &db, &c, &s, public).await;
     c.execute("DELETE FROM guest_accounts WHERE user_id=$1", &[&s.a.user])
         .await?;
     guest_function_pristine(&c).await?;
-    if let Some(original) = notify_function {
-        c.batch_execute(&original).await?;
-    }
     if let Some(original) = fault_function {
         c.batch_execute(&original).await?;
     }
@@ -616,7 +315,7 @@ async fn run_mutated(id: &str, mutation: Option<Mutation>) -> Result<(), Err> {
         &[&reset_markers],
     )
     .await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     let cleanup = cleanup(&c, &s).await;
     c.query_one(
         "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",
@@ -632,32 +331,18 @@ async fn run_case(
     db: &Db,
     c: &tokio_postgres::Client,
     s: &Seed,
-    mutation: Option<Mutation>,
+    public: bool,
 ) -> Result<(), Err> {
-    let before_state = mailbox_state(c, s).await?;
-    let mut revocations = db.listen("session_revoke").await?;
-    let mut f: Value = serde_json::from_str(include_str!(
+    let f: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
-    if id.starts_with("password-connector-") {
-        f["go_source"] = json!("af212c01cfcb9ed599ea9f7f297f1402682718f4");
-    }
-    if id.starts_with("login-guest") {
-        let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/identity-login/goldens")
-            .join(format!("{id}.json"));
-        f["go_source"] = json!(recorded_source(
-            &golden,
-            std::env::var("GOFREE_RECORD_UPSTREAM").is_ok()
-        )?);
-    }
     let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
     if id == "login-hybrid" {
         cfg.profile = setjoin_config_secret::CryptoProfile::Hybrid;
         cfg.sm2_pem = Some(f["sm2_pem"].as_str().unwrap().into());
     }
     let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required for login")?, 4).map_err(|e| e.0)?;
     let auth = auth_server(Arc::new(
         AuthServer::load(exec, cfg)
             .await?
@@ -665,19 +350,32 @@ async fn run_case(
             .await?,
     ))
     .await;
-    let record = std::env::var("GOFREE_RECORD_UPSTREAM").ok();
-    let gw = gateway(
-        auth.addr,
-        record.clone(),
-        !id.starts_with("login-")
-            && !id.starts_with("policy-")
-            && !id.starts_with("jwks-")
-            && !id.starts_with("health-")
-            && !id.starts_with("ready-"),
-    )
-    .await;
+    let gw=gateway(auth.addr,public).await;
+    let mut scenario=Scenario{id,public,c,s,db,gw:gw.addr,revocations:db.listen("session_revoke").await?,
+        keys:&f,presented:None,reset_hash:None};
+    let result=scenario.exercise().await;
+    gw.close().await;
+    auth.close().await;
+    result
+}
+
+struct Scenario<'a>{
+    id:&'a str,
+    public:bool,
+    c:&'a tokio_postgres::Client,
+    s:&'a Seed,
+    gw:std::net::SocketAddr,
+    db:&'a Db,
+    revocations:setjoin_conformance::harness::Listener,
+    keys:&'a Value,
+    presented:Option<String>,
+    reset_hash:Option<String>,
+}
+
+impl Scenario<'_>{
+    async fn exercise(&mut self)->Result<(),Err>{
+    let (id,s,c)=(self.id,self.s,self.c);
     let (route, uri, mut payload, headers, count) = case(id, s);
-    let mut presented_tokens = Vec::new();
     let mut headers_owned: Vec<(String, String)> = headers
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -689,16 +387,7 @@ async fn run_case(
         || id.starts_with("password-")
         || id.starts_with("reset-")
     {
-        let (status, _, raw) = request(
-            gw.addr,
-            "POST",
-            "/auth/login",
-            json!({"email":s.email,"password":"Password1!"}).to_string(),
-            &[],
-        )
-        .await?;
-        assert_eq!(status, 200, "session fixture login: {raw}");
-        let v: Value = serde_json::from_str(&raw)?;
+        let v=self.login("Password1!",reply::Expected::Login).await?;
         let mut access = v["access_token"].as_str().unwrap().to_owned();
         if id == "password-legacy-email" {
             let keys = common::fixture_keyset();
@@ -716,14 +405,20 @@ async fn run_case(
             access = common::sign_es256_fixture(&claims.to_string());
         }
         if id.starts_with("refresh-") {
-            payload = json!({"refresh_token":v["refresh_token"],"user_id":s.b.user}).to_string();
+            let token = &v["refresh_token"];
+            if id == "refresh-success" {
+                // Both rejected requests must preserve the session for the valid rotation below.
+                for malformed in [
+                    json!({"refresh_token":token,"user_id":s.b.user}).to_string(),
+                    format!(r#"{{"refresh_token":{token},"refresh_token":{token}}}"#),
+                ] {
+                    self.send("POST", "/auth/refresh", malformed, &[], reply::Expected::InvalidJson)
+                        .await?;
+                }
+            }
+            payload = json!({"refresh_token":token}).to_string();
         }
-        for key in ["access_token", "refresh_token"] {
-            presented_tokens.push((
-                format!("presented_{key}"),
-                v[key].as_str().unwrap().to_owned(),
-            ));
-        }
+        self.presented=Some(access.clone());
         if id.starts_with("reset-") {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -739,7 +434,7 @@ async fn run_case(
             }
             let reset = common::sign_es256_fixture(&claims.to_string());
             payload=json!({"email":s.email,"reset_token":reset,"new_password":"NewPassword2!","user_id":s.b.user}).to_string();
-            presented_tokens.push(("presented_reset_token".into(), reset));
+            self.reset_hash=Some(digest(&reset));
             if id == "reset-cross-tenant" {
                 let mut input: Value = serde_json::from_str(&payload)?;
                 input["email"] = json!(s.foreign);
@@ -766,6 +461,11 @@ async fn run_case(
             )
             .await?;
         }
+        if id=="refresh-cross-tenant"{
+            // A mismatched anchor belongs to the signed token. A different
+            // token in that same tenant must remain usable.
+            c.execute("INSERT INTO oauth_tokens(user_id,token_hash,token_type,expires_at,family_id) VALUES($1,sha256('unrelated'::bytea),'refresh',now()+interval '1 hour',gen_random_uuid())",&[&s.b.user]).await?;
+        }
         if id == "refresh-invalid-input" {
             payload = "{".into();
         }
@@ -773,22 +473,7 @@ async fn run_case(
             id,
             "refresh-late-reuse" | "refresh-revoked-grace" | "refresh-expired-grace"
         ) {
-            let (status, _, raw) = request(
-                gw.addr,
-                "POST",
-                "/auth/refresh",
-                json!({"refresh_token":v["refresh_token"]}).to_string(),
-                &[],
-            )
-            .await?;
-            if status != 200 {
-                return Err(format!("refresh prewarm failed: {raw}").into());
-            }
-            let first: Value = serde_json::from_str(&raw)?;
-            presented_tokens.push((
-                "rotation_start".into(),
-                first["refresh_token"].as_str().unwrap().into(),
-            ));
+            self.send("POST","/auth/refresh",json!({"refresh_token":v["refresh_token"]}).to_string(),&[],reply::Expected::Refresh).await?;
             let sql=match id {"refresh-late-reuse"=>"UPDATE oauth_tokens SET rotated_at=now()-interval '31 seconds' WHERE user_id=$1 AND previous_token_hash IS NULL","refresh-revoked-grace"=>"UPDATE oauth_tokens SET revoked_at=now() WHERE user_id=$1 AND previous_token_hash IS NULL",_=>"UPDATE oauth_tokens SET expires_at=now()-interval '1 second' WHERE user_id=$1 AND previous_token_hash IS NULL"};
             c.execute(sql, &[&s.a.user]).await?;
         }
@@ -816,13 +501,8 @@ async fn run_case(
             | "session-token-bearer-precedence"
             | "session-token-space-before-equals"
     ) {
-        let access = presented_tokens
-            .iter()
-            .find(|(field, _)| field == "presented_access_token")
-            .unwrap()
-            .1
-            .clone();
-        headers_owned.retain(|(k, _)| k != "authorization");
+        let access=self.presented.as_deref().ok_or("fixture access")?;
+        headers_owned.retain(|(k,_)|k!="authorization");
         let cookie = match id {
             "session-token-cookie" => format!("before=x; access_token=\"{access}\"; after=y"),
             "session-token-space-before-equals" => format!("access_token =\"{access}\""),
@@ -850,457 +530,52 @@ async fn run_case(
         )
         .await?;
     }
-    let mut responses = Vec::new();
-    let mut tokens = Vec::new();
-    let es256_keys = common::fixture_keyset();
-    let sm2_keys = (id == "login-hybrid")
-        .then(|| setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(f["sm2_pem"].as_str().unwrap()), None))
-        .transpose()
-        .map_err(|e| -> Err { e.into() })?;
-    for (field, token) in presented_tokens {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs_f64()
-            - if id == "reset-expired" && field == "presented_reset_token" {
-                1000.0
-            } else {
-                0.0
-            };
-        let claims = match sm2_keys.as_ref() {
-            Some(profile) => profile.validate(&token, "mailserver", "mailserver-gateway", now, false),
-            None => es256_keys.validate(&token, "mailserver", now),
-        }
-        .ok_or("invalid fixture token")?;
-        tokens.push((field, token, Value::Object(claims)));
-    }
+
+    let method=route.split_once(' ').ok_or("method")?.0;
     for index in 0..count {
-        let sent = if id == "login-lockout-disabled" && index < count - 1 {
+        let sent=if id=="login-lockout-disabled" && index<count-1 {
             json!({"email":s.email,"password":"wrong"}).to_string()
         } else {
             payload.clone()
         };
-        let (status, headers, raw) = request(
-            gw.addr,
-            route.split_once(' ').unwrap().0,
-            &uri,
-            sent,
-            &headers,
-        )
-        .await?;
-        let expected_status = if matches!(id, "reset-wrong-type" | "reset-expired") {
-            401
-        } else if matches!(
-            id,
-            "session-token-empty-cookie"
-                | "session-token-invalid-quote"
-                | "session-token-bearer-precedence"
-        ) {
-            401
-        } else if id.starts_with("change-password-") {
-            404
-        } else if matches!(id, "password-repeat" | "password-connector-repeat") {
-            if index == 0 {
-                204
-            } else {
-                403
-            }
-        } else if id == "reset-repeat" {
-            if index == 0 {
-                200
-            } else {
-                401
-            }
-        } else if id == "reset-policy-consumes-token" {
-            if index == 0 {
-                400
-            } else {
-                401
-            }
-        } else if matches!(
-            id,
-            "password-success" | "password-legacy-email" | "password-connector-success"
-        ) {
-            204
-        } else if matches!(
-            id,
-            "password-cross-tenant" | "password-connector-cross-tenant" | "reset-cross-tenant"
-        ) {
-            if id.starts_with("password-") {
-                403
-            } else {
-                401
-            }
-        } else if matches!(
-            id,
-            "password-invalid-input" | "password-connector-invalid-input" | "reset-invalid-input"
-        ) {
-            400
-        } else if matches!(id, "refresh-cross-tenant" | "refresh-late-reuse") {
-            401
-        } else if id == "refresh-invalid-input" {
-            400
-        } else if id.starts_with("logout-") {
-            if id.ends_with("invalid-input") {
-                401
-            } else {
-                204
-            }
-        } else if (id.starts_with("me-") || id.starts_with("session-token-"))
-            && id.ends_with("-invalid-input")
-        {
-            401
-        } else if id == "login-account-type-unavailable" {
-            503
-        } else if id.ends_with("-unavailable") && id != "login-mfa-unavailable" {
-            500
-        } else if id == "policy-head" {
-            405
-        } else if id == "login-lockout-disabled" && index < count - 1 {
-            401
-        } else if id == "login-mfa-unavailable" {
-            503
-        } else if id == "login-store-fault" || id == "policy-bad-config" {
-            500
-        } else if route.starts_with("GET") {
-            200
-        } else {
-            match id {
-                "login-cross-tenant"
-                | "login-wrong-password"
-                | "login-disabled"
-                | "login-unknown-user"
-                | "login-null"
-                | "login-unicode-replacement" => 401,
-                "login-admission-fenced" | "login-mint-fenced" => 409,
-                "login-credential-changed" => 401,
-                "refresh-revoked-grace" | "refresh-expired-grace" => 401,
-                "login-invalid-json" | "login-invalid-type" => 400,
-                "login-force-change" | "login-csrf-origin" | "login-csrf-fetch" => 403,
-                _ => 200,
-            }
-        };
-        if status != expected_status {
-            return Err(format!(
-                "{id}: expected frozen handler status {expected_status}, got {status}: {raw}"
-            )
-            .into());
-        }
-        if id.starts_with("me-") && status == 200 {
-            let v: Value = serde_json::from_str(&raw)?;
-            if v["user_id"] != s.a.user || v["email"] != s.email {
-                return Err("profile escaped verified principal".into());
-            }
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as f64;
-        let mut returned = Vec::new();
-        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-            for field in ["access_token", "refresh_token", "force_token"] {
-                if let Some(token) = value[field].as_str() {
-                    if id == "login-hybrid" {
-                        use base64::{
-                            engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _,
-                        };
-                        let hdr: Value = serde_json::from_slice(
-                            &B64.decode(token.split('.').next().ok_or("jwt header")?)?,
-                        )?;
-                        if hdr["alg"] != "SM2" || hdr["kid"] != "authserver-sm2-1" {
-                            return Err(format!(
-                                "login-hybrid {field} expected SM2/authserver-sm2-1 header, got {hdr}"
-                            )
-                            .into());
-                        }
-                    }
-                    let claims = match sm2_keys.as_ref() {
-                        Some(profile) => profile.validate(token, "mailserver", "mailserver-gateway", now, false),
-                        None => es256_keys.validate(token, "mailserver", now),
-                    }
-                    .ok_or("unverifiable token")?;
-                    let expiry = claims["exp"].as_i64().ok_or("no expiry")?
-                        - claims["iat"].as_i64().ok_or("no iat")?;
-                    let expected = match field {
-                        "access_token" => 3600,
-                        "refresh_token" => 2592000,
-                        _ => 300,
-                    };
-                    if expiry != expected {
-                        return Err("token lifetime changed".into());
-                    }
-                    let token = (field.to_owned(), token.to_owned(), Value::Object(claims));
-                    returned.push(json!({"field":field,"claims":token.2}));
-                    tokens.push(token);
-                }
-            }
-        }
-        responses.push(json!({"status":status,"headers":headers,"body":raw,"tokens":returned}));
+        self.send(method,&uri,sent,&headers,reply::expected(id,index)).await?;
     }
-    let mut credential_checks = Vec::new();
-    if id.starts_with("password-") || id.starts_with("reset-") {
-        for password in ["Password1!", "NewPassword2!"] {
-            let (status, _, _) = request(
-                gw.addr,
-                "POST",
-                "/auth/login",
-                json!({"email":s.email,"password":password}).to_string(),
-                &[],
-            )
-            .await?;
-            credential_checks.push(status);
-        }
-        if matches!(
-            id,
-            "password-success" | "password-connector-success" | "reset-success"
-        ) && credential_checks != [401, 200]
-        {
-            return Err(format!(
-                "credential change was not observable through login: {credential_checks:?}"
-            )
-            .into());
-        }
-    }
-    if record.is_none() {
-        let (status, _, metrics) = request(
-            gw.addr,
-            "GET",
-            setjoin_gateway::metrics::PATH,
-            String::new(),
-            &[],
-        )
-        .await?;
-        if status != 200
-            || !metrics
-                .lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-        {
-            return Err("native replay attempted a Go hop".into());
-        }
-    }
-    gw.close().await;
-    auth.close().await;
-    match mutation {
-        Some(Mutation::Status) => responses[0]["status"] = json!(418),
-        Some(Mutation::NoAudit) => {
-            c.execute("DELETE FROM auth_event_log WHERE email=$1", &[&s.email])
-                .await?;
-        }
-        Some(Mutation::NoTenantFilter) => {
-            c.execute(
-                "UPDATE oauth_tokens SET user_id=$1 WHERE user_id=$2",
-                &[&s.b.user, &s.a.user],
-            )
-            .await?;
-        }
-        Some(Mutation::DoubleBump) => {
-            c.execute(
-                "UPDATE mailboxes SET jmap_email_state=jmap_email_state+1 WHERE id=$1",
-                &[&s.a.mailbox],
-            )
-            .await?;
-        }
-        Some(Mutation::NoNotify) | None => {}
-    }
-    let state = state_delta(&before_state, &mailbox_state(c, s).await?);
-    let mut obs = snapshot(c, s).await?;
-    let notices = revocations.drain(c).await?;
-    if id.starts_with("reset-")
-        || id.starts_with("password-")
-        || id.starts_with("logout-")
-        || (id.starts_with("refresh-") && !matches!(id, "refresh-success" | "refresh-repeat"))
-    {
-        obs["notify"] = json!(notices
-            .iter()
-            .map(|s| serde_json::from_str::<Value>(s))
-            .collect::<Result<Vec<_>, _>>()?);
-        let raw:String=c.query_one("SELECT jsonb_build_object('revocations',coalesce((SELECT jsonb_agg(to_jsonb(r)-'id' ORDER BY user_id) FROM session_revocations r WHERE user_id=ANY($1::bigint[])),'[]'),'audit',coalesce((SELECT jsonb_agg(jsonb_build_object('action',action,'user_id',user_id,'target_id',target_id,'target_type',target_type,'after_state',after_state) ORDER BY id) FROM admin_audit_log WHERE target_type='user' AND target_id=ANY($1::bigint[])),'[]'))::text",&[&vec![s.a.user,s.b.user]]).await?.get(0);
-        obs["security_effects"] = serde_json::from_str::<Value>(&raw)?;
-    }
-
-    if id.starts_with("password-") || id.starts_with("reset-") {
-        obs["credential_checks"] = json!(credential_checks);
-    }
-    // Hash/link assertions are performed before generated secrets are masked.
-    use sha2::{Digest, Sha256};
-    for (field, token, claims) in &tokens {
-        if field == "force_token"
-            || field.starts_with("presented_")
-            || field == "rotation_start"
-            || (id.starts_with("refresh-") && field == "access_token")
-        {
-            continue;
-        }
-        let table = if field == "access_token" {
-            "sessions"
-        } else {
-            "oauth"
-        };
-        let digest = format!(
-            "\\x{}",
-            Sha256::digest(token.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        let row = obs["effects"][table]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["token_hash"].as_str() == Some(&digest))
-            .ok_or("returned token has no matching durable hash")?;
-        if field == "access_token" {
-            if row["id"] != claims["jti"] {
-                return Err("session jti link changed".into());
-            }
-        } else if row["family_id"] != claims["fam"] {
-            return Err("refresh family link changed".into());
-        }
-    }
-    obs["request"] = json!({"method":route.split_once(' ').unwrap().0,"path":route.split_once(' ').unwrap().1,"body":payload});
-    obs["response"] = responses[0].clone();
-    if responses.len() > 1 {
-        obs["repeat_response"] = responses[1].clone();
-    }
-    if responses.len() > 2 {
-        obs["responses"] = json!(responses);
-    }
-    normalize(&mut obs, s, &tokens);
-    normalize_request(&mut obs);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/identity-login/goldens")
-        .join(format!("{id}.json"));
-    let doc =
-        json!({"format":1,"go_source":f["go_source"],"route":route,"case":id,"observation":obs});
-    if record.is_some() && !path.exists() {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        golden::record(&path, &doc)?;
-    } else {
-        let protected = matches!(id, "refresh-revoked-grace" | "refresh-expired-grace");
-        let mut expected: Value = common::expected(&path, protected, &doc);
-        normalize(&mut expected["observation"], s, &[]);
-        normalize_request(&mut expected["observation"]);
-        golden::compare(&expected["observation"], &doc["observation"])?;
-        println!("GOLDEN-REPLAY: {route} :: {id}");
-    }
-    if record.is_some() && (route.starts_with("POST") || route.starts_with("PUT")) {
-        let rows = path.with_file_name(format!("{id}-rows.json"));
-        let value = json!({"format":1,"go_source":f["go_source"],"route":route,"case":format!("{id}-row-effects"),"effects":[doc["observation"]["effects"]]});
-        if !rows.exists() {
-            golden::record(&rows, &value)?;
-        } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&rows)?)?;
-            normalize(&mut expected, s, &[]);
-            golden::compare(&expected, &value)?;
-        }
+    // The closed login object rejects supplied identity fields. Also exercise
+    // the ordinary wrong password against the other tenant’s actual address.
+    if id=="login-cross-tenant"{
+        self.send("POST","/auth/login",json!({"email":s.foreign,"password":"Password1!"}).to_string(),&[],reply::Expected::BadPassword).await?;
     }
     if id.starts_with("password-") || id.starts_with("reset-") {
-        let raw:String=c.query_one("SELECT jsonb_build_object('users',coalesce((SELECT jsonb_agg((to_jsonb(u)-'id')||jsonb_build_object('user_id',u.id) ORDER BY u.id) FROM users u WHERE id=ANY($1::bigint[])),'[]'),'history',coalesce((SELECT jsonb_agg((to_jsonb(h)-'id')||jsonb_build_object('matches_current',h.password_hash=u.password_hash) ORDER BY h.id) FROM password_history h JOIN users u ON u.id=h.user_id WHERE h.user_id=ANY($1::bigint[])),'[]'))::text",&[&vec![s.a.user,s.b.user]]).await?.get(0);
-        let mut credentials: Value = serde_json::from_str(&raw)?;
-        for row in credentials["users"].as_array_mut().unwrap() {
-            let domain = if row["user_id"] == s.a.user {
-                s.a.domain
-            } else {
-                s.b.domain
-            };
-            if row["domain_id"] != domain {
-                return Err("credential mutation moved tenant boundary".into());
-            }
-            let baseline = if row["user_id"] == s.a.user {
-                &s.hashes[0]
-            } else {
-                &s.hashes[1]
-            };
-            row["password_changed"] =
-                json!(row["password_hash"].as_str() != Some(baseline.as_str()));
-        }
-        let hashes: Vec<String> = tokens
-            .iter()
-            .filter(|(name, _, _)| name == "presented_reset_token")
-            .map(|(_, token, _)| {
-                Sha256::digest(token.as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect()
-            })
-            .collect();
-        let raw:String=c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY token_hash),'[]')::text FROM used_password_reset_tokens t WHERE token_hash=ANY($1::text[])",&[&hashes]).await?.get(0);
-        credentials["reset_tokens"] = serde_json::from_str(&raw)?;
-        normalize(&mut credentials, s, &tokens);
-        let value = json!({"format":1,"go_source":f["go_source"],"route":route,"case":format!("{id}-credentials"),"effects":[credentials]});
-        let credential_path = path.with_file_name(format!("{id}-credentials.json"));
-        if record.is_some() && !credential_path.exists() {
-            golden::record(&credential_path, &value)?;
-        } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(credential_path)?)?;
-            golden::project_v318_user_rows(&mut expected["effects"][0]["users"])?;
-            golden::compare(&expected, &value)?;
-        }
+        let changed=matches!(id,"password-success"|"password-repeat"|"password-connector-success"|
+            "password-legacy-email"|"password-connector-repeat"|"reset-success"|"reset-repeat"|"reset-unicode-email");
+        use reply::Expected::{Login,BadPassword};
+        self.login("Password1!",if changed {BadPassword}else{Login}).await?;
+        self.login("NewPassword2!",if changed {Login}else{BadPassword}).await?;
     }
-    if id.starts_with("refresh-")
-        || id.starts_with("logout-")
-        || id.starts_with("password-")
-        || id.starts_with("reset-")
-    {
-        let raw:String=c.query_one("SELECT coalesce(jsonb_agg(jsonb_build_object('user_id',user_id,'family_id',family_id,'token_hash',token_hash,'previous_token_hash',previous_token_hash,'rotated',rotated_at IS NOT NULL,'revoked',revoked_at IS NOT NULL) ORDER BY id),'[]')::text FROM oauth_tokens WHERE user_id=ANY($1::bigint[])",&[&vec![s.a.user,s.b.user]]).await?.get(0);
-        let mut rotation: Value = serde_json::from_str(&raw)?;
-        let digest = |token: &str| {
-            format!(
-                "\\x{}",
-                Sha256::digest(token.as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            )
-        };
-        let mut previous = tokens
-            .iter()
-            .find(|(f, _, _)| f == "rotation_start")
-            .or_else(|| {
-                tokens
-                    .iter()
-                    .find(|(f, _, _)| f == "presented_refresh_token")
-            })
-            .map(|(_, t, _)| digest(t));
-        for (field, token, claims) in &tokens {
-            if field != "refresh_token" {
-                continue;
-            }
-            let hash = digest(token);
-            let row = rotation
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["token_hash"].as_str() == Some(&hash))
-                .ok_or("missing refresh successor")?;
-            if row["previous_token_hash"].as_str() != previous.as_deref()
-                || row["user_id"] != claims["uid"]
-                || row["family_id"] != claims["fam"]
-            {
-                return Err("refresh chain lost its verified parent/principal/family".into());
-            }
-            previous = Some(hash);
-        }
-        normalize(&mut rotation, s, &tokens);
-        let rotation_path = path.with_file_name(format!("{id}-rotation.json"));
-        let value = json!({"format":1,"go_source":f["go_source"],"route":route,"case":format!("{id}-rotation"),"rotation":rotation});
-        if record.is_some() && !rotation_path.exists() {
-            golden::record(&rotation_path, &value)?;
-        } else {
-            let protected = matches!(id, "refresh-revoked-grace" | "refresh-expired-grace");
-            let expected: Value = common::expected(&rotation_path, protected, &value);
-            golden::compare(&expected, &value)?;
-        }
-    }
-    let state_path = path.with_file_name(format!("{id}-state.json"));
-    let state_doc = json!({"format":1,"go_source":f["go_source"],"route":route,"case":format!("{id}-mailbox-state"),"state":state});
-    if record.is_some() && !state_path.exists() {
-        golden::record(&state_path, &state_doc)?;
-    } else {
-        let protected = matches!(id, "refresh-revoked-grace" | "refresh-expired-grace");
-        let expected: Value = common::expected(&state_path, protected, &state_doc);
-        golden::compare(&expected, &state_doc)?;
-    }
+    let (status,_,metrics)=request(self.gw,"GET",setjoin_http_adapters::metrics::PATH,String::new(),&[]).await?;
+    if status!=200 || !setjoin_conformance::active_metrics(&metrics){return Err("missing host metrics".into())}
     Ok(())
+    }
+    async fn login(&mut self,password:&str,want:reply::Expected)->Result<Value,Err>{
+        self.send("POST","/auth/login",json!({"email":self.s.email,"password":password}).to_string(),&[],want).await
+    }
+    async fn send(&mut self,method:&str,path:&str,payload:String,headers:&[(&str,&str)],expected:reply::Expected)->Result<Value,Err>{
+        let mut tokens=self.db.listen(&format!("token_revoked:{}",self.s.a.user)).await?;
+        let mut foreign=self.db.listen(&format!("token_revoked:{}",self.s.b.user)).await?;
+        let before=account::snapshot(self.c,self.s).await?;
+        let started=jiff::Timestamp::now().as_second();
+        let reply=request(self.gw,method,path,payload.clone(),headers).await?;
+        let uri=path.split('?').next().ok_or("path")?;
+        let response=self.verify(method,uri,reply,expected,started)?;
+        let notices=self.revocations.drain(self.c).await?.into_iter().map(|s|serde_json::from_str(&s)).collect::<Result<Vec<Value>,_>>()?;
+        let after=account::snapshot(self.c,self.s).await?;
+        let notifications=tokens.drain(self.c).await?.into_iter().map(|s|serde_json::from_str(&s)).collect::<Result<Vec<Value>,_>>()?;
+        let foreign=foreign.drain(self.c).await?.into_iter().map(|s|serde_json::from_str(&s)).collect::<Result<Vec<Value>,_>>()?;
+        self.effects(before,&after,expected,&response,started,&payload,&notices,&notifications,&foreign)?;
+        Ok(response)
+    }
 }
+
 #[tokio::test]
 async fn login_success() {
     run("login-success").await.unwrap();
@@ -1410,174 +685,6 @@ case_test!(ready_success, "ready-success");
 case_test!(ready_cross_tenant, "ready-cross-tenant");
 case_test!(ready_invalid_input, "ready-invalid-input");
 
-// Request-owned ids are generated fixture inputs, never response claims.
-fn normalize_request(obs: &mut Value) {
-    let Some(raw) = obs["request"]["body"].as_str() else {
-        return;
-    };
-    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(raw) else {
-        return;
-    };
-    for (k, v) in object.iter_mut() {
-        match k.to_ascii_lowercase().as_str() {
-            "uid" | "user_id" if v.is_number() => *v = json!("<request-user>"),
-            "mailbox_id" if v.is_number() => *v = json!("<request-mailbox>"),
-            "email" => {
-                if let Some(email) = v.as_str() {
-                    let local = email.split('@').next().unwrap_or("");
-                    if local.eq_ignore_ascii_case("idlogin1-actor") {
-                        *v = json!(if local == local.to_uppercase() {
-                            "ACTOR@<domain>"
-                        } else {
-                            "actor@<domain>"
-                        });
-                    } else if local.eq_ignore_ascii_case("idlogin1-foreign") {
-                        *v = json!("foreign@<domain>");
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    obs["request"]["body"] = json!(Value::Object(object).to_string());
-}
-
-async fn mailbox_state(c: &tokio_postgres::Client, s: &Seed) -> Result<Value, Err> {
-    let mut out = serde_json::Map::new();
-    for (name, id) in [("actor", s.a.mailbox), ("foreign", s.b.mailbox)] {
-        let raw: String = c
-            .query_one(
-                "SELECT to_jsonb(m)::text FROM mailboxes m WHERE id=$1",
-                &[&id],
-            )
-            .await?
-            .get(0);
-        let object: serde_json::Map<String, Value> = serde_json::from_str(&raw)?;
-        out.insert(
-            name.into(),
-            Value::Object(
-                object
-                    .into_iter()
-                    .filter(|(k, _)| k.starts_with("jmap_") && k.ends_with("_state"))
-                    .collect(),
-            ),
-        );
-    }
-    Ok(Value::Object(out))
-}
-fn state_delta(before: &Value, after: &Value) -> Value {
-    let mut out = after.clone();
-    for (name, row) in out.as_object_mut().unwrap() {
-        for (k, v) in row.as_object_mut().unwrap() {
-            *v = json!(v.as_i64().unwrap() - before[name][k].as_i64().unwrap());
-        }
-    }
-    out
-}
-async fn reject_mutant(id: &str, mutation: Mutation, route: &str, name: &str, field: &str) {
-    assert!(
-        std::env::var_os("GOFREE_RECORD_UPSTREAM").is_none(),
-        "mutants must run against native Rust"
-    );
-    let error = run_mutated(id, Some(mutation))
-        .await
-        .expect_err("planted mutant escaped the Go oracle")
-        .to_string();
-    assert!(
-        error.contains(field),
-        "mutant failed for another reason: {error}"
-    );
-    println!("MUTANT-REJECTED: {route} :: {name}");
-}
-#[tokio::test]
-async fn login_status_mutant() {
-    reject_mutant(
-        "login-success",
-        Mutation::Status,
-        "POST /auth/login",
-        "status",
-        "/response/status",
-    )
-    .await;
-}
-#[tokio::test]
-async fn policy_status_mutant() {
-    reject_mutant(
-        "policy-success",
-        Mutation::Status,
-        "GET /auth/password-policy",
-        "status",
-        "/response/status",
-    )
-    .await;
-}
-#[tokio::test]
-async fn jwks_status_mutant() {
-    reject_mutant(
-        "jwks-success",
-        Mutation::Status,
-        "GET /.well-known/jwks.json",
-        "status",
-        "/response/status",
-    )
-    .await;
-}
-#[tokio::test]
-async fn health_status_mutant() {
-    reject_mutant(
-        "health-success",
-        Mutation::Status,
-        "GET /health",
-        "status",
-        "/response/status",
-    )
-    .await;
-}
-#[tokio::test]
-async fn ready_status_mutant() {
-    reject_mutant(
-        "ready-success",
-        Mutation::Status,
-        "GET /ready",
-        "status",
-        "/response/status",
-    )
-    .await;
-}
-#[tokio::test]
-async fn no_audit_mutant() {
-    reject_mutant(
-        "login-success",
-        Mutation::NoAudit,
-        "POST /auth/login",
-        "no-audit",
-        "/audit",
-    )
-    .await;
-}
-#[tokio::test]
-async fn no_tenant_filter_mutant() {
-    reject_mutant(
-        "login-success",
-        Mutation::NoTenantFilter,
-        "POST /auth/login",
-        "no-tenant-filter",
-        "/effects/oauth",
-    )
-    .await;
-}
-#[tokio::test]
-async fn double_bump_mutant() {
-    reject_mutant(
-        "login-success",
-        Mutation::DoubleBump,
-        "POST /auth/login",
-        "double-bump",
-        "/state/actor/jmap_email_state",
-    )
-    .await;
-}
-
 case_test!(login_unicode_replacement, "login-unicode-replacement");
 case_test!(login_ignored_large_number, "login-ignored-large-number");
 
@@ -1589,7 +696,7 @@ case_test!(login_store_fault, "login-store-fault");
 case_test!(policy_bad_config, "policy-bad-config");
 
 #[tokio::test]
-async fn public_head_routes_preserve_go_representation_lengths() {
+async fn public_head_routes_preserve_representation_lengths() {
     for id in ["policy-head", "jwks-head", "health-head", "ready-head"] {
         run(id).await.unwrap();
     }
@@ -1690,93 +797,6 @@ case_test!(
 
 case_test!(reset_wrong_type, "reset-wrong-type");
 case_test!(reset_expired, "reset-expired");
-macro_rules! session_status_mutant {
-    ($test:ident,$case:literal,$route:literal) => {
-        #[tokio::test]
-        async fn $test() {
-            reject_mutant(
-                $case,
-                Mutation::Status,
-                $route,
-                "status",
-                "/response/status",
-            )
-            .await;
-        }
-    };
-}
-session_status_mutant!(me_status_mutant, "me-success", "GET /auth/me");
-session_status_mutant!(
-    session_token_status_mutant,
-    "session-token-success",
-    "GET /auth/session/token"
-);
-session_status_mutant!(logout_status_mutant, "logout-success", "POST /auth/logout");
-session_status_mutant!(
-    refresh_status_mutant,
-    "refresh-success",
-    "POST /auth/refresh"
-);
-session_status_mutant!(
-    password_status_mutant,
-    "password-success",
-    "PUT /auth/password"
-);
-session_status_mutant!(
-    reset_status_mutant,
-    "reset-success",
-    "POST /auth/forgot-password/reset"
-);
-session_status_mutant!(
-    change_password_status_mutant,
-    "change-password-success",
-    "POST /auth/change-password"
-);
-macro_rules! session_notify_mutant {
-    ($test:ident,$case:literal,$route:literal) => {
-        #[tokio::test]
-        async fn $test() {
-            reject_mutant($case, Mutation::NoNotify, $route, "no-notify", "/notify").await;
-        }
-    };
-}
-session_notify_mutant!(
-    logout_no_notify_mutant,
-    "logout-success",
-    "POST /auth/logout"
-);
-session_notify_mutant!(
-    password_no_notify_mutant,
-    "password-success",
-    "PUT /auth/password"
-);
-session_notify_mutant!(
-    password_connector_no_notify_mutant,
-    "password-connector-success",
-    "PUT /auth/password"
-);
-session_notify_mutant!(
-    reset_no_notify_mutant,
-    "reset-success",
-    "POST /auth/forgot-password/reset"
-);
-session_notify_mutant!(
-    refresh_no_notify_mutant,
-    "refresh-late-reuse",
-    "POST /auth/refresh"
-);
-
-session_notify_mutant!(
-    logout_gateway_no_notify_mutant,
-    "logout-success",
-    "POST /auth/logout"
-);
-session_notify_mutant!(
-    refresh_gateway_no_notify_mutant,
-    "refresh-late-reuse",
-    "POST /auth/refresh"
-);
-
 #[tokio::test]
 async fn dpop_session_routes_and_session_token_recovery() {
     let _serial = SERIAL.lock().await;

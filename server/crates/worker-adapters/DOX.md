@@ -1,0 +1,46 @@
+# Worker adapters
+
+[setjoind](../../bins/setjoind/DOX.md) selects, validates and schedules work. This crate supplies the worker supervisor, leased jobs, queue consumers and concrete adapters for storage, delivery, backup, directory synchronization and maintenance. Domain decisions and request admission stay with the corresponding owner.
+
+Use only the verified worker pool for cross-tenant work. The schedule runner renews claims while jobs run. Hold the job's fence through the final write and surface both lease loss and uncertain commits. Do not acquire a privileged request connection or create a second listener hub. Validate configuration before binding and launch work after the host's bind checks.
+
+Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
+
+The push worker sends compact UTF-8 JSON for mail and chat. A chat payload contains routing metadata and omits the private message body. Guest digests use quoted excerpts in plain text, with controls escaped as JSON strings before MIME encoding. Signatures and content-addressed object keys cover the actual transmitted bytes. The [worker integration tests](../../bins/setjoind/tests/push_drain_recorded.rs) use local providers, the shared mailctl checks and a local object store.
+
+New mail-work webhooks preserve integer mailbox IDs and generations through durable enqueue, including values above the exact binary64 range. The worker copies only the five approved fields. The delivery worker signs and sends the stored bytes, including existing deliveries already queued under prior formatting. [Mail worker tests](../../bins/setjoind/tests/mail_workers_recorded.rs) verify exact large integers, fractional generations, timestamps, audience and signatures.
+
+Admin jobs claim queued work with the worker credential. A running bulk role or address policy job can belong to a peer. Never reset those rows at startup. Identity diagnostics store a compact manifest and sanitized evidence in a ZIP with a digest and an audit record. The [admin job tests](../../bins/setjoind/tests/admin_job_workers_recorded.rs) check durable rows, queue recovery, notices, artifacts and LiveKit effects.
+
+## Webhook egress (#779)
+
+Decode every selected subscription ID and URL before loading any signing secret.
+A malformed row fails the selection. Legacy dispatch reserves the subscription
+and event once. Durable admission rechecks the active URL, body, operation and
+live lease immediately before HTTP. A retained `webhook/dispatch` receipt
+blocks repeat delivery for the same subscription and event ID even after log
+pruning. Its `payload_digest` UUID binds the type and normalized body.
+A missing digest rejects replay. All producers recheck a concurrent winner
+before returning. Matching duplicates produce no lease or fan-out count.
+A conflicting enqueue aborts the entire fan-out. A mail-work
+retry may regenerate only the envelope time and keeps the original stored body.
+
+After an uncertain 2xx settlement commit, lock the exact delivery and attempt
+in a fresh transaction and read the receipt in a new statement. Confirm the
+matching terminal response and digest or repeat only local settlement
+under the original live lease with no receipt. Inconclusive evidence fails
+closed. [Dispatch tests](../../bins/setjoind/tests/webhook_dispatch.rs) cover
+both commit cuts, concurrent publication and legacy admission, replay and malformed selections.
+
+## Maintenance and verification
+
+The `blob_store` module re-exports [shared S3 storage](../domains/blobs/DOX.md).
+Keep object deletion under the active GC worker and its schedule lease.
+
+Scheduled maintenance uses the [cron catalog](src/cron_catalog.rs) and
+[task specifications](src/workers.rs). Only monthly partition creation needs
+the schema owner. Request and worker processes run without the owner login.
+Worker tests verify schedule registration, the exact credential for each task,
+the lease fence, transaction rollback and callback effects.
+
+Verify `suite_serial_drain`, `worker_supervisor` and worker lifecycle cases in `setjoind` against disposable PostgreSQL. Run `check-worker-supervisor.sh` and `check-rust-family-isolation.py` after changing these bindings.

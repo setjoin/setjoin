@@ -30,9 +30,7 @@ const DUMMY_SM3: &str =
 /// timing reveals no account under any profile.
 pub fn dummy_hash(profile: setjoin_config_secret::CryptoProfile) -> &'static str {
     use setjoin_config_secret::CryptoProfile::{Hybrid, Smx};
-    if matches!(profile, Smx | Hybrid)
-        && !setjoin_contracts::mutants::on("login-dummy-always-bcrypt")
-    {
+    if matches!(profile, Smx | Hybrid) {
         DUMMY_SM3
     } else {
         DUMMY_BCRYPT
@@ -41,7 +39,7 @@ pub fn dummy_hash(profile: setjoin_config_secret::CryptoProfile) -> &'static str
 
 // Keep absent, disabled and unreadable credentials on the same password-cost path (#487).
 async fn verify_dummy(password: &str, profile: setjoin_config_secret::CryptoProfile) {
-    if !setjoin_contracts::mutants::on("login-no-dummy-hash") {
+    {
         let password = password.to_owned();
         let _ = tokio::task::spawn_blocking(move || {
             setjoin_authz::password::verify(dummy_hash(profile), &password)
@@ -132,10 +130,6 @@ pub async fn bootstrap_mfa_grant(
     token: &str,
     jti: &str,
 ) -> setjoin_pg::CommandOutcome<bool, StatementFailure> {
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-bootstrap-grant",
-    });
     let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
     exec.run_user_command_contract(
         setjoin_contracts::ids::ActorId::new(p.user).expect("password proof"),

@@ -1,4 +1,4 @@
-//! Frozen Go's per-IP database budget. These are system counters keyed only
+//! Per-IP database budget. These are system counters keyed only
 //! from the socket peer, on the explicit worker credential.
 use crate::Server;
 use setjoin_pg::Type;

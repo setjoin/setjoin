@@ -2,7 +2,7 @@
 -- Covers: happy-path upsert + get; delete-then-insert keeps a single row; NULL delegate
 -- clears; and the BZ119 guards (inverted window, self-delegate, cross-domain delegate).
 BEGIN;
-SELECT plan(7);
+SELECT plan(17);
 
 -- fixtures: two domains. Domain A: delegator 40 + delegate 50. Domain B: outsider 60.
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES
@@ -17,6 +17,11 @@ INSERT INTO users (id, username, domain_id, email, display_name, enabled) OVERRI
 SELECT set_approval_delegation(40, 50, now(), now() + interval '7 day');
 SELECT is((SELECT delegate_user_id FROM get_approval_delegation(40)), 50::bigint, 'entrust set + read back');
 SELECT is((SELECT count(*)::int FROM approval_delegations WHERE delegator_user_id = 40), 1, 'exactly one row after set');
+
+SELECT is((SELECT approval_delegation_revision FROM users WHERE id = 40), 1::bigint,
+          'initial delegation starts the per-user revision');
+SELECT approval_request_create('guest.invite',60,'snapshot','{}',NULL,kind,ref,60) AS req
+ FROM approval_resolve_approver(60, '{"kind":"named","user_id":40}') \gset
 
 -- re-set replaces (delete-then-insert), still one row
 SELECT set_approval_delegation(40, 50, now() + interval '1 day', now() + interval '5 day');
@@ -41,5 +46,38 @@ SELECT throws_ok(
   $$ SELECT set_approval_delegation(40, 60, now(), now() + interval '1 day') $$,
   'BZ119', NULL, 'cross-domain delegate rejected (BZ119)');
 
+SELECT is((SELECT approver_ref FROM approval_requests WHERE id = :req), 50::bigint,
+          'later changes cannot redirect an existing approval');
+SELECT is((SELECT approval_delegation_revision FROM users WHERE id = 40), 3::bigint,
+          'set, replace and clear persist three revisions, invalid changes consume none');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log WHERE user_id = 40
+           AND target_type = 'approval_delegation' AND target_id = 40),
+          ARRAY['approval_delegation_set','approval_delegation_set','approval_delegation_clear'],
+          'each delegation change identifies the delegator in the audit');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_delegation_changed'
+           AND payload::jsonb = '{"user_id":40,"revision":3,"active":false}'),
+          1::bigint, 'clearing sends a versioned notification');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '50', true);
+SELECT throws_ok('SELECT set_approval_delegation(40,NULL)', '42501', NULL, 'app cannot clear another user delegation');
+SELECT set_config('app.current_user_id', '40', true);
+SELECT lives_ok($$SELECT set_approval_delegation(40,50,now(),now() + interval '1 day')$$,
+                'app caller can set a same-domain delegation');
+RESET ROLE;
+CREATE FUNCTION pg_temp.block_delegation_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'late delegation fault';
+END;
+$$;
+CREATE TRIGGER block_delegation AFTER INSERT ON admin_audit_log
+  FOR EACH ROW WHEN (NEW.action = 'approval_delegation_clear') EXECUTE FUNCTION pg_temp.block_delegation_audit();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok('SELECT set_approval_delegation(40,NULL)', 'P0001', 'late delegation fault',
+                 'a failing delegation audit rejects the clear');
+RESET ROLE;
+SELECT is((SELECT delegate_user_id FROM get_approval_delegation(40)), 50::bigint,
+          'failed clear retains the prior active delegate');
+SELECT is((SELECT approval_delegation_revision FROM users WHERE id = 40), 4::bigint,
+          'failed clear retains the prior revision');
 SELECT * FROM finish();
 ROLLBACK;

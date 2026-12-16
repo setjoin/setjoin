@@ -1,0 +1,566 @@
+//! Mailserver-local F21 self-service HTTP boundary (#494).
+use crate::mailboxes::unknown_outcome;
+use crate::{Body, BoxFuture, Intercept, RequestContext};
+use hyper::{Method, Request, Response};
+use serde_json::json;
+use setjoin_authz::token::KeySource;
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
+use std::sync::Arc;
+
+/// Limit self-service JSON commands other than the compose draft (#547).
+pub const BODY_CAP: usize = 1 << 20;
+
+/// Resolves a webhook URL's host at registration (#547). Delivery still dials through
+/// `PublicOnly`; this refuses a name that points inside before it is stored.
+pub trait HostResolver: Send + Sync {
+    fn resolve(&self, host: String) -> BoxFuture<Option<Vec<std::net::IpAddr>>>;
+}
+/// The system resolver, five seconds at most.
+pub struct SystemResolver;
+impl HostResolver for SystemResolver {
+    fn resolve(&self, host: String) -> BoxFuture<Option<Vec<std::net::IpAddr>>> {
+        Box::pin(async move {
+            let found = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            Some(found.map(|a| a.ip()).collect())
+        })
+    }
+}
+/// A name must resolve, and every address it resolves to must be public; a literal IP was
+/// already judged by `valid_public_http`.
+async fn resolves_public(resolver: &dyn HostResolver, url: &str) -> bool {
+    let Ok(host) = setjoin_authz::go_url::parse_url_host(url) else {
+        return false;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    match resolver.resolve(host).await {
+        Some(ips) if !ips.is_empty() => ips.into_iter().all(|ip| !setjoin_authz::ssrf::blocked(ip)),
+        _ => false,
+    }
+}
+
+pub struct IdentitySelfServiceRoute<K: KeySource + 'static> {
+    pub exec: AppPool,
+    /// Dedicated DB_WORKER_DSN pool for delegate-side ownership reads.
+    pub worker: WorkerPool,
+    pub keys: Arc<K>,
+    pub issuer: String,
+    /// Webhook secret custody, shared with the delivery runtime.
+    pub webhook_codec: setjoin_platform::webhook_secret::SecretCodec,
+    pub migration_runner: Option<crate::migration::Runner>,
+    /// Registration-time DNS check for webhook URLs (#547).
+    pub webhook_resolver: Arc<dyn HostResolver>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookBody {
+    url: String,
+    #[serde(rename = "eventTypes")]
+    events: Vec<String>,
+    #[serde(default)]
+    scope: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadReceiptBody {
+    #[serde(rename = "messageId")]
+    message: String,
+    consent: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AppCreateBody {
+    name: String,
+    label: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DlpBody {
+    recipients: Option<Vec<String>>,
+    subject: String,
+    #[serde(rename = "bodyText")]
+    text: String,
+    #[serde(rename = "bodyHtml")]
+    html: String,
+}
+
+async fn worker_row(
+    worker: &WorkerPool,
+    statement: &'static setjoin_pg::SqlContract,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<setjoin_pg::Row, ()> {
+    let mut rows = worker
+        .run_read_only_pipelined(None, None, statement.sql, params)
+        .await
+        .map_err(|_| ())?;
+    if rows.len() != 1 {
+        return Err(());
+    }
+    rows.pop().ok_or(())
+}
+
+async fn chart_json(
+    worker: &WorkerPool,
+    statement: &'static setjoin_pg::SqlContract,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<String, ()> {
+    worker_row(worker, statement, params)
+        .await?
+        .try_get(0)
+        .map_err(|_| ())
+}
+
+impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
+    fn requires_session(&self, _: &Request<Body>) -> bool {
+        true
+    }
+    fn matches(&self, r: &Request<Body>) -> bool {
+        let path = r.uri().path();
+        crate::identity_migration::matches(r)
+            || crate::identity_smime::matches(r)
+            || (matches!(*r.method(), Method::GET | Method::HEAD)
+                && (crate::routes::path_score("/auth/me/org-chart", path).is_some()
+                    || crate::routes::path_score("/auth/me/webhooks", path).is_some()
+                    || crate::routes::path_score("/auth/me/mailtips", path).is_some()))
+            || (*r.method() == Method::POST
+                && (crate::routes::path_score("/auth/me/dlp-check", path).is_some()
+                    || crate::routes::path_score("/auth/me/read-receipt", path).is_some()))
+            || (matches!(*r.method(), Method::GET | Method::HEAD | Method::POST)
+                && (crate::routes::path_score("/auth/me/app-passwords", path).is_some()
+                    || crate::routes::path_score("/auth/me/webhooks", path).is_some()))
+            || (*r.method() == Method::DELETE
+                && (crate::routes::path_score("/auth/me/app-passwords/{id}", path).is_some()
+                    || crate::routes::path_score("/auth/me/webhooks/{id}", path).is_some()))
+    }
+    fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        Box::pin(async move {
+            setjoin_authz::authorize_mailserver_identity_request(
+                &exec, &keys, &issuer, &headers, scheme,
+            )
+            .await
+            .is_some()
+        })
+    }
+    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let worker = self.worker.clone();
+        let webhook_codec = self.webhook_codec.clone();
+        let migration_runner = self.migration_runner.clone();
+        let resolver = self.webhook_resolver.clone();
+        let factory = self.tx_factory.clone();
+        Box::pin(async move {
+            let Some(operation) = crate::jmap::random() else {
+                return c.problem(503, "service unavailable", "");
+            };
+            let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
+            let admission = if crate::identity_migration::matches(&r) {
+                setjoin_authz::authorize_mailserver_identity_request(
+                    &exec,
+                    &keys,
+                    &issuer,
+                    r.headers(),
+                    c.identity.proto,
+                )
+                .await
+            } else {
+                setjoin_authz::authorize_request(
+                    &exec,
+                    &keys,
+                    &issuer,
+                    r.headers(),
+                    c.identity.proto,
+                )
+                .await
+            };
+            let Some(auth) = admission else {
+                return c.problem(401, "Unauthorized", &id);
+            };
+            let client_ip = c.identity.client_ip.to_string();
+            let Ok(principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
+                return c.problem(401, "Unauthorized", &id);
+            };
+            if crate::identity_migration::matches(&r) {
+                return crate::identity_migration::handle(
+                    &factory,
+                    &principal,
+                    r,
+                    &c,
+                    id,
+                    operation,
+                    migration_runner.as_ref(),
+                )
+                .await;
+            }
+            if crate::identity_smime::matches(&r) {
+                return crate::identity_smime::handle(&factory, &principal, r, &c, id, operation)
+                    .await;
+            }
+            if crate::routes::path_score("/auth/me/webhooks/{id}", r.uri().path()).is_some() {
+                let Ok(target) = crate::mailboxes::segment(r.uri().path(), 4).parse::<i64>() else {
+                    return c.problem(400, "invalid id", &id);
+                };
+                return match setjoin_identity::self_service::webhook_delete(
+                    &factory, &principal, target, operation,
+                )
+                .await
+                {
+                    CommandOutcome::Committed(true) => {
+                        let mut reply =
+                            crate::jmap::reply::response(String::new(), c.identity.proto, id);
+                        *reply.status_mut() = hyper::StatusCode::NO_CONTENT;
+                        reply.headers_mut().remove(hyper::header::CONTENT_TYPE);
+                        reply
+                    }
+                    CommandOutcome::Committed(false) => c.problem(404, "not found", &id),
+                    CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
+                };
+            }
+            if crate::routes::path_score("/auth/me/webhooks", r.uri().path()).is_some() {
+                if r.method() == Method::POST {
+                    // `requireWebhookCap` runs after auth and before the handler reads the body.
+                    match setjoin_identity::self_service::webhook_count(&factory, &principal).await {
+                        Err(_) => return c.problem(503, "unable to verify webhook subscription budget", &id),
+                        Ok(n) if n >= setjoin_identity::self_service::MAX_WEBHOOK_SUBSCRIPTIONS_PER_USER => {
+                            return c.problem(409, &format!(
+                                    "webhook subscription limit reached ({}); remove one before creating another",
+                                    setjoin_identity::self_service::MAX_WEBHOOK_SUBSCRIPTIONS_PER_USER
+                                ), &id);
+                        }
+                        Ok(_) => {}
+                    }
+                    let Ok(input) =
+                        crate::admin_identity_input::first::<WebhookBody>(&mut r, BODY_CAP).await
+                    else {
+                        return c.problem(400, "url and eventTypes required", &id);
+                    };
+                    if input.url.is_empty() || input.events.is_empty() {
+                        return c.problem(400, "url and eventTypes required", &id);
+                    }
+                    if !input.scope.is_empty() && input.scope != "self" {
+                        return c.problem(400, "self-service webhooks require self scope", &id);
+                    }
+                    let events = input.events;
+                    let mut seen = std::collections::HashSet::new();
+                    for event in &events {
+                        if !setjoin_platform::webhooks::is_known_event_type(event) {
+                            return c.problem(400, "unknown event type", &id);
+                        }
+                        if !seen.insert(event) {
+                            return c.problem(400, "duplicate event type", &id);
+                        }
+                    }
+                    if !setjoin_authz::ssrf::valid_public_http(&input.url)
+                        || !resolves_public(&*resolver, &input.url).await
+                    {
+                        return c.problem(
+                            400,
+                            "webhook URL must be http(s) and point to a public host",
+                            &id,
+                        );
+                    }
+                    let Ok(secret) = setjoin_platform::webhook_secret::generate_secret() else {
+                        return c.problem(500, "secret sealing failed", &id);
+                    };
+                    let Ok(sealed) = webhook_codec.seal(&secret) else {
+                        return c.problem(500, "secret sealing failed", &id);
+                    };
+                    return match setjoin_identity::self_service::webhook_create(
+                        &factory,
+                        &principal,
+                        &input.url,
+                        &json!(events).to_string(),
+                        &sealed,
+                        webhook_codec.active_key_id(),
+                        operation,
+                    )
+                    .await
+                    {
+                        CommandOutcome::Committed(created) => {
+                            let body = setjoin_identity::issuance::object(&[
+                                ("id", json!(created)),
+                                ("scope", json!("self")),
+                                ("secret", json!(secret)),
+                                ("url", json!(input.url)),
+                            ]) + "\n";
+                            let mut response =
+                                crate::jmap::reply::response(body, c.identity.proto, id);
+                            *response.status_mut() = hyper::StatusCode::CREATED;
+                            response
+                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
+                        _ => c.problem(500, "create failed", &id),
+                    };
+                }
+                return match setjoin_identity::self_service::webhooks(&factory, &principal).await {
+                    Ok(body) => crate::jmap::reply::response(body, c.identity.proto, id),
+                    Err(_) => c.problem(500, "database error", &id),
+                };
+            }
+            if crate::routes::path_score("/auth/me/read-receipt", r.uri().path()).is_some() {
+                let Ok(input) =
+                    crate::admin_identity_input::first::<ReadReceiptBody>(&mut r, BODY_CAP).await
+                else {
+                    return c.problem(400, "invalid body", &id);
+                };
+                let Ok(message) = input.message.parse::<i64>() else {
+                    return c.problem(400, "invalid messageId", &id);
+                };
+                if message <= 0 {
+                    return c.problem(400, "invalid messageId", &id);
+                }
+                let Ok(mb) = factory
+                    .mint_primary_mailbox_from_authorized(&auth, &client_ip)
+                    .await
+                else {
+                    return c.problem(500, "database error", &id);
+                };
+                let Ok(cap) = mb.require_mutate() else {
+                    return c.problem(500, "database error", &id);
+                };
+                return match setjoin_identity::self_service::read_receipt(
+                    &factory,
+                    &cap,
+                    &mb,
+                    message,
+                    input.consent,
+                    operation,
+                )
+                .await
+                {
+                    CommandOutcome::Committed(body) => {
+                        crate::jmap::reply::response(body, c.identity.proto, id)
+                    }
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
+                    _ => c.problem(500, "database error", &id),
+                };
+            }
+            if crate::routes::path_score("/auth/me/mailtips", r.uri().path()).is_some() {
+                let recipients =
+                    crate::admin_identity_input::query(r.uri(), "recipients").unwrap_or_default();
+                let from = crate::admin_identity_input::query(r.uri(), "from").unwrap_or_default();
+                let mb = match factory
+                    .mint_primary_mailbox_from_authorized(&auth, &client_ip)
+                    .await
+                {
+                    Ok(m) => Some(m),
+                    Err(_) if auth.context().mailbox_id() == 0 => None,
+                    Err(_) => return c.problem(500, "database error", &id),
+                };
+                let Ok(read_cap) = mb.as_ref().map(|m| m.require_read()).transpose() else {
+                    return c.problem(500, "database error", &id);
+                };
+                let mb_pair = mb
+                    .as_ref()
+                    .zip(read_cap.as_ref())
+                    .map(|(m, cap)| (m.mailbox().get(), cap));
+                let delegate_send_as_allowed = if from.is_empty() {
+                    false
+                } else {
+                    let user_id = principal.user().get();
+                    let Ok(allowed) = worker_row(
+                        &worker,
+                        &setjoin_identity::sql::SELF_SERVICE_L678,
+                        &[
+                            (&user_id, setjoin_pg::Type::INT8),
+                            (&from, setjoin_pg::Type::TEXT),
+                        ],
+                    )
+                    .await
+                    .and_then(|r| r.try_get::<_, bool>(0).map_err(|_| ())) else {
+                        return c.problem(500, "database error", &id);
+                    };
+                    allowed
+                };
+                let Ok(body) = setjoin_identity::self_service::mailtips(
+                    &factory,
+                    &principal,
+                    mb_pair,
+                    &recipients,
+                    &from,
+                    delegate_send_as_allowed,
+                )
+                .await
+                else {
+                    return c.problem(500, "database error", &id);
+                };
+                return crate::jmap::reply::response(body, c.identity.proto, id);
+            }
+            if crate::routes::path_score("/auth/me/org-chart", r.uri().path()).is_some() {
+                let mut target = principal.user().get();
+                if let Some(raw) =
+                    crate::admin_identity_input::query(r.uri(), "userId").filter(|s| !s.is_empty())
+                {
+                    if !auth
+                        .context()
+                        .has_permission(&exec, "users.read")
+                        .await
+                        .unwrap_or(false)
+                    {
+                        return c.problem(403, "users.read permission required", &id);
+                    }
+                    let Ok(parsed) = raw.parse::<i64>() else {
+                        return c.problem(400, "invalid userId", &id);
+                    };
+                    target = parsed;
+                }
+                // Cross-user same-domain org-chart reads run on the dedicated BYPASSRLS worker pool.
+                let actor_id = principal.user().get();
+                let params: &[setjoin_pg::Param<'_>] = &[
+                    (&actor_id, setjoin_pg::Type::INT8),
+                    (&target, setjoin_pg::Type::INT8),
+                ];
+                let Ok(allowed) =
+                    worker_row(&worker, &setjoin_identity::sql::SELF_SERVICE_L552, params)
+                        .await
+                        .and_then(|r| r.try_get::<_, bool>(0).map_err(|_| ()))
+                else {
+                    return c.problem(500, "database error", &id);
+                };
+                if !allowed {
+                    return c.problem(403, "cannot view org chart for users in other domains", &id);
+                }
+                let Ok((managers, reports, user_json)) = async {
+                    let managers =
+                        chart_json(&worker, &setjoin_identity::sql::SELF_SERVICE_L559, params)
+                            .await?;
+                    let reports =
+                        chart_json(&worker, &setjoin_identity::sql::SELF_SERVICE_L560, params)
+                            .await?;
+                    let user =
+                        chart_json(&worker, &setjoin_identity::sql::SELF_SERVICE_L561, params)
+                            .await?;
+                    Ok::<_, ()>((managers, reports, user))
+                }
+                .await
+                else {
+                    return c.problem(500, "database error", &id);
+                };
+                let body = setjoin_identity::self_service::format_org_chart(
+                    &managers, &reports, &user_json,
+                );
+                return crate::jmap::reply::response(body, c.identity.proto, id);
+            }
+            if crate::routes::path_score("/auth/me/dlp-check", r.uri().path()).is_some() {
+                use setjoin_identity::self_service as db;
+                match db::advisory_enabled(&factory, "feature.dlp").await {
+                    Ok(false) => {
+                        return crate::jmap::reply::response(
+                            "{\"violated\":false}\n".into(),
+                            c.identity.proto,
+                            id,
+                        );
+                    }
+                    Ok(true) => {}
+                    Err(_) => return c.problem(503, "DLP policy check unavailable", &id),
+                }
+                let Ok(input) =
+                    crate::admin_identity_input::first::<DlpBody>(&mut r, 2 << 20).await
+                else {
+                    return c.problem(400, "invalid body", &id);
+                };
+                let Ok(mb) = factory
+                    .mint_primary_mailbox_from_authorized(&auth, &client_ip)
+                    .await
+                else {
+                    return c.problem(500, "database error", &id);
+                };
+                let Ok(cap) = mb.require_read() else {
+                    return c.problem(500, "database error", &id);
+                };
+                let recipients = input.recipients;
+                let Some(body) = db::dlp_check(
+                    &factory,
+                    &cap,
+                    mb.mailbox().get(),
+                    &json!(recipients).to_string(),
+                    &input.subject,
+                    &input.text,
+                    &input.html,
+                )
+                .await
+                else {
+                    return c.problem(503, "DLP policy check unavailable", &id);
+                };
+                return crate::jmap::reply::response(body, c.identity.proto, id);
+            }
+            if r.method() == Method::DELETE {
+                let Ok(target) = crate::mailboxes::segment(r.uri().path(), 4).parse::<i64>() else {
+                    return c.problem(400, "invalid id", &id);
+                };
+                return match setjoin_identity::self_service::app_password_revoke(
+                    &factory, &principal, target, operation,
+                )
+                .await
+                {
+                    CommandOutcome::Committed(true) => {
+                        let mut reply =
+                            crate::jmap::reply::response(String::new(), c.identity.proto, id);
+                        *reply.status_mut() = hyper::StatusCode::NO_CONTENT;
+                        reply.headers_mut().remove(hyper::header::CONTENT_TYPE);
+                        reply
+                    }
+                    CommandOutcome::Committed(false) => c.problem(404, "not found", &id),
+                    CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
+                };
+            }
+            if r.method() == Method::POST {
+                let Ok(input) =
+                    crate::admin_identity_input::first::<AppCreateBody>(&mut r, BODY_CAP).await
+                else {
+                    return c.problem(400, "name is required", &id);
+                };
+                if input.name.is_empty() {
+                    return c.problem(400, "name is required", &id);
+                }
+                let Ok(outcome) = setjoin_identity::self_service::app_password_create(
+                    &factory,
+                    &principal,
+                    &input.name,
+                    &input.label,
+                    operation,
+                )
+                .await
+                else {
+                    return c.problem(500, "token generation failed", &id);
+                };
+                return match outcome {
+                    CommandOutcome::Committed(token) => {
+                        let body = setjoin_identity::issuance::object(&[
+                            ("name", json!(input.name)),
+                            ("token", json!(token)),
+                        ]) + "\n";
+                        let mut reply = crate::jmap::reply::response(body, c.identity.proto, id);
+                        *reply.status_mut() = hyper::StatusCode::CREATED;
+                        reply
+                    }
+                    CommandOutcome::RolledBack(Rejection::Statement(error))
+                        if error.sqlstate.as_deref() == Some("BZ015") =>
+                    {
+                        c.problem(409, "maximum 10 app passwords reached", &id)
+                    }
+                    CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
+                };
+            }
+            match setjoin_identity::self_service::app_passwords(&factory, &principal).await {
+                Ok(body) => crate::jmap::reply::response(body, c.identity.proto, id),
+                Err(_) => c.problem(500, "database error", &id),
+            }
+        })
+    }
+}

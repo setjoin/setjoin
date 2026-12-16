@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -15,6 +17,7 @@ function reportFor(cases, listed = false) {
         title: item.title,
         tests: [{
           projectName: item.project,
+          annotations: item.annotations ?? [],
           results: listed ? [] : [{ status: item.status }],
         }],
       }],
@@ -79,6 +82,49 @@ function run(fixtureData, overrides = {}) {
   });
 }
 
+function externalFixture() {
+  const data = fixture();
+  const manifest = JSON.parse(fs.readFileSync(data.manifestPath, 'utf8'));
+  const entry = data.cases.main[3];
+  const { file, title, project } = entry;
+  const skipReason = 'dedicated installer runtime required';
+  const gate = {
+    id: 'installer', command: 'bash scripts/dev/installer.sh', includedIn: [], requires: ['Docker'],
+    reason: 'Dedicated Docker host', browserCase: { file, project, title, skipReason },
+  };
+  manifest.externalGates.push(gate);
+  entry.status = 'skipped';
+  entry.annotations = [{ type: 'skip', description: skipReason }];
+  writeJSON(data.manifestPath, manifest);
+  return { data, manifest, entry, gate };
+}
+
+test('external installer remains a named exclusion and does not count as a browser pass', () => {
+  const { data, gate } = externalFixture();
+  const verdict = run(data, { main: data.cases.main });
+  assert.equal(verdict.phases.main.skipped, 3);
+  assert.equal(verdict.phases.main.passed, 1);
+  assert.deepEqual(verdict.externalGates, [gate]);
+});
+
+test('external installer requires an exact source, project, title, reason and separate command', () => {
+  for (const mutate of [
+    ({ gate }) => { gate.browserCase.project = '*'; },
+    ({ gate }) => { gate.browserCase.title = '*'; },
+    ({ gate }) => { gate.browserCase.file = 'other.spec.ts'; },
+    ({ gate }) => { gate.command = ''; },
+    ({ gate }) => { gate.includedIn = ['main']; },
+    ({ entry }) => { entry.annotations = []; },
+    ({ entry }) => { entry.annotations[0].description = 'another reason'; },
+    ({ manifest, gate }) => { manifest.externalGates.push(gate); },
+  ]) {
+    const f = externalFixture();
+    mutate(f);
+    writeJSON(f.data.manifestPath, f.manifest);
+    assert.throws(() => run(f.data, { main: f.data.cases.main }), /external|main skip/);
+  }
+});
+
 test('complete-browser evidence accepts the exact source/project inventory', () => {
   const data = fixture();
   const verdict = run(data);
@@ -135,4 +181,78 @@ test('mutant: a skipped dedicated-phase case is rejected even when its report is
     () => run(data, { ca: skipped }),
     /ca phase unexpectedly skipped tests/,
   );
+});
+
+// Exercise the entry point without spawning services. The Playwright adapter
+// records the phase, publishes one report and returns a controlled exit code.
+test('browser-complete retains all six fresh reports and a failure from any phase', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-evidence-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const put = (name, content) => {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, { mode: 0o700 });
+    return file;
+  };
+  const source = fileURLToPath(new URL('../../../scripts/dev/e2e-browser-complete.sh', import.meta.url));
+  const command = put('scripts/dev/e2e-browser-complete.sh', fs.readFileSync(source));
+  put('bin/curl', '#!/usr/bin/env bash\nexit 0\n');
+  put('webmail/e2e/scripts/start-test-stack.sh', 'echo "stack $E2E_BROWSER_COMPLETE $E2E_MEET_LIVE" >> "$LOG"\nexec sleep 20\n');
+  const record = [
+    'name=$(basename "$PLAYWRIGHT_JSON_OUTPUT_FILE" .json)',
+    'echo "$name" >> "$LOG"',
+    // Model how Playwright replaces the contents of its output directory.
+    'if [[ "$name" != csp && "$name" != onboarding ]]; then',
+    '  results=$(dirname "$PLAYWRIGHT_JSON_OUTPUT_FILE")',
+    '  dir="$results/default"',
+    '  for arg in "$@"; do case "$arg" in --output=*) dir="${arg#--output=}" ;; esac; done',
+    '  [[ "$dir" == "$results/"* ]] || exit 11',
+    '  mkdir -p "$dir"',
+    '  echo "$name:$FAIL" > "$dir/trace.zip"',
+    'fi',
+    'if [[ "$name" != "$OMIT" ]]; then echo "{}" > "$PLAYWRIGHT_JSON_OUTPUT_FILE"; fi',
+    'if [[ "$name" == "$FAIL" ]]; then exit 7; fi',
+    'test "$E2E_DB_DSN" = "user=mail host=127.0.0.1 port=15473 dbname=matrix_e2e sslmode=disable" || exit 9',
+    'if [[ "$name" == meet ]]; then test "$MEET_LIVE_UI_DSN" = "$E2E_DB_DSN" || exit 10; fi',
+    'exit 0',
+  ].join('\n');
+  put('scripts/ci/playwright-supported.sh', record);
+  put('scripts/dev/e2e-onboarding.sh', record);
+  put('webmail/e2e/scripts/check-complete-browser-evidence.mjs', [
+    'import fs from "node:fs";',
+    'fs.appendFileSync(process.env.LOG, "verify\\n");',
+    'if (process.argv.slice(2, 8).some(p => !fs.existsSync(p))) process.exit(11);',
+  ].join('\n'));
+  const log = path.join(root, 'log');
+  const run = (fail = '', omit = '') => {
+    fs.writeFileSync(log, '');
+    const result = spawnSync('bash', [command], {
+      encoding: 'utf8', timeout: 15000,
+      env: {
+        PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
+        LOG: log, FAIL: fail, OMIT: omit,
+        E2E_DB_NAME: 'matrix_e2e', E2E_PGPORT: '15473', E2E_PGUSER: 'mail',
+        E2E_DB_DSN: 'stale', MEET_LIVE_UI_DSN: 'stale',
+      },
+    });
+    assert.ifError(result.error);
+    const events = fs.readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepEqual(events.filter(line => !line.startsWith('stack ')),
+      ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet', 'verify']);
+    assert.deepEqual(events.filter(line => line.startsWith('stack ')), ['stack 1 0', 'stack 0 1']);
+    for (const phase of ['main', 'user-parallel', 'ca', 'meet']) {
+      const artifact = path.join(root, 'webmail/test-results/browser-complete/artifacts', phase, 'trace.zip');
+      assert.equal(fs.readFileSync(artifact, 'utf8').trim(), phase + ':' + fail);
+    }
+    assert.equal(result.status === 0, !fail && !omit);
+    assert.equal(result.stdout.includes('browser-complete] PASS'), !fail && !omit);
+  };
+  run();
+  run('main');
+  run('user-parallel');
+  run('ca');
+  run('meet');
+  run('csp');
+  run('onboarding');
+  run('', 'ca'); // the previous report must not count as fresh evidence
 });

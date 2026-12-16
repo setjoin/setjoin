@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `auth-methods`: the sign-in method catalogue
 //! (`/admin/auth/methods*`), Go's `AuthMethodsHandler`.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -67,7 +67,6 @@ pub async fn update(
             deadline(),
             &sql::AUTH_METHODS_UPDATE,
             &[&patch.enabled, &patch.priority, &patch.config, &slug],
-            Some(command("auth_method_update")),
             |rows| match rows.len() {
                 0 => Ok(false),
                 1 => Ok(true),

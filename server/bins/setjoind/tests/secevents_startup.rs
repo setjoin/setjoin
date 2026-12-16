@@ -1,0 +1,81 @@
+//! Worker startup, readiness and shutdown for secevents.
+use crate::common;
+use crate::common::boot::CommandBootExt;
+use common::BoxError;
+use setjoin_conformance::harness::Db;
+use std::process::{Command, Stdio};
+
+fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
+    command
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in [
+        ("GATEWAY_LISTEN", "127.0.0.1:0"),
+        // Boot validates the request pool; worker effects still use DB_WORKER_DSN.
+        // Use the restricted app role so boot cannot borrow worker authority.
+        ("DB_DSN", db.app_dsn()),
+        ("DB_WORKER_DSN", db.worker_dsn()),
+        ("DB_DIRECT_DSN", db.direct.as_str()),
+        ("RUST_WORKERS_ON", rust_on),
+    ] {
+        command.env(k, v);
+    }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
+    command.spawn_boot()
+}
+
+fn stop(child: &mut crate::common::boot::Child) {
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(child.wait().expect("setjoind shutdown").success());
+}
+
+#[tokio::test]
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("secevents-startup") else {
+        return Ok(());
+    };
+    let mut child = gateway(&db, "security-event-delivery")?;
+    child.expect_ready().await?;
+    let running = child.try_wait()?.is_none();
+    stop(&mut child);
+    assert!(running, "security-event-delivery must start");
+    Ok(())
+}
+
+/// With no sink, a tick must leave due, exhausted and delivered rows untouched.
+#[tokio::test]
+async fn nil_sink_leaves_the_outbox_untouched() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("secevents-startup") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    owner
+        .batch_execute(
+            "DELETE FROM security_event_outbox;
+             INSERT INTO security_event_outbox(event_type,payload,next_attempt_at) VALUES ('sec.ok','{\"label\":\"due\"}',now() - interval '1 hour');
+             INSERT INTO security_event_outbox(event_type,payload,attempts,next_attempt_at) VALUES ('sec.ok','{\"label\":\"exhausted\"}',5,now() - interval '1 hour');
+             INSERT INTO security_event_outbox(event_type,payload,status,delivered_at) VALUES ('sec.ok','{\"label\":\"old\"}','done',now() - interval '200 days')",
+        )
+        .await?;
+    let snapshot = "SELECT string_agg(concat_ws('|',payload->>'label',status,attempts,claim_generation,coalesce(last_error,'-')), ';' ORDER BY id) FROM security_event_outbox";
+    let before: String = owner.query_one(snapshot, &[]).await?.get(0);
+    let mut child = gateway(&db, " security-event-delivery ")?;
+    child.expect_ready().await?;
+    tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+    let running = child.try_wait()?.is_none();
+    stop(&mut child);
+    let after: String = owner.query_one(snapshot, &[]).await?.get(0);
+    owner
+        .batch_execute("DELETE FROM security_event_outbox")
+        .await?;
+    assert!(running, "the gateway exited with the worker enabled");
+    assert_eq!(before, after, "a nil sink must not touch the outbox");
+    Ok(())
+}

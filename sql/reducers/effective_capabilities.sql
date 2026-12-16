@@ -13,6 +13,7 @@
 --   drive     → feature.drive
 --   chat      → feature.chat
 --   meet      → feature.meet
+--   approvals → member with a personal request or a pending assignment
 --
 -- Features map (Boolean flags for non-app features in the capabilities payload):
 --   device_lockdown → feature.device_lockdown (absent = FALSE; restriction, not grant)
@@ -85,7 +86,32 @@ BEGIN
         'tasks',     check_user_app_entitlement(v_user_id, 'tasks'),
         'drive',     check_user_app_entitlement(v_user_id, 'drive'),
         'chat',      check_user_app_entitlement(v_user_id, 'chat'),
-        'meet',      check_user_app_entitlement(v_user_id, 'meet')
+        'meet',      check_user_app_entitlement(v_user_id, 'meet'),
+        -- Mirror the Mine and Pending views in /api/me/approvals. Admin
+        -- visibility alone does not make a request a personal assignment.
+        'approvals', v_user_id IS NOT NULL AND NOT is_guest_account(v_user_id)
+            AND (EXISTS (
+                    SELECT 1 FROM approval_requests r
+                     WHERE r.requester_user_id = v_user_id
+                       AND public.approval_personal_consumer(r.consumer_type)
+                ) OR EXISTS (
+                    SELECT 1 FROM approval_requests r
+                     WHERE r.status = 'pending' AND r.expires_at > statement_timestamp()
+                       AND public.approval_personal_consumer(r.consumer_type)
+                       AND r.requester_user_id IS DISTINCT FROM v_user_id
+                       AND r.approver_kind = 'user'
+                       AND r.approver_ref = v_user_id
+                ) OR EXISTS (
+                    SELECT 1 FROM admin_role_assignments a
+                    JOIN approval_requests r ON r.approver_kind = 'role_group'
+                                            AND r.approver_ref = a.role_group_id
+                     WHERE a.user_id = v_user_id
+                       AND (a.expires_at IS NULL OR a.expires_at > now())
+                       AND admin_assignment_active(a.eligible, a.activated_until)
+                       AND r.status = 'pending' AND r.expires_at > statement_timestamp()
+                       AND public.approval_personal_consumer(r.consumer_type)
+                       AND r.requester_user_id IS DISTINCT FROM v_user_id
+                ))
     );
 
     -- Features: non-app capabilities.

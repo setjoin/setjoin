@@ -6,7 +6,7 @@ fn has_database() -> bool {
         assert_ne!(
             std::env::var("REQUIRE_DB").as_deref(),
             Ok("1"),
-            "direct DB oracle requires TEST_DB_DSN"
+            "direct DB process requires TEST_DB_DSN"
         );
         use std::io::Write;
         std::io::stderr()
@@ -18,7 +18,7 @@ fn has_database() -> bool {
     true
 }
 
-fn oracle(mode: &str) {
+fn process(mode: &str) {
     if !has_database() {
         return;
     }
@@ -27,16 +27,16 @@ fn oracle(mode: &str) {
         .arg(mode)
         .arg(env!("CARGO_BIN_EXE_mailctl"))
         .status()
-        .expect("Python direct DB oracle must be available");
-    assert!(status.success(), "mailctl direct DB parity failed");
+        .expect("Python direct DB process must be available");
+    assert!(status.success(), "mailctl direct DB checks failed");
 }
 
 #[test]
-fn frozen_go_direct_database_process_oracle() {
-    oracle("replay");
+fn direct_database_commands_and_effects() {
+    process("verify");
 }
 
 #[test]
-fn direct_database_oracle_rejects_db_stdout_and_exit_mutants() {
-    oracle("self-test");
+fn direct_database_checks_reject_changed_effects_streams_and_exit() {
+    process("self-test");
 }

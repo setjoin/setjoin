@@ -1,7 +1,7 @@
 //! Consolidated integration test suite `suite_misc` (preserves exact submodule test coverage).
 
 #[allow(dead_code)]
-#[path = "../../gateway/tests/common/commit.rs"]
+#[path = "../../setjoind/tests/common/commit.rs"]
 pub mod commit;
 #[allow(dead_code)]
 pub mod common;
@@ -35,6 +35,9 @@ mod http_recorded;
 mod identity_fail_closed_454;
 #[path = "mfa_faults.rs"]
 mod mfa_faults;
+#[allow(dead_code)]
+#[path = "oidc_oracle/harness.rs"]
+pub mod provider;
 #[path = "oidc_config.rs"]
 mod oidc_config;
 #[path = "oidc_faults.rs"]
@@ -47,12 +50,15 @@ mod oidc_secfix7;
 mod oidc_swap;
 #[path = "policy_runtime.rs"]
 mod policy_runtime;
+#[path = "policy_runtime_db.rs"]
+mod policy_runtime_db;
 #[path = "push_delivery.rs"]
 mod push_delivery;
-#[path = "reload_process.rs"]
-mod reload_process;
 #[path = "rp_secrets.rs"]
 mod rp_secrets;
+#[allow(dead_code)]
+#[path = "saml_oracle/harness.rs"]
+mod saml; // precheck: helper
 #[path = "saml_faults.rs"]
 mod saml_faults;
 #[path = "saml_interop.rs"]
@@ -73,5 +79,3 @@ mod token_recorded;
 mod wave5b_auth_identity;
 #[path = "webauthn_faults.rs"]
 mod webauthn_faults;
-#[path = "policy_runtime_db.rs"]
-mod policy_runtime_db;

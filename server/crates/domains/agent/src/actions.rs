@@ -8,12 +8,16 @@ use crate::{
     deadline, mailbox_envelope, map_principal_error, parse_reducer_json_owned, sha256_hex, sql,
     unwrap_user_outcome, user_envelope, AgentError,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use setjoin_authz::policy_gate::{GateAdmission, GateDenial, PolicyGate, ProtocolSurface};
 use setjoin_authz::principals::{AgentPrincipal, SubmitCapability, TxFactory, UserPrincipal};
 use setjoin_authz::token::KeySource;
-use setjoin_contracts::ids::MailboxId;
-use std::collections::BTreeMap;
+use setjoin_contracts::ids::{MailboxId, OperationId};
+use setjoin_contracts::{json::parse_json, rfc3339::parse_strict};
+use setjoin_edge_contract::generated::{
+    AgentConfirmDecisionResponse, AgentConfirmationRequiredPayload, AgentPendingActionResponse,
+};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
 /// Canonical compact JSON serialization with recursively sorted object keys so
 /// `payload_sha256` is deterministic across Rust/PG/browser layers.
@@ -80,7 +84,7 @@ pub async fn stage_pending_action(
     ttl_seconds: Option<i32>,
     client_ip: &str,
     origin: &str,
-) -> Result<setjoin_edge_contract::generated::AgentConfirmationRequiredPayload, AgentError> {
+) -> Result<AgentConfirmationRequiredPayload, AgentError> {
     let canon = canonical_json_string(&payload);
     let payload_sha256 = sha256_hex(canon.as_bytes());
     let payload_json = canon;
@@ -113,142 +117,87 @@ pub async fn stage_pending_action(
                 &ttl_seconds,
                 &client_ip,
             ],
-            None,
             parse_reducer_json_owned,
         )
         .await;
-    let res = unwrap_user_outcome(outcome)?;
-
+    let mut res = unwrap_user_outcome(outcome)?;
+    let invalid = || AgentError::Unavailable("invalid staged action".into());
     let action_id = res
         .get("actionId")
         .and_then(Value::as_str)
-        .ok_or_else(|| AgentError::Unavailable("missing staged actionId".into()))?
-        .to_owned();
-    let expires_at = res
-        .get("expiresAt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-
-    Ok(
-        setjoin_edge_contract::generated::AgentConfirmationRequiredPayload {
-            status: "confirmation_required".into(),
-            confirm_url: confirm_url_for(origin, &action_id),
-            action_id,
-            tool_name: tool_name.to_owned(),
-            required_scope: required_scope.to_owned(),
-            summary: res
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or(summary)
-                .to_owned(),
-            payload_sha256: res
-                .get("payloadSha256")
-                .and_then(Value::as_str)
-                .unwrap_or(&payload_sha256)
-                .to_owned(),
-            expires_at,
-        },
-    )
+        .ok_or_else(invalid)?;
+    if validate_uuid_param(action_id, "actionId").as_deref() != Ok(action_id) {
+        return Err(invalid());
+    }
+    let url = confirm_url_for(origin, action_id);
+    res["confirmUrl"] = Value::String(url);
+    let mut ticket: AgentConfirmationRequiredPayload =
+        serde_json::from_value(res).map_err(|_| invalid())?;
+    if ticket.status != "pending"
+        || ticket.required_scope != required_scope
+        || ticket.tool_name != tool_name
+        || ticket.payload_sha256 != payload_sha256
+        || parse_strict(&ticket.expires_at).is_none()
+    {
+        return Err(invalid());
+    }
+    ticket.status = "confirmation_required".into();
+    Ok(ticket)
 }
 
-fn value_to_btree(val: Option<&Value>) -> BTreeMap<String, Value> {
-    match val.and_then(Value::as_object) {
-        Some(obj) => obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        None => BTreeMap::new(),
-    }
+fn accepted(status: &str) -> bool {
+    matches!(status, "executed" | "awaiting_org_approval")
 }
 
 fn parse_action_response(
-    v: &Value,
-    agent_access_enabled: Option<bool>,
-) -> Result<setjoin_edge_contract::generated::AgentPendingActionResponse, AgentError> {
-    let status = v.get("status").and_then(Value::as_str).unwrap_or("");
-    if status == "not_found" {
-        return Err(AgentError::NotFound("pending action not found".into()));
+    mut value: Value,
+    expected_id: &str,
+) -> Result<AgentPendingActionResponse, AgentError> {
+    let invalid = || AgentError::Unavailable("invalid pending action response".into());
+    match value.get("status").and_then(Value::as_str) {
+        Some("not_found") => return Err(AgentError::NotFound("pending action not found".into())),
+        Some("ok") => {}
+        _ => return Err(invalid()),
     }
-    let result_summary = v
-        .get("resultSummary")
-        .filter(|x| x.is_object())
-        .map(|x| value_to_btree(Some(x)));
-    Ok(
-        setjoin_edge_contract::generated::AgentPendingActionResponse {
-            action_id: v
-                .get("actionId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            agent_grant_id: v
-                .get("agentGrantId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            grant_name: v
-                .get("grantName")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            grant_revoked: v
-                .get("grantRevoked")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| {
-                    v.get("grantActive")
-                        .and_then(Value::as_bool)
-                        .is_some_and(|active| !active)
-                }),
-            client_id: v
-                .get("clientId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            tool_name: v
-                .get("toolName")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            required_scope: v
-                .get("requiredScope")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            summary: v
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            status: v
-                .get("actionStatus")
-                .and_then(Value::as_str)
-                .unwrap_or(status)
-                .to_owned(),
-            payload: value_to_btree(v.get("payload")),
-            payload_sha256: v
-                .get("payloadSha256")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            expires_at: v
-                .get("expiresAt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            created_at: v
-                .get("createdAt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            decided_at: v
-                .get("decidedAt")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            result_summary,
-            error_detail: v
-                .get("errorDetail")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            agent_access_enabled,
-        },
-    )
+    let fields = value.as_object_mut().ok_or_else(invalid)?;
+    let active = fields
+        .get("grantActive")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    let enabled = fields
+        .get("featureEnabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    if !enabled {
+        return Err(AgentError::FeatureDisabled);
+    }
+    let status = fields.remove("actionStatus").ok_or_else(invalid)?;
+    fields.insert("status".into(), status);
+    fields.insert("grantRevoked".into(), Value::Bool(!active));
+    fields.insert("agentAccessEnabled".into(), Value::Bool(enabled));
+    let operation = fields.remove("operationId").filter(|x| !x.is_null());
+    let action: AgentPendingActionResponse =
+        serde_json::from_value(value).map_err(|_| invalid())?;
+    if action.action_id != expected_id
+        || action.status.is_empty()
+        || normalize_status_filter(Some(&action.status)).as_deref() != Ok(action.status.as_str())
+        || parse_strict(&action.created_at).is_none()
+        || parse_strict(&action.expires_at).is_none()
+        || action
+            .decided_at
+            .as_deref()
+            .is_some_and(|s| parse_strict(s).is_none())
+    {
+        return Err(invalid());
+    }
+    // Legacy actions and those older than receipt retention still resolve by UUID.
+    if let Some(operation) = operation {
+        let digest = sha256_hex(format!("agent-op:confirm-approve:{expected_id}").as_bytes());
+        if !accepted(&action.status) || operation.as_str() != Some(&digest[..32]) {
+            return Err(invalid());
+        }
+    }
+    Ok(action)
 }
 
 pub fn normalize_status_filter(raw: Option<&str>) -> Result<String, AgentError> {
@@ -271,40 +220,36 @@ pub fn normalize_status_filter(raw: Option<&str>) -> Result<String, AgentError> 
     }
 }
 
-fn parse_pending_action_row(
-    r: &setjoin_pg::Row,
-) -> Result<setjoin_edge_contract::generated::AgentPendingActionResponse, AgentError> {
+fn parse_pending_action_row(r: &setjoin_pg::Row) -> Result<AgentPendingActionResponse, AgentError> {
     let col_err = || AgentError::Unavailable("malformed agent_pending_actions row".into());
     let payload_raw: String = r.try_get(9).map_err(|_| col_err())?;
-    let payload_val = serde_json::from_str::<Value>(&payload_raw).unwrap_or(Value::Null);
+    let payload = parse_json(payload_raw.as_bytes()).map_err(|_| col_err())?;
     let result_raw: Option<String> = r.try_get(14).map_err(|_| col_err())?;
     let result_summary = result_raw
         .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|v| v.is_object())
-        .map(|v| value_to_btree(Some(&v)));
+        .map(|s| parse_json(s.as_bytes()))
+        .transpose()
+        .map_err(|_| col_err())?;
 
-    Ok(
-        setjoin_edge_contract::generated::AgentPendingActionResponse {
-            action_id: r.try_get(0).map_err(|_| col_err())?,
-            agent_grant_id: r.try_get(1).map_err(|_| col_err())?,
-            grant_name: r.try_get(2).map_err(|_| col_err())?,
-            grant_revoked: r.try_get(3).map_err(|_| col_err())?,
-            client_id: r.try_get(4).map_err(|_| col_err())?,
-            tool_name: r.try_get(5).map_err(|_| col_err())?,
-            required_scope: r.try_get(6).map_err(|_| col_err())?,
-            summary: r.try_get(7).map_err(|_| col_err())?,
-            status: r.try_get(8).map_err(|_| col_err())?,
-            payload: value_to_btree(Some(&payload_val)),
-            payload_sha256: r.try_get(10).map_err(|_| col_err())?,
-            expires_at: r.try_get(11).map_err(|_| col_err())?,
-            created_at: r.try_get(12).map_err(|_| col_err())?,
-            decided_at: r.try_get(13).map_err(|_| col_err())?,
-            result_summary,
-            error_detail: r.try_get(15).map_err(|_| col_err())?,
-            agent_access_enabled: Some(true),
-        },
-    )
+    Ok(AgentPendingActionResponse {
+        action_id: r.try_get(0).map_err(|_| col_err())?,
+        agent_grant_id: r.try_get(1).map_err(|_| col_err())?,
+        grant_name: r.try_get(2).map_err(|_| col_err())?,
+        grant_revoked: r.try_get(3).map_err(|_| col_err())?,
+        client_id: r.try_get(4).map_err(|_| col_err())?,
+        tool_name: r.try_get(5).map_err(|_| col_err())?,
+        required_scope: r.try_get(6).map_err(|_| col_err())?,
+        summary: r.try_get(7).map_err(|_| col_err())?,
+        status: r.try_get(8).map_err(|_| col_err())?,
+        payload,
+        payload_sha256: r.try_get(10).map_err(|_| col_err())?,
+        expires_at: r.try_get(11).map_err(|_| col_err())?,
+        created_at: r.try_get(12).map_err(|_| col_err())?,
+        decided_at: r.try_get(13).map_err(|_| col_err())?,
+        result_summary,
+        error_detail: r.try_get(15).map_err(|_| col_err())?,
+        agent_access_enabled: Some(true),
+    })
 }
 
 /// Human-only queue list (`GET /api/v1/agent/actions`, `ProtocolSurface::Http` ONLY).
@@ -325,10 +270,11 @@ pub async fn list_user_pending_actions(
         .run_user_read_contract(user, &sql::COUNT_OPEN_PENDING_ACTIONS, &[&uid])
         .await
         .map_err(AgentError::from_failure)?;
-    let pending_count: i32 = count_rows
-        .first()
-        .and_then(|r| r.try_get(0).ok())
-        .unwrap_or(0);
+    let invalid = || AgentError::Unavailable("invalid pending action count".into());
+    let [row] = count_rows.as_slice() else {
+        return Err(invalid());
+    };
+    let pending_count: i32 = row.try_get(0).map_err(|_| invalid())?;
 
     let rows = tx
         .run_user_read_contract(user, &sql::LIST_PENDING_ACTIONS, &[&uid, &filter, &clamped])
@@ -352,11 +298,11 @@ pub async fn get_agent_action_status(
     tx: &TxFactory,
     agent: &AgentPrincipal,
     action_id: &str,
-) -> Result<setjoin_edge_contract::generated::AgentPendingActionResponse, AgentError> {
+) -> Result<AgentPendingActionResponse, AgentError> {
     let clean_id = validate_uuid_param(action_id, "actionId")?;
     let uid = agent.user().get();
-    // PENDING_ACTION_GET may lazily transition expired 'pending' rows to 'expired',
-    // so run it through read-write agent transaction.
+    // The status reducer takes a row lock to wait for an in-flight decision.
+    // PostgreSQL requires a read-write transaction even though status is projected.
     let env = user_envelope(
         agent.user(),
         &format!("action-status:{clean_id}"),
@@ -369,12 +315,18 @@ pub async fn get_agent_action_status(
             deadline(),
             &sql::PENDING_ACTION_GET,
             &[&uid, &clean_id],
-            None,
             parse_reducer_json_owned,
         )
         .await;
     let res = unwrap_user_outcome(outcome)?;
-    parse_action_response(&res, Some(true))
+    let action = parse_action_response(res, &clean_id)?;
+    if action.agent_grant_id != agent.grant_id()
+        || action.grant_revoked
+        || !agent.has_scope(&action.required_scope)
+    {
+        return Err(AgentError::NotFound("pending action not found".into()));
+    }
+    Ok(action)
 }
 
 /// Human-only preview (`GET /api/v1/agent/confirm/{actionId}`, `ProtocolSurface::Http` ONLY).
@@ -383,7 +335,7 @@ pub async fn confirm_preview<K: KeySource + 'static>(
     policy_gate: &PolicyGate<K>,
     admission: &GateAdmission,
     action_id: &str,
-) -> Result<setjoin_edge_contract::generated::AgentPendingActionResponse, AgentError> {
+) -> Result<AgentPendingActionResponse, AgentError> {
     if admission.surface() != ProtocolSurface::Http {
         return Err(AgentError::Forbidden(
             "human confirmation requires an interactive HTTP session".into(),
@@ -417,17 +369,16 @@ pub async fn confirm_preview<K: KeySource + 'static>(
             deadline(),
             &sql::PENDING_ACTION_GET,
             &[&uid, &clean_id],
-            None,
             parse_reducer_json_owned,
         )
         .await;
     let res = unwrap_user_outcome(outcome)?;
-    parse_action_response(&res, Some(true))
+    parse_action_response(res, &clean_id)
 }
 
 #[derive(Clone, Debug)]
 pub struct ConfirmDecisionOutcome {
-    pub response: setjoin_edge_contract::generated::AgentConfirmDecisionResponse,
+    pub response: AgentConfirmDecisionResponse,
     pub imip_payload: Option<Value>,
 }
 
@@ -437,6 +388,7 @@ pub enum ConfirmExecution {
     ExecuteMailSendWorker {
         action_id: String,
         submit_cap: SubmitCapability,
+        operation: OperationId,
     },
 }
 
@@ -511,52 +463,25 @@ pub async fn confirm_decide<K: KeySource + 'static>(
     // minting the agent-attributed human UserPrincipal and re-evaluating live PolicyGate.
     let plain_user = admission.mint_user(tx).await.map_err(map_principal_error)?;
     let uid = plain_user.user().get();
-    let preview_env = user_envelope(
-        plain_user.user(),
-        &format!("confirm-read:{clean_id}"),
-        &clean_id,
-    );
-    let preview_outcome = tx
-        .run_user_write_contract_pipelined(
+    let rows = tx
+        .run_user_read_contract(
             &plain_user,
-            &preview_env,
-            deadline(),
-            &sql::PENDING_ACTION_GET,
+            &sql::PENDING_ACTION_DECISION_INPUT,
             &[&uid, &clean_id],
-            None,
-            parse_reducer_json_owned,
         )
-        .await;
-    let preview_val = unwrap_user_outcome(preview_outcome)?;
-    let preview_status = preview_val
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if preview_status == "not_found" {
-        return Err(AgentError::NotFound("pending action not found".into()));
-    }
-    let grant_id = preview_val
-        .get("agentGrantId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let required_scope = preview_val
-        .get("requiredScope")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let tool_name = preview_val
-        .get("toolName")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let target_mailbox_id = preview_val.get("targetMailboxId").and_then(Value::as_i64);
-    let current_status = preview_val
-        .get("actionStatus")
-        .and_then(Value::as_str)
-        .unwrap_or(preview_status)
-        .to_owned();
-
+        .await
+        .map_err(AgentError::from_failure)?;
+    let invalid = || AgentError::Unavailable("invalid pending action metadata".into());
+    let row = match rows.as_slice() {
+        [] => return Err(AgentError::NotFound("pending action not found".into())),
+        [row] => row,
+        _ => return Err(invalid()),
+    };
+    let grant_id: String = row.try_get(0).map_err(|_| invalid())?;
+    let required_scope: String = row.try_get(1).map_err(|_| invalid())?;
+    let tool_name: String = row.try_get(2).map_err(|_| invalid())?;
+    let target_mailbox_id: Option<i64> = row.try_get(3).map_err(|_| invalid())?;
+    let current_status: String = row.try_get(4).map_err(|_| invalid())?;
     if current_status != "pending" {
         return Err(AgentError::Conflict(format!(
             "pending action is already in '{current_status}' state"
@@ -571,18 +496,17 @@ pub async fn confirm_decide<K: KeySource + 'static>(
             &clean_id,
         );
         let outcome = tx
-            .run_user_write_contract_pipelined(
-                &plain_user,
-                &env,
-                deadline(),
-                &sql::PENDING_ACTION_REJECT,
-                &[&uid, &clean_id, &reason_txt, &client_ip],
-                None,
-                parse_reducer_json_owned,
-            )
+            .run_user_write(&plain_user, &env, deadline(), async |tx| {
+                let rows = tx
+                    .query_contract(
+                        &sql::PENDING_ACTION_REJECT,
+                        &[&uid, &clean_id, &reason_txt, &client_ip],
+                    )
+                    .await?;
+                decode_decision(parse_reducer_json_owned(rows)?, &clean_id, false)
+            })
             .await;
-        let res = unwrap_user_outcome(outcome)?;
-        return map_decide_reducer_result(&res).map(ConfirmExecution::Done);
+        return unwrap_user_outcome(outcome)?.map(ConfirmExecution::Done);
     }
 
     // Live PolicyGate re-evaluation at approval time (feature.agent_access, user enabled,
@@ -631,6 +555,7 @@ pub async fn confirm_decide<K: KeySource + 'static>(
     // Mint the scoped principal with agent-grant attribution so both
     // app.current_agent_grant_id and (for mail/calendar) app.current_mailbox_id
     // are installed on the PostgreSQL transaction preamble.
+    let mut execution = ExecutionResult::default();
     let outcome = match tool_name.as_str() {
         "mail_send" | "mail_trash" | "calendar_propose_mutate" => {
             let raw_mb_id = target_mailbox_id
@@ -654,34 +579,35 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                     return Ok(ConfirmExecution::ExecuteMailSendWorker {
                         action_id: clean_id,
                         submit_cap,
+                        operation: env.operation,
                     });
                 }
                 "mail_trash" => {
                     let cap = mb_principal.require_mutate().map_err(map_principal_error)?;
-                    tx.run_mailbox_write_contract_pipelined(
-                        &cap,
-                        &env,
-                        deadline(),
-                        &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
-                        &[&uid, &clean_id, &client_ip],
-                        None,
-                        parse_reducer_json_owned,
-                    )
+                    tx.run_mailbox_write(&cap, &env, deadline(), async |tx| {
+                        let rows = tx
+                            .query_contract(
+                                &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
+                                &[&uid, &clean_id, &client_ip],
+                            )
+                            .await?;
+                        execution.decode(rows, &clean_id)
+                    })
                     .await
                 }
                 "calendar_propose_mutate" => {
                     let cap = mb_principal
                         .require_manage_calendar()
                         .map_err(map_principal_error)?;
-                    tx.run_calendar_write_contract_pipelined(
-                        &cap,
-                        &env,
-                        deadline(),
-                        &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
-                        &[&uid, &clean_id, &client_ip],
-                        None,
-                        parse_reducer_json_owned,
-                    )
+                    tx.run_calendar_write(&cap, &env, deadline(), async |tx| {
+                        let rows = tx
+                            .query_contract(
+                                &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
+                                &[&uid, &clean_id, &client_ip],
+                            )
+                            .await?;
+                        execution.decode(rows, &clean_id)
+                    })
                     .await
                 }
                 _ => unreachable!(),
@@ -697,88 +623,136 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                 &format!("confirm-approve:{clean_id}"),
                 &clean_id,
             );
-            tx.run_user_write_contract_pipelined(
-                &attributed_user,
-                &env,
-                deadline(),
-                &sql::PENDING_ACTION_CLAIM_AND_EXECUTE,
-                &[&uid, &clean_id, &client_ip],
-                None,
-                parse_reducer_json_owned,
-            )
+            tx.run_user_write(&attributed_user, &env, deadline(), async |tx| {
+                let rows = tx
+                    .query_contract(
+                        &sql::PENDING_ACTION_CLAIM_AND_EXECUTE,
+                        &[&uid, &clean_id, &client_ip],
+                    )
+                    .await?;
+                execution.decode(rows, &clean_id)
+            })
             .await
         }
     };
-    let res = unwrap_user_outcome(outcome)?;
-    map_decide_reducer_result(&res).map(ConfirmExecution::Done)
+    execution.finish(outcome).map(ConfirmExecution::Done)
 }
 
-pub fn map_decide_reducer_result(res: &Value) -> Result<ConfirmDecisionOutcome, AgentError> {
-    let status = res.get("status").and_then(Value::as_str).unwrap_or("");
-    match status {
-        "not_found" => Err(AgentError::NotFound("pending action not found".into())),
-        "conflict" | "expired" => {
-            let cur =
-                res.get("actionStatus")
-                    .and_then(Value::as_str)
-                    .unwrap_or(if status == "expired" {
-                        "expired"
-                    } else {
-                        "decided"
-                    });
-            Err(AgentError::Conflict(format!(
-                "pending action is already in '{cur}' state"
-            )))
+/// Retain the reducer's classification across COMMIT. Only the winning
+/// transition can carry a receipt, including when its reply is lost.
+#[derive(Default)]
+pub struct ExecutionResult {
+    accepted: bool,
+}
+
+/// An expected business denial can commit cancellation and its audit. A bad
+/// projection is a statement failure and must abort the transaction instead.
+type Decision = Result<ConfirmDecisionOutcome, AgentError>;
+
+impl ExecutionResult {
+    pub fn decode(
+        &mut self,
+        rows: Vec<Row>,
+        action_id: &str,
+    ) -> Result<Decision, StatementFailure> {
+        let decision = decode_decision(parse_reducer_json_owned(rows)?, action_id, true)?;
+        self.accepted = decision
+            .as_ref()
+            .is_ok_and(|d| accepted(&d.response.status));
+        Ok(decision)
+    }
+
+    pub fn finish(self, outcome: CommandOutcome<Decision, StatementFailure>) -> Decision {
+        if let CommandOutcome::Unknown { operation } = outcome {
+            if self.accepted {
+                return Err(AgentError::UnknownExecution(operation));
+            }
         }
-        "cancelled" => {
+        unwrap_user_outcome(outcome)?
+    }
+}
+
+fn decode_decision(
+    mut res: Value,
+    expected_id: &str,
+    approve: bool,
+) -> Result<Decision, StatementFailure> {
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid pending action decision".into(),
+    };
+    let status = res
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if status == "not_found" {
+        return Ok(Err(AgentError::NotFound("pending action not found".into())));
+    }
+    let current = res
+        .get("actionStatus")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if matches!(status, "expired" | "conflict") {
+        if current.is_empty()
+            || (status == "expired" && current != status)
+            || normalize_status_filter(Some(current)).as_deref() != Ok(current)
+        {
+            return Err(invalid());
+        }
+        return Ok(Err(AgentError::Conflict(format!(
+            "pending action is already in '{current}' state"
+        ))));
+    }
+    if status != current
+        || res.get("actionId").and_then(Value::as_str) != Some(expected_id)
+        || res
+            .get("decidedAt")
+            .and_then(Value::as_str)
+            .and_then(parse_strict)
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    match (approve, status) {
+        (true, "cancelled") => {
             let reason = res
                 .get("reason")
                 .and_then(Value::as_str)
-                .or_else(|| res.get("errorDetail").and_then(Value::as_str))
-                .unwrap_or("grant_revoked_or_policy_disallowed");
-            Err(AgentError::Forbidden(format!(
+                .ok_or_else(invalid)?;
+            return Ok(Err(AgentError::Forbidden(format!(
                 "pending action cancelled: {reason}"
-            )))
+            ))));
         }
-        _ => {
-            let mut summary_obj: Map<String, Value> = res
-                .get("resultSummary")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let imip_payload = summary_obj.remove("imipPayload");
-            let result_summary = if summary_obj.is_empty() {
-                None
-            } else {
-                Some(summary_obj.into_iter().collect())
-            };
-            Ok(ConfirmDecisionOutcome {
-                response: setjoin_edge_contract::generated::AgentConfirmDecisionResponse {
-                    action_id: res
-                        .get("actionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    status: res
-                        .get("actionStatus")
-                        .and_then(Value::as_str)
-                        .unwrap_or(status)
-                        .to_owned(),
-                    decided_at: res
-                        .get("decidedAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    result_summary,
-                    error_detail: res
-                        .get("errorDetail")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                },
-                imip_payload,
-            })
+        (true, "executed" | "awaiting_org_approval" | "failed") => {
+            if !res.get("resultSummary").is_some_and(Value::is_object) {
+                return Err(invalid());
+            }
         }
+        (false, "rejected") => {}
+        _ => return Err(invalid()),
     }
+    // The SQL response strips nullable fields, while Edge requires explicit nulls.
+    let fields = res.as_object_mut().ok_or_else(invalid)?;
+    fields.entry("resultSummary").or_insert(Value::Null);
+    fields.entry("errorDetail").or_insert(Value::Null);
+    let mut response: AgentConfirmDecisionResponse =
+        serde_json::from_value(res).map_err(|_| invalid())?;
+    let imip_payload = response
+        .result_summary
+        .as_mut()
+        .and_then(|s| s.remove("imipPayload"));
+    if response
+        .result_summary
+        .as_ref()
+        .is_some_and(|summary| summary.is_empty())
+    {
+        response.result_summary = None;
+    }
+    Ok(Ok(ConfirmDecisionOutcome {
+        response,
+        imip_payload,
+    }))
 }
 
 #[cfg(test)]
@@ -805,31 +779,22 @@ mod tests {
 
     #[test]
     fn parse_action_response_derives_grant_revoked_from_grant_active() {
-        let inactive = json!({
-            "status": "ok",
-            "actionId": "91000100-0000-4000-8000-00000000A001",
-            "agentGrantId": "91000100-0000-4000-8000-00000000A002",
-            "actionStatus": "cancelled",
-            "grantActive": false
-        });
-        assert!(
-            parse_action_response(&inactive, Some(true))
-                .unwrap()
-                .grant_revoked
-        );
-
-        let active = json!({
-            "status": "ok",
-            "actionId": "91000100-0000-4000-8000-00000000A001",
-            "agentGrantId": "91000100-0000-4000-8000-00000000A002",
-            "actionStatus": "pending",
-            "grantActive": true
-        });
-        assert!(
-            !parse_action_response(&active, Some(true))
-                .unwrap()
-                .grant_revoked
-        );
+        let id = "91000100-0000-4000-8000-00000000a001";
+        for active in [false, true] {
+            let row = json!({
+                "status": "ok", "actionId": id, "agentGrantId": "91000100-0000-4000-8000-00000000a002",
+                "actionStatus": if active {"pending"} else {"cancelled"},
+                "grantActive": active, "featureEnabled": true, "grantName":"Test",
+                "clientId":"personal_token", "toolName":"mail_send", "requiredScope":"mail:act",
+                "summary":"Send", "payload":{}, "payloadSha256":"a".repeat(64),
+                "createdAt":"2026-01-01T00:00:00Z","expiresAt":"2026-01-01T00:01:00Z",
+                "decidedAt":null, "resultSummary":null, "errorDetail":null,
+            });
+            assert_eq!(
+                parse_action_response(row, id).unwrap().grant_revoked,
+                !active
+            );
+        }
     }
 
     #[test]
@@ -868,10 +833,10 @@ mod tests {
     }
 
     #[test]
-    fn map_decide_reducer_result_maps_expired_to_conflict() {
+    fn decision_maps_expired_to_conflict() {
         let res = json!({"status": "expired", "actionStatus": "expired"});
         assert!(matches!(
-            map_decide_reducer_result(&res),
+            decode_decision(res, "91000100-0000-4000-8000-00000000a001", true).unwrap(),
             Err(AgentError::Conflict(ref msg)) if msg.contains("expired")
         ));
     }

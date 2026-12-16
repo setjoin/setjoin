@@ -36,6 +36,19 @@ for name in "${required[@]}"; do
   bash -n "$file" || report "$name is not valid Bash"
 done
 
+# A recreated database has no default grants, even on a provisioned cluster.
+if ! awk '
+  /^load_b_database_schema\(\) \{/ { inside = 1; next }
+  inside && /^}/ { inside = 0 }
+  inside && /^  provision_b_database_grants$/ { first = first ? first : NR; last = NR }
+  inside && /for mig in sql\/dbschema/ { create = NR }
+  inside && /bash scripts\/reload-reducers.sh/ { reload = NR }
+  /^  load_b_database_schema$/ { run = NR }
+  END { exit !(first && first < create && create < reload && reload < last && last < run) }
+' "$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d2.sh"; then
+  report "D2 requires the database grant pass before and after schema load"
+fi
+
 # A heredoc or piped script reaches `bash -s` only when docker exec keeps
 # stdin open. Without -i, bash exits successfully without running the body.
 while IFS=: read -r file line content; do
@@ -77,7 +90,7 @@ if [ -f "$readiness" ]; then
   grep -Fq 'PROVISION_ENVS="${PROVISION_ENVS:-a b c}"' "$readiness" ||
     report "readiness lost its three-stack default provisioning set"
   grep -Fq 'for env in $PROVISION_ENVS' "$readiness" ||
-    report "readiness cannot run the bounded A/B updater rehearsal subset"
+    report "readiness cannot run the bounded A/B recovery rehearsal subset"
   grep -Fq '_setjoin-im._tcp IN SRV 0 0 7443 ' "$readiness" ||
     report "readiness DNS does not publish the production Federation port 7443"
   if grep -Fq '_setjoin-im._tcp IN SRV 0 0 443 ' "$readiness"; then
@@ -121,21 +134,31 @@ fi
 
 if [ -f "$UPGRADE_SCRIPT" ]; then
   bash -n "$UPGRADE_SCRIPT" || report "upgrade.sh is not valid Bash"
-  grep -Fq 'NEW_AUTH="${4:-}"' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not accept a matching setjoin-auth"
-  grep -Fq 'systemctl stop setjoin-auth' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not stop setjoin-auth for a supplied binary"
-  grep -Fq 'setjoin-auth.prev' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not retain a setjoin-auth rollback binary"
-  grep -Fq 'setjoin-server.prev' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not retain a setjoin-server rollback binary"
-  grep -Fq 'AUTH_HEALTHY=0' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not fail closed on authserver health"
-  grep -Fq 'for attempt in $(seq 1 30)' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not use a bounded readiness retry"
+  for contract in \
+    'refresh-setjoind-env' 'verify_setjoind_readiness' 'check_setjoind_layout' \
+    'refuse_pending_package' 'validate_receipt' 'restore_tls_cache_meta' 'schema preflight' \
+    'systemctl start setjoind.service' 'lock_installation'; do
+    grep -Fq "$contract" "$UPGRADE_SCRIPT" || report "upgrade.sh is missing $contract"
+  done
+  if grep -Eq 'setjoin-(server|auth|gateway)|\.prev\b|refresh-gateway-env|migrate-to-setjoind|rollback-to-split-units|activate-previous|setjoin-recovery' "$UPGRADE_SCRIPT"; then
+    report "upgrade.sh retains an obsolete deployment path"
+  fi
 else
   report "missing upgrade script: $UPGRADE_SCRIPT"
 fi
+
+for name in "${required[@]}" ga-fresh-install-smoke.sh; do
+  path="$DEPLOYMENT_SCRIPTS_DIR/$name"
+  [ -f "$path" ] || continue
+  if grep -Ev '^[[:space:]]*#' "$path" |
+    grep -E 'setjoin-(server|auth|gateway)(\.service|\.socket|-shim|[[:space:]]|$)|(^|[[:space:]])(journalctl -u|systemctl (restart|start|stop|status|is-active)) setjoin([[:space:]]|$)|setjoin\.service([^a-zA-Z]|$)' >/dev/null; then
+    report "$name still targets a retired server"
+  fi
+done
+for name in unified-deployment-d{2,3,4,5}.sh ga-fresh-install-smoke.sh; do
+  grep -Fq 'upgrade.sh refresh-setjoind-env' "$DEPLOYMENT_SCRIPTS_DIR/$name" ||
+    report "$name does not refresh setjoind projections"
+done
 
 d5="$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d5.sh"
 if [ -f "$d5" ]; then

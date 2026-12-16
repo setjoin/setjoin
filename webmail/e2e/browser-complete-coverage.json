@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Source-bound browser-complete phases. The evidence checker obtains the exact case/source/project inventory with Playwright --list using these immutable selectors.",
+  "description": "Source-bound browser-complete phases. The evidence checker obtains the exact case/source/project inventory with Playwright --list using these immutable selectors. Main includes server-version.spec.ts and restart-continuity.spec.ts through project discovery.",
   "phases": {
     "main": {
       "listArgs": ["test", "--project=chromium", "--project=admin-chromium"],

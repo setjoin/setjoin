@@ -1,5 +1,5 @@
 //! Pure data structures and JSONL projection for organization-wide chat eDiscovery export.
-//! Worker snapshot execution lives in `bins/gateway/src/chat_compliance_export.rs`.
+//! Worker snapshot execution lives in `crates/http-adapters/src/chat_compliance_export.rs`.
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 #[derive(Deserialize)]
@@ -87,12 +87,23 @@ pub struct Member {
 pub struct Interval {
     pub from: String,
     pub to: Option<String>,
-    pub reason: String,
+    pub reason: GapReason,
 }
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+
+/// V140 records a gap whenever a member stops receiving room events.
+/// Only the end of the gap is optional.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Epoch {
-    pub parked_at: Option<String>,
+    pub parked_at: String,
     pub resumed_at: Option<String>,
-    pub reason: Option<String>,
+    pub reason: GapReason,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GapReason {
+    Backpressure,
+    Removed,
+    Revoked,
 }

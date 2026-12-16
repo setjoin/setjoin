@@ -1,7 +1,4 @@
-//! Owner-approved security fixes of 2026-11-05 (#490 #491 #495 #487): each test
-//! asserts the secure behaviour; `scripts/dev/test-secfix3-mutants.py` restores the
-//! frozen-Go bug (feature `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT`) and requires
-//! the test to fail. Tests hold the family advisory lock like the other auth cases.
+//! Auth HTTP tests for #490, #491, #495 and #487. Cases hold the family advisory lock.
 use crate::common;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use http_body_util::BodyExt;

@@ -32,7 +32,7 @@ impl Seed {
             "expired-grant" => {
                 c.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 second' WHERE user_id=$1",&[&self.a.user]).await?;
             }
-            "inactive-grant" => {
+            "inactive-grant" | "jit-disabled" => {
                 c.execute("UPDATE admin_role_assignments SET eligible=true,activated_until=NULL WHERE user_id=$1",&[&self.a.user]).await?;
             }
             "disabled" => {
@@ -46,83 +46,6 @@ impl Seed {
         }
         Ok(())
     }
-    pub(super) async fn impersonation_rows(
-        &self,
-        c: &tokio_postgres::Client,
-    ) -> Result<Value, Err> {
-        let raw:String=c.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY id),'[]')::text FROM audit_log a WHERE user_id=ANY($1::bigint[]) AND event_type LIKE 'admin_impersonate%'",&[&vec![self.a.user,self.b.user]]).await?.get(0);
-        let mut rows: Value = serde_json::from_str(&raw)?;
-        for row in rows.as_array_mut().unwrap() {
-            row["id"] = json!("<audit-id>");
-            row["occurred_at"] = json!("<timestamp>");
-            row["user_id"] = json!(if row["user_id"] == self.a.user {
-                "<actor>"
-            } else {
-                "<foreign>"
-            });
-            if row["metadata"]["target_user_id"] == self.b.user {
-                row["metadata"]["target_user_id"] = json!("<foreign>");
-            }
-            if row["metadata"]["target_email"] == self.foreign {
-                row["metadata"]["target_email"] = json!("foreign@idlogin3.test");
-            }
-        }
-        Ok(rows)
-    }
-    pub(super) fn impersonation_cookie(
-        &self,
-        headers: &mut Value,
-        _keys: &Value,
-    ) -> Result<Value, Err> {
-        let cookie = headers["set-cookie"]
-            .as_str()
-            .ok_or("missing impersonation cookie")?;
-        let token = cookie
-            .split(';')
-            .next()
-            .unwrap()
-            .strip_prefix("access_token=")
-            .ok_or("wrong cookie name")?;
-        let verify = crate::common::fixture_keyset();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as i64;
-        let mut claims = Value::Object(
-            verify
-                .validate(token, "mailserver", now as f64)
-                .ok_or("Go/Rust impersonation signature failed")?,
-        );
-        if claims["uid"] != self.b.user
-            || claims["act"] != self.a.user
-            || claims["admin"] == true
-            || claims["typ"] != "access"
-            || claims["sub"] != self.b.user.to_string()
-        {
-            return Err(format!("wrong issued impersonation authority: {claims}").into());
-        }
-        let iat = claims["iat"].as_i64().ok_or("missing issued-at")?;
-        if (now - iat).abs() > 5
-            || claims["exp"].as_i64() != Some(iat + 900)
-            || claims["nbf"] != iat
-        {
-            return Err("wrong impersonation lifetime".into());
-        }
-        let jti = claims["jti"].as_str().ok_or("missing JTI")?;
-        if jti.len() != 32 || !jti.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("invalid random JTI".into());
-        }
-        let normalized = cookie.replacen(token, "<signed-impersonation-token>", 1);
-        headers["set-cookie"] = json!(normalized);
-        claims["uid"] = json!("<foreign>");
-        claims["email"] = json!("foreign@idlogin3.test");
-        claims["act"] = json!("<actor>");
-        claims["sub"] = json!("<foreign>");
-        for key in ["iat", "exp", "nbf"] {
-            claims[key] = json!("<timestamp>");
-        }
-        claims["jti"] = json!("<random-jti>");
-        Ok(claims)
-    }
     pub(super) async fn impersonation_cleanup(
         &self,
         c: &tokio_postgres::Client,
@@ -134,5 +57,66 @@ impl Seed {
         )
         .await?;
         Ok(())
+    }
+}
+
+impl Scenario<'_>{
+    fn activity(&self,wanted:&mut Value,after:&Value,notices:&mut Notices,reason:Option<&str>)->Result<(),Err>{
+        let entries=wanted["activity"].as_array_mut().unwrap();
+        let row=&after["activity"][entries.len()];
+        let id=fresh_id(row,entries.last())?;
+        let occurred=&row["occurred_at"];
+        timestamp(occurred,self.started)?;
+        let mut metadata=if reason==Some("missing_permission"){json!({"permission":"users.impersonate"})}
+            else{json!({"target_user_id":self.seed.b.user})};
+        let event=if let Some(reason)=reason{
+            metadata["reason"]=json!(reason);
+            "admin_impersonate_denied"
+        }else{
+            metadata["target_email"]=json!(self.seed.foreign);
+            "admin_impersonate"
+        };
+        entries.push(json!({"id":id,"occurred_at":occurred,"user_id":self.seed.a.user,"source_ip":"127.0.0.1",
+            "geo_country":null,"protocol":null,"event_type":event,"device_id":null,"session_id":null,"metadata":metadata}));
+        notices.audit.push(json!({"occurred_at":occurred,"source_ip":"127.0.0.1","event_type":event,"metadata":metadata}));
+        Ok(())
+    }
+
+    pub(super) fn impersonate(&self,headers:&Value,wanted:&mut Value,after:&Value,notices:&mut Notices,last_jti:&mut Option<Value>)->Result<Expected,Err>{
+        let path=self.path;
+        let expected=match self.kind{
+            "cross-tenant"|"non-admin"=>problem(403,"","admin access required"),
+            "invalid-input"=>problem(400,path,"invalid user ID"),
+            "missing-permission"|"inactive-grant"|"expired-grant"=>{
+                self.activity(wanted,after,notices,Some("missing_permission"))?;
+                problem(403,"","Forbidden")
+            }
+            "domain-scope"=>{
+                self.activity(wanted,after,notices,Some("domain_scope"))?;
+                problem(403,path,"cannot impersonate a user outside your domain scope")
+            }
+            "peer"=>{
+                self.activity(wanted,after,notices,Some("privilege_escalation"))?;
+                problem(403,path,"cannot impersonate a user with equal or higher privilege")
+            }
+            "self"=>problem(400,path,"cannot impersonate yourself"),
+            "missing"=>problem(404,path,"user not found"),
+            "disabled"=>problem(403,path,"admin access required"),
+            "success"|"repeat"|"jit-disabled"=>{
+                let cookie=headers["set-cookie"][0].as_str().ok_or("missing impersonation cookie")?;
+                let token=cookie.strip_prefix("access_token=").and_then(|s|s.split_once(';')).ok_or("missing impersonation token")?.0;
+                let target=factors::SignIn{user:self.seed.b.user,email:&self.seed.foreign,agent:"IDLOGIN3 oracle",started:self.started};
+                let(claims,mut expected)=target.claims(token,"access",900)?;
+                expected["act"]=json!(self.seed.a.user);
+                check::same("impersonation claims",&expected,&claims)?;
+                if last_jti.as_ref()==Some(&claims["jti"]){return Err("reused impersonation credential".into())}
+                *last_jti=Some(claims["jti"].clone());
+                self.activity(wanted,after,notices,None)?;
+                (200,json!({"content-type":"application/json","set-cookie":[format!("access_token={token}; Path=/; Max-Age=900; HttpOnly; SameSite=Strict")]}),
+                    json!({"expires_in":900,"impersonating":true,"target_email":self.seed.foreign}))
+            }
+            _=>unreachable!()
+        };
+        Ok(expected)
     }
 }

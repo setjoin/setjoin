@@ -7,6 +7,8 @@ round trips, and Rust calling a reducer is allowed.
 **Authority:** spec setjoin/setjoin#209 (RP07-S01), ticket #210; owner rewrite
 decision 2026-10-11
 
+> **Tracker note · 2026-12-16.** The original `#209` and `#210` refer to the private tracker. The product spec `#191` migrated to [public #1](https://github.com/setjoin/setjoin/issues/1). See [historical issue numbers](../README.md#historical-issue-numbers) for the evidence and unresolved mappings.
+
 ## Context
 
 The owner committed Setjoin to a Rust rewrite in which Rust commands, not

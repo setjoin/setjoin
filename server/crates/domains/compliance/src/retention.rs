@@ -1,5 +1,5 @@
-//! Retention policy scope and frozen-Go representation via `TxFactory`.
-use super::{command, deadline, envelope, finish, invalid, quote, sql};
+//! Scoped retention policies and log configuration through `TxFactory`.
+use super::{deadline, envelope, finish, invalid, quote, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -58,7 +58,6 @@ pub async fn create(
             deadline(),
             &sql::RETENTION_CREATE,
             &[&scope, &patch, &ip],
-            Some(command("retention.create")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -94,7 +93,6 @@ pub async fn update(
             deadline(),
             &sql::RETENTION_UPDATE,
             &[&scope, &id, &patch, &ip],
-            Some(command("retention.update")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -129,7 +127,6 @@ pub async fn delete(
             deadline(),
             &sql::RETENTION_DELETE,
             &[&scope, &id, &ip],
-            Some(command("retention.delete")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -143,7 +140,8 @@ pub async fn delete(
         .await
 }
 
-/// Each setting is an independent best-effort lookup in frozen Go.
+/// Absent or malformed scalar settings are unset. Database or column
+/// decoding failures invalidate the complete read.
 pub async fn log_get(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -156,12 +154,16 @@ pub async fn log_get(
         "webhook_delivery",
     ] {
         let key = format!("log_retention_{key}_days");
-        let value = factory
+        let rows = factory
             .run_admin_read_contract(admin, &sql::RETENTION_LOG_GET, &[&key])
-            .await
-            .ok()
-            .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
-            .and_then(|s| serde_json::from_str::<i64>(&s).ok())
+            .await?;
+        let raw = rows
+            .first()
+            .map(|row| row.try_get::<_, String>(0))
+            .transpose()
+            .map_err(|_| invalid())?;
+        let value = raw
+            .and_then(|text| serde_json::from_str::<i64>(&text).ok())
             .filter(|n| *n > 0);
         values.push(value.map_or("null".into(), |n| n.to_string()));
     }
@@ -193,7 +195,6 @@ pub async fn log_set(
             deadline(),
             &sql::RETENTION_LOG_SET,
             &[&actor_id, &vals],
-            Some(command("retention.logs.set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -225,18 +226,16 @@ pub async fn prune(
             deadline(),
             &sql::RETENTION_LOG_PRUNE,
             &[&actor_id],
-            Some(command("retention.prune")),
             |rows| {
-                let values = rows
-                    .iter()
-                    .filter_map(|r| {
-                        Some(format!(
-                            "{{\"deleted\":{},\"table\":{}}}",
-                            r.try_get::<_, i32>(1).ok()?,
-                            quote(&r.try_get::<_, String>(0).ok()?)
-                        ))
-                    })
-                    .collect::<Vec<_>>();
+                let mut values = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let table: String = row.try_get(0).map_err(|_| invalid())?;
+                    let deleted: i32 = row.try_get(1).map_err(|_| invalid())?;
+                    values.push(format!(
+                        "{{\"deleted\":{deleted},\"table\":{}}}",
+                        quote(&table)
+                    ));
+                }
                 Ok(finish(format!("[{}]", values.join(","))))
             },
         )

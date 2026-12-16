@@ -1,4 +1,9 @@
 //! Shared fixtures: server construction, TLS peers and effect snapshots.
+mod changes;
+mod commands;
+mod folders;
+pub mod mailbox;
+pub mod peer;
 use setjoin_imap::{Server, ThreatPolicy, WebhookPolicy};
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -47,7 +52,7 @@ pub async fn tls_client(socket: TcpStream) -> tokio_rustls::client::TlsStream<Tc
 }
 
 pub fn app_pool(db: &setjoin_conformance::harness::Db) -> setjoin_pg::AppPool {
-    setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap()
+    setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap()
 }
 
 pub fn tx_factory(db: &setjoin_conformance::harness::Db) -> setjoin_authz::principals::TxFactory {
@@ -156,146 +161,4 @@ pub async fn events(owner: &Client) -> Vec<serde_json::Value> {
             })
         })
         .collect()
-}
-
-/// Compare the recorded effects: audit rows in order, app-password and
-/// last-login bookkeeping, and which password hashes changed.
-///
-/// Wave 5A (#224): `auth_event_log` now persists `bcrypt` login/login_failed
-/// rows with bare IP `127.0.0.1` (instead of dropping `host:port`) and stops
-/// emitting spurious `login_failed/app_password` rows on account-password
-/// attempts (recorded in `oracle/divergences.json` while keeping
-/// `go-sessions.json` immutable).
-pub async fn assert_effects(
-    owner: &Client,
-    session: &serde_json::Value,
-    hashes: &serde_json::Value,
-    name: &str,
-) {
-    let want = &session["effects"];
-    let actual_events = events(owner).await;
-    let recorded_events = want["auth_events"].as_array().unwrap();
-    // 1. No spurious `login_failed`/`app_password` rows on IMAP (#224).
-    for ev in &actual_events {
-        assert!(
-            !(ev["provider"] == "app_password" && ev["event"] == "login_failed"),
-            "{name}: spurious login_failed/app_password row persisted: {ev}"
-        );
-    }
-    // 2. Every recorded app_password success row still matches verbatim.
-    let actual_app: Vec<&serde_json::Value> = actual_events
-        .iter()
-        .filter(|ev| ev["provider"] == "app_password")
-        .collect();
-    let recorded_app: Vec<&serde_json::Value> = recorded_events
-        .iter()
-        .filter(|ev| ev["provider"] == "app_password" && ev["event"] == "login")
-        .collect();
-    assert_eq!(
-        actual_app, recorded_app,
-        "{name}: app_password auth_event_log"
-    );
-    // 3. Every bcrypt row carries bare canonical IP 127.0.0.1 and valid user/event pairing.
-    let actual_bcrypt: Vec<&serde_json::Value> = actual_events
-        .iter()
-        .filter(|ev| ev["provider"] == "bcrypt")
-        .collect();
-    for ev in &actual_bcrypt {
-        assert_eq!(
-            ev["ip"], "127.0.0.1",
-            "{name}: bcrypt audit row must carry bare canonical IP: {ev}"
-        );
-        if ev["event"] == "login" {
-            assert!(ev["user"].is_i64(), "{name}: login row needs user_id: {ev}");
-        } else {
-            assert_eq!(
-                ev["event"], "login_failed",
-                "{name}: unexpected event: {ev}"
-            );
-            assert!(
-                ev["user"].is_null(),
-                "{name}: login_failed row must have null user_id: {ev}"
-            );
-        }
-    }
-    // 4. Recorded `login_failed/app_password` rows correspond 1:1 to bcrypt attempts
-    //    (except `login-argument-quirks`, where `a2 LOGIN` with double space now succeeds
-    //    on the first try so `a3 AUTHENTICATE` is rejected as already authenticated).
-    let recorded_non_app_emails: Vec<&str> = recorded_events
-        .iter()
-        .filter(|ev| ev["provider"] == "app_password" && ev["event"] == "login_failed")
-        .filter_map(|ev| ev["email"].as_str())
-        .collect();
-    let actual_bcrypt_emails: Vec<&str> = actual_bcrypt
-        .iter()
-        .filter_map(|ev| ev["email"].as_str())
-        .collect();
-    if name == "login-argument-quirks" {
-        assert_eq!(
-            actual_bcrypt_emails,
-            vec!["jack@imap1.test"],
-            "{name}: spaced LOGIN succeeds once"
-        );
-        assert_eq!(actual_bcrypt[0]["event"], "login", "{name}");
-    } else {
-        assert_eq!(
-            actual_bcrypt_emails, recorded_non_app_emails,
-            "{name}: bcrypt auth_event_log emails mismatch"
-        );
-    }
-    let used: Vec<String> = owner
-        .query(
-            "SELECT name FROM app_passwords WHERE last_used_at IS NOT NULL ORDER BY name",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert_eq!(
-        serde_json::json!(used),
-        want["app_passwords_used"],
-        "{name}: app passwords"
-    );
-    let logged: Vec<i64> = owner
-        .query(
-            "SELECT id FROM users WHERE last_login_at IS NOT NULL AND id BETWEEN 9343011 AND 9343019 ORDER BY id",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert_eq!(
-        serde_json::json!(logged),
-        want["last_login"],
-        "{name}: last_login_at"
-    );
-    let standard = hashes["standard"].as_str().unwrap();
-    let low = hashes["low"].as_str().unwrap();
-    let rehashed: Vec<i64> = owner
-        .query(
-            "SELECT id, password_hash FROM users WHERE id BETWEEN 9343011 AND 9343019 ORDER BY id",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .filter(|r| {
-            let before = match r.get::<_, i64>(0) {
-                9343017 => low,
-                9343019 => hashes["spaced"].as_str().unwrap(),
-                _ => standard,
-            };
-            r.get::<_, String>(1) != before
-        })
-        .map(|r| r.get(0))
-        .collect();
-    assert_eq!(
-        serde_json::json!(rehashed),
-        want["rehashed"],
-        "{name}: rehashed"
-    );
 }

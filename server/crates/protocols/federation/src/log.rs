@@ -8,8 +8,7 @@ pub enum LogLevel {
     Error,
 }
 
-/// Structured-log sink (Go's `*slog.Logger`). Messages never carry payload
-/// or address material beyond what the Go lines carry.
+/// Structured federation log sink. Keep peer payloads out of messages.
 #[derive(Clone)]
 pub struct Logger(Arc<dyn Fn(LogLevel, String) + Send + Sync>);
 

@@ -4,7 +4,7 @@
 //! Family isolation: this module stays strictly free of `setjoin-pg/worker-pool`
 //! and `setjoin-workqueue/worker` features so `setjoin-search` remains a clean
 //! foundation crate (`scripts/guards/check-rust-family-isolation.py`). Composition roots
-//! (`bins/gateway/src/supervisor/search_worker.rs`) supply `WorkerPool` + `ObjectStore`
+//! (`crates/worker-adapters/src/supervisor/search_worker.rs`) supply `WorkerPool` + `ObjectStore`
 //! adapters implementing [`SearchPipelineDb`] and [`ObjectByteReader`].
 
 use crate::config::{MAX_INFLIGHT_BYTES, MAX_INFLIGHT_DOCS};
@@ -103,7 +103,7 @@ pub struct IndexBatchSummary {
 /// Object-safe database query boundary for search extraction/indexing workers.
 ///
 /// Implemented for `tokio_postgres::Client` (used in tests) and for `WorkerPool`
-/// in `bins/gateway/src/supervisor/search_worker.rs`.
+/// in `crates/worker-adapters/src/supervisor/search_worker.rs`.
 pub trait SearchPipelineDb: Send + Sync {
     fn query_typed<'a>(
         &'a self,

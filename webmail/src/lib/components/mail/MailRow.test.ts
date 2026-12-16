@@ -26,6 +26,25 @@ function makeTag(id: string, name: string, color = 'blue'): Mailbox {
 }
 
 describe('MailRow', () => {
+	it('keeps the sender and quick actions independent of the message button', async () => {
+		const onOpen = vi.fn();
+		const onStar = vi.fn();
+		const { getByRole } = render(MailRow, {
+			email: makeEmail(), tags: [], selected: false,
+			onOpen, onArchive: vi.fn(), onStar, onTrash: vi.fn(),
+		});
+		const message = getByRole('button', { name: /message from Alice Smith: Quarterly report/ });
+		const sender = getByRole('button', { name: 'Alice Smith' });
+		const star = getByRole('button', { name: 'Star' });
+		expect(message).not.toContainElement(sender);
+		expect(message).not.toContainElement(star);
+		await fireEvent.keyDown(star, { key: 'Enter' });
+		await fireEvent.click(star);
+		expect(onStar).toHaveBeenCalledTimes(1);
+		await fireEvent.keyDown(sender, { key: ' ' });
+		expect(onOpen).not.toHaveBeenCalled();
+	});
+
 	it('renders sender name on line 1', () => {
 		const { container } = render(MailRow, {
 			email: makeEmail(),
@@ -49,7 +68,7 @@ describe('MailRow', () => {
 			onStar: vi.fn(),
 			onTrash: vi.fn(),
 		});
-		const row = container.querySelector('.sj-mailrow') as HTMLElement;
+		const row = container.querySelector('.sj-mailrow__subject') as HTMLElement;
 		expect(row).not.toBeNull();
 		const label = row.getAttribute('aria-label');
 		expect(label).toBeTruthy();
@@ -234,7 +253,7 @@ describe('MailRow', () => {
 			onStar: vi.fn(),
 			onTrash: vi.fn(),
 		});
-		await fireEvent.click(container.querySelector('.sj-mailrow')!);
+		await fireEvent.click(container.querySelector('.sj-mailrow__subject')!);
 		expect(onOpen).toHaveBeenCalledTimes(1);
 	});
 
@@ -306,7 +325,7 @@ describe('MailRow', () => {
 			onStar: vi.fn(),
 			onTrash: vi.fn(),
 		});
-		await fireEvent.keyDown(container.querySelector('.sj-mailrow')!, { key: 'Enter' });
+		await fireEvent.keyDown(container.querySelector('.sj-mailrow__subject')!, { key: 'Enter' });
 		expect(onOpen).toHaveBeenCalledTimes(1);
 	});
 });

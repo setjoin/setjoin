@@ -135,7 +135,7 @@
       ]
     },
     "observe_effects": true,
-    "name": "expired-signature-still-passes",
+    "name": "expired-signature",
     "steps": [
       {
         "send": "",
@@ -842,7 +842,7 @@
       ]
     },
     "observe_effects": true,
-    "name": "ed25519-go-direct-data",
+    "name": "ed25519-direct-data",
     "steps": [
       {
         "send": "",
@@ -968,7 +968,7 @@
       ]
     },
     "observe_effects": true,
-    "name": "duplicate-domain-last-wins",
+    "name": "duplicate-domain",
     "steps": [
       {
         "send": "",
@@ -1052,7 +1052,7 @@
       ]
     },
     "observe_effects": true,
-    "name": "first-signature-only",
+    "name": "passing-second-signature",
     "steps": [
       {
         "send": "",

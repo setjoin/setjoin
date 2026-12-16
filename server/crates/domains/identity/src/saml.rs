@@ -227,19 +227,15 @@ impl Registry {
                         Err(_) => {
                             let url =
                                 url::Url::parse(&metadata).map_err(|_| "invalid SAML metadata")?;
-                            if (url.scheme() != "https"
-                                && !crate::mutants::on("saml-metadata-http"))
-                                || url.host_str().is_none()
-                            {
+                            if (url.scheme() != "https") || url.host_str().is_none() {
                                 return Err("SAML metadata requires https".into());
                             }
                             // A literal private address is refused before any transport
                             // is asked, whatever transport an embedding supplies.
-                            if !crate::mutants::on("saml-metadata-ssrf")
-                                && url
-                                    .host_str()
-                                    .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
-                                    .is_some_and(setjoin_authz::ssrf::blocked)
+                            if url
+                                .host_str()
+                                .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
+                                .is_some_and(setjoin_authz::ssrf::blocked)
                             {
                                 return Err("SAML metadata destination is not public".into());
                             }
@@ -256,9 +252,7 @@ impl Registry {
                                 return Err("SAML metadata status".into());
                             }
                             // The 1 MiB cap holds for any transport an embedding supplies.
-                            if response.body().len() > crate::rp::MAX_IDP_BODY
-                                && !crate::mutants::on("saml-metadata-uncapped")
-                            {
+                            if response.body().len() > crate::rp::MAX_IDP_BODY {
                                 return Err("SAML metadata too large".into());
                             }
                             parse_metadata(
@@ -567,7 +561,7 @@ impl Registration {
         }
         let signature = URL_SAFE_NO_PAD.decode(parts[2]).ok()?;
         let input = format!("{}.{}", parts[0], parts[1]);
-        if !crate::mutants::on("saml-tracking-unsigned") {
+        {
             match &self.key.signer {
                 SpSigner::Ring(pair) => ring::signature::UnparsedPublicKey::new(
                     &ring::signature::RSA_PKCS1_2048_8192_SHA256,
@@ -674,15 +668,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for GoConfig<'_> {
             ) -> Result<Self::Value, M::Error> {
                 let mut out = BTreeMap::new();
                 while let Some(name) = map.next_key::<String>()? {
-                    let folded: String = name
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            c => c.to_ascii_lowercase(),
-                        })
-                        .collect();
-                    if let Some((key, kind)) = self.0.iter().find(|(key, _)| *key == folded) {
+                    if let Some((key, kind)) = self.0.iter().find(|(key, _)| *key == name) {
                         let value = match kind {
                             ConfigType::Text => {
                                 map.next_value::<Option<String>>()?.map(Value::String)

@@ -1,133 +1,20 @@
-//! #341 device trust accept side: frozen Go -> actual front door recording;
-//! native replay has no Go upstream. Contract and recording inputs:
-//! tests/conformance/identity-device/README.md.
+//! Device proof, policy and check-in through the dedicated auth listener.
 use crate::common;
-use http_body_util::BodyExt;
+use common::listener::{auth_server,gateway};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use tokio_postgres::Client;
 
 type Err = Box<dyn std::error::Error + Send + Sync>;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Frozen-Go commit of the recorded corpus (phase 2 pins the artifact's value).
-const GO_SOURCE: &str = "d54ae127ffeb07f2524b01b730ce4dc8af7862d4";
-const REVIEW: &str = "owner-approved security policy (Go-free security bug policy)";
 const SECRET_A: &str = "a341a341a341a341a341a341a341a341a341a341a341a341a341a341a341a341";
 const SECRET_B: &str = "b341b341b341b341b341b341b341b341b341b341b341b341b341b341b341b341";
 const WRONG_SECRET: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const SEEDED_SEEN: &str = "2026-01-02T03:04:05Z";
 
-struct Server {
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
-    addr: std::net::SocketAddr,
-}
-impl Server {
-    async fn close(mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.task).await;
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-                _ = &mut rx => break,
-                accepted = listener.accept() => {
-                    let (stream, peer) = accepted.unwrap();
-                    let server = server.clone();
-                    connections.spawn(async move {
-                        let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
-                            let server = server.clone();
-                            req.extensions_mut().insert(setjoin_auth::ConnectionMeta { peer, tls: false });
-                            async move {
-                                let mut response = server.handle(req.map(|b| b.map_err(std::io::Error::other).boxed())).await;
-                                if mutant {
-                                    *response.status_mut() = hyper::StatusCode::from_u16(599).unwrap();
-                                }
-                                Ok::<_, std::convert::Infallible>(response)
-                            }
-                        });
-                        let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-            }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    });
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth");
-    for r in inventory["routes"].as_array_mut().unwrap() {
-        r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-        r["upstream"] = json!(if record.is_some() {
-            "go-auth"
-        } else {
-            "rust-auth"
-        });
-    }
-    let gw = Gateway::new(
-        setjoin_gateway::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
-            upstream_header_timeout: std::time::Duration::from_secs(30),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
-            )),
-        },
-        RouteTable::proxy_all(),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(gw.serve_until(listener, async {
-        let _ = rx.await;
-    }));
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
 async fn request(
     addr: std::net::SocketAddr,
     method: &str,
@@ -150,30 +37,7 @@ async fn request(
         req = req.header(k.as_str(), v.as_str());
     }
     let resp = client.request(req.body(body(payload.to_owned()))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "etag",
-        "allow",
-        "x-content-type-options",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    if method == "HEAD" {
-        if let Some(v) = resp.headers().get("content-length") {
-            hs.insert("content-length".into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok((status, Value::Object(hs), raw))
-}
-fn corpus() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/identity-device/goldens")
+    common::http::receive(resp, method).await
 }
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -188,72 +52,6 @@ fn sha(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex(&Sha256::digest(bytes))
 }
-fn go_source(record: bool) -> Result<String, Err> {
-    if !record {
-        return Ok(GO_SOURCE.into());
-    }
-    let sha = match std::env::var("GOFREE_RECORD_GO_SOURCE") {
-        Ok(v) => v,
-        Err(_) => String::from_utf8(
-            std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .output()?
-                .stdout,
-        )?
-        .trim()
-        .to_owned(),
-    };
-    if sha.len() != 40
-        || !sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(format!("frozen Go source is not a commit: {sha}").into());
-    }
-    Ok(sha)
-}
-/// The frozen-Go baseline, or for a reviewed security divergence the baseline
-/// with its owner-approved replacements (hash-pinned; never in record mode).
-fn expected(file: &std::path::Path, record: bool) -> Result<Value, Err> {
-    let bytes = std::fs::read(file)?;
-    let baseline: Value = serde_json::from_slice(&bytes)?;
-    if record {
-        return Ok(baseline);
-    }
-    let entries: Value = serde_json::from_str(&std::fs::read_to_string(
-        corpus().with_file_name("divergences.json"),
-    )?)?;
-    let name = format!(
-        "goldens/{}",
-        file.file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("golden name")?
-    );
-    let Some(entry) = entries
-        .as_array()
-        .ok_or("divergences.json must be an array")?
-        .iter()
-        .find(|e| e["baseline"] == name.as_str())
-    else {
-        return Ok(baseline);
-    };
-    if entry["reviewed"] != true || entry["review"] != REVIEW {
-        return Err(format!("{name}: divergence is not owner-reviewed").into());
-    }
-    if entry["sha256"] != sha(&bytes).as_str() {
-        return Err(format!("{name}: frozen-Go capture changed").into());
-    }
-    let mut doc = baseline;
-    for r in entry["replace"].as_array().ok_or("replace list")? {
-        let pointer = r["pointer"].as_str().ok_or("pointer")?;
-        *doc.pointer_mut(pointer)
-            .ok_or_else(|| format!("{name}: stale pointer {pointer}"))? = r["value"].clone();
-    }
-    Ok(doc)
-}
-
-/// shared/device.ChallengeForRequest signed with a per-device secret.
 struct Sign<'a> {
     id: i64,
     secret: &'a str,
@@ -322,6 +120,9 @@ fn step(route: &str, kind: &str, s: &Seed, etag: Option<&str>, nonce: &str) -> S
             "malformed-id" => format!(r#"{{"device_id":"{a}"}}"#),
             "malformed-json" => "{bad".to_owned(),
             "invalid-events" => format!(r#"{{"device_id":{a},"events":"os_update"}}"#),
+            "positional-event" => format!(
+                r#"{{"device_id":{a},"events":[["os_update","2026-01-02T03:04:05Z","17.1"]]}}"#
+            ),
             "null-event" => format!(r#"{{"device_id":{a},"events":[null,{{"type":"crash"}}]}}"#),
             "folded-keys" => format!(
                 r#"{{"DEVICE_ID":{a},"Events":[{{"TYPE":"os_update","Data":"folded"}}],"Policy_Version":0}}"#
@@ -531,51 +332,18 @@ impl Seed {
         }
         Ok(())
     }
-    fn mask(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for (id, label) in [(self.dev_a, "device-a"), (self.dev_b, "device-b")] {
-            out = out.replace(
-                &format!("\"device_id\":\"{id}\""),
-                &format!("\"device_id\":\"<{label}-text>\""),
-            );
-            for key in ["device_id", "DEVICE_ID"] {
-                for end in [",", "}"] {
-                    out = out.replace(
-                        &format!("\"{key}\":{id}{end}"),
-                        &format!("\"{key}\":\"<{label}>\"{end}"),
-                    );
-                }
-            }
-        }
-        out
-    }
-    fn mask_query(&self, query: &str) -> String {
-        match query.strip_prefix(&format!("device_id={}", self.dev_a)) {
-            Some(rest) => format!("device_id=<device-a>{rest}"),
-            None => query.to_owned(),
-        }
-    }
-    fn response(&self, raw: &str) -> Result<String, Err> {
-        let mut out = self.mask(raw);
-        if let Ok(v) = serde_json::from_str::<Value>(raw) {
-            if let Some(t) = v.get("updated_at") {
-                let t = t.as_str().ok_or("updated_at is not a string")?;
-                let parsed = t.parse::<jiff::Timestamp>()?;
-                if !t.ends_with('Z') || (now() - parsed.as_second()).abs() > 60 {
-                    return Err(format!("updated_at is not a fresh UTC time: {t}").into());
-                }
-                out = out.replace(t, "<timestamp>");
-            }
-        }
-        Ok(out)
-    }
     async fn effects(&self, c: &Client) -> Result<Value, Err> {
-        let ids = vec![self.dev_a, self.dev_b];
+        let users = [self.a.user, self.b.user];
+        let ids = [self.dev_a,self.dev_b];
         let raw: String = c.query_one("SELECT jsonb_build_object(
-            'devices',(SELECT COALESCE(jsonb_agg(jsonb_build_object('device',CASE WHEN d.id=$1 THEN '<device-a>' ELSE '<device-b>' END,'last_seen',CASE WHEN d.last_seen=$3::text::timestamptz THEN 'seeded' WHEN d.last_seen>now()-interval '5 minutes' THEN 'fresh' ELSE 'other' END,'wipe_requested',d.wipe_requested,'enroll_state',d.enroll_state,'revoked',d.revoked_at IS NOT NULL,'secret_key',d.hmac_secret_key_id,'plaintext_secret',d.hmac_secret IS NOT NULL) ORDER BY d.id),'[]'::jsonb) FROM devices d WHERE d.id=ANY($2)),
-            'device_events',(SELECT COALESCE(jsonb_agg(jsonb_build_object('device',CASE WHEN e.device_id=$1 THEN '<device-a>' ELSE '<device-b>' END,'event_type',e.event_type,'event_data',e.event_data,'severity',e.severity,'details',e.details) ORDER BY e.id),'[]'::jsonb) FROM device_events e WHERE e.device_id=ANY($2)),
-            'device_auth_nonces',(SELECT COALESCE(jsonb_agg(jsonb_build_object('device',CASE WHEN n.device_id=$1 THEN '<device-a>' ELSE '<device-b>' END,'nonce',n.nonce,'window_seconds',extract(epoch FROM n.expires_at-n.claimed_at)::int) ORDER BY n.device_id,n.nonce),'[]'::jsonb) FROM device_auth_nonces n WHERE n.device_id=ANY($2)))::text",
-            &[&self.dev_a, &ids, &SEEDED_SEEN]).await?.get(0);
+          'devices',(SELECT jsonb_agg(d ORDER BY d.id) FROM devices d WHERE d.user_id=ANY($1)),
+          'policies',(SELECT jsonb_agg(p ORDER BY p.id) FROM device_policy p WHERE p.device_id=ANY($2) OR p.device_id IS NULL),
+          'events',(SELECT COALESCE(jsonb_agg(e ORDER BY e.id),'[]') FROM device_events e WHERE e.device_id=ANY($2)),
+          'nonces',(SELECT COALESCE(jsonb_agg(n ORDER BY n.device_id,n.nonce),'[]') FROM device_auth_nonces n WHERE n.device_id=ANY($2)),
+          'audit',(SELECT COALESCE(jsonb_agg(a ORDER BY a.id),'[]') FROM audit_log a WHERE a.user_id=ANY($1)),
+          'intents',(SELECT COALESCE(jsonb_agg(i ORDER BY i.id),'[]') FROM notify_intents i),
+          'receipts',(SELECT COALESCE(jsonb_agg(r.operation_id ORDER BY r.operation_id),'[]') FROM rust_operation_receipts r WHERE r.family='F21'))::text",
+          &[&&users[..], &&ids[..]]).await?.get(0);
         Ok(serde_json::from_str(&raw)?)
     }
     async fn cleanup(&self, c: &Client) -> Result<(), Err> {
@@ -596,23 +364,19 @@ impl Seed {
     }
 }
 
-async fn run(route: &'static str, kind: &'static str, mutant: bool) -> Result<(), Err> {
+async fn run(route: &'static str, kind: &'static str) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("DEVICE341-http") else {
         return Ok(());
     };
-    let record = std::env::var("GOFREE_RECORD_UPSTREAM").ok();
-    assert!(!mutant || record.is_none(), "mutants cannot record");
-    let app = db.app.clone().ok_or(
-        "DB_APP_DSN is required: Go's heartbeat UPDATE is recorded under the runtime credential",
-    )?;
+    let app = db.app.clone().ok_or("DB_APP_DSN is required for check-in heartbeat under RLS")?;
     let c = db.connect().await?;
     c.query_one(
         "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
         &[],
     )
     .await?;
-    let result = exercise(&c, &app, route, kind, mutant, record).await;
+    let result = exercise(&db, &c, &app, route, kind).await;
     c.query_one(
         "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",
         &[],
@@ -621,12 +385,11 @@ async fn run(route: &'static str, kind: &'static str, mutant: bool) -> Result<()
     result
 }
 async fn exercise(
+    db: &Db,
     c: &Client,
     app: &str,
     route: &'static str,
     kind: &'static str,
-    mutant: bool,
-    record: Option<String>,
 ) -> Result<(), Err> {
     common::signing_key(c).await;
     let receipts = common::receipt_ids(c).await;
@@ -642,154 +405,208 @@ async fn exercise(
         let exec = setjoin_pg::AppPool::from_dsn(app, 4).map_err(|e| e.0)?;
         let auth = auth_server(
             Arc::new(AuthServer::load(exec, Config::for_secret(master.clone())).await?),
-            mutant,
         )
         .await;
-        let gw = gateway(auth.addr, record.clone()).await;
-        let observed = observe(c, &seed, gw.addr, route, kind, mutant, record.as_deref()).await;
+        let gw = gateway(auth.addr,false).await;
+        let observed = observe(db, c, &seed, gw.addr, route, kind).await;
         gw.close().await;
         auth.close().await;
         observed
     }
     .await;
     let cleaned = seed.cleanup(c).await;
-    common::restore_receipts(c, &receipts).await;
+    common::assert_receipts_unchanged(c, &receipts).await;
     outcome.and(cleaned)
 }
-async fn observe(
-    c: &Client,
-    s: &Seed,
-    addr: std::net::SocketAddr,
-    route: &'static str,
-    kind: &'static str,
-    mutant: bool,
-    record: Option<&str>,
-) -> Result<(), Err> {
-    let (method, path) = if route == "policy" {
-        ("GET", "/device/policy")
-    } else {
-        ("POST", "/device/checkin")
-    };
-    let route_name = format!("{method} {path}");
-    let go_source = go_source(record.is_some())?;
-    let nonce = main_nonce(route, kind);
-    let before = s.effects(c).await?;
-    let prelude_route = match kind {
-        "not-modified" | "current-version" => Some(route),
-        "wipe-etag" | "cross-endpoint-nonce" => Some("policy"),
-        _ => None,
-    };
-    let mut prelude = None;
-    let mut etag = None;
-    if let Some(prelude_route) = prelude_route {
-        let prelude_nonce = if kind == "cross-endpoint-nonce" {
-            nonce.clone()
-        } else {
-            format!("{nonce}-prelude")
+
+#[derive(Clone,Copy)]
+enum ResultKind {
+    Policy,
+    NotModified,
+    Refused,
+    MissingId,
+    TooManyEvents,
+    InvalidBody,
+    Head,
+}
+impl ResultKind {
+    fn expected(kind:&str) -> Self {
+        match kind {
+            "prelude" | "success" | "repeat" | "prefix-id" | "skew-inside" |
+            "stale-etag" | "wipe" | "wipe-etag" | "group" | "nonce-purge" |
+            "nonce-max" | "current-version" | "event-cap" => Self::Policy,
+            "not-modified" => Self::NotModified,
+            "invalid-input" | "malformed-id" | "malformed-json" | "oversize" |
+            "duplicate-id" | "folded-keys" => Self::MissingId,
+            "invalid-events" | "null-event" | "positional-event" => Self::InvalidBody,
+            "event-flood" => Self::TooManyEvents,
+            "head" => Self::Head,
+            "cross-tenant" | "missing-proof" | "bad-hmac" | "expired" |
+            "future-skew" | "revoked" | "body-digest" | "cross-endpoint-nonce" |
+            "nonce-too-long" | "unknown-key" | "corrupt-envelope" | "no-secret" |
+            "legacy-secret" => Self::Refused,
+            _ => panic!("no device contract for {kind}"),
+        }
+    }
+}
+
+fn fresh(value:&Value, start:i64) -> Result<jiff::Timestamp,Err> {
+    let timestamp = value.as_str().ok_or("missing timestamp")?.parse::<jiff::Timestamp>()?;
+    if !(start..=now()).contains(&timestamp.as_second()) {
+        return Err("timestamp outside request interval".into());
+    }
+    Ok(timestamp)
+}
+
+// FNV-1a 64 test vectors for the V001 global policy plus the exact keys
+// installed above, with device > department > global priority.
+fn policy(kind:&str)->(Value,i64,bool) {
+    let mut map = json!({"copy_paste":"allow","screen_capture":"allow","encryption":"required",
+        "watermark":"false","notification_profile":"push","max_offline_days":"30",
+        "gofree341_lock_timeout":"300","gofree341_note":"<b>&ok</b>"});
+    match kind {
+        "wipe"|"wipe-etag" => (map,1144166866287859359,true),
+        "group" => {
+            map["gofree341_layer"]=json!("device");
+            map["gofree341_group_only"]=json!("d");
+            map["gofree341_global_only"]=json!("g");
+            (map,4363677796059842237,false)
+        }
+        _ => (map,1144165766776231148,false)
+    }
+}
+
+struct Call<'a> {
+    seed:&'a Seed,
+    step:&'a Step,
+    kind:&'a str,
+    nonce:&'a str,
+    result: ResultKind,
+}
+impl Call<'_> {
+    fn check_response(&self, response:(u16,Value,String), start:i64)->Result<(),Err> {
+        let (status, headers, raw) = response;
+        let (want_status, error) = match self.result {
+            ResultKind::Policy => (200,None),
+            ResultKind::NotModified => (304,None),
+            ResultKind::MissingId => (400,Some("device_id is required")),
+            ResultKind::InvalidBody => (400,Some("invalid request body")),
+            ResultKind::TooManyEvents => (400,Some("too many events")),
+            ResultKind::Refused => (401,Some("device authentication failed")),
+            ResultKind::Head => (405,Some("method not allowed")),
         };
-        let p = step(prelude_route, "prelude", s, None, &prelude_nonce);
-        let (status, headers, raw) =
-            request(addr, p.method, &p.uri, &p.payload, &p.headers).await?;
-        let tag = headers
-            .get("etag")
-            .and_then(Value::as_str)
-            .filter(|_| status == 200)
-            .ok_or_else(|| format!("prelude {status} without ETag: {raw}"))?
-            .to_owned();
-        prelude = Some(json!({"status":status,"headers":headers,"body":s.response(&raw)?}));
-        etag = Some(tag);
-        if kind == "wipe-etag" {
-            c.execute(
-                "UPDATE devices SET wipe_requested=true WHERE id=$1",
-                &[&s.dev_a],
-            )
-            .await?;
+        if status != want_status { return Err(format!("expected HTTP {want_status}, got {status}").into()); }
+        if want_status==304 {
+            check::same("304 headers",&json!({}),&headers)?;
+            if !raw.is_empty(){return Err("304 carried a body".into())}
+            return Ok(());
         }
+        let mut wanted_headers=json!({"content-type":"application/json","cache-control":"no-store"});
+        let wanted=if let Some(message)=error {
+            json!({"error":message})
+        } else {
+            let (policies,version,wipe)=policy(self.kind);
+            wanted_headers["etag"]=json!(version.to_string());
+            wanted_headers["cache-control"]=json!("private, max-age=300");
+            if self.step.method=="POST" {
+                let mut reply=json!({"policy_version":version,"policy":policies,"wipe_requested":wipe});
+                if self.kind=="current-version"{reply["policy"]=Value::Null;}
+                if wipe {reply["wipe_reason"]=json!("Administrator requested remote wipe");}
+                reply
+            } else {
+                let body:Value=serde_json::from_str(&raw)?;
+                fresh(&body["updated_at"],start)?;
+                if !body["updated_at"].as_str().unwrap().ends_with('Z'){return Err("non-UTC policy time".into())}
+                json!({"device_id": self.seed.dev_a,"policies":policies,"policy_version":version,
+                    "updated_at":body["updated_at"],"wipe_requested":wipe})
+            }
+        };
+        if self.step.method=="HEAD" {
+            wanted_headers["content-length"]=json!((wanted.to_string().len()+1).to_string());
+            if !raw.is_empty(){return Err("HEAD carried a body".into())}
+        } else {
+            check::same("device reply",&wanted, &serde_json::from_str(&raw)?)?;
+        }
+        check::same("device headers",&wanted_headers,&headers)?;
+        Ok(())
     }
-    let p = step(route, kind, s, etag.as_deref(), &nonce);
-    let (status, headers, raw) = request(addr, p.method, &p.uri, &p.payload, &p.headers).await?;
-    let repeat = if kind == "repeat" {
-        let (status, headers, raw) =
-            request(addr, p.method, &p.uri, &p.payload, &p.headers).await?;
-        Some(json!({"status":status,"headers":headers,"body":s.response(&raw)?}))
-    } else {
-        None
+    fn check_effects(&self, mut wanted: Value, after:&Value, start:i64)->Result<(),Err> {
+        let device=self.seed.dev_a;
+        // The proof spends the nonce before the handler sees an invalid event
+        // or a HEAD request. An oversized list is rejected before any proof.
+        if matches!(self.result,ResultKind::Policy|ResultKind::NotModified|ResultKind::InvalidBody|ResultKind::Head) {
+            let mut actual=after["nonces"].clone();
+            let row=check::row_mut(&mut actual,"nonce",&json!(self.nonce))?;
+            let claimed=fresh(&row["claimed_at"],start)?;
+            let expires=row["expires_at"].as_str().ok_or("missing expiry")?.parse::<jiff::Timestamp>()?;
+            if expires!=claimed.checked_add(jiff::SignedDuration::from_secs(660))? {return Err("wrong nonce lifetime".into())}
+            let nonces=wanted["nonces"].as_array_mut().ok_or("nonces")?;
+            if self.kind=="nonce-purge" {
+                if nonces.len()!=1 ||nonces[0]["nonce"]!=self.nonce {return Err("missing expired claim".into())}
+                nonces.clear();
+            }
+            nonces.push(json!({"device_id":device,"nonce":self.nonce,"claimed_at":row["claimed_at"],"expires_at":row["expires_at"]}));
+            nonces.sort_by(|a,b|a["nonce"].as_str().cmp(&b["nonce"].as_str()));
+        }
+        if self.step.method=="POST" && matches!(self.result,ResultKind::Policy|ResultKind::NotModified){
+            let mut devices=after["devices"].clone();
+            let seen=&check::row_mut(&mut devices,"id",&json!(device))?["last_seen"];
+            fresh(seen,start)?;
+            let actor=check::row_mut(&mut wanted["devices"],"id",&json!(device))?;
+            if &actor["last_seen"]==seen{return Err("heartbeat did not advance".into())}
+            actor["last_seen"]=seen.clone();
+            let input:Value=serde_json::from_str(&self.step.payload)?;
+            let events=wanted["events"].as_array_mut().ok_or("events")?;
+            let mut previous=events.last().and_then(|e|e["id"].as_i64()).unwrap_or(0);
+            for event in input["events"].as_array().into_iter().flatten() {
+                let row=&after["events"][events.len()];
+                let id=row["id"].as_i64().filter(|&i|i>previous).ok_or("event missing or out of order")?;
+                previous=id;
+                events.push(json!({"id":id,"device_id":device,"event_type":event["type"],"event_data":{"data":event["data"]},
+                    "created_at":seen,"severity":"info","details":{},"occurred_at":seen}));
+            }
+        }
+        check::same("device effects",&wanted,after)?;
+        Ok(())
+    }
+    async fn send(&self,db:&Db,c:&Client,addr:std::net::SocketAddr)->Result<(),Err> {
+        let mut stream=db.listen("session_revoke").await?;
+        let before=self.seed.effects(c).await?;
+        let start=now();
+        let p=self.step;
+        let reply=request(addr,p.method,&p.uri,&p.payload,&p.headers).await?;
+        self.check_response(reply,start)?;
+        self.check_effects(before,&self.seed.effects(c).await?,start)?;
+        if !stream.drain(c).await?.is_empty() {return Err("unexpected revocation".into())}
+        Ok(())
+    }
+}
+
+async fn observe(db:&Db, c:&Client,s:&Seed,addr:std::net::SocketAddr, route:&str,kind:&str)->Result<(),Err>{
+    let nonce=main_nonce(route,kind);
+    let prelude=match kind {
+        "not-modified"|"current-version"=>Some(route),
+        "wipe-etag"|"cross-endpoint-nonce"=>Some("policy"),
+        _=>None,
     };
-    let after = s.effects(c).await?;
-    let (request_path, query) = p
-        .uri
-        .split_once('?')
-        .map_or((p.uri.as_str(), None), |(path, query)| {
-            (path, Some(s.mask_query(query)))
-        });
-    let mut actual = json!({"format":1,"go_source":go_source,"route":route_name,"case":format!("{route}-{kind}"),
-        "observation":{"request":{"method":p.method,"path":request_path,"query":query,"body":s.mask(&p.payload)},
-        "response":{"status":status,"headers":headers,"body":s.response(&raw)?},"effects":after,"audit":[],"notify":[]}});
-    if let Some(p) = prelude {
-        actual["observation"]["prelude_response"] = p;
-    }
-    if let Some(r) = repeat {
-        actual["observation"]["repeat_response"] = r;
-    }
-    if record.is_some() {
-        std::fs::create_dir_all(corpus())?;
-    }
-    if route == "checkin" && kind == "legacy-secret" && record.is_none() {
-        assert_eq!(status, 401);
-        let devices = after["devices"].as_array().ok_or("devices array")?;
-        assert_eq!(devices[0]["last_seen"], "seeded");
-        assert_eq!(devices[0]["plaintext_secret"], true);
-        assert!(devices[0]["secret_key"].is_null());
-        assert!(after["device_events"]
-            .as_array()
-            .ok_or("device_events array")?
-            .is_empty());
-        assert!(after["device_auth_nonces"]
-            .as_array()
-            .ok_or("device_auth_nonces array")?
-            .is_empty());
-        println!("GOLDEN-REPLAY: {route_name} :: {route}-{kind}");
-        let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", "", &[]).await?;
-        if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
-            return Err(format!("unexpected Go hop: {metrics}").into());
-        }
-        return Ok(());
-    }
-    if route == "checkin" {
-        let effects: Vec<Value> = ["devices", "device_events", "device_auth_nonces"]
-            .iter()
-            .map(|t| json!({"table":t,"before":before[*t],"after":after[*t]}))
-            .collect();
-        let rows = json!({"format":1,"go_source":actual["go_source"],"route":route_name,"case":format!("{route}-{kind}-row-effects"),"effects":effects});
-        let file = corpus().join(format!("{route}-{kind}-rows.json"));
-        if record.is_some() && !file.exists() {
-            golden::record(&file, &rows)?;
-        }
-        golden::compare(&expected(&file, record.is_some())?, &rows)?;
-    }
-    let file = corpus().join(format!("{route}-{kind}.json"));
-    if record.is_some() && !file.exists() {
-        golden::record(&file, &actual)?;
-    }
-    let expected = expected(&file, record.is_some())?;
-    if mutant {
-        let error = golden::compare(&expected, &actual)
-            .err()
-            .ok_or("planted mutant survived its oracle")?;
-        if !error.contains("/observation/response/status") {
-            return Err(format!("wrong mutant rejection: {error}").into());
-        }
-        println!("MUTANT-REJECTED: {route_name} :: status");
-    } else {
-        golden::compare(&expected, &actual)?;
-        println!("GOLDEN-REPLAY: {route_name} :: {route}-{kind}");
-    }
-    if record.is_none() {
-        let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", "", &[]).await?;
-        if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
-            return Err(format!("unexpected Go hop: {metrics}").into());
+    let mut tag=None;
+    if let Some(first)=prelude {
+        let initial=if kind=="cross-endpoint-nonce"{nonce.clone()}else{format!("{nonce}-prelude")};
+        let p=step(first,"prelude",s,None,&initial);
+        Call{seed:s,step:&p,kind:"prelude",nonce:&initial,result:ResultKind::Policy}.send(db,c,addr).await?;
+        tag=Some(policy("prelude").1.to_string());
+        if kind=="wipe-etag"{
+            c.execute("UPDATE devices SET wipe_requested=true WHERE id=$1 AND user_id=$2",&[&s.dev_a,&s.a.user]).await?;
         }
     }
+    let p=step(route,kind,s,tag.as_deref(),&nonce);
+    let call=Call{seed:s,step:&p,kind,nonce:&nonce,result:ResultKind::expected(kind)};
+    call.send(db,c,addr).await?;
+    if kind=="repeat"{
+        Call{result:ResultKind::Refused,..call}.send(db,c,addr).await?;
+    }
+    let (status,_,metrics)=request(addr,"GET","/_gateway/metrics","",&[]).await?;
+    if status!=200 || !setjoin_conformance::active_metrics(&metrics){return Err("invalid host metrics".into());}
     Ok(())
 }
 
@@ -798,7 +615,7 @@ macro_rules! cases {
         $(
             #[tokio::test]
             async fn $test() {
-                run($route, $kind, false).await.unwrap();
+                run($route, $kind).await.unwrap();
             }
         )+
     };
@@ -845,6 +662,7 @@ cases!("checkin" =>
     device_checkin_wipe: "wipe",
     device_checkin_group: "group",
     device_checkin_invalid_events: "invalid-events",
+    device_checkin_positional_event: "positional-event",
     device_checkin_null_event: "null-event",
     device_checkin_folded_keys: "folded-keys",
     device_checkin_duplicate_id: "duplicate-id",
@@ -856,12 +674,3 @@ cases!("checkin" =>
     device_checkin_no_secret: "no-secret",
     device_checkin_legacy_secret: "legacy-secret",
 );
-// Named without "device_" so the recording filter never selects a mutant.
-#[tokio::test]
-async fn status_mutant_policy_route() {
-    run("policy", "success", true).await.unwrap();
-}
-#[tokio::test]
-async fn status_mutant_checkin_route() {
-    run("checkin", "success", true).await.unwrap();
-}

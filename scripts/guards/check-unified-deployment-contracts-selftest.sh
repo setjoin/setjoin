@@ -33,6 +33,17 @@ expect_failure() {
   fi
 }
 
+for pass_number in 1 2; do
+  seed
+  script="$TMP/case/unified-deployment-d2.sh"
+  awk -v omit="$pass_number" '
+    /^  provision_b_database_grants$/ && ++seen == omit { next }
+    { print }
+  ' "$script" >"$script.tmp"
+  mv "$script.tmp" "$script"
+  expect_failure "missing grant pass $pass_number" "grant pass before and after"
+done
+
 seed
 sed -i.bak 's/docker exec -i /docker exec /' \
   "$TMP/case/unified-deployment-d3.sh"
@@ -52,15 +63,20 @@ rm -f "$TMP/case/unified-deployment-d5.sh.bak"
 expect_failure "unbounded journal evidence" "not segmented by a journal cursor"
 
 seed
-sed -i.bak '/AUTH_HEALTHY=0/d' "$TMP/case/upgrade.sh"
-rm -f "$TMP/case/upgrade.sh.bak"
-expect_failure "authserver health omission" "fail closed on authserver health"
+sed -i.bak '/verify_setjoind_readiness/d' "$TMP/case/upgrade.sh"
+expect_failure "readiness omission" "missing verify_setjoind_readiness"
 
 seed
-sed -i.bak 's/for attempt in $(seq 1 30)/for attempt in $(seq 1 2)/' \
-  "$TMP/case/upgrade.sh"
-rm -f "$TMP/case/upgrade.sh.bak"
-expect_failure "readiness retry truncation" "bounded readiness retry"
+printf '\nsystemctl restart setjoin-gateway\n' >> "$TMP/case/unified-deployment-d3.sh"
+expect_failure "obsolete registration" "still targets a retired server"
+
+seed
+printf '\ntest -x /opt/setjoin/setjoin-server.prev\n' >> "$TMP/case/upgrade.sh"
+expect_failure "binary rollback shim" "obsolete deployment path"
+
+seed
+sed -i.bak '/upgrade.sh refresh-setjoind-env/d' "$TMP/case/unified-deployment-d4.sh"
+expect_failure "stale projections" "does not refresh setjoind projections"
 
 seed
 sed -i.bak 's/INTERVAL_SECONDS:-14400/INTERVAL_SECONDS:-900/' \

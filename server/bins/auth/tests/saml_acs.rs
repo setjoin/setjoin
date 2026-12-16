@@ -1,15 +1,19 @@
 //! Verified SAML ACS over HTTP (#546): SP-initiated login and link end to end through
 //! the real handler against the disposable database, replay, IdP-initiated policy,
 //! RelayState allow-list, provisioning, audit rows and the metadata fetch policy.
-//! Mutants (`SETJOIN_SAMLACS_MUTANT`, feature `oracle-mutants`) are driven by
-//! `scripts/dev/test-samlacs-mutants.py`. Synthetic keys only.
-#![allow(dead_code, unused_imports)]
-mod common;
-include!("saml_oracle/harness.rs");
-#[path = "saml_oracle/flows.rs"]
+
+pub mod common;
+#[path = "saml_oracle/service.rs"]
 mod flows;
-#[path = "saml_oracle/links.rs"]
-mod links;
+use common::listener::{auth_server, Server};
+use flows::{request, Err};
+use serde_json::{json, Value};
+use setjoin_auth::AuthServer;
+use setjoin_conformance::harness::Db;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[path = "../../../crates/domains/identity/tests/saml_acs/support.rs"]
 mod support;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -58,7 +62,7 @@ async fn cleanup_sources(c: &tokio_postgres::Client) -> Result<(), Err> {
     {
         let user: i64 = row.get(0);
         cleanup_user_matches(c, user).await?;
-        links::cleanup_identity(c, user).await?;
+        flows::cleanup_identity(c, user).await?;
     }
     c.batch_execute(
         "BEGIN; ALTER TABLE identity_match_decisions DISABLE TRIGGER identity_match_decisions_append_only",
@@ -90,7 +94,6 @@ async fn cleanup_sources(c: &tokio_postgres::Client) -> Result<(), Err> {
 struct Opts {
     jit: bool,
     idp_initiated: bool,
-    normalized: bool,
     cert: String,
     metadata: String,
 }
@@ -99,9 +102,8 @@ impl Default for Opts {
         Self {
             jit: false,
             idp_initiated: false,
-            normalized: false,
             cert: rsa_idp().cert_pem.clone(),
-            metadata: flows::metadata("Redirect")
+            metadata: setjoin_conformance::identity::metadata("Redirect")
                 .replace("https://idp.idfed3.test", "https://idp.example.test"),
         }
     }
@@ -125,10 +127,7 @@ impl World {
     async fn start(o: Opts) -> Result<Self, Err> {
         Self::start_with(o, None).await
     }
-    async fn start_with(
-        o: Opts,
-        http: Option<Arc<dyn setjoin_identity::rp::Http>>,
-    ) -> Result<Self, Err> {
+    async fn start_with(o: Opts, http: Option<Arc<Recording>>) -> Result<Self, Err> {
         let db = Db::for_case("SAMLACS").expect("assigned disposable DB required");
         let c = db.connect().await?;
         c.query_one(
@@ -165,12 +164,16 @@ impl World {
         .await?;
         let mut config = flows::config()?;
         config.issuer = "mailserver".into();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
         let native = Arc::new(match http {
-            Some(http) => AuthServer::load_with_rp_http(exec, config, http).await?,
+            Some(http) => {
+                let native = AuthServer::load_with_rp_http(exec, config, http.clone()).await?;
+                http.check_fetches("initial registry load");
+                native
+            }
             None => AuthServer::load(exec, config).await?,
         });
-        let srv = auth_server(native, false).await;
+        let srv = auth_server(native).await;
         let audit_base: i64 = c
             .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
             .await?
@@ -218,7 +221,7 @@ impl World {
                 .execute("DELETE FROM sessions WHERE user_id=$1", &[&a.user])
                 .await?;
             cleanup_user_matches(&self.c, a.user).await?;
-            links::cleanup_identity(&self.c, a.user).await?;
+            flows::cleanup_identity(&self.c, a.user).await?;
             self.c
                 .execute(
                     "DELETE FROM identity_auth_link_elevations WHERE user_id=$1",
@@ -445,12 +448,7 @@ async fn sp_initiated_login_mints_a_session_and_is_audited() {
 #[tokio::test]
 async fn sp_initiated_login_works_on_the_normalized_identity_model() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts {
-        normalized: true,
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
+    let mut w = World::start(Opts { ..Opts::default() }).await.unwrap();
     let result = async {
         let user = w.account("samlacs-norm").await?;
         w.link_normalized(user.user, "norm-subject").await?;
@@ -820,7 +818,6 @@ async fn jit_follows_the_oidc_policy_and_creates_one_linked_user() {
     let _serial = SERIAL.lock().await;
     let mut w = World::start(Opts {
         jit: true,
-        normalized: true,
         ..Opts::default()
     })
     .await
@@ -846,7 +843,7 @@ async fn jit_follows_the_oidc_policy_and_creates_one_linked_user() {
         assert_eq!(w.sessions(created).await?, 1);
         w.c.execute("DELETE FROM sessions WHERE user_id=$1", &[&created]).await?;
         w.c.execute("DELETE FROM oauth_tokens WHERE user_id=$1", &[&created]).await?;
-        links::cleanup_identity(&w.c, created).await?;
+        flows::cleanup_identity(&w.c, created).await?;
         // The JIT user and its mailbox, the way fixture::remove clears a fixture account.
         w.c.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM mailbox_audit_log WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id={created}); COMMIT;")).await?;
         w.c.batch_execute(&format!("DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id={created})")).await?;
@@ -860,13 +857,23 @@ async fn jit_follows_the_oidc_policy_and_creates_one_linked_user() {
 
 #[tokio::test]
 async fn an_authenticated_user_links_a_nameid_through_the_acs() {
+    link_nameid(false).await;
+}
+
+#[tokio::test]
+async fn a_held_saml_link_completes_through_the_auth_gateway() {
+    link_nameid(true).await;
+}
+
+async fn link_nameid(through_gateway: bool) {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts {
-        normalized: true,
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
+    let mut w = World::start(Opts { ..Opts::default() }).await.unwrap();
+    let gateway = if through_gateway {
+        Some(common::listener::gateway(w.srv.addr, false).await)
+    } else {
+        None
+    };
+    let completion = gateway.as_ref().map_or(w.srv.addr, |g| g.addr);
     let result = async {
         let user = w.account("samlacs-link").await?;
         let token = flows::access(&w.c, user.user, "aal2", "gofree-samlacs-session").await?;
@@ -890,15 +897,29 @@ async fn an_authenticated_user_links_a_nameid_through_the_acs() {
         let next = completion_of(&r.2);
         let n: i64 = w.c.query_one("SELECT count(*) FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE l.user_id=$1 AND s.kind='saml' AND l.external_subject='linked-subject-9'", &[&user.user]).await?.get(0);
         assert_eq!(n, 0, "nothing is linked until the same-site completion");
+        // Invalid queries must leave the held assertion available to its owner.
+        for suffix in ["%74oken=other", "bad=%FF"] {
+            let bad = request(
+                completion,
+                "GET",
+                &format!("{next}&{suffix}"),
+                String::new(),
+                &[("cookie", &format!("{flow}; access_token={token}"))],
+            )
+            .await?;
+            assert_eq!(bad.0, 400);
+            let error: Value = serde_json::from_str(&bad.2)?;
+            assert_eq!(error["detail"], "invalid identity link flow");
+        }
         // The completion request carries the Strict cookies and finishes the link.
-        let done = request(w.srv.addr, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await?;
+        let done = request(completion, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await?;
         assert_eq!(done.0, 303, "{}", done.2);
         assert_eq!(done.1["location"], "/settings?identity=linked");
         let n: i64 = w.c.query_one("SELECT count(*) FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE l.user_id=$1 AND s.kind='saml' AND l.external_subject='linked-subject-9' AND l.state='active'", &[&user.user]).await?.get(0);
         assert_eq!(n, 1);
         assert_eq!(w.audit().await?, ["saml.acs.link_held", "saml.acs.success"]);
         // Single use: the token and the elevation are spent.
-        let again = request(w.srv.addr, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await?;
+        let again = request(completion, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await?;
         assert_ne!(again.0, 303, "{}", again.2);
         // And the linked NameID now logs in.
         let s3 = start_login(&w).await?;
@@ -907,6 +928,9 @@ async fn an_authenticated_user_links_a_nameid_through_the_acs() {
         Ok::<_, Err>(())
     }
     .await;
+    if let Some(gateway) = gateway {
+        gateway.close().await;
+    }
     w.close().await.unwrap();
     result.unwrap();
 }
@@ -919,6 +943,18 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
     let w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let h = [("content-type", "application/x-www-form-urlencoded")];
+        for raw in [b"SAMLResponse=\xff".to_vec(), b"SAMLResponse=%GG".to_vec()] {
+            let rejected = flows::request_bytes(w.srv.addr, "POST", &acs_path(), raw, &h).await?;
+            common::factors::verify(
+                &acs_path(),
+                rejected,
+                common::factors::problem(400, &acs_path(), "invalid SAML response"),
+            )?;
+        }
+        assert_eq!(
+            w.audit().await?,
+            ["saml.acs.malformed", "saml.acs.malformed"]
+        );
         let r = request(w.srv.addr, "POST", &acs_path(), "SAMLResponse=".into(), &h).await?;
         assert_eq!(r.0, 400);
         let r = request(
@@ -958,7 +994,7 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
         assert_eq!(r.0, 405);
         let audit = w.audit().await?;
         assert!(
-            audit.iter().all(|a| a.starts_with("saml.acs.")) && audit.len() >= 6,
+            audit.iter().all(|a| a.starts_with("saml.acs.")) && audit.len() >= 8,
             "{audit:?}"
         );
         Ok::<_, Err>(())
@@ -972,7 +1008,14 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
 
 struct Recording {
     calls: std::sync::Mutex<Vec<String>>,
+    expected: Vec<String>,
     body: Vec<u8>,
+}
+impl Recording {
+    fn check_fetches(&self, stage: &str) {
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        assert_eq!(calls, self.expected, "{stage}");
+    }
 }
 impl setjoin_identity::rp::Http for Recording {
     fn send(&self, request: hyper::Request<Vec<u8>>) -> setjoin_identity::rp::HttpFuture<'_> {
@@ -982,10 +1025,11 @@ impl setjoin_identity::rp::Http for Recording {
     }
 }
 
-async fn metadata_registered(url: &str, body: Vec<u8>) -> (bool, Vec<String>) {
+async fn metadata_status(url: &str, body: Vec<u8>, expected: &[&str]) -> u16 {
     let _serial = SERIAL.lock().await;
     let http = Arc::new(Recording {
         calls: Default::default(),
+        expected: expected.iter().map(|s| s.to_string()).collect(),
         body,
     });
     let w = World::start_with(
@@ -1001,45 +1045,38 @@ async fn metadata_registered(url: &str, body: Vec<u8>) -> (bool, Vec<String>) {
         .await
         .unwrap();
     w.close().await.unwrap();
-    let calls = http.calls.lock().unwrap().clone();
-    (r.0 == 302, calls)
+    http.check_fetches("LISTEN reconciliation");
+    r.0
 }
 
 #[tokio::test]
 async fn metadata_is_fetched_over_https_only() {
-    let xml = flows::metadata("Redirect").into_bytes();
-    let (ok, calls) = metadata_registered("https://idp.example.test/metadata", xml.clone()).await;
-    assert!(ok && calls.len() == 1, "{calls:?}");
-    let (ok, calls) = metadata_registered("http://idp.example.test/metadata", xml).await;
-    assert!(!ok, "an http metadata URL must not register");
-    assert!(
-        calls.is_empty(),
-        "no request may be sent over http: {calls:?}"
+    let xml = setjoin_conformance::identity::metadata("Redirect").into_bytes();
+    let url = "https://idp.example.test/metadata";
+    assert_eq!(metadata_status(url, xml.clone(), &[url]).await, 302);
+    assert_eq!(
+        metadata_status("http://idp.example.test/metadata", xml, &[]).await,
+        404
     );
 }
 #[tokio::test]
 async fn metadata_fetch_refuses_private_literals_before_any_transport() {
-    let xml = flows::metadata("Redirect").into_bytes();
+    let xml = setjoin_conformance::identity::metadata("Redirect").into_bytes();
     for url in [
         "https://127.0.0.1/md",
         "https://[::1]/md",
         "https://10.1.2.3/md",
         "https://169.254.169.254/latest",
     ] {
-        let (ok, calls) = metadata_registered(url, xml.clone()).await;
-        assert!(
-            !ok && calls.is_empty(),
-            "{url}: registered={ok} calls={calls:?}"
-        );
+        assert_eq!(metadata_status(url, xml.clone(), &[]).await, 404, "{url}");
     }
 }
 #[tokio::test]
 async fn metadata_response_over_one_mebibyte_is_refused() {
-    let mut big = flows::metadata("Redirect");
+    let mut big = setjoin_conformance::identity::metadata("Redirect");
     big.push_str(&" ".repeat((1 << 20) + 1));
-    let (ok, calls) = metadata_registered("https://idp.example.test/big", big.into_bytes()).await;
-    assert_eq!(calls.len(), 1);
-    assert!(!ok, "an oversized metadata document must not register");
+    let url = "https://idp.example.test/big";
+    assert_eq!(metadata_status(url, big.into_bytes(), &[url]).await, 404);
 }
 
 // ---- the replay cache's database posture (R4) ----------------------------------------
@@ -1122,7 +1159,6 @@ async fn a_link_purpose_acs_without_the_strict_cookies_links_and_never_logs_in()
     let _serial = SERIAL.lock().await;
     // JIT is ON: a login-shaped ACS would provision and sign in this unlinked NameID.
     let mut w = World::start(Opts {
-        normalized: true,
         jit: true,
         ..Opts::default()
     })
@@ -1172,12 +1208,7 @@ async fn a_link_purpose_acs_without_the_strict_cookies_links_and_never_logs_in()
 #[tokio::test]
 async fn a_login_purpose_answer_never_completes_a_link() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts {
-        normalized: true,
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
+    let mut w = World::start(Opts { ..Opts::default() }).await.unwrap();
     let result = async {
         let user = w.account("samlacs-purpose").await?;
         // The browser holds a live link flow (Strict cookies) while an ordinary login answers.
@@ -1221,7 +1252,6 @@ async fn a_login_purpose_answer_never_completes_a_link() {
 async fn saml_jit_refuses_an_address_another_user_already_holds() {
     let _serial = SERIAL.lock().await;
     let mut w = World::start(Opts {
-        normalized: true,
         jit: true,
         ..Opts::default()
     })
@@ -1270,7 +1300,7 @@ async fn saml_jit_refuses_an_address_another_user_already_holds() {
 async fn metadata_hostnames_that_resolve_to_private_addresses_are_refused_by_the_client() {
     let _serial = SERIAL.lock().await;
     // `localhost` is a name, not a literal: only the shared post-DNS resolver can refuse it.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = accepted.clone();

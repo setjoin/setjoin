@@ -5,18 +5,19 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 source "$ROOT/deploy/scripts/lib-livekit.sh"
 tmp=$(mktemp -d /tmp/gofree-fed2-render.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-INSTALL_DIR="$tmp/runtime" GATEWAY_ENV="$tmp/gateway.env" CONFIG_ENV="$tmp/config.env" DB_CRED_FILE="$tmp/db.env"
+SETJOIND_AUTH_ENV="$tmp/setjoind-auth.env"
+INSTALL_DIR="$tmp/runtime" SETJOIND_ENV="$tmp/setjoind.env" CONFIG_ENV="$tmp/config.env" DB_CRED_FILE="$tmp/db.env"
 FEDERATION_ENABLED=true FEDERATION_LISTEN_ADDR=127.0.0.1:17443
-render_gateway_unit "$ROOT/deploy/setjoin-gateway.service.template" "$tmp/setjoin-gateway.service"
+render_setjoind_unit "$ROOT/deploy/setjoind.service.template" "$tmp/setjoind.service"
 test -s "$tmp/setjoin-federation.socket"
 grep -qx 'FileDescriptorName=federation' "$tmp/setjoin-federation.socket"
 grep -qx 'ListenStream=127.0.0.1:17443' "$tmp/setjoin-federation.socket"
-grep -qx 'Service=setjoin-gateway.service' "$tmp/setjoin-federation.socket"
-! grep -qx 'Requires=setjoin-federation.socket' "$tmp/setjoin-gateway.service"
-grep -qx 'Wants=setjoin-federation.socket' "$tmp/setjoin-gateway.service"
+grep -qx 'Service=setjoind.service' "$tmp/setjoin-federation.socket"
+! grep -qx 'Requires=setjoin-federation.socket' "$tmp/setjoind.service"
+grep -qx 'Wants=setjoin-federation.socket' "$tmp/setjoind.service"
 # Only the dedicated credential surface reaches the internet-facing process.
-! grep -Eq '^EnvironmentFile=.*(config.env|db.env|db-credentials.env)$' "$tmp/setjoin-gateway.service"
-grep -qx "EnvironmentFile=-$tmp/federation.env" "$tmp/setjoin-gateway.service"
+! grep -Eq '^EnvironmentFile=.*(config.env|db.env|db-credentials.env)$' "$tmp/setjoind.service"
+grep -qx "EnvironmentFile=-$tmp/federation.env" "$tmp/setjoind.service"
 cat > "$CONFIG_ENV" <<'ENV'
 DB_DSN=postgres://app@fixture/db
 DB_DIRECT_DSN=postgres://app@fixture/db
@@ -24,7 +25,6 @@ FEDERATION_LOCAL_DOMAIN=zulu.test
 FEDERATION_CERT=/fixture/leaf.crt
 FEDERATION_KEY=/fixture/leaf.key
 FEDERATION_LISTEN_ADDR=:7443
-GO_WORKERS_OFF=backup-engine,federation-service,federation-residue-reap
 RUST_WORKERS_ON=push-intent-drain,federation-service,federation-residue-reap
 DB_OWNER_DSN=must-not-reach-gateway
 DB_DIRECT_OWNER_DSN=must-not-reach-gateway
@@ -44,7 +44,6 @@ FEDERATION_CERT=/fixture/leaf.crt
 FEDERATION_KEY=/fixture/leaf.key
 FEDERATION_LISTEN_ADDR=:7443
 DB_WORKER_DSN=postgres://worker@fixture/db
-GO_WORKERS_OFF=federation-service,federation-residue-reap
 RUST_WORKERS_ON=federation-residue-reap
 ENV
 diff -u "$tmp/expected.env" "$tmp/federation.env"
@@ -53,6 +52,6 @@ test "$(mode_of "$tmp/federation.env")" = 640
 # Production installation pins root ownership and the runtime read group.
 grep -Fq 'render_federation_env "$FEDERATION_ENV" "$CONFIG_ENV" "$DB_CRED_FILE"' "$ROOT/deploy/scripts/install.sh"
 grep -Fq 'chown root:setjoin "$FEDERATION_ENV"' "$ROOT/deploy/scripts/install.sh"
-RUST_WORKERS_ON=federation-residue-reap AUTHSERVER_URL=http://127.0.0.1:8443 GO_WORKERS_OFF=federation-service,federation-residue-reap render_gateway_env "$GATEWAY_ENV"
-! grep -q '^RUST_WORKERS_ON=' "$GATEWAY_ENV"
+render_setjoind_env "$SETJOIND_ENV"
+test "$(config_env_value "$SETJOIND_ENV" RUST_WORKERS_ON)" = push-intent-drain,federation-service,federation-residue-reap
 echo 'federation installation socket: PASS'

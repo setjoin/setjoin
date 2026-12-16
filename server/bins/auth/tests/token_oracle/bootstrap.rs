@@ -1,16 +1,5 @@
 use super::*;
 const FOREIGN_SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-pub(super) fn timestamp(raw: &Value) -> Result<(), Err> {
-    let raw = raw.as_str().ok_or("missing timestamp")?;
-    let value = raw.parse::<jiff::Timestamp>()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    if (now - value.as_second()).abs() > 30 {
-        return Err(format!("unexpected timestamp: {raw}").into());
-    }
-    Ok(())
-}
 impl Seed {
     pub(super) async fn bootstrap_seed(
         &self,
@@ -25,106 +14,6 @@ impl Seed {
         c.execute("INSERT INTO devices(user_id,device_name,platform,os_version,app_version,fingerprint,hmac_secret_enc,hmac_secret_key_id,last_seen) VALUES($1,'Foreign device','foreign','foreign-os','0.0.1','idlogin3-fingerprint-0123456789abcdef',$2,'v1',now())",&[&self.b.user,&sealed]).await?;
         Ok(())
     }
-    pub(super) fn bootstrap_response(&self, raw: &mut String) -> Result<Option<String>, Err> {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            return Ok(None);
-        };
-        if v.get("device_id").is_none() {
-            return Ok(None);
-        }
-        timestamp(&v["registered_at"])?;
-        let secret = v["hmac_secret"]
-            .as_str()
-            .ok_or("missing device secret")?
-            .to_owned();
-        if !secret.is_empty()
-            && (secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err("device secret is not 32 random bytes in hex".into());
-        }
-        let id = v["device_id"].as_i64().ok_or("invalid device ID")?;
-        if id <= 0 {
-            return Err("invalid device ID".into());
-        }
-        // Keep wire map order; mask only values after validating the independent observation.
-        *raw = raw
-            .replace(
-                &format!("\"device_id\":{id},"),
-                "\"device_id\":\"<device-a>\",",
-            )
-            .replace(v["registered_at"].as_str().unwrap(), "<timestamp>");
-        if !secret.is_empty() {
-            *raw = raw.replace(&secret, "<random-secret>");
-        }
-        Ok(Some(secret))
-    }
-    pub(super) async fn bootstrap_rows(
-        &self,
-        c: &tokio_postgres::Client,
-        keys: &Value,
-        issued: Option<&str>,
-    ) -> Result<Value, Err> {
-        let rows=c.query("SELECT id,user_id,to_jsonb(d)::text,hmac_secret_enc FROM devices d WHERE user_id=ANY($1::bigint[]) ORDER BY user_id,id",&[&vec![self.a.user,self.b.user]]).await?;
-        let mut devices = Vec::new();
-        let mut ids = Vec::new();
-        for row in rows {
-            let id: i64 = row.get(0);
-            let user: i64 = row.get(1);
-            let a = user == self.a.user;
-            ids.push((id, a));
-            let mut v: Value = serde_json::from_str(&row.get::<_, String>(2))?;
-            let enc: Vec<u8> = row.get(3);
-            let plain = setjoin_config_secret::open_column(
-                &enc,
-                keys["secret"].as_str().unwrap().as_bytes(),
-            )?;
-            let expected = if a {
-                issued.ok_or("actor row exists without issued-secret observation")?
-            } else {
-                FOREIGN_SECRET
-            };
-            if plain != expected.as_bytes() {
-                return Err(
-                    "stored envelope does not contain the secret handed to its owner".into(),
-                );
-            }
-            if v["hmac_secret_key_id"] != "v1" {
-                return Err("wrong key version".into());
-            }
-            v["id"] = json!(if a { "<device-a>" } else { "<device-b>" });
-            v["user_id"] = json!(if a { "<actor>" } else { "<foreign>" });
-            v["hmac_secret_enc"] = json!(if a {
-                "<sealed-actor-secret>"
-            } else {
-                "<sealed-foreign-secret>"
-            });
-            for key in ["registered_at", "last_seen", "created_at", "updated_at"] {
-                if let Some(t) = v.get_mut(key).filter(|v| !v.is_null()) {
-                    timestamp(t)?;
-                    *t = json!("<timestamp>");
-                }
-            }
-            devices.push(v);
-        }
-        let raw:String=c.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY device_id,id),'[]')::text FROM device_events e WHERE device_id=ANY($1::bigint[])",&[&ids.iter().map(|(id,_)|*id).collect::<Vec<_>>()]).await?.get(0);
-        let mut events: Value = serde_json::from_str(&raw)?;
-        for e in events.as_array_mut().unwrap() {
-            let a = ids
-                .iter()
-                .find(|(id, _)| Some(*id) == e["device_id"].as_i64())
-                .ok_or("foreign event row")?
-                .1;
-            e["device_id"] = json!(if a { "<device-a>" } else { "<device-b>" });
-            e["id"] = json!("<event-id>");
-            for key in ["created_at", "occurred_at"] {
-                if let Some(t) = e.get_mut(key).filter(|v| !v.is_null()) {
-                    timestamp(t)?;
-                    *t = json!("<timestamp>");
-                }
-            }
-        }
-        Ok(json!({"devices":devices,"device_events":events}))
-    }
     pub(super) async fn bootstrap_cleanup(&self, c: &tokio_postgres::Client) -> Result<(), Err> {
         c.batch_execute(&format!("BEGIN;SET LOCAL session_replication_role=replica;DELETE FROM device_events WHERE device_id IN (SELECT id FROM devices WHERE user_id IN ({},{}));DELETE FROM devices WHERE user_id IN ({},{});COMMIT;",self.a.user,self.b.user,self.a.user,self.b.user)).await?;
         c.execute(
@@ -133,5 +22,105 @@ impl Seed {
         )
         .await?;
         Ok(())
+    }
+}
+
+impl Scenario<'_>{
+    async fn envelope(&self,owner:i64,id:i64,expected:&str)->Result<(),Err>{
+        let row=self.c.query_one("SELECT hmac_secret_enc FROM devices WHERE user_id=$1 AND id=$2 AND hmac_secret_key_id='v1'",&[&owner,&id]).await?;
+        let sealed:Vec<u8>=row.get(0);
+        let keys:Value=serde_json::from_str(include_str!("../../../../tests/conformance/identity-login/keys.json"))?;
+        let plain=setjoin_config_secret::open_column(&sealed,keys["secret"].as_str().unwrap().as_bytes())?;
+        if plain!=expected.as_bytes(){return Err("device secret and sealed envelope disagree".into());}
+        Ok(())
+    }
+
+    pub(super) async fn bootstrap(&self,step:usize,raw:&str,wanted:&mut Value,after:&Value)->Result<Expected,Err>{
+        let other=self.seed.b.user;
+        let foreign=check::row_mut(&mut wanted["desktop"],"user_id",&json!(other))?;
+        self.envelope(other,foreign["id"].as_i64().ok_or("no other device")?,FOREIGN_SECRET).await?;
+        match self.kind{
+            "cookie"|"revoked"|"bound"=>return Ok(factors::unauthorized()),
+            "unauthenticated"=>return Ok(problem(401,"","Unauthorized")),
+            "invalid-input"=>return Ok(problem(400,self.path,"fingerprint and platform are required")),
+            "field-type"|"malformed"|"null"|"trailing"|"oversized"|"unicode-surrogate"=>return Ok(problem(400,self.path,"Invalid request body")),
+            "short-fingerprint"|"long-fingerprint"|"fault"=>return Ok(problem(500,self.path,"Device registration failed")),
+            "cross-tenant"|"repeat"|"success"=>{}
+            _=>unreachable!()
+        }
+        let body:Value=serde_json::from_str(raw)?;
+        let secret=body["hmac_secret"].as_str().ok_or("missing device registration field")?;
+        let registered=timestamp(&body["registered_at"],self.started)?;
+        let owner=self.seed.a.user;
+        let mut rows=after["desktop"].clone();
+        let actual=check::row_mut(&mut rows,"user_id",&json!(owner))?;
+        let last_seen=&actual["last_seen"];
+        let seen=timestamp(last_seen,self.started)?;
+        if registered<seen{return Err("registration predates the stored device".into())}
+        let id=if step==0{
+            if secret.len()!=64||!secret.bytes().all(|b|b.is_ascii_hexdigit())||secret==FOREIGN_SECRET{
+                return Err("invalid generated device secret".into());
+            }
+            let id = self.created_device(actual, wanted)?;
+            self.envelope(owner,id,secret).await?;
+            id
+        }else{
+            if !secret.is_empty(){return Err("registration repeated the device secret".into())}
+            let device=check::row_mut(&mut wanted["desktop"],"user_id",&json!(owner))?;
+            if device["last_seen"]==*last_seen{return Err("repeat did not advance last_seen".into())}
+            device["last_seen"]=last_seen.clone();
+            device["id"].as_i64().unwrap()
+        };
+        self.registration_event(id,last_seen,wanted,after)?;
+        Ok(outcome::wire(201,json!({"device_id":id,"hmac_secret":secret,"registered_at":body["registered_at"]})))
+    }
+
+    fn created_device(&self, actual: &Value, wanted: &mut Value) -> Result<i64, Err> {
+        let owner = self.seed.a.user;
+        let last_seen = &actual["last_seen"];
+        let devices = wanted["desktop"].as_array_mut().unwrap();
+        let id = fresh_id(actual, devices.last())?;
+        devices.push(json!({"id":id,"user_id":owner,"device_name":"Oracle device","platform":"desktop","os_version":"oracle-os",
+                "app_version":"1.2.3","fingerprint":"idlogin3-fingerprint-0123456789abcdef","hmac_secret":null,
+                "hmac_secret_enc":actual["hmac_secret_enc"],"hmac_secret_key_id":"v1","compliance_status":"unknown",
+                "wipe_requested":false,"created_at":last_seen,"updated_at":last_seen,"last_seen":last_seen,"push_token_enc":null,
+                "push_provider":null,"device_public_key":null,"push_enabled":true,"revoked_at":null,"enroll_state":"unenrolled",
+                "enrolled_by":null,"approved_by":null,"approved_at":null,"credential_kind":"hmac"}));
+        Ok(id)
+    }
+
+    fn registration_event(
+        &self,
+        id: i64,
+        last_seen: &Value,
+        wanted: &mut Value,
+        after: &Value,
+    ) -> Result<(), Err> {
+        let events = wanted["events"].as_array_mut().unwrap();
+        let event = &after["events"][events.len()];
+        let event_id = fresh_id(event, events.last())?;
+        events.push(json!({"id":event_id,"device_id":id,"event_type":"registered","severity":"info","details":{},
+            "event_data":{"platform":"desktop","os_version":"oracle-os","app_version":"1.2.3"},
+            "occurred_at":last_seen,"created_at":last_seen}));
+        Ok(())
+    }
+
+    pub(super) fn interrupted_registration(
+        &self,
+        wanted: &mut Value,
+        after: &Value,
+    ) -> Result<(), Err> {
+        let mut rows = after["desktop"].clone();
+        let actual = check::row_mut(&mut rows, "user_id", &json!(self.seed.a.user))?;
+        let last_seen = &actual["last_seen"];
+        timestamp(last_seen, self.started)?;
+        let sealed = actual["hmac_secret_enc"]
+            .as_str()
+            .ok_or("missing device envelope")?;
+        if !sealed.starts_with("\\x454b3031") || sealed == wanted["desktop"][0]["hmac_secret_enc"] {
+            return Err("expected a new EK01 device envelope".into());
+        }
+        let id = self.created_device(actual, wanted)?;
+        self.registration_event(id, last_seen, wanted, after)
     }
 }

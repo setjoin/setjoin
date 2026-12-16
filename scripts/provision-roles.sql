@@ -125,20 +125,6 @@ END
 $$;
 ALTER ROLE setjoin_worker NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE;
 
--- setjoin_updater — the host coordinator's narrow database identity. It has no
--- table, sequence, schema-create, role-management, owner, or BYPASSRLS grant.
--- V178 reducer footers grant only the exact claim/progress/complete/read
--- functions needed by the compiled updater. LOGIN is enabled so systemd can
--- supply a dedicated root-readable credential out of band.
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_updater') THEN
-    CREATE ROLE setjoin_updater LOGIN;
-  END IF;
-END
-$$;
-ALTER ROLE setjoin_updater NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
-
 -- apply_worker_ownership() transfers SECURITY DEFINER reducer ownership from
 -- the migration identity to the isolated BYPASSRLS worker. PostgreSQL permits
 -- ALTER FUNCTION ... OWNER TO only when the current owner can SET ROLE to the
@@ -156,10 +142,6 @@ GRANT setjoin_worker TO setjoin_owner;
 
 GRANT USAGE ON SCHEMA public TO setjoin_app, setjoin_worker;
 
--- USAGE permits resolving the three explicitly granted updater functions; it
--- does not permit creating objects or reading any table.
-GRANT USAGE ON SCHEMA public TO setjoin_updater;
-
 GRANT SELECT, INSERT, UPDATE, DELETE
   ON ALL TABLES IN SCHEMA public
   TO setjoin_app, setjoin_worker;
@@ -172,34 +154,58 @@ GRANT EXECUTE
   ON ALL FUNCTIONS IN SCHEMA public
   TO setjoin_app, setjoin_worker;
 
--- PostgreSQL grants new functions to PUBLIC by default. That would let the
--- narrow updater role execute arbitrary reducers merely through membership in
--- PUBLIC. Remove that ambient capability; app/worker retain their explicit
--- runtime grant above, while the exact updater grant list is restored below.
+-- Keep runtime execution explicit. The exceptions below must follow this pass.
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
 
-DO $$
-DECLARE
-  v_func regprocedure;
+-- The history and evidence tables must stay protected after the blanket grants.
+DO $recovery_acl$
 BEGIN
-  FOR v_func IN
-    SELECT to_regprocedure(signature)
-      FROM (VALUES
-        ('public.upgrade_intent_claim(bigint,bigint,text,uuid)'),
-        ('public.upgrade_intent_progress(bigint,bigint,text,uuid,text,text,jsonb)'),
-        ('public.upgrade_intent_complete(bigint,bigint,text,uuid,text,text,jsonb)')
-      ) AS exact_updater(signature)
-     WHERE to_regprocedure(signature) IS NOT NULL
-  LOOP
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM setjoin_app',v_func::text);
-    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_updater',v_func::text);
-  END LOOP;
-  v_func := to_regprocedure('public.upgrade_intent_read(bigint)');
-  IF v_func IS NOT NULL THEN
-    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_updater',v_func::text);
-  END IF;
-END
-$$;
+    IF to_regclass('public.upgrade_history') IS NOT NULL THEN
+        REVOKE ALL ON public.upgrade_history FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT SELECT ON public.upgrade_history TO setjoin_app, setjoin_worker;
+        REVOKE ALL ON SEQUENCE public.upgrade_history_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT SELECT ON SEQUENCE public.upgrade_history_id_seq TO setjoin_worker;
+    END IF;
+    IF to_regclass('public.installation_identity') IS NOT NULL THEN
+        REVOKE ALL ON public.installation_identity, public.schema_migration_evidence,
+            public.backup_recovery_sets, public.backup_restore_proofs FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT SELECT ON public.installation_identity, public.schema_migration_evidence TO setjoin_worker;
+        GRANT SELECT, INSERT ON public.backup_recovery_sets, public.backup_restore_proofs TO setjoin_worker;
+        -- FOR SHARE serializes proof registration with invalidation.
+        GRANT UPDATE(status) ON public.backup_recovery_sets TO setjoin_worker;
+        REVOKE ALL ON FUNCTION public.backup_upgrade_input() FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION public.backup_upgrade_input() TO setjoin_owner;
+        REVOKE ALL ON FUNCTION public.backup_require_authority(bigint) FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_mailbox_insert_sync()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_mailbox_insert_sync() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_mailbox_delete_guard()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_mailbox_delete_guard() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_mailbox_update_sync()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_mailbox_update_sync() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.mailbox_lifecycle_alias_sync()') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.mailbox_lifecycle_alias_sync() FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.ensure_default_admin(text,text)') IS NOT NULL THEN
+        DECLARE
+            v_admin_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+        BEGIN
+            IF NOT v_admin_create THEN
+                GRANT CREATE ON SCHEMA public TO setjoin_worker;
+            END IF;
+            ALTER FUNCTION public.ensure_default_admin(text,text) OWNER TO setjoin_worker;
+            IF NOT v_admin_create THEN
+                REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+            END IF;
+        END;
+        REVOKE ALL ON FUNCTION public.ensure_default_admin(text,text) FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION public.ensure_default_admin(text,text) TO setjoin_owner;
+    END IF;
+END;
+$recovery_acl$;
 
 -- R4 webhook publication is a cross-tenant worker protocol. Keep the exact
 -- reducer family off the app credential after the broad compatibility grant;
@@ -215,6 +221,9 @@ BEGIN
         ('public.webhook_migration_terminal_publish(bigint,text)'),
         ('public.webhook_mail_committed_publish(bigint,text,text,text,text,integer)'),
         ('public.smtp_inbound_deliver(jsonb,text,text)'),
+        -- #779 settlement and channel governance use worker transactions.
+        ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)'),
+        ('public.rust_chat_classify_channel(bigint,bigint,text,integer,text)'),
         ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)'),
         ('public.webhook_publication_claim(uuid,integer)'),
         ('public.webhook_publication_fanout(bigint,uuid)'),
@@ -222,6 +231,13 @@ BEGIN
         ('public.webhook_publication_prune(integer,integer)'),
         ('public.webhook_delivery_claim(uuid,integer,text)'),
         ('public.webhook_delivery_complete(bigint,uuid,boolean,boolean,integer,text,integer,text)'),
+        -- The delivery workers own dispatch, settlement and effect keys.
+        ('public.federation_ack(text,bigint)'),
+        ('public.federation_outbox_operation(public.federation_outbox)'),
+        ('public.webhook_delivery_operation(public.webhook_deliveries)'),
+        ('public.webhook_delivery_payload(public.webhook_deliveries)'),
+        ('public.webhook_delivery_guard()'),
+        ('public.webhook_delivery_settle(bigint,uuid,boolean,boolean,integer,text,integer,text,uuid,boolean)'),
         -- L2-C4 (V253): the security-event outbox enqueue is the single writer
         -- of the FORCE-RLS-deny-all security_event_outbox. It deliberately
         -- avoids apply_worker_ownership (whose contract grants setjoin_app
@@ -248,7 +264,7 @@ BEGIN
         -- every one of them. Registering the exact signatures here makes the
         -- worker-only denial survive every reprovisioning run. Signatures
         -- MUST stay byte-identical to the SQL definitions
-        -- (sql/auth/reducers: lockout_accessors.sql, lockout_escalate.sql,
+        -- (sql/reducers: lockout_accessors.sql, lockout_escalate.sql,
         -- prune_lockouts.sql, push_lockout_accessors.sql,
         -- recovery_budget_accessors.sql). Astra impl-r2 P2:
         -- lockout_list gained its p_sort/p_dir arguments and lockout_count is
@@ -281,6 +297,8 @@ BEGIN
         ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'),
         -- #473: bounded retention sweep for rust_operation_receipts (worker-only).
         ('public.prune_rust_operation_receipts(integer)'),
+        ('public.prune_rule_applications(integer)'),
+        ('public.rule_rescue_deferred_reply()'),
         -- #546c: worker/admin-only system_config & outbound_queue owning reducers.
         ('public.rust_system_config_upsert_batch(text[],text[],text)'),
         ('public.rust_system_config_upsert(text,text,boolean)'),
@@ -373,6 +391,10 @@ BEGIN
         ('public.search_purge_evict_trg_fn()'),
         -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
         ('public.rust_identity_webauthn_replays_prune(integer)'),
+        -- #769: historical admin policy replay uses an audited org-wide read.
+        ('public.admin_transport_replay(jsonb,jsonb)'),
+        ('public.admin_dlp_replay(text[],text[],real,text[],bigint,text)'),
+        ('public.dlp_candidate_reason(text[],text[],real,text[],bigint,text,text,text,jsonb)'),
         -- #763: switch readiness and the audited switch writer use the admin transaction credential.
         ('public.admin_switch_readiness()'),
         ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),
@@ -419,6 +441,8 @@ END $$;
 
 -- Rust commit receipts are system metadata, owned by the DDL credential even
 -- on a fresh cluster where V276 ran before roles existed. No user data / RLS.
+-- Table-level SELECT/INSERT also cover the optional V335 payload_digest UUID
+-- and remain valid when provisioning the preceding schema.
 -- The blanket table GRANT above re-widens UPDATE/DELETE whenever this script
 -- runs after V276/V284, so the V284 narrowing is restated here (idempotent; #473).
 DO $$ BEGIN
@@ -535,9 +559,19 @@ BEGIN
   END LOOP;
 END $$;
 
--- Restore SELECT-only sweep access after blanket runtime grants.
+-- Restore restricted application access after blanket runtime grants.
 DO $$
 BEGIN
+  IF to_regclass('public.blob_dedup_uploads') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.blob_dedup_uploads FROM PUBLIC, setjoin_app;
+    GRANT SELECT, INSERT ON public.blob_dedup_uploads TO setjoin_app, setjoin_worker;
+  END IF;
+  IF to_regclass('public.rule_applications') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.rule_applications TO setjoin_app;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.rule_applications TO setjoin_worker;
+  END IF;
   IF to_regclass('public.rules_retro_sweeps') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rules_retro_sweeps FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.rules_retro_sweeps TO setjoin_app;
@@ -691,3 +725,46 @@ BEGIN
     END LOOP;
   END;
 END $$;
+
+-- V334. Repeat after both the fresh loader and package repair pass. Keep
+-- policies command-only for the application and archived records read-only
+-- for the worker. Do nothing on databases still running an earlier version.
+DO $governance$
+BEGIN
+  IF to_regclass('public.retired_approval_records') IS NOT NULL THEN
+    REVOKE ALL ON public.retired_approval_records FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT ON public.retired_approval_records TO setjoin_worker;
+  END IF;
+  IF to_regclass('public.approval_policy_generations') IS NOT NULL THEN
+    REVOKE ALL ON public.approval_policy_generations FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, UPDATE(generation) ON public.approval_policy_generations TO setjoin_worker;
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.approval_policies FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.trg_approval_request_revision() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.approval_expire_due() FROM PUBLIC, setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.approval_expire_due() TO setjoin_worker;
+  END IF;
+END;
+$governance$;
+
+-- V335 MAM invokers. Keep the same ownership on fresh loads and repairs.
+DO $mam$
+DECLARE v_fn text;
+BEGIN
+  IF to_regprocedure('public.rust_mam_device_reachable(bigint,bigint)') IS NOT NULL THEN
+    FOREACH v_fn IN ARRAY ARRAY[
+      'public.rust_mam_notify(bigint,bigint,text)',
+      'public.rust_mam_device_reachable(bigint,bigint)',
+      'public.rust_mam_global_policy_set(jsonb)',
+      'public.rust_mam_group_policy_set(text,bigint,jsonb)',
+      'public.rust_mam_group_policy_delete(text,bigint,text)',
+      'public.rust_mam_device_policy_set(bigint,bigint,jsonb)',
+      'public.rust_mam_device_policy_delete(bigint,text,bigint)',
+      'public.rust_mam_device_event(bigint,bigint,boolean)'
+    ] LOOP
+      EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_owner', v_fn);
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_fn);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_fn);
+    END LOOP;
+  END IF;
+END;
+$mam$;

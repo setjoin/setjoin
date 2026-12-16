@@ -397,19 +397,6 @@
     ]
   },
   {
-    "name": "b-upgrade-status",
-    "args": [
-      "upgrade",
-      "status",
-      "--json"
-    ],
-    "responses": [
-      {
-        "body": "{\"history\":[],\"current\":null}"
-      }
-    ]
-  },
-  {
     "name": "b-audit-export",
     "args": [
       "audit",
@@ -421,57 +408,6 @@
         "headers": {
           "Content-Type": "text/csv"
         }
-      }
-    ]
-  },
-  {
-    "name": "b-upgrade-history",
-    "args": [
-      "upgrade",
-      "history"
-    ],
-    "responses": [
-      {
-        "body": "{\"history\":[{\"createdAt\":\"now\",\"intentId\":\"4\",\"releaseId\":\"r1\",\"state\":\"verified\"}]}"
-      }
-    ]
-  },
-  {
-    "name": "b-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "--json",
-      "7",
-      "--interval",
-      "250ms",
-      "--timeout",
-      "1s"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"queued\",\"updatedAt\":\"one\"}"
-      },
-      {
-        "body": "{\"state\":\"verified\",\"updatedAt\":\"two\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel",
-      "--json",
-      "7",
-      "--generation",
-      "3",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"cancelled\"}"
       }
     ]
   },
@@ -489,24 +425,6 @@
       {
         "body": "{\"chain\":[{\"id\":2,\"valid\":true},{\"id\":3,\"valid\":false}]}"
       }
-    ]
-  },
-  {
-    "name": "b-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "7",
-      "--output",
-      "$HOME/diagnostics.json"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"verified\"}"
-      }
-    ],
-    "capture_files": [
-      "diagnostics.json"
     ]
   },
   {
@@ -1665,11 +1583,7 @@
       "--reason",
       "operator request"
     ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
+    "responses": []
   },
   {
     "name": "b-office-recover",
@@ -1685,11 +1599,7 @@
       "--reason",
       "operator request"
     ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
+    "responses": []
   },
   {
     "name": "b-office-doctor",
@@ -2981,69 +2891,6 @@
       "mailbox",
       "purge-execute",
       "00000000-0000-4000-8000-000000000001",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-help-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "7",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "7",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-duration-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "7",
-      "--interval=not-a-duration"
-    ]
-  },
-  {
-    "name": "b-flag-help-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel",
-      "7",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel",
-      "7",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-help-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "7",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "7",
       "--unrecognized-option"
     ]
   },
@@ -4806,30 +4653,6 @@
     ]
   },
   {
-    "name": "b-flag-help-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-int64-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--generation=not-an-integer"
-    ]
-  },
-  {
     "name": "b-flag-help-office-configure",
     "args": [
       "office",
@@ -4898,30 +4721,6 @@
     "args": [
       "office",
       "activate",
-      "--generation=not-an-integer"
-    ]
-  },
-  {
-    "name": "b-flag-help-office-install",
-    "args": [
-      "office",
-      "install",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-office-install",
-    "args": [
-      "office",
-      "install",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-int64-office-install",
-    "args": [
-      "office",
-      "install",
       "--generation=not-an-integer"
     ]
   },
@@ -6144,34 +5943,6 @@
     ]
   },
   {
-    "name": "b-json-upgrade-status",
-    "args": [
-      "upgrade",
-      "status",
-      "--json",
-      "--"
-    ],
-    "responses": [
-      {
-        "body": "{\"history\":[],\"current\":null}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-upgrade-status",
-    "args": [
-      "upgrade",
-      "status",
-      "--quiet",
-      "--"
-    ],
-    "responses": [
-      {
-        "body": "{\"history\":[],\"current\":null}"
-      }
-    ]
-  },
-  {
     "name": "b-json-audit-export",
     "args": [
       "audit",
@@ -6203,156 +5974,6 @@
           "Content-Type": "text/csv"
         }
       }
-    ]
-  },
-  {
-    "name": "b-json-upgrade-history",
-    "args": [
-      "upgrade",
-      "history",
-      "--json",
-      "--"
-    ],
-    "responses": [
-      {
-        "body": "{\"history\":[{\"createdAt\":\"now\",\"intentId\":\"4\",\"releaseId\":\"r1\",\"state\":\"verified\"}]}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-upgrade-history",
-    "args": [
-      "upgrade",
-      "history",
-      "--quiet",
-      "--"
-    ],
-    "responses": [
-      {
-        "body": "{\"history\":[{\"createdAt\":\"now\",\"intentId\":\"4\",\"releaseId\":\"r1\",\"state\":\"verified\"}]}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "--json",
-      "--",
-      "7",
-      "--interval",
-      "250ms",
-      "--timeout",
-      "1s"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"queued\",\"updatedAt\":\"one\"}"
-      },
-      {
-        "body": "{\"state\":\"verified\",\"updatedAt\":\"two\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "--quiet",
-      "--",
-      "7",
-      "--interval",
-      "250ms",
-      "--timeout",
-      "1s"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"queued\",\"updatedAt\":\"one\"}"
-      },
-      {
-        "body": "{\"state\":\"verified\",\"updatedAt\":\"two\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel",
-      "--json",
-      "--",
-      "7",
-      "--generation",
-      "3",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"cancelled\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel",
-      "--quiet",
-      "--",
-      "7",
-      "--generation",
-      "3",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"cancelled\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "--json",
-      "--",
-      "7",
-      "--output",
-      "$HOME/diagnostics.json"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"verified\"}"
-      }
-    ],
-    "capture_files": [
-      "diagnostics.json"
-    ]
-  },
-  {
-    "name": "b-quiet-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "--quiet",
-      "--",
-      "7",
-      "--output",
-      "$HOME/diagnostics.json"
-    ],
-    "responses": [
-      {
-        "body": "{\"state\":\"verified\"}"
-      }
-    ],
-    "capture_files": [
-      "diagnostics.json"
     ]
   },
   {
@@ -8630,94 +8251,6 @@
     "responses": [
       {
         "body": "{\"active\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-office-install",
-    "args": [
-      "office",
-      "install",
-      "--json",
-      "--yes",
-      "--",
-      "--generation",
-      "1",
-      "--ingress",
-      "{\"hostname\":\"office.example.test\"}",
-      "--idempotency-key",
-      "00000000-0000-4000-8000-000000000001",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-office-install",
-    "args": [
-      "office",
-      "install",
-      "--quiet",
-      "--yes",
-      "--",
-      "--generation",
-      "1",
-      "--ingress",
-      "{\"hostname\":\"office.example.test\"}",
-      "--idempotency-key",
-      "00000000-0000-4000-8000-000000000001",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--json",
-      "--yes",
-      "--",
-      "--operation",
-      "00000000-0000-4000-8000-000000000001",
-      "--generation",
-      "1",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--quiet",
-      "--yes",
-      "--",
-      "--operation",
-      "00000000-0000-4000-8000-000000000001",
-      "--generation",
-      "1",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
       }
     ]
   },
@@ -11597,24 +11130,6 @@
     ]
   },
   {
-    "name": "b-denial-upgrade-status",
-    "args": [
-      "upgrade",
-      "status",
-      "--json"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
     "name": "b-denial-audit-export",
     "args": [
       "audit",
@@ -11629,92 +11144,6 @@
         },
         "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
       }
-    ]
-  },
-  {
-    "name": "b-denial-upgrade-history",
-    "args": [
-      "upgrade",
-      "history"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-denial-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch",
-      "--json",
-      "7",
-      "--interval",
-      "250ms",
-      "--timeout",
-      "1s"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-denial-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel",
-      "--json",
-      "7",
-      "--generation",
-      "3",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-denial-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "7",
-      "--output",
-      "$HOME/diagnostics.json"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ],
-    "capture_files": [
-      "diagnostics.json"
     ]
   },
   {
@@ -12968,58 +12397,6 @@
       "00000000-0000-4000-8000-000000000001",
       "--scope",
       "{\"domainIds\":[7]}",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-denial-office-install",
-    "args": [
-      "office",
-      "install",
-      "--yes",
-      "--",
-      "--generation",
-      "1",
-      "--ingress",
-      "{\"hostname\":\"office.example.test\"}",
-      "--idempotency-key",
-      "00000000-0000-4000-8000-000000000001",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-denial-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--yes",
-      "--",
-      "--operation",
-      "00000000-0000-4000-8000-000000000001",
-      "--generation",
-      "1",
       "--reason",
       "operator request"
     ],
@@ -14297,13 +13674,6 @@
     ]
   },
   {
-    "name": "b-unknown-upgrade",
-    "args": [
-      "upgrade",
-      "unsupported"
-    ]
-  },
-  {
     "name": "b-unknown-ca",
     "args": [
       "ca",
@@ -14441,27 +13811,6 @@
     "args": [
       "mailbox",
       "purge-execute"
-    ]
-  },
-  {
-    "name": "b-missing-upgrade-watch",
-    "args": [
-      "upgrade",
-      "watch"
-    ]
-  },
-  {
-    "name": "b-missing-upgrade-cancel",
-    "args": [
-      "upgrade",
-      "cancel"
-    ]
-  },
-  {
-    "name": "b-missing-upgrade-diagnostics",
-    "args": [
-      "upgrade",
-      "diagnostics"
     ]
   },
   {
@@ -14949,13 +14298,6 @@
     ]
   },
   {
-    "name": "b-missing-office-recover",
-    "args": [
-      "office",
-      "recover"
-    ]
-  },
-  {
     "name": "b-missing-office-configure",
     "args": [
       "office",
@@ -14974,13 +14316,6 @@
     "args": [
       "office",
       "activate"
-    ]
-  },
-  {
-    "name": "b-missing-office-install",
-    "args": [
-      "office",
-      "install"
     ]
   },
   {
@@ -15403,29 +14738,6 @@
       },
       {
         "body": "{\"sourceKey\":\"directory\",\"state\":\"active\",\"generation\":\"4\",\"replayed\":false,\"secretName\":\"bindPassword\",\"secretConfigured\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-upgrade-diagnostics-existing-file",
-    "args": [
-      "upgrade",
-      "diagnostics",
-      "7",
-      "--output",
-      "$HOME/report.json"
-    ],
-    "files": {
-      "report.json": "keep original\n"
-    },
-    "capture_files": [
-      "report.json"
-    ],
-    "artifact_temp_errors": true,
-    "no_artifact_temps": true,
-    "responses": [
-      {
-        "body": "{\"state\":\"verified\"}"
       }
     ]
   },

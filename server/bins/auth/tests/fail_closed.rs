@@ -1,7 +1,6 @@
-//! #454/#455: identity reads that fail must refuse, never answer "no MFA", "no risk",
-//! "not common" or verify against an empty TOTP key (security Go bugs fixed in Rust; see
-//! tests/conformance/identity-{login,mfa,webauthn,rp}/divergences.json). Faults revoke SELECT
-//! from the request role through `common/revoke.rs`; cleanup always runs before assertions.
+//! Identity read failures must deny access without treating missing data
+//! as a negative lookup or verifying an empty TOTP key (#454, #455).
+//! Revoke SELECT through common/revoke.rs and restore it before assertions.
 use crate::common;
 use crate::revoke;
 use http_body_util::BodyExt;
@@ -781,7 +780,7 @@ struct TotpSeen {
     failures: i32,
 }
 
-/// Test-only helper mirroring frozen Go's empty-key TOTP generator (#458).
+/// Produce the empty-key code that the verifier must reject (#458).
 fn legacy_empty_key_totp(unix: i64) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &[]);
     let counter = (unix / 30) as u64;

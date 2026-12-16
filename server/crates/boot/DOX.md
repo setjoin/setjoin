@@ -1,19 +1,14 @@
 # Server boot (#415)
 
-Owning implementation: `src/`; process/seed oracle: `tests/recorded.rs` and
-`tests/oracle/`; gateway wiring is checked by its `tests/boot.rs`.
-The complete sequence is integrated; the immutable fault/effect matrix qualifies
-each stage separately. The boot runs before local listeners or shared-effect workers.
-The bare front door without a database retains its existing process contract.
-
-Frozen authority is `mailserver/cmd/mailserverd/main.go`,
-`internal/startup/`, `internal/geoip/`, and
-`internal/admin/config_store.go`. Compare log **level and stable message**, exit
-status, storage operations, secret-file shape/mode, and normalized SQL effects.
-Random keys, timestamps, and backend-specific error details are not goldens.
+The startup sequence in `src/` runs before local listeners or shared-effect
+workers. A bare front door without a database retains its existing process contract.
+`tests/recorded.rs` exercises the public startup path in a child process.
+`tests/boot/process.py` checks each ordered log level and stable message, exit
+status, storage operation, secret-file contents and mode, and database effects
+against the startup rules below. The gateway's `tests/boot.rs` checks wiring.
 
 Order: GeoIP ensure/validated open; request/worker/owner connection creation;
-schema version (compiled migration catalog, newer databases allowed); S3 client
+schema version (compiled migration catalog, exact ledger for strict startup); S3 client
 configuration validation; native-RLS catalogs; current/next monthly partitions;
 crash recovery and optional admin report; WORM-aware bucket creation; stale
 multipart cleanup; MinIO connectivity/health row; WORM policy; config.env;
@@ -23,11 +18,11 @@ transactions. No worker transfer flags select boot steps.
 Credentials: `AppPool` handles schema/RLS, health/config/toggles. `WorkerPool` handles recovery and report transactions. The fixed `MonthlyPartitions` operation uses the optional owner DSN for
 partition DDL (skipped when `DB_OWNER_DSN` is unset per DEPLOY-004 so runtime units
 never attempt DDL as `setjoin_app`, #297); worker DSN for cross-tenant recovery/report.
-No SET ROLE. Recovery and report call existing reducers. Config upgrades lock Go's
+No SET ROLE. Recovery and report call existing reducers. Config upgrades lock
 candidate rows, authenticate all existing envelopes before writes, seal through
 `setjoin-config-secret`, and apply the batch through a reducer. A failed batch rolls back.
 
-Post-Go fixes (#297): fatal boot refusals (DB pools, S3 init, partition ensure, startup
+Fatal boot refusals (#297) (DB pools, S3 init, partition ensure, startup
 recovery, WORM init, toggle init, security seed tripwire, schema/RLS/config.env/EK01 errors)
 all exit **1** (never 0). Stale multipart cleanup aborts only each stale upload's specific
 `upload_id` without re-listing or aborting fresher concurrent uploads for the same key.
@@ -37,30 +32,65 @@ raises on non-benign DDL errors (such as `42501` insufficient privilege). `secre
 preserves an active env `DB_ENCRYPTION_KEY` when generating `config.env`, and `upgrade::run`
 uses the freshly generated key when `DB_ENCRYPTION_KEY` is unset so next-boot reloads succeed.
 Non-fatal warnings (stale-upload listing/abort, MinIO ping, health recording, recovery-report
-mail, GeoIP failures) still log and continue. `tests/oracle/oracle.py` keeps immutable
-`goldens.json` intact while strictly asserting `#297` post-Go contracts.
+mail, GeoIP failures) still log and continue.
 
 Verification: `cargo test --locked -p setjoin-boot --test recorded --
---test-threads=1`, gateway `--test boot`, and pgTAP
+--test-threads=1`, gateway `--test suite_misc boot::`, and pgTAP
 `boot_config_secret_apply.pg` / `startup_recovery.pg`; use the disposable DSNs
-and `REQUIRE_DB=1`. Replay requires Python 3 and psql; Go is never replayed.
-The 58 recorded cases cover per-stage faults, database effects, report mail,
+and `REQUIRE_DB=1`. The child process tests use Python 3, psql and OpenSSL.
+The 58 inputs in `tests/boot/cases.json` cover per-stage faults, database effects, report mail,
 credential tags, authenticated secret upgrades, repeated boots and GeoIP input
 authority. `tests/process-lane.py --output OWNED_DIRECTORY [--resume]` builds
-and serially runs the 54 affected gateway process targets with all four DSNs;
-resume receipts bind the executable, runtime fixtures, runner, test arguments,
+and serially runs the process checks in `tests/process-targets.json` with five disposable DSNs. Cargo metadata
+identifies the standalone targets and consolidated suites. Each label runs
+exactly its own listed cases. Use repeated `--only LABEL` flags for a subset.
+Resume requires a complete pass for that exact selection. The
+receipts bind both the `setjoind` host and the test executable, runtime fixtures, runner, test arguments,
 toolchain and database. Output is uncaptured so skip markers remain visible.
-No ignored/zero-test/DB-SKIP/GOLDEN-SKIP result counts as passing evidence.
+Empty, ignored or skipped results fail the lane.
 
-Recording: `tests/oracle/build-recorder.sh NEW_DIRECTORY` builds the frozen-Go
-adapter in the CI image (optional `BOOT_GO_CACHE` retains its build cache).
-`tests/oracle/record.sh RECORDER NEW_JSON [--case ID]` captures real process
-exit/logs, SQL effects and S3 operations. `append.py NEW_JSON` only appends new
-cases and refuses changing any existing golden. `go_source`/`recordings` retain
-source provenance, including adapter/case/harness SHA-256 per recording.
 Fixture-only `BOOT_DECRYPT` observations open selected known
 secrets after boot; no production path reads these probe flags. Random file
 keys and timestamps are normalized; the secret fixture is restored per case.
+
+## Host configuration
+
+`HostConfig` owns the compiled defaults, optional `SETJOIN_CONFIG` YAML,
+ordered environment overrides and subsystem validation. Use nested YAML maps for
+settings. Literal dotted keys cannot override a nested setting. Gateway exposes the
+same type as `configuration::Settings`. Only explicit settings and their
+documented aliases flow into the startup environment. The host installs
+these before creating the async runtime. Gateway reload validates a fresh
+snapshot without modifying the environment.
+
+Auth retains its own listener, signing and threat settings. It uses explicit
+inputs so an omitted `LISTEN_ADDR` cannot inherit the gateway bind address.
+Direct auth requires TLS off loopback. A co-located auth subsystem uses the
+HTTP listener. Nodes serving without auth need no private signing keys.
+Runtime database pools require separate app and worker credentials.
+
+[Approval email](../domains/approvals/DOX.md#inputs-and-links) requires a
+separate private `APPROVAL_LINK_SECRET` for verification and delivery.
+Encode 32 independently generated random bytes as 64 lowercase hex digits
+under every crypto profile. Blank, malformed, all-zero or reused JWT material
+fails startup. Omission disables links. An explicit `approval-notify`
+worker requires this key and a DNS `HOSTNAME` for HTTPS links. Install the
+same value on the HTTP and worker hosts and restart both to rotate it.
+Existing links then expire. Pending requests remain available in the app.
+
+## Private auth paths
+
+`AuthPath::classify` receives the URI path without its query. It decodes
+percent escapes, processes dot segments, collapses slashes and checks the
+optional API mount and reserved names case-insensitively. Only the original
+URI is dispatched. The public gateway and in-process authority deny
+SCIM disable, agent token minting and auth reload before forwarding.
+Malformed paths cannot reach the auth transport.
+
+Direct auth retains its exact registrations and internal-key check. On
+the gateway, `POST /admin/reload` redirects with status 308 to the privileged
+`/api/admin/reload` operation and preserves the query. See the
+[gateway contract](../../bins/setjoind/DOX.md#gateway-configuration-414).
 
 ## Notification intent drain
 
@@ -78,7 +108,9 @@ strict_schema)`: `secrets::bootstrap` runs only when `subsystems.auth` is set,
 partition ensure and `startup_recovery()` run only when `subsystems.workers` is
 set, S3/WORM checks run only when `subsystems.workers || subsystems.http`, and
 `strict_schema == true` refuses both behind and ahead schema versions
-(`actual != expected`) before any listener binds. `run()` delegates to
+and calls `setjoin_schema::compare_ledger` on every ordered row before binding.
+Missing, duplicate, unknown or undecodable versions fail even if the head matches.
+Startup reads the ledger without applying migrations or provisioning roles. `run()` delegates to
 `(Subsystems::ALL, false)` for backward compatibility.
 
 ## Wave 1.9 Release N+1 fail-closed posture (#547)
@@ -97,9 +129,7 @@ table, shared app/worker or app/owner roles (including username-less DSNs),
 policy tables missing `ENABLE` or `FORCE ROW LEVEL SECURITY`, PG
 `CVE-2026-14666` (`< 17.11` or `18.0–18.5`), or drifted roles / ARCH-018 scope
 helpers — logs `ERROR` and refuses boot with exit `1` before binding any
-listener. `tests/oracle/oracle.py` defaults Rust replay to `DB_APP_DSN` +
-`DB_WORKER_DSN`, normalizes the documented Release N+1 INFO-event divergence
-against immutable frozen-Go `goldens.json`, and asserts the documented `#547`
-refusal divergence on `partition-ddl-denied-go-warns` (whose companion test in
-`tests/recorded.rs` proves a distinct unprivileged `DB_OWNER_DSN` still boots
-cleanly).
+listener. Tests default to separate `DB_APP_DSN` and `DB_WORKER_DSN`
+connections. `shared-owner-refused` verifies refusal of a shared request and
+owner role (#547). `tests/recorded.rs` proves a distinct unprivileged `DB_OWNER_DSN` still boots
+cleanly.

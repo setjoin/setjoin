@@ -20,9 +20,9 @@ pub fn page() -> String {
         .map(|(name, slug, ext)| {
             format!(
                 "{{\"name\":{},\"slug\":{},\"ext\":{},\"store_url\":\"\"}}",
-                crate::wellknown::go_json_string(name),
-                crate::wellknown::go_json_string(slug),
-                crate::wellknown::go_json_string(ext)
+                crate::wellknown::json_string(name),
+                crate::wellknown::json_string(slug),
+                crate::wellknown::json_string(ext)
             )
         })
         .collect();

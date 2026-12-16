@@ -35,6 +35,27 @@ describe('e2e fail-closed error guard', () => {
 		expect(() => allowed.assertClean()).not.toThrow();
 	});
 
+	it('keeps approval failures fatal without printing the emailed action', () => {
+		const guard = createErrorGuard();
+		const url = 'http://localhost/approvals/email/synthetic-claims.synthetic-signature==';
+		guard.onResponse({ status: 503, url, method: 'POST' });
+		guard.onRequestFailed({ url, method: 'GET', errorText: 'connection failed' });
+		guard.onConsole({ type: 'error', text: 'bad link', locationUrl: url });
+		guard.onPageError(new Error('cannot fetch ' + url));
+		expect(guard.getViolations()).toHaveLength(4);
+		for (const fault of guard.getViolations()) {
+			expect(fault.message).toContain('/approvals/email/[redacted]');
+			expect(fault.message).not.toContain('synthetic-');
+		}
+		expect(() => guard.assertClean()).toThrow('POST http://localhost/approvals/email/[redacted] -> HTTP 503');
+
+		const allowed = createErrorGuard();
+		allowed.allow({ reason: 'test link', http: { method: 'GET', url, status: 400 } });
+		expect(() => allowed.assertClean()).toThrow('url=http://localhost/approvals/email/[redacted]');
+		allowed.onResponse({ status: 400, method: 'GET', url });
+		expect(() => allowed.assertClean()).not.toThrow();
+	});
+
 	it('fails on HTTP >= 500 responses and 404s for static build assets', () => {
 		const guard500 = createErrorGuard();
 		guard500.onResponse({ status: 500, url: 'http://localhost:8080/api/mail', method: 'POST' });

@@ -236,26 +236,24 @@ jobs:
           "${{ runner.temp }}/st-venv/bin/pip" install --quiet --upgrade pip
           "${{ runner.temp }}/st-venv/bin/pip" install --quiet schemathesis==4.34.4
           "${{ runner.temp }}/st-venv/bin/schemathesis" --version
-      - name: Build disposable auth and gateway binaries
+      - name: Build disposable HTTP and auth host
         run: |
           set -euo pipefail
           export CARGO_BUILD_JOBS=4
-          (cd server && cargo build --locked -p setjoin-auth -p setjoin-gateway)
+          (cd server && cargo build --locked -p setjoind)
       - name: Run Schemathesis against EdgeContract OpenAPI 3.1
         run: |
           set -euo pipefail
           REPORT_DIR="${{ runner.temp }}/schemathesis-reports"
           mkdir -p "$REPORT_DIR"
           PG_PORT=25432
-          AUTH_PORT=18443
           GW_PORT=18080
           PG_CONT="setjoin-weekly-st-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           PG_PW="$(openssl rand -hex 24)"
           echo "::add-mask::$PG_PW"
 
-          AUTH_PID=""
           GW_PID=""
-          trap 'for pid in "$GW_PID" "$AUTH_PID"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; done; for pid in "$GW_PID" "$AUTH_PID"; do [ -z "$pid" ] || wait "$pid" 2>/dev/null || true; done; docker rm -f "$PG_CONT" >/dev/null 2>&1 || true' EXIT
+          trap 'for pid in "$GW_PID"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; done; for pid in "$GW_PID"; do [ -z "$pid" ] || wait "$pid" 2>/dev/null || true; done; docker rm -f "$PG_CONT" >/dev/null 2>&1 || true' EXIT
 
           export POSTGRES_PASSWORD="$PG_PW"
           docker run -d --name "$PG_CONT" \
@@ -290,24 +288,12 @@ jobs:
           APP_DSN="postgres://setjoin_app:e2e-app@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
           WORKER_DSN="postgres://setjoin_worker:e2e-worker@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
           ENC_KEY="e2e-encryption-key-32-characters"
-          WEB_ROOT="${{ runner.temp }}/st-web"
-          mkdir -p "$WEB_ROOT"
-          printf '<!doctype html><html><body>ok</body></html>\n' > "$WEB_ROOT/index.html"
 
-          DB_DSN="$APP_DSN" \
-          DB_WORKER_DSN="$WORKER_DSN" \
-          JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!" \
-          DB_ENCRYPTION_KEY="$ENC_KEY" \
-          AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
-          HOSTNAME="localhost" \
-          LISTEN_ADDR="127.0.0.1:${AUTH_PORT}" \
-          TRUSTED_PROXY_IP="127.0.0.1" \
-          THREAT_RATE_LIMIT_PER_MIN="100000" \
-          THREAT_CAPTCHA_THRESHOLD="100000" \
-          THREAT_TARPIT_THRESHOLD="100000" \
-          server/target/debug/setjoin-auth > "$REPORT_DIR/auth.log" 2>&1 &
-          AUTH_PID=$!
-
+          TEST_CONFIG="$RUNNER_TEMP/st-setjoind.env"
+          (umask 077; printf '%s\n' 'HOSTNAME=localhost' > "$TEST_CONFIG")
+          unset PGPASSWORD POSTGRES_PASSWORD DB_OWNER_DSN DB_DIRECT_OWNER_DSN
+          CONFIG_PATH="$TEST_CONFIG" \
+          JWT_SIGNING_ALG=ES256 \
           DB_DSN="$APP_DSN" \
           DB_DIRECT_DSN="$APP_DSN" \
           DB_WORKER_DSN="$WORKER_DSN" \
@@ -315,22 +301,20 @@ jobs:
           DB_ENCRYPTION_KEY="$ENC_KEY" \
           AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
           HOSTNAME="localhost" \
-          GATEWAY_ENABLED="true" \
           GATEWAY_LISTEN="127.0.0.1:${GW_PORT}" \
-          GATEWAY_RUST_AUTH_UPSTREAM="http://127.0.0.1:${AUTH_PORT}" \
           GATEWAY_TRUSTED_PROXIES="127.0.0.1" \
+          TRUSTED_PROXY_IP="127.0.0.1" \
           LISTEN_ADDR=":${GW_PORT}" \
-          SMTP_INBOUND_ADDR="127.0.0.1:11025" \
-          SMTP_SUBMISSION_ADDR="127.0.0.1:11587" \
-          IMAP_ADDR="127.0.0.1:11143" \
-          AUTHSERVER_URL="http://127.0.0.1:${AUTH_PORT}" \
-          WEBSITE_DIR="$WEB_ROOT" \
-          server/target/debug/setjoin-server > "$REPORT_DIR/gateway.log" 2>&1 &
+          THREAT_RATE_LIMIT_PER_MIN="100000" \
+          THREAT_CAPTCHA_THRESHOLD="100000" \
+          THREAT_TARPIT_THRESHOLD="100000" \
+          server/target/debug/setjoind --subsystems=http,auth > "$REPORT_DIR/gateway.log" 2>&1 &
           GW_PID=$!
 
           ready=0
           for _ in $(seq 1 45); do
-            if curl -fsS "http://127.0.0.1:${AUTH_PORT}/health" >/dev/null 2>&1 && \
+            if kill -0 "$GW_PID" 2>/dev/null && \
+               curl -fsS "http://127.0.0.1:${GW_PORT}/.well-known/jwks.json" >/dev/null 2>&1 && \
                curl -fsS "http://127.0.0.1:${GW_PORT}/_gateway/healthz" >/dev/null 2>&1; then
               ready=1
               break
@@ -343,6 +327,7 @@ jobs:
           fi
 
           login_resp="$(curl -fsS -X POST "http://127.0.0.1:${GW_PORT}/auth/login" \
+            -H "Sec-Fetch-Site: same-origin" \
             -H "Content-Type: application/json" \
             -d '{"email":"admin@test.local","password":"AdminPass123!"}')"
           ST_ACCESS_TOKEN="$(python3 -c 'import json, sys; d = json.load(sys.stdin); tok = d.get("access_token") or d.get("accessToken") or ""; assert isinstance(tok, str) and tok, f"missing access token in /auth/login response: {sorted(d.keys())}"; print(tok)' <<< "$login_resp")"

@@ -2,7 +2,7 @@
 Description=setjoin Meet SFU (LiveKit)
 Documentation=https://github.com/setjoin/setjoin
 After=network.target
-# Ordering only (Wants, not Requires) — same rationale as setjoin-auth: the
+# Ordering only (Wants, not Requires) — independent of setjoind: the
 # SFU holds no authority (spike §2 — reducers do), so a restart here must
 # never hard-fail anything, and the gateway's own Wants=/After= on this unit
 # (mailserver.service) must never hard-fail the gateway just because the SFU

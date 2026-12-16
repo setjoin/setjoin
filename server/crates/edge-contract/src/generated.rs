@@ -206,6 +206,7 @@ pub struct AdminAgentAuditResponse {
 
 /// Request to enable or disable feature.agent_access organization-wide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentFeatureSetRequest {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,6 +267,7 @@ pub struct AdminAgentGrantItem {
 
 /// Optional justification for admin emergency revocation of a user AgentGrant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentGrantRevokeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -334,6 +336,7 @@ pub struct AdminAgentOAuthClientResponse {
 
 /// Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentOAuthClientRevokeRequest {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -360,6 +363,7 @@ pub struct AdminAgentOAuthClientRevokeResponse {
 
 /// Request to add or update an admin-allowlisted OAuth 2.1 client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentOAuthClientUpsertRequest {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -422,6 +426,7 @@ pub struct AdminAgentOverviewResponse {
 
 /// Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentPolicySetRequest {
     #[serde(rename = "maxScopes")]
     pub max_scopes: Vec<String>,
@@ -494,6 +499,36 @@ pub struct AdminAgentPolicySetResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCreatedIdResponse {
     pub id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDlpReplayInput {
+    #[serde(rename = "regexPatterns")]
+    pub regex_patterns: Vec<String>,
+    pub keywords: Vec<String>,
+    #[serde(rename = "minConfidence")]
+    pub min_confidence: serde_json::Value,
+    #[serde(rename = "blockedFileTypes")]
+    pub blocked_file_types: Vec<String>,
+    #[serde(rename = "maxAttachmentSize")]
+    pub max_attachment_size: i64,
+    pub action: DlpReplayAction,
+}
+
+/// Counts grouped by first matching reason. No samples, text or filenames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDlpReplayResult {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtBreakdown")]
+    pub hurt_breakdown: PolicyHurtBreakdown,
+    pub reasons: Vec<DlpReplayReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,19 +737,6 @@ pub struct AdminRuleMatch {
     #[serde(rename = "fromAddr")]
     pub from_addr: String,
     pub subject: String,
-    #[serde(rename = "wouldMatch")]
-    pub would_match: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AdminRuleTestResult {
-    #[serde(rename = "ruleId")]
-    pub rule_id: i64,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub conditions: Option<RuleConditionProgram>,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub actions: Option<Vec<RuleAction>>,
-    pub matches: Vec<AdminRuleMatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -809,6 +831,30 @@ pub struct AdminSwitch {
     pub sidecars: Vec<SwitchSidecar>,
 }
 
+/// Unsaved org-wide transport rule, evaluated without executing any actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTransportReplayInput {
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminTransportReplayResult {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtBreakdown")]
+    pub hurt_breakdown: PolicyHurtBreakdown,
+    #[serde(rename = "sampleMatches")]
+    pub sample_matches: Vec<AdminRuleMatch>,
+    #[serde(rename = "hurtMatches")]
+    pub hurt_matches: Vec<AdminRuleMatch>,
+}
+
 /// Metadata-only Agent Access audit entry (zero message/file body content).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAuditEntry {
@@ -861,6 +907,7 @@ pub struct AgentCalendarAttendee {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCalendarAttendeeInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -959,6 +1006,7 @@ pub struct AgentCalendarFreeBusyEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCalendarFreeBusyRequest {
     pub start: String,
     pub end: String,
@@ -993,6 +1041,7 @@ pub struct AgentCalendarListResponse {
 
 /// Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentCalendarMutateRequest {
     pub action: String,
     #[serde(rename = "eventId", default, skip_serializing_if = "Option::is_none")]
@@ -1222,6 +1271,7 @@ pub struct AgentChatMessagesResponse {
 
 /// Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentChatPostMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
@@ -1247,6 +1297,7 @@ pub struct AgentChatPostMessageRequest {
 
 /// Human confirmation decision on a PendingAgentAction (approve or reject).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfirmDecisionRequest {
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1294,6 +1345,7 @@ pub struct AgentConfirmationRequiredPayload {
 
 /// Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveDeleteRequest {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -1362,6 +1414,7 @@ pub struct AgentDriveSearchItem {
 
 /// Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1383,6 +1436,7 @@ pub struct AgentDriveSearchResponse {
 
 /// Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveShareRequest {
     #[serde(rename = "spaceId")]
     pub space_id: i64,
@@ -1415,6 +1469,7 @@ pub struct AgentDriveShareRequest {
 
 /// Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDriveWriteDraftRequest {
     #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
     pub space_id: Option<i64>,
@@ -1511,6 +1566,7 @@ pub struct AgentMailAddress {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailAddressInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1530,6 +1586,7 @@ pub struct AgentMailAttachmentMeta {
 
 /// Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailOrganizeRequest {
     #[serde(rename = "messageIds")]
     pub message_ids: Vec<String>,
@@ -1601,6 +1658,7 @@ pub struct AgentMailSearchItem {
 
 /// Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1646,6 +1704,7 @@ pub struct AgentMailSearchResponse {
 
 /// Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailSendRequest {
     #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
@@ -1714,6 +1773,7 @@ pub struct AgentMailThreadResponse {
 
 /// Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailTrashRequest {
     #[serde(rename = "messageIds")]
     pub message_ids: Vec<String>,
@@ -1729,6 +1789,7 @@ pub struct AgentMailTrashRequest {
 
 /// Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentMailUpsertDraftRequest {
     #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<String>,
@@ -2166,8 +2227,58 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelChange {
+    pub seq: i64,
+    pub op: ChannelChangeKind,
+    #[serde(
+        rename = "messageId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelChangeKind {
+    #[serde(rename = "created")]
+    Created,
+    #[serde(rename = "updated")]
+    Updated,
+    #[serde(rename = "destroyed")]
+    Destroyed,
+    #[serde(rename = "pinned")]
+    Pinned,
+    #[serde(rename = "unpinned")]
+    Unpinned,
+    #[serde(rename = "resync")]
+    Resync,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelChanges {
+    #[serde(rename = "channelId")]
+    pub channel_id: i64,
+    #[serde(rename = "oldState")]
+    pub old_state: String,
+    #[serde(rename = "newState")]
+    pub new_state: String,
+    #[serde(rename = "hasMoreChanges")]
+    pub has_more_changes: bool,
+    pub changes: Vec<ChannelChange>,
+    #[serde(rename = "tombstoneFloorExceeded")]
+    pub tombstone_floor_exceeded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelResync {
+    pub r#type: String,
+}
+
 /// Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateAgentGrantRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2292,6 +2403,40 @@ pub struct DeliveryRecipient {
     )]
     pub last_smtp_text: Option<String>,
     pub attempts: Vec<DeliveryAttempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DlpReasonKind {
+    #[serde(rename = "regex")]
+    Regex,
+    #[serde(rename = "keywords")]
+    Keywords,
+    #[serde(rename = "attachment_type")]
+    AttachmentType,
+    #[serde(rename = "attachment_size")]
+    AttachmentSize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DlpReplayAction {
+    #[serde(rename = "block")]
+    Block,
+    #[serde(rename = "quarantine")]
+    Quarantine,
+    #[serde(rename = "warn")]
+    Warn,
+    #[serde(rename = "notify_admin")]
+    NotifyAdmin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlpReplayReason {
+    #[serde(rename = "reasonKind")]
+    pub reason_kind: DlpReasonKind,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4349,6 +4494,22 @@ pub struct OffsetPaginationQuery {
     pub offset: Option<i32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcCompletionForm {
+    pub id: String,
+    pub csrf: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProvider {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProviderList {
+    pub providers: Vec<OidcProvider>,
+}
+
 /// Generic acknowledgement payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OkStatus {
@@ -4432,6 +4593,26 @@ pub struct PermissionCatalogEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyHurtBreakdown {
+    pub replied: i32,
+    pub marked: i32,
+    pub trusted: i32,
+    pub rescued: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyReplayCounts {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtBreakdown")]
+    pub hurt_breakdown: PolicyHurtBreakdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PossessionTotpRequest {
     pub operation: MfaReauthOperation,
     pub code: String,
@@ -4494,6 +4675,18 @@ pub struct ProblemDetails {
     pub retryable: Option<bool>,
     #[serde(rename = "holderId", default, skip_serializing_if = "Option::is_none")]
     pub holder_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedRuleMatch {
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "fromAddr")]
+    pub from_addr: String,
+    pub subject: String,
+    pub reasons: Vec<RuleProtectionReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4647,8 +4840,11 @@ pub struct RoleMember {
         deserialize_with = "deserialize_optional_nullable"
     )]
     pub domain_override: Option<Option<i64>>,
-    #[serde(rename = "grantedBy")]
-    pub granted_by: i64,
+    #[serde(
+        rename = "grantedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub granted_by: Option<i64>,
     #[serde(rename = "grantedAt")]
     pub granted_at: String,
     #[serde(
@@ -4779,6 +4975,57 @@ pub struct RuleInput {
         deserialize_with = "deserialize_optional_non_null"
     )]
     pub stop_processing: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuleProtectionReason {
+    #[serde(rename = "replied")]
+    Replied,
+    #[serde(rename = "marked")]
+    Marked,
+    #[serde(rename = "trusted")]
+    Trusted,
+    #[serde(rename = "rescued")]
+    Rescued,
+}
+
+/// Only the proposed personal program is required. The primary mailbox comes from the authenticated user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleReplayInput {
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleReplayMatch {
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "fromAddr")]
+    pub from_addr: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleReplayResult {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "sampleMatches")]
+    pub sample_matches: Vec<RuleReplayMatch>,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtMatches")]
+    pub hurt_matches: Vec<ProtectedRuleMatch>,
+    #[serde(
+        rename = "suggestedException",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub suggested_exception: Option<RuleConditionGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5295,6 +5542,7 @@ pub struct TraceHop {
 
 /// Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateAgentGrantRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -5496,6 +5744,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("PUT", "/api/admin/agent/policy"),
     ("GET", "/api/admin/dengbao/sod-mode"),
     ("PUT", "/api/admin/dengbao/sod-mode"),
+    ("POST", "/api/admin/dlp/replay"),
     ("GET", "/api/admin/guest-profile-domains"),
     ("GET", "/api/admin/guest-profiles"),
     ("POST", "/api/admin/guest-profiles"),
@@ -5534,14 +5783,15 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/admin/rule-templates/{id}/visibility"),
     ("GET", "/api/admin/rules"),
     ("POST", "/api/admin/rules"),
+    ("POST", "/api/admin/rules/replay"),
     ("GET", "/api/admin/rules/{id}"),
     ("PUT", "/api/admin/rules/{id}"),
     ("DELETE", "/api/admin/rules/{id}"),
     ("PATCH", "/api/admin/rules/{id}"),
-    ("POST", "/api/admin/rules/{id}/test"),
     ("GET", "/api/admin/switches"),
     ("PUT", "/api/admin/switches/{key}"),
     ("GET", "/api/admin/users/{id}/effective-permissions"),
+    ("GET", "/api/chat/channels/{id}/changes"),
     ("DELETE", "/api/drive/acl-grants/{id}"),
     ("GET", "/api/drive/acl-subjects"),
     ("GET", "/api/drive/audit"),
@@ -5616,6 +5866,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/settings/rules"),
     ("GET", "/api/settings/rules-list"),
     ("GET", "/api/settings/rules/apply/{actionId}"),
+    ("POST", "/api/settings/rules/replay"),
     ("PUT", "/api/settings/rules/{id}"),
     ("DELETE", "/api/settings/rules/{id}"),
     ("POST", "/api/settings/rules/{id}/apply"),
@@ -5666,9 +5917,13 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/auth/mfa/possession/webauthn/begin"),
     ("POST", "/auth/mfa/possession/webauthn/finish"),
     ("POST", "/auth/mfa/reauth"),
+    ("GET", "/auth/oidc/link/complete"),
+    ("POST", "/auth/oidc/op/complete"),
+    ("GET", "/auth/oidc/providers"),
     ("GET", "/auth/password-policy"),
     ("POST", "/auth/push/status"),
     ("POST", "/auth/refresh"),
+    ("GET", "/auth/saml/{idp}/link/complete"),
     ("POST", "/auth/totp/confirm"),
     ("POST", "/auth/totp/enroll/confirm"),
     ("POST", "/auth/totp/enroll/setup"),

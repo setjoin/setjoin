@@ -153,7 +153,7 @@
           },
           "mappings": [],
           "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null } ] },
-          "unit": "s"
+          "unit": "ms"
         }
       },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
@@ -162,26 +162,14 @@
         "legend": { "calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true },
         "tooltip": { "mode": "multi", "sort": "desc" }
       },
-      "title": "Latency (p50/p95/p99)",
+      "title": "Mean HTTP latency",
       "type": "timeseries",
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.50, rate(gateway_method_duration_seconds_bucket{instance=~\"$instance\"}[$interval]))",
-          "legendFormat": "p50",
+          "expr": "rate(gateway_request_duration_ms_total{instance=~\"$instance\"}[$interval]) / rate(gateway_requests_total{instance=~\"$instance\"}[$interval])",
+          "legendFormat": "{{instance}}",
           "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.95, rate(gateway_method_duration_seconds_bucket{instance=~\"$instance\"}[$interval]))",
-          "legendFormat": "p95",
-          "refId": "B"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.99, rate(gateway_method_duration_seconds_bucket{instance=~\"$instance\"}[$interval]))",
-          "legendFormat": "p99",
-          "refId": "C"
         }
       ]
     },
@@ -243,7 +231,7 @@
         "textMode": "auto",
         "wideLayout": true
       },
-      "title": "Goroutines",
+      "title": "Runtime tasks",
       "type": "stat",
       "targets": [
         {
@@ -387,7 +375,7 @@
   },
   "timepicker": {},
   "timezone": "",
-  "title": "SetJoin Gateway Overview",
+  "title": "Setjoin server overview",
   "uid": "setjoin-gateway-overview",
   "version": 1,
   "weekStart": ""

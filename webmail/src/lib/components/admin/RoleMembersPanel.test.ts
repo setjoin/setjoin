@@ -63,6 +63,22 @@ describe('RoleMembersPanel — admin-protection', () => {
 		vi.mocked(adminAssignMember).mockResolvedValue({ id: 99 });
 	});
 
+	it('distinguishes SSO grants from the administrator who granted a role', async () => {
+		const { adminGetRole } = await import('$lib/admin/roles');
+		vi.mocked(adminGetRole).mockResolvedValue(
+			makeRoleDetail([
+				{ ...MANAGEABLE_MEMBER, grantedBy: 72 },
+				{ ...PROTECTED_MEMBER, grantedBy: null }
+			])
+		);
+		const { findByText } = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		const alice = (await findByText('Alice')).closest('tr');
+		const bob = (await findByText('Bob')).closest('tr');
+		expect(alice?.textContent).toContain('Granted by administrator #72');
+		expect(bob?.textContent).toContain('Granted via SSO');
+		expect(bob?.textContent).not.toContain('Granted by administrator');
+	});
+
 	it('shows remove button enabled for a manageable member', async () => {
 		const { adminGetRole } = await import('$lib/admin/roles');
 		vi.mocked(adminGetRole).mockResolvedValue(makeRoleDetail([MANAGEABLE_MEMBER]));

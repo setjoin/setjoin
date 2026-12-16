@@ -2,27 +2,27 @@
 
 Shared operator/worker backup formats and streaming object transport. This crate
 has no HTTP route authority. Local CLI credentials and worker credentials remain
-separate. S3 uses SigV4, native trust roots and streaming files; dump data is never
+separate. S3 uses SigV4, native trust roots and streaming files. Dump data is never
 buffered in memory. Temporary files are private, create-only and removed on drop.
-The dump HMAC canonical form is frozen Go's ordered JSON, including an empty MAC
+The dump HMAC canonical form uses ordered v1 JSON, including an empty MAC
 field while signing. Every object key has its own authenticated sidecar.
 
 ## Server worker
 
-`worker::Engine` runs in setjoin-gateway when BACKUP_PROVIDER/BACKUP_BUCKET are
+`worker::Engine` runs under setjoind when BACKUP_PROVIDER/BACKUP_BUCKET are
 configured and the private hex Ed25519 seed is valid. Startup requires
-`GO_WORKERS_OFF` to contain `backup-engine`, `DB_DIRECT_DSN` for backup_run LISTEN,
-and DB_DSN (DB_WORKER_DSN takes precedence for global inventory/bookkeeping).
-`RUST_BACKUP_ENGINE_ENABLED=false` disables Rust; rollback must also remove the
-Go off-switch. Invalid signing keys disable backups as Go does. Process-local
+`DB_DIRECT_DSN` for backup_run LISTEN, `DB_DSN` for requests and
+`DB_WORKER_DSN` for global inventory and bookkeeping.
+`RUST_BACKUP_ENGINE_ENABLED=false` disables backups. Invalid signing keys
+also disable backups. Process-local
 session workers retain their independent ownership.
 
 Startup reclaims stranded running rows and drains pending runs. Each notification
 CAS-claims pending -> running. Every live blob is read and SHA-256 verified before
 skip and after copy. Copies stream primary -> backup without a local spool. The
-config export preserves the encrypted flag and raw JSONB text. Manifests use Go's
-ordered JSON and Ed25519 format; backup-manifest.json is the last commit point.
-Terminal bookkeeping preserves Go's independent autocommit statements, including
+config export preserves the encrypted flag and raw JSONB text. Manifests use the v1
+ordered JSON and Ed25519 format. backup-manifest.json is the last commit point.
+Terminal bookkeeping uses independent autocommit statements, including
 its stranded-running behavior on terminal-write failure. Cancellation joins the
 listener and drops in-flight I/O; restart reclaims interrupted work.
 
@@ -31,75 +31,95 @@ stamps are kept. Pruning removes incremental/config objects before the immutable
 index, and deletes the row only after all object removals succeed. Blobs and latest
 pointers are never retention targets.
 
-## Recorded seams
+## Process tests
 
-`bins/mailctl/tests/backup_oracle.py` tests real pg_dump/pg_restore processes,
-authenticated SigV4 peers, independently verified HMAC envelopes, Unix control
-requests and table/sequence/ACL round trips. The portable Go archive uses standard
-worker/app roles; the Rust round trip additionally exercises the full schema.
-Child argv and /proc are inspected without putting credentials in evidence.
+Use Python 3, PostgreSQL 17 client tools, OpenSSL and an explicit disposable
+`TEST_DB_DSN`. Run database tests serially on each assigned database. The
+shared lock at `/tmp/gofree-mctl4-backup.lock` coordinates only these Python
+harnesses. The rest of the workspace may also use the database.
 
-Full-schema restore requires PostgreSQL `max_locks_per_transaction >= 256` for
-the atomic schema reset; the oracle fails before snapshots or mutations when
-the selected server is below that setting. Configure and restart a disposable
-server before replay. `MAILCTL_BACKUP_ROUNDTRIP_DB_DSN` optionally selects a
-separate loopback disposable database for `roundtrip-go`, `roundtrip-rust` and
-`roundtrip-env-password` only; it needs the full schema and standard roles.
-All other cases retain `TEST_DB_DSN`. `backup_preflight.py` checks fail-fast
-diagnostics and database selection at the subprocess/tool seam; Cargo runs it
-alongside the live oracle. The installer and checked-in Compose files do not
-configure this setting, leaving external PostgreSQL provisioning responsible.
+* `cargo test -p setjoin-mailctl --test suite_serial_mailctl -- --test-threads=1`
+  runs the preflight, backup/restore and recovery cases.
+* `cargo test -p setjoind --test backup_worker -- --test-threads=1` starts the
+  actual workers subsystem with separate `DB_APP_DSN` and `DB_WORKER_DSN`
+  test connections. The backup engine receives no owner credential. Check
+  publication, retention, replication and refusal without the request DSN.
 
-`backup_worker.py` launches the gateway executable and compares rows, object
-operations and bodies with frozen Go. It independently verifies signing keys,
-Ed25519 signatures, config digests and blob content before normalizing clocks.
-Bucket-region discovery is SDK transport metadata and is excluded from the object
-operation transcript. Go recording alone uses the gofree_record-tag adapter at
-`mailserver/internal/backup/backup_oracle_record_test.go`; ordinary replay needs
-no Go. Python 3, PostgreSQL client tools and OpenSSL are mandatory.
+The harnesses live in `server/bins/mailctl/tests`. `backup.py` runs real
+pg_dump and pg_restore, audits their environment and command lines, and
+checks authenticated SigV4 operations, HMAC bindings and Unix control requests.
+`roundtrip-import` signs a fresh PostgreSQL dump of a portable schema with the
+standard app and worker roles. `roundtrip-full` and `roundtrip-env-password`
+exercise the installed schema with credentials in the URL or environment.
+Check all table contents, sequence state, grants, target reset before download,
+and refusal of a substituted dump, sidecar, locator or key before any restore
+child runs.
 
-Destructive harnesses snapshot only the explicit disposable TEST_DB_DSN and
-restore it on exit. Cleanup drops objects in separate transactions to bound shared
-Postgres relation locks; product restore retains Go's atomic locked schema reset.
-Failed cleanup retains its private original dump and reports the exact path.
+The three round trips require `max_locks_per_transaction >= 256` for the
+atomic schema reset. Preflight fails before snapshotting or modifying a target
+below that capacity. `MAILCTL_BACKUP_ROUNDTRIP_DB_DSN` optionally selects a
+separate disposable loopback database with the full schema and standard roles
+for just those cases. Other cases retain `TEST_DB_DSN`. `backup_preflight.py`
+checks capacity and database selection using local PostgreSQL tool stand-ins.
+The installer and checked-in Compose files leave this setting to PostgreSQL
+provisioning.
 
-Application recovery sets retain Go's camelCase envelope and field order.
-Components include the database, restore list, blob inventory and configuration;
-verification hashes all stored bytes and referenced blobs. The authenticated
-manifest is the final commit point; eligibility also binds installation, timeline,
-requested locator and maximum 24-hour freshness. The CLI owns the exported
-snapshot, API workflow and private key acquisition; this foundation owns formats
-and object verification. Recovery process oracle: mailctl/tests/recovery_oracle.py.
+`backup_support.py` saves the assigned database before changing its schema.
+Cleanup drops objects in separate transactions to bound shared relation locks
+and preserves grants per database. Product restore keeps its atomic locked
+schema reset. Failed cleanup retains the private original dump and reports
+its path.
 
-Worker replicas run as joined Rust tasks after primary publication. Failure is
-logged and never changes the completed primary run; shutdown cancels and joins
-replicas. Provider selection preserves S3/backup_s3, OSS4 signatures and POSIX's
-confined two-byte shard layout, private same-directory staging, fsync and rename.
-Worker network endpoints enforce Go's TLS rule (HTTP only for loopback); standalone
-mailctl's provider flag remains informational and uses S3, as frozen Go does.
-Worker oracles independently authenticate AWS/OSS signatures and verify Ed25519
-index signatures. Replica effects and retention may interleave, so their ordered
-streams are compared separately after the primary manifest commit.
+## Application recovery
 
-`restore-auth` process cases reject dump substitution, sidecar substitution,
-wrong locator and wrong HMAC key before any pg_restore child. Both dump and
-restore child argv and /proc are audited in live round trips, including an
-already credential-free DSN with PGPASSWORD. The worker corpus also proves
-verified skip, corruption repair and failure before manifest publication.
-Run all DB-backed lanes serially: Cargo releases its build lock during tests,
-and the process-oracle flock coordinates only these Python harnesses, not the
-workspace's other DB fixtures. Do not overlap an ad hoc replay with the Rust gate.
+Unsynchronized hypervisor rollback of a database VM is unsupported. Use
+`mailctl backup` and `mailctl restore` or PostgreSQL WAL/PITR with matching
+blobs, keys and configuration. Rehearse on an isolated target.
+`Recovery point created` records creation. `Restore proven` requires the rehearsal evidence.
+`Platform snapshot` records an operator attestation.
 
-The gateway process replay `backup_keeps_go_parity_with_recovery_cleanup_enabled`
-sets both backup-engine and mail-recovery-cleanup in the Rust worker list and
-Go off-switch. It requires the same frozen backup tick effects and clean shutdown
-while the Blobs cleanup task runs independently. Select this combination manually
-with MAILCTL_WORKER_WITH_RECOVERY=1 and MAILCTL_WORKER_CASE=worker in backup_worker.py.
+`recovery::verify_for_context(store, keys, expected, now)` returns a
+`VerifiedSet` only after authenticating the ordered v1 HMAC envelope at
+`recovery-sets/<uuid>/manifest.json`. Publish that object last. Bind the
+canonical UUID, installation, timeline, source release, schema, protected
+key identity and fingerprint, and any registered manifest digest. Check
+the dump, restore list, feature digest, counts and representative IDs,
+protected configuration, immutable inventory and every blob's bytes.
+The CLI owns the exported snapshot, key acquisition, registration and
+comparison with PostgreSQL timestamps. Verification needs no database.
 
-Storage migration transport compatibility (#459): `Store::with_aws_operation_query`
-opts into Go AWS SDK operation tags (including signing their query string).
+Require `createdAt <= now < expiresAt <= createdAt + 24h` and elapsed age
+strictly below 24 hours. Reject invalid clocks and any future creation.
+Callers recheck freshness after I/O and before using the result. The
+standalone CLI and locked schema job share this verifier. Unit tests in
+`src/recovery/tests.rs` cover the time boundaries and content substitutions.
+`recovery.py` restores the exported dump and tests separately generated recovery
+sets without database credentials or PostgreSQL executables on the verification
+path. Verify that no refusal registers evidence.
+
+## Worker providers
+
+Worker replicas run as joined Rust tasks after primary publication. Replica
+failure is logged without changing the completed primary run. Shutdown cancels
+and joins replicas. Preserve S3, backup_s3, OSS4 and POSIX providers. POSIX
+uses a confined two-byte shard layout, private same-directory staging, fsync
+and rename. HTTP endpoints are limited to loopback. The standalone CLI uses
+S3 regardless of its informational provider flag.
+
+`backup_worker.py` checks stranded-run recovery, verified skips, corruption
+repair and refusal before manifest publication. Check exact signed config
+contents including the deployment ID, per-provider object order, content
+hashes and Ed25519 signatures. The backup_s3 provider reads a source once to
+sign the payload and again to stream it. Replica and retention operations may
+interleave after the primary manifest commit. Verify both sequences independently.
+Bucket-level discovery is transport metadata.
+
+Storage migration transport compatibility (#459)
+
+`Store::with_aws_operation_query`
+opts into AWS SDK operation tags (including signing their query string).
 `with_signing_region` preserves an explicitly empty OSS signing region. Existing
-backup callers keep their default profile. The Platform owner rejects Go's
+backup callers keep their default profile. The Platform owner rejects an
 unseekable HTTP AWS upload at the same point, after target read-back and before
 consuming the lazy source; private staging must not turn it into a successful copy.
 

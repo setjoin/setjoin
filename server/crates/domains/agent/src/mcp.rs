@@ -11,12 +11,13 @@ use setjoin_authz::{
     policy_gate::GateAdmission,
     principals::{AgentPrincipal, TxFactory},
 };
+use setjoin_contracts::json::{parse_json, Object};
 use setjoin_edge_contract::generated::{
-    AgentCalendarAttendeeInput, AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest,
-    AgentChatPostMessageRequest, AgentConfirmationRequiredPayload, AgentDriveDeleteRequest,
-    AgentDriveSearchRequest, AgentDriveShareRequest, AgentDriveWriteDraftRequest,
-    AgentMailAddressInput, AgentMailOrganizeRequest, AgentMailSearchRequest, AgentMailSendRequest,
-    AgentMailTrashRequest, AgentMailUpsertDraftRequest, AgentMeResponse,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,
+    AgentConfirmationRequiredPayload, AgentDriveDeleteRequest, AgentDriveSearchRequest,
+    AgentDriveShareRequest, AgentDriveWriteDraftRequest, AgentMailOrganizeRequest,
+    AgentMailSearchRequest, AgentMailSendRequest, AgentMailTrashRequest,
+    AgentMailUpsertDraftRequest, AgentMeResponse,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -49,7 +50,7 @@ pub async fn handle_jsonrpc(
     origin: &str,
     body: &[u8],
 ) -> McpDispatch {
-    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+    let Ok(req) = parse_json::<Value>(body) else {
         let _ = record_agent_audit(
             tx,
             agent,
@@ -154,11 +155,18 @@ pub async fn handle_jsonrpc(
             McpDispatch::JsonResponse(rpc_ok(rpc_id, json!({ "tools": tools })))
         }
         "tools/call" => {
-            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return McpDispatch::JsonResponse(rpc_error(rpc_id, -32602, "Invalid params"));
+            };
+            let args = match params.get("arguments") {
+                None => serde_json::Map::new(),
+                Some(Value::Object(args)) => args.clone(),
+                _ => return McpDispatch::JsonResponse(rpc_error(rpc_id, -32602, "Invalid params")),
+            };
+            let call = match parse_tool_call(tool_name, args) {
+                Ok(call) => call,
+                Err(err) => return tool_err(rpc_id, err),
+            };
             dispatch_tool_call(
                 tx,
                 admission,
@@ -169,7 +177,7 @@ pub async fn handle_jsonrpc(
                 origin,
                 rpc_id,
                 tool_name,
-                args,
+                call,
             )
             .await
         }
@@ -201,10 +209,10 @@ async fn dispatch_tool_call(
     origin: &str,
     rpc_id: Value,
     tool_name: &str,
-    args: Value,
+    call: ToolCall,
 ) -> McpDispatch {
-    match tool_name {
-        "agent_who_am_i" => {
+    match call {
+        ToolCall::AgentWhoAmI => {
             let me = agent_me(agent);
             let _ = record_agent_audit(
                 tx,
@@ -219,33 +227,13 @@ async fn dispatch_tool_call(
             .await;
             tool_ok(rpc_id, &me)
         }
-        "mail_search" => {
-            let req = AgentMailSearchRequest {
-                query: arg_str(&args, &["query", "q"]),
-                from: arg_str(&args, &["from"]),
-                subject: arg_str(&args, &["subject"]),
-                folder: arg_str(&args, &["folder"]),
-                unread_only: arg_bool(&args, &["unreadOnly", "unread_only"]),
-                has_attachment: arg_bool(&args, &["hasAttachment", "has_attachment"]),
-                after: arg_str(&args, &["after"]),
-                before: arg_str(&args, &["before"]),
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                limit: arg_i32(&args, &["limit"]),
-                offset: arg_i32(&args, &["offset"]),
-            };
+        ToolCall::MailSearch(req) => {
             match mail::mail_search(tx, admission, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "mail_get_thread" => {
-            let Some(thread_id) = arg_str(&args, &["threadId", "thread_id"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("thread_id is required".into()),
-                );
-            };
-            let mailbox_id = arg_i64(&args, &["mailboxId", "mailbox_id"]);
+        ToolCall::MailGetThread(thread_id, mailbox_id) => {
             match mail::mail_get_thread(
                 tx, admission, agent, client_ip, "mcp", &thread_id, mailbox_id,
             )
@@ -255,17 +243,7 @@ async fn dispatch_tool_call(
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "calendar_list" => {
-            let query_params = CalendarListQuery {
-                calendar_id: arg_i64(&args, &["calendarId", "calendar_id"]),
-                owner_email: arg_str(&args, &["ownerEmail", "owner_email"]),
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                after: arg_str(&args, &["after", "start"]),
-                before: arg_str(&args, &["before", "end"]),
-                query: arg_str(&args, &["query", "q"]),
-                limit: arg_i32(&args, &["limit"]),
-                offset: arg_i32(&args, &["offset"]),
-            };
+        ToolCall::CalendarList(query_params) => {
             match calendar::calendar_list(tx, admission, agent, client_ip, "mcp", query_params)
                 .await
             {
@@ -273,15 +251,7 @@ async fn dispatch_tool_call(
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "calendar_get" => {
-            let Some(event_id) = arg_str_or_int(&args, &["eventId", "event_id", "id"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("event_id is required".into()),
-                );
-            };
-            let owner_email = arg_str(&args, &["ownerEmail", "owner_email"]);
-            let mailbox_id = arg_i64(&args, &["mailboxId", "mailbox_id"]);
+        ToolCall::CalendarGet(event_id, owner_email, mailbox_id) => {
             match calendar::calendar_get(
                 tx,
                 admission,
@@ -298,52 +268,19 @@ async fn dispatch_tool_call(
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "calendar_freebusy" => {
-            let Some(start) = arg_str(&args, &["start"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("start is required".into()),
-                );
-            };
-            let Some(end) = arg_str(&args, &["end"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("end is required".into()),
-                );
-            };
-            let req = AgentCalendarFreeBusyRequest {
-                start,
-                end,
-                emails: arg_str_vec(&args, &["emails"]),
-                calendar_ids: arg_i64_vec(&args, &["calendarIds", "calendar_ids"]),
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-            };
+        ToolCall::CalendarFreeBusy(req) => {
             match calendar::calendar_freebusy(tx, admission, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "drive_search" => {
-            let req = AgentDriveSearchRequest {
-                query: arg_str(&args, &["query", "q"]),
-                space_id: arg_i64(&args, &["spaceId", "space_id"]),
-                limit: arg_i32(&args, &["limit"]),
-                offset: arg_i32(&args, &["offset"]),
-            };
+        ToolCall::DriveSearch(req) => {
             match drive::drive_search(tx, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "drive_read_text" => {
-            let Some(node_id) = arg_i64(&args, &["nodeId", "node_id", "fileId", "file_id", "id"])
-            else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("node_id is required".into()),
-                );
-            };
-            let version_id = arg_i64(&args, &["versionId", "version_id"]);
+        ToolCall::DriveReadText(node_id, version_id) => {
             match drive::drive_read_text(
                 tx,
                 agent,
@@ -359,119 +296,31 @@ async fn dispatch_tool_call(
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "chat_list_channels" => {
-            let q = ChatChannelListQuery {
-                query: arg_str(&args, &["query", "q"]),
-                limit: arg_i32(&args, &["limit"]),
-                offset: arg_i32(&args, &["offset"]),
-            };
+        ToolCall::ChatListChannels(q) => {
             match chat::chat_list_channels(tx, agent, client_ip, "mcp", q).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "chat_read_messages" => {
-            let Some(channel_id) = arg_i64(&args, &["channelId", "channel_id", "id"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("channel_id is required".into()),
-                );
-            };
-            let q = ChatReadMessagesQuery {
-                channel_id,
-                before_seq: arg_i64(&args, &["beforeSeq", "before_seq"]),
-                around_seq: arg_i64(&args, &["aroundSeq", "around_seq"]),
-                limit: arg_i32(&args, &["limit"]),
-            };
+        ToolCall::ChatReadMessages(q) => {
             match chat::chat_read_messages(tx, agent, client_ip, "mcp", q).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "mail_upsert_draft" => {
-            let to = match arg_addr_inputs(&args, &["to"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let cc = match arg_addr_inputs(&args, &["cc"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let bcc = match arg_addr_inputs(&args, &["bcc"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let req = AgentMailUpsertDraftRequest {
-                draft_id: arg_str_or_int(&args, &["draftId", "draft_id"]),
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                to,
-                cc,
-                bcc,
-                subject: arg_str(&args, &["subject"]),
-                body_text: arg_str(&args, &["bodyText", "body_text"]),
-                in_reply_to: arg_str(&args, &["inReplyTo", "in_reply_to"]),
-                references: arg_str(&args, &["references"]),
-            };
+        ToolCall::MailUpsertDraft(req) => {
             match mail::mail_upsert_draft(tx, admission, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "mail_organize" => {
-            let Some(message_ids) = arg_str_or_int_vec(&args, &["messageIds", "message_ids"])
-            else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("message_ids is required".into()),
-                );
-            };
-            let req = AgentMailOrganizeRequest {
-                message_ids,
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                mark_read: arg_bool(&args, &["markRead", "mark_read"]),
-                flagged: arg_bool(&args, &["flagged"]),
-                add_tags: arg_str_vec(&args, &["addTags", "add_tags"]),
-                remove_tags: arg_str_vec(&args, &["removeTags", "remove_tags"]),
-                move_to_folder: arg_str(&args, &["moveToFolder", "move_to_folder"]),
-                archive: arg_bool(&args, &["archive"]),
-                snooze_until: arg_str(&args, &["snoozeUntil", "snooze_until"]),
-            };
+        ToolCall::MailOrganize(req) => {
             match mail::mail_organize(tx, admission, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "calendar_propose_mutate" => {
-            let Some(action) = arg_str(&args, &["action"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("action is required".into()),
-                );
-            };
-            let attendees = match arg_attendee_inputs(&args, &["attendees"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let req = AgentCalendarMutateRequest {
-                action,
-                event_id: arg_str_or_int(&args, &["eventId", "event_id"]),
-                calendar_id: arg_str_or_int(&args, &["calendarId", "calendar_id"]),
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                delegated_from: arg_str(&args, &["delegatedFrom", "delegated_from"]),
-                title: arg_str(&args, &["title"]),
-                description: arg_str(&args, &["description"]),
-                location: arg_str(&args, &["location"]),
-                start: arg_str(&args, &["start"]),
-                end: arg_str(&args, &["end"]),
-                all_day: arg_bool(&args, &["allDay", "all_day", "isAllDay"]),
-                timezone: arg_str(&args, &["timezone", "timeZone"]),
-                status: arg_str(&args, &["status"]),
-                free_busy_status: arg_str(&args, &["freeBusyStatus", "free_busy_status"]),
-                privacy: arg_str(&args, &["privacy"]),
-                recurrence_rule: arg_str(&args, &["recurrenceRule", "recurrence_rule"]),
-                attendees,
-                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
-            };
+        ToolCall::CalendarProposeMutate(req) => {
             match calendar::calendar_propose_mutate(
                 tx, admission, agent, client_ip, "mcp", origin, req,
             )
@@ -484,149 +333,49 @@ async fn dispatch_tool_call(
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "mail_send" => {
-            let to = match arg_addr_inputs(&args, &["to"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let cc = match arg_addr_inputs(&args, &["cc"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let bcc = match arg_addr_inputs(&args, &["bcc"]) {
-                Ok(v) => v,
-                Err(err) => return tool_err(rpc_id, err),
-            };
-            let req = AgentMailSendRequest {
-                draft_id: arg_str_or_int(&args, &["draftId", "draft_id"]),
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                from_email: arg_str(&args, &["fromEmail", "from_email", "from"]),
-                to,
-                cc,
-                bcc,
-                subject: arg_str(&args, &["subject"]),
-                body_text: arg_str(&args, &["bodyText", "body_text"]),
-                in_reply_to: arg_str(&args, &["inReplyTo", "in_reply_to"]),
-                references: arg_str(&args, &["references"]),
-                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
-            };
+        ToolCall::MailSend(req) => {
             match mail::mail_send(tx, admission, agent, client_ip, "mcp", origin, req).await {
                 Ok(ticket) => tool_elicitation(rpc_id, &ticket),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "mail_trash" => {
-            let Some(message_ids) = arg_str_or_int_vec(&args, &["messageIds", "message_ids"])
-            else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("message_ids is required".into()),
-                );
-            };
-            let req = AgentMailTrashRequest {
-                message_ids,
-                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
-                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
-            };
+        ToolCall::MailTrash(req) => {
             match mail::mail_trash(tx, admission, agent, client_ip, "mcp", origin, req).await {
                 Ok(ticket) => tool_elicitation(rpc_id, &ticket),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "agent_action_status" => {
-            let Some(action_id) = arg_str(&args, &["actionId", "action_id"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("action_id is required".into()),
-                );
-            };
+        ToolCall::AgentActionStatus(action_id) => {
             match actions::get_agent_action_status(tx, agent, &action_id).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "drive_write_draft" => {
-            let Some(content) = arg_str(&args, &["content"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("content is required".into()),
-                );
-            };
-            let req = AgentDriveWriteDraftRequest {
-                space_id: arg_i64(&args, &["spaceId", "space_id"]),
-                parent_id: arg_i64(&args, &["parentId", "parent_id"]),
-                node_id: arg_str_or_int(&args, &["nodeId", "node_id", "fileId", "file_id"]),
-                name: arg_str(&args, &["name"]),
-                content_type: arg_str(&args, &["contentType", "content_type"]),
-                content,
-                base_version_id: arg_str_or_int(&args, &["baseVersionId", "base_version_id"]),
-                note: arg_str(&args, &["note"]),
-            };
+        ToolCall::DriveWriteDraft(req) => {
             match drive::drive_write_draft(tx, drive_writer, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "drive_share" => {
-            let Some(space_id) = arg_i64(&args, &["spaceId", "space_id"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("space_id is required".into()),
-                );
-            };
-            let Some(role) = arg_str(&args, &["role"]) else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("role is required".into()),
-                );
-            };
-            let req = AgentDriveShareRequest {
-                space_id,
-                folder_node_id: arg_str_or_int(&args, &["folderNodeId", "folder_node_id"]),
-                grantee_email: arg_str(&args, &["granteeEmail", "grantee_email"]),
-                grantee_user_id: arg_i64(&args, &["granteeUserId", "grantee_user_id"]),
-                role,
-                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
-            };
+        ToolCall::DriveShare(req) => {
             match drive::drive_share(tx, agent, client_ip, "mcp", origin, req).await {
                 Ok(ticket) => tool_elicitation(rpc_id, &ticket),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "drive_delete" => {
-            let Some(node_id) = arg_str_or_int(&args, &["nodeId", "node_id", "fileId", "file_id"])
-            else {
-                return tool_err(
-                    rpc_id,
-                    AgentError::InvalidArgument("node_id is required".into()),
-                );
-            };
-            let req = AgentDriveDeleteRequest {
-                node_id,
-                space_id: arg_i64(&args, &["spaceId", "space_id"]),
-                permanent: arg_bool(&args, &["permanent"]),
-                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
-            };
+        ToolCall::DriveDelete(req) => {
             match drive::drive_delete(tx, agent, client_ip, "mcp", origin, req).await {
                 Ok(ticket) => tool_elicitation(rpc_id, &ticket),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        "chat_post_message" => {
-            let req = AgentChatPostMessageRequest {
-                action: arg_str(&args, &["action"]),
-                channel_id: arg_str_or_int(&args, &["channelId", "channel_id"]),
-                message_id: arg_str_or_int(&args, &["messageId", "message_id"]),
-                parent_message_id: arg_str_or_int(&args, &["parentMessageId", "parent_message_id"]),
-                body: arg_str(&args, &["body"]),
-                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
-            };
+        ToolCall::ChatPostMessage(req) => {
             match chat::chat_post_message(tx, agent, client_ip, "mcp", origin, req).await {
                 Ok(ticket) => tool_elicitation(rpc_id, &ticket),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
-        _ => {
+        ToolCall::Unknown => {
             let _ = record_agent_audit(
                 tx,
                 agent,
@@ -688,7 +437,10 @@ fn tool_err(rpc_id: Value, err: AgentError) -> McpDispatch {
         AgentError::Forbidden(m) => ("forbidden", m),
         AgentError::NotFound(m) => ("not_found", m),
         AgentError::Conflict(m) => ("conflict", m),
-        AgentError::Unavailable(m) => ("unavailable", m),
+        AgentError::UnknownOutcome(_) | AgentError::UnknownExecution(_) => {
+            ("unknown_outcome", "operation outcome unknown".into())
+        }
+        AgentError::Unavailable(_) => ("unavailable", crate::SERVICE_UNAVAILABLE_DETAIL.into()),
     };
     let text = json!({ "error": code, "message": message }).to_string();
     McpDispatch::JsonResponse(rpc_ok(
@@ -700,137 +452,342 @@ fn tool_err(rpc_id: Value, err: AgentError) -> McpDispatch {
     ))
 }
 
-fn arg_str(args: &Value, keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Some(s) = args.get(*k).and_then(Value::as_str) {
-            return Some(s.to_owned());
-        }
-    }
-    None
+enum ToolCall {
+    AgentWhoAmI,
+    MailSearch(AgentMailSearchRequest),
+    MailGetThread(String, Option<i64>),
+    CalendarList(CalendarListQuery),
+    CalendarGet(String, Option<String>, Option<i64>),
+    CalendarFreeBusy(AgentCalendarFreeBusyRequest),
+    DriveSearch(AgentDriveSearchRequest),
+    DriveReadText(i64, Option<i64>),
+    ChatListChannels(ChatChannelListQuery),
+    ChatReadMessages(ChatReadMessagesQuery),
+    MailUpsertDraft(AgentMailUpsertDraftRequest),
+    MailOrganize(AgentMailOrganizeRequest),
+    CalendarProposeMutate(AgentCalendarMutateRequest),
+    MailSend(AgentMailSendRequest),
+    MailTrash(AgentMailTrashRequest),
+    AgentActionStatus(String),
+    DriveWriteDraft(AgentDriveWriteDraftRequest),
+    DriveShare(AgentDriveShareRequest),
+    DriveDelete(AgentDriveDeleteRequest),
+    ChatPostMessage(AgentChatPostMessageRequest),
+    Unknown,
 }
 
-fn arg_str_or_int(args: &Value, keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Some(v) = args.get(*k) {
-            if let Some(s) = v.as_str() {
-                return Some(s.to_owned());
-            }
-            if let Some(n) = v.as_i64() {
-                return Some(n.to_string());
-            }
+fn parse_tool_call(
+    tool_name: &str,
+    fields: serde_json::Map<String, Value>,
+) -> Result<ToolCall, AgentError> {
+    let mut args = Arguments(fields);
+    let call = match tool_name {
+        "agent_who_am_i" => ToolCall::AgentWhoAmI,
+        "mail_search" => ToolCall::MailSearch(AgentMailSearchRequest {
+            query: args.optional(&["query", "q"], typed)?,
+            from: args.optional(&["from"], typed)?,
+            subject: args.optional(&["subject"], typed)?,
+            folder: args.optional(&["folder"], typed)?,
+            unread_only: args.optional(&["unreadOnly", "unread_only"], typed)?,
+            has_attachment: args.optional(&["hasAttachment", "has_attachment"], typed)?,
+            after: args.optional(&["after"], date_time)?,
+            before: args.optional(&["before"], date_time)?,
+            mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+            limit: args.optional(&["limit"], list_limit)?,
+            offset: args.optional(&["offset"], offset)?,
+        }),
+        "mail_get_thread" => {
+            let thread_id = args.required(&["threadId", "thread_id"], typed)?;
+            let mailbox_id = args.optional(&["mailboxId", "mailbox_id"], integer)?;
+            ToolCall::MailGetThread(thread_id, mailbox_id)
         }
+        "calendar_list" => ToolCall::CalendarList(CalendarListQuery {
+            calendar_id: args.optional(&["calendarId", "calendar_id"], integer)?,
+            owner_email: args.optional(&["ownerEmail", "owner_email"], typed)?,
+            mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+            after: args.optional(&["after", "start"], date_time)?,
+            before: args.optional(&["before", "end"], date_time)?,
+            query: args.optional(&["query", "q"], typed)?,
+            limit: args.optional(&["limit"], list_limit)?,
+            offset: args.optional(&["offset"], offset)?,
+        }),
+        "calendar_get" => {
+            let event_id = args.required(&["eventId", "event_id", "id"], id_string)?;
+            let owner_email = args.optional(&["ownerEmail", "owner_email"], typed)?;
+            let mailbox_id = args.optional(&["mailboxId", "mailbox_id"], integer)?;
+            ToolCall::CalendarGet(event_id, owner_email, mailbox_id)
+        }
+        "calendar_freebusy" => {
+            let start = args.required(&["start"], date_time)?;
+            let end = args.required(&["end"], date_time)?;
+            ToolCall::CalendarFreeBusy(AgentCalendarFreeBusyRequest {
+                start,
+                end,
+                emails: args.optional(&["emails"], emails)?,
+                calendar_ids: args.optional(&["calendarIds", "calendar_ids"], calendar_ids)?,
+                mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+            })
+        }
+        "drive_search" => ToolCall::DriveSearch(AgentDriveSearchRequest {
+            query: args.optional(&["query", "q"], typed)?,
+            space_id: args.optional(&["spaceId", "space_id"], integer)?,
+            limit: args.optional(&["limit"], list_limit)?,
+            offset: args.optional(&["offset"], offset)?,
+        }),
+        "drive_read_text" => {
+            let node_id = args.required(
+                &["nodeId", "node_id", "fileId", "file_id", "id"],
+                numeric_id,
+            )?;
+            let version_id = args.optional(&["versionId", "version_id"], numeric_id)?;
+            ToolCall::DriveReadText(node_id, version_id)
+        }
+        "chat_list_channels" => ToolCall::ChatListChannels(ChatChannelListQuery {
+            query: args.optional(&["query", "q"], typed)?,
+            limit: args.optional(&["limit"], list_limit)?,
+            offset: args.optional(&["offset"], offset)?,
+        }),
+        "chat_read_messages" => {
+            let channel_id = args.required(&["channelId", "channel_id", "id"], numeric_id)?;
+            ToolCall::ChatReadMessages(ChatReadMessagesQuery {
+                channel_id,
+                before_seq: args.optional(&["beforeSeq", "before_seq"], integer)?,
+                around_seq: args.optional(&["aroundSeq", "around_seq"], integer)?,
+                limit: args.optional(&["limit"], list_limit)?,
+            })
+        }
+        "mail_upsert_draft" => {
+            let to = args.optional(&["to"], object_list)?;
+            let cc = args.optional(&["cc"], object_list)?;
+            let bcc = args.optional(&["bcc"], object_list)?;
+            ToolCall::MailUpsertDraft(AgentMailUpsertDraftRequest {
+                draft_id: args.optional(&["draftId", "draft_id"], id_string)?,
+                mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+                to,
+                cc,
+                bcc,
+                subject: args.optional(&["subject"], typed)?,
+                body_text: args.optional(&["bodyText", "body_text"], typed)?,
+                in_reply_to: args.optional(&["inReplyTo", "in_reply_to"], typed)?,
+                references: args.optional(&["references"], typed)?,
+            })
+        }
+        "mail_organize" => {
+            let message_ids = args.required(&["messageIds", "message_ids"], message_ids)?;
+            ToolCall::MailOrganize(AgentMailOrganizeRequest {
+                message_ids,
+                mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+                mark_read: args.optional(&["markRead", "mark_read"], typed)?,
+                flagged: args.optional(&["flagged"], typed)?,
+                add_tags: args.optional(&["addTags", "add_tags"], typed)?,
+                remove_tags: args.optional(&["removeTags", "remove_tags"], typed)?,
+                move_to_folder: args.optional(&["moveToFolder", "move_to_folder"], typed)?,
+                archive: args.optional(&["archive"], typed)?,
+                snooze_until: args.optional(&["snoozeUntil", "snooze_until"], typed)?,
+            })
+        }
+        "calendar_propose_mutate" => {
+            let action = args.required(&["action"], |v| {
+                choice(v, &["create", "update", "delete", "cancel"])
+            })?;
+            let attendees = args.optional(&["attendees"], object_list)?;
+            ToolCall::CalendarProposeMutate(AgentCalendarMutateRequest {
+                action,
+                event_id: args.optional(&["eventId", "event_id"], id_string)?,
+                calendar_id: args.optional(&["calendarId", "calendar_id"], id_string)?,
+                mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+                delegated_from: args.optional(&["delegatedFrom", "delegated_from"], typed)?,
+                title: args.optional(&["title"], typed)?,
+                description: args.optional(&["description"], typed)?,
+                location: args.optional(&["location"], typed)?,
+                start: args.optional(&["start"], date_time)?,
+                end: args.optional(&["end"], date_time)?,
+                all_day: args.optional(&["allDay", "all_day", "isAllDay"], typed)?,
+                timezone: args.optional(&["timezone", "timeZone"], typed)?,
+                status: args.optional(&["status"], typed)?,
+                free_busy_status: args.optional(&["freeBusyStatus", "free_busy_status"], typed)?,
+                privacy: args.optional(&["privacy"], typed)?,
+                recurrence_rule: args.optional(&["recurrenceRule", "recurrence_rule"], typed)?,
+                attendees,
+                ttl_seconds: args.optional(&["ttlSeconds", "ttl_seconds"], int32)?,
+            })
+        }
+        "mail_send" => {
+            let to = args.optional(&["to"], object_list)?;
+            let cc = args.optional(&["cc"], object_list)?;
+            let bcc = args.optional(&["bcc"], object_list)?;
+            ToolCall::MailSend(AgentMailSendRequest {
+                draft_id: args.optional(&["draftId", "draft_id"], id_string)?,
+                mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+                from_email: args.optional(&["fromEmail", "from_email", "from"], typed)?,
+                to,
+                cc,
+                bcc,
+                subject: args.optional(&["subject"], typed)?,
+                body_text: args.optional(&["bodyText", "body_text"], typed)?,
+                in_reply_to: args.optional(&["inReplyTo", "in_reply_to"], typed)?,
+                references: args.optional(&["references"], typed)?,
+                ttl_seconds: args.optional(&["ttlSeconds", "ttl_seconds"], int32)?,
+            })
+        }
+        "mail_trash" => {
+            let message_ids = args.required(&["messageIds", "message_ids"], message_ids)?;
+            ToolCall::MailTrash(AgentMailTrashRequest {
+                message_ids,
+                mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
+                ttl_seconds: args.optional(&["ttlSeconds", "ttl_seconds"], int32)?,
+            })
+        }
+        "agent_action_status" => {
+            let action_id = args.required(&["actionId", "action_id"], typed)?;
+            ToolCall::AgentActionStatus(action_id)
+        }
+        "drive_write_draft" => {
+            let content = args.required(&["content"], typed)?;
+            ToolCall::DriveWriteDraft(AgentDriveWriteDraftRequest {
+                space_id: args.optional(&["spaceId", "space_id"], integer)?,
+                parent_id: args.optional(&["parentId", "parent_id"], integer)?,
+                node_id: args.optional(&["nodeId", "node_id", "fileId", "file_id"], id_string)?,
+                name: args.optional(&["name"], typed)?,
+                content_type: args.optional(&["contentType", "content_type"], typed)?,
+                content,
+                base_version_id: args.optional(&["baseVersionId", "base_version_id"], id_string)?,
+                note: args.optional(&["note"], typed)?,
+            })
+        }
+        "drive_share" => {
+            let space_id = args.required(&["spaceId", "space_id"], integer)?;
+            let role = args.required(&["role"], |v| choice(v, &["manager", "editor", "viewer"]))?;
+            ToolCall::DriveShare(AgentDriveShareRequest {
+                space_id,
+                folder_node_id: args.optional(&["folderNodeId", "folder_node_id"], id_string)?,
+                grantee_email: args.optional(&["granteeEmail", "grantee_email"], typed)?,
+                grantee_user_id: args.optional(&["granteeUserId", "grantee_user_id"], integer)?,
+                role,
+                ttl_seconds: args.optional(&["ttlSeconds", "ttl_seconds"], int32)?,
+            })
+        }
+        "drive_delete" => {
+            let node_id = args.required(&["nodeId", "node_id", "fileId", "file_id"], id_string)?;
+            ToolCall::DriveDelete(AgentDriveDeleteRequest {
+                node_id,
+                space_id: args.optional(&["spaceId", "space_id"], integer)?,
+                permanent: args.optional(&["permanent"], typed)?,
+                ttl_seconds: args.optional(&["ttlSeconds", "ttl_seconds"], int32)?,
+            })
+        }
+        "chat_post_message" => ToolCall::ChatPostMessage(AgentChatPostMessageRequest {
+            action: args.optional(&["action"], |v| choice(v, &["post", "edit", "delete"]))?,
+            channel_id: args.optional(&["channelId", "channel_id"], id_string)?,
+            message_id: args.optional(&["messageId", "message_id"], id_string)?,
+            parent_message_id: args
+                .optional(&["parentMessageId", "parent_message_id"], id_string)?,
+            body: args.optional(&["body"], typed)?,
+            ttl_seconds: args.optional(&["ttlSeconds", "ttl_seconds"], int32)?,
+        }),
+        _ => return Ok(ToolCall::Unknown),
+    };
+    // Each field consumes at most one spelling. Any second alias remains here.
+    if !args.0.is_empty() {
+        return Err(AgentError::InvalidArgument(
+            "unknown or duplicate tool argument".into(),
+        ));
     }
-    None
+    Ok(call)
 }
 
-fn arg_bool(args: &Value, keys: &[&str]) -> Option<bool> {
-    for k in keys {
-        if let Some(b) = args.get(*k).and_then(Value::as_bool) {
-            return Some(b);
-        }
+struct Arguments(serde_json::Map<String, Value>);
+
+impl Arguments {
+    fn optional<T>(
+        &mut self,
+        keys: &[&str],
+        decode: fn(Value) -> Option<T>,
+    ) -> Result<Option<T>, AgentError> {
+        let Some(value) = keys.iter().find_map(|key| self.0.remove(*key)) else {
+            return Ok(None);
+        };
+        decode(value)
+            .map(Some)
+            .ok_or_else(|| AgentError::InvalidArgument(format!("invalid {}", keys[0])))
     }
-    None
+
+    fn required<T>(
+        &mut self,
+        keys: &[&str],
+        decode: fn(Value) -> Option<T>,
+    ) -> Result<T, AgentError> {
+        self.optional(keys, decode)?
+            .ok_or_else(|| AgentError::InvalidArgument(format!("{} is required", keys[0])))
+    }
 }
 
-fn arg_i64(args: &Value, keys: &[&str]) -> Option<i64> {
-    for k in keys {
-        if let Some(v) = args.get(*k) {
-            if let Some(n) = v.as_i64() {
-                return Some(n);
-            }
-            if let Some(s) = v.as_str() {
-                if let Ok(n) = s.trim().parse::<i64>() {
-                    return Some(n);
-                }
-            }
-        }
-    }
-    None
+fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Option<T> {
+    serde_json::from_value(value).ok()
 }
 
-fn arg_i32(args: &Value, keys: &[&str]) -> Option<i32> {
-    arg_i64(args, keys).and_then(|v| i32::try_from(v).ok())
+fn date_time(value: Value) -> Option<String> {
+    typed::<String>(value).filter(|raw| setjoin_contracts::rfc3339::parse_strict(raw).is_some())
 }
 
-fn arg_str_vec(args: &Value, keys: &[&str]) -> Option<Vec<String>> {
-    for k in keys {
-        if let Some(arr) = args.get(*k).and_then(Value::as_array) {
-            return Some(
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect(),
-            );
-        }
-    }
-    None
+fn choice(value: Value, allowed: &[&str]) -> Option<String> {
+    typed::<String>(value).filter(|s| allowed.contains(&s.as_str()))
 }
 
-fn arg_i64_vec(args: &Value, keys: &[&str]) -> Option<Vec<i64>> {
-    for k in keys {
-        if let Some(arr) = args.get(*k).and_then(Value::as_array) {
-            return Some(
-                arr.iter()
-                    .filter_map(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                    })
-                    .collect(),
-            );
-        }
-    }
-    None
+fn integer(value: Value) -> Option<i64> {
+    value.as_i64()
 }
 
-fn arg_str_or_int_vec(args: &Value, keys: &[&str]) -> Option<Vec<String>> {
-    for k in keys {
-        if let Some(arr) = args.get(*k).and_then(Value::as_array) {
-            return Some(
-                arr.iter()
-                    .filter_map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .collect(),
-            );
-        }
+fn numeric_id(value: Value) -> Option<i64> {
+    match value {
+        Value::String(s) => crate::parse_positive_id_str(&s, "id").ok(),
+        _ => value.as_i64().filter(|n| *n > 0),
     }
-    None
 }
 
-fn arg_addr_inputs(
-    args: &Value,
-    keys: &[&str],
-) -> Result<Option<Vec<AgentMailAddressInput>>, AgentError> {
-    for k in keys {
-        if let Some(v) = args.get(*k) {
-            if v.is_null() {
-                return Ok(None);
-            }
-            let list: Vec<AgentMailAddressInput> = serde_json::from_value(v.clone())
-                .map_err(|_| AgentError::InvalidArgument(format!("{k} must be address list")))?;
-            return Ok(Some(list));
-        }
-    }
-    Ok(None)
+fn int32(value: Value) -> Option<i32> {
+    i32::try_from(integer(value)?).ok()
 }
 
-fn arg_attendee_inputs(
-    args: &Value,
-    keys: &[&str],
-) -> Result<Option<Vec<AgentCalendarAttendeeInput>>, AgentError> {
-    for k in keys {
-        if let Some(v) = args.get(*k) {
-            if v.is_null() {
-                return Ok(None);
-            }
-            let list: Vec<AgentCalendarAttendeeInput> = serde_json::from_value(v.clone())
-                .map_err(|_| AgentError::InvalidArgument(format!("{k} must be attendee list")))?;
-            return Ok(Some(list));
-        }
+fn list_limit(value: Value) -> Option<i32> {
+    int32(value).filter(|n| (1..=25).contains(n))
+}
+
+fn offset(value: Value) -> Option<i32> {
+    int32(value).filter(|n| *n >= 0)
+}
+
+fn id_string(value: Value) -> Option<String> {
+    numeric_id(value).map(|id| id.to_string())
+}
+
+fn message_ids(value: Value) -> Option<Vec<String>> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    if !(1..=25).contains(&items.len()) {
+        return None;
     }
-    Ok(None)
+    items.into_iter().map(id_string).collect()
+}
+
+fn calendar_ids(value: Value) -> Option<Vec<i64>> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    if items.len() > 25 {
+        return None;
+    }
+    items.into_iter().map(integer).collect()
+}
+
+fn emails(value: Value) -> Option<Vec<String>> {
+    typed::<Vec<String>>(value).filter(|items| items.len() <= 25)
+}
+
+fn object_list<T: serde::de::DeserializeOwned>(value: Value) -> Option<Vec<T>> {
+    let rows: Vec<Object<T>> = typed(value)?;
+    Some(rows.into_iter().map(|row| row.0).collect())
 }
 
 fn readonly_annotations() -> Value {
@@ -1060,7 +1017,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "in_reply_to": { "type": "string" },
                     "references": { "type": "string" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": write_local_annotations(false),
             "_meta": {
@@ -1089,7 +1046,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "archive": { "type": "boolean" },
                     "snooze_until": { "type": "string" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": write_local_annotations(true),
             "_meta": {
@@ -1122,7 +1079,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "attendees": { "type": "array", "items": { "type": "object" } },
                     "ttl_seconds": { "type": "integer" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": write_local_annotations(false),
             "_meta": {
@@ -1148,7 +1105,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "references": { "type": "string" },
                     "ttl_seconds": { "type": "integer" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": {
                 "readOnlyHint": false,
@@ -1176,7 +1133,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "mailbox_id": { "type": "integer" },
                     "ttl_seconds": { "type": "integer" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": {
                 "readOnlyHint": false,
@@ -1220,7 +1177,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "base_version_id": { "type": ["string", "integer"] },
                     "note": { "type": "string" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": write_local_annotations(false),
             "_meta": {
@@ -1241,7 +1198,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "role": { "type": "string", "enum": ["manager", "editor", "viewer"] },
                     "ttl_seconds": { "type": "integer" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": {
                 "readOnlyHint": false,
@@ -1265,7 +1222,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "permanent": { "type": "boolean" },
                     "ttl_seconds": { "type": "integer" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": {
                 "readOnlyHint": false,
@@ -1290,7 +1247,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "body": { "type": "string" },
                     "ttl_seconds": { "type": "integer" }
                 },
-                "additionalProperties": true
+                "additionalProperties": false
             },
             "annotations": {
                 "readOnlyHint": false,
@@ -1332,6 +1289,167 @@ pub fn format_sse_message(payload: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(name: &str, args: Value) -> Result<ToolCall, AgentError> {
+        let Value::Object(fields) = args else {
+            panic!("expected a test object")
+        };
+        parse_tool_call(name, fields)
+    }
+
+    #[test]
+    fn all_advertised_tools_reject_extra_arguments() {
+        for tool in tool_definitions(&[]) {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
+            let mut args = match name {
+                "mail_get_thread" => json!({"thread_id":"thread"}),
+                "calendar_get" => json!({"event_id":"1"}),
+                "calendar_freebusy" => {
+                    json!({"start":"2026-01-01T00:00:00Z","end":"2026-01-02T00:00:00Z"})
+                }
+                "drive_read_text" | "drive_delete" => json!({"nodeId":1}),
+                "chat_read_messages" => json!({"channel_id":"1"}),
+                "mail_organize" | "mail_trash" => json!({"messageIds":["1",2]}),
+                "calendar_propose_mutate" => {
+                    json!({"action":"create","attendees":[{"email":"a@example.test"}]})
+                }
+                "agent_action_status" => json!({"actionId":"ee70a552-6eee-420c-994b-33a91a71f414"}),
+                "drive_write_draft" => json!({"content":"text"}),
+                "drive_share" => json!({"space_id":1,"role":"viewer"}),
+                _ => json!({}),
+            };
+            assert!(parse(name, args.clone()).is_ok(), "{name}");
+            args["unexpected"] = json!(true);
+            assert!(
+                matches!(parse(name, args), Err(AgentError::InvalidArgument(_))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamps_are_checked_before_dispatch_including_aliases() {
+        let good = "2024-02-29T01:02:03.123+05:30";
+        for (tool, keys, base) in [
+            ("mail_search", &["after", "before"][..], json!({})),
+            (
+                "calendar_list",
+                &["after", "before", "start", "end"][..],
+                json!({}),
+            ),
+            (
+                "calendar_freebusy",
+                &["start", "end"][..],
+                json!({"start":good,"end":good}),
+            ),
+            (
+                "calendar_propose_mutate",
+                &["start", "end"][..],
+                json!({"action":"create"}),
+            ),
+        ] {
+            for key in keys {
+                let mut args = base.clone();
+                args[*key] = json!(good);
+                assert!(parse(tool, args.clone()).is_ok());
+                for bad in [
+                    "",
+                    "  ",
+                    "invalid",
+                    "2025-02-29T00:00:00Z",
+                    "2026-01-01T00:00:00",
+                    "2024-01-01T24:00:00Z",
+                ] {
+                    args[*key] = json!(bad);
+                    assert!(matches!(
+                        parse(tool, args.clone()),
+                        Err(AgentError::InvalidArgument(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_arguments_never_default_or_drop_members() {
+        for (name, args) in [
+            ("mail_search", json!({"query":"one","q":"one"})),
+            ("calendar_list", json!({"start":"a","after":"b"})),
+            ("drive_read_text", json!({"file_id":"7","nodeId":7})),
+            ("mail_send", json!({"from":"a","fromEmail":"a"})),
+            ("mail_search", json!({"unread_only":null})),
+            ("mail_search", json!({"limit":"1"})),
+            ("drive_search", json!({"limit":26})),
+            ("chat_list_channels", json!({"offset":-1})),
+            ("mail_send", json!({"ttlSeconds":2147483648_i64})),
+            ("mail_send", json!({"ttl_seconds":1.5})),
+            ("calendar_list", json!({"mailboxId":u64::MAX})),
+            (
+                "mail_trash",
+                json!({"message_ids":[1,"9223372036854775808"]}),
+            ),
+            (
+                "mail_organize",
+                json!({"messageIds":[1],"add_tags":["a",false]}),
+            ),
+            (
+                "calendar_freebusy",
+                json!({"start":"2024-01-01T00:00:00Z","end":"2024-01-02T00:00:00Z","calendarIds":[1,false]}),
+            ),
+            (
+                "mail_send",
+                json!({"to":[{"email":"a@example.test"},["x","b@example.test"]]}),
+            ),
+            (
+                "calendar_propose_mutate",
+                json!({"action":"create","attendees":[{"email":"a@example.test","extra":1}]}),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse(name, args.clone()),
+                    Err(AgentError::InvalidArgument(_))
+                ),
+                "{name} {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_tool_commit_preserves_rpc_id_without_advertising_a_lookup() {
+        let operation = setjoin_contracts::ids::OperationId([0xad; 16]);
+        let response = tool_err(json!(19), AgentError::UnknownOutcome(operation));
+        let McpDispatch::JsonResponse(rpc) = response else {
+            panic!("missing tool error response");
+        };
+        assert_eq!(rpc["id"], 19);
+        assert_eq!(rpc["result"]["isError"], true);
+        let error: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error["error"], "unknown_outcome");
+        assert_eq!(error["message"], "operation outcome unknown");
+        assert!(error.get("operation_id").is_none());
+    }
+
+    #[test]
+    fn unavailable_tool_omits_backend_details() {
+        let response = tool_err(
+            json!(42),
+            AgentError::Unavailable("private backend details".into()),
+        );
+        let McpDispatch::JsonResponse(rpc) = response else {
+            panic!("missing tool error response");
+        };
+        assert_eq!(rpc["id"], 42);
+        assert_eq!(rpc["result"]["isError"], true);
+        let error: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            error,
+            json!({"error":"unavailable","message":"Agent service unavailable"})
+        );
+    }
 
     #[test]
     fn formats_sse_envelope_cleanly() {

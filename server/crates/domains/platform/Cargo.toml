@@ -7,11 +7,11 @@ publish.workspace = true
 
 [features]
 # Test-only: restores the frozen-Go update-device scope defect (SETJOIN_SECFIX3_MUTANT).
-oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 
 [dependencies]
-setjoin-http-wire = { path = "../../http-wire" }
+setjoin-http-wire = { path = "../../http-wire", features = ["multipart"] }
 setjoin-edge-contract = { path = "../../edge-contract" }
+setjoin-tls = { path = "../../tls", default-features = false }
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
@@ -25,8 +25,6 @@ hickory-resolver = { version = "=0.26.3", default-features = false, features = [
 setjoin-config-secret = { path = "../../config-secret" }
 hmac = "=0.12.1"
 getrandom = "=0.2.17"
-# Offline update purpose-separated Ed25519 verification (shared release authority).
-setjoin-release-format = { path = "../../release-format" }
 serde = { version = "=1.0.230", features = ["derive"] }
 jiff = "=0.2.39"
 tempfile = "=3.27.0"
@@ -36,9 +34,22 @@ russh = { version = "=0.65.1", default-features = false, features = ["ring"] }
 ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["rsa"] }
 ssh-encoding = "=0.3.0"
 openssl = { version = "=0.10.82", features = ["vendored"] }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "fs", "io-util"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 regex = "=1.13.1"
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
+setjoin-backup = { path = "../../backup" }
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+futures-util = "=0.3.34"
+http-body-util = "=0.1.5"
+httpdate = "=1.0.3"
+multer = "=3.1.0"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "gzip", "json"] }
+url = "=2.5.9"
+x509-parser = "=0.18.1"
+rand = "=0.10.3"
+ring = "=0.17.14"
 
 [lints]
 workspace = true

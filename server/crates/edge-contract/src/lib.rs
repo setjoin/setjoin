@@ -61,6 +61,25 @@ mod tests {
     }
 
     #[test]
+    fn agent_admin_requests_require_unique_known_fields() -> Result<(), serde_json::Error> {
+        fn check<T: serde::de::DeserializeOwned>(valid: &str) -> Result<(), serde_json::Error> {
+            serde_json::from_str::<T>(valid)?;
+            for suffix in [r#","extra":1}"#, r#","reason":"second"}"#] {
+                let invalid = format!("{}{suffix}", valid.trim_end_matches('}'));
+                assert!(serde_json::from_str::<T>(&invalid).is_err(), "{invalid}");
+            }
+            Ok(())
+        }
+        check::<AdminAgentFeatureSetRequest>(r#"{"enabled":true,"reason":"review"}"#)?;
+        check::<AdminAgentPolicySetRequest>(r#"{"maxScopes":[],"reason":"review"}"#)?;
+        check::<AdminAgentOAuthClientUpsertRequest>(
+            r#"{"clientId":"a","clientName":"A","redirectUris":[],"reason":"review"}"#,
+        )?;
+        check::<AdminAgentOAuthClientRevokeRequest>(r#"{"clientId":"a","reason":"review"}"#)?;
+        check::<AdminAgentGrantRevokeRequest>(r#"{"reason":"review"}"#)
+    }
+
+    #[test]
     fn ready_status_enforces_exact_ok_literal() -> Result<(), serde_json::Error> {
         let ok: ReadyStatus = serde_json::from_str(r#"{"status":"ok"}"#)?;
         assert_eq!(ok.status, ReadyVerdict::Ok);
@@ -88,7 +107,8 @@ mod tests {
     #[test]
     fn all_family_nine_routes_are_contracted() {
         let routes: Vec<_> = crate::routes::rule_registrations().collect();
-        assert_eq!(routes.len(), 22);
+        assert!(routes.contains(&("POST", "/settings/rules/replay")));
+        assert_eq!(routes.len(), 24);
         for (method, path) in routes {
             assert!(CONTRACTED_OPERATIONS.contains(&(method, format!("/api{path}").as_str())));
         }
@@ -169,6 +189,24 @@ mod tests {
             serde_json::from_str::<InboundDeliveryTrace>(missing_required_nullable).is_err(),
             "omitting required nullable totalTransitMs/slowestHopIndex must fail"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn role_member_requires_an_explicit_grant_source() -> Result<(), serde_json::Error> {
+        let mut member = serde_json::json!({
+            "userId": 1,
+            "userEmail": "a@example.test",
+            "displayName": "A",
+            "grantedAt": "2026-01-01T00:00:00Z"
+        });
+        assert!(serde_json::from_value::<RoleMember>(member.clone()).is_err());
+        for grantor in [None, Some(72_i64)] {
+            member["grantedBy"] = serde_json::json!(grantor);
+            let parsed: RoleMember = serde_json::from_value(member.clone())?;
+            assert_eq!(parsed.granted_by, grantor);
+            assert_eq!(serde_json::to_value(parsed)?, member);
+        }
         Ok(())
     }
 
@@ -268,6 +306,20 @@ mod tests {
 
     #[test]
     fn route_catalog_registrations_are_covered() {
-        assert!(crate::routes::registrations().count() > 0);
+        for (method, external, pattern) in [
+            (
+                "GET",
+                "/api/chat/channels/{id}/changes",
+                "/chat/channels/{id}/changes",
+            ),
+            ("POST", "/auth/oidc/op/complete", "/auth/oidc/op/complete"),
+        ] {
+            assert!(CONTRACTED_OPERATIONS.contains(&(method, external)));
+            assert!(crate::routes::edge_routes().any(|route| {
+                route.method == method
+                    && route.path == pattern
+                    && route.mount.api_primary() == external.starts_with("/api/")
+            }));
+        }
     }
 }

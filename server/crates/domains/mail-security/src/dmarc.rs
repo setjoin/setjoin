@@ -1,23 +1,11 @@
 //! Slice `dmarc` (#324): Go's `admin.DMARCHandler` (`Live`, `RecentFailures`, `Trend`) and
 //! `admin.AuthLogHandler.List`. All four are admin reads behind the console gate the adapter
-//! checks (`requireMailPerm` for DMARC, `requireLogsPerm` for the auth log). Go ignores most
-//! scan and query errors (a failed read counts zero), which is mirrored below.
+//! checks (`requireMailPerm` for DMARC, `requireLogsPerm` for the auth log).
 use super::{done, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
-use setjoin_pg::{Row, StatementFailure};
+use setjoin_pg::StatementFailure;
 
-fn sums(rows: &[Row]) -> [i64; 4] {
-    let mut out = [0; 4];
-    if let Some(row) = rows.first() {
-        for (i, slot) in out.iter_mut().enumerate() {
-            // Go ignores the Scan error: a failed column leaves the zero value.
-            *slot = row.try_get::<_, i64>(i).unwrap_or(0);
-        }
-    }
-    out
-}
-
-/// Go's `DMARCLive` JSON; `by_domain` `None` renders `null` (nil slice).
+/// A successful read with no domains renders `byDomain: null`.
 fn live_json(totals: [i64; 4], by_domain: Option<Vec<String>>) -> String {
     done(format!(
         "{{\"pass\":{},\"fail\":{},\"none\":{},\"temperror\":{},\"byDomain\":{}}}",
@@ -30,58 +18,45 @@ fn live_json(totals: [i64; 4], by_domain: Option<Vec<String>>) -> String {
 }
 
 /// `GET /admin/dmarc/live`; a scoped admin's domain that cannot be resolved is Go's empty answer.
-pub async fn live(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
+pub async fn live(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
     let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
     let mut name = String::new();
     if domain_scope > 0 {
-        let found = match factory
+        let rows = factory
             .run_admin_read_contract(admin, &sql::DMARC_DOMAIN_NAME, &[&domain_scope])
-            .await
-        {
-            Ok(rows) => rows.first().and_then(|r| r.try_get::<_, String>(0).ok()),
-            Err(_) => None,
+            .await?;
+        let Some(found) = rows.first() else {
+            return Ok(live_json([0; 4], None));
         };
-        let Some(found) = found else {
-            return live_json([0; 4], None);
-        };
-        name = found;
+        name = found.try_get(0).map_err(|_| invalid())?;
     }
-    let totals = match factory
+    let totals = factory
         .run_admin_read_contract(admin, &sql::DMARC_LIVE_TOTALS, &[&name])
-        .await
-    {
-        Ok(rows) => sums(&rows),
-        Err(_) => [0; 4],
-    };
-    // One statement for the per-domain rows and each row's policy (Go asks per row; a
-    // domain with no `domains` row keeps the empty policy).
-    let rows = match factory.begin_admin_read(admin).await {
-        Ok(mut tx) => {
-            let res = tx
-                .query_iterated_contract(&sql::DMARC_LIVE_BY_DOMAIN, &[&name])
-                .await;
-            let _ = tx.finish().await;
-            res
-        }
-        Err(e) => Err(e),
-    };
-    // Go ignores the query error (`rows, _ :=`): no rows is a nil slice.
-    let by_domain = rows.ok().and_then(|rows| {
-        let items: Vec<String> = rows
-            .iter()
-            .filter_map(|r| {
-                Some(format!(
-                    "{{\"domain\":{},\"pass\":{},\"fail\":{},\"policy\":{}}}",
-                    s(&r.try_get::<_, String>(0).ok()?),
-                    r.try_get::<_, i64>(1).ok()?,
-                    r.try_get::<_, i64>(2).ok()?,
-                    s(&r.try_get::<_, String>(3).ok()?),
-                ))
-            })
-            .collect();
-        (!items.is_empty()).then_some(items)
-    });
-    live_json(totals, by_domain)
+        .await?;
+    let row = totals.first().ok_or_else(invalid)?;
+    let mut counts = [0; 4];
+    for (index, count) in counts.iter_mut().enumerate() {
+        *count = row.try_get(index).map_err(|_| invalid())?;
+    }
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::DMARC_LIVE_BY_DOMAIN, &[&name])
+        .await?;
+    let items: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            Ok(format!(
+                "{{\"domain\":{},\"pass\":{},\"fail\":{},\"policy\":{}}}",
+                s(&r.try_get::<_, String>(0).map_err(|_| invalid())?),
+                r.try_get::<_, i64>(1).map_err(|_| invalid())?,
+                r.try_get::<_, i64>(2).map_err(|_| invalid())?,
+                s(&r.try_get::<_, String>(3).map_err(|_| invalid())?),
+            ))
+        })
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
+    Ok(live_json(counts, (!items.is_empty()).then_some(items)))
 }
 
 /// `GET /admin/dmarc/failures`: `limit` is already Go's `ParseLimitOffset(100, 200)`.
@@ -124,35 +99,29 @@ pub async fn trend(
     let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
     let mut name = String::new();
     if domain_scope > 0 {
-        let found = match factory
+        let rows = factory
             .run_admin_read_contract(admin, &sql::DMARC_DOMAIN_NAME, &[&domain_scope])
-            .await
-        {
-            Ok(rows) => rows.first().and_then(|r| r.try_get::<_, String>(0).ok()),
-            Err(_) => None,
-        };
-        let Some(found) = found else {
+            .await?;
+        let Some(found) = rows.first() else {
             return Ok(done("{\"days\":[]}".into()));
         };
-        name = found;
+        name = found.try_get(0).map_err(|_| invalid())?;
     }
     let mut tx = factory.begin_admin_read(admin).await?;
-    let rows = tx
-        .query_iterated_contract(&sql::DMARC_TREND, &[&name])
-        .await?;
+    let rows = tx.query_contract(&sql::DMARC_TREND, &[&name]).await?;
     tx.finish().await?;
     let days: Vec<String> = rows
         .iter()
-        .filter_map(|r| {
-            Some(format!(
+        .map(|r| {
+            Ok(format!(
                 "{{\"date\":{},\"pass\":{},\"fail\":{},\"none\":{}}}",
-                s(&r.try_get::<_, String>(0).ok()?),
-                r.try_get::<_, i64>(1).ok()?,
-                r.try_get::<_, i64>(2).ok()?,
-                r.try_get::<_, i64>(3).ok()?,
+                s(&r.try_get::<_, String>(0).map_err(|_| invalid())?),
+                r.try_get::<_, i64>(1).map_err(|_| invalid())?,
+                r.try_get::<_, i64>(2).map_err(|_| invalid())?,
+                r.try_get::<_, i64>(3).map_err(|_| invalid())?,
             ))
         })
-        .collect();
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
     Ok(done(if days.is_empty() {
         "{\"days\":null}".to_owned()
     } else {
@@ -199,7 +168,7 @@ pub async fn auth_log(
         .await
         .map_err(AuthLogError::Db)?;
     let rows = match tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::DMARC_AUTH_LOG,
             &[&provider_arg, &event_arg, &since, &email, &limit_arg],
         )
@@ -210,7 +179,6 @@ pub async fn auth_log(
             rows
         }
         Err(failure) => {
-            let _ = tx.finish().await;
             if !since.is_empty()
                 && matches!(
                     failure.sqlstate.as_deref(),

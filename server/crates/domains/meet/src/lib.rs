@@ -2,7 +2,11 @@
 //! LiveKit SFU, Egress and ASR sidecars are peripherals and never stored here.
 #![forbid(unsafe_code)]
 
+pub mod http;
+pub mod livekit;
+pub mod rtc;
 pub mod sql;
+pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -11,7 +15,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure, ToSql};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
 use sha2::{Digest as _, Sha256};
 
@@ -140,18 +144,7 @@ where
 {
     let env = envelope(user, operation, name);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(ReceiptCommand {
-                family: "F13",
-                command: name,
-            }),
-            decode,
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, decode)
         .await
 }
 
@@ -268,20 +261,11 @@ pub async fn join(
     let uid = user.user().get();
     let env = envelope(user, operation, "meeting_join");
     factory
-        .run_user_effect_write(
-            user,
-            ReceiptCommand {
-                family: "F13",
-                command: "meeting_join",
-            },
-            &env,
-            deadline(),
-            async move |tx| {
-                let spec = tx.query_contract(&sql::JOIN, &[&uid, &id]).await?;
-                let meeting = tx.query_contract(&sql::GET, &[&uid, &id]).await?;
-                Ok((decode_text0(&spec)?, decode_text0(&meeting)?))
-            },
-        )
+        .run_user_effect_write(user, &env, deadline(), async move |tx| {
+            let spec = tx.query_contract(&sql::JOIN, &[&uid, &id]).await?;
+            let meeting = tx.query_contract(&sql::GET, &[&uid, &id]).await?;
+            Ok((decode_text0(&spec)?, decode_text0(&meeting)?))
+        })
         .await
 }
 

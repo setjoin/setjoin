@@ -388,7 +388,10 @@ def main(argv: list[str] | None = None) -> int:
             if disk_path.is_file()
             else None
         )
-        if hits is None:
+        # A path can appear in an export without a counted line. Decide
+        # after merging shards so a mapping from any one of them is enough.
+        # A line with a hit count of zero still has a usable mapping.
+        if not hits:
             if (
                 disk_path.suffix == ".rs"
                 and src_text is not None

@@ -22,7 +22,7 @@ DECLARE
   v_n      INT;    v_sum BIGINT;
   v_branch drive_file_branches%ROWTYPE;
   v_ref_head BIGINT;
-  v_lock   drive_file_locks%ROWTYPE;
+  v_lock_mode TEXT; v_holder_id BIGINT;
   v_force_branch BOOLEAN := FALSE;
   v_auto_branch_id BIGINT;
   v_bname TEXT; v_candidate TEXT; v_bn INT;
@@ -58,54 +58,73 @@ BEGIN
       HINT='{"type":"invalidArguments","detail":"bad content_sha256 or size"}';
   END IF;
 
-  -- (a) Resolve + FOR-UPDATE-lock the target ref (P4; AUTOPLAN batch-1 #3
-  -- lost-update fix): a branch ref locks its own row, main locks
-  -- drive_files. A concurrent same-ref save blocks here until this call
-  -- commits, then re-reads the ADVANCED head/branch — no window for two
-  -- savers to both see a stale base as "clean" (P1's version only avoided
-  -- this by accident, via the quota-charge row lock happening to run first).
+  -- (a) Serialize saves on the target ref before comparing its head.
+  -- Checkouts, including soft-to-hard escalations, lock drive_files FOR UPDATE.
   IF p_branch_id IS NOT NULL THEN
+    -- Match drive_branch_resolve's branch-then-file order. NO KEY UPDATE
+    -- permits the checkout's foreign key check while we wait on its file.
     SELECT * INTO v_branch FROM drive_file_branches
-     WHERE id = p_branch_id AND file_node_id = p_file_node_id FOR UPDATE;
+     WHERE id = p_branch_id AND file_node_id = p_file_node_id AND space_id = v_space
+     FOR NO KEY UPDATE;
     IF NOT FOUND OR v_branch.status NOT IN ('open','review') THEN
       RAISE EXCEPTION 'branch not open' USING ERRCODE='BZ150',
         HINT='{"type":"branchError","detail":"branch is not open on this file"}';
     END IF;
     v_ref_head := v_branch.head_version_id;
+    -- Other branches can save concurrently. An in-flight checkout must
+    -- finish before the next statement takes its snapshot of the lock.
+    PERFORM 1 FROM drive_files
+     WHERE node_id = p_file_node_id AND space_id = v_space FOR KEY SHARE;
   ELSE
-    SELECT head_version_id INTO v_ref_head FROM drive_files WHERE node_id = p_file_node_id FOR UPDATE;
+    SELECT head_version_id INTO v_ref_head FROM drive_files
+     WHERE node_id = p_file_node_id AND space_id = v_space FOR UPDATE;
   END IF;
 
-  -- (b) Lock enforcement, same txn (§5.4, I-12, no TOCTOU). Per-ref match:
-  -- NULL branch = main.
-  SELECT * INTO v_lock FROM drive_file_locks
-   WHERE node_id = p_file_node_id AND user_id <> p_user_id AND expires_at > now()
-     AND branch_id IS NOT DISTINCT FROM p_branch_id
-   FOR UPDATE;
+  -- (b) The ref is locked above. Read the checkout under its SELECT policy.
+  -- FOR UPDATE would restrict the read to the holder's own checkout.
+  SELECT mode, user_id INTO v_lock_mode, v_holder_id FROM drive_file_locks
+   WHERE space_id = v_space AND node_id = p_file_node_id
+     AND user_id <> p_user_id AND expires_at > now()
+     AND branch_id IS NOT DISTINCT FROM p_branch_id;
   IF FOUND THEN
-    IF v_lock.mode = 'hard' THEN
+    IF v_lock_mode = 'hard' THEN
       RAISE EXCEPTION 'file checked out by another user' USING ERRCODE='BZ149',
         HINT=json_build_object('type','locked','detail','file is checked out',
-                               'holderId', v_lock.user_id)::text;
+                               'holderId', v_holder_id)::text;
     END IF;
     v_force_branch := TRUE;   -- soft: allow-but-auto-branch, even from a current base
   END IF;
 
-  -- Idempotency (retry-safe resume, §4.2). AUTOPLAN batch-1 #5: a mirror
-  -- retrying a conflicted save re-sends p_branch_id=NULL (it never learned
-  -- the auto-branch id) — match the stored conflict-sibling shape too, not
-  -- just the exact (branch,base) pair.
-  SELECT id INTO v_vid FROM drive_file_versions
-   WHERE file_node_id = p_file_node_id AND content_sha256 = p_content_sha256
-     AND ((branch_id IS NOT DISTINCT FROM p_branch_id
-           AND parent_version_id IS NOT DISTINCT FROM p_base_version_id)
-       OR (p_branch_id IS NULL AND conflict_of IS NOT NULL
-           AND parent_version_id IS NOT DISTINCT FROM p_base_version_id));
+  -- Prefer an exact save to the requested ref. A conflict instead stores
+  -- the version on a new branch. Its source ref and the distinction between
+  -- an absent and an explicit base must survive a later source-head change.
+  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL
+    INTO v_vid, v_auto_branch_id, v_conflict
+    FROM drive_file_versions v
+   WHERE v.space_id = v_space AND v.file_node_id = p_file_node_id
+     AND v.author_user_id = p_user_id AND v.content_sha256 = p_content_sha256
+     AND ((v.branch_id IS NOT DISTINCT FROM p_branch_id
+           AND v.parent_version_id IS NOT DISTINCT FROM p_base_version_id)
+       OR (v.conflict_of IS NOT NULL AND EXISTS (
+             SELECT 1 FROM drive_file_branches b
+              WHERE b.id = v.branch_id AND b.auto_created
+                AND b.space_id = v_space AND b.file_node_id = p_file_node_id
+                AND b.created_by = p_user_id
+                AND b.forked_from_version_id = v.parent_version_id
+                AND b.conflict_source_branch_id IS NOT DISTINCT FROM p_branch_id
+                -- Older rows have no source marker. Only the historical
+                -- main-ref retry with an explicit parent can match them.
+                AND CASE WHEN b.conflict_base_omitted IS TRUE
+                         THEN p_base_version_id IS NULL
+                         ELSE v.parent_version_id = p_base_version_id END)))
+   ORDER BY (v.branch_id IS NOT DISTINCT FROM p_branch_id) DESC, v.id
+   LIMIT 1;
   IF FOUND THEN
     RETURN jsonb_build_object('versionId', v_vid,
-      'conflict', (SELECT conflict_of IS NOT NULL FROM drive_file_versions WHERE id = v_vid),
-      'branchId', (SELECT branch_id FROM drive_file_versions WHERE id = v_vid),
-      'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = p_file_node_id),
+      'conflict', v_conflict,
+      'branchId', v_auto_branch_id,
+      'headVersionId', (SELECT head_version_id FROM drive_files
+                         WHERE node_id = p_file_node_id AND space_id = v_space),
       'wormPending', false);
   END IF;
 
@@ -166,7 +185,7 @@ BEGIN
       HINT='{"type":"overQuota","detail":"space quota exceeded"}';
   END IF;
 
-  -- (c) Conflict decision (ref-agnostic, LR-5): the FOR-UPDATE-locked ref
+  -- (c) Conflict decision (ref-agnostic, LR-5): the locked ref
   -- read in (a) is the truth; a soft-lock holder always forces the branch
   -- path, even from a current base (§5.4).
   v_conflict := v_force_branch OR (p_base_version_id IS DISTINCT FROM v_ref_head);
@@ -199,9 +218,11 @@ BEGIN
       v_bn := v_bn + 1; v_candidate := v_bname || ' -' || v_bn;      -- G4, case-insensitive (LR-7)
     END LOOP;
     INSERT INTO drive_file_branches (file_node_id, space_id, name, head_version_id,
-        forked_from_version_id, auto_created, created_by)
+        forked_from_version_id, auto_created, created_by,
+        conflict_source_branch_id, conflict_base_omitted)
     VALUES (p_file_node_id, v_space, v_candidate, v_vid,
-            COALESCE(p_base_version_id, v_ref_head), true, p_user_id)
+            COALESCE(p_base_version_id, v_ref_head), true, p_user_id,
+            p_branch_id, p_base_version_id IS NULL)
     RETURNING id INTO v_auto_branch_id;
     UPDATE drive_file_versions SET branch_id = v_auto_branch_id WHERE id = v_vid;
     PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,

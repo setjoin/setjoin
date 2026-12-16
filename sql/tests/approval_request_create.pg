@@ -2,7 +2,7 @@
 -- Covers: returns a bigint ID, row exists in approval_requests, audit row written,
 -- domain_id population (TODOS.md "approval_requests.domain_id" follow-up, V093).
 BEGIN;
-SELECT plan(6);
+SELECT plan(11);
 
 -- fixtures
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (90902, 'appcreate.test', TRUE);
@@ -54,5 +54,21 @@ SELECT is(
   'explicit p_domain_id overrides requester-derived lookup (and works with a NULL requester)'
 );
 
+-- V073 permits an assigned approver to view a request. That relationship
+-- does not authorize submitting one on behalf of somebody else.
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','32',true);
+SELECT throws_ok($$SELECT approval_request_create('guest.invite',31,'foreign request','{}',NULL,'user',32,60)$$,
+                 '42501', NULL, 'approver visibility cannot supply a different requester');
+SELECT set_config('app.current_user_id','31',true);
+SELECT throws_ok($$SELECT approval_request_create('guest.invite',31,'foreign domain','{}',NULL,'user',32,60,90903)$$,
+                 '42501', NULL, 'member cannot assign a foreign audit domain');
+SELECT throws_ok($$SELECT approval_request_create('identity.transition',31,'protected flow','{}',NULL,'user',32,60)$$,
+                 '42501', NULL, 'member cannot create a dedicated transition request');
+SELECT lives_ok($$SELECT approval_request_create('guest.invite',31,'own request','{}',NULL,'user',32,60)$$,
+                'member creates a scoped personal request');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM approval_requests WHERE subject IN ('foreign request','foreign domain','protected flow')),
+          0::bigint, 'unowned requests were never created');
 SELECT * FROM finish();
 ROLLBACK;

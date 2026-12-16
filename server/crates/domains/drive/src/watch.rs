@@ -1,7 +1,6 @@
 //! drive-watch system worker: fans each committed `drive` NOTIFY out to the
 //! watchers' own `drive-watch:<uid>` channels. Only the explicit worker DSN
-//! (cross-tenant ancestor resolution) is used; the dedupe cache is
-//! process-local exactly like Go's.
+//! resolves ancestors across tenants. Delivery deduplication is process-local.
 use crate::sql;
 use serde_json::Value;
 use std::{
@@ -13,7 +12,7 @@ use std::{
 use tokio_postgres::{types::Type, NoTls};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Go's per-(user,node,op) live-push dedupe window.
+/// Deduplicate each (user, node, operation) within this window.
 const WINDOW: Duration = Duration::from_secs(60);
 
 pub struct DriveWatch {
@@ -21,24 +20,25 @@ pub struct DriveWatch {
     recent: Mutex<HashMap<(i64, i64, String), Instant>>,
 }
 
-/// Case-insensitive field lookup with Go's decode typing: `None` outer means a
-/// type error (Go drops the event), `Some(None)` is absent/null.
-fn field<T>(
-    map: &serde_json::Map<String, Value>,
-    name: &str,
-    pick: impl Fn(&Value) -> Option<T>,
-) -> Option<Option<T>> {
-    let mut out = None;
-    for (key, value) in map {
-        if key.eq_ignore_ascii_case(name) {
-            out = if value.is_null() {
-                None
-            } else {
-                Some(pick(value)?)
-            };
+enum Event {
+    Change(i64),
+    Lock(i64),
+}
+
+/// Only drive_notify_change and drive_file_lock/unlock publish here.
+/// Drop ambiguous notifications before doing any database work.
+fn event(payload: &str) -> Option<(i64, Event)> {
+    let value = setjoin_contracts::json::parse_json::<Value>(payload.as_bytes()).ok()?;
+    let fields = value.as_object()?;
+    let space = fields.get("spaceId")?.as_i64()?;
+    let event = match fields.len() {
+        2 => Event::Change(fields.get("seq")?.as_i64()?),
+        3 if fields.get("kind")?.as_str()? == "lock" => {
+            Event::Lock(fields.get("nodeId")?.as_i64()?)
         }
-    }
-    Some(out)
+        _ => return None,
+    };
+    Some((space, event))
 }
 
 impl DriveWatch {
@@ -63,40 +63,28 @@ impl DriveWatch {
         true
     }
 
-    /// One `drive` payload, best effort like Go: errors are dropped.
+    /// Ignore unrecognized events and deliver recognized events to current watchers.
     pub async fn tick(&self, payload: &str) -> Result<(), Error> {
-        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(payload) else {
+        let Some((space, event)) = event(payload) else {
             return Ok(());
         };
-        let int = |v: &Value| v.as_i64().filter(|_| v.is_i64() || v.is_u64());
-        let text = |v: &Value| v.as_str().map(str::to_owned);
-        let (Some(space), Some(seq), Some(kind), Some(node)) = (
-            field(&map, "spaceId", int),
-            field(&map, "seq", int),
-            field(&map, "kind", text),
-            field(&map, "nodeId", int),
-        ) else {
-            return Ok(());
-        };
-        let space = space.unwrap_or(0);
         let (client, connection) = tokio_postgres::connect(&self.dsn, NoTls).await?;
         let driver = tokio::spawn(connection);
         let result = async {
-            let (node, op) = if let Some(seq) = seq {
-                let rows = client
-                    .query_typed(
-                        sql::WATCH_CHANGE_LOOKUP.sql,
-                        &[(&space, Type::INT8), (&seq, Type::INT8)],
-                    )
-                    .await?;
-                let Some(row) = rows.first() else {
-                    return Ok::<_, Error>(());
-                };
-                (row.get::<_, i64>(0), row.get::<_, String>(1))
-            } else if let (Some("lock"), Some(node)) = (kind.as_deref(), node) {
-                (node, "lock".to_owned())
-            } else {
-                return Ok(());
+            let (node, op) = match event {
+                Event::Change(seq) => {
+                    let rows = client
+                        .query_typed(
+                            sql::WATCH_CHANGE_LOOKUP.sql,
+                            &[(&space, Type::INT8), (&seq, Type::INT8)],
+                        )
+                        .await?;
+                    let Some(row) = rows.first() else {
+                        return Ok::<_, Error>(());
+                    };
+                    (row.get::<_, i64>(0), row.get::<_, String>(1))
+                }
+                Event::Lock(node) => (node, "lock".to_owned()),
             };
             let users = client
                 .query_typed(

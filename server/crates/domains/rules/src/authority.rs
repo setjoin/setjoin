@@ -4,7 +4,7 @@ use setjoin_authz::{
     principals::{TxFactory, UserPrincipal},
     AuthContext,
 };
-use setjoin_pg::{ReceiptCommand, StatementFailure};
+use setjoin_pg::StatementFailure;
 
 pub const MAIL_CONSOLE: [&str; 5] = [
     "domains.read",
@@ -36,13 +36,7 @@ impl Authority {
 /// Authority after a failed live lookup. Owner-approved security fix 2026-11-05
 /// (#484): frozen Go kept the verified JWT's signed grants here, so a request kept
 /// authority the lookup could not confirm. Now no grant survives.
-pub fn lookup_failed(a: &AuthContext) -> Authority {
-    if setjoin_contracts::mutants::on("authority-lookup-keeps-signed-grants") {
-        return Authority {
-            permissions: a.signed_permissions().to_vec(),
-            domain: a.signed_domain_scope(),
-        };
-    }
+pub fn lookup_failed() -> Authority {
     Authority {
         permissions: Vec::new(),
         domain: None,
@@ -89,10 +83,6 @@ pub async fn denied(
             deadline(),
             &crate::sql::AUTHORITY_DENIED_AUDIT,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "console.denied",
-            }),
             project_text0,
         )
         .await;

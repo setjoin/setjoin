@@ -3017,6 +3017,20 @@ paths:
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /api/admin/dlp/replay:
+    x-visibility: admin
+    post:
+      tags: [Rules]
+      summary: "Preview unsaved DLP policy counts across recent mail"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/InternalServerError" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
   /api/admin/dmarc/failures:
     x-visibility: admin
     get:
@@ -3506,7 +3520,8 @@ paths:
       - { name: appId, in: path, required: true, schema: { type: string, enum: [collabora-code] } }
     post:
       tags: [office]
-      summary: Request one closed managed Collabora CODE lifecycle operation
+      deprecated: true
+      summary: Retired managed Collabora CODE lifecycle operation endpoint (returns 410 Gone)
       parameters:
         - { name: X-Audit-Reason, in: header, required: true, schema: { type: string, maxLength: 1024 } }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
@@ -3533,11 +3548,10 @@ paths:
                     catalogRevision: { type: integer, format: int64, minimum: 1 }
                     rollbackRevision: { type: integer, format: int64, minimum: 1 }
       responses:
-        "202": { description: New or idempotently replayed lifecycle operation }
+        "410": { description: "Managed Office delivery is retired under ARCH-042; configure an external provider instead" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Feature disabled, stale provider generation, or another active operation" }
 
   /api/admin/apps/{appId}/operations/{operationId}/recover:
     x-visibility: admin
@@ -3546,7 +3560,8 @@ paths:
       - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
     post:
       tags: [office]
-      summary: Request guarded recovery of a paused managed Collabora operation
+      deprecated: true
+      summary: Retired managed Collabora operation recovery endpoint (returns 410 Gone)
       parameters:
         - { name: X-Audit-Reason, in: header, required: true, schema: { type: string, maxLength: 1024 } }
       requestBody:
@@ -3560,11 +3575,10 @@ paths:
               properties:
                 expectedGeneration: { type: integer, format: int64, minimum: 1 }
       responses:
-        "202": { description: Recovery request accepted for worker re-inventory }
+        "410": { description: "Managed Office delivery is retired under ARCH-042; configure an external provider instead" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: Operation is stale or not paused-recoverable }
 
   /api/admin/health:
     x-visibility: admin
@@ -6438,17 +6452,19 @@ paths:
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
-  /api/admin/rules/{id}/test:
+  /api/admin/rules/replay:
     x-visibility: admin
-    parameters:
-      - { name: id, in: path, required: true, schema: { type: string } }
     post:
-      tags: [generated]
-      summary: "Create admin rules id test"
+      tags: [Rules]
+      summary: "Preview unsaved transport rule matches across recent mail"
       responses:
-        "201": { description: Created }
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/InternalServerError" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
 
   /api/admin/smime/trust-anchors:
     x-visibility: admin
@@ -6765,9 +6781,10 @@ paths:
     x-visibility: admin
     post:
       tags: [generated]
-      summary: "Create admin system upgrade apply"
+      summary: "Retired server upgrade apply"
+      deprecated: true
       responses:
-        "201": { description: Created }
+        "410": { $ref: "#/components/responses/Gone" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -6775,9 +6792,10 @@ paths:
     x-visibility: admin
     post:
       tags: [generated]
-      summary: "Create admin system upgrade check"
+      summary: "Retired server upgrade check"
+      deprecated: true
       responses:
-        "201": { description: Created }
+        "410": { $ref: "#/components/responses/Gone" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -6785,9 +6803,10 @@ paths:
     x-visibility: admin
     post:
       tags: [generated]
-      summary: "Create admin system upgrade rollback"
+      summary: "Retired server upgrade rollback"
+      deprecated: true
       responses:
-        "201": { description: Created }
+        "410": { $ref: "#/components/responses/Gone" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -6795,400 +6814,9 @@ paths:
     x-visibility: admin
     get:
       tags: [generated]
-      summary: "Get admin system upgrade status"
+      summary: "Read historical server upgrade attempts"
       responses:
         "200": { description: OK }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Read the release-first transactional-upgrade console model
-      description: Requires global `system.upgrade`. Returns only signed catalog metadata, bounded readiness checks, recovery evidence, and the current intent.
-      responses:
-        "200": { description: "Transactional upgrade console model" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/preview:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Preview an upgrade intent against current signed evidence
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradePreviewRequest" }
-      responses:
-        "200": { description: "Digest-bound preview" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Catalog, readiness, entitlement, or recovery evidence is stale" }
-
-  /api/admin/system/upgrades/challenges:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Issue a preview-bound five-minute upgrade challenge
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-        - $ref: "#/components/parameters/IdentityIdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeChallengeRequest" }
-      responses:
-        "200": { description: "Challenge issued or exactly replayed" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Preview or idempotency binding is stale" }
-
-  /api/admin/system/upgrades/challenges/complete:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Convert the caller's fresh AAL2 session into a one-use elevation
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [challengeId]
-              properties:
-                challengeId: { type: string, format: uuid }
-      responses:
-        "200": { description: "One-use upgrade elevation" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Challenge is stale or replay evidence changed" }
-
-  /api/admin/system/upgrades/intents:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Create one reducer-authorized transactional upgrade intent
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-        - $ref: "#/components/parameters/IdentityIdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeIntentRequest" }
-      responses:
-        "202": { description: "Intent accepted, awaiting approval, or scheduled" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Intent, approval, evidence, or idempotency conflict" }
-
-  /api/admin/system/upgrades/intents/{id}:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Read one authoritative upgrade intent and its event history
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, pattern: "^[1-9][0-9]*$" }
-      responses:
-        "200": { description: "Upgrade intent with decimal-string identifiers" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/intents/{id}/cancel:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Request cancellation at a manifest-declared safe boundary
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, pattern: "^[1-9][0-9]*$" }
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeCancelRequest" }
-      responses:
-        "200": { description: "Cancelled or cancel requested" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Generation stale or current boundary is not cancellable" }
-
-  /api/admin/system/upgrades/intents/{id}/diagnostics:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Export bounded ID-driven upgrade diagnostics without raw logs or secrets
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, pattern: "^[1-9][0-9]*$" }
-      responses:
-        "200": { description: "Sanitized identifiers, digests, state, and event summaries" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/recovery-sets:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Record a locally cryptographically verified application recovery set
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeRecoverySetRecord" }
-      responses:
-        "201": { description: "Recovery-set evidence recorded" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Recovery-set identity equivocation" }
-
-  /api/admin/system/upgrades/recovery-context:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Read non-secret installation identity and aggregate recovery evidence
-      responses:
-        "200": { description: "Installation, timeline, schema, counts, and opaque representative IDs" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/restore-proofs:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Record proof produced only by a new isolated restore target
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeRestoreProofRecord" }
-      responses:
-        "201": { description: "Isolated restore proof recorded" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Target is not new and isolated" }
-
-  /api/admin/system/recovery/incidents:
-    x-visibility: admin
-    get:
-      tags: [Mail recovery]
-      summary: List bounded client-assisted recovery incidents and outcome counts
-      parameters:
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
-        - { name: before, in: query, schema: { type: string, format: date-time } }
-        - { name: status, in: query, schema: { type: string, enum: [open, closed, expired] } }
-      responses:
-        "200": { description: Bounded incident history }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-    post:
-      tags: [Mail recovery]
-      summary: Open an evidence-bound recovery incident after fresh AAL2 step-up
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-        - $ref: "#/components/parameters/IdentityIdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/MailRecoveryIncidentOpen" }
-      responses:
-        "201": { description: Incident opened or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Evidence, scope, approval, or idempotency conflict" }
-
-  /api/admin/system/recovery/incidents/{id}/approve:
-    x-visibility: admin
-    parameters:
-      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-      - $ref: "#/components/parameters/IdentityAuditReason"
-    post:
-      tags: [Mail recovery]
-      summary: Independently approve a two-person recovery incident
-      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/MailRecoveryReason" } } } }
-      responses:
-        "200": { description: Approved or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/recovery/signals:
-    x-visibility: admin
-    get:
-      tags: [Mail recovery]
-      summary: List credible newer-timeline client evidence and local continuity state
-      parameters:
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
-      responses:
-        "200": { description: Local continuity state and bounded credible signals }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/recovery/incidents/{id}/artifacts:
-    x-visibility: admin
-    parameters:
-      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-    get:
-      tags: [Mail recovery]
-      summary: List sanitized quarantine artifacts for one incident
-      parameters:
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 100 } }
-      responses:
-        "200": { description: Bounded quarantine artifact list }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/recovery/incidents/{id}/close:
-    x-visibility: admin
-    parameters:
-      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-      - $ref: "#/components/parameters/IdentityAuditReason"
-    post:
-      tags: [Mail recovery]
-      summary: Close an incident and abort its incomplete upload sessions
-      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/MailRecoveryReason" } } } }
-      responses:
-        "200": { description: Closed or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/recovery/artifacts/{id}/accept:
-    x-visibility: admin
-    parameters:
-      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-      - $ref: "#/components/parameters/IdentityAuditReason"
-    post:
-      tags: [Mail recovery]
-      summary: Consume one verified quarantine artifact through the trusted recovery reducer
-      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/MailRecoveryAccept" } } } }
-      responses:
-        "200": { description: "Accepted, deduplicated, or exactly replayed" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Incident, consent, fork, or artifact state mismatch" }
-
-  /api/recovery/uploads:
-    x-visibility: public
-    post:
-      tags: [Mail recovery]
-      summary: Begin or resume a user-consented receipt-bound upload session
-      parameters:
-        - $ref: "#/components/parameters/IdentityIdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/MailRecoveryUploadBegin" }
-      responses:
-        "201": { description: Upload session and acknowledged item offsets }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "507": { description: Cumulative recovery upload reservation exhausted }
-
-  /api/recovery/incidents:
-    x-visibility: public
-    get:
-      tags: [Mail recovery]
-      summary: List approved open recovery incidents the authenticated user may contribute to
-      responses:
-        "200": { description: Bounded applicable incident list }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/recovery/uploads/{sessionId}/items/{itemId}:
-    x-visibility: public
-    parameters:
-      - { name: sessionId, in: path, required: true, schema: { type: string, format: uuid } }
-      - { name: itemId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 256 } }
-    put:
-      tags: [Mail recovery]
-      summary: Store one exact fixed-range recovery quarantine chunk
-      parameters:
-        - name: Content-Range
-          in: header
-          required: true
-          schema: { type: string, pattern: "^bytes (0|[1-9][0-9]*)-(0|[1-9][0-9]*)/[1-9][0-9]*$" }
-      requestBody:
-        required: true
-        content:
-          application/octet-stream:
-            schema: { type: string, format: binary, maxLength: 262144 }
-      responses:
-        "204": { description: Chunk acknowledged or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-
-  /api/recovery/uploads/{sessionId}:
-    x-visibility: public
-    parameters:
-      - { name: sessionId, in: path, required: true, schema: { type: string, format: uuid } }
-    delete:
-      tags: [Mail recovery]
-      summary: Abort a non-terminal recovery upload and schedule exact chunk cleanup
-      responses:
-        "204": { description: Upload aborted or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-        "409": { description: Terminal upload cannot be aborted }
-
-  /api/recovery/uploads/{sessionId}/items/{itemId}/commit:
-    x-visibility: public
-    parameters:
-      - { name: sessionId, in: path, required: true, schema: { type: string, format: uuid } }
-      - { name: itemId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 256 } }
-    post:
-      tags: [Mail recovery]
-      summary: Assemble and verify one uploaded content-addressed item
-      responses:
-        "200": { description: Item verified or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-
-  /api/recovery/uploads/{sessionId}/finalize:
-    x-visibility: public
-    parameters:
-      - { name: sessionId, in: path, required: true, schema: { type: string, format: uuid } }
-    post:
-      tags: [Mail recovery]
-      summary: MIME-parse and malware-scan a fully verified artifact into quarantine
-      responses:
-        "201": { description: "Quarantined, rejected, conflicted, or deduplicated" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-
-  /api/recovery/artifacts/{id}/fork-consent:
-    x-visibility: public
-    parameters:
-      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
-    post:
-      tags: [Mail recovery]
-      summary: Record affected-user consent to retain a verified fork candidate
-      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/MailRecoveryForkConsent" } } } }
-      responses:
-        "200": { description: Consent recorded or exactly replayed }
-        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -7196,7 +6824,18 @@ paths:
     x-visibility: admin
     get:
       tags: [generated]
-      summary: "Get admin system version"
+      summary: "Read running version, staged version and advisory"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemVersion" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    head:
+      tags: [generated]
+      summary: "Check system version access"
       responses:
         "200": { description: OK }
         "401": { description: Not authenticated }
@@ -8161,29 +7800,6 @@ paths:
         "416": { description: Requested byte range is outside the immutable representation }
         "503": { description: Attachment storage unavailable }
 
-  /jmap/recovery-raw/{accountId}/{messageId}:
-    x-visibility: public
-    parameters:
-      - { name: accountId, in: path, required: true, schema: { type: string, pattern: "^[1-9][0-9]*$" } }
-      - { name: messageId, in: path, required: true, schema: { type: string, pattern: "^[1-9][0-9]*$" } }
-    get:
-      tags: [Mail recovery]
-      summary: Stream exact receipt-eligible RFC 5322 bytes for the authenticated mailbox
-      parameters:
-        - {"name": "Range", "in": "header", "schema": {"type": "string"}, "description": "One byte range, at most 2 MiB."}
-        - {"name": "If-Match", "in": "header", "schema": {"type": "string"}, "description": "Strong ETag from the previous partial response."}
-      responses:
-        "206": {"description": "Exact recovery chunk. Persist its strong ETag before requesting the next range.", "headers": {"ETag": {"schema": {"type": "string"}}, "Content-Range": {"schema": {"type": "string"}}}, "content": {"message/rfc822": {"schema": {"type": "string", "format": "binary"}}}}
-        "412": {"description": "The selected representation changed."}
-        "416": {"description": "The byte range is invalid, unsatisfiable or exceeds 2 MiB."}
-        "200":
-          description: Exact no-store raw MIME bytes
-          content:
-            message/rfc822: { schema: { type: string, format: binary } }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { description: Receipt feature disabled or message ineligible }
-
   /jmap/upload/{accountId}:
     x-visibility: public
     parameters:
@@ -8477,6 +8093,21 @@ paths:
       responses:
         "201": { description: Created }
         "401": { description: Not authenticated }
+
+  /api/settings/rules/replay:
+    x-visibility: public
+    post:
+      tags: [Rules]
+      summary: "Preview a personal rule against up to 1000 recent messages without changing mail"
+      responses:
+        "200": { description: Recent matches and protected messages }
+        "400": { description: Invalid personal rule }
+        "401": { description: Not authenticated }
+        "403": { description: Forbidden }
+        "413": { description: Payload too large }
+        "429": { description: Too many requests }
+        "500": { description: Internal server error }
+        "503": { description: Preview unavailable }
 
   /api/settings/rules/{id}:
     x-visibility: public
@@ -12674,7 +12305,7 @@ components:
       type: object
       properties:
         id:              { type: integer, format: int64 }
-        consumerType:    { type: string, enum: [rbac.jit_activation, mail.external_send, mail.group_moderation, hr.leave, hr.expense, guest.invite, drive.export, drive.share, drive.access] }
+        consumerType:    { type: string, enum: [rbac.jit_activation, mail.external_send, mail.group_moderation, guest.invite, drive.export, drive.share, drive.access] }
         subject:         { type: string }
         status:          { type: string, enum: [pending, approved, denied, expired] }
         requesterUserId: { type: integer, format: int64 }
@@ -13251,190 +12882,22 @@ components:
         token: { type: string, description: Returned once; persist securely until consumed }
         grantId: { type: integer, format: int64, nullable: true, description: Present when status is granted }
         requestId: { type: integer, format: int64, nullable: true, description: Present when status is pending }
-    UpgradePreviewRequest:
+    SystemVersion:
       type: object
       additionalProperties: false
-      required: [releaseId, reason]
+      required: [version, stagedVersion, advisory]
       properties:
-        releaseId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        scheduleAt: { type: string, format: date-time, nullable: true }
-    UpgradeChallengeRequest:
-      type: object
-      additionalProperties: false
-      required: [releaseId, reason, previewDigest, idempotencyKey]
-      properties:
-        releaseId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        scheduleAt: { type: string, format: date-time, nullable: true }
-        previewDigest: { type: string, pattern: "^[0-9a-f]{64}$" }
-        idempotencyKey: { type: string, format: uuid }
-    UpgradeIntentRequest:
-      type: object
-      additionalProperties: false
-      required: [releaseId, reason, previewDigest, elevationId, idempotencyKey]
-      properties:
-        releaseId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        scheduleAt: { type: string, format: date-time, nullable: true }
-        previewDigest: { type: string, pattern: "^[0-9a-f]{64}$" }
-        elevationId: { type: string, format: uuid }
-        idempotencyKey: { type: string, format: uuid }
-    UpgradeCancelRequest:
-      type: object
-      additionalProperties: false
-      required: [expectedGeneration, reason]
-      properties:
-        expectedGeneration: { type: string, pattern: "^[1-9][0-9]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    UpgradeRecoverySetRecord:
-      type: object
-      additionalProperties: false
-      required: [recoverySetId, timelineId, sourceReleaseId, schemaVersion, manifestDigest, checks, createdAt, expiresAt, reason]
-      properties:
-        recoverySetId: { type: string, format: uuid }
-        timelineId: { type: string, format: uuid }
-        sourceReleaseId: { type: string, minLength: 1, maxLength: 128 }
-        schemaVersion: { type: integer, minimum: 1 }
-        manifestDigest: { type: string, pattern: "^[0-9a-f]{64}$" }
-        checks:
+        version: { type: string }
+        stagedVersion: { type: [string, "null"] }
+        advisory:
           type: object
           additionalProperties: false
-          required: [database, databaseRestoreList, blobs, configuration, protectedKey, featureToggles, hmac]
+          required: [status, latestVersion, publishedAt, expiresAt]
           properties:
-            database: { type: boolean, const: true }
-            databaseRestoreList: { type: boolean, const: true }
-            blobs: { type: boolean, const: true }
-            configuration: { type: boolean, const: true }
-            protectedKey: { type: boolean, const: true }
-            featureToggles: { type: boolean, const: true }
-            hmac: { type: boolean, const: true }
-        createdAt: { type: string, format: date-time }
-        expiresAt: { type: string, format: date-time }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    UpgradeRestoreProofRecord:
-      type: object
-      additionalProperties: false
-      required: [proofId, recoverySetId, targetId, checks, provedAt, reason]
-      properties:
-        proofId: { type: string, format: uuid }
-        recoverySetId: { type: string, format: uuid }
-        targetId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$" }
-        checks:
-          type: object
-          additionalProperties: false
-          required: [isolated, schema, login, mail, blob, productionEndpointsAbsent]
-          properties:
-            isolated: { type: boolean, const: true }
-            schema: { type: boolean, const: true }
-            login: { type: boolean, const: true }
-            mail: { type: boolean, const: true }
-            blob: { type: boolean, const: true }
-            productionEndpointsAbsent: { type: boolean, const: true }
-        provedAt: { type: string, format: date-time }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    MailRecoveryReason:
-      type: object
-      additionalProperties: false
-      required: [reason]
-      properties:
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    MailRecoveryIncidentOpen:
-      type: object
-      additionalProperties: false
-      required: [incidentId, mailboxIds, evidence, minimumTimeline, maximumTimeline, expiresAt, reason, approvalRequired, idempotencyKey]
-      properties:
-        incidentId: { type: string, format: uuid }
-        mailboxIds:
-          type: array
-          minItems: 1
-          maxItems: 100
-          uniqueItems: true
-          items: { type: string, pattern: "^[1-9][0-9]*$" }
-        evidence:
-          type: object
-          minProperties: 1
-          maxProperties: 100
-          additionalProperties: { type: string, pattern: "^[0-9a-f]{64}$" }
-        minimumTimeline: { type: string, pattern: "^[1-9][0-9]*$" }
-        maximumTimeline: { type: string, pattern: "^[1-9][0-9]*$" }
-        expiresAt: { type: string, format: date-time }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        approvalRequired: { type: boolean }
-        idempotencyKey: { type: string, format: uuid }
-    MailRecoveryReceiptBlob:
-      type: object
-      additionalProperties: false
-      required: [blobId, sha256, size]
-      properties:
-        blobId: { type: string, minLength: 1, maxLength: 256 }
-        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
-        size: { type: string, pattern: "^(0|[1-9][0-9]*)$" }
-    MailRecoverySignedReceipt:
-      type: object
-      additionalProperties: false
-      required: [claims, signature]
-      properties:
-        claims:
-          type: object
-          additionalProperties: false
-          required: [v, installationId, accountId, originalMessageId, eligibility, rawMimeSha256, rawMimeSize, blobs, timelineGeneration, stateWatermark, bootEpoch, issuedAt, keyId]
-          properties:
-            v: { type: integer, const: 1 }
-            installationId: { type: string, format: uuid }
-            accountId: { type: string, pattern: "^[1-9][0-9]*$" }
-            originalMessageId: { type: string, minLength: 1, maxLength: 256 }
-            eligibility: { type: string, enum: [received, sent-terminal] }
-            rawMimeSha256: { type: string, pattern: "^[0-9a-f]{64}$" }
-            rawMimeSize: { type: string, pattern: "^[1-9][0-9]*$" }
-            blobs: { type: array, maxItems: 4096, items: { $ref: "#/components/schemas/MailRecoveryReceiptBlob" } }
-            timelineGeneration: { type: string, pattern: "^[1-9][0-9]*$" }
-            stateWatermark: { type: string, pattern: "^(0|[1-9][0-9]*)$" }
-            bootEpoch: { type: string, format: uuid }
-            issuedAt: { type: string, format: date-time }
-            keyId: { type: string, minLength: 1, maxLength: 64 }
-        signature: { type: string, minLength: 86, maxLength: 86 }
-    MailRecoveryInventoryItem:
-      type: object
-      additionalProperties: false
-      required: [itemId, role, sha256, size]
-      properties:
-        itemId: { type: string, minLength: 1, maxLength: 256 }
-        role: { type: string, enum: [raw, attachment, inline] }
-        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
-        size: { type: string, pattern: "^[1-9][0-9]*$" }
-    MailRecoveryUploadBegin:
-      type: object
-      additionalProperties: false
-      required: [sessionId, incidentId, accountId, deviceId, artifactIdentity, eligibility, receipt, inventory, consentedAt, idempotencyKey]
-      properties:
-        sessionId: { type: string, format: uuid }
-        incidentId: { type: string, format: uuid }
-        accountId: { type: string, pattern: "^[1-9][0-9]*$" }
-        deviceId: { type: string, format: uuid }
-        artifactIdentity: { type: string, pattern: "^[0-9a-f]{64}$" }
-        eligibility: { type: string, enum: [received, sent-terminal] }
-        receipt: { $ref: "#/components/schemas/MailRecoverySignedReceipt" }
-        inventory:
-          type: array
-          minItems: 1
-          maxItems: 4097
-          items: { $ref: "#/components/schemas/MailRecoveryInventoryItem" }
-        consentedAt: { type: string, format: date-time }
-        idempotencyKey: { type: string, format: uuid }
-    MailRecoveryAccept:
-      type: object
-      additionalProperties: false
-      required: [resolution, reason]
-      properties:
-        resolution: { type: string, enum: [accept, accept_fork] }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    MailRecoveryForkConsent:
-      type: object
-      additionalProperties: false
-      required: [deviceId]
-      properties:
-        deviceId: { type: string, format: uuid }
+            status: { type: string, enum: [current, update_available, stale, unknown] }
+            latestVersion: { type: [string, "null"] }
+            publishedAt: { type: [string, "null"], format: date-time }
+            expiresAt: { type: [string, "null"], format: date-time }
     OfflinePolicyWrite:
       type: object
       additionalProperties: false

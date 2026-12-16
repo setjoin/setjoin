@@ -2,7 +2,7 @@
 //! single `DB_DIRECT_DSN` PostgreSQL backend serves all active subsystems in
 //! `setjoind --subsystems=all`, and delivers `NOTIFY` events across channels (#543).
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::process::Command;
 use std::time::Duration;
@@ -34,7 +34,6 @@ async fn unified_all_uses_single_shared_db_direct_connection() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &direct_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)

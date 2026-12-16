@@ -15,7 +15,7 @@
 // generic `db` bridge box is read directly. Keep this the ONLY #1b → #1a coupling
 // surface.
 import { getNative } from '$lib/native';
-// Single source of truth: store.ts checks window.setjoinNative?.db — no divergent impl here.
+// Single source of truth: store.ts gates on the current mailDb bridge — no divergent impl here.
 export { isOfflineAvailable } from './store';
 import { isOfflineAvailable } from './store';
 

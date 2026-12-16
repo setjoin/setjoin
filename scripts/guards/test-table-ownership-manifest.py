@@ -46,16 +46,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUARD_SH = REPO_ROOT / "scripts/guards/check-table-ownership-manifest.sh"
 
 
 def run_guard(
-    manifest: Optional[Path] = None,
-    schema_dir: Optional[Path] = None,
-    domains_dir: Optional[Path] = None,
+    manifest: Path | None = None,
+    schema_dir: Path | None = None,
+    domains_dir: Path | None = None,
 ) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     if manifest is not None:
@@ -69,10 +68,11 @@ def run_guard(
         env=env,
         capture_output=True,
         text=True,
+        check=False,  # Negative controls verify specific nonzero statuses.
     )
 
 
-def build_base_fixture(tmp: Path) -> Tuple[Path, Path, Path]:
+def build_base_fixture(tmp: Path) -> tuple[Path, Path, Path]:
     """Create a minimal passing synthetic fixture (schema + manifest + Rust domains)."""
     schema_dir = tmp / "dbschema"
     domains_dir = tmp / "domains"
@@ -236,7 +236,7 @@ def assert_fails_with(
     name: str,
     proc: subprocess.CompletedProcess,
     expected_token: str,
-    expected_rc: Optional[int] = None,
+    expected_rc: int | None = None,
 ) -> None:
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     if proc.returncode == 0:
@@ -752,6 +752,55 @@ def main() -> int:
             "14c. RLS DDL inside INSERT string literal is ignored",
             run_guard(m, s, d),
             "MISSING_FORCE_RLS: unforced_tbl",
+        )
+
+        # 14d. A stored routine is not a migration. A later DO block is.
+        m, s, d = build_base_fixture(root / "m14d_immediate_sql")
+        (s / "V2__prior.sql").write_text(
+            """
+            CREATE FUNCTION deferred() RETURNS void LANGUAGE plpgsql AS $func$
+            BEGIN
+              ALTER TABLE ONLY public.messages NO FORCE ROW LEVEL SECURITY;
+              DROP TABLE public.messages;
+            END $func$;
+            SELECT $doc$DROP TABLE messages;$doc$;
+            CREATE TABLE IF NOT EXISTS messages(id bigint);
+            ALTER TABLE public.messages DISABLE ROW LEVEL SECURITY;
+            """,
+            encoding="utf-8",
+        )
+        assert_fails_with(
+            "14d. DISABLE leaves FORCE but does not satisfy enforcement",
+            run_guard(m, s, d),
+            "MISSING_FORCE_RLS: messages",
+        )
+        (s / "V10__after.sql").write_text(
+            """
+            DO $body$ BEGIN
+              ALTER TABLE IF EXISTS ONLY "public"."messages" ENABLE ROW LEVEL SECURITY;
+            END $body$;
+            CREATE TABLE transient(id bigint);
+            CREATE TABLE scratch(id bigint);
+            DROP TABLE IF EXISTS transient, public.scratch RESTRICT;
+            """,
+            encoding="utf-8",
+        )
+        assert_passes(
+            "14e. V10 immediate DO follows V2, stored routines and dollar text stay inert",
+            run_guard(m, s, d),
+        )
+        (s / "V11__replace.sql").write_text(
+            """
+            DROP TABLE messages;
+            CREATE TABLE messages(id bigint, mailbox_id bigint);
+            ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
+            """,
+            encoding="utf-8",
+        )
+        assert_fails_with(
+            "14f. same-name replacement does not inherit FORCE or attached leaves",
+            run_guard(m, s, d),
+            "MISSING_FORCE_RLS: messages",
         )
 
     print("test-table-ownership-manifest.py: ALL selftest assertions passed.")

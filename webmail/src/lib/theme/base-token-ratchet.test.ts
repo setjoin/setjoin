@@ -74,7 +74,6 @@ const BASELINE: Record<string, number> = {
 	'lib/components/mail/delivery/InboundTimeline.svelte': 3,
 	'lib/components/meet/ParticipantTile.svelte': 1,
 	'lib/components/ui/Badge.svelte': 3,
-	'lib/components/ui/Dialog.svelte': 1,
 	'lib/components/ui/Pagination.svelte': 1,
 	'lib/components/ui/Progress.svelte': 1,
 	'lib/components/ui/Toast.svelte': 2,

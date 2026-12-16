@@ -3,6 +3,7 @@
 	import { Badge, Tabs, Button, Spinner, EmptyState } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
+	import { approvalConsumerLabels } from '$lib/types/approvals';
 	import type { ApprovalRequest, ApprovalStatus } from '$lib/types/approvals';
 
 	interface Props {
@@ -70,15 +71,6 @@
 		return `${Math.floor(h / 24)}d`;
 	}
 
-	function consumerLabel(type: string): string {
-		if (type === 'rbac.jit_activation') return t('approvals.consumer.rbac');
-		if (type === 'mail.external_send') return t('approvals.consumer.mail_external');
-		if (type === 'hr.leave') return t('approvals.consumer.hr_leave');
-		if (type === 'hr.expense') return t('approvals.consumer.hr_expense');
-		if (type === 'guest.invite') return t('approvals.consumer.guest_invite');
-		return t('approvals.consumer.mail_group');
-	}
-
 	function safePayloadText(item: ApprovalRequest, key: string): string {
 		const value = item.payload?.[key];
 		return typeof value === 'string' ? value : '';
@@ -136,7 +128,7 @@
 						<span class="aq-row__what">{subjectLabel(item)}</span>
 					</div>
 					<div class="aq-row__meta">
-						<span class="aq-row__consumer">{consumerLabel(item.consumerType)}</span>
+						<span class="aq-row__consumer">{t(approvalConsumerLabels[item.consumerType])}</span>
 						<span class="aq-row__age">{relativeAge(item.createdAt)}</span>
 						<Badge variant={statusVariant(item.status)} dot label={t(`approvals.status.${item.status}`)} />
 					</div>
@@ -212,7 +204,7 @@
 		max-width: 120px;
 	}
 	.aq-row__arrow {
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-xs);
 		flex-shrink: 0;
 	}
@@ -233,11 +225,11 @@
 	}
 	.aq-row__consumer {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.aq-row__age {
 		font-size: var(--text-xs);
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 </style>

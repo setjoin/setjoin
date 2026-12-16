@@ -4,9 +4,8 @@ The counted path from a fresh clone to a green test suite. Follow it top to
 bottom; each step names the exact command and the expected output.
 
 > **Architecture in one line:** business logic lives in PL/pgSQL reducers
-> (`sql/reducers/`, `sql/auth/reducers/`); the canonical Rust
-> server (`server/`: `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`,
-> `setjoin-updater`) translates protocols and orchestrates requests (Go deleted in
+> under `sql/reducers/`. The canonical Rust
+> server (`server/`: `setjoind`, `mailctl`, `asrbotd`) translates protocols and orchestrates requests (Go deleted in
 > `#142`, [`ARCH-031`](docs/adr/ARCH-031-go-is-deleted.md)).
 > Read [`AGENTS.md`](AGENTS.md) (project rules + the per-area doc index) and
 > [`CONTEXT.md`](CONTEXT.md) (the domain glossary) before changing code.
@@ -17,7 +16,7 @@ Versions match `server/Cargo.toml` and the build scripts — install at least th
 
 | Tool         | Version | Why                                              |
 |--------------|---------|--------------------------------------------------|
-| Rust (`cargo` + `rustfmt` + `clippy` + `llvm-tools`) | 1.97.1+ (CI: 1.99+) | canonical server binaries (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) and client native crates |
+| Rust (`cargo` + `rustfmt` + `clippy` + `llvm-tools`) | 1.97.1+ (CI: 1.99+) | canonical server binaries (`setjoind`, `mailctl`, `asrbotd`) and client native crates |
 | Node + npm   | 20+     | webmail (Svelte 5 / Vite 8)                       |
 | PostgreSQL   | 18+     | server **and** `psql` client; all data + logic   |
 | pg_prove     | any     | pgTAP runner (`cpan TAP::Parser::SourceHandler::pgTAP`) |
@@ -58,7 +57,7 @@ services separately).
 
 ### Expected result
 
-The mailserver/authserver pgTAP, Rust server (`server/`), and webmail Vitest lanes
+The SQL pgTAP, Rust server (`server/`), and webmail Vitest lanes
 must all pass. Exact test counts are intentionally emitted by the runners instead of
 copied into this guide, so a new required case cannot make the documentation stale.
 Missing, skipped, failed, ambiguous, malformed, or flaky-after-retry named cases fail
@@ -136,13 +135,17 @@ bash scripts/ci/worktree-gate.sh mailserver_test2
 ## Other commands
 
 ```bash
-bash scripts/ci/build.sh            # build setjoin-server, setjoin-auth, mailctl, asrbotd, setjoin-updater
+bash scripts/ci/build.sh            # build setjoind, mailctl, asrbotd
 bash scripts/guards/check-server-rust.sh # run Rust server workspace + conformance gates
 bash scripts/ci/lint.sh             # Rust + web type/ESLint/Stylelint checks
 bash scripts/ci/quality.sh fast     # all authored-language change-time checks
 bash scripts/ci/quality.sh full     # fast + Clippy/platform-owned checks
 bash scripts/dev/e2e.sh [imap|smtp|ldap]   # protocol end-to-end tests
-bash scripts/ci/setup-test-env.sh         # run the live dev server (needs weed)
+# Use a dedicated, disposable local PostgreSQL cluster with the E2E marker.
+# This resets mailserver_test and provisions cluster-wide test roles.
+bash scripts/ci/setup-test-env.sh --keep-running  # needs weed and Webmail dependencies
+# Open http://127.0.0.1:8443/setup. Read the token from the printed local path.
+bash scripts/ci/cleanup-test-env.sh
 ```
 
 ## Focused architecture checks
@@ -204,12 +207,11 @@ npm test           # Vitest
 |-----------------|--------------------------------|
 | Project rules + index | [`AGENTS.md`](AGENTS.md)  |
 | Domain glossary | [`CONTEXT.md`](CONTEXT.md)      |
-| Rust server (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) | [`server/AGENTS.md`](server/AGENTS.md) |
+| Rust server (`setjoind`, `mailctl`, `asrbotd`) | [`server/AGENTS.md`](server/AGENTS.md) |
 | SQL schema, reducers & pgTAP | [`sql/AGENTS.md`](sql/AGENTS.md) |
 | Webmail SvelteKit SPA | [`webmail/AGENTS.md`](webmail/AGENTS.md) |
 | Deployment templates & scripts | [`deploy/AGENTS.md`](deploy/AGENTS.md) |
-| Reducers / schema / tests | [`sql/AGENTS.md`](sql/AGENTS.md) |
-| Auth/threat SQL reducers & pgTAP tests | [`sql/auth/AGENTS.md`](sql/auth/AGENTS.md) |
+| Auth/threat SQL reducers & pgTAP tests | [SQL ownership](sql/DOX.md#authentication-and-threat-reducers) |
 | Admin CLI (`mailctl`) | [`server/bins/mailctl/DOX.md`](server/bins/mailctl/DOX.md) |
 | Integration (curl flows) | [`docs/guides/INTEGRATION_EXAMPLES.md`](docs/guides/INTEGRATION_EXAMPLES.md) |
 | Single-node prod | [`docs/guides/SINGLE_NODE_SETUP.md`](docs/guides/SINGLE_NODE_SETUP.md) |

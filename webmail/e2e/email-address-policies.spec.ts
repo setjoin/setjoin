@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures/test';
-import { loginAsAdmin, psql } from './helpers';
+import { loginAsAdmin } from './helpers';
 
 // Email Address Policies admin console (Task 12).
 // Mirrors the admin auth/setup of the other admin e2e specs. Requires the full
@@ -11,18 +11,22 @@ const ROUTE = '/admin/email-address-policies';
 const POLICY_NAME = `E2E Policy ${Date.now()}`;
 
 test.describe('Email Address Policies console @admin', () => {
-  // Runs once under the admin project — this console mutates the shared
-  // email_address_policies table (UNIQUE enabled-priority index), so running it
-  // concurrently under both projects races on priority 100 and the beforeEach reset.
-  test.beforeEach(async ({ page }, _testInfo) => {
-    // HERMETIC: the table starts empty in the seed, and there is a UNIQUE index on
-    // priority WHERE enabled — so a policy left at priority 100 by an earlier run
-    // (or a crashed run that never reached its delete step) makes the create at the
-    // form's default priority 100 fail with a duplicate, surfacing as a 500-ish
-    // dialog error and a flake. Reset to the seeded baseline before each test.
-    psql('DELETE FROM email_address_policies;');
+  let createdPolicyId: number | undefined;
+  test.afterEach(async ({ request }) => {
+    if (createdPolicyId === undefined) return;
+    const removed = await request.delete(`/api/admin/email-address-policies/${createdPolicyId}`);
+    expect(removed.status()).toBe(204);
+    createdPolicyId = undefined;
+  });
+
+  test.beforeEach(async ({ page }) => {
     await loginAsAdmin(page);
+    // The form computes the next free priority from the loaded list.
+    const list = page.waitForResponse((r) =>
+      new URL(r.url()).pathname === '/api/admin/email-address-policies-list' && r.request().method() === 'GET',
+    );
     await page.goto(ROUTE);
+    expect((await list).status()).toBe(200);
     // Page heading from i18n key admin.eap.title.
     await expect(page.getByRole('heading', { name: /email address polic/i })).toBeVisible({ timeout: 15000 });
   });
@@ -41,12 +45,19 @@ test.describe('Email Address Policies console @admin', () => {
     await dialog.getByPlaceholder('{first_initial}{surname}@{domain}').fill('{user_name}@{domain}');
 
     // A condition: tick the "personal" mailbox-type checkbox.
-    const personal = dialog.getByLabel(/^personal$/i).first();
-    if (await personal.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await personal.check();
-    }
+    await dialog.getByText('personal', { exact: true }).click();
+    await expect(dialog.getByRole('checkbox', { name: 'personal' })).toBeChecked();
 
+    const create = page.waitForResponse((r) =>
+      new URL(r.url()).pathname === '/api/admin/email-address-policies' && r.request().method() === 'POST',
+    );
     await dialog.getByRole('button', { name: /^save$/i }).click();
+    const created = await create;
+    expect(created.status()).toBe(201);
+    const policy = await created.json() as { id: number };
+    expect(policy.id).toBeGreaterThan(0);
+    createdPolicyId = policy.id;
+    expect(policy).toMatchObject({ name: POLICY_NAME, condMailboxType: ['personal'] });
     await expect(dialog).toBeHidden({ timeout: 10000 });
 
     // ── Appears in the list ── (.first(): the name can render in more than one
@@ -59,9 +70,18 @@ test.describe('Email Address Policies console @admin', () => {
     const editDialog = page.getByRole('dialog');
     await expect(editDialog).toBeVisible({ timeout: 10000 });
     // Preview section is present (sample-user search) once editing a saved policy.
-    await expect(editDialog.getByPlaceholder(/sample user/i)).toBeVisible({ timeout: 5000 });
-    await editDialog.getByRole('button', { name: /^cancel$/i }).click();
-    await expect(editDialog).toBeHidden({ timeout: 10000 });
+    const sample = editDialog.getByPlaceholder(/sample user/i);
+    await expect(sample).toBeVisible({ timeout: 5000 });
+    await sample.fill('admin@test.local');
+    const preview = page.waitForResponse((r) =>
+      new URL(r.url()).pathname === `/api/admin/email-address-policies/${policy.id}/preview` &&
+      r.request().method() === 'POST',
+    );
+    await editDialog.getByRole('button', { name: /^Admin Test admin@test\.local$/i }).click();
+    const previewed = await preview;
+    expect(previewed.status()).toBe(200);
+    expect(await previewed.json()).toMatchObject({ primary: 'admin@test.local', collided: false });
+    await expect(editDialog.getByText('admin@test.local', { exact: true })).toBeVisible();
 
     // ── Apply now → job completes → done banner ──
     // The eapjobs worker ticks every 3s (slower on a cold stack), so a fixed-
@@ -70,12 +90,18 @@ test.describe('Email Address Policies console @admin', () => {
     // settles, THEN assert the deterministic done-state banner.
     const applyAck = page.waitForResponse(
       (r) =>
-        r.url().includes('/api/admin/email-address-policies/apply') &&
+        new URL(r.url()).pathname === '/api/admin/email-address-policies/apply' &&
         r.request().method() === 'POST',
       { timeout: 10000 },
     );
-    await page.getByRole('button', { name: /apply now/i }).first().click();
-    const { jobId } = (await (await applyAck).json()) as { jobId: number };
+    await editDialog.getByRole('button', { name: /apply now/i }).click();
+    const enqueued = await applyAck;
+    expect(enqueued.status()).toBe(202);
+    expect(enqueued.request().postDataJSON()).toEqual({ policyId: policy.id });
+    const { jobId } = (await enqueued.json()) as { jobId: number };
+    expect(jobId).toBeGreaterThan(0);
+    await editDialog.getByRole('button', { name: /^cancel$/i }).click();
+    await expect(editDialog).toBeHidden({ timeout: 10000 });
     await expect
       .poll(
         async () => {
@@ -98,7 +124,14 @@ test.describe('Email Address Policies console @admin', () => {
     await row2.getByRole('button', { name: /^delete$/i }).click();
     const delDialog = page.getByRole('dialog');
     await expect(delDialog).toBeVisible({ timeout: 5000 });
+    await expect(delDialog).toContainText(POLICY_NAME);
+    const deleted = page.waitForResponse((r) =>
+      new URL(r.url()).pathname === `/api/admin/email-address-policies/${policy.id}` &&
+      r.request().method() === 'DELETE',
+    );
     await delDialog.getByRole('button', { name: /^delete$/i }).click();
+    expect((await deleted).status()).toBe(204);
+    createdPolicyId = undefined;
     // Assert the row leaves the TABLE — the name also appears in the confirm
     // dialog's body, so an unscoped getByText matches 2 elements (strict-mode).
     await expect(page.getByRole('table').getByText(POLICY_NAME)).toBeHidden({ timeout: 10000 });

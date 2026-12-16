@@ -1,7 +1,7 @@
 //! JMAP HTTP blob authority. Account selectors never supply the actor identity.
 use setjoin_authz::principals::{ReadCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
 use crate::sql;
 
@@ -58,10 +58,6 @@ pub async fn account_upload(
                 &quota,
                 &staging_key,
             ],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "blob.upload",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -92,76 +88,6 @@ pub async fn metadata(
 pub fn decode_download_allowed(rows: &[Row]) -> bool {
     rows.first()
         .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false))
-}
-
-/// Raw recovery is a GET with server-global continuity writes. Runs via
-/// [`TxFactory::run_mailbox_audited_read_contract`] strictly from a verified
-/// [`ReadCapability`].
-pub async fn recovery_context(
-    tx_factory: &TxFactory,
-    read: &ReadCapability,
-    envelope: &CommandEnvelope<()>,
-    message: i64,
-    boot: &str,
-) -> CommandOutcome<String, StatementFailure> {
-    let mailbox = read.mailbox().get();
-    tx_factory
-        .run_mailbox_audited_read_contract(
-            read,
-            envelope,
-            std::time::Instant::now() + std::time::Duration::from_secs(10),
-            &sql::HTTP_BLOB_RECOVERY_CONTEXT,
-            &[&mailbox, &message, &boot],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "recovery.raw",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(|| StatementFailure {
-                        hint: None,
-                        sqlstate: None,
-                        message: "missing recovery context".into(),
-                    })
-            },
-        )
-        .await
-}
-
-/// Issue continuity receipt context for `Email/recoveryReceipt` (`1..=64` IDs).
-/// Commits and releases the database transaction before callers read S3 or sign.
-pub async fn recovery_receipt_contexts(
-    tx_factory: &TxFactory,
-    read: &ReadCapability,
-    envelope: &CommandEnvelope<()>,
-    ids: &[i64],
-    boot: &str,
-) -> CommandOutcome<String, StatementFailure> {
-    let mailbox = read.mailbox().get();
-    let ids = ids.to_vec();
-    tx_factory
-        .run_mailbox_audited_read_contract(
-            read,
-            envelope,
-            std::time::Instant::now() + std::time::Duration::from_secs(10),
-            &sql::HTTP_BLOB_RECOVERY_RECEIPT_CONTEXTS,
-            &[&mailbox, &ids, &boot],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "recovery.receipt",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(|| StatementFailure {
-                        hint: None,
-                        sqlstate: None,
-                        message: "missing recovery receipt context".into(),
-                    })
-            },
-        )
-        .await
 }
 
 pub async fn transfer_device(

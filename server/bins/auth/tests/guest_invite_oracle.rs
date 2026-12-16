@@ -1,20 +1,16 @@
-//! #342 guest-invite acceptance: frozen-Go HTTP/effect oracle through the real front
-//! door (auth listener and gateway alias share these replays), plus native
-//! timing, lock, deadline, threat and upgrade tests.
+//! Guest-invite acceptance on both listeners, with independent fixtures.
+//! Includes timing, lock, deadline, threat and upgrade tests.
 use crate::common;
+use common::listener::{auth_server,gateway,Server};
 use base64::Engine as _;
-use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use tokio_postgres::Client;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -22,12 +18,9 @@ type Err = Box<dyn std::error::Error + Send + Sync>;
 
 const PATH: &str = "/auth/guest-invite/accept";
 const PASSWORD: &str = "ValidGuestPass1!";
-const GUEST: &str = "guest@guestaccept-partner.test";
 const DELAY: Duration = Duration::from_millis(100);
 const TERMINAL: &str = "{\"error\":\"invite link is invalid or has expired\"}\n";
-const OK_BODY: &str = "{\"invited_email\":\"guest@guestaccept-partner.test\",\"message\":\"Account activated. You may now sign in.\"}\n";
 const INVALID_JSON: &str = "{\"error\":\"invalid JSON body\"}\n";
-const TOO_LONG: &str = "{\"error\":\"password exceeds the 72-byte limit\"}\n";
 const RATE: &str = "{\"error\":\"too many requests, please wait and try again\"}\n";
 const INTERNAL: &str = "{\"error\":\"internal error\"}\n";
 const IP_BLOCKED: &str =
@@ -38,8 +31,7 @@ const TOGGLES: [&str; 3] = [
     "feature.device_trust_enforcement",
 ];
 const CONFIG_KEYS: [&str; 2] = ["installation.locality", "guest.disclosure_addendum"];
-/// Catalog cases; each uses source IP 127.0.0.(10 + index) so Go's process-wide
-/// enumeration guard is never shared between cases.
+/// Give each case a separate source IP for the enumeration budget.
 const CASES: [&str; 50] = [
     "guest-get-success",
     "guest-get-repeat",
@@ -132,120 +124,11 @@ BEGIN
   RETURN NEW;
 END $$;";
 
-struct Server {
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
-    addr: std::net::SocketAddr,
-}
-impl Server {
-    async fn close(mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.task).await;
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-             _=&mut rx=>break,
-             accepted=listener.accept()=>{
-              let (stream,peer)=accepted.unwrap();let server=server.clone();
-              connections.spawn(async move {
-               let service=hyper::service::service_fn(move |mut req:Request<hyper::body::Incoming>|{
-                let server=server.clone();req.extensions_mut().insert(setjoin_auth::ConnectionMeta{peer,tls:false});
-                async move {
-                 let mut response=server.handle(req.map(|b|b.map_err(std::io::Error::other).boxed())).await;
-                 if mutant {*response.status_mut()=hyper::StatusCode::from_u16(599).unwrap();}
-                 Ok::<_,std::convert::Infallible>(response)
-                }
-               });
-               let _=hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
-              });
-             }
-            }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    });
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-
-async fn gateway(auth: SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == PATH);
-    for r in inventory["routes"].as_array_mut().unwrap().iter_mut() {
-        if record.is_some() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
-    let gw = Gateway::new(
-        setjoin_gateway::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
-            upstream_header_timeout: Duration::from_secs(30),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
-            )),
-        },
-        RouteTable::proxy_all(),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(gw.serve_until(listener, async {
-        let _ = rx.await;
-    }));
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-
 struct Reply {
     status: u16,
     headers: Value,
     body: String,
     elapsed: Duration,
-}
-
-impl Reply {
-    fn doc(&self, email: &str) -> Value {
-        json!({
-            "status": self.status,
-            "headers": self.headers,
-            "body": self.body.replace(email, GUEST),
-        })
-    }
 }
 
 async fn request(
@@ -265,7 +148,7 @@ async fn request(
         .method(method)
         .uri(format!("http://{addr}{target}"))
         .header("host", "auth.guestaccept.test")
-        .header("user-agent", "GUESTACCEPT oracle");
+        .header("user-agent", "GUESTACCEPT oracle").header("x-request-id","auth-contract");
     if method == "POST" {
         req = req.header("content-type", "application/json");
     }
@@ -274,60 +157,8 @@ async fn request(
     }
     let started = Instant::now();
     let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "content-language",
-        "x-content-type-options",
-        "x-threat-reason",
-        "allow",
-        "x-operation-id",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    if method == "HEAD" {
-        if let Some(v) = resp.headers().get("content-length") {
-            hs.insert("content-length".into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok(Reply {
-        status,
-        headers: Value::Object(hs),
-        body: raw,
-        elapsed: started.elapsed(),
-    })
-}
-
-async fn assert_go_recording(addr: SocketAddr, recording: bool) -> Result<(), Err> {
-    if recording {
-        let metrics = request(
-            addr,
-            Ipv4Addr::LOCALHOST,
-            "GET",
-            "/_gateway/metrics",
-            Vec::new(),
-            &[],
-        )
-        .await?
-        .body;
-        let hops = metrics
-            .lines()
-            .find_map(|line| line.strip_prefix("setjoin_gateway_proxied_to_go_total "))
-            .ok_or("Go-hop metric missing")?
-            .parse::<u64>()?;
-        assert!(hops > 0, "a Go golden must traverse the frozen Go upstream");
-    }
-    Ok(())
-}
-
-fn corpus() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/identity-guest-invite")
+    let (status,headers,body)=common::http::receive(resp,method).await?;
+    Ok(Reply{status,headers,body,elapsed:started.elapsed()})
 }
 
 async fn set_toggle(c: &Client, key: &str, value: Option<bool>) -> Result<(), Err> {
@@ -442,7 +273,7 @@ impl Ctx {
             };
         }
         self.c.batch_execute(FIXTURE_RESET).await?;
-        common::restore_receipts(&self.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.c, &self.receipts).await;
         history_removed?;
         Ok(())
     }
@@ -460,7 +291,7 @@ async fn load(ctx: &Ctx, client_proxy: bool, default_deadlines: bool) -> Result<
         cfg.client_proxy = "127.0.0.1".into();
     }
     let exec =
-        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().unwrap_or(&ctx.db.dsn), 4).unwrap();
+        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().ok_or("guest request pool requires DB_APP_DSN")?, 4).unwrap();
     let server = AuthServer::load(exec, cfg).await?;
     let server = if default_deadlines {
         server.with_guest_worker(
@@ -602,25 +433,9 @@ async fn seed(ctx: &Ctx, state: &str) -> Result<Fx, Err> {
     })
 }
 
-fn user_label(fx: &Fx, id: Option<i64>) -> Value {
-    match id {
-        Some(v) if v == fx.guest => json!("<actor>"),
-        Some(v) if v == fx.foreign => json!("<foreign>"),
-        other => json!(other),
-    }
-}
-
-fn invite_label(fx: &Fx, id: Option<i64>) -> Value {
-    match id {
-        Some(v) if v == fx.invite => json!("<invite>"),
-        Some(v) if v == fx.foreign_invite => json!("<foreign-invite>"),
-        other => json!(other),
-    }
-}
-
 async fn rows(c: &Client, fx: &Fx, since: &str, password: &str) -> Result<Value, Err> {
     let mut guests = Vec::new();
-    for (id, label) in [(fx.guest, "actor"), (fx.foreign, "foreign")] {
+    for id in [fx.guest,fx.foreign] {
         let r = c
             .query_one(
                 "SELECT ga.status, ga.expires_at IS NOT NULL, u.enabled, u.must_change_password, u.password_hash, gi.used_at IS NOT NULL, COALESCE(gi.used_at = gi.expires_at, false), gi.terminal_reason, gi.disclosure_version, gi.disclosure_accepted_at IS NOT NULL, gi.expires_at > now() FROM guest_accounts ga JOIN users u ON u.id = ga.user_id JOIN guest_invites gi ON gi.guest_user_id = ga.user_id WHERE ga.user_id = $1",
@@ -634,7 +449,7 @@ async fn rows(c: &Client, fx: &Fx, since: &str, password: &str) -> Result<Value,
             Some(_) => "other",
         };
         guests.push(json!({
-            "owner": label,
+            "owner": id,
             "status": r.get::<_, String>(0),
             "lifecycle_expiry": r.get::<_, bool>(1),
             "enabled": r.get::<_, Option<bool>>(2),
@@ -658,17 +473,14 @@ async fn rows(c: &Client, fx: &Fx, since: &str, password: &str) -> Result<Value,
         )
         .await?
     {
-        let mut after: Value = serde_json::from_str(
+        let after: Value = serde_json::from_str(
             &r.get::<_, Option<String>>(4).unwrap_or_else(|| "null".into()),
         )?;
-        if after["guestUserId"] == json!(fx.guest.to_string()) {
-            after["guestUserId"] = json!("<actor>");
-        }
         audit.push(json!({
-            "user": user_label(fx, r.get(0)),
+            "user": r.get::<_,Option<i64>>(0),
             "action": r.get::<_, String>(1),
             "target_type": r.get::<_, Option<String>>(2),
-            "target": invite_label(fx, r.get(3)),
+            "target": r.get::<_,Option<i64>>(3),
             "after": after,
             "ip": r.get::<_, Option<String>>(5),
             "notes": r.get::<_, Option<String>>(6),
@@ -778,151 +590,177 @@ fn bearer(_secret: &str, uid: i64) -> String {
     )
 }
 
-/// Go-derived contract asserted until the frozen-Go goldens are recorded.
-fn expected(method: &str, kind: &str) -> (Option<u16>, Option<&'static str>) {
-    match (method, kind) {
-        (
-            "GET",
-            "success"
-            | "repeat"
-            | "cross-tenant"
-            | "localized"
-            | "ip-rule-ignored"
-            | "gateway-guest-bearer",
-        ) => (Some(200), None),
-        ("GET", "head") => (Some(200), Some("")),
-        (_, "rate-limited") => (Some(429), Some(RATE)),
-        ("GET", _) => (Some(401), Some(TERMINAL)),
-        (
-            _,
-            "success"
-            | "repeat"
-            | "cross-tenant"
-            | "concurrent"
-            | "password-72"
-            | "gateway-guest-bearer"
-            | "gateway-spoofed-xff",
-        ) => (Some(200), Some(OK_BODY)),
-        (_, "gateway-cross-site-origin") => (None, None),
-        (_, "invalid-input" | "unknown-field" | "trailing-data") => (Some(400), Some(INVALID_JSON)),
-        (_, "disclosure-false") => (
-            Some(400),
-            Some("{\"error\":\"disclosure acceptance is required\"}\n"),
-        ),
-        (_, "password-empty") => (
-            Some(400),
-            Some("{\"error\":\"new password is required\"}\n"),
-        ),
-        (_, "password-policy") => (Some(400), None),
-        (_, "password-too-long" | "password-1mib" | "password-multibyte") => {
-            (Some(400), Some(TOO_LONG))
-        }
-        (_, "password-nul" | "fault-users-update" | "fault-audit-write") => {
-            (Some(500), Some(INTERNAL))
-        }
-        (_, "oversize") => (Some(413), Some("request body too large\n")),
-        (_, "ip-blocked") => (Some(403), Some(IP_BLOCKED)),
-        _ => (Some(401), Some(TERMINAL)),
+
+enum ReplyKind { Disclosure, Accepted, Terminal, Invalid(&'static str), TooLarge, Refused, Limit, Failed, CrossSite }
+fn guest_result(method:&str,kind:&str)->ReplyKind {
+    use ReplyKind::*;
+    match (method,kind) {
+        ("GET","success"|"repeat"|"cross-tenant"|"localized"|"ip-rule-ignored"|"gateway-guest-bearer"|"head") => Disclosure,
+        ("POST","success"|"repeat"|"cross-tenant"|"concurrent"|"password-72"|"gateway-guest-bearer"|"gateway-spoofed-xff") => Accepted,
+        (_,"rate-limited") => Limit,
+        ("POST","gateway-cross-site-origin")=>CrossSite,
+        ("POST","invalid-input" | "unknown-field" | "trailing-data") => Invalid("invalid JSON body"),
+        ("POST","disclosure-false")=>Invalid("disclosure acceptance is required"),
+        ("POST","password-empty")=>Invalid("new password is required"),
+        ("POST","password-policy")=>Invalid("Password must be at least 8 characters"),
+        ("POST","password-too-long"|"password-1mib"|"password-multibyte")=>Invalid("password exceeds the 72-byte limit"),
+        ("POST","password-nul"|"fault-users-update"|"fault-audit-write")=>Failed,
+        ("POST","oversize")=>TooLarge,
+        ("POST","ip-blocked")=>Refused,
+        ("GET","invalid-input")|(_,"expired"|"lifecycle-expired"|"used"|"revoked"|"unknown"|"federated"|
+            "missing-token"|"password-nul-used"|"password-nul-expired"|"password-nul-revoked"|"password-nul-federated"|"password-too-long-used")=>Terminal,
+        _=>panic!("missing guest expectation {method} {kind}"),
     }
 }
-
-fn phase1(
-    name: &str,
-    method: &str,
-    kind: &str,
-    status: u16,
-    body: &str,
-    mutant: bool,
-) -> Result<(), Err> {
-    let (want, text) = expected(method, kind);
-    if mutant {
-        assert_ne!(Some(status), want, "{name}: status mutant survived");
-        return Ok(());
-    }
-    match want {
-        Some(w) => assert_eq!(status, w, "{name}: {body}"),
-        None => assert!(status < 500, "{name}: {status} {body}"),
-    }
-    if let Some(text) = text {
-        assert_eq!(body, text, "{name}");
-    }
-    Ok(())
-}
-
-fn check_effects(
-    method: &str,
-    kind: &str,
-    status: u16,
-    before: &Value,
-    after: &Value,
-    receipts_unchanged: bool,
-) -> Result<(), Err> {
-    let (b, a) = (&before["guests"], &after["guests"]);
-    if b[1] != a[1] {
-        return Err(format!("{kind}: foreign guest changed").into());
-    }
-    let actor = &a[0];
-    match (method, status) {
-        ("POST", 200) => {
-            if actor["status"] != "active"
-                || actor["password"] != "verifies"
-                || actor["invite"]["terminal_reason"] != "accepted"
-            {
-                return Err(format!("{kind}: accept effects missing: {actor}").into());
-            }
-            if after["audit"].as_array().map_or(0, Vec::len) != 1 {
-                return Err(format!("{kind}: exactly one accept audit expected").into());
-            }
-        }
-        ("POST", 401)
-            if matches!(
-                kind,
-                "expired" | "lifecycle-expired" | "password-nul-expired"
-            ) =>
-        {
-            if actor["invite"]["terminal_reason"] != "expired"
-                || actor["invite"]["used_at_is_expiry"] != true
-                || before["audit"] != after["audit"]
-            {
-                return Err(format!("{kind}: expiry settlement missing: {actor}").into());
-            }
-        }
-        ("GET", 200) => {
-            if actor["invite"]["disclosure_version"] != "v1" {
-                return Err(format!("{kind}: disclosure stamp missing").into());
-            }
-        }
-        _ => {
-            if b[0] != a[0] || before["audit"] != after["audit"] {
-                return Err(format!("{kind}: refused request changed state").into());
-            }
-            if !receipts_unchanged {
-                return Err(format!("{kind}: refused request left a receipt").into());
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn run(method: &'static str, kind: &'static str, mutant: bool) -> Result<(), Err> {
-    let record = std::env::var("GOFREE_RECORD_UPSTREAM").ok();
-    assert!(!mutant || record.is_none(), "mutants cannot record");
-    let _serial = SERIAL.lock().await;
-    let Some(ctx) = Ctx::open("GUESTACCEPT").await? else {
-        return Ok(());
+fn disclosure(fx:&Fx,kind:&str,expires:&str)->Value{
+    let org="guestaccept-host.test";
+    let localized=kind=="localized";
+    let text=if localized {
+        format!("你将以外部来宾身份加入 {org}，并可访问{org} 中的以下聊天频道：GUESTACCEPT Launch。你的消息、文件和活动将依照组织的数据保留政策保存。授权管理员可以使用组织的合规工具访问、导出和审查你的内容。你的内容将在示例园区归档。继续即表示你同意此归档和监控。 Addendum & <terms>")
+    } else {
+        format!("You are being onboarded as an external guest user in {org} and will be able to access chat channels in {org}. Your messages, files, and activity will be retained under the organization's data retention policies. Authorized administrators may access, export, and review your content using the organization's compliance tooling. Your content is archived on-premise at your organization's location. By proceeding you consent to this archival and monitoring.")
     };
-    let result = run_in(&ctx, method, kind, mutant, record).await;
-    let closed = ctx.close().await;
-    result.and(closed)
+    let channels=if localized{vec!["GUESTACCEPT Launch"]}else{vec![]};
+    json!({"org_name":org,"invited_email":fx.guest_email,"expires_at":expires,
+           "disclosure_version":"v1","disclosure_text":text,"channels":channels})
 }
 
-async fn run_in(
-    ctx: &Ctx,
-    method: &str,
-    kind: &str,
-    mutant: bool,
-    record: Option<String>,
-) -> Result<(), Err> {
+fn check_reply(reply:&Reply, expected:&ReplyKind, fx:&Fx, kind:&str, expires:&str)->Result<(),Err>{
+    use ReplyKind::*;
+    let mut headers=json!({"content-type":"application/json","cache-control":"no-store"});
+    let (status,body)=match expected {
+        Disclosure=>{
+            headers["content-language"]=json!(if kind=="localized" {"zh"}else{"en"});
+            let doc=disclosure(fx,kind,expires);
+            if kind=="head"{headers["content-length"]=json!((doc.to_string().len()+1).to_string());}
+            (200,doc)
+        }
+        Accepted=>(200,json!({"invited_email":fx.guest_email,"message":"Account activated. You may now sign in."})),
+        Invalid(message)=>(400,json!({"error":message})),
+        Terminal=>(401,serde_json::from_str(TERMINAL)?),
+        Limit=>(429,serde_json::from_str(RATE)?),
+        Failed=>(500,serde_json::from_str(INTERNAL)?),
+        Refused=>{
+            headers=json!({"content-type":"application/json","x-threat-reason":"ip_blocked"});
+            (403,serde_json::from_str(IP_BLOCKED)?)
+        }
+        TooLarge=>{
+            headers=json!({"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"});
+            (413,Value::Null)
+        }
+        CrossSite=>{
+            let (outer,doc)=common::http::csrf(true);
+            headers=outer;
+            (403,doc)
+        }
+    };
+    if reply.status!=status { return Err(format!("expected guest status {status}, got {}",reply.status).into()); }
+    check::same("guest headers",&headers,&reply.headers)?;
+    if status==401 && reply.elapsed<DELAY {return Err("terminal refusal bypassed the delay".into())}
+    if status==429 && reply.elapsed>=DELAY {return Err("rate refusal was delayed".into())}
+    match (status,kind) {
+        (413,_) if reply.body!="request body too large\n"=>return Err("wrong oversized guest reply".into()),
+        (413,_)=>{},
+        (_,"head")=>if !reply.body.is_empty(){return Err("guest HEAD carried a body".into())},
+        _=>check::same("guest reply",&body,&serde_json::from_str(&reply.body)?)?,
+    }
+    Ok(())
+}
+
+async fn guest_state(c:&Client,fx:&Fx,since:&str,password:&str)->Result<Value,Err>{
+    let ids=vec![fx.guest,fx.foreign,fx.active,fx.member];
+    let mut doc=rows(c,fx,since,password).await?;
+    let raw:String=c.query_one("SELECT jsonb_build_object(
+      'users',(SELECT jsonb_agg(u ORDER BY u.id) FROM users u WHERE u.id=ANY($1)),
+      'accounts',(SELECT jsonb_agg(a ORDER BY a.user_id) FROM guest_accounts a WHERE a.user_id=ANY($1)),
+      'invites',(SELECT jsonb_agg(i ORDER BY i.id) FROM guest_invites i WHERE i.guest_user_id=ANY($1)),
+      'history',(SELECT COALESCE(jsonb_agg(jsonb_build_object('user_id',h.user_id,'hash',h.password_hash,'created_at',h.created_at) ORDER BY h.user_id,h.created_at),'[]') FROM password_history h WHERE h.user_id=ANY($1)),
+      'sessions',(SELECT COALESCE(jsonb_agg(s ORDER BY s.user_id),'[]') FROM sessions s WHERE s.user_id=ANY($1)),
+      'intents',(SELECT COALESCE(jsonb_agg(i ORDER BY i.id),'[]') FROM notify_intents i),
+      'receipts',(SELECT COALESCE(jsonb_agg(command ORDER BY operation_id),'[]') FROM rust_operation_receipts WHERE family='F21' AND committed_at >= $2::text::timestamptz))::text",
+      &[&ids,&since]).await?.get(0);
+    doc["live"]=serde_json::from_str(&raw)?;
+    Ok(doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_effects(fx:&Fx, mut wanted:Value, after:&Value, expected:&ReplyKind,kind:&str, method:&str,source:&str,other:Option<&str>)->Result<(),Err>{
+    use ReplyKind::*;
+    let user=json!(fx.guest);
+    let mut actor=wanted["guests"][0].clone();
+    let invite=&mut wanted["live"]["invites"][0];
+    if invite["guest_user_id"]!=user || invite["id"]!=fx.invite {return Err("missing guest invite".into())}
+    let expiry=method=="POST"&&matches!(kind,"expired"|"lifecycle-expired"|"password-nul-expired");
+    match expected{
+        Disclosure=>{
+            actor["invite"]["disclosure_version"]=json!("v1");
+            invite["disclosure_version"]=json!("v1");
+        }
+        Accepted=>{
+            actor["status"]=json!("active");
+            actor["enabled"]=json!(true);
+            actor["must_change_password"]=json!(false);
+            actor["password"]=json!("verifies");
+            actor["invite"]["terminal_reason"]=json!("accepted");
+            actor["invite"]["used"]=json!(true);
+            actor["invite"]["disclosure_version"]=json!("v1");
+            actor["invite"]["disclosure_accepted"]=json!(true);
+            let activated=&after["live"]["invites"][0]["used_at"];
+            let at=activated.as_str().ok_or("invite not consumed")?.parse::<jiff::Timestamp>()?;
+            if (at.as_second()-jiff::Timestamp::now().as_second()).abs()>60{return Err("stale activation".into())}
+            invite["used_at"]=activated.clone();
+            invite["disclosure_accepted_at"]=activated.clone();
+            invite["disclosure_version"]=json!("v1");
+            invite["terminal_reason"]=json!("accepted");
+            let account=check::row_mut(&mut wanted["live"]["accounts"],"user_id",&user)?;
+            account["status"]=json!("active");
+            account["updated_at"]=activated.clone();
+            let local=check::row_mut(&mut wanted["live"]["users"],"id",&user)?;
+            let hash=&after["live"]["history"][0]["hash"];
+            local["enabled"]=json!(true);
+            local["password_hash"]=hash.clone();
+            local["updated_at"]=activated.clone();
+            local["must_change_password"]=json!(false);
+            wanted["live"]["history"]=json!([{"user_id":fx.guest,"hash":hash,"created_at":activated}]);
+            wanted["audit"]=json!([{"user":fx.guest,"action":"guest.invite_accept","target_type":"guest_invite","target":fx.invite,
+             "after":{"status":"active","guestUserId":fx.guest.to_string()},"ip":source,"notes":"guest invite accepted"}]);
+        }
+        Terminal if expiry=>{
+            actor["invite"]["terminal_reason"]=json!("expired");
+            actor["invite"]["used"]=json!(true);
+            actor["invite"]["used_at_is_expiry"]=json!(true);
+            invite["terminal_reason"]=json!("expired");
+            invite["used_at"]=invite["expires_at"].clone();
+        }
+        _=>{}
+    }
+    wanted["guests"][0]=actor;
+    if method=="POST" && matches!(expected, Accepted|Invalid(_)|Terminal) {
+        let attempts=wanted["attempts"].as_array_mut().ok_or("guest attempts")?;
+        let attempt=|ip:&str,ok:bool|json!({"ip":ip,"target_username":"","protocol":"http","outcome":if ok{"success"}else{"failure"},
+            "geo_country":"","device_fingerprint":"GUESTACCEPT oracle|127.0.0.0"});
+        attempts.push(attempt(source,matches!(expected,Accepted)));
+        if let Some(ip)=other {attempts.push(attempt(ip,false));}
+        attempts.sort_by(|a,b| (a["ip"].as_str(),a["outcome"].as_str()).cmp(&(b["ip"].as_str(),b["outcome"].as_str())));
+    }
+    check::same("guest effects",&wanted,after)?;
+    Ok(())
+}
+
+async fn run(method:&str,kind:&str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    for public in [false,true] {
+        if kind=="gateway-cross-site-origin" && !public {continue;}
+        let Some(ctx)=Ctx::open("GUESTACCEPT").await? else{return Ok(())};
+        let result=run_in(&ctx,method,kind,public).await;
+        let cleanup=ctx.close().await;
+        result.map_err(|e|format!("{method} {kind} public={public}: {e}"))?;
+        cleanup?;
+    }
+    Ok(())
+}
+
+async fn run_in(ctx:&Ctx,method:&str,kind:&str,public:bool)->Result<(),Err>{
     let name = format!("guest-{}-{kind}", method.to_ascii_lowercase());
     let idx = CASES
         .iter()
@@ -955,25 +793,10 @@ async fn run_in(
         }
         _ => {}
     }
-    let server = auth_server(
-        Arc::new(load(ctx, true, kind == "concurrent").await?),
-        mutant,
-    )
-    .await;
-    let gw = gateway(server.addr, record.clone()).await;
-    let outcome = exercise(
-        ctx,
-        &fx,
-        &name,
-        from,
-        method,
-        kind,
-        mutant,
-        record.is_some(),
-        gw.addr,
-    )
-    .await;
-    let hops = if record.is_none() {
+    let server=auth_server(Arc::new(load(ctx,true,kind=="concurrent").await?)).await;
+    let gw=gateway(server.addr,public).await;
+    let outcome=exercise(ctx,&fx,from,method,kind,gw.addr).await;
+    let hops=
         request(
             gw.addr,
             Ipv4Addr::LOCALHOST,
@@ -983,29 +806,22 @@ async fn run_in(
             &[],
         )
         .await
-        .map(|r| r.body.contains("setjoin_gateway_proxied_to_go_total 0"))
-    } else {
-        Ok(true)
-    };
+        .map(|r| r.status==200 && setjoin_conformance::active_metrics(&r.body));
     gw.close().await;
     server.close().await;
     outcome?;
     if !hops? {
-        return Err("replay reached frozen Go".into());
+        return Err("missing host metrics".into());
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn exercise(
     ctx: &Ctx,
     fx: &Fx,
-    name: &str,
     from: Ipv4Addr,
     method: &str,
     kind: &str,
-    mutant: bool,
-    recording: bool,
     gw: SocketAddr,
 ) -> Result<(), Err> {
     let c = &ctx.c;
@@ -1035,437 +851,36 @@ async fn exercise(
     }
     let wire = if kind == "head" { "HEAD" } else { method };
     let password = password_of(kind);
-    let receipts = common::receipt_ids(c).await;
     let since = now_text(c).await?;
-    let mut listener = ctx.db.listen("session_revoke").await?;
-    let before = rows(c, fx, &since, &password).await?;
-    let mut extra = Vec::new();
-    let reply = match kind {
-        "repeat" => {
-            let first = request(gw, from, wire, &target, payload.clone(), &headers).await?;
-            let again = request(gw, from, wire, &target, payload.clone(), &headers).await?;
-            extra.push(again.doc(&fx.guest_email));
-            first
-        }
-        "concurrent" => {
-            let (a, b) = tokio::join!(
-                request(
-                    gw,
-                    Ipv4Addr::new(127, 0, 0, 200),
-                    wire,
-                    &target,
-                    payload.clone(),
-                    &headers
-                ),
-                request(
-                    gw,
-                    Ipv4Addr::new(127, 0, 0, 201),
-                    wire,
-                    &target,
-                    payload.clone(),
-                    &headers
-                )
-            );
-            let mut both = vec![a?, b?];
-            both.sort_by_key(|r| r.status);
-            let loser = both.pop().ok_or("no concurrent reply")?;
-            extra.push(loser.doc(&fx.guest_email));
-            both.pop().ok_or("no concurrent reply")?
-        }
-        "rate-limited" => {
-            let mut last = None;
-            for _ in 0..11 {
-                let r = request(gw, from, wire, &target, payload.clone(), &headers).await?;
-                extra.push(json!(r.status));
-                last = Some(r);
-            }
-            last.ok_or("no rate-limited reply")?
-        }
-        _ => request(gw, from, wire, &target, payload.clone(), &headers).await?,
-    };
-    if recording {
-        if matches!(reply.status, 502 | 503) {
-            return Err(
-                "frozen Go recorder unavailable; refusing to capture a transport failure".into(),
-            );
-        }
-        if reply.status == 429 && kind != "rate-limited" {
-            return Err("Go enumeration budget already spent; record this case alone".into());
-        }
-        if reply.body.contains("captcha_prompt") && kind != "ip-blocked" {
-            return Err("threat fixture leaked into the capture".into());
-        }
-    }
-    if !mutant {
-        if reply.status == 401 {
-            assert!(
-                reply.elapsed >= DELAY,
-                "{name}: terminal 401 answered before the delay"
-            );
-        }
-        if kind == "rate-limited" {
-            assert!(reply.elapsed < DELAY, "{name}: 429 must not be delayed");
-        }
-    }
-    let mut body = reply.body.replace(&fx.guest_email, GUEST);
-    if method == "GET" && reply.status == 200 && kind != "head" {
-        let expires: String = c
-            .query_one(
-                "SELECT to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM guest_invites WHERE id=$1",
-                &[&fx.invite],
-            )
-            .await?
-            .get(0);
-        let parsed: Value = serde_json::from_str(&reply.body)?;
-        assert_eq!(parsed["expires_at"], json!(expires), "{name}: expires_at");
-        body = body.replace(&expires, "<expires-at>");
-        // Validate-before-mask (README): each successful extra response must carry the same
-        // DB expiry as the primary body before `redact_extra_expiry` masks it.
-        for entry in extra.iter().filter(|e| e["status"] == 200) {
-            let text = entry["body"].as_str().ok_or("extra response body")?;
-            let again: Value = serde_json::from_str(text)?;
-            assert_eq!(
-                again["expires_at"],
-                json!(expires),
-                "{name}: extra response expires_at"
-            );
-        }
-    }
-    let after = rows(c, fx, &since, &password).await?;
-    let notify = listener.drain(c).await?;
-    let receipts_unchanged = common::receipt_ids(c).await.len() == receipts.len();
-    if !mutant {
-        check_effects(
-            method,
-            kind,
-            reply.status,
-            &before,
-            &after,
-            receipts_unchanged,
-        )?;
-    }
-    let request_headers: serde_json::Map<String, Value> = headers
-        .iter()
-        .map(|(k, v)| {
-            let shown = if *k == "authorization" {
-                "<bearer>"
-            } else {
-                v.as_str()
-            };
-            ((*k).to_owned(), json!(shown))
-        })
-        .collect();
-    let query = match target.split_once('?') {
-        Some((_, q)) if !token.is_empty() => q.replace(&token, "<token>"),
-        Some((_, q)) => q.to_owned(),
-        None => String::new(),
-    };
-    let body_doc = if payload.len() > 4096 {
-        format!("<{} bytes>", payload.len())
-    } else {
-        let text = String::from_utf8_lossy(&payload).into_owned();
-        if token.is_empty() {
-            text
+    let expires:String=c.query_one("SELECT to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM guest_invites WHERE id=$1 AND guest_user_id=$2",&[&fx.invite,&fx.guest]).await?.get(0);
+    let mut listener=ctx.db.listen("session_revoke").await?;
+    let mut before=guest_state(c,fx,&since,&password).await?;
+    let count=match kind {"rate-limited"=>11,"repeat"=>2,_=>1};
+    for index in 0..count {
+        let expected=match kind{
+            "rate-limited" if index<10=>ReplyKind::Terminal,
+            "repeat" if index==1 && method=="POST"=>ReplyKind::Terminal,
+            _=>guest_result(method,kind),
+        };
+        let send=|ip|request(gw,ip,wire,&target,payload.clone(),&headers);
+        let (reply,source,other)=if kind=="concurrent" {
+            let first=Ipv4Addr::new(127,0,0,200);
+            let second=Ipv4Addr::new(127,0,0,201);
+            let (a,b)=tokio::join!(send(first),send(second));
+            let (a,b)=(a?,b?);
+            let (won,lost,success,failure)=if a.status==200{(a,b,first,second)}else{(b,a,second,first)};
+            check_reply(&lost,&ReplyKind::Terminal,fx,kind,&expires)?;
+            (won,success,Some(failure.to_string()))
         } else {
-            text.replace(&token, "<token>")
-        }
-    };
-    let route = format!("{method} {PATH}");
-    let mut actual = json!({
-        "format": 1,
-        "go_source": "",
-        "route": route,
-        "case": name,
-        "observation": {
-            "request": {
-                "method": wire,
-                "path": PATH,
-                "query": query,
-                "headers": request_headers,
-                "body": body_doc,
-            },
-            "response": { "status": reply.status, "headers": reply.headers, "body": body },
-            "effects": after,
-            "audit": after["audit"],
-            "notify": notify,
-        },
-    });
-    if !extra.is_empty() {
-        actual["observation"]["extra_responses"] = json!(extra);
-    }
-    let mut effects = json!({
-        "format": 1,
-        "go_source": "",
-        "route": route,
-        "case": format!("{name}-row-effects"),
-        "effects": [{ "table": "guest_invite", "before": before, "after": after }],
-    });
-    let file = corpus().join("goldens").join(format!("{name}.json"));
-    let rowfile = corpus().join("qualified").join(format!("{name}-rows.json"));
-    // The gateway's own CSRF gate (#491) answers this case before any Go hop, so
-    // there is no Go golden to record; replay pins it through `phase1` instead.
-    // Fault cases are native rollback tests: the Go recorder skips `fault` cases
-    // (scripts/gofree-record.sh), so they have no golden; they assert the strict
-    // 500 response, unchanged rows, audit and receipts, and zero failure attempts (#458).
-    let native_fault = kind.starts_with("fault-");
-    if recording && kind != "gateway-cross-site-origin" && !native_fault {
-        let source = std::env::var("GOFREE_GO_SOURCE")
-            .map_err(|_| "GOFREE_GO_SOURCE (the checked-out HEAD) is required to record")?;
-        if source.len() != 40 || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("GOFREE_GO_SOURCE must be a 40-hex commit".into());
-        }
-        assert_go_recording(gw, true).await?;
-        actual["go_source"] = json!(source);
-        effects["go_source"] = json!(source);
-        for (path, doc) in [(&file, &actual), (&rowfile, &effects)] {
-            if !path.exists() {
-                std::fs::create_dir_all(path.parent().ok_or("corpus path")?)?;
-                golden::record(path, doc)?;
-            }
-        }
-    }
-    if kind == "gateway-cross-site-origin" {
-        // Native gateway answer (#491): no Go golden exists; pin the contract.
-        return phase1(name, method, kind, reply.status, &body, mutant);
-    }
-    if native_fault {
-        // The rollback leaves guests and audit untouched; #458 excludes 5xx
-        // server faults from `threat_tail` failed-attempt counters.
-        let total = |v: &Value| v["attempts"].as_array().map_or(0, Vec::len);
-        let has_history: bool = c
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM password_history WHERE user_id=$1)",
-                &[&fx.guest],
-            )
-            .await?
-            .get(0);
-        let rolled_back = before["guests"] == after["guests"]
-            && before["audit"] == after["audit"]
-            && !has_history;
-        let no_attempt = total(&after) == total(&before);
-        if !rolled_back || !receipts_unchanged || !no_attempt {
-            return Err(format!("{name}: injected fault effects: {before} -> {after}").into());
-        }
-        return phase1(name, method, kind, reply.status, &body, mutant);
-    }
-    if !file.exists() {
-        return Err(format!("missing Go golden {}: record it", file.display()).into());
-    }
-    let mut expected: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-    actual["go_source"] = expected["go_source"].clone();
-    effects["go_source"] = expected["go_source"].clone();
-    let mut expected_rows: Value = serde_json::from_str(&std::fs::read_to_string(&rowfile)?)?;
-    // Volatile per run: every extra response's `expires_at`, on both sides.
-    redact_extra_expiry(&mut expected);
-    redact_extra_expiry(&mut actual);
-    if !recording && kind == "rate-limited" && method == "POST" {
-        // Replay only (recording compares Go's own, unchanged eleven rows). Recorded
-        // divergence guest-invite-no-row-on-rate-limit: Go writes a failure row for each
-        // of the 11 requests; native writes none for the 429, so 10. Pin both counts in
-        // BOTH artifact copies, drop the one divergent Go row from each, and compare
-        // everything else exactly.
-        let count = |doc: &Value, at: &str| {
-            doc.pointer(at)
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter(|x| x["outcome"] == "failure").count())
+            (send(from).await?,from,None)
         };
-        for (go, native, at) in [
-            (&mut expected, &actual, "/observation/effects/attempts"),
-            (&mut expected_rows, &effects, "/effects/0/after/attempts"),
-        ] {
-            assert_eq!(
-                count(go, at),
-                Some(11),
-                "Go recorded 11 failure rows at {at}"
-            );
-            assert_eq!(
-                count(native, at),
-                Some(10),
-                "native records 10 failure rows at {at}"
-            );
-            let rows = go
-                .pointer_mut(at)
-                .and_then(Value::as_array_mut)
-                .ok_or("Go artifact lacks attempts")?;
-            let last = rows
-                .iter()
-                .rposition(|x| x["outcome"] == "failure")
-                .ok_or("no Go failure row")?;
-            rows.remove(last);
-        }
+        check_reply(&reply,&expected,fx,kind,&expires)?;
+        let after=guest_state(c,fx,&since,&password).await?;
+        check_effects(fx,before,&after,&expected,kind,method,&source.to_string(),other.as_deref())?;
+        if !listener.drain(c).await?.is_empty(){return Err("unexpected guest session revocation".into())}
+        before=after;
     }
-    if !recording && kind == "password-nul" && method == "POST" {
-        // Replay only (frozen Go golden is never modified). Recorded divergence
-        // threat-tail-excludes-5xx (#458): Go writes a failure row for the 500
-        // response; native threat_tail skips recording attempts on 5xx. Pin both
-        // counts in BOTH artifact copies, strip the one divergent Go row, and
-        // compare everything else exactly.
-        let count = |doc: &Value, at: &str| {
-            doc.pointer(at)
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter(|x| x["outcome"] == "failure").count())
-        };
-        for (go, native, at) in [
-            (&mut expected, &actual, "/observation/effects/attempts"),
-            (&mut expected_rows, &effects, "/effects/0/after/attempts"),
-        ] {
-            assert_eq!(
-                count(go, at),
-                Some(1),
-                "Go recorded 1 failure row on 500 at {at}"
-            );
-            assert_eq!(
-                count(native, at),
-                Some(0),
-                "native records 0 failure rows on 500 at {at}"
-            );
-            let rows = go
-                .pointer_mut(at)
-                .and_then(Value::as_array_mut)
-                .ok_or("Go artifact lacks attempts")?;
-            let last = rows
-                .iter()
-                .rposition(|x| x["outcome"] == "failure")
-                .ok_or("no Go failure row")?;
-            rows.remove(last);
-        }
-    }
-    if kind == "concurrent" {
-        // Which of the two simultaneous requests wins is random; compare by role.
-        for doc in [&mut expected, &mut actual, &mut expected_rows, &mut effects] {
-            winner_agnostic(doc)?;
-        }
-    }
-    if mutant {
-        if golden::compare(&expected, &actual).is_ok() {
-            return Err("mutant survived".into());
-        }
-        println!("MUTANT-REJECTED: {route} :: status");
-        return Ok(());
-    }
-    golden::compare(&expected, &actual)?;
-    golden::compare(&expected_rows, &effects)?;
-    println!("GOLDEN-REPLAY: {route} :: {name}");
     Ok(())
-}
-
-/// Replaces the value of every `"expires_at":"..."` pair in an extra response body with
-/// `<expires-at>`; the primary body gets the same token from the DB value in `exercise`.
-fn redact_expires_at(body: &str) -> String {
-    const KEY: &str = "\"expires_at\":\"";
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(i) = rest.find(KEY) {
-        let start = i + KEY.len();
-        out.push_str(&rest[..start]);
-        match rest[start..].find('"') {
-            Some(end) => {
-                out.push_str("<expires-at>");
-                rest = &rest[start + end..];
-            }
-            None => {
-                rest = &rest[start..];
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn redact_extra_expiry(doc: &mut Value) {
-    // pointer_mut, not indexing: indexing would insert a null key into documents without extras.
-    let Some(extra) = doc
-        .pointer_mut("/observation/extra_responses")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    for entry in extra.iter_mut() {
-        let redacted = entry["body"].as_str().map(redact_expires_at);
-        if let Some(body) = redacted {
-            entry["body"] = json!(body);
-        }
-    }
-}
-
-/// The IP of the attempt whose outcome is `success`, if the document has one.
-fn success_ip(v: &Value) -> Option<String> {
-    match v {
-        Value::Object(m) => {
-            if let Some(Value::Array(a)) = m.get("attempts") {
-                if let Some(ip) = a
-                    .iter()
-                    .find(|x| x["outcome"] == "success")
-                    .and_then(|x| x["ip"].as_str())
-                {
-                    return Some(ip.to_owned());
-                }
-            }
-            m.values().find_map(success_ip)
-        }
-        Value::Array(a) => a.iter().find_map(success_ip),
-        _ => None,
-    }
-}
-
-fn attempt_ips(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::Object(m) => {
-            if let Some(Value::Array(a)) = m.get("attempts") {
-                out.extend(a.iter().filter_map(|x| x["ip"].as_str().map(str::to_owned)));
-            }
-            m.values().for_each(|x| attempt_ips(x, out));
-        }
-        Value::Array(a) => a.iter().for_each(|x| attempt_ips(x, out)),
-        _ => {}
-    }
-}
-
-/// Relabels exactly the two concurrent request addresses (127.0.0.200 / .201) as
-/// `<winner>` / `<loser>` (audit rows, attempts, bodies) and orders every `attempts` array by
-/// outcome. Both addresses must appear in the document's attempts, one success and one
-/// failure; anything else is an error. Any other IP stays and fails the comparison.
-fn winner_agnostic(doc: &mut Value) -> Result<(), Err> {
-    const A: &str = "127.0.0.200";
-    const B: &str = "127.0.0.201";
-    let mut ips = Vec::new();
-    attempt_ips(doc, &mut ips);
-    if !ips.iter().any(|i| i == A) || !ips.iter().any(|i| i == B) {
-        return Err("concurrent document lacks attempts from both request addresses".into());
-    }
-    let winner = success_ip(doc).ok_or("concurrent document has no success attempt")?;
-    let loser = match winner.as_str() {
-        A => B,
-        B => A,
-        other => return Err(format!("success attempt from unexpected address {other}").into()),
-    };
-    relabel(doc, &winner, Some(loser));
-    Ok(())
-}
-
-fn relabel(v: &mut Value, winner: &str, loser: Option<&str>) {
-    match v {
-        Value::String(s) => {
-            if s.as_str() == winner {
-                *s = "<winner>".to_owned();
-            } else if loser == Some(s.as_str()) {
-                *s = "<loser>".to_owned();
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(|x| relabel(x, winner, loser)),
-        Value::Object(m) => {
-            for (key, x) in m.iter_mut() {
-                if key.as_str() == "attempts" {
-                    if let Value::Array(a) = &mut *x {
-                        a.sort_by(|p, q| p["outcome"].as_str().cmp(&q["outcome"].as_str()));
-                    }
-                }
-                relabel(x, winner, loser);
-            }
-        }
-        _ => {}
-    }
 }
 
 macro_rules! cases {
@@ -1473,7 +888,7 @@ macro_rules! cases {
         $(
             #[tokio::test]
             async fn $name() {
-                run($method, $kind, false).await.unwrap();
+                run($method, $kind).await.unwrap();
             }
         )*
     };
@@ -1530,45 +945,6 @@ cases! {
     guest_post_gateway_cross_site_origin => "POST", "gateway-cross-site-origin";
     guest_post_gateway_guest_bearer => "POST", "gateway-guest-bearer";
     guest_post_gateway_spoofed_xff => "POST", "gateway-spoofed-xff";
-}
-
-/// Regression: all four guest-invite registrations (auth and gateway listener,
-/// GET and POST) are ON/rust-auth in the bundled inventory (#342).
-#[test]
-fn guest_invite_bundled_registrations_stay_off_go_auth() {
-    let inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for r in inventory["routes"].as_array().unwrap() {
-        if r["path"] == PATH {
-            assert_eq!(r["state"], "ON", "{r}");
-            assert_eq!(r["upstream"], "rust-auth", "{r}");
-            seen.push((
-                r["listener"].as_str().unwrap().to_owned(),
-                r["method"].as_str().unwrap().to_owned(),
-            ));
-        }
-    }
-    seen.sort();
-    let want: Vec<(String, String)> = [
-        ("auth", "GET"),
-        ("auth", "POST"),
-        ("gateway", "GET"),
-        ("gateway", "POST"),
-    ]
-    .iter()
-    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-    .collect();
-    assert_eq!(seen, want, "the four bundled guest-invite registrations");
-}
-
-#[tokio::test]
-async fn guest_get_status_mutant() {
-    run("GET", "success", true).await.unwrap();
-}
-
-#[tokio::test]
-async fn guest_post_status_mutant() {
-    run("POST", "success", true).await.unwrap();
 }
 
 macro_rules! native {
@@ -1651,12 +1027,12 @@ async fn native_server_with_tarpit_window(ctx: &Ctx, minutes: i32) -> Result<Ser
     cfg.dsn = ctx.db.dsn.clone();
     cfg.threat.tarpit_window_mins = minutes;
     let exec =
-        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().unwrap_or(&ctx.db.dsn), 4).unwrap();
+        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().ok_or("guest request pool requires DB_APP_DSN")?, 4).unwrap();
     let server = AuthServer::load(exec, cfg)
         .await?
         .with_threat_gate(&ctx.db.dsn)
         .await?;
-    Ok(auth_server(Arc::new(server), false).await)
+    Ok(auth_server(Arc::new(server)).await)
 }
 
 async fn failed_captcha_flood(ctx: &Ctx) -> Result<(), Err> {
@@ -1712,7 +1088,7 @@ native!(
 );
 
 async fn native_server(ctx: &Ctx) -> Result<Server, Err> {
-    Ok(auth_server(Arc::new(load(ctx, false, false).await?), false).await)
+    Ok(auth_server(Arc::new(load(ctx, false, false).await?)).await)
 }
 
 async fn credential_state(c: &Client, guest: i64) -> Result<String, Err> {
@@ -2046,7 +1422,6 @@ async fn deadline(ctx: &Ctx) -> Result<(), Err> {
             .unwrap();
     let server = auth_server(
         Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
-        false,
     )
     .await;
     let receipts = common::receipt_ids(&ctx.c).await;
@@ -2113,7 +1488,7 @@ async fn toggles_follow_login(ctx: &Ctx) -> Result<(), Err> {
         set_toggle(&ctx.c, key, Some(true)).await?;
         // Both guest-invite POST (#349b) and /auth/login (#350/#351/#357) handle
         // all three toggles natively without forwarding to Go.
-        let server = auth_server(Arc::new(load(ctx, false, false).await?), false).await;
+        let server = auth_server(Arc::new(load(ctx, false, false).await?)).await;
         let get = request(
             server.addr,
             from,
@@ -2341,7 +1716,6 @@ async fn without_bypassrls(ctx: &Ctx) -> Result<(), Err> {
     let ready = setjoin_identity::guest_invite::readiness(&worker_db).await;
     let server = auth_server(
         Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
-        false,
     )
     .await;
     let get = request(

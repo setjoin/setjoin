@@ -1,8 +1,10 @@
 //! Authenticated explicit linking, including the one-use live-session elevation.
 use super::*;
-use setjoin_conformance::{fixture, golden};
+use setjoin_conformance::fixture;
+use super::observation::{Watch,Observed};
+use common::{factors::{problem,verify},http::{digest,timestamp}};
 use sha2::{Digest, Sha256};
-pub(super) struct Env {
+pub(crate) struct Env {
     pub base: flows::Env,
     pub a: fixture::Account,
     pub b: fixture::Account,
@@ -11,13 +13,13 @@ pub(super) struct Env {
     receipts: Vec<String>,
 }
 impl Env {
-    pub(super) async fn start() -> Result<Self, Err> {
-        Self::start_with(json!({})).await
+    pub(crate) async fn start() -> Result<Self, Err> {
+        Self::start_with(false,json!({})).await
     }
     // Provider config that a case needs goes in here, before the registry loads: a live
     // `configure()` leaves queued reloads (discovery fetches) that can outlive the IdP call-log clear.
-    pub(super) async fn start_with(extra: Value) -> Result<Self, Err> {
-        let base = flows::Env::configured(false, idp::ISSUER, extra).await?;
+    pub(crate) async fn start_with(outer:bool,extra: Value) -> Result<Self, Err> {
+        let base = flows::Env::configured(outer, idp::ISSUER, extra).await?;
         settlement::cleanup_leftovers(&base.c).await?;
         base.c
             .execute("DELETE FROM sessions WHERE id='idfed2-session'", &[])
@@ -41,24 +43,11 @@ impl Env {
         let token = settlement::session_token(a.user, &email, "aal2").await?;
         let hash = Sha256::digest(token.as_bytes()).to_vec();
         base.c.execute("INSERT INTO sessions(id,user_id,token_hash,expires_at,auth_method) VALUES('idfed2-session',$1,$2,now()+interval '1 hour','totp')",&[&a.user,&hash]).await?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let r = request(
-                base.gw.addr,
-                "POST",
-                "/auth/oidc/link?provider=missing",
-                String::new(),
-                &[("cookie", &format!("access_token={token}"))],
-            )
-            .await?;
-            if !base.recording || r.0 == 400 {
-                break;
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err(format!("identity toggle stale {} {}", r.0, r.2).into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        let watch=Watch::start(&base,&[&a,&b]).await?;
+        let warm=request(base.gw.addr,"POST","/auth/oidc/link?provider=missing",String::new(),
+            &[("cookie",&format!("access_token={token}"))]).await?;
+        verify("/auth/oidc/link",warm,problem(400,"","unknown OIDC provider"))?;
+        watch.unchanged(&base).await?;
         let receipts = common::receipt_ids(&base.c).await;
         Ok(Self {
             base,
@@ -69,12 +58,14 @@ impl Env {
             receipts,
         })
     }
-    pub(super) async fn close(self) -> Result<(), Err> {
+    pub(crate) async fn close(self) -> Result<(), Err> {
+        self.base.c.execute("DELETE FROM oidc_link_completions WHERE provider_key='oidc:idfed2' AND flow_id IN
+            (SELECT flow_id FROM identity_auth_link_elevations WHERE user_id=$1)",&[&self.a.user]).await?;
         self.base
             .c
             .execute("DELETE FROM sessions WHERE id='idfed2-session'", &[])
             .await?;
-        common::restore_receipts(&self.base.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.base.c, &self.receipts).await;
         match self.old {
             Some(old) => {
                 self.base.c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",&[&old]).await?;
@@ -95,104 +86,124 @@ impl Env {
         fixture::remove(&self.base.c, &self.b).await?;
         self.base.close().await
     }
-    pub(super) async fn effects(&self) -> Result<Value, Err> {
+    pub(crate) async fn effects(&self) -> Result<Value, Err> {
         let row=self.base.c.query_one("SELECT jsonb_build_object('actor_elevations',(SELECT coalesce(jsonb_agg(consumed_at IS NOT NULL ORDER BY created_at),'[]') FROM identity_auth_link_elevations WHERE user_id=$1),'foreign_elevations',(SELECT count(*) FROM identity_auth_link_elevations WHERE user_id=$2),'actor_sessions',(SELECT count(*) FROM sessions WHERE user_id=$1),'actor_anchors',(SELECT count(*) FROM oauth_tokens WHERE user_id=$1),'foreign_anchors',(SELECT count(*) FROM oauth_tokens WHERE user_id=$2))::text",&[&self.a.user,&self.b.user]).await?;
         Ok(
             json!({"store":serde_json::from_str::<Value>(&row.get::<_,String>(0))?,"actor_identity":settlement::identity_effects(&self.base.c,self.a.user).await?,"foreign_identity":settlement::identity_effects(&self.base.c,self.b.user).await?}),
         )
     }
 }
-pub async fn begin(kind: &str) -> Result<(), Err> {
-    begin_variant(kind, false).await
-}
-pub async fn begin_variant(kind: &str, mutant: bool) -> Result<(), Err> {
+
+#[tokio::test]
+async fn rp_queries_require_one_valid_value_per_decoded_name() {
     let _serial = SERIAL.lock().await;
-    let env = Env::start().await?;
-    let result=async{
-        if kind=="repeat"{let first=request(env.base.gw.addr,"POST","/auth/oidc/link?provider=idfed2",String::new(),&[("cookie",&format!("access_token={}",env.token))]).await?;if first.0!=302{return Err("repeat link setup failed".into());}}
-        let before=env.effects().await?;
+    for outer in [false, true] {
+        let env = Env::start_with(outer, json!({})).await.unwrap();
+        let result = async {
+            let access = format!("access_token={}", env.token);
+            for (method, path, fields) in [
+                ("GET", flows::LOGIN, "provider=idfed2"),
+                ("POST", LINK, "provider=idfed2"),
+                ("GET", flows::CALLBACK, "state=flow&code=example"),
+                (
+                    "GET",
+                    "/auth/oidc/link/complete",
+                    "provider=idfed2&token=example",
+                ),
+            ] {
+                let duplicate = if path == flows::CALLBACK {
+                    "%63ode=other"
+                } else if path.ends_with("/complete") {
+                    "%74oken=other"
+                } else {
+                    "%70rovider=other"
+                };
+                for suffix in [duplicate, "return_to=%FF", "bad%2=ignored"] {
+                    let watch = Watch::start(&env.base, &[&env.a, &env.b]).await?;
+                    let reply = request(
+                        env.base.gw.addr,
+                        method,
+                        &format!("{path}?{fields}&{suffix}"),
+                        String::new(),
+                        &[("cookie", &access)],
+                    )
+                    .await?;
+                    verify(path, reply, problem(400, path, "invalid OIDC query"))?;
+                    watch.unchanged(&env.base).await?;
+                }
+            }
+            Ok::<(), Err>(())
+        }
+        .await;
+        env.close().await.unwrap();
+        result.unwrap();
+    }
+}
+
+pub(crate) async fn begin(kind:&str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    for outer in [false,true]{
+        let env=Env::start_with(outer,json!({})).await?;
+        let result=async{
+            if kind=="repeat"{start_link(&env,"setup").await?;}
+            start_link(&env,kind).await?;
+            Ok::<(),Err>(())
+        }.await;
+        env.close().await?;
+        result?;
+    }
+    Ok(())
+}
+
+const LINK:&str="/auth/oidc/link";
+
+async fn start_link(env:&Env,kind:&str)->Result<Option<(flows::Flow,Value)>,Err>{
+    let watch=Watch::start(&env.base,&[&env.a,&env.b]).await?;
         let query=if kind=="invalid-input"{"provider=missing"}else{"provider=idfed2"};
         let cookie=format!("access_token={}",env.token);
         let headers=if kind=="no-session"{vec![]}else{vec![("cookie",cookie.as_str())]};
         let payload=if kind=="cross-tenant"{json!({"user_id":env.b.user}).to_string()}else{"{".into()};
-        if mutant{env.base.mutation.store(true,std::sync::atomic::Ordering::SeqCst);}
-        let response=request(env.base.gw.addr,"POST",&format!("/auth/oidc/link?{query}"),payload,&headers).await?;
-        let (mut response,cookies)=flows::normalize_flow(response)?;
-        let mut claim=Value::Null;
-        if let Some(sealed)=cookies.get("identity_link_flow"){
-            claim=link_claims(sealed,&env)?;
-            response=serde_json::from_str(&serde_json::to_string(&response)?.replace(sealed,"_sealed_link_flow"))?;
+    let payload=if kind=="setup"{String::new()}else{payload};
+    let reply=request(env.base.gw.addr,"POST",&format!("{LINK}?{query}"),payload,&headers).await?;
+    let mut x=watch.finish(&env.base).await?;
+    x.no_calls()?;
+    let result=match kind{
+        "invalid-input"=>{verify(LINK,reply,problem(400,"","unknown OIDC provider"))?;None}
+        "no-session"=>{verify(LINK,reply,common::factors::unauthorized())?;None}
+        "success"|"setup"|"cross-tenant"|"repeat"=>{
+            let values=flows::linked_flow(reply)?;
+            let flow=elevation(env,&mut x,&values["identity_link_flow"])?;
+            Some((values,flow))
         }
-        let actual=json!({"format":1,"go_source":SOURCE,"route":"POST /auth/oidc/link","case":format!("link-{kind}"),"observation":{"request":{"method":"POST","path":"/auth/oidc/link","query":query,"cookie":if kind=="no-session"{""}else{"_access"},"body":if kind=="cross-tenant"{"{\"user_id\":\"_foreign\"}"}else{"{"}},"response":response,"flow":claim,"effects":{"before":before,"after":env.effects().await?},"audit":[],"notify":[]}});
-        if mutant{
-            let expected:Value=serde_json::from_slice(&std::fs::read(corpus().join("goldens/link-success.json"))?)?;
-            let error=golden::compare(&expected,&actual).expect_err("link status mutant survived");
-            if !error.contains("/observation/response/status"){return Err(error.into());}
-            super::observation::compare(&actual,true)?;
-            println!("MUTANT-REJECTED: POST /auth/oidc/link :: status");return Ok(());
-        }
-        observe(&env,&format!("link-{kind}"),&actual)?;
-        let expected=match kind{"invalid-input"=>400,"no-session"=>401,_=>302};
-        if actual["observation"]["response"]["status"]!=expected{return Err(format!("link begin wrong status {actual}").into());}
-        println!("GOLDEN-REPLAY: POST /auth/oidc/link :: link-{kind}");Ok::<(),Err>(())
-    }.await;
-    env.close().await?;
-    result
+        _=>return Err("unknown link entry".into())
+    };
+    x.verify(&[])?;
+    Ok(result)
 }
-fn link_claims(sealed: &str, env: &Env) -> Result<Value, Err> {
-    let plain = setjoin_identity::webauthn::CookieCipher::new(
-        fixture()["secret"].as_str().unwrap().as_bytes(),
-    )
-    .open(sealed)
-    .ok_or("link cookie cannot open")?;
-    let mut v: Value = serde_json::from_slice(&plain)?;
-    let hash = format!("{:x}", Sha256::digest(env.token.as_bytes()));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    if v["userId"] != env.a.user
-        || v["kind"] != "oidc"
-        || v["providerKey"] != "oidc:idfed2"
-        || v["sessionJti"] != "idfed2-session"
-        || v["sessionHash"] != hash
-        || v["expiresAt"]
-            .as_i64()
-            .is_none_or(|t| !(595..=600).contains(&(t - now)))
-        || uuid::Uuid::parse_str(v["flowId"].as_str().ok_or("flow id missing")?).is_err()
-    {
-        return Err("link cookie authority differs".into());
-    }
-    v["userId"] = json!("_actor");
-    v["flowId"] = json!("_flow");
-    v["sessionHash"] = json!("_session_hash");
-    v["expiresAt"] = json!(600);
-    Ok(v)
+
+fn elevation(env:&Env,x:&mut Observed,sealed:&str)->Result<Value,Err>{
+    let grant=common::factors::Elevation{user:env.a.user,access:&env.token,jti:"idfed2-session",kind:"oidc",provider:"oidc:idfed2"};
+    grant.verify(sealed,fixture()["secret"].as_str().unwrap().as_bytes(),x.started,&mut x.wanted,&x.after)
 }
-fn observe(env: &Env, name: &str, actual: &Value) -> Result<(), Err> {
-    let path = corpus().join("goldens").join(format!("{name}.json"));
-    if env.base.recording && !path.exists() {
-        golden::record(&path, actual)?;
-    }
-    // A baseline pinned in divergences.json (owner-approved security fix, #547) compares with
-    // its reviewed expectation.
-    let expected = super::observation::expected_for(&path, actual)?;
-    golden::compare(&expected, actual)?;
-    super::observation::replay(actual, env.base.recording)?;
-    Ok(())
-}
-pub async fn callback(kind: &str) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
+
+pub(crate) async fn callback(kind:&str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    for outer in [false,true]{
     let extra = if kind == "mapping-failure" {
         json!({"group_mappings":[{"idp_group":"engineering","department_id":-1}]})
     } else {
         json!({})
     };
-    let env = Env::start_with(extra).await?;
-    let result=async{
-        let access=format!("access_token={}",env.token);
-        let response=request(env.base.gw.addr,"POST","/auth/oidc/link?provider=idfed2",String::new(),&[("cookie",&access)]).await?;
-        let (_,mut flow)=flows::normalize_flow(response)?;
-        if !flow.contains_key("identity_link_flow"){return Err("link flow did not start".into());}
+    let env = Env::start_with(outer,extra).await?;
+        let result=do_callback(&env,kind).await;
+        env.close().await?;
+        result?;
+    }
+    Ok(())
+}
+
+async fn do_callback(env:&Env,kind:&str)->Result<(),Err>{
+    let (mut flow,grant)=start_link(env,"setup").await?.ok_or("link did not start")?;
         if kind=="foreign-subject"{env.base.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'linked-subject','oidc:idfed2','IDFED2 foreign fixture')",&[&env.b.user,&idp::ISSUER]).await?;}
         if kind=="revoked-elevation"{env.base.c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idfed2-session','IDFED2 fixture',now(),now()+interval '1 hour')",&[&env.a.user]).await?;}
         if kind=="bad-flow"{flow.insert("identity_link_flow".into(),"invalid".into());}
@@ -204,37 +215,80 @@ pub async fn callback(kind: &str) -> Result<(), Err> {
             }else{env.token.clone()};flow.insert("access_token".into(),token);
         }
         let cookie=flow.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-        let mut code=env.base.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"sub":"linked-subject","email_verified":true}));
-        if kind=="replay"{
-            let path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
-            let first=request(env.base.gw.addr,"GET",&path,String::new(),&[("cookie",&cookie)]).await?;
-            if first.0!=303{return Err("replay setup did not link".into());}
-            code=env.base.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"sub":"linked-subject","email_verified":true}));
+    if kind=="replay"{callback_step(env,&flow,&grant,&cookie,"success").await?;}
+    callback_step(env,&flow,&grant,&cookie,kind).await
+}
+
+async fn callback_step(env:&Env,flow:&flows::Flow,grant:&Value,cookie:&str,kind:&str)->Result<(),Err>{
+    let code=env.base.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"sub":"linked-subject","email_verified":true}));
+    let path=flows::callback_path(&flow["oidc_state"],&code);
+    let watch=Watch::start(&env.base,&[&env.a,&env.b]).await?;
+    let response=request(env.base.gw.addr,"GET",&path,String::new(),&[("cookie",cookie)]).await?;
+    let mut x=watch.finish(&env.base).await?;
+    x.calls(&code,&flow["oidc_verifier"],kind)?;
+    let mut notice=Vec::new();
+    let mut expected=match kind{
+        "success"=>{
+            notice.push(activate(&env.base.c,&mut x,env.a.user,grant).await?);
+            (303,json!({"location":"/settings?identity=linked","content-type":"text/html; charset=utf-8"}),
+                json!("<a href=\"/settings?identity=linked\">See Other</a>.\n\n"))
         }
-        let before=env.effects().await?;
-        let db=Db::for_case("IDFED2-link-notify").unwrap();let mut listener=db.listen("identity_link").await?;
-        env.base.idp.state.calls.lock().unwrap().clear();
-        let path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
-        let mut response=request(env.base.gw.addr,"GET",&path,String::new(),&[("cookie",&cookie)]).await?;
-        // A held link completion carries a random one-time token (#547); normalize it.
-        if let Some(at)=response.2.find("token=") {
-            let end=|from:usize|response.2[from..].find(|c:char|!(c.is_ascii_alphanumeric()||c=='-'||c=='_')).map_or(response.2.len(),|n|from+n);
-            let tokens:Vec<String>=response.2.match_indices("token=").map(|(i,_)|response.2[i+6..end(i+6)].to_owned()).collect();
-            let _=at;
-            for token in tokens {response.2=response.2.replace(&token,"_token");}
-        }
-        let mut notify=Vec::new();
-        for raw in listener.drain(&env.base.c).await?{
-            let mut value:Value=serde_json::from_str(&raw)?;
-            if value["userId"]!=env.a.user.to_string(){return Err("foreign link notification".into());}
-            value["userId"]=json!("_actor");notify.push(json!({"channel":"identity_link","payload":value}));
-        }
-        let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/oidc/callback","case":format!("callback-link-{kind}"),"observation":{"request":{"method":"GET","path":"/auth/oidc/callback","query":"code=_code&state=_state","cookie":"_bound-link-flow"},"response":{"status":response.0,"headers":response.1,"body":response.2},"effects":{"before":before,"after":env.effects().await?},"audit":[],"notify":notify,"outbound":env.base.idp.state.calls.lock().unwrap().clone()}});
-        observe(&env,&format!("callback-link-{kind}"),&actual)?;
-        let expected=match kind{"bad-flow"=>400,"no-session"=>200,"inactive-session"=>401,"cross-session"=>403,"mapping-failure"|"replay"|"revoked-elevation"|"foreign-subject"=>409,_=>303};
-        if response.0!=expected{return Err(format!("link callback wrong status {actual}").into());}
-        println!("GOLDEN-REPLAY: GET /auth/oidc/callback :: callback-link-{kind}");Ok::<(),Err>(())
-    }.await;
-    env.close().await?;
-    result
+        "no-session"=>hold(&mut x,&response.2,grant)?,
+        "bad-flow"=>problem(400,"","invalid identity link flow"),
+        "inactive-session"=>problem(401,"","linking session is no longer active"),
+        "cross-session"=>problem(403,"","linking session changed"),
+        "mapping-failure"=>problem(409,"","identity link entitlement reconciliation failed"),
+        "replay"|"revoked-elevation"=>conflict("BZ234"),
+        "foreign-subject"=>conflict("BZ230"),
+        _=>return Err("unknown explicit link callback".into())
+    };
+    if kind!="no-session"{
+        expected.1["set-cookie"]=json!(["identity_link_flow=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"]);
+    }
+    verify(flows::CALLBACK,response,flows::cleared(expected,true))?;
+    x.verify(&notice)
+}
+
+fn conflict(code:&str)->Expected{
+    let (status,headers,mut body)=problem(409,flows::CALLBACK,"conflict");
+    body["type"]=json!(format!("https://setjoin.com/problems/reducer/{}",code.to_ascii_lowercase()));
+    body["remediation"]=json!("Refresh current state, resolve the conflict, and retry.");
+    body["code"]=json!(code);
+    body["retryable"]=json!(false);
+    (status,headers,body)
+}
+
+fn hold(x:&mut Observed,raw:&str,grant:&Value)->Result<Expected,Err>{
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};
+    let token=raw.split_once("&token=").and_then(|(_,v)|v.split_once('"')).map(|(t,_)|t).ok_or("no continuation")?;
+    if URL_SAFE_NO_PAD.decode(token)?.len()!=32{return Err("invalid link continuation".into())}
+    let next=format!("/auth/oidc/link/complete?provider=idfed2&token={token}");
+    let page=format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={next}"></head><body><a href="{next}">Continue</a></body></html>"#);
+    let row=&x.after["held"][0];
+    let expires=row["expires_at"].as_str().ok_or("missing held assertion deadline")?.parse::<jiff::Timestamp>()?;
+    if !(x.started..=jiff::Timestamp::now().as_second()).contains(&(expires.as_second()-120)){return Err("held assertion deadline".into())}
+    x.wanted["held"].as_array_mut().unwrap().push(json!({"token_hash":format!("\\x{}",digest(token)),"provider_key":"oidc:idfed2",
+        "flow_id":grant["flowId"],"issuer":idp::ISSUER,"subject":"linked-subject","groups":["engineering"],"expires_at":row["expires_at"]}));
+    Ok((200,json!({"content-type":"text/html; charset=utf-8","cache-control":"no-store","referrer-policy":"no-referrer",
+        "content-security-policy":"default-src 'none'"}),json!(page)))
+}
+
+async fn activate(c:&tokio_postgres::Client,x:&mut Observed,user:i64,grant:&Value)->Result<Value,Err>{
+    let actual=check::row_mut(&mut x.after["elevations"],"flow_id",&grant["flowId"])?;
+    timestamp(&actual["consumed_at"],x.started)?;
+    check::row_mut(&mut x.wanted["elevations"],"flow_id",&grant["flowId"])?["consumed_at"]=actual["consumed_at"].clone();
+    let actor=check::row_mut(&mut x.wanted["users"],"id",&json!(user))?;
+    actor["oidc_subject"]=json!("linked-subject");
+    actor["oidc_issuer"]=json!(idp::ISSUER);
+    let row=check::row_mut(&mut x.after["users"],"id",&json!(user))?;
+    timestamp(&row["updated_at"],x.started)?;
+    actor["updated_at"]=row["updated_at"].clone();
+    let source:i64=c.query_one("SELECT id FROM identity_sources WHERE provider_key='oidc:idfed2'",&[]).await?.get(0);
+    let link=settlement::add_link(x,user,source,"linked-subject","operator",json!({"proof":"federated_callback","providerKey":"oidc:idfed2"}))?;
+    let mut event=settlement::event(x,user,&link,"auth_linked","authenticated federated account linking",json!({"kind":"oidc","providerKey":"oidc:idfed2"}))?;
+    event["actor_user_id"]=json!(user);
+    event["after_digest"]=json!(format!("\\x{}",digest(&format!("{}:1",link["id"]))));
+    x.wanted["events"].as_array_mut().unwrap().push(event);
+    settlement::reconciled(x,user,&link)?;
+    Ok(json!({"userId":user.to_string(),"action":"linked"}))
 }

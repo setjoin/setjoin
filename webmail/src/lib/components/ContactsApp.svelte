@@ -65,10 +65,13 @@
 	let loading = $state(false);
 	let abortController: AbortController | null = null;
 	let error = $state('');
+	let contactError = $state('');
 	let saving = $state(false);
 	let deleting = $state(false);
 	let importing = $state(false);
-	let uploading = $state(false);
+	let pendingPhoto = $state.raw<ReturnType<typeof uploadBlob> | null>(null);
+	const uploading = $derived(pendingPhoto !== null);
+	let photoPreview = $state('');
 	let forwarding = $state(false);
 	let showModal = $state(false);
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
@@ -158,6 +161,7 @@
 
 	onDestroy(() => {
 		alive = false;
+		resetPhotoUpload();
 		abortController?.abort();
 		abortController = null;
 		if (searchTimeout) {
@@ -312,6 +316,7 @@
 	}
 
 	function openCreateModal() {
+		contactError = '';
 		modalMode = 'create';
 		editingContact = null;
 		form = {
@@ -331,6 +336,7 @@
 	}
 
 	function openEditModal(contact: ContactCard) {
+		contactError = '';
 		modalMode = 'edit';
 		editingContact = contact;
 		form = {
@@ -341,21 +347,30 @@
 			company: contact.company || '',
 			jobTitle: contact.jobTitle || '',
 			department: contact.department || '',
-			emails: contact.emails?.length ? contact.emails : [{ type: 'home', address: '' }],
-			phones: contact.phones?.length ? contact.phones : [{ type: 'home', number: '' }],
+			emails: contact.emails?.length ? contact.emails.map((email) => ({ ...email })) : [{ type: 'home', address: '' }],
+			phones: contact.phones?.length ? contact.phones.map((phone) => ({ ...phone })) : [{ type: 'home', number: '' }],
 			notes: contact.notes || '',
-			avatar: typeof contact.avatar === 'string' ? contact.avatar : contact.avatar?.blobId || ''
+			avatar: avatarId(contact)
 		};
 		showModal = true;
 	}
 
 	function openDetailModal(contact: ContactCard) {
+		contactError = '';
 		modalMode = 'detail';
 		editingContact = contact;
 		showModal = true;
 	}
 
 	function closeModal() {
+		if (saving || deleting) return;
+		dismissContact();
+	}
+
+	function dismissContact() {
+		contactError = '';
+		formErrors = {};
+		resetPhotoUpload();
 		showModal = false;
 		editingContact = null;
 	}
@@ -374,8 +389,8 @@
 	}
 
 	async function saveContact() {
-		if (saving) return;
-		error = '';
+		if (saving || uploading || deleting) return;
+		contactError = '';
 		formErrors = {};
 		const result = validate({
 			displayName: [required('Display name is required'), maxLength(255)],
@@ -412,7 +427,7 @@
 		saving = true;
 		try {
 			const data: Partial<ContactCard> = {
-				addressbookId: form.addressbookId,
+				addressbookId: form.addressbookId || undefined,
 				displayName: form.displayName,
 				firstName: form.firstName,
 				lastName: form.lastName,
@@ -421,51 +436,65 @@
 				department: form.department,
 				emails: form.emails.filter((e) => e.address),
 				phones: form.phones.filter((p) => p.number),
-				notes: form.notes,
-				avatar: form.avatar
+				notes: form.notes
 			};
+			if (editingContact ? form.avatar !== avatarId(editingContact) : form.avatar) {
+				data.avatar = form.avatar;
+			}
 			if (modalMode === 'create') {
 				await createContact(data);
 			} else {
 				await updateContact(editingContact!.id, data);
 			}
-			closeModal();
+			dismissContact();
 			await refreshContacts();
 		} catch (e) {
-			error = parseError(e).message;
+			contactError = parseError(e).message;
 		} finally {
 			saving = false;
 		}
 	}
 
 	async function handleDelete() {
-		if (!editingContact || deleting) return;
-		error = '';
+		if (!editingContact || deleting || saving || uploading) return;
+		contactError = '';
 		deleting = true;
 		try {
 			await deleteContact(editingContact.id);
-			closeModal();
+			dismissContact();
 			await refreshContacts();
 		} catch (e) {
-			error = parseError(e).message;
+			contactError = parseError(e).message;
 		} finally {
 			deleting = false;
 		}
 	}
 
+	function resetPhotoUpload() {
+		pendingPhoto = null;
+		if (photoPreview) URL.revokeObjectURL(photoPreview);
+		photoPreview = '';
+	}
+
 	async function handlePhotoUpload(e: Event) {
 		const target = e.currentTarget as HTMLInputElement;
 		const file = target.files?.[0];
-		if (!file || uploading) return;
-		error = '';
-		uploading = true;
+		if (!file || uploading || saving) return;
+		contactError = '';
+		const request = uploadBlob(file);
+		pendingPhoto = request;
 		try {
-			const result = await uploadBlob(file);
+			const result = await request;
+			if (pendingPhoto !== request) return;
+			// The blob becomes readable through the contact only after save.
+			const preview = URL.createObjectURL(file);
+			resetPhotoUpload();
+			photoPreview = preview;
 			form.avatar = result.blobId;
 		} catch (err) {
-			error = parseError(err).message;
+			if (pendingPhoto === request) contactError = parseError(err).message;
 		} finally {
-			uploading = false;
+			if (pendingPhoto === request) pendingPhoto = null;
 		}
 	}
 
@@ -475,7 +504,7 @@
 	// export (guarded by !$isGAL in the footer below).
 	async function forwardAsVCard() {
 		if (!editingContact || forwarding) return;
-		error = '';
+		contactError = '';
 		forwarding = true;
 		try {
 			const res = await httpRequest(`/api/contacts/export/vcf?contactId=${editingContact.id}`);
@@ -483,13 +512,13 @@
 			const displayName = editingContact.displayName || 'contact';
 			const file = new File([text], `${displayName}.vcf`, { type: 'text/vcard' });
 			const { blobId } = await uploadBlob(file);
-			closeModal();
+			dismissContact();
 			composeStore.open({
 				subject: t('contacts.forward_vcard_subject', { name: displayName }),
 				attachments: [{ name: file.name, size: file.size, blobId, type: 'text/vcard' }]
 			});
 		} catch (e) {
-			error = parseError(e).message;
+			contactError = parseError(e).message;
 		} finally {
 			forwarding = false;
 		}
@@ -497,11 +526,11 @@
 
 	async function importFromGAL() {
 		if (!editingContact || importing) return;
-		error = '';
+		contactError = '';
 		importing = true;
 		try {
 			await createContact({
-				addressbookId: $selectedAddressBookId || editingContact.addressbookId || '',
+				addressbookId: $selectedAddressBookId || undefined,
 				displayName: editingContact.displayName || '',
 				firstName: editingContact.firstName || '',
 				lastName: editingContact.lastName || '',
@@ -512,10 +541,10 @@
 				phones: editingContact.phones || [],
 				notes: editingContact.notes || ''
 			});
-			closeModal();
+			dismissContact();
 			await refreshContacts();
 		} catch (e) {
-			error = parseError(e).message;
+			contactError = parseError(e).message;
 		} finally {
 			importing = false;
 		}
@@ -525,8 +554,12 @@
 	// ContactCard.avatar is `string | ContactAvatar` (a bare blobId or {blobId}) so
 	// it narrows first. Empty → Avatar falls back to initials. A non-image/dead blob
 	// just fails to load and shows nothing over the initials bg.
+	function avatarId(c: ContactCard): string {
+		return typeof c.avatar === 'string' ? c.avatar : c.avatar?.blobId || '';
+	}
+
 	function avatarSrc(c: ContactCard): string {
-		const blobId = typeof c.avatar === 'string' ? c.avatar : c.avatar?.blobId;
+		const blobId = avatarId(c);
 		return blobId ? `/api/blobs/${blobId}` : '';
 	}
 
@@ -829,14 +862,15 @@
 	>
 		{#snippet children()}
 			<form class="contacts-form" onsubmit={(e) => { e.preventDefault(); saveContact(); }}>
+				{#if contactError}<div role="alert" class="contacts-error">{contactError}</div>{/if}
 				<div class="form-group">
 					<label for="contact-photo">Photo</label>
-					<input id="contact-photo" type="file" accept="image/*" onchange={handlePhotoUpload} disabled={uploading} />
+					<input id="contact-photo" type="file" accept="image/*" onchange={handlePhotoUpload} disabled={uploading || saving} />
 					{#if uploading}
 						<span class="upload-text">Uploading...</span>
 					{/if}
 					{#if form.avatar}
-						<img src="/api/blobs/{form.avatar}" class="preview" alt="preview" />
+						<img src={photoPreview || `/api/blobs/${form.avatar}`} class="preview" alt="preview" />
 					{/if}
 				</div>
 				<div class="form-row">
@@ -911,15 +945,15 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="form-actions">
-				<Button variant="primary" type="submit" disabled={saving} onclick={saveContact}>
+				<Button variant="primary" type="submit" disabled={saving || uploading || deleting} onclick={saveContact}>
 					{saving ? 'Saving...' : (modalMode === 'create' ? 'Create' : 'Save')}
 				</Button>
 				{#if modalMode === 'edit'}
-					<Button variant="danger" size="sm" disabled={deleting} onclick={handleDelete}>
+					<Button variant="danger" size="sm" disabled={deleting || saving || uploading} onclick={handleDelete}>
 						{deleting ? 'Deleting...' : 'Delete'}
 					</Button>
 				{/if}
-				<Button variant="secondary" onclick={closeModal}>Cancel</Button>
+				<Button variant="secondary" disabled={saving || deleting} onclick={closeModal}>Cancel</Button>
 			</div>
 		{/snippet}
 	</Dialog>
@@ -932,6 +966,7 @@
 	>
 		{#snippet children()}
 			<div class="detail-content">
+				{#if contactError}<div role="alert" class="contacts-error">{contactError}</div>{/if}
 				<div class="detail-avatar">
 					{#if editingContact}
 						<Avatar name={editingContact.displayName || ''} src={avatarSrc(editingContact)} size="xl" />
@@ -998,7 +1033,7 @@
 					<Button variant="secondary" size="sm" disabled={forwarding} onclick={forwardAsVCard}>
 						{forwarding ? t('contacts.forward_vcard_busy') : t('contacts.forward_vcard')}
 					</Button>
-					<Button variant="danger" size="sm" disabled={deleting} onclick={handleDelete}>
+					<Button variant="danger" size="sm" disabled={deleting || saving || uploading} onclick={handleDelete}>
 						{deleting ? 'Deleting...' : 'Delete'}
 					</Button>
 				{/if}

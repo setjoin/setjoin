@@ -42,7 +42,9 @@ required_crates = [
     "crates/protocols/smtp",
     "crates/protocols/imap",
     "crates/domains/identity",
+    "crates/backup",
     "bins/auth",
+    "bins/mailctl",
 ]
 for rel in required_crates:
     crate_dir = server_dir / rel

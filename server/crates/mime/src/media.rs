@@ -1,7 +1,8 @@
-//! Go's `mime` package as far as import reads it: `ParseMediaType`, the
-//! RFC 2047 `WordDecoder.Decode` with no `CharsetReader`, and the
-//! `htmlindex` body decoder (`DecodeCharset`).
-use super::gostr::{to_lower, trim_left_space, trim_space};
+//! MIME media types and parameters, RFC 2047 words and body charsets.
+use super::bytes::to_lower;
+fn trim_left_space(v: &[u8]) -> &[u8] {
+    v.trim_ascii_start()
+}
 use std::collections::BTreeMap;
 
 fn is_tspecial(c: u8) -> bool {
@@ -33,7 +34,7 @@ fn consume_value(v: &[u8]) -> (Vec<u8>, &[u8]) {
         if r == b'"' {
             return (buf, &v[i + 1..]);
         }
-        if r == b'\\' && i + 1 < v.len() && is_tspecial(v[i + 1]) {
+        if r == b'\\' && i + 1 < v.len() {
             buf.push(v[i + 1]);
             i += 2;
             continue;
@@ -93,109 +94,119 @@ fn percent_hex_unescape(s: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode2231_enc(v: &[u8]) -> Option<Vec<u8>> {
-    let q = v.iter().position(|c| *c == b'\'')?;
-    let (charset, v) = (&v[..q], &v[q + 1..]);
-    let q2 = v.iter().position(|c| *c == b'\'')?;
-    let other = &v[q2 + 1..];
-    let charset = to_lower(charset);
-    if charset != b"us-ascii" && charset != b"utf-8" {
-        return None;
-    }
-    percent_hex_unescape(other)
-}
-
 pub type Params = BTreeMap<Vec<u8>, Vec<u8>>;
 
-/// `mime.ParseMediaType`. `Err(())` is any of Go's errors; the media type is
-/// all callers read besides the parameters.
-pub fn parse_media_type(v: &[u8]) -> Result<(Vec<u8>, Params), ()> {
-    let semi = v.iter().position(|c| *c == b';');
-    let base = &v[..semi.unwrap_or(v.len())];
-    let mediatype = trim_space(&to_lower(base)).to_vec();
-    // checkMediaTypeDisposition
-    let (typ, rest) = consume_token(&mediatype);
-    if typ.is_empty() {
+/// Interpret a complete RFC 2231 parameter, decoding percent escapes before
+/// validating the concatenated character sequence. A UTF-8 character may span
+/// adjacent fragments.
+fn parameter(key: &[u8], mut parts: Params) -> Result<Vec<u8>, ()> {
+    let mut charset = None;
+    let mut value = vec![];
+    let single = [key, b"*"].concat();
+    if parts.contains_key(&single) && parts.len() != 1 {
         return Err(());
     }
-    if !rest.is_empty() {
-        let rest = rest.strip_prefix(b"/").ok_or(())?;
-        let (subtype, rest) = consume_token(rest);
-        if subtype.is_empty() || !rest.is_empty() {
+    for index in 0..parts.len() {
+        let simple = [key, format!("*{index}").as_bytes()].concat();
+        if let Some(segment) = parts.remove(&simple) {
+            value.extend(segment);
+            continue;
+        }
+        let encoded = if parts.contains_key(&single) {
+            single.clone()
+        } else {
+            [simple.as_slice(), b"*"].concat()
+        };
+        let part = parts.remove(&encoded).ok_or(())?;
+        let text = if index == 0 {
+            let mut fields = part.splitn(3, |b| *b == b'\'');
+            charset = Some(fields.next().ok_or(())?.to_ascii_lowercase());
+            fields.next().ok_or(())?;
+            fields.next().ok_or(())?
+        } else {
+            &part
+        };
+        value.extend(percent_hex_unescape(text).ok_or(())?);
+    }
+    match charset.as_deref() {
+        Some(b"us-ascii") if value.is_ascii() => {}
+        Some(b"utf-8") | None => {}
+        _ => return Err(()),
+    }
+    let text = std::str::from_utf8(&value).map_err(|_| ())?;
+    if text.chars().any(char::is_control) {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn parse_params(mut rest: &[u8]) -> Result<Params, ()> {
+    let mut params = Params::new();
+    let mut pieces = BTreeMap::<Vec<u8>, Params>::new();
+    while !rest.is_empty() {
+        if rest.trim_ascii() == b";" || rest.trim_ascii().is_empty() {
+            break;
+        }
+        let (name, value, tail) = consume_media_param(rest).ok_or(())?;
+        let target = if let Some(i) = name.iter().position(|b| *b == b'*') {
+            if i == 0 {
+                return Err(());
+            }
+            pieces.entry(name[..i].to_vec()).or_default()
+        } else {
+            &mut params
+        };
+        if target.insert(name, value).is_some() {
+            return Err(());
+        }
+        rest = tail;
+    }
+    for (name, parts) in pieces {
+        let value = parameter(&name, parts)?;
+        if params.insert(name, value).is_some() {
             return Err(());
         }
     }
-    let mut params = Params::new();
-    let mut continuation: BTreeMap<Vec<u8>, Params> = BTreeMap::new();
-    let mut v = &v[base.len()..];
-    while !v.is_empty() {
-        v = trim_left_space(v);
-        if v.is_empty() {
-            break;
-        }
-        match consume_media_param(v) {
-            None => {
-                // Trailing semicolons are not an error.
-                if trim_space(v) == b";" {
-                    break;
-                }
-                return Err(());
-            }
-            Some((key, value, rest)) => {
-                let target = match key.iter().position(|c| *c == b'*') {
-                    Some(star) => continuation.entry(key[..star].to_vec()).or_default(),
-                    None => &mut params,
-                };
-                if let Some(existing) = target.get(&key) {
-                    if *existing != value {
-                        return Err(());
-                    }
-                }
-                target.insert(key, value);
-                v = rest;
-            }
-        }
-    }
-    for (key, pieces) in continuation {
-        let mut single = key.clone();
-        single.push(b'*');
-        if let Some(v) = pieces.get(&single) {
-            if let Some(decoded) = decode2231_enc(v) {
-                params.insert(key, decoded);
-            }
-            continue;
-        }
-        let mut buf = Vec::new();
-        let mut valid = false;
-        for n in 0.. {
-            let mut simple = key.clone();
-            simple.extend_from_slice(format!("*{n}").as_bytes());
-            if let Some(v) = pieces.get(&simple) {
-                valid = true;
-                buf.extend_from_slice(v);
-                continue;
-            }
-            let mut encoded = simple;
-            encoded.push(b'*');
-            let Some(v) = pieces.get(&encoded) else { break };
-            valid = true;
-            if n == 0 {
-                if let Some(decoded) = decode2231_enc(v) {
-                    buf.extend_from_slice(&decoded);
-                }
-            } else if let Some(decoded) = percent_hex_unescape(v) {
-                buf.extend_from_slice(&decoded);
-            }
-        }
-        if valid {
-            params.insert(key, buf);
-        }
-    }
-    Ok((mediatype, params))
+    Ok(params)
 }
 
-/// Why `WordDecoder.Decode` failed: a charset it does not handle is told
-/// apart by `net/mail`, which keeps such a word as encoded text.
+fn check_header_ascii(input: &[u8]) -> Result<(), ()> {
+    if input
+        .iter()
+        .any(|b| !b.is_ascii() || (*b != b'\t' && b.is_ascii_control()))
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Return an ASCII type/subtype with normalized parameter names. Both
+/// repeated keys and conflicting continuation forms are ambiguous.
+pub fn parse_media_type(input: &[u8]) -> Result<(Vec<u8>, Params), ()> {
+    check_header_ascii(input)?;
+    let (major, tail) = consume_token(input.trim_ascii());
+    let (minor, rest) = consume_token(tail.strip_prefix(b"/").ok_or(())?);
+    if major.is_empty() || minor.is_empty() {
+        return Err(());
+    }
+    let kind = [major, b"/", minor].concat().to_ascii_lowercase();
+    let params = parse_params(rest)?;
+    Ok((kind, params))
+}
+
+/// Return an ASCII disposition type (`attachment`, `inline`, etc.) with normalized
+/// parameter names (including RFC 2231 continuations such as `filename*`).
+pub fn parse_content_disposition(input: &[u8]) -> Result<(Vec<u8>, Params), ()> {
+    check_header_ascii(input)?;
+    let (kind, rest) = consume_token(input.trim_ascii());
+    if kind.is_empty() {
+        return Err(());
+    }
+    let params = parse_params(rest)?;
+    Ok((kind.to_ascii_lowercase(), params))
+}
+
+/// Invalid encoded syntax or a charset outside the supported set.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WordError {
     Invalid,
@@ -215,9 +226,7 @@ fn q_decode(s: &[u8]) -> Result<Vec<u8>, WordError> {
                 out.push(unhex(s[i + 1]) << 4 | unhex(s[i + 2]));
                 i += 2;
             }
-            c if (b' '..=b'~').contains(&c) || c == b'\n' || c == b'\r' || c == b'\t' => {
-                out.push(c)
-            }
+            c if c.is_ascii_graphic() => out.push(c),
             _ => return Err(WordError::Invalid),
         }
         i += 1;
@@ -225,30 +234,9 @@ fn q_decode(s: &[u8]) -> Result<Vec<u8>, WordError> {
     Ok(out)
 }
 
-fn b_decode(s: &[u8]) -> Result<Vec<u8>, WordError> {
-    use base64::{
-        engine::{general_purpose::GeneralPurpose, DecodePaddingMode, GeneralPurposeConfig},
-        Engine,
-    };
-    // Go's StdEncoding ignores CR and LF, requires padding and tolerates
-    // non-zero trailing bits.
-    let cleaned: Vec<u8> = s
-        .iter()
-        .copied()
-        .filter(|c| *c != b'\r' && *c != b'\n')
-        .collect();
-    let engine = GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true)
-            .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
-    );
-    engine.decode(cleaned).map_err(|_| WordError::Invalid)
-}
-
-/// `new(mime.WordDecoder).Decode(word)`: only UTF-8, ISO-8859-1 and US-ASCII
-/// are handled, anything else is a charset error.
+/// Decode a single RFC 2047 word in UTF-8, ISO-8859-1 or US-ASCII.
 pub fn decode_word(word: &[u8]) -> Result<Vec<u8>, WordError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
     if word.len() < 8
         || !word.starts_with(b"=?")
         || !word.ends_with(b"?=")
@@ -270,56 +258,53 @@ pub fn decode_word(word: &[u8]) -> Result<Vec<u8>, WordError> {
         .position(|c| *c == b'?')
         .ok_or(WordError::Invalid)?;
     let (encoding, text) = (&text[..q], &text[q + 1..]);
-    if encoding.len() != 1 {
+    if encoding.len() != 1 || text.is_empty() {
         return Err(WordError::Invalid);
     }
     let content = match encoding[0] {
-        b'B' | b'b' => b_decode(text)?,
+        b'B' | b'b' => STANDARD.decode(text).map_err(|_| WordError::Invalid)?,
         b'Q' | b'q' => q_decode(text)?,
         _ => return Err(WordError::Invalid),
     };
     let lower = charset.to_ascii_lowercase();
     match lower.as_slice() {
-        b"utf-8" => Ok(content),
+        b"utf-8" if std::str::from_utf8(&content).is_ok() => Ok(content),
+        b"utf-8" => Err(WordError::Invalid),
         b"iso-8859-1" => Ok(content
             .iter()
             .map(|b| char::from(*b))
             .collect::<String>()
             .into_bytes()),
-        b"us-ascii" => {
-            let mut out = Vec::new();
-            for c in content {
-                if c >= 0x80 {
-                    out.extend_from_slice("\u{fffd}".as_bytes());
-                } else {
-                    out.push(c);
-                }
-            }
-            Ok(out)
-        }
+        b"us-ascii" if content.is_ascii() => Ok(content),
+        b"us-ascii" => Err(WordError::Invalid),
         _ => Err(WordError::Charset),
     }
 }
 
-/// `mimeutil.DecodeCharset`: the body in UTF-8 through the WHATWG decoder the
-/// Content-Type's charset names; the body unchanged for a missing, plain,
-/// unknown or failing charset.
+/// Missing, UTF-8 and unknown charset labels leave bytes for the caller's
+/// UTF-8 validation. Failed conversions never produce substituted text.
 pub fn decode_charset(body: &[u8], content_type: &[u8]) -> Vec<u8> {
-    if body.is_empty() {
-        return Vec::new();
-    }
     let Ok((_, params)) = parse_media_type(content_type) else {
         return body.to_vec();
     };
-    let charset = to_lower(params.get(b"charset".as_slice()).map_or(&[][..], |v| v));
-    if charset.is_empty() || charset == b"utf-8" || charset == b"us-ascii" {
-        return body.to_vec();
-    }
-    // htmlindex.Get lower-cases and trims Unicode space around the label.
-    let label = trim_space(&charset);
-    let Some(encoding) = encoding_rs::Encoding::for_label(label) else {
+    let Some(label) = params.get(b"charset".as_slice()) else {
         return body.to_vec();
     };
-    let (text, _) = encoding.decode_without_bom_handling(body);
-    text.into_owned().into_bytes()
+    if label.eq_ignore_ascii_case(b"us-ascii") {
+        return if body.is_ascii() {
+            body.to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+    let Some(encoding) = encoding_rs::Encoding::for_label_no_replacement(label) else {
+        return body.to_vec();
+    };
+    if encoding == encoding_rs::UTF_8 {
+        return body.to_vec();
+    }
+    encoding
+        .decode_without_bom_handling_and_without_replacement(body)
+        .map(|text| text.into_owned().into_bytes())
+        .unwrap_or_default()
 }

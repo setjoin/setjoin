@@ -39,23 +39,11 @@ impl AuthServer {
         )
     }
 
-    fn guest_internal(
-        op: &str,
-        reason: Option<&str>,
-        operation: Option<setjoin_contracts::ids::OperationId>,
-    ) -> Response<Body> {
+    fn guest_internal(op: &str, reason: Option<&str>) -> Response<Body> {
         if let Some(reason) = reason {
             eprintln!("guest_invite {op} failed: {reason}");
         }
-        let mut reply = Self::json_no_store(500, json!({ "error": "internal error" }));
-        if let Some(op_id) = operation {
-            set_header(
-                reply.headers_mut(),
-                "x-operation-id",
-                &uuid::Uuid::from_bytes(op_id.0).to_string(),
-            );
-        }
-        reply
+        Self::json_no_store(500, json!({ "error": "internal error" }))
     }
 
     fn guest_disclosure(language_header: &str, d: guest::Disclosure) -> Response<Body> {
@@ -83,11 +71,7 @@ impl AuthServer {
     async fn guest_invite_get(&self, req: Request<Body>) -> Response<Body> {
         let head = req.method() == Method::HEAD;
         let ip = self.client_ip(&req).to_string();
-        let language_header = req
-            .headers()
-            .get("accept-language")
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .unwrap_or_default();
+        let language_header = setjoin_http_wire::input::header_text(&req, "accept-language");
         let token = go_query_first(req.uri().query().unwrap_or(""), "token").unwrap_or_default();
         drop(req);
         let mut response = if !self.recovery_ip.allow(&ip) {
@@ -96,13 +80,14 @@ impl AuthServer {
             match (&self.guest_worker, token.is_empty()) {
                 (_, true) => Self::guest_reject().await,
                 (None, false) => {
-                    Self::guest_internal("disclosure", Some("guest worker pool unavailable"), None)
+                    Self::guest_internal("disclosure", Some("guest worker pool unavailable"))
                 }
                 (Some(worker), false) => match guest::disclosure(worker, &token).await {
                     Outcome::Done(d) => Self::guest_disclosure(&language_header, d),
                     Outcome::Reject | Outcome::Invalid(_) => Self::guest_reject().await,
-                    Outcome::Unknown(op) => Self::guest_internal("disclosure", None, Some(op)),
-                    Outcome::Failed => Self::guest_internal("disclosure", None, None),
+                    Outcome::Unknown(_) | Outcome::Failed => {
+                        Self::guest_internal("disclosure", None)
+                    }
                 },
             }
         };
@@ -174,9 +159,6 @@ impl AuthServer {
         ) else {
             return invalid();
         };
-        if !ingress::exact(&ingress::go_decode_bytes(raw)) {
-            return invalid();
-        }
         let token = fields.get("token").and_then(Value::as_str).unwrap_or("");
         if token.is_empty() {
             return Self::guest_reject().await;
@@ -195,7 +177,7 @@ impl AuthServer {
             return Self::json_no_store(400, json!({ "error": "new password is required" }));
         }
         let Some(worker) = &self.guest_worker else {
-            return Self::guest_internal("accept", Some("guest worker pool unavailable"), None);
+            return Self::guest_internal("accept", Some("guest worker pool unavailable"));
         };
         let op = setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
         match guest::accept(
@@ -217,8 +199,7 @@ impl AuthServer {
             ),
             Outcome::Reject => Self::guest_reject().await,
             Outcome::Invalid(message) => Self::json_no_store(400, json!({ "error": message })),
-            Outcome::Unknown(op) => Self::guest_internal("accept", None, Some(op)),
-            Outcome::Failed => Self::guest_internal("accept", None, None),
+            Outcome::Unknown(_) | Outcome::Failed => Self::guest_internal("accept", None),
         }
     }
 }

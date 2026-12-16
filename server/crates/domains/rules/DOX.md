@@ -1,7 +1,15 @@
 # Rules and rule templates (F09, #329, #833, #834)
 
-Family 9 has 22 EdgeContract operations mounted at API paths from the compiled
+Family 9 has 24 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
+The [HTTP adapter](../../admin-adapters/src/rules.rs) checks the entire UTF-8
+JSON document, including ignored fields, and rejects duplicate keys. Command
+fields, condition nodes, actions and template parameters require named
+properties. DELETE accepts an empty body or a JSON object. Malformed bodies
+return 400 `invalid-json` before a mutation. The
+[rule cases](../../../bins/setjoind/tests/rules_oracle/cases.rs) exercise these
+requests against the gateway and verify stored state, audit and notifications.
+
 Rule and template writes, including retroactive apply, have a 64 KiB streaming body cap. Overflow returns a 413 Problem Details response. Personal programs
 have a separate 16 KiB per-program cap, 20 conditions and 20 actions, and
 200-byte names. JSON condition programs support a root leaf, a flat conjunction,
@@ -16,8 +24,8 @@ mailbox and rule row locks whenever a program is supplied or the resulting rule
 is enabled for server execution. Send-time actions
 are reserved for admin rules. Each personal mutation writes a mailbox audit row,
 bumps the Rule token and enqueues one owner-only sync bell in the same transaction.
-Retroactive apply calls `rules_apply_retroactive` in a mailbox write transaction
-with an operation receipt. The reducer authenticates the mailbox owner and
+Retroactive apply calls `rules_apply_retroactive` in a mailbox write transaction.
+The reducer authenticates the mailbox owner and
 deduplicates before enforcing the three-active-sweep limit across current and
 legacy sweeps. A duplicate returns 202 with its existing handle. A new request at
 the limit returns 429. Status reads prefer `rules_retro_sweeps` and include the
@@ -29,9 +37,48 @@ Admin rule routes require a global live MAIL_CONSOLE or PIPELINE grant. Domain,
 OU and scope-set assignments cannot authorize these routes. The rule_config
 reducers recheck the global pipeline grant for transport writes and retain actor containment
 and audit in the write transaction. Admin PUT merges supplied values and a null
-mailbox clears the binding when the effective rule is a transport rule. Admin
-dry-run uses the worker transaction and tests up to 20 recent messages from the
-last seven days under a five-second statement timeout.
+mailbox clears the binding when the effective rule is a transport rule.
+
+## Personal rule preview
+
+`POST /api/settings/rules/replay` admits members through PolicyGate and
+requires the live primary mailbox owner. The strict generated input accepts
+only conditions and actions. Apply the same 64 KiB streaming and personal
+program limits as writes. `replay_personal` uses `MailboxTx<ReadOnly>` and
+`rules.personal_replay` under the app role. Its local statement cap can only
+shorten the existing PostgreSQL deadline. The authenticated dispatcher
+also bounds the complete operation to two seconds. Failure returns a
+Problem Details response without program content or partial results.
+
+The [personal preview contract](../../../../docs/ref/RULES.md#preview-a-personal-rule)
+describes header limits and the protected condition. Use the generated
+`RuleReplayResult` to project the SQL output. No write receipt, rule
+notification or audit mutation is part of the personal preview.
+See [SQL protection](../../../../sql/DOX.md#policy-replay-and-protection)
+and the [two-account HTTP test](../../../bins/setjoind/tests/rule_replay.rs).
+
+## Admin policy replay
+
+`POST /api/admin/rules/replay` accepts unsaved conditions and actions with a
+global `mail.pipeline` grant. `POST /api/admin/dlp/replay` accepts an unsaved
+DLP candidate with global `mail.security`. The saved-ID test route was retired
+in #769. Both requests have a 64 KiB cap and a two-second deadline.
+
+After PolicyGate admission, resolve live grants and obtain a global permission
+proof. `TxFactory.run_admin_sensitive_read_with` first commits a core audit
+(`rules.admin_replay` or `dlp.admin_replay`, target `mail_policy`, actor and IP).
+Only then may `AdminSensitiveRead` issue one AdminRead contract in a separate
+worker READ ONLY transaction. Limit the statement to two seconds even on
+widened pools. A timeout returns 503 without partial counts. No policy, message
+text, file name or matched value belongs in diagnostics or audit.
+
+V323 evaluates at most the newest 1,000 nondeleted, nondraft messages from the
+past 90 days before filtering. Only transport responses contain header samples.
+DLP returns aggregate first-reason counts. See the [wire contract](../../../../docs/ref/RULES.md#preview-an-unsaved-policy).
+The live test in `bins/setjoind/tests/admin_policy_replay.rs` checks real HTTP,
+audit failures, blocked reads, revocation and recovery.
+
+## Admin forwarding and templates
 
 The forwarding list returns forwardingKeepOriginal only for losslessly editable
 programs. The x-setjoin-manage-forwarding header requires an unrestricted
@@ -54,11 +101,22 @@ The transaction records core admin audit, mailbox audit, the Rule token incremen
 and the owner's sync bell. V320 enforces
 the persisted personal and transport scope shape and repairs the built-in programs.
 
-Gateway tests include the legacy oracle with explicit #833 wire and #834
-enqueue-effect expectations,
-transaction cut checks, and the EdgeContract cutover scenarios in the
-suite_calendar_mail target. The suite_misc target covers concurrent admission,
-duplicate requests at the cap, and status compatibility with legacy handles.
+For protected replay, call `public.rule_was_rescued(mailbox_id, message_id, received_at, from_addr)`
+inside the authenticated mailbox transaction. It matches the exact local message
+or a normalized sender for 168 hours from each application. A program with
+only suppressed actions leaves no attribution. Each match and
+rescue advances Rule state, sync intent and mailbox audit with its own data.
+The [SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue) describes
+retention after deletion, retries and cleanup. The unapplied configuration fixtures
+require zero match and rescue counts and NULL last-match times.
+
+The `rules::` cases in `suite_calendar_mail` submit personal, administrator
+and template requests through the gateway. They check complete wire and
+enqueue effects (#833, #834), both actors' persisted rows, journal and audit,
+notifications, repeat operations and transport cuts. EdgeContract scenarios
+decode the generated DTOs for all three unsaved rule previews. `suite_misc`
+covers concurrent admission, duplicate requests at the cap and compatibility
+with legacy handles.
 SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.

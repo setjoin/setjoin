@@ -12,7 +12,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, SqlContract, StatementFailure, ToSql};
+use setjoin_pg::{CommandOutcome, SqlContract, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
@@ -42,13 +42,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn receipt(command: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: "F12",
-        command,
-    }
-}
-
 fn result_error() -> StatementFailure {
     StatementFailure {
         hint: None,
@@ -67,25 +60,17 @@ async fn compliance_command(
 ) -> CommandOutcome<(), StatementFailure> {
     let env = envelope(user.user(), user.generation(), operation, name);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(receipt(name)),
-            |rows| {
-                if rows.is_empty() {
-                    Err(StatementFailure {
-                        hint: None,
-                        sqlstate: Some("42501".into()),
-                        message: "compliance authority changed".into(),
-                    })
-                } else {
-                    Ok(())
-                }
-            },
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |rows| {
+            if rows.is_empty() {
+                Err(StatementFailure {
+                    hint: None,
+                    sqlstate: Some("42501".into()),
+                    message: "compliance authority changed".into(),
+                })
+            } else {
+                Ok(())
+            }
+        })
         .await
 }
 
@@ -163,24 +148,15 @@ pub async fn retention(
     .await
 }
 
-pub async fn classification(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    _proof: &AdminPermissionProof,
-    channel: i64,
-    class: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let actor = user.user().get();
-    compliance_command(
-        factory,
-        user,
-        "chat_channel_set_classification",
-        operation,
-        &sql::CHANNEL_SET_CLASSIFICATION,
-        &[&actor, &channel, &class],
-    )
-    .await
+/// The worker rolls back unless the reducer confirms exactly the locked target.
+pub fn classified_channel(rows: &[setjoin_pg::Row], channel: i64) -> Result<(), StatementFailure> {
+    let [row] = rows else {
+        return Err(result_error());
+    };
+    if row.try_get::<_, i64>(0).map_err(|_| result_error())? != channel {
+        return Err(result_error());
+    }
+    Ok(())
 }
 
 pub async fn list(

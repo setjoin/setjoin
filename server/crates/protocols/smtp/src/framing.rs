@@ -1,42 +1,42 @@
-//! Go bufio.ReadLine semantics with the same 4096-byte command cap.
+//! Bounded SMTP command lines and dot-transparent binary DATA.
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt};
+
+const COMMAND_LIMIT: usize = 4096;
 pub enum Line {
-    Bytes(Vec<u8>),
+    Command(String),
+    Invalid,
     TooLong,
     Eof,
 }
+
+/// Require CRLF. A TCP close cannot complete a partial command. Drain an
+/// oversized command through its own newline before reading the next one.
 pub async fn command<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Line> {
     let mut line = Vec::new();
     let mut overflow = false;
     loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
-            return Ok(if overflow || line.len() > 4096 {
-                Line::TooLong
-            } else if line.is_empty() {
-                Line::Eof
-            } else {
-                Line::Bytes(line)
-            });
+            return Ok(Line::Eof);
         }
         let end = buf.iter().position(|&b| b == b'\n').map(|p| p + 1);
         let n = end.unwrap_or(buf.len());
-        let keep = n.min(4098usize.saturating_sub(line.len()));
+        let keep = n.min((COMMAND_LIMIT + 2).saturating_sub(line.len()));
         line.extend_from_slice(&buf[..keep]);
         overflow |= keep < n;
         reader.consume(n);
         if end.is_some() {
-            if !overflow {
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
+            if overflow {
+                return Ok(Line::TooLong);
             }
-            return Ok(if overflow || line.len() > 4096 {
-                Line::TooLong
-            } else {
-                Line::Bytes(line)
-            });
+            if !line.ends_with(b"\r\n") {
+                return Ok(Line::Invalid);
+            }
+            line.truncate(line.len() - 2);
+            if line.contains(&b'\r') || line.contains(&0) {
+                return Ok(Line::Invalid);
+            }
+            return Ok(String::from_utf8(line).map_or(Line::Invalid, Line::Command));
         }
     }
 }
@@ -83,17 +83,8 @@ pub async fn data<R: AsyncBufRead + Unpin>(
     loop {
         let buf = reader.fill_buf().await.map_err(|_| DataError::Io)?;
         if buf.is_empty() {
-            // The terminator never arrived. Delivering the prefix would acknowledge
-            // a truncated message (frozen Go accepted any such prefix below 1 MiB;
-            // security fix 2026-11-05, #488).
-            return if crate::mutants::on("smtp-accept-short-eof") && bytes.len() < SPILL {
-                Ok(Body {
-                    bytes,
-                    _large: permit,
-                })
-            } else {
-                Err(DataError::Io)
-            };
+            // Without the terminator, the caller must never acknowledge a message prefix (#488).
+            return Err(DataError::Io);
         }
         let mut consumed = 0;
         let mut end = false;
@@ -173,6 +164,7 @@ pub async fn data<R: AsyncBufRead + Unpin>(
                             break;
                         }
                         state = DotState::Begin;
+                        emit(b'\r');
                         emit(b'\n');
                     } else {
                         emit(b'\r');

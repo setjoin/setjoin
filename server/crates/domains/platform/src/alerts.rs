@@ -1,7 +1,6 @@
 //! Platform slice `terms-remaining`, group `alerts`: health alert status, acknowledgement
-//! and the `hc_`/`alert_` configuration namespace (`/admin/alerts*`), Go's `AlertsHandler`.
-use super::{command, deadline, done, envelope, invalid, s, sql};
-use serde_json::Value;
+//! and the `hc_`/`alert_` configuration namespace (`/admin/alerts*`).
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -49,10 +48,8 @@ pub async fn config(
         .await?;
     let mut map = std::collections::BTreeMap::new();
     for row in &rows {
-        let (Ok(key), Ok(value)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1))
-        else {
-            continue;
-        };
+        let key: String = row.try_get(0).map_err(|_| invalid())?;
+        let value: String = row.try_get(1).map_err(|_| invalid())?;
         map.insert(key, value);
     }
     let items: Vec<String> = map
@@ -83,7 +80,6 @@ pub async fn acknowledge(
             deadline(),
             &sql::ALERTS_ACK,
             &[&check],
-            Some(command("alert_ack")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -116,7 +112,6 @@ pub async fn unsuppress(
             deadline(),
             &sql::ALERTS_UNSUPPRESS,
             &[&check],
-            Some(command("alert_unsuppress")),
             |rows| {
                 if rows.len() <= 1 {
                     Ok(())
@@ -133,15 +128,10 @@ pub async fn set_config(
     factory: &TxFactory,
     user: &UserPrincipal,
     _admin: &AdminPermissionProof,
-    values: &serde_json::Map<String, Value>,
+    document: &str,
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
-    let items: Vec<String> = values
-        .iter()
-        .map(|(k, v)| format!("{}:{}", s(k), super::config::go_any(v)))
-        .collect();
-    let document = format!("{{{}}}", items.join(","));
-    let env = envelope(user.user(), user.generation(), operation, &document);
+    let env = envelope(user.user(), user.generation(), operation, document);
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -149,7 +139,6 @@ pub async fn set_config(
             deadline(),
             &sql::ALERTS_CONFIG_SET,
             &[&document],
-            Some(command("alert_config_set")),
             |_| Ok(()),
         )
         .await

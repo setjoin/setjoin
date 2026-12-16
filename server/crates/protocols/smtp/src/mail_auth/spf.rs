@@ -23,14 +23,14 @@ impl Budget {
     /// One DNS-querying term (a, mx, ptr, exists, include, redirect).
     fn term(&mut self) -> Result<(), &'static str> {
         self.terms += 1;
-        if self.terms > MAX_TERMS && !crate::mutants::on("spf-errors-are-non-matches") {
+        if self.terms > MAX_TERMS {
             return Err("permerror");
         }
         Ok(())
     }
     fn void(&mut self) -> Result<(), &'static str> {
         self.voids += 1;
-        if self.voids > MAX_VOID && !crate::mutants::on("spf-errors-are-non-matches") {
+        if self.voids > MAX_VOID {
             return Err("permerror");
         }
         Ok(())
@@ -51,7 +51,6 @@ type Hit = Result<bool, &'static str>;
 fn lookup_error(error: DnsError, budget: &mut Budget) -> Hit {
     match error {
         DnsError::NotFound => budget.void().map(|()| false),
-        DnsError::Temporary if crate::mutants::on("spf-errors-are-non-matches") => Ok(false),
         DnsError::Temporary => Err("temperror"),
     }
 }
@@ -97,14 +96,13 @@ fn network(address: &str, v4: bool, ip: Option<IpAddr>) -> Hit {
         Some((host, prefix)) => (host, Some(prefix)),
         None => (address, None),
     };
-    let (network, max) =
-        if v4 && !(crate::mutants::on("spf-ip4-accepts-ipv6") && host.contains(':')) {
-            let parsed: Ipv4Addr = host.parse().map_err(|_| "permerror")?;
-            (IpAddr::V4(parsed), 32)
-        } else {
-            let parsed: Ipv6Addr = host.parse().map_err(|_| "permerror")?;
-            (IpAddr::V6(parsed), 128)
-        };
+    let (network, max) = if v4 {
+        let parsed: Ipv4Addr = host.parse().map_err(|_| "permerror")?;
+        (IpAddr::V4(parsed), 32)
+    } else {
+        let parsed: Ipv6Addr = host.parse().map_err(|_| "permerror")?;
+        (IpAddr::V6(parsed), 128)
+    };
     let prefix = match prefix {
         Some(text) => text
             .parse::<u8>()
@@ -236,7 +234,6 @@ fn depth<'a>(
                     }
                     _ => Err("permerror"),
                 },
-                _ if crate::mutants::on("spf-unknown-mechanism-ignored") => Ok(false),
                 _ => Err("permerror"),
             };
             match matched {

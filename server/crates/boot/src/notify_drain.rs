@@ -129,7 +129,8 @@ impl NotifyIntentDrain {
     /// query it sends `ROLLBACK` on that connection, which PostgreSQL processes
     /// once the blocked statement completes or hits its statement timeout. An
     /// already-started commit finishes.
-    pub async fn run_standalone_auth(self, mut stop: tokio::sync::oneshot::Receiver<()>) {
+    pub async fn run_standalone_auth(self, stop: impl Future + Send) {
+        tokio::pin!(stop);
         let mut ticks = tokio::time::interval(INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

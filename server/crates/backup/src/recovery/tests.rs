@@ -1,0 +1,206 @@
+use super::*;
+const ID: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+const START: &str = "2026-01-01T00:00:00Z";
+const END: &str = "2026-01-02T00:00:00Z";
+
+#[test]
+fn exact_window() {
+    let mut m = Manifest {
+        created_at: START.into(),
+        expires_at: END.into(),
+        ..Default::default()
+    };
+    for (raw, ok) in [
+        ("2025-12-31T23:59:59.999999Z", false),
+        ("2025-12-31T23:59:59Z", false),
+        (START, true),
+        ("2026-01-01T23:59:59.999999Z", true),
+        (END, false),
+    ] {
+        assert_eq!(check_fresh(&m, instant(raw).unwrap()).is_ok(), ok, "{raw}");
+    }
+    assert!(check_fresh(&m, Timestamp::UNIX_EPOCH).is_err());
+    assert!(!uuid("00000000-0000-0000-0000-000000000000"));
+    assert!(!uuid("00000000-0000-4000-8000-00000000000F"));
+    m.expires_at = "2026-01-01T01:00:00Z".into();
+    assert!(check_fresh(&m, instant(&m.expires_at).unwrap()).is_err());
+    m.expires_at = "2026-01-02T00:00:00.000001Z".into();
+    assert!(check_fresh(&m, instant(START).unwrap()).is_err());
+    for bad in [
+        "",
+        "2026-01-01 00:00:00Z",
+        "2026-01-01T00:00:60Z",
+        "1970-01-01T00:00:00Z",
+    ] {
+        assert!(instant(bad).is_err())
+    }
+}
+
+#[tokio::test]
+async fn registered_objects_and_context() {
+    let path = std::env::temp_dir().join(format!(
+        "setjoin-recovery-{}-{}",
+        std::process::id(),
+        Timestamp::now().as_nanosecond()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap()
+        }
+    }
+    let _cleanup = Cleanup(path.clone());
+    let store = Store::driver("posix", "", "", path.to_str().unwrap(), "", "").unwrap();
+    let hash = digest(b"abc");
+    let blob = format!("blobs/{hash}");
+    store.put(&blob, b"abc".to_vec()).await.unwrap();
+    async fn put(store: &Store, key: &str, data: &[u8]) -> Artifact {
+        store.put(key, data.to_vec()).await.unwrap();
+        artifact(store, key).await.unwrap()
+    }
+    let inventory = serde_json::json!({"type":"incr","timestamp":"20260101T000000Z","hashes":[hash],"count":1,"total_size":3});
+    let m = Manifest {
+        version: 1,
+        recovery_set_id: ID.into(),
+        installation_id: OTHER.into(),
+        timeline_id: ID.into(),
+        source_release_id: "2026.1.0".into(),
+        schema_version: 335,
+        created_at: START.into(),
+        expires_at: END.into(),
+        database: put(
+            &store,
+            &format!("recovery-sets/{ID}/database.dump"),
+            b"PGDMP",
+        )
+        .await,
+        database_restore_list: put(
+            &store,
+            &format!("recovery-sets/{ID}/database.list"),
+            b"contents",
+        )
+        .await,
+        blobs: put(
+            &store,
+            "manifests/incr-20260101T000000Z.json",
+            inventory.to_string().as_bytes(),
+        )
+        .await,
+        configuration: put(
+            &store,
+            "config-20260101T000000Z.json",
+            br#"{"k":{"encrypted":true,"value":"\"ciphertext\""}}"#,
+        )
+        .await,
+        protected_key_evidence: ProtectedKey {
+            mode: "external".into(),
+            key_id: "db".into(),
+            fingerprint: digest(&[1; 32]),
+        },
+        feature_toggle_sha256: digest(b"null"),
+        counts: Counts {
+            blobs: 1,
+            blob_bytes: 3,
+            ..Default::default()
+        },
+        representative_ids: Some(vec![format!("blob:{hash}")]),
+    };
+    let e = commit(&store, m, &[2; 32]).await.unwrap();
+    let expected = ExpectedSet {
+        recovery_set_id: ID,
+        installation_id: OTHER,
+        timeline_id: ID,
+        source_release_id: "2026.1.0",
+        schema_version: 335,
+        manifest_digest: Some(&e.manifest_sha256),
+    };
+    let keys = || Keys {
+        hmac: &[2; 32],
+        protected_key: &[1; 32],
+        protected_id: "db",
+    };
+    let now = instant(START).unwrap();
+    assert!(verify_for_context(&store, keys(), expected, now)
+        .await
+        .is_ok());
+    for bad in [
+        ExpectedSet {
+            installation_id: ID,
+            ..expected
+        },
+        ExpectedSet {
+            timeline_id: OTHER,
+            ..expected
+        },
+        ExpectedSet {
+            source_release_id: "2026.1.1",
+            ..expected
+        },
+        ExpectedSet {
+            schema_version: 336,
+            ..expected
+        },
+        ExpectedSet {
+            manifest_digest: Some("wrong"),
+            ..expected
+        },
+        ExpectedSet {
+            recovery_set_id: "../bad",
+            ..expected
+        },
+    ] {
+        assert!(verify_for_context(&store, keys(), bad, now).await.is_err())
+    }
+    for bad in [
+        Keys {
+            hmac: &[0; 32],
+            ..keys()
+        },
+        Keys {
+            protected_id: "other",
+            ..keys()
+        },
+        Keys {
+            protected_key: &[0; 32],
+            ..keys()
+        },
+    ] {
+        assert!(verify_for_context(&store, bad, expected, now)
+            .await
+            .is_err())
+    }
+    store.put(&blob, b"xyz".to_vec()).await.unwrap();
+    assert!(verify_for_context(&store, keys(), expected, now)
+        .await
+        .is_err());
+    store.put(&blob, b"abc".to_vec()).await.unwrap();
+    store
+        .delete(&e.manifest.database_restore_list.object_key)
+        .await
+        .unwrap();
+    assert!(verify_for_context(&store, keys(), expected, now)
+        .await
+        .is_err());
+}
+
+#[test]
+fn configuration_requires_unique_keys_and_jsonb_text() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let mut sealed = serde_json::json!({
+        "format":"setjoin-config-secret","version":1,"keyVersion":1,"sourceKey":"legacy:system",
+        "ciphertext":URL_SAFE_NO_PAD.encode([b"EK01".as_slice(), &[0;37]].concat()),
+    });
+    assert!(protected_value(&sealed));
+    sealed["ciphertext"] = "truncated".into();
+    assert!(!protected_value(&sealed));
+    for invalid in [
+        r#"{"x":{"encrypted":true,"value":"ciphertext"}}"#,
+        r#"{"x":{"encrypted":true,"value":"null"}}"#,
+        r#"{"x":{"value":"42"}}"#,
+        r#"{"x":{"encrypted":false,"value":"1"},"x":{"encrypted":false,"value":"2"}}"#,
+    ] {
+        assert!(serde_json::from_str::<UniqueConfig>(invalid).is_err());
+    }
+}

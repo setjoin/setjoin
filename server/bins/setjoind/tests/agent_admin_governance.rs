@@ -14,7 +14,7 @@
 //! - Open DCR remains impossible (`403`), redirect URI validation rejects unsafe URIs (`400`),
 //!   and CSV export escapes spreadsheet formulas.
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::process::Command;
 use std::time::Duration;
@@ -354,7 +354,6 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .env("MEET_EGRESS_ENABLED", "true")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -530,6 +529,71 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
     assert_eq!(dom_policy.status(), 403);
 
+    let receipts_before_crud = crate::common::operation_receipts(&owner).await.unwrap();
+    for (method, path, body) in [
+        (
+            reqwest::Method::PUT,
+            "feature",
+            r#"{"enabled":true,"extra":1}"#,
+        ),
+        (
+            reqwest::Method::PUT,
+            "feature",
+            r#"{"enabled":false,"\u0065nabled":true}"#,
+        ),
+        (
+            reqwest::Method::PUT,
+            "policy",
+            r#"{"maxScopes":["mail:read"],"extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "clients",
+            r#"{"clientId":"test","clientName":"Test","redirectUris":["http://127.0.0.1:43210/test"],"allowedScopes":["mail:read"],"extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "clients/revoke",
+            r#"{"clientId":"test","extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "grants/00000000-0000-0000-0000-000000000001/revoke",
+            r#"{"extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "grants/00000000-0000-0000-0000-000000000001/revoke",
+            "[null]",
+        ),
+    ] {
+        let response = client
+            .request(method, format!("{base}/api/admin/agent/{path}"))
+            .bearer_auth(&org_admin_jwt)
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path} accepted {body}");
+        assert!(!response.headers().contains_key("x-operation-id"));
+    }
+    for path in [
+        "grants?userId=invalid",
+        "grants?limit=1&%6cimit=2",
+        "audit?offset=bad",
+        "audit?userId=1&userId=2",
+    ] {
+        let response = client
+            .get(format!("{base}/api/admin/agent/{path}"))
+            .bearer_auth(&org_admin_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+    }
+
     // 3. Org admin enables feature.agent_access -> DTO conformance + policy & allowlist CRUD
     let feat_on_resp = client
         .put(format!("{base}/api/admin/agent/feature"))
@@ -541,6 +605,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .await
         .unwrap();
     assert_eq!(feat_on_resp.status(), 200);
+    assert!(!feat_on_resp.headers().contains_key("x-operation-id"));
     let feat_on: AdminAgentFeatureSetResponse = feat_on_resp.json().await.unwrap();
     assert!(feat_on.feature_enabled);
 
@@ -670,6 +735,11 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     let ov: AdminAgentOverviewResponse = ov_resp.json().await.unwrap();
     assert!(ov.feature_enabled);
     assert!(ov.clients.iter().any(|c| c.client_id == "admin-gov-cli"));
+
+    assert_eq!(
+        crate::common::operation_receipts(&owner).await.unwrap(),
+        receipts_before_crud
+    );
 
     // 4. Mint Super Admin personal PAT + OAuth 2.1 agent_access JWT -> MUST be rejected on ALL /api/admin/agent/* routes!
     let (admin_sja, _admin_grant_id) = mint_personal_grant(
@@ -844,7 +914,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
     assert_eq!(search_b.status(), 200);
 
-    let stage_mail_a = client
+    let misspelled_body = client
         .post(format!("{base}/api/v1/agent/mail/send"))
         .header("authorization", format!("Bearer {sja_a}"))
         .header("content-type", "application/json")
@@ -859,12 +929,40 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .send()
         .await
         .unwrap();
+    assert_eq!(misspelled_body.status(), 400);
+    let error: Value = misspelled_body.json().await.unwrap();
+    assert_eq!(error["code"], "invalid_json");
+
+    let stage_mail_a = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .bearer_auth(&sja_a)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "to": [{"email": "peer@doma727.test"}],
+                "subject": "Pending Mail 727",
+                "bodyText": "Confirm before send"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
     assert_eq!(stage_mail_a.status(), 202);
     let stage_mail_v: Value = stage_mail_a.json().await.unwrap();
     let pa_mail_a_id = stage_mail_v["actionId"]
         .as_str()
         .expect("mail actionId")
         .to_owned();
+    let preview = client
+        .get(format!("{base}/api/v1/agent/confirm/{pa_mail_a_id}"))
+        .bearer_auth(&user_a_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), 200);
+    let action: Value = preview.json().await.unwrap();
+    assert_eq!(action["payload"]["bodyText"], "Confirm before send");
 
     // Also stage a calendar:act PendingAgentAction on user_b (event delete/attendee invite)
     let cal_b_id: i64 = owner
@@ -887,7 +985,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
             json!({
                 "to": [{"email": "peer@domb727.test"}],
                 "subject": "Pending Mail B 727",
-                "textBody": "Confirm before send B"
+                "bodyText": "Confirm before send B"
             })
             .to_string(),
         )
@@ -1040,6 +1138,16 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
     assert_eq!(super_export_denied.status(), 403);
 
+    let duplicate_format = client
+        .get(format!(
+            "{base}/api/admin/agent/audit/export?format=csv&format=json&reason=review"
+        ))
+        .bearer_auth(&ou_audit_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate_format.status(), 400);
+
     let export_missing_reason = client
         .get(format!("{base}/api/admin/agent/audit/export?format=csv"))
         .header("authorization", format!("Bearer {ou_audit_jwt}"))
@@ -1136,7 +1244,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
             json!({
                 "to": [{"email": "peer@doma727.test"}],
                 "subject": "Should fail after ceiling tighten",
-                "textBody": "Blocked"
+                "bodyText": "Blocked"
             })
             .to_string(),
         )
@@ -1227,8 +1335,16 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     assert_eq!(mcp_disabled.status(), 403);
 
     // Concurrent changes must present the exact stored transition in commit order.
-    let first = update(&org_admin_jwt, "feature.agent_access", json!({"enabled":true}));
-    let second = update(&org_admin_jwt, "feature.agent_access", json!({"enabled":false}));
+    let first = update(
+        &org_admin_jwt,
+        "feature.agent_access",
+        json!({"enabled":true}),
+    );
+    let second = update(
+        &org_admin_jwt,
+        "feature.agent_access",
+        json!({"enabled":false}),
+    );
     let start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await
@@ -1294,11 +1410,14 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     .await
     .unwrap();
     assert_eq!(restore.status(), 204);
-    drop(proc);
-    owner.batch_execute(
-        "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
+    let finish_result = proc.finish_checked(&notify_sock).await;
+    owner
+        .batch_execute(
+            "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
          INSERT INTO switch_sidecar_observations SELECT * FROM switch_samples_before",
-    ).await.unwrap();
+        )
+        .await
+        .unwrap();
     media_task.abort();
     // Restore baseline audit_policy and agent_org_policies so sibling suite_misc tests
     // sharing TEST_DB_DSN see pristine defaults.
@@ -1339,4 +1458,5 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }

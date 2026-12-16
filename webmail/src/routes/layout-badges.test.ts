@@ -63,9 +63,10 @@ describe('Layout lazy rail badge hydration (#700)', () => {
 				return new Response(
 					JSON.stringify({
 						pendingForMe: [
-							{ id: 1, requesterEmail: 'bob@test.local', status: 'pending' },
-							{ id: 2, requesterEmail: 'alice@test.local', status: 'pending' },
-							{ id: 3, requesterEmail: 'carol@test.local', status: 'pending' },
+							{ id: 1, consumerType: 'mail.external_send', requesterEmail: 'bob@test.local', status: 'pending' },
+							{ id: 2, consumerType: 'guest.invite', requesterEmail: 'alice@test.local', status: 'pending' },
+							{ id: 3, consumerType: 'drive.access', requesterEmail: 'carol@test.local', status: 'pending' },
+							{ id: 4, consumerType: 'system_upgrade', status: 'pending' },
 						],
 						myRequests: [],
 					}),

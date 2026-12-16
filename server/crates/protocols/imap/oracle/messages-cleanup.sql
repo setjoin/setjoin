@@ -1,4 +1,4 @@
--- Disposable gofree_e2e_imap2 only. Fixed divergent IDs 9344xxx. The audit log is
+-- Disposable IMAP fixture 2 only. Fixed divergent IDs 9344xxx. The audit log is
 -- append-only (trigger BZ017), so only that one DELETE runs with triggers off; FK cascades stay on.
 SET session_replication_role = replica;
 DELETE FROM mailbox_audit_log WHERE mailbox_id BETWEEN 9344021 AND 9344029;

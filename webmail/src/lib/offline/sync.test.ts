@@ -17,8 +17,7 @@ function fakeDb() {
 	const messages = new Map<string, Record<string, unknown>>();
 	return {
 		open: vi.fn(async (_a: string) => {}), isOpen: vi.fn(async (_a: string) => true), wipe: vi.fn(async (_a: string) => {}),
-		// r3 sql guard: MAIL_SCHEMA runs only through the authorized one-shot seam.
-		execSchemaInit: vi.fn(async (_appKey: string, _schema: string) => 0),
+		migrateStore: vi.fn(async (_appKey: string, version: number) => ({ version })),
 		exec: vi.fn(async (_appKey: string, sql: string, p: unknown[] = []) => {
 			if (/^\s*CREATE/i.test(sql)) return 0;
 			// upsertMessage passes: id[0], threadId[1], receivedAt[2], flags[3], hasAttachment[4],
@@ -46,7 +45,7 @@ describe('windowed sync', () => {
 	let sync: typeof import('./sync');
 	beforeEach(async () => {
 		vi.resetModules();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		vi.mocked(emailQuery).mockResolvedValue({ ids: ['10'], total: 1 } as never);
 		vi.mocked(emailGet).mockResolvedValue([
 			{ id: '10', threadId: 't', mailboxIds: { Inbox: true }, keywords: { $seen: true }, receivedAt: '2026-06-20T00:00:00Z', hasAttachment: false, preview: 'p', subject: 'S', from: [{ email: 'a@x' }], to: [{ email: 'b@y' }] }

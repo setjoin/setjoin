@@ -15,7 +15,7 @@ files with repo-contained evidence pointers.
 ## On-demand generation and guard
 
 - `bash scripts/dev/gen-xinchuang-doc.sh --check <dir>` renders the live reducer
-  universe from `sql/reducers/*.sql` (and `sql/auth/reducers/*.sql` when present),
+  universe from `sql/reducers/*.sql`,
   recomputing `uses_digest`, the critical-path status table, and the exact
   unattested complement (`<dir>/unattested_functions.csv`) on demand.
 - `bash scripts/guards/check-xinchuang-matrix.sh` fails closed on CSV header/shape

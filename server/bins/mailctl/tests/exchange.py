@@ -1,0 +1,494 @@
+"""Offline assessments. Compute bundle, report, and receipt digests independently
+from operator inputs, including the registry shipped to every collector.
+"""
+
+import html
+import json
+import platform
+import re
+from collections import Counter
+
+from cli_contract import admin, check, compact, failed, flag, ordered, pretty
+from commands import DOCS
+from offline_cases import canonical, sha
+
+PHASE = "V1A assessment only — replacement readiness not established"
+A0_PHASE = "A0 concierge discovery only — replacement readiness not established"
+REGISTRY = (DOCS / "exchange_registry_v1.json").read_text()
+V1 = json.loads(REGISTRY)
+A0 = (DOCS / "exchange_a0_registry_v0.json").read_text()
+CAPABILITIES = V1["capabilities"]
+CELL = V1["supportCells"][0]
+RUNTIME = "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+PREPARED = """schema_version: 1
+exchange:
+  servers: []
+collection:
+  modules: [topology, identities, delegates, calendars, resources]
+  max_parallel: 4
+redaction:
+  profile: standard
+output:
+  locale: zh-CN
+  retention_days: 30
+"""
+
+
+def preflight(got):
+    status = {
+        "PKG-REGISTRY": f"registry v{V1['registryVersion']} source {V1['sourceDigest']}",
+        "RUNTIME": RUNTIME,
+        "NETWORK": "offline: no network attempted",
+        "FIXTURE": f"{len(CAPABILITIES)} capabilities; embedded sha256 {sha(REGISTRY)}",
+    }
+    checks = [
+        {"detail": value, "id": key, "status": "pass"} for key, value in status.items()
+    ]
+    doc = {
+        "checks": checks,
+        "complete": True,
+        "offline": True,
+        "phase": PHASE,
+        "schemaVersion": "setjoin.exchange.preflight/v1",
+    }
+    check(got, out=pretty(doc), files={"config.yaml": PREPARED})
+
+
+def serialized(bundle, formatted):
+    # V1 safe facts enter the digest as IEEE-754 numbers. Python formats
+    # exponents with a leading zero, while the bundle uses minimal exponents.
+    text = (pretty if formatted else compact)(bundle)
+    return canonical(re.sub(r"(?<=\d)e-0([1-9])(?=[,}\n])", r"e-\1", text))
+
+
+def build_bundle(source):
+    probes = []
+    if source:
+        collected = source["collectedAt"]
+        assert source["supportCellId"] == CELL["id"]
+        for probe in source["probes"]:
+            if "safeFacts" in probe:
+                facts = ordered(probe["safeFacts"])
+                for key, val in facts.items():
+                    if type(val) is int:
+                        facts[key] = int(float(val))
+                probe = dict(probe, safeFacts=facts)
+            probes.append(probe)
+    else:
+        collected = "2026-08-23T00:00:00Z"
+        for capability in CAPABILITIES:
+            probes.append(
+                {
+                    "capabilityId": capability["id"],
+                    "state": "unassessed",
+                    "diagnosticId": "SAMPLE-001",
+                    "safeFacts": {"fixture": True},
+                }
+            )
+    result = {
+        "schemaVersion": "setjoin.exchange.bundle/v1",
+        "phase": PHASE,
+        "importable": source is not None,
+        "registryVersion": V1["registryVersion"],
+        "registryDigest": V1["sourceDigest"],
+        "catalogVersion": V1["catalogVersion"],
+        "supportCellId": CELL["id"],
+        "supportCellDigest": CELL["digest"],
+        "collectorVersion": CELL["collectorVersion"],
+        "collectedAt": collected,
+        "originDigest": "",
+        "probes": probes,
+    }
+    result["originDigest"] = sha(serialized(result, False))
+    return result
+
+
+def upload(case, got, raw, doc):
+    assert doc["importable"]
+    project = flag(case["args"], "project-id")
+    attrs = {
+        k: doc[k]
+        for k in [
+            "catalogVersion",
+            "collectorVersion",
+            "registryDigest",
+            "registryVersion",
+            "supportCellDigest",
+            "supportCellId",
+        ]
+    }
+    first = admin(
+        "POST",
+        f"exchange-replacement/projects/{project}/runs",
+        attrs,
+        headers={
+            "idempotency-key": "$UUID",
+            "x-audit-reason": "Import verified Exchange assessment bundle",
+        },
+    )
+    run, artifact = (json.loads(r["body"]) for r in case["responses"])
+    second = admin(
+        "PUT",
+        f"exchange-replacement/runs/{run['id']}/bundle",
+        raw,
+        mime="application/vnd.setjoin.exchange-bundle+json",
+        headers={
+            "x-audit-reason": "Upload verified Exchange assessment bundle",
+            "x-run-generation": str(run["generation"]),
+            "x-content-sha256": sha(raw),
+        },
+    )
+    output = ordered(
+        dict(
+            run,
+            artifact=artifact,
+            importDigestMatch=True,
+            originDigest=doc["originDigest"],
+        )
+    )
+    check(got, calls=[first, second], out=pretty(output))
+
+
+def verify_v1_html(raw, digest, rows):
+    # CSS is presentation. Validate the encoded text, metadata, table header,
+    # all cells and document boundaries independently of its layout.
+    before, rest = raw.split("<style>")
+    assert (
+        before
+        == '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Exchange replacement assessment</title>'
+    )
+    style, body = rest.split("</style>")
+    assert "<" not in style and ".warning{" in style and "table{" in style
+    warning = PHASE + "。未知不是零；本报告不构成替代就绪声明。"
+    intro = f'<h1>Exchange 替代评估 / Exchange replacement assessment</h1><p class="warning">{warning}</p><p>Origin digest: <code>{digest}</code></p>'
+    header = "<table><thead><tr><th>ID</th><th>Outcome</th><th>State</th></tr></thead><tbody>"
+
+    def cells(row):
+        return "".join(
+            "<td>" + html.escape(s) + "</td>"
+            for s in (row["capabilityId"], row["outcome"]["zh"], row["state"])
+        )
+
+    table = "".join("<tr>" + cells(row) + "</tr>" for row in rows)
+    assert body == intro + header + table + "</tbody></table></html>"
+
+
+def reports(got, doc, output, out, include_bundle):
+    directory = output.removeprefix("$HOME/") + "/"
+    digest = doc["originDigest"]
+    probe_by_id = {p["capabilityId"]: p for p in doc["probes"]}
+    assert len(probe_by_id) == len(doc["probes"]) == len(CAPABILITIES) == 31
+    rows = []
+    for capability in CAPABILITIES:
+        key = capability["id"]
+        probe = probe_by_id[key]
+        assert probe["state"] == "unassessed"
+        metadata = {
+            k: capability[k]
+            for k in ("category", "claimMaximum", "mappingMaximum", "outcome")
+        }
+        rows.append(
+            dict(
+                metadata,
+                capabilityId=key,
+                state=probe["state"],
+                diagnosticId=probe["diagnosticId"],
+            )
+        )
+    report = {
+        "schemaVersion": "setjoin.exchange.report/v1",
+        "originDigest": digest,
+        "registryDigest": V1["sourceDigest"],
+        "phase": PHASE,
+        "complete": False,
+        "replacementReady": False,
+        "rows": rows,
+    }
+    manifest = {
+        "schemaVersion": "setjoin.exchange.manifest/v1",
+        "originDigest": digest,
+        "registryDigest": V1["sourceDigest"],
+        "included": ["report.json", "report.html", "receipt.json"],
+        "omitted": ["raw facts", "identities", "credentials", "customer documents"],
+    }
+    receipt = {
+        "schemaVersion": "setjoin.exchange.receipt/v1",
+        "kind": "local-report",
+        "originDigest": digest,
+        "importable": doc["importable"],
+        "signatureStatus": "integrity_only_sha256"
+        if doc["importable"]
+        else "unsigned_fixture",
+    }
+    files = {
+        directory + name + ".json": pretty(ordered(data))
+        for name, data in zip(
+            ("manifest", "report", "receipt"), (manifest, report, receipt), strict=True
+        )
+    }
+    if include_bundle:
+        files[directory + "bundle.sja"] = serialized(doc, True)
+    remaining = dict(got["files"])
+    page = remaining.pop(directory + "report.html")
+    assert page["mode"] == 0o600
+    verify_v1_html(page["body"], digest, rows)
+    check(dict(got, files=remaining), out=out, files=files)
+
+
+def assess(case, got):
+    args = case["args"]
+    action = args[2]
+    output = flag(args, "output")
+    if action == "preflight":
+        return preflight(got)
+    if action in ("sample", "collect"):
+        if "--help" in args:
+            return failed(
+                got,
+                "usage: mailctl exchange assess sample --output <new-dir> [--json]",
+                code=2,
+            )
+        source = (
+            None if action == "sample" else json.loads(case["files"]["collector.json"])
+        )
+        bundle = build_bundle(source)
+        if source:
+            out = f"Importable V1A bundle written to {output} on {RUNTIME}; live Exchange evidence remains unassessed until the collector output is captured in an approved support cell.\n"
+        else:
+            out = pretty(
+                {
+                    "complete": True,
+                    "originDigest": bundle["originDigest"],
+                    "output": output,
+                }
+            )
+        return reports(got, bundle, output, out, True)
+    raw = case["files"]["bundle.sja"]
+    if case["name"] == "c-exchange-duplicate-json":
+        return failed(got, 'IMPORT-003: duplicate JSON key "x"', code=5)
+    bundle = json.loads(raw)
+    digest = bundle["originDigest"]
+    assert digest == sha(serialized(dict(bundle, originDigest=""), False))
+    if action == "report":
+        return reports(got, bundle, output, f"Reports written to {output}\n", False)
+    if action == "import":
+        return upload(case, got, raw, bundle)
+    if action == "diagnose":
+        doc = {
+            "diagnosticCounts": Counter(r["diagnosticId"] for r in bundle["probes"]),
+            "originDigest": digest,
+            "redaction": "raw facts, identities, credentials and documents excluded",
+            "schemaVersion": "setjoin.exchange.support/v1",
+            "versions": {
+                "catalog": bundle["catalogVersion"],
+                "collector": bundle["collectorVersion"],
+                "registry": bundle["registryVersion"],
+            },
+        }
+        return check(got, files={"support.json": pretty(doc)})
+    assert action == "inspect"
+    info = {
+        "collectorVersion": bundle["collectorVersion"],
+        "counts": Counter(p["state"] for p in bundle["probes"]),
+        "excludedByDefault": [
+            "credentials",
+            "tokens",
+            "message content",
+            "raw identities",
+            "customer documents",
+        ],
+        "importable": bundle["importable"],
+        "originDigest": digest,
+        "phase": PHASE,
+        "supportCellId": bundle["supportCellId"],
+    }
+    check(got, out=pretty(info))
+
+
+def a0_page(report, locale):
+    # Verify actual data escaping against the public report template.
+    assert locale == "en-US"
+    template = (DOCS / "exchange_a0.html").read_text()
+    assert (
+        "<th>Evidence / blocker</th>" in template
+        and "<title>Setjoin Exchange A0</title>" in template
+    )
+
+    def escape(value):
+        return (
+            html.escape(str(value))
+            .replace("&quot;", "&#34;")
+            .replace("&#x27;", "&#39;")
+            .replace("+", "&#43;")
+        )
+
+    def interpolate(text, fields):
+        def replace(m):
+            return escape(fields[m.group(1)])
+
+        return re.sub(r"{{\.([\w.]+)}}", replace, text)
+
+    rows = []
+    prefix, rest = template.split("{{range .Report.Rows}}")
+    row_template, suffix = rest.split("{{end}}</tbody>")
+    for row in report["rows"]:
+        data = {
+            "CapabilityID": row["capabilityId"],
+            "Title": row["title"],
+            "Outcome": row["outcome"],
+            "Status": row["status"],
+            "DiagnosticID": row.get("diagnosticId", ""),
+            "Detail": row.get("detail", ""),
+        }
+        branch = re.sub(
+            r"{{if .DiagnosticID}}(.*?){{end}}",
+            r"\1" if data["DiagnosticID"] else "",
+            row_template,
+        )
+        cells = interpolate(branch, data).replace(
+            "{{json .Facts}}", escape(pretty(row["facts"]).rstrip())
+        )
+        rows.append(cells)
+    prefix = re.sub(r'{{if eq .Locale "zh-CN"}}.*?{{else}}(.*?){{end}}', r"\1", prefix)
+    fields = {
+        "Locale": locale,
+        "Report.Source.Organization": report["source"]["organization"],
+        "Report.Source.Topology": report["source"]["topology"],
+    }
+    for key in (
+        "phase",
+        "generatedAt",
+        "registryDigest",
+        "inputDigest",
+        "rowSetDigest",
+        "complete",
+        "expected",
+    ):
+        fields["Report." + key[0].upper() + key[1:]] = report[key]
+    page = (
+        interpolate(prefix, fields)
+        + "".join(rows)
+        + "</tbody>"
+        + interpolate(suffix, fields)
+    )
+    assert (
+        "Not importable" in page
+        and report["source"]["organization"] not in page
+        and "{{" not in page
+    )
+    return page
+
+
+def a0_report(case, got, raw):
+    data = json.loads(raw)
+    assert data["registryDigest"] == sha(A0)
+    capabilities = json.loads(A0)["capabilities"]
+    assert len(capabilities) == 4
+    probes = {p["capabilityId"]: p for p in data["probes"]}
+    rows = []
+    for cap in capabilities:
+        key = cap["id"]
+        row = {"capabilityId": key, "title": cap["title"], "outcome": cap["outcome"]}
+        if key in probes:
+            probe = probes[key]
+            row.update(status=probe["status"], facts=probe["facts"])
+        else:
+            row.update(
+                status="unassessed",
+                diagnosticId="A0-MISSING",
+                detail="Collector emitted no result for this capability.",
+                facts={},
+            )
+        rows.append(row)
+    count = sum(row["status"] == "observed" for row in rows)
+    digests = {
+        "registryDigest": sha(A0),
+        "inputDigest": sha(raw),
+        "rowSetDigest": sha(canonical(compact(rows))),
+    }
+    report = dict(
+        schemaVersion="setjoin.exchange.a0.report/v0",
+        phase=A0_PHASE,
+        importable=False,
+        **digests,
+        generatedAt=flag(case["args"], "generated-at"),
+        source=data["source"],
+        complete=count,
+        expected=len(rows),
+        rows=rows,
+    )
+    page = a0_page(report, flag(case["args"], "locale"))
+    doc = canonical(pretty(report))
+    manifest = dict(
+        schemaVersion="setjoin.exchange.a0.manifest/v0",
+        **digests,
+        artifacts={"report.html": sha(page), "report.json": sha(doc)},
+    )
+    output = flag(case["args"], "output")
+    files = {
+        "report/report.json": doc,
+        "report/report.html": page,
+        "report/manifest.json": pretty(manifest),
+    }
+    check(
+        got,
+        out=f"Non-importable A0/v0 report written to {output} ({count}/{len(rows)} observed).\n",
+        files=files,
+    )
+
+
+def a0(case, got):
+    args = case["args"]
+    op = args[1]
+    output = flag(args, "output")
+    if op == "registry":
+        if case.get("files"):
+            return failed(
+                got,
+                f"create new output {output}: publish new private artifact: link $HOME/.mailctl-private-artifact-$TEMP {output}: file exists",
+                files=case["files"],
+            )
+        return check(
+            got,
+            out=f"A0/v0 registry written to {output}\nSHA-256: {sha(A0)}\n",
+            files={"registry.json": A0},
+        )
+    if op in ("validate", "report"):
+        raw = case["files"]["input.json"]
+        if op == "validate":
+            return check(
+                got, out=f"Valid non-importable A0/v0 input. SHA-256: {sha(raw)}\n"
+            )
+        return a0_report(case, got, raw)
+    digest = sha(case["files"]["report.json"])
+    if op == "attest":
+        kind = flag(args, "kind")
+        receipt = {
+            "schemaVersion": "setjoin.exchange.a0.receipt/v0",
+            "receiptKind": kind,
+            "receiptId": "",
+            "reportDigest": digest,
+            "organization": flag(args, "organization"),
+            "actor": flag(args, "actor"),
+            "decision": flag(args, "decision"),
+            "purpose": flag(args, "purpose"),
+            "retentionDays": int(flag(args, "retention-days")),
+            "issuedAt": flag(args, "issued-at"),
+            "signatureStatus": "unsigned_customer_attestation",
+            "importable": False,
+        }
+        receipt["receiptId"] = sha(canonical(compact(receipt)))
+        return check(
+            got,
+            out=f"Unsigned, non-importable A0/v0 {kind} receipt written to {output}\n",
+            files={"receipt.json": canonical(pretty(receipt))},
+        )
+    assert op == "verify-receipt"
+    receipt = json.loads(case["files"]["receipt.json"])
+    assert receipt["reportDigest"] == digest and not receipt["importable"]
+    expected = sha(canonical(compact(dict(receipt, receiptId=""))))
+    assert receipt["receiptId"] == expected
+    check(
+        got,
+        out=f"Valid unsigned, non-importable A0/v0 {receipt['receiptKind']} receipt {expected}\n",
+    )

@@ -1,4 +1,4 @@
-//! Application recovery sets: authenticated API + exported owner snapshot.
+//! Application recovery sets: authenticated API + exported worker snapshot.
 use super::*;
 use crate::{
     client::{Api, Failure},
@@ -12,7 +12,13 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+mod operator;
+use operator::Operator;
+pub(crate) use operator::{registered, restore_proof};
+pub(crate) const REMEDY: &str = "mailctl backup create && setjoinctl upgrade";
+
 struct Opts {
+    socket: String,
     dsn: String,
     password: String,
     store: Store,
@@ -43,13 +49,11 @@ fn opts(action: &str, args: &[String]) -> Result<Opts, Failure> {
         &format!("backup {action}"),
         args,
         &[
-            "dsn",
+            "unix-socket",
             "provider",
             "endpoint",
             "region",
             "bucket",
-            "access-key",
-            "secret-key",
             "access-key-file",
             "secret-key-file",
             "recovery-key-file",
@@ -61,30 +65,34 @@ fn opts(action: &str, args: &[String]) -> Result<Opts, Failure> {
         &["pre-upgrade", "json"],
         false,
     );
-    if !f.boolean("pre-upgrade") {
-        return Err("--pre-upgrade is required".into());
-    }
     let reason = defaults(
         &f,
         "reason",
         "create pre-upgrade application recovery point",
     );
-    if reason.trim().len() < 8 || reason.contains(['\r', '\n', '\0']) {
+    if !(8..=1024).contains(&reason.trim().chars().count()) || reason.chars().any(char::is_control)
+    {
         return Err("--reason must contain 8-1024 safe characters".into());
     }
     let timeout = crate::part_b::duration(&defaults(&f, "timeout", "10m"))
         .filter(|d| *d >= Duration::from_secs(1) && *d <= Duration::from_secs(3600))
         .ok_or("--timeout must be between 1s and 1h")?;
-    let raw_dsn = owner_dsn(f.get("dsn"));
-    if raw_dsn.is_empty() && action == "create" {
-        return Err("no direct owner DSN: pass --dsn or configure owner-first DB_*_DSN".into());
-    }
+    let (dsn, password) = if action == "create" {
+        backup_dsn()?
+    } else {
+        Default::default()
+    };
     let key_file = field(&f, "recovery-key-file", "RECOVERY_SET_HMAC_KEY_FILE");
     let protected_file = field(&f, "protected-key-file", "DB_ENCRYPTION_KEY_FILE");
     if key_file.is_empty() || protected_file.is_empty() {
         return Err("--recovery-key-file and --protected-key-file are required".into());
     }
-    let protected_id = defaults(&f, "protected-key-id", "db-encryption-key");
+    let protected_id = field(&f, "protected-key-id", "RECOVERY_PROTECTED_KEY_ID");
+    let protected_id = if protected_id.is_empty() && !f.set("protected-key-id") {
+        "db-encryption-key".to_owned()
+    } else {
+        protected_id
+    };
     if !stable(&protected_id) {
         return Err("invalid --protected-key-id".into());
     }
@@ -106,8 +114,7 @@ fn opts(action: &str, args: &[String]) -> Result<Opts, Failure> {
             return Err("exactly one recovery-set ID is required".into());
         }
         let id = &f.positional[0];
-        if !crate::identity_checks::valid_uuid(id) || crate::part_b::uuid(id).as_deref() != Some(id)
-        {
+        if !format::uuid(id) {
             return Err("recovery-set ID must be a canonical UUID".into());
         }
         id.clone()
@@ -132,8 +139,8 @@ fn opts(action: &str, args: &[String]) -> Result<Opts, Failure> {
         &access,
         &secret,
     )?;
-    let (dsn, password) = credentials(&f)?;
     Ok(Opts {
+        socket: operator::socket(&f),
         dsn,
         password,
         store,
@@ -167,31 +174,73 @@ struct Snapshot {
     feature: String,
     representative: Option<Vec<String>>,
 }
-async fn snapshot(opts: &Opts, dump: &Path, list: &Path) -> Result<Snapshot, Failure> {
+pub(crate) fn backup_dsn() -> Result<(String, String), String> {
+    let raw = env("DB_BACKUP_DSN");
+    if raw.is_empty() {
+        return Err("direct DB_BACKUP_DSN is required".into());
+    }
+    crate::direct::endpoint(&raw, "setjoin_worker")?;
+    split_dsn(&raw)
+}
+pub(crate) async fn worker(tx: &setjoin_pg::operator::OperatorSnapshot<'_>) -> Result<(), String> {
+    let rows = tx
+        .query(
+            "SELECT session_user='setjoin_worker' AND current_user=session_user
+                AND rolbypassrls AND NOT rolsuper
+                AND current_setting('transaction_read_only')='on' AND NOT pg_is_in_recovery()
+           FROM pg_catalog.pg_roles WHERE rolname=current_user",
+            &[],
+        )
+        .await?;
+    if rows.len() != 1 || rows[0].try_get::<_, bool>(0).ok() != Some(true) {
+        return Err("backup requires a direct read-only setjoin_worker snapshot".into());
+    }
+    Ok(())
+}
+async fn snapshot(
+    opts: &Opts,
+    legacy: bool,
+    dump: &Path,
+    list: &Path,
+) -> Result<Snapshot, Failure> {
     let mut db = OperatorConnection::connect_password(&opts.dsn, &opts.password)
         .await
-        .map_err(|e| format!("connect direct owner database: {e}"))?;
+        .map_err(|e| format!("connect direct backup database: {e}"))?;
     let tx = db
         .backup_snapshot()
         .await
         .map_err(|e| format!("begin recovery snapshot: {e}"))?;
+    worker(&tx).await?;
     let exported: String = tx
         .query("SELECT pg_export_snapshot()", &[])
         .await
         .map_err(|e| format!("export PostgreSQL snapshot: {e}"))?[0]
         .get(0);
-    let identity=tx.query("SELECT installation_id::text,timeline_id::text FROM upgrade_control_state WHERE singleton",&[]).await.map_err(|e|format!("read upgrade control identity: {e}"))?;
-    let identity = identity
-        .first()
-        .ok_or("read upgrade control identity: no rows in result set")?;
-    let schema: i32 = tx
+    let sql = if legacy {
+        "SELECT id->>'installationId',id->>'timelineId' FROM public.upgrade_recovery_identity_read() AS r(id)"
+    } else {
+        "SELECT installation_id::text,timeline_id::text FROM public.installation_identity_read()"
+    };
+    let identity = tx.query(sql, &[]).await?;
+    let [identity] = identity.as_slice() else {
+        return Err("missing backup identity".into());
+    };
+    let versions = tx
         .query(
-            "SELECT COALESCE(max(version),0) FROM schema_migrations",
+            "SELECT version FROM public.schema_migrations ORDER BY version",
             &[],
         )
-        .await
-        .map_err(|e| format!("read schema version: {e}"))?[0]
-        .get(0);
+        .await?
+        .iter()
+        .map(|r| r.try_get::<_, i32>(0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid schema ledger")?;
+    let schema = setjoin_schema::compare_ledger(&versions)
+        .map_err(|e| e.to_string())?
+        .current;
+    if (schema < 336) != legacy {
+        return Err("unexpected backup source schema".into());
+    }
     let users: i64 = tx
         .query("SELECT count(*) FROM users", &[])
         .await
@@ -210,7 +259,13 @@ async fn snapshot(opts: &Opts, dump: &Path, list: &Path) -> Result<Snapshot, Fai
         .await
         .map_err(|e| format!("read blob inventory: {e}"))?;
     let hashes = blobs.iter().map(|r| r.get(0)).collect::<Vec<String>>();
-    let bytes = blobs.iter().map(|r| r.get::<_, i64>(1)).sum();
+    let bytes = blobs.iter().try_fold(0_i64, |sum, row| {
+        let size: i64 = row.try_get(1).map_err(|_| "invalid blob size")?;
+        if size < 0 {
+            return Err("negative blob size");
+        }
+        sum.checked_add(size).ok_or("blob size overflow")
+    })?;
     let config = tx
         .query(
             "SELECT key,value::text,encrypted FROM system_config ORDER BY key",
@@ -263,6 +318,21 @@ async fn snapshot(opts: &Opts, dump: &Path, list: &Path) -> Result<Snapshot, Fai
     }
     let result = tokio::process::Command::new("pg_dump")
         .kill_on_drop(true)
+        .env_clear()
+        .envs(
+            [
+                "PATH",
+                "HOME",
+                "PGPASSFILE",
+                "PGPASSWORD",
+                "PGSSLROOTCERT",
+                "PGSSLCERT",
+                "PGSSLKEY",
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|val| (key, val))),
+        )
+        .env("PGOPTIONS", "-c default_transaction_read_only=on")
         .args([
             "--format=custom",
             &format!("--file={}", dump.display()),
@@ -297,6 +367,12 @@ async fn snapshot(opts: &Opts, dump: &Path, list: &Path) -> Result<Snapshot, Fai
         .map_err(|e| format!("create pg_restore list: {e}"))?;
     let result = tokio::process::Command::new("pg_restore")
         .kill_on_drop(true)
+        .env_clear()
+        .envs(
+            ["PATH", "HOME", "LANG", "LC_ALL", "TZ"]
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|val| (key, val))),
+        )
         .arg("--list")
         .arg(dump)
         .stdout(Stdio::from(output))
@@ -322,8 +398,10 @@ async fn snapshot(opts: &Opts, dump: &Path, list: &Path) -> Result<Snapshot, Fai
         .await
         .map_err(|e| format!("finish exported recovery snapshot: {e}"))?;
     Ok(Snapshot {
-        installation: identity.get(0),
-        timeline: identity.get(1),
+        installation: identity
+            .try_get(0)
+            .map_err(|_| "invalid backup installation")?,
+        timeline: identity.try_get(1).map_err(|_| "invalid backup timeline")?,
         schema,
         counts: Counts {
             blobs: hashes.len() as i64,
@@ -348,7 +426,9 @@ struct Inventory {
     _timestamp: String,
     #[serde(rename = "type")]
     _kind: String,
-    hashes: Option<Vec<String>>,
+    hashes: Vec<String>,
+    #[serde(default, rename = "primary_keys")]
+    _primary_keys: BTreeMap<String, String>,
     count: i64,
     total_size: i64,
 }
@@ -368,13 +448,13 @@ async fn compare(
     blob_key: &str,
     config_key: &str,
     snapshot: &Snapshot,
-) -> Result<(), Failure> {
+) -> Result<(String, String), Failure> {
     let raw = read_object(store, blob_key)
         .await
         .map_err(|e| format!("read immutable blob inventory: {e}"))?;
     let i: Inventory =
         serde_json::from_slice(&raw).map_err(|_| "backup blob inventory is malformed")?;
-    let mut got = i.hashes.unwrap_or_default();
+    let mut got = i.hashes;
     got.sort();
     if i.count != got.len() as i64
         || i.count != snapshot.counts.blobs
@@ -383,29 +463,58 @@ async fn compare(
     {
         return Err(Failure::from("gateway blob backup and exported PostgreSQL snapshot differ; rerun after write activity settles").exit(2));
     }
+    let inventory_hash = setjoin_backup::digest(&raw);
     let raw = read_object(store, config_key)
         .await
         .map_err(|e| format!("read immutable configuration backup: {e}"))?;
     let config: BTreeMap<String, ConfigEntry> =
-        serde_json::from_slice(&raw).map_err(|_| "backup configuration inventory is malformed")?;
+        crate::offline::strict(&raw).map_err(|_| "backup configuration inventory is malformed")?;
     if config != snapshot.config {
-        return Err(Failure::from("gateway configuration backup and exported PostgreSQL snapshot differ; rerun after configuration changes settles".replace("changes settles","changes settle")).exit(2));
+        return Err(Failure::from("gateway configuration backup and exported PostgreSQL snapshot differ; rerun after configuration changes settle").exit(2));
     }
-    Ok(())
+    Ok((inventory_hash, setjoin_backup::digest(&raw)))
 }
-fn register(api: &Api, e: &Envelope, reason: &str) -> Result<(), Failure> {
-    let m = &e.manifest;
-    let body = json!({"recoverySetId":m.recovery_set_id,"timelineId":m.timeline_id,"sourceReleaseId":m.source_release_id,"schemaVersion":m.schema_version,"manifestDigest":e.manifest_sha256,"checks":{"database":true,"databaseRestoreList":true,"blobs":true,"configuration":true,"protectedKey":true,"featureToggles":true,"hmac":true},"createdAt":m.created_at,"expiresAt":m.expires_at,"reason":reason});
-    api.with_headers(
-        "POST",
-        "/admin/system/upgrades/recovery-sets",
-        Some(body),
-        true,
-        &[("X-Audit-Reason", reason.into())],
-        64 << 10,
+impl Opts {
+    fn keys(&self) -> format::Keys<'_> {
+        format::Keys {
+            hmac: &self.recovery_key,
+            protected_id: &self.protected_id,
+            protected_key: &self.protected_key,
+        }
+    }
+}
+pub(crate) async fn verify_registered(
+    row: &Value,
+    installation: &str,
+    timeline: &str,
+    schema: i32,
+    source: &str,
+    now: jiff::Timestamp,
+) -> Result<format::VerifiedSet, String> {
+    let id = row["recoverySetId"].as_str().ok_or("no recovery point")?;
+    if !format::uuid(id) {
+        return Err("invalid recovery set ID".into());
+    }
+    let digest = row["manifestDigest"]
+        .as_str()
+        .ok_or("missing recovery digest")?;
+    let opts = opts("verify", &[id.into()]).map_err(|e| e.to_string())?;
+    let set = format::verify_for_context(
+        &opts.store,
+        opts.keys(),
+        format::ExpectedSet {
+            recovery_set_id: id,
+            installation_id: installation,
+            timeline_id: timeline,
+            schema_version: schema,
+            source_release_id: source,
+            manifest_digest: Some(digest),
+        },
+        now,
     )
-    .map_err(|e| format!("record verified recovery set: {e}"))?;
-    Ok(())
+    .await?;
+    registered(row, set.envelope())?;
+    Ok(set)
 }
 fn output(options: &Options, v: &Value) {
     if options.json || options.quiet {
@@ -444,50 +553,37 @@ pub(super) fn run(
         quiet: options.quiet,
         yes: options.yes,
     };
-    let context = api
-        .with_headers(
-            "GET",
-            "/admin/system/upgrades/recovery-context",
-            None,
-            true,
-            &[],
-            64 << 10,
-        )
-        .map_err(|e| format!("read recovery context: {e}"))?;
-    let installation = context["installationId"].as_str().unwrap_or("");
-    let timeline = context["timelineId"].as_str().unwrap_or("");
-    let schema = context["schemaVersion"].as_i64().unwrap_or(0);
-    if crate::part_b::uuid(installation).is_none() {
-        return Err("server returned an invalid installation identity".into());
-    }
-    if crate::part_b::uuid(timeline).is_none() {
-        return Err("server returned an invalid recovery timeline".into());
-    }
+    let op = Operator::new(api, &opts.socket)?;
+    let context = op.context()?;
+    let installation = &context.installation_id;
+    let timeline = &context.timeline_id;
+    let schema = context.schema_version;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     if action == "verify" {
-        let e = rt
-            .block_on(format::load_verified(
+        let set = rt
+            .block_on(format::verify_for_context(
                 &opts.store,
-                &opts.id,
-                &opts.recovery_key,
-                installation,
-                timeline,
+                opts.keys(),
+                format::ExpectedSet {
+                    recovery_set_id: &opts.id,
+                    installation_id: installation,
+                    timeline_id: timeline,
+                    schema_version: schema,
+                    source_release_id: &context.source_release_id,
+                    manifest_digest: None,
+                },
+                jiff::Timestamp::now(),
             ))
             .map_err(|e| {
                 Failure::from(format!("pre-upgrade recovery set is not eligible: {e}")).exit(2)
             })?;
-        if e.manifest.protected_key_evidence.fingerprint
-            != setjoin_backup::digest(&opts.protected_key)
-        {
-            return Err(Failure::from(
-                "protected configuration key does not match recovery-set evidence",
-            )
-            .exit(2));
-        }
-        register(api, &e, &opts.reason)?;
+        set.check_fresh(jiff::Timestamp::now())
+            .map_err(|e| Failure::from(e).exit(2))?;
+        let e = set.envelope();
+        op.register(e, &opts.reason, true)?;
         output(
             &options,
             &json!({"status":"verified","recoverySetId":e.manifest.recovery_set_id,"manifestDigest":e.manifest_sha256,"fresh":true,"createdAt":e.manifest.created_at,"expiresAt":e.manifest.expires_at}),
@@ -564,18 +660,26 @@ pub(super) fn run(
     };
     let dump = TempFile::new("mailctl-recovery-set-", ".dump")?;
     let list = TempFile::new("mailctl-recovery-set-", ".list")?;
+    let now = jiff::Timestamp::from_microsecond(jiff::Timestamp::now().as_microsecond())
+        .map_err(|_| "invalid creation clock")?;
     let snapshot = rt
         .block_on(async {
             tokio::time::timeout(
                 opts.timeout.saturating_sub(start.elapsed()),
-                snapshot(&opts, &dump.path, &list.path),
+                snapshot(&opts, op.legacy(), &dump.path, &list.path),
             )
             .await
         })
         .map_err(|_| "pg_dump recovery snapshot failed: context deadline exceeded")??;
-    if snapshot.installation != installation
-        || snapshot.timeline != timeline
-        || snapshot.schema as i64 != schema
+    let mut samples = snapshot.representative.clone().unwrap_or_default();
+    samples.sort();
+    let mut expected = context.representative_ids;
+    expected.sort();
+    if samples != expected
+        || json!(snapshot.counts) != json!(context.counts)
+        || snapshot.installation != *installation
+        || snapshot.timeline != *timeline
+        || snapshot.schema != schema
     {
         return Err(
             "operator DSN and authenticated server resolve to different recovery context".into(),
@@ -585,11 +689,13 @@ pub(super) fn run(
     let config_key = format!("config-{stamp}.json");
     let set_id = crate::part_b::new_uuid()?;
     let components = rt.block_on(async {
-        compare(&opts.store, &blob_key, &config_key, &snapshot)
+        let (inventory_hash, config_hash) = compare(&opts.store, &blob_key, &config_key, &snapshot)
             .await
             .map_err(|e| e.exit(2))?;
         let db_key = format!("recovery-sets/{set_id}/database.dump");
         let list_key = format!("recovery-sets/{set_id}/database.list");
+        let database_hash = setjoin_backup::file_digest(&dump.path)?;
+        let list_hash = setjoin_backup::file_digest(&list.path)?;
         opts.store
             .put_file(&db_key, &dump.path)
             .await
@@ -598,31 +704,35 @@ pub(super) fn run(
             .put_file(&list_key, &list.path)
             .await
             .map_err(|e| format!("upload {list_key}: {e}"))?;
-        Ok::<_, Failure>((
+        let components = (
             format::artifact(&opts.store, &db_key).await?,
             format::artifact(&opts.store, &list_key).await?,
             format::artifact(&opts.store, &blob_key).await?,
             format::artifact(&opts.store, &config_key).await?,
-        ))
+        );
+        if components.0.sha256 != database_hash.0
+            || components.0.size as u64 != database_hash.1
+            || components.1.sha256 != list_hash.0
+            || components.1.size as u64 != list_hash.1
+            || components.2.sha256 != inventory_hash
+            || components.3.sha256 != config_hash
+        {
+            return Err(Failure::from("published objects differ from exported snapshot").exit(2));
+        }
+        Ok::<_, Failure>(components)
     })?;
-    let version = api
-        .with_headers("GET", "/admin/system/version", None, true, &[], 16 << 10)
-        .map_err(|e| format!("read source release: {e}"))?;
-    let now = jiff::Timestamp::now();
     let m = Manifest {
         version: 1,
         recovery_set_id: set_id,
         installation_id: snapshot.installation,
         timeline_id: snapshot.timeline,
-        source_release_id: version["version"]
-            .as_str()
-            .unwrap_or("")
-            .strip_prefix('v')
-            .unwrap_or(version["version"].as_str().unwrap_or(""))
-            .into(),
+        source_release_id: context.source_release_id,
         schema_version: snapshot.schema,
         created_at: format::time(now),
-        expires_at: format::time(now + jiff::SignedDuration::from_hours(24)),
+        expires_at: format::time(
+            now.checked_add(jiff::SignedDuration::from_hours(24))
+                .map_err(|_| "invalid creation clock")?,
+        ),
         database: components.0,
         database_restore_list: components.1,
         blobs: components.2,
@@ -639,7 +749,8 @@ pub(super) fn run(
     let e = rt
         .block_on(format::commit(&opts.store, m, &opts.recovery_key))
         .map_err(|e| format!("commit recovery set: {e}"))?;
-    register(api, &e, &opts.reason)?;
+    format::check_fresh(&e.manifest, jiff::Timestamp::now())?;
+    op.register(&e, &opts.reason, false)?;
     output(
         &options,
         &json!({"status":"verified","recoverySetId":e.manifest.recovery_set_id,"manifestDigest":e.manifest_sha256,"createdAt":e.manifest.created_at,"expiresAt":e.manifest.expires_at}),

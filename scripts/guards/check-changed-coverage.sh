@@ -128,7 +128,15 @@ JSON
   node "$REPORTER" --root "$repo" --base main --coverage "$repo/coverage.json" --config "$repo/config.json" --threshold 100 --mode enforce --output "$repo/results/merge-base.json" >/dev/null
   grep -Fq "\"base\": \"$merge_base\"" "$repo/results/merge-base.json"
 
-  echo "changed-coverage self-test: PASS (rename, exclusion, attribution, multiline spans, merge-base, normal/critical thresholds, deletion)"
+  # A branch dispatch checks out only the feature locally. Its tip may be docs-only.
+  git -C "$repo" update-ref refs/remotes/origin/main main
+  git -C "$repo" branch -m main upstream
+  git -C "$repo" commit -q --allow-empty -m docs-only
+  COVERAGE_BASE=refs/remotes/origin/main node "$REPORTER" --root "$repo" --coverage "$repo/coverage.json" --config "$repo/config.json" --mode enforce --output "$repo/results/dispatch.json" >/dev/null
+  grep -Fq "\"base\": \"$merge_base\"" "$repo/results/dispatch.json"
+  grep -Fq '"executableLines": 1' "$repo/results/dispatch.json"
+
+  echo "changed-coverage self-test: PASS (rename, exclusion, attribution, multiline spans, merge-base, branch dispatch, normal/critical thresholds, deletion)"
   exit 0
 fi
 

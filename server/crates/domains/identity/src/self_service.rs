@@ -9,38 +9,13 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
-fn actor_bound_operation(operation: [u8; 16], actor: i64) -> OperationId {
-    let mut op_hex = String::with_capacity(32);
-    for b in operation {
-        use std::fmt::Write as _;
-        let _ = write!(&mut op_hex, "{b:02x}");
-    }
-    let digest = Sha256::digest(format!("{op_hex}:{actor}").as_bytes());
-    let mut bound = [0u8; 16];
-    bound.copy_from_slice(&digest[..16]);
-    OperationId(bound)
-}
-
-fn preserve_operation_id<T>(
-    outcome: CommandOutcome<T, StatementFailure>,
-    operation: [u8; 16],
-) -> CommandOutcome<T, StatementFailure> {
-    match outcome {
-        CommandOutcome::Committed(value) => CommandOutcome::Committed(value),
-        CommandOutcome::RolledBack(error) => CommandOutcome::RolledBack(error),
-        CommandOutcome::Unknown { .. } => CommandOutcome::Unknown {
-            operation: OperationId(operation),
-        },
-    }
-}
-
 fn user_envelope(user: &UserPrincipal, operation: [u8; 16], tag: &str) -> CommandEnvelope<()> {
     CommandEnvelope {
-        operation: actor_bound_operation(operation, user.user().get()),
+        operation: OperationId(operation),
         authority: AuthorityKey {
             actor: user.user(),
             scope: ResourceScope::User(user.user()),
@@ -102,7 +77,7 @@ pub fn smime_cert_matches_key(cert_der: &[u8], key_der: &[u8]) -> bool {
     cert_pub.public_eq(&priv_key)
 }
 
-/// Frozen Go's whole upload transaction: one owned upsert. The key is encrypted
+/// Upload is one owned upsert. The key is encrypted
 /// by pgcrypto under the executor's trusted configuration GUC, never a body key.
 #[allow(clippy::too_many_arguments)]
 pub async fn user_certificate_store(
@@ -124,17 +99,13 @@ pub async fn user_certificate_store(
             default_deadline(),
             &sql::SELF_SERVICE_L47,
             &[&user, &label, &cert, &key, &before, &after],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.cert.store",
-            }),
             |_| Ok(()),
         )
         .await
 }
 
 /// The reducer owns delete + survivor promotion as one atomic transaction.
-/// Failed phase verdicts abort this outer transaction too, leaving no receipt.
+/// Failed phase verdicts abort this outer transaction too.
 pub async fn user_certificate_delete(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -143,8 +114,7 @@ pub async fn user_certificate_delete(
 ) -> CommandOutcome<(), StatementFailure> {
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.cert.delete");
-    let receipt_op = envelope.operation;
-    let outcome = factory
+    factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L67, &[&user, &id])
@@ -160,18 +130,9 @@ pub async fn user_certificate_delete(
                     hint: None,
                 });
             }
-            tx.record_receipt(
-                receipt_op,
-                ReceiptCommand {
-                    family: "F21",
-                    command: "self-service.cert.delete",
-                },
-            )
-            .await?;
             Ok(())
         })
-        .await;
-    preserve_operation_id(outcome, operation)
+        .await
 }
 
 pub async fn user_certificate_default(
@@ -182,8 +143,7 @@ pub async fn user_certificate_default(
 ) -> CommandOutcome<(), StatementFailure> {
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.cert.default");
-    let receipt_op = envelope.operation;
-    let outcome = factory
+    factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L83, &[&user, &id])
@@ -199,18 +159,9 @@ pub async fn user_certificate_default(
                     hint: None,
                 });
             }
-            tx.record_receipt(
-                receipt_op,
-                ReceiptCommand {
-                    family: "F21",
-                    command: "self-service.cert.default",
-                },
-            )
-            .await?;
             Ok(())
         })
-        .await;
-    preserve_operation_id(outcome, operation)
+        .await
 }
 
 pub async fn user_certificates(
@@ -279,7 +230,7 @@ pub async fn recipient_certificates(
         .collect()
 }
 
-/// Single owned dedup upsert; Go preserves original PEM/dates/first_seen on conflict.
+/// Single owned dedup upsert. Preserve original PEM/dates/first_seen on conflict.
 #[allow(clippy::too_many_arguments)]
 pub async fn recipient_certificate_store(
     factory: &TxFactory,
@@ -301,16 +252,12 @@ pub async fn recipient_certificate_store(
             default_deadline(),
             &sql::SELF_SERVICE_L150,
             &[&user, &email, &cert, &fingerprint, &before, &after, &label],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.recipient.store",
-            }),
             |_| Ok(()),
         )
         .await
 }
 
-/// One ownership-scoped DELETE; a missing row aborts the infrastructure receipt.
+/// A missing row aborts the ownership-scoped DELETE.
 pub async fn recipient_certificate_delete(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -319,8 +266,7 @@ pub async fn recipient_certificate_delete(
 ) -> CommandOutcome<(), StatementFailure> {
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.recipient.delete");
-    let receipt_op = envelope.operation;
-    let outcome = factory
+    factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L164, &[&user, &id])
@@ -340,18 +286,9 @@ pub async fn recipient_certificate_delete(
                     });
                 }
             }
-            tx.record_receipt(
-                receipt_op,
-                ReceiptCommand {
-                    family: "F21",
-                    command: "self-service.recipient.delete",
-                },
-            )
-            .await?;
             Ok(())
         })
-        .await;
-    preserve_operation_id(outcome, operation)
+        .await
 }
 
 /// Latest non-completed job owned by the actor (#327).
@@ -411,10 +348,6 @@ pub async fn migration_history_delete(
             default_deadline(),
             &sql::SELF_MIGRATION_HISTORY_DELETE,
             &[&user],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.migration.delete",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -428,59 +361,70 @@ pub async fn migration_history_delete(
         .await
 }
 
-/// Frozen self-service start accepts any owned mailbox, including non-primary.
-pub async fn migration_mailbox(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
+async fn migration_id(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+    statement: &'static setjoin_pg::SqlContract,
+) -> Result<Option<i64>, StatementFailure> {
     let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L210, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+    let rows = factory
+        .run_user_read_contract(principal, statement, &[&user])
+        .await?;
+    migration_identifier(&rows)
 }
 
-/// Control lookup errors project as no job, matching frozen Go's QueryRow.
-pub async fn migration_cancel_job(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
-    let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L216, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+fn migration_identifier(rows: &[setjoin_pg::Row]) -> Result<Option<i64>, StatementFailure> {
+    rows.first()
+        .map(|row| {
+            row.try_get(0).map_err(|_| StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "invalid migration identifier".into(),
+            })
+        })
+        .transpose()
 }
 
-pub async fn migration_pause_job(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
-    let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L221, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+/// A self-service migration may target any owned mailbox.
+pub async fn migration_mailbox(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L210).await
 }
 
-pub async fn migration_paused_job(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
-    let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L226, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+pub async fn migration_cancel_job(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L216).await
+}
+
+pub async fn migration_pause_job(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L221).await
+}
+
+pub async fn migration_paused_job(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L226).await
 }
 
 /// Upload accepts any job phase, but only an actor-owned job.
-pub async fn migration_job_owned(factory: &TxFactory, principal: &UserPrincipal, job: i64) -> bool {
+pub async fn migration_job_owned(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+    job: i64,
+) -> Result<bool, StatementFailure> {
     let user = principal.user().get();
     factory
         .run_user_read_contract(principal, &sql::SELF_SERVICE_L232, &[&user, &job])
         .await
-        .is_ok_and(|rows| !rows.is_empty())
+        .map(|rows| !rows.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,10 +446,6 @@ pub async fn migration_job_insert(
             default_deadline(),
             &sql::SELF_MIGRATION_JOB_INSERT,
             &[&user, &source, &config, &mailbox, &strategy],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.migration.start",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, Option<i64>>(0).ok())
@@ -520,7 +460,7 @@ pub async fn migration_job_insert(
         .await
 }
 
-/// Go's per-user webhook subscription ceiling (`maxUserWebhookSubscriptions`).
+/// Per-user webhook subscription ceiling.
 pub const MAX_WEBHOOK_SUBSCRIPTIONS_PER_USER: i64 = 20;
 
 /// `requireWebhookCap` count: the caller's own rows, read on the request pool
@@ -573,7 +513,10 @@ pub async fn webhooks(
         };
         values.push(object(&[
             ("id", json!(row.try_get::<_, i64>(0).map_err(|_| bad())?)),
-            ("url", json!(row.try_get::<_, String>(1).map_err(|_| bad())?)),
+            (
+                "url",
+                json!(row.try_get::<_, String>(1).map_err(|_| bad())?),
+            ),
             ("eventTypes", types),
             (
                 "scope",
@@ -596,7 +539,7 @@ pub async fn webhooks(
     Ok(format!("[{}]\n", values.join(",")))
 }
 
-/// Go's whole webhook-create transaction via the owning webhook reducer.
+/// Create a webhook via the owning webhook reducer.
 #[allow(clippy::too_many_arguments)]
 pub async fn webhook_create(
     factory: &TxFactory,
@@ -616,10 +559,6 @@ pub async fn webhook_create(
             default_deadline(),
             &sql::SELF_WEBHOOK_CREATE,
             &[&user, &url, &events, &sealed, &key],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.webhook.create",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -649,10 +588,6 @@ pub async fn webhook_delete(
             default_deadline(),
             &sql::SELF_WEBHOOK_DELETE,
             &[&user, &id],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.webhook.delete",
-            }),
             |rows| {
                 Ok(rows
                     .first()
@@ -664,7 +599,6 @@ pub async fn webhook_delete(
 }
 
 /// The authenticated user's active app passwords; no raw token or stored hash.
-/// Frozen Go skips row-scan failures and ignores deferred iteration errors.
 pub async fn app_passwords(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -672,17 +606,26 @@ pub async fn app_passwords(
     let user = principal.user().get();
     let mut tx = factory.begin_user_read(principal).await?;
     let rows = tx
-        .query_iterated_contract(&sql::SELF_APP_PASSWORD_LIST, &[&user])
+        .query_contract(&sql::SELF_APP_PASSWORD_LIST, &[&user])
         .await?;
-    let _ = tx.finish().await;
+    tx.finish().await?;
+    app_password_metadata(&rows)
+}
+
+fn app_password_metadata(rows: &[setjoin_pg::Row]) -> Result<String, StatementFailure> {
+    let bad = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid app password row".into(),
+    };
     let values = rows
         .iter()
-        .filter_map(|row| {
-            let id: i64 = row.try_get(0).ok()?;
-            let name: String = row.try_get(1).ok()?;
-            let created: String = row.try_get(2).ok()?;
-            let used: Option<String> = row.try_get(3).ok()?;
-            let expires: Option<String> = row.try_get(4).ok()?;
+        .map(|row| {
+            let id: i64 = row.try_get(0).map_err(|_| bad())?;
+            let name: String = row.try_get(1).map_err(|_| bad())?;
+            let created: String = row.try_get(2).map_err(|_| bad())?;
+            let used: Option<String> = row.try_get(3).map_err(|_| bad())?;
+            let expires: Option<String> = row.try_get(4).map_err(|_| bad())?;
             let mut fields = vec![
                 ("id", json!(id)),
                 ("name", json!(name)),
@@ -694,13 +637,13 @@ pub async fn app_passwords(
             if let Some(expires) = expires {
                 fields.push(("expiresAt", json!(expires)));
             }
-            Some(object(&fields))
+            Ok(object(&fields))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
     Ok(format!("[{}]\n", values.join(",")))
 }
 
-/// Go's one-statement app-password creation. The plaintext is released only
+/// One-statement app-password creation. The plaintext is released only
 /// after explicit COMMIT; the database stores its SHA-256 digest and owner.
 /// Outer Err is entropy failure, before any database write.
 #[allow(clippy::result_unit_err)]
@@ -733,10 +676,6 @@ pub async fn app_password_create(
             default_deadline(),
             &sql::SELF_SERVICE_L418,
             &[&user, &name, &label, &hash],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.app.create",
-            }),
             |_| Ok(()),
         )
         .await;
@@ -750,7 +689,7 @@ pub async fn app_password_create(
 }
 
 /// Soft-revoke only a live credential owned by the authenticated user.
-/// A committed no-op is Go's 404; an uncertain transaction is never success.
+/// A committed no-op returns 404. Never report an uncertain outcome as success.
 pub async fn app_password_revoke(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -766,10 +705,6 @@ pub async fn app_password_revoke(
             default_deadline(),
             &sql::SELF_SERVICE_L454,
             &[&user, &id],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.app.revoke",
-            }),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -851,11 +786,7 @@ pub fn compact_raw(raw: &str) -> String {
             out.push(ch);
         }
     }
-    out.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    out
 }
 
 /// Format the org-chart JSON wire body from gateway-fetched worker rows.
@@ -868,8 +799,45 @@ pub fn format_org_chart(managers: &str, reports: &str, user: &str) -> String {
     )
 }
 
-/// Compose warnings are advisory. Preserve Go's warning-group order, duplicate
-/// recipients, per-user preference, dates-only OOO seam and swallowed read errors.
+fn invalid_mailtip() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid mailtip row".into(),
+    }
+}
+
+fn external_warning(rows: &[setjoin_pg::Row]) -> Result<bool, StatementFailure> {
+    rows.first()
+        .ok_or_else(invalid_mailtip)?
+        .try_get(0)
+        .map_err(|_| invalid_mailtip())
+}
+
+fn local_domains(
+    rows: &[setjoin_pg::Row],
+) -> Result<std::collections::HashSet<String>, StatementFailure> {
+    rows.iter()
+        .map(|row| row.try_get(0).map_err(|_| invalid_mailtip()))
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct OutOfOffice {
+    email: String,
+    until: Option<String>,
+}
+
+fn out_of_office(rows: &[setjoin_pg::Row]) -> Result<Vec<OutOfOffice>, StatementFailure> {
+    let raw: String = rows
+        .first()
+        .ok_or_else(invalid_mailtip)?
+        .try_get(0)
+        .map_err(|_| invalid_mailtip())?;
+    serde_json::from_str(&raw).map_err(|_| invalid_mailtip())
+}
+
+/// Group warnings deterministically. A failed read must not hide a warning.
 pub async fn mailtips(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -877,11 +845,11 @@ pub async fn mailtips(
     recipients: &str,
     from: &str,
     delegate_send_as_allowed: bool,
-) -> String {
-    use std::collections::{HashMap, HashSet};
+) -> Result<String, StatementFailure> {
+    use std::collections::BTreeMap;
     let mut warnings = Vec::new();
     if recipients.is_empty() && from.is_empty() {
-        return "{\"warnings\":[]}\n".into();
+        return Ok("{\"warnings\":[]}\n".into());
     }
     let clean = recipients
         .split(',')
@@ -893,18 +861,14 @@ pub async fn mailtips(
     }
     if !clean.is_empty() {
         let user = principal.user().get();
-        let external = advisory_enabled(factory, "feature.external_sender_warn")
-            .await
-            .unwrap_or(false)
-            && factory
-                .run_user_read_contract(principal, &sql::SELF_SERVICE_L609, &[&user])
-                .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-                .unwrap_or(false);
+        let external = advisory_enabled(factory, "feature.external_sender_warn").await?
+            && external_warning(
+                &factory
+                    .run_user_read_contract(principal, &sql::SELF_SERVICE_L609, &[&user])
+                    .await?,
+            )?;
         if external {
-            // Go ranges a map: ordering between distinct domains is unspecified.
-            let mut groups = HashMap::<String, Vec<&str>>::new();
+            let mut groups = BTreeMap::<String, Vec<&str>>::new();
             for recipient in &clean {
                 if let Some((_, domain)) = recipient.split_once('@') {
                     groups
@@ -915,13 +879,11 @@ pub async fn mailtips(
             }
             if !groups.is_empty() {
                 let names = groups.keys().cloned().collect::<Vec<_>>();
-                let local = factory
-                    .run_public_read_contract(&sql::SELF_SERVICE_L631, &[&names])
-                    .await
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|r| r.try_get::<_, String>(0).ok())
-                    .collect::<HashSet<_>>();
+                let local = local_domains(
+                    &factory
+                        .run_public_read_contract(&sql::SELF_SERVICE_L631, &[&names])
+                        .await?,
+                )?;
                 for (domain, recipients) in groups {
                     if !local.contains(&domain) {
                         for recipient in recipients {
@@ -933,30 +895,18 @@ pub async fn mailtips(
         }
         if let Some((mailbox, cap)) = mailbox_read {
             let emails = json!(clean).to_string();
-            if let Ok(rows) = factory
+            let rows = factory
                 .run_mailbox_read_contract(cap, &sql::SELF_SERVICE_L653, &[&mailbox, &emails])
-                .await
-            {
-                if let Some(raw) = rows.first().and_then(|r| r.try_get::<_, String>(0).ok()) {
-                    #[derive(serde::Deserialize)]
-                    struct Ooo {
-                        #[serde(default)]
-                        email: Option<String>,
-                        until: Option<String>,
-                    }
-                    if let Ok(rows) = serde_json::from_str::<Vec<Ooo>>(&raw) {
-                        for row in rows {
-                            warnings.push(json!({"type":"ooo","recipient":row.email.unwrap_or_default(),"until":row.until}));
-                        }
-                    }
-                }
+                .await?;
+            for row in out_of_office(&rows)? {
+                warnings.push(json!({"type":"ooo","recipient":row.email,"until":row.until}));
             }
         }
     }
     if !from.is_empty() && !delegate_send_as_allowed && from != principal.audit_meta().email {
         warnings.push(json!({"type":"no_send_as","message":format!("You don't have permission to send as {from}"),"from":from}));
     }
-    object(&[("warnings", json!(warnings))]) + "\n"
+    Ok(object(&[("warnings", json!(warnings))]) + "\n")
 }
 
 /// Mailbox-keyed MDN publication. Policy, message ownership, deduplication and
@@ -991,10 +941,6 @@ pub async fn read_receipt(
             default_deadline(),
             &sql::SELF_READ_RECEIPT_SEND,
             &[&mb_id, &message, &email, &consent],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.read-receipt",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -1011,6 +957,162 @@ pub async fn read_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invalid_row(message: &str) -> StatementFailure {
+        StatementFailure {
+            sqlstate: None,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_result_rows_reject_partial_results() {
+        let Some(db) = setjoin_conformance::harness::Db::for_case("identity-row-projections")
+        else {
+            return;
+        };
+        let c = db.connect().await.unwrap();
+
+        // Constant projections only. The catalog fixes these types on a healthy database.
+        let text = c.query("SELECT 'local'::text", &[]).await.unwrap();
+        let number = c.query("SELECT 41::bigint", &[]).await.unwrap();
+        let null_text = c.query("SELECT NULL::text", &[]).await.unwrap();
+        assert_eq!(migration_identifier(&[]), Ok(None));
+        assert_eq!(migration_identifier(&number), Ok(Some(41)));
+        for rows in [&text, &c.query("SELECT NULL::bigint", &[]).await.unwrap()] {
+            assert_eq!(
+                migration_identifier(rows),
+                Err(invalid_row("invalid migration identifier"))
+            );
+        }
+
+        let bad_first = c
+            .query(
+                "SELECT id FROM (VALUES (1, NULL::bigint), (2, 41)) AS m(pos, id) ORDER BY pos",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            migration_identifier(&bad_first),
+            Err(invalid_row("invalid migration identifier"))
+        );
+        assert_eq!(migration_identifier(&bad_first[1..]), Ok(Some(41)));
+
+        assert_eq!(app_password_metadata(&[]).unwrap(), "[]\n");
+        let rows = c
+            .query(
+                "SELECT id, name, created, used, expires FROM (VALUES
+                    (7::bigint, 'Laptop'::text, 'created'::text, NULL::text, 'expires'::text),
+                    (8::bigint, 'Phone'::text, 'other'::text, 'used'::text, NULL::text),
+                    (9::bigint, 'Tablet'::text, 'third'::text, 'recent'::text, 'next'::text)
+                 ) AS m(id, name, created, used, expires) ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        let payload = app_password_metadata(&rows).unwrap();
+        assert_eq!(
+            payload,
+            concat!(
+                r#"[{"id":7,"name":"Laptop","createdAt":"created","expiresAt":"expires"},"#,
+                r#"{"id":8,"name":"Phone","createdAt":"other","lastUsedAt":"used"},"#,
+                r#"{"id":9,"name":"Tablet","createdAt":"third","lastUsedAt":"recent","expiresAt":"next"}]"#,
+                "\n"
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            json!([{"id":7,"name":"Laptop","createdAt":"created","expiresAt":"expires"},
+                {"id":8,"name":"Phone","createdAt":"other","lastUsedAt":"used"},
+                {"id":9,"name":"Tablet","createdAt":"third","lastUsedAt":"recent","expiresAt":"next"}])
+        );
+        // A valid first row cannot mask a malformed item further down the list.
+        let mut pair = c
+            .query(
+                "SELECT 7::bigint, 'Laptop'::text, 'created'::text, NULL::text, 'expires'::text",
+                &[],
+            )
+            .await
+            .unwrap();
+        for projection in [
+            "SELECT '7'::text,'x','a',NULL::text,NULL::text",
+            "SELECT 7::bigint,1,'a',NULL::text,NULL::text",
+            "SELECT 7::bigint,'x',1,NULL::text,NULL::text",
+            "SELECT 7::bigint,'x','a',1,NULL::text",
+            "SELECT 7::bigint,'x','a',NULL::text,1",
+            "SELECT NULL::bigint,'x','a',NULL::text,NULL::text",
+            "SELECT 7::bigint,NULL::text,'a',NULL::text,NULL::text",
+            "SELECT 7::bigint,'x',NULL::text,NULL::text,NULL::text",
+        ] {
+            pair.push(c.query_one(projection, &[]).await.unwrap());
+            assert_eq!(
+                app_password_metadata(&pair),
+                Err(invalid_row("invalid app password row"))
+            );
+            pair.pop();
+        }
+
+        let preferences = c
+            .query(
+                "SELECT enabled FROM (VALUES (true),(false)) AS t(enabled) ORDER BY enabled",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(external_warning(&preferences), Ok(false));
+        assert_eq!(external_warning(&preferences[1..]), Ok(true));
+        let invalid = invalid_row("invalid mailtip row");
+        for rows in [
+            &[][..],
+            &number,
+            &c.query("SELECT NULL::boolean", &[]).await.unwrap(),
+        ] {
+            assert_eq!(external_warning(rows), Err(invalid.clone()));
+        }
+        let names = c
+            .query(
+                "VALUES ('first.test'::text), ('second.test'), ('first.test')",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            local_domains(&names).unwrap(),
+            std::collections::HashSet::from(["first.test".to_string(), "second.test".to_string()])
+        );
+        let broken = c
+            .query("VALUES ('local.test'::text), (NULL)", &[])
+            .await
+            .unwrap();
+        assert_eq!(local_domains(&broken), Err(invalid.clone()));
+        assert_eq!(local_domains(&number), Err(invalid.clone()));
+
+        let replies = r#"[{"email":"first","until":null},{"email":"second","until":"later"}]"#;
+        let ooo = c.query("SELECT $1::text", &[&replies]).await.unwrap();
+        let entries = out_of_office(&ooo).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].email, "first");
+        assert_eq!(entries[0].until, None);
+        assert_eq!(entries[1].email, "second");
+        assert_eq!(entries[1].until.as_deref(), Some("later"));
+        for rows in [&[][..], &null_text, &number, &text] {
+            assert!(matches!(out_of_office(rows), Err(e) if e == invalid));
+        }
+        let bad_json = c
+            .query(r#"SELECT '[{"email":"first"},{}]'::text"#, &[])
+            .await
+            .unwrap();
+        assert!(matches!(out_of_office(&bad_json), Err(e) if e == invalid));
+
+        crate::identity_links::check_unlink_projection(&text, &number, &null_text);
+        let display = c
+            .query(r#"SELECT '{"status":"ready","sequence":3}'::text"#, &[])
+            .await
+            .unwrap();
+        crate::webauthn::check_mint_projection(&display, &text, &number, &null_text);
+    }
 
     fn self_signed_rsa() -> (Vec<u8>, Vec<u8>) {
         use openssl::{

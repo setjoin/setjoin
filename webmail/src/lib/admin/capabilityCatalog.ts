@@ -101,15 +101,9 @@ export const CAPABILITIES: CapabilityCap[] = [
   },
   {
     perm: "system.upgrade",
-    label: "System upgrade & deploy",
+    label: "HA deployment and operator upgrades",
     console: "system",
     page: "System",
-  },
-  {
-    perm: "system.recovery",
-    label: "Client-assisted mail recovery",
-    console: "access",
-    page: "Recovery",
   },
   {
     perm: "backup.write",

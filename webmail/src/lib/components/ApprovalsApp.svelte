@@ -2,30 +2,22 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { user } from '$lib/stores/auth';
-	import { typedFetch } from '$lib/http';
+	import { ProblemError, problemFromResponse, typedFetch } from '$lib/http';
 	import { parseError } from '$lib/errors';
 	import { approvalsCount, countPendingApprovals } from '$lib/stores/approvals.svelte';
 	import { t } from '$lib/i18n';
 	import ApprovalQueue from '$lib/components/ApprovalQueue.svelte';
 	import ApprovalDetail from '$lib/components/ApprovalDetail.svelte';
-	import NewHrRequestDialog from '$lib/components/NewHrRequestDialog.svelte';
-	import { Button } from '$lib/components/ui';
+	import { isPersonalApproval } from '$lib/types/approvals';
 	import type { ApprovalRequest, ApprovalsResponse, DriveAccessDecisionInput } from '$lib/types/approvals';
 
 	const POLL_MS = 60_000;
-	type ApprovalDecision = 'approved' | 'denied' | 'cancelled';
-	type ApprovalAction = 'approve' | 'deny' | 'cancel';
-
-	function actionForDecision(decision: ApprovalDecision): ApprovalAction {
-		switch (decision) {
-			case 'approved':
-				return 'approve';
-			case 'denied':
-				return 'deny';
-			case 'cancelled':
-				return 'cancel';
-		}
-	}
+	const decisions = {
+		approve: { status: 'applied', message: 'approvals.decision.approved' },
+		deny: { status: 'denied', message: 'approvals.decision.denied' },
+		cancel: { status: 'cancelled', message: 'approvals.decision.cancelled' },
+	} as const;
+	type ApprovalAction = keyof typeof decisions;
 
 	let pendingItems = $state<ApprovalRequest[]>([]);
 	let myRequests = $state<ApprovalRequest[]>([]);
@@ -33,13 +25,14 @@
 	let error = $state('');
 	let tab = $state<'pending' | 'my_requests'>('pending');
 	let selectedId = $state<number | null>(null);
-	let deciding = $state<'approve' | 'deny' | 'cancel' | null>(null);
+	let deciding = $state<ApprovalAction | null>(null);
 	let decideError = $state('');
-	let decideSuccess = $state('');
+	let queueNotice = $state('');
 	let comment = $state('');
 	let showDetail = $state(false); // mobile: true when a row is selected
-	let showNewRequestDialog = $state(false);
 
+	const session = approvalsCount.generation;
+	let loadVersion = 0;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 	let selectedRequest = $derived.by(() => {
@@ -48,19 +41,25 @@
 		return all.find(r => r.id === selectedId) ?? null;
 	});
 
+	function updateCount() {
+		approvalsCount.setForGeneration(session, countPendingApprovals(pendingItems, $user?.email ?? ''));
+	}
+
 	async function load() {
+		if (session !== approvalsCount.generation) return;
+		const version = ++loadVersion;
 		loading = true;
 		error = '';
 		try {
 			const data = await typedFetch<ApprovalsResponse>('/api/me/approvals');
-			pendingItems = data.pendingForMe ?? [];
-			myRequests = data.myRequests ?? [];
-			// ponytail: update rail badge singleton
-			approvalsCount.set(countPendingApprovals(pendingItems, $user?.email ?? ''));
+			if (version !== loadVersion || session !== approvalsCount.generation) return;
+			pendingItems = (data.pendingForMe ?? []).filter(isPersonalApproval);
+			myRequests = (data.myRequests ?? []).filter(isPersonalApproval);
+			updateCount();
 		} catch (e) {
-			error = parseError(e).message;
+			if (version === loadVersion) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (version === loadVersion) loading = false;
 		}
 	}
 
@@ -70,13 +69,14 @@
 	});
 
 	onDestroy(() => {
+		loadVersion++;
 		if (pollTimer !== null) clearInterval(pollTimer);
 	});
 
 	function selectRequest(id: number) {
 		selectedId = id;
 		decideError = '';
-		decideSuccess = '';
+		queueNotice = '';
 		comment = '';
 		showDetail = true;
 	}
@@ -86,86 +86,74 @@
 		selectedId = null;
 	}
 
-	async function handleDecide(decision: ApprovalDecision, narrowing?: DriveAccessDecisionInput) {
-		if (selectedId === null) return;
-		const action = actionForDecision(decision);
+	function finishDecision(id: number, action: ApprovalAction, notice: string, stale = false) {
+		// A poll started before the decision may still contain this pending row.
+		loadVersion++;
+		loading = false;
+		if (action === 'cancel') {
+			myRequests = stale ? myRequests.filter(r => r.id !== id)
+				: myRequests.map(r => r.id === id ? { ...r, status: 'cancelled' } : r);
+		} else {
+			pendingItems = pendingItems.filter(r => r.id !== id);
+			updateCount();
+		}
+		if (selectedId !== id) return;
+		queueNotice = notice;
+		handleBack();
+	}
+
+	async function handleDecide(action: ApprovalAction, narrowing?: DriveAccessDecisionInput) {
+		if (!selectedRequest || deciding !== null) return;
+		const { id, consumerType } = selectedRequest;
+		const releasingMail = action === 'approve' &&
+			(consumerType === 'mail.external_send' || consumerType === 'mail.group_moderation');
+		const cancel = action === 'cancel';
+		const path = cancel ? `/api/me/approvals/${id}/cancel` : `/api/me/approvals/${id}/decide`;
+		let reference = '';
 		deciding = action;
 		decideError = '';
-		decideSuccess = '';
+		queueNotice = '';
 		try {
-			if (action === 'cancel') {
-				// Engine-level cancel (spec §10.1) is its own endpoint — approval_request_cancel
-				// takes only an actor, no decision body. Previously this incorrectly POSTed
-				// decision:'cancel' to /decide, which only accepts approve/deny and always 400ed.
-				await typedFetch(`/api/me/approvals/${selectedId}/cancel`, {
-					method: 'POST',
-					onError: async (r) => {
-						const body = await r.json().catch(() => ({})) as Record<string, unknown>;
-						const code = String(body.code ?? '');
-						if (code === 'BZ125') return 'race'; // already decided/cancelled/not found
-						return `error:${r.status}`;
-					},
-				});
-			} else {
-				await typedFetch(`/api/me/approvals/${selectedId}/decide`, {
-					method: 'POST',
+			const result = await typedFetch<{ status: string }>(path, {
+				method: 'POST',
+				...(cancel ? {} : {
 					headers: { 'Content-Type': 'application/json' },
-					// Send the imperative `action` (approve/deny), not the past-tense
-					// `decision` (approved/denied) — the backend validates "approve"/"deny".
 					body: JSON.stringify({ decision: action, comment, ...(action === 'approve' ? narrowing : undefined) }),
-					onError: async (r) => {
-						const body = await r.json().catch(() => ({})) as Record<string, unknown>;
-						const code = String(body.code ?? '');
-						if (code === 'BZ108') return 'race'; // already decided/expired
-						if (code === 'BZ107') return 'notYours';
-						return `error:${r.status}`;
-					},
-				});
+				}),
+				onError: async (response) => {
+					if (releasingMail && response.status === 503) {
+						const operation = response.headers.get('x-operation-id') ?? '';
+						if (/^[0-9a-f]{32}$/.test(operation)) reference = operation;
+					}
+					return problemFromResponse(response);
+				},
+			});
+			if (result?.status === decisions[action].status) {
+				finishDecision(id, action, t(decisions[action].message));
+			} else if (selectedId === id) {
+				decideError = t('approvals.decision.unconfirmed');
 			}
-			// Success: show message, remove from pending, reload
-			decideSuccess = t(`approvals.decision.${decision}`);
-			// Remove from the relevant list
-			if (tab === 'pending') {
-				pendingItems = pendingItems.filter(r => r.id !== selectedId);
-			} else {
-				myRequests = myRequests.map((request) => request.id === selectedId ? { ...request, status: decision } : request);
-			}
-			approvalsCount.set(countPendingApprovals(pendingItems, $user?.email ?? ''));
-			selectedId = null;
-			showDetail = false;
-			// Reload for fresh state
-			setTimeout(load, 1000);
 		} catch (e) {
-			const msg = parseError(e).message;
-			if (msg === 'race') {
-				decideError = t('approvals.decision.race');
-				// Remove the row — it's no longer actionable
-				pendingItems = pendingItems.filter(r => r.id !== selectedId);
-				selectedId = null;
-				showDetail = false;
-			} else if (msg === 'notYours') {
-				decideError = t('approvals.decision.not_yours');
-			} else {
-				decideError = msg;
+			const code = e instanceof ProblemError ? e.code : '';
+			if (code === (cancel ? 'BZ125' : 'BZ108')) {
+				finishDecision(id, action, t('approvals.decision.race'), true);
+			} else if (selectedId === id) {
+				if (code === 'BZ107') decideError = t('approvals.decision.not_yours');
+				else if (releasingMail && code === 'BZ005') decideError = t('approvals.decision.blocked');
+				else if (reference) decideError = t('approvals.decision.delivery_unknown', { reference });
+				else decideError = t('approvals.decision.unconfirmed');
 			}
 		} finally {
 			deciding = null;
 		}
 	}
-
-	function handleHrSubmitted() {
-		showNewRequestDialog = false;
-		load();
-	}
 </script>
 
 <div class="aa-shell" class:aa-shell--detail={showDetail}>
 	<div class="aa-queue" class:aa-queue--hidden={showDetail}>
-		<div class="aa-queue__header">
-			<Button variant="secondary" size="sm" onclick={() => (showNewRequestDialog = true)}>
-				{t('approvals.hr.new_request_button')}
-			</Button>
-		</div>
+		{#if queueNotice}
+			<p class="aa-notice" role="status">{queueNotice}</p>
+		{/if}
 		<ApprovalQueue
 			{pendingItems}
 			{myRequests}
@@ -175,7 +163,7 @@
 			{error}
 			currentUserEmail={$user?.email ?? ''}
 			onSelect={selectRequest}
-			onTabChange={(newTab) => { tab = newTab; selectedId = null; showDetail = false; }}
+			onTabChange={(newTab) => { tab = newTab; queueNotice = ''; handleBack(); }}
 			onRetry={load}
 		/>
 	</div>
@@ -185,23 +173,16 @@
 			request={selectedRequest}
 			{deciding}
 			{decideError}
-			{decideSuccess}
 			{comment}
 			{tab}
 			onCommentChange={(v) => { comment = v; }}
-			onApprove={(narrowing) => handleDecide('approved', narrowing)}
-			onDeny={() => handleDecide('denied')}
-			onCancel={() => handleDecide('cancelled')}
+			onApprove={(narrowing) => handleDecide('approve', narrowing)}
+			onDeny={() => handleDecide('deny')}
+			onCancel={() => handleDecide('cancel')}
 			onBack={handleBack}
 		/>
 	</div>
 </div>
-
-<NewHrRequestDialog
-	open={showNewRequestDialog}
-	onClose={() => (showNewRequestDialog = false)}
-	onSubmitted={handleHrSubmitted}
-/>
 
 <style>
 	.aa-shell {
@@ -210,13 +191,6 @@
 		overflow: hidden;
 		background: var(--surface-card);
 	}
-	.aa-queue__header {
-		flex-shrink: 0;
-		padding: var(--space-2) var(--space-3);
-		border-bottom: 1px solid var(--border-subtle);
-		display: flex;
-		justify-content: flex-end;
-	}
 	.aa-queue {
 		flex: 0 0 auto;
 		width: clamp(260px, 36vw, 380px);
@@ -224,6 +198,12 @@
 		overflow: hidden;
 		display: flex;
 		flex-direction: column;
+	}
+	.aa-notice {
+		margin: 0;
+		padding: var(--space-3) var(--space-4);
+		font-size: var(--text-sm);
+		background: var(--surface-sunken);
 	}
 	.aa-detail {
 		flex: 1;

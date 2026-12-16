@@ -1,7 +1,7 @@
 //! Admin identity (F01) slice `scope-sets`: named governed scope containers.
-use super::{count as _count, deadline, done, envelope, invalid, s, sql, FAMILY};
-use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use super::{deadline, done, envelope, invalid, s, sql};
+use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
 /// `scope_sets.manage`: the only gate of every route in this slice.
 pub const SCOPE_SETS_MANAGE: [&str; 1] = ["scope_sets.manage"];
@@ -25,61 +25,6 @@ pub fn problem_of(error: &Rejection<StatementFailure>) -> Option<Problem> {
         status: v["status"].as_u64()? as u16,
         detail: v["detail"].as_str()?.to_owned(),
     })
-}
-
-/// Go's `%q` for the duplicate-name message: a double-quoted Go string literal.
-pub fn go_quote(text: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            '\u{fffd}' => out.push('\u{fffd}'),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if is_printable(c) => out.push(c),
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn is_printable(c: char) -> bool {
-    if c == ' ' {
-        return true;
-    }
-    if c.is_control() || c.is_whitespace() {
-        return false;
-    }
-    let u = c as u32;
-    !matches!(
-        u,
-        0x80..=0x9f
-            | 0xad
-            | 0x600..=0x605
-            | 0x61c
-            | 0x6dd
-            | 0x70f
-            | 0x8e2
-            | 0x180e
-            | 0x200b..=0x200f
-            | 0x202a..=0x202e
-            | 0x2060..=0x206f
-            | 0xe000..=0xf8ff
-            | 0xfeff
-            | 0xfff9..=0xfffb
-            | 0xf0000..=0x10ffff
-    )
 }
 
 fn set_json(row: &Row) -> Result<String, StatementFailure> {
@@ -107,15 +52,9 @@ pub async fn list(
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let rows = if setjoin_contracts::mutants::on("scopeset-unscoped") {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SETS_LIST_UNSCOPED, &[])
-            .await?
-    } else {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SETS_LIST, &[&user])
-            .await?
-    };
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SCOPE_SETS_LIST, &[&user])
+        .await?;
     let out = rows.iter().map(set_json).collect::<Result<Vec<_>, _>>()?;
     Ok(done(format!("[{}]", out.join(","))))
 }
@@ -127,15 +66,9 @@ pub async fn get(
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
     let user = admin.actor().get();
-    let rows = if setjoin_contracts::mutants::on("scopeset-unscoped") {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SET_GET_UNSCOPED, &[&id])
-            .await?
-    } else {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SET_GET, &[&user, &id])
-            .await?
-    };
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SCOPE_SET_GET, &[&user, &id])
+        .await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
@@ -165,43 +98,6 @@ pub async fn get(
     ))))
 }
 
-/// Go's `RequireReason`: whether `scope_sets` is a reason-required audit area.
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    let area = "scope_sets";
-    factory
-        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
-/// The durable `sensitive_action.reason_missing` row Go writes before its 400.
-pub async fn missing_reason(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    operation: [u8; 16],
-) {
-    let actor = user.user().get();
-    let perm = "scope_sets.manage";
-    let env = envelope(user.user(), user.generation(), operation, ip);
-    let _ = factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MISSING_REASON_AUDIT,
-            &[&actor, &ip, &perm],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "reason_missing",
-            }),
-            |rows| _count(&rows).map(|_| ()),
-        )
-        .await;
-}
-
 fn verdict(rows: &[Row], success: &[u64]) -> Result<u16, StatementFailure> {
     let text: String = rows
         .first()
@@ -216,13 +112,6 @@ fn verdict(rows: &[Row], success: &[u64]) -> Result<u16, StatementFailure> {
             message: text,
         }),
         _ => Err(invalid()),
-    }
-}
-
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
     }
 }
 
@@ -249,7 +138,6 @@ pub async fn create(
             deadline(),
             &sql::SCOPE_SET_CREATE,
             &[&name, &domain, &description, &ip],
-            Some(command("scope_set_create")),
             |rows, _audited| match rows.as_slice() {
                 [row] => match row.try_get::<_, Option<i64>>(0).map_err(|_| invalid())? {
                     Some(id) => Ok(id),
@@ -288,7 +176,6 @@ pub async fn update(
             deadline(),
             &sql::SCOPE_SET_UPDATE,
             &[&id, &name, &description, &ip],
-            Some(command("scope_set_update")),
             |rows, _audited| match rows.as_slice() {
                 [row] => {
                     if row.try_get::<_, bool>(0).map_err(|_| invalid())? {
@@ -327,7 +214,6 @@ pub async fn delete(
             deadline(),
             &sql::SCOPE_SET_DELETE,
             &[&id, &ip],
-            Some(command("scope_set_delete")),
             |rows, _audited| verdict(&rows, &[204]).map(|_| ()),
         )
         .await
@@ -357,7 +243,6 @@ pub async fn add_member(
             deadline(),
             &sql::SCOPE_SET_MEMBER_ADD,
             &[&set, &member_type, &member, &ip],
-            Some(command("scope_set_member_add")),
             |rows, _audited| verdict(&rows, &[200, 201]),
         )
         .await
@@ -386,7 +271,6 @@ pub async fn remove_member(
             deadline(),
             &sql::SCOPE_SET_MEMBER_REMOVE,
             &[&set, &member_type, &member, &ip],
-            Some(command("scope_set_member_remove")),
             |rows, _audited| verdict(&rows, &[204]).map(|_| ()),
         )
         .await

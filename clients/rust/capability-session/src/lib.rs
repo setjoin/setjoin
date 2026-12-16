@@ -27,6 +27,9 @@ pub fn normalize_profile(profile: Option<&str>) -> String {
     }
 }
 
+const RETIRED_DEVICE_KEY: &str = "recovery_device_id_v1";
+const RETIRED_WITNESSES: &str = "continuity-token:";
+
 #[derive(Default)]
 pub struct CapabilitySession {
     guard: Option<Arc<GuardCore>>,
@@ -46,13 +49,20 @@ impl CapabilitySession {
         self.offline = None;
         self.guard = None;
         let core = GuardCore::new_with_keystore(db_path, store, reason)?;
+        // Independent stores may be interrupted between unlock and mail open.
+        // Retrying this one statement does not depend on a mail version marker.
+        core.meta_retire(RETIRED_DEVICE_KEY, RETIRED_WITNESSES)?;
         self.guard = Some(core);
         Ok(true)
     }
 
     /// Open or provision the vault using the platform OS keystore (Model M).
     pub fn open(&mut self, db_path: String, reason: &str) -> Result<bool, SessionError> {
-        self.open_keystore(db_path, guard_core::securestore::platform_secure_store(), reason)
+        self.open_keystore(
+            db_path,
+            guard_core::securestore::platform_secure_store(),
+            reason,
+        )
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -76,7 +86,7 @@ impl CapabilitySession {
             return Ok(core.clone());
         }
         let guard = self.guard_core()?;
-        let core = OfflineCore::new(guard);
+        let core = OfflineCore::for_shell(guard);
         self.offline = Some(core.clone());
         Ok(core)
     }
@@ -89,9 +99,17 @@ impl CapabilitySession {
     }
 
     pub fn secure_set(&self, key: String, value: String) -> Result<(), SessionError> {
-        self.guard_core()?
-            .meta_set(key, value)
-            .map_err(SessionError::Guard)
+        let guard = self.guard_core()?;
+        if key == RETIRED_DEVICE_KEY
+            || key
+                .strip_prefix(RETIRED_WITNESSES)
+                .is_some_and(|suffix| !suffix.is_empty())
+        {
+            return Err(SessionError::Guard(guard_core::GuardError::Database(
+                "retired device key".into(),
+            )));
+        }
+        guard.meta_set(key, value).map_err(SessionError::Guard)
     }
 
     pub fn secure_remove(&self, key: String) -> Result<(), SessionError> {
@@ -169,90 +187,22 @@ impl CapabilitySession {
             .map_err(map_offline)
     }
 
-    pub fn recovery_write_begin(
-        &mut self,
-        app_key: String,
-        sha256: String,
-        size: u64,
-    ) -> Result<String, SessionError> {
+    /// The shell never supplies an application key for cache operations.
+    pub fn attachment_offset(&mut self, sha: &str, size: u64) -> Result<Option<u64>, SessionError> {
         self.offline_core()?
-            .blob_write_begin(app_key, sha256, size)
+            .attachment_offset("mail", sha, size)
             .map_err(map_offline)
     }
 
-    pub fn recovery_write_chunk(
+    pub fn append_attachment(
         &mut self,
-        app_key: String,
-        handle: String,
+        sha: &str,
+        size: u64,
         offset: u64,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> Result<u64, SessionError> {
         self.offline_core()?
-            .blob_write_chunk(app_key, handle, offset, bytes)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_write_commit(
-        &mut self,
-        app_key: String,
-        handle: String,
-    ) -> Result<String, SessionError> {
-        self.offline_core()?
-            .blob_write_commit(app_key, handle)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_write_abort(
-        &mut self,
-        app_key: String,
-        handle: String,
-    ) -> Result<(), SessionError> {
-        self.offline_core()?
-            .blob_write_abort(app_key, handle)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_read_open(
-        &mut self,
-        app_key: String,
-        sha256: String,
-    ) -> Result<String, SessionError> {
-        self.offline_core()?
-            .blob_read_open(app_key, sha256)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_read_chunk(
-        &mut self,
-        app_key: String,
-        handle: String,
-        offset: u64,
-        length: u32,
-    ) -> Result<Vec<u8>, SessionError> {
-        self.offline_core()?
-            .blob_read_chunk(app_key, handle, offset, length)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_read_close(
-        &mut self,
-        app_key: String,
-        handle: String,
-    ) -> Result<(), SessionError> {
-        self.offline_core()?
-            .blob_read_close(app_key, handle)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_ref(&mut self, app_key: String, sha256: String) -> Result<u64, SessionError> {
-        self.offline_core()?
-            .blob_ref(app_key, sha256)
-            .map_err(map_offline)
-    }
-
-    pub fn recovery_unref(&mut self, app_key: String, sha256: String) -> Result<u64, SessionError> {
-        self.offline_core()?
-            .blob_unref(app_key, sha256)
+            .append_attachment("mail", sha, size, offset, bytes)
             .map_err(map_offline)
     }
 }

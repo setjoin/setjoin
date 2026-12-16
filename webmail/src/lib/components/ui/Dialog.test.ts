@@ -3,13 +3,41 @@ import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Dialog from './Dialog.svelte';
+import dialogSource from './Dialog.svelte?raw';
 
 const body = createRawSnippet(() => ({ render: () => '<p>Body text</p>' }));
 const footerButtons = createRawSnippet(() => ({
 	render: () => '<div><button>Cancel</button><button>Save</button></div>'
 }));
 
+function dialogRules() {
+	const sheet = new CSSStyleSheet();
+	sheet.replaceSync(dialogSource.split('<style>')[1].split('</style>')[0]);
+	return Array.from(sheet.cssRules);
+}
+
 describe('Dialog', () => {
+	it('keeps dialog text and controls opaque throughout both entrance animations', () => {
+		const rules = dialogRules();
+		for (const selector of ['.sj-dialog-backdrop', '.sj-dialog']) {
+			const owner = rules.find((rule): rule is CSSStyleRule =>
+				rule instanceof CSSStyleRule && rule.selectorText === selector);
+			expect(owner?.style.opacity || '1', selector).toBe('1');
+			const animation = rules.find((rule): rule is CSSKeyframesRule =>
+				rule instanceof CSSKeyframesRule && owner?.style.animation.split(/\s+/).includes(rule.name) === true);
+			expect(animation?.cssRules.length, selector).toBeGreaterThan(0);
+			for (const frame of Array.from(animation!.cssRules) as CSSKeyframeRule[]) {
+				expect(frame.style.opacity || '1', selector).toBe('1');
+			}
+		}
+	});
+
+	it('switches enabled ghost labels and their background together with the footer theme', () => {
+		const rule = dialogRules().find((r): r is CSSStyleRule =>
+			r instanceof CSSStyleRule && r.selectorText === '.sj-dialog__footer :global(.sj-btn--ghost:enabled)');
+		expect(rule?.style.transitionProperty).toBe('border-color');
+	});
+
 	it('renders title, body and footer when open', () => {
 		render(Dialog, { open: true, title: 'Delete message', children: body, footer: footerButtons });
 		expect(screen.getByRole('dialog')).toBeTruthy();

@@ -12,6 +12,7 @@
                                           Optional LANE_QUEUE_POLL / LANE_QUEUE_SETTLE / LANE_QUEUE_CAP in seconds.
 
 Tests: python3 scripts/ci/test-lane-job-gate.py"""
+
 import json
 import os
 import subprocess
@@ -41,11 +42,18 @@ QUEUE_CAT_FILE_TIMEOUT_S = 15
 QUEUE_FETCH_TIMEOUT_S = 60
 QUEUE_FOR_EACH_TIMEOUT_S = 30
 # One GitHub REST lookup per later ref (failed_later_from_api), at most QUEUE_MAX_BATCH of them per poll.
-QUEUE_RUN_LOOKUP_TIMEOUT_S = 15  # the hard bound: subprocess.run kills the curl child at this timeout
+QUEUE_RUN_LOOKUP_TIMEOUT_S = (
+    15  # the hard bound: subprocess.run kills the curl child at this timeout
+)
 QUEUE_RUN_CURL_MAX_TIME_S = 12  # curl's own cap, inside the hard bound
-QUEUE_POLL_WORST_IO_S = (QUEUE_LS_REMOTE_TIMEOUT_S + QUEUE_GIT_INIT_TIMEOUT_S + QUEUE_CAT_FILE_TIMEOUT_S
-                         + QUEUE_FETCH_TIMEOUT_S + QUEUE_FOR_EACH_TIMEOUT_S
-                         + QUEUE_MAX_BATCH * QUEUE_RUN_LOOKUP_TIMEOUT_S)
+QUEUE_POLL_WORST_IO_S = (
+    QUEUE_LS_REMOTE_TIMEOUT_S
+    + QUEUE_GIT_INIT_TIMEOUT_S
+    + QUEUE_CAT_FILE_TIMEOUT_S
+    + QUEUE_FETCH_TIMEOUT_S
+    + QUEUE_FOR_EACH_TIMEOUT_S
+    + QUEUE_MAX_BATCH * QUEUE_RUN_LOOKUP_TIMEOUT_S
+)
 QUEUE_SETUP_MARGIN_S = 300
 QUEUE_JOB_TIMEOUT_S = 110 * 60
 QUEUE_REF_PREFIX = "refs/heads/gh-readonly-queue/main/"
@@ -72,7 +80,12 @@ def verdict(needs, event):
     workflow_dispatch can never be green with any other mode (a skipped or mis-planned queue run is red,
     and so is mode=gone: the entry left the queue, nothing ran)."""
     plan = needs.get("plan", {})
-    debug = plan.get("outputs", {}).get("debug") == "true"
+    flag = plan.get("outputs", {}).get("debug")
+    if flag not in ("true", "false") or (
+        flag == "true" and event != "workflow_dispatch"
+    ):
+        return f"invalid debug flag {flag!r} for {event}"
+    debug = flag == "true"
     mode = plan.get("outputs", {}).get("mode", "")
     allowed = {"push": {"cache"}, "schedule": {"full", "skip"}}.get(event, {"full"})
     if mode not in allowed:
@@ -85,9 +98,14 @@ def verdict(needs, event):
         required = CACHE_JOBS
     else:
         required = {"plan"}
-    results = {name: job["result"] for name, job in needs.items()}
+    required = required | {"queue"}
+    results = {name: job.get("result") for name, job in needs.items()}
     print("debug" if debug else mode, "job results", results)
-    bad = {n: r for n, r in results.items() if r in ("failure", "cancelled") or (n in required and r != "success")}
+    bad = {
+        n: r
+        for n, r in results.items()
+        if r in ("failure", "cancelled") or (n in required and r != "success")
+    }
     missing = sorted(required - set(results))
     if bad or missing:
         return f"{bad} missing={missing}"
@@ -114,8 +132,21 @@ def queue_role(own_ref, own_sha, remote, later, waited_s, *, enabled, settle_s, 
     return "head"
 
 
-def wait_for_role(own_ref, own_sha, *, enabled, poll_s, settle_s, cap_s, ls_remote, descendants, failed_later,
-                  sleep, now, log):
+def wait_for_role(
+    own_ref,
+    own_sha,
+    *,
+    enabled,
+    poll_s,
+    settle_s,
+    cap_s,
+    ls_remote,
+    descendants,
+    failed_later,
+    sleep,
+    now,
+    log,
+):
     """Poll until queue_role is not wait. ls_remote() -> {ref: sha} or None; descendants(own_sha, remote, may_start)
     -> set or None (may_start() is False once the cap is reached; descendants then returns None without more git).
     descendants runs only when the queued sha set changed since the last answer, or the last answer was None.
@@ -138,8 +169,14 @@ def wait_for_role(own_ref, own_sha, *, enabled, poll_s, settle_s, cap_s, ls_remo
         if now() - start >= cap_s:
             return "head"  # capped: no further git call starts; the entry runs the full lane
         remote = ls_remote()
-        waited = now() - start  # the clock is read after each call: a slow call can cross the cap
-        if remote is not None and remote.get(own_ref) == own_sha and settle_s <= waited < cap_s:
+        waited = (
+            now() - start
+        )  # the clock is read after each call: a slow call can cross the cap
+        if (
+            remote is not None
+            and remote.get(own_ref) == own_sha
+            and settle_s <= waited < cap_s
+        ):
             key = tuple(sorted(remote.items()))
             if key != last_key or later is None:
                 later = descendants(own_sha, remote, may_start)
@@ -154,26 +191,48 @@ def wait_for_role(own_ref, own_sha, *, enabled, poll_s, settle_s, cap_s, ls_remo
                 failed_state = "unknown"
             else:
                 failed_state = "ok"
-                excluded = sorted(r for r in later if r in remote and remote[r] in answer)
+                excluded = sorted(
+                    r for r in later if r in remote and remote[r] in answer
+                )
                 live = {r for r in later if r not in excluded}
-        role = queue_role(own_ref, own_sha, remote, live, waited,
-                          enabled=True, settle_s=settle_s, cap_s=cap_s)
+        role = queue_role(
+            own_ref,
+            own_sha,
+            remote,
+            live,
+            waited,
+            enabled=True,
+            settle_s=settle_s,
+            cap_s=cap_s,
+        )
         successors = sorted(r for r in (remote or {}) if r.endswith("-" + own_sha))
-        excluded_txt = ", ".join(f"{r} sha={remote[r]} conclusion={answer[remote[r]]}" for r in excluded)
-        log(f"queue-role={role} waited={int(waited)}s entry={own_ref} sha={own_sha[:12]} "
+        excluded_txt = ", ".join(
+            f"{r} sha={remote[r]} conclusion={answer[remote[r]]}" for r in excluded
+        )
+        log(
+            f"queue-role={role} waited={int(waited)}s entry={own_ref} sha={own_sha[:12]} "
             f"ancestry_later={sorted(later) if later is not None else 'unknown'} "
             f"name_successors={successors or 'none'} failed_later={failed_state} "
-            f"excluded_failed=[{excluded_txt}]")
+            f"excluded_failed=[{excluded_txt}]"
+        )
         if role != "wait":
             return role
-        sleep(min(poll_s, cap_s - waited))  # wait only happens below the cap, so this is positive
+        sleep(
+            min(poll_s, cap_s - waited)
+        )  # wait only happens below the cap, so this is positive
 
 
 def _git(args, timeout):
     """Run git with no prompts. Return stdout, or None on any failure (exit, timeout, missing git)."""
     try:
-        done = subprocess.run(["git", *args], check=False, timeout=timeout, capture_output=True, text=True,
-                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        done = subprocess.run(
+            ["git", *args],
+            check=False,
+            timeout=timeout,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     return done.stdout if done.returncode == 0 else None
@@ -181,7 +240,9 @@ def _git(args, timeout):
 
 def ls_remote_queue(url):
     """Anonymous ls-remote of the queue branches of a public repo (no API, no token). None on failure."""
-    out = _git(["ls-remote", url, QUEUE_REF_PREFIX + "*"], timeout=QUEUE_LS_REMOTE_TIMEOUT_S)
+    out = _git(
+        ["ls-remote", url, QUEUE_REF_PREFIX + "*"], timeout=QUEUE_LS_REMOTE_TIMEOUT_S
+    )
     if out is None:
         return None
     remote = {}
@@ -217,15 +278,45 @@ def descendants_of(own_ref, own_sha, remote, git_dir, url, may_start=lambda: Tru
 
     try:
         git(["init", "-q", "--bare", git_dir], QUEUE_GIT_INIT_TIMEOUT_S)
-        git(["-C", git_dir, "fetch", "-q", "--prune", "--no-tags", f"--depth={QUEUE_FETCH_DEPTH}",
-             "--filter=tree:0", url, f"+{QUEUE_REF_PREFIX}*:refs/q/*"], QUEUE_FETCH_TIMEOUT_S)
-        git(["-C", git_dir, "cat-file", "-e", own_sha + "^{commit}"], QUEUE_CAT_FILE_TIMEOUT_S)
+        git(
+            [
+                "-C",
+                git_dir,
+                "fetch",
+                "-q",
+                "--prune",
+                "--no-tags",
+                f"--depth={QUEUE_FETCH_DEPTH}",
+                "--filter=tree:0",
+                url,
+                f"+{QUEUE_REF_PREFIX}*:refs/q/*",
+            ],
+            QUEUE_FETCH_TIMEOUT_S,
+        )
+        git(
+            ["-C", git_dir, "cat-file", "-e", own_sha + "^{commit}"],
+            QUEUE_CAT_FILE_TIMEOUT_S,
+        )
         # for-each-ref --contains lists the refs whose tip has own_sha as an ancestor (own_sha itself included).
-        listed = git(["-C", git_dir, "for-each-ref", "--contains", own_sha, "--format=%(refname)", "refs/q/"],
-                     QUEUE_FOR_EACH_TIMEOUT_S)
+        listed = git(
+            [
+                "-C",
+                git_dir,
+                "for-each-ref",
+                "--contains",
+                own_sha,
+                "--format=%(refname)",
+                "refs/q/",
+            ],
+            QUEUE_FOR_EACH_TIMEOUT_S,
+        )
     except _Unknown:
         return None
-    names = {QUEUE_REF_PREFIX + line[len("refs/q/"):] for line in listed.splitlines() if line.startswith("refs/q/")}
+    names = {
+        QUEUE_REF_PREFIX + line[len("refs/q/") :]
+        for line in listed.splitlines()
+        if line.startswith("refs/q/")
+    }
     return {r for r in names if r != own_ref and r in remote}
 
 
@@ -241,15 +332,34 @@ def failed_later_from_api(shas, may_start, *, repo, token, run_cmd=subprocess.ru
     for sha in shas:
         if not may_start():
             return None
-        url = (f"https://api.github.com/repos/{repo}/actions/workflows/{QUEUE_RUN_WORKFLOW}/runs"
-               f"?event=merge_group&head_sha={sha}&per_page=5")
-        headers = (f"Authorization: Bearer {token}\n"
-                   "Accept: application/vnd.github+json\n"
-                   "X-GitHub-Api-Version: 2022-11-28\n")
-        argv = ["curl", "-sS", "--fail", "--max-time", str(QUEUE_RUN_CURL_MAX_TIME_S), "-H", "@-", url]
+        url = (
+            f"https://api.github.com/repos/{repo}/actions/workflows/{QUEUE_RUN_WORKFLOW}/runs"
+            f"?event=merge_group&head_sha={sha}&per_page=5"
+        )
+        headers = (
+            f"Authorization: Bearer {token}\n"
+            "Accept: application/vnd.github+json\n"
+            "X-GitHub-Api-Version: 2022-11-28\n"
+        )
+        argv = [
+            "curl",
+            "-sS",
+            "--fail",
+            "--max-time",
+            str(QUEUE_RUN_CURL_MAX_TIME_S),
+            "-H",
+            "@-",
+            url,
+        ]
         try:
-            done = run_cmd(argv, input=headers, capture_output=True, text=True,
-                           timeout=QUEUE_RUN_LOOKUP_TIMEOUT_S, check=False)
+            done = run_cmd(
+                argv,
+                input=headers,
+                capture_output=True,
+                text=True,
+                timeout=QUEUE_RUN_LOOKUP_TIMEOUT_S,
+                check=False,
+            )
             if done.returncode != 0:
                 return None
             body = json.loads(done.stdout)
@@ -257,7 +367,14 @@ def failed_later_from_api(shas, may_start, *, repo, token, run_cmd=subprocess.ru
             newest = max(runs, key=lambda run: run["id"], default=None)
             status = newest["status"] if newest is not None else None
             conclusion = newest.get("conclusion") if newest is not None else None
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ):
             return None
         if status == "completed" and conclusion != "success":
             failed[sha] = str(conclusion)
@@ -272,13 +389,19 @@ def queue_role_cli(env):
     git_dir = os.path.join(env.get("RUNNER_TEMP") or tempfile.gettempdir(), "q.git")
     token = env.get("GH_TOKEN", "")
     return wait_for_role(
-        own_ref, own_sha, enabled=True,
+        own_ref,
+        own_sha,
+        enabled=True,
         poll_s=int(env.get("LANE_QUEUE_POLL", QUEUE_POLL_S)),
         settle_s=int(env.get("LANE_QUEUE_SETTLE", QUEUE_SETTLE_S)),
         cap_s=int(env.get("LANE_QUEUE_CAP", QUEUE_CAP_S)),
         ls_remote=lambda: ls_remote_queue(url),
-        descendants=lambda sha, remote, may_start: descendants_of(own_ref, sha, remote, git_dir, url, may_start),
-        failed_later=lambda shas, may_start: failed_later_from_api(shas, may_start, repo=repo, token=token),
+        descendants=lambda sha, remote, may_start: descendants_of(
+            own_ref, sha, remote, git_dir, url, may_start
+        ),
+        failed_later=lambda shas, may_start: failed_later_from_api(
+            shas, may_start, repo=repo, token=token
+        ),
         sleep=time.sleep,
         now=time.monotonic,
         log=lambda msg: print(msg, file=sys.stderr),
@@ -287,8 +410,13 @@ def queue_role_cli(env):
 
 def main(argv):
     if len(argv) >= 3 and argv[1] == "mode":
-        print(mode_for(argv[2], int(argv[3]) if len(argv) > 3 else None,
-                       queue_role=os.environ.get("QUEUE_ROLE") or "head"))
+        print(
+            mode_for(
+                argv[2],
+                int(argv[3]) if len(argv) > 3 else None,
+                queue_role=os.environ.get("QUEUE_ROLE") or "head",
+            )
+        )
         return 0
     if len(argv) == 2 and argv[1] == "verdict":
         reason = verdict(json.loads(os.environ["NEEDS"]), os.environ["EVENT"])

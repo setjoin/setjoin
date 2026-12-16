@@ -47,6 +47,7 @@
   } from '$lib/onboarding/host';
   import { installWipeHandler, installCapsHandler } from '$lib/offline/wipe';
   import { registerOfflineMail } from '$lib/offline/boot';
+  import { setPushSessionReady } from '$lib/jmap/websocket';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
   import { createAgentPendingSyncAdapter } from '$lib/sync/webmail/adapters/agentPending';
   import { installPushActionHandler } from '$lib/native/pushAction.svelte';
@@ -133,6 +134,13 @@
     }).then(list => {
       touPendingList = list;
     }).catch(() => { /* leave null — original blocked-request error is already surfaced */ });
+  });
+
+  // /auth/me also succeeds while terms or risk verification blocks JMAP.
+  // Gate member push before the shell and its children subscribe. Guests
+  // retain their independent transport and do not need a member session.
+  $effect.pre(() => {
+    setPushSessionReady($authenticated && (guestSession || $jmapSession !== null));
   });
 
   // Offline caps are authenticated user state. Installing this while logged

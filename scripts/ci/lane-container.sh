@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lane-container.sh CMD...: run CMD as root in the lane image ($LANE_IMAGE) on the host network
 # with the Docker socket. Workspace, $HOME and /tmp sit at identical paths, so the bind mounts of
-# the sibling containers the oracles start resolve on the host. Lane, cargo, and server-rust
+# the sibling containers the tests start resolve on the host. Lane, cargo, and server-rust
 # variables pass through; ownership goes back to the runner user on exit.
 set -uo pipefail
 : "${LANE_IMAGE:?}" "${LANE_OWNER:?}" "${LANE_CACHE:?}"
@@ -9,7 +9,7 @@ name="setjoin-lane-run-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${LANE_J
 docker rm -f "$name" >/dev/null 2>&1 || true
 env_args=()
 for var in $(compgen -e); do
-  case "$var" in LANE_*|GITHUB_RUN_ID|GITHUB_RUN_ATTEMPT|CARGO_*|SERVER_RUST_*|GOFREE_*|PGPASSWORD|PEBBLE_BIN|RUSTFLAGS|LLVM_PROFILE_FILE) env_args+=(-e "$var") ;; esac
+  case "$var" in LANE_*|GITHUB_RUN_ID|GITHUB_RUN_ATTEMPT|CARGO_*|SERVER_RUST_*|GOFREE_AIRGAP_FIXTURE_ROOT|PGPASSWORD|PEBBLE_BIN|RUSTFLAGS|LLVM_PROFILE_FILE) env_args+=(-e "$var") ;; esac
 done
 # Pebble (Go) resolves the HTTP-01 hostnames of the ACME tests through the system resolver. Go does
 # not apply the RFC 6761 `*.localhost` rule, so on GitHub runners (Azure DNS) `alt.localhost` fails

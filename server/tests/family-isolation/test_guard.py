@@ -13,6 +13,67 @@ GUARD = (
 
 
 class FamilyIsolation(unittest.TestCase):
+    def test_retired_host_and_misplaced_adapters_are_rejected(self):
+        for directory, name, message in (
+            ("bins/gateway", "different-name", "retired front door"),
+            ("crates/elsewhere", "setjoin-gateway", "retired front door"),
+            ("crates/elsewhere", "setjoin-worker-adapters", "adapter location"),
+            ("crates/admin-adapters", "different-name", "adapter location"),
+        ):
+            with (
+                self.subTest(directory=directory, name=name),
+                tempfile.TemporaryDirectory(prefix="host-boundary-") as tmp,
+            ):
+                root = pathlib.Path(tmp)
+                crate = root / directory
+                (crate / "src").mkdir(parents=True)
+                (crate / "src/lib.rs").write_text("")
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
+                )
+                (root / "Cargo.toml").write_text(
+                    f'[workspace]\nresolver = "2"\nmembers = ["{directory}"]\n'
+                )
+                result = subprocess.run(
+                    ["python3", str(GUARD), str(root)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_domain_cannot_import_host_adapter_via_alias(self):
+        with tempfile.TemporaryDirectory(prefix="adapter-layer-") as tmp:
+            root = pathlib.Path(tmp)
+            for directory, name in (
+                ("crates/http-adapters", "setjoin-http-adapters"),
+                ("crates/domains/mail", "mail"),
+            ):
+                crate = root / directory
+                (crate / "src").mkdir(parents=True)
+                (crate / "src/lib.rs").write_text("")
+                (crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
+                )
+            with (root / "crates/domains/mail/Cargo.toml").open("a") as manifest:
+                manifest.write(
+                    '[dependencies]\nhttp = { package = "setjoin-http-adapters", '
+                    'path = "../../http-adapters" }\n'
+                )
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\n'
+                'members = ["crates/http-adapters", "crates/domains/mail"]\n'
+            )
+            result = subprocess.run(
+                ["python3", str(GUARD), str(root)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mail -> setjoin-http-adapters", result.stderr)
+
     def test_cross_family_dependency_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="gofree-t1-family-") as tmp:
             root = pathlib.Path(tmp)
@@ -358,18 +419,18 @@ class FamilyIsolation(unittest.TestCase):
                 "[dependencies]\n"
                 'setjoin-pg = { path = "../pg", features = ["mint"] }\n'
             )
-            gw = root / "bins/gateway"
-            (gw / "src").mkdir(parents=True)
-            (gw / "src/lib.rs").write_text("")
-            (gw / "Cargo.toml").write_text(
-                '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
+            adapter = root / "crates/http-adapters"
+            (adapter / "src").mkdir(parents=True)
+            (adapter / "src/lib.rs").write_text("")
+            (adapter / "Cargo.toml").write_text(
+                '[package]\nname = "setjoin-http-adapters"\nversion = "0.1.0"\n'
                 "[dependencies]\n"
                 'setjoin-pg = { path = "../../crates/pg", '
                 'features = ["worker-pool"] }\n'
             )
             (root / "Cargo.toml").write_text(
                 '[workspace]\nresolver = "2"\n'
-                'members = ["crates/pg", "crates/authz", "bins/gateway"]\n'
+                'members = ["crates/pg", "crates/authz", "crates/http-adapters"]\n'
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
@@ -381,7 +442,7 @@ class FamilyIsolation(unittest.TestCase):
 
     def test_binaries_cannot_enable_setjoin_pg_mint_feature(self):
         for pkg_dir, pkg_name in (
-            ("bins/gateway", "setjoin-gateway"),
+            ("crates/http-adapters", "setjoin-http-adapters"),
             ("bins/auth", "setjoin-auth"),
             ("bins/setjoind", "setjoind"),
         ):
@@ -426,12 +487,12 @@ class FamilyIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pg-mint-witness-") as tmp:
             root = pathlib.Path(tmp)
             (root / "Cargo.toml").write_text(
-                '[workspace]\nresolver = "2"\nmembers = ["crates/*", "bins/*"]\n'
+                '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n'
             )
             for path, name in (
                 ("crates/pg-mint", "setjoin-pg-mint"),
                 ("crates/pg", "setjoin-pg"),
-                ("bins/gateway", "setjoin-gateway"),
+                ("crates/http-adapters", "setjoin-http-adapters"),
             ):
                 package = root / path
                 (package / "src").mkdir(parents=True)
@@ -439,7 +500,7 @@ class FamilyIsolation(unittest.TestCase):
                 (package / "Cargo.toml").write_text(
                     f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
                 )
-            with (root / "bins/gateway/Cargo.toml").open("a") as manifest:
+            with (root / "crates/http-adapters/Cargo.toml").open("a") as manifest:
                 manifest.write(
                     "[dev-dependencies]\n"
                     'marker = { package = "setjoin-pg-mint", path = "../../crates/pg-mint" }\n'
@@ -455,7 +516,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(
-                "forbidden pg mint witness dependency in setjoin-gateway", result.stderr
+                "forbidden pg mint witness dependency in setjoin-http-adapters", result.stderr
             )
             self.assertIn(
                 "forbidden pg mint witness reexport in crates/pg/src/lib.rs",
@@ -513,7 +574,9 @@ class FamilyIsolation(unittest.TestCase):
         for pkg_dir, pkg_name, allowed in (
             ("bins/auth", "setjoin-auth", True),
             ("bins/setjoind", "setjoind", True),
-            ("bins/gateway", "setjoin-gateway", False),
+            ("crates/http-adapters", "setjoin-http-adapters", False),
+            ("crates/admin-adapters", "setjoin-admin-adapters", False),
+            ("crates/worker-adapters", "setjoin-worker-adapters", False),
             ("crates/domains/alpha", "alpha", False),
         ):
             with (
@@ -578,11 +641,11 @@ class FamilyIsolation(unittest.TestCase):
                     '[package]\nname = "setjoin-identity"\nversion = "0.1.0"\n'
                     "[features]\nin-process-authority = []\n"
                 )
-                gw = root / "bins/gateway"
-                (gw / "src").mkdir(parents=True)
-                (gw / "src/lib.rs").write_text("")
-                (gw / "Cargo.toml").write_text(
-                    '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
+                adapter = root / "crates/http-adapters"
+                (adapter / "src").mkdir(parents=True)
+                (adapter / "src/lib.rs").write_text("")
+                (adapter / "Cargo.toml").write_text(
+                    '[package]\nname = "setjoin-http-adapters"\nversion = "0.1.0"\n'
                     f"[features]\n{feat_line}\n"
                     "[dependencies]\n"
                     'id_alias = { package = "setjoin-identity", '
@@ -590,7 +653,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 (root / "Cargo.toml").write_text(
                     '[workspace]\nresolver = "2"\n'
-                    'members = ["crates/domains/identity", "bins/gateway"]\n'
+                    'members = ["crates/domains/identity", "crates/http-adapters"]\n'
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
@@ -601,11 +664,11 @@ class FamilyIsolation(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(
                     'forbidden setjoin-identity feature "in-process-authority" '
-                    "forwarded by setjoin-gateway",
+                    "forwarded by setjoin-http-adapters",
                     result.stderr,
                 )
 
-    def test_in_process_source_ban_covers_domains_and_gateway_but_allows_issuance(self):
+    def test_in_process_source_ban_covers_domains_and_adapters_but_allows_issuance(self):
         bad_cases = [
             (
                 "crates/domains/alpha",
@@ -622,8 +685,29 @@ class FamilyIsolation(unittest.TestCase):
                 "in_process",
             ),
             (
-                "bins/gateway",
-                "setjoin-gateway",
+                "crates/http-adapters",
+                "setjoin-http-adapters",
+                "src/lib.rs",
+                "fn f() { let _ = ClientProof::in_process(); }",
+                "ClientProof::in_process",
+            ),
+            (
+                "crates/admin-adapters",
+                "setjoin-admin-adapters",
+                "src/lib.rs",
+                "fn f() { let _ = ClientProof::in_process(); }",
+                "ClientProof::in_process",
+            ),
+            (
+                "crates/worker-adapters",
+                "setjoin-worker-adapters",
+                "src/lib.rs",
+                "fn f() { let _ = ClientProof::in_process(); }",
+                "ClientProof::in_process",
+            ),
+            (
+                "bins/setjoind",
+                "setjoind",
                 "src/lib.rs",
                 "fn f() { let _ = ClientProof::in_process(); }",
                 "ClientProof::in_process",
@@ -655,7 +739,7 @@ class FamilyIsolation(unittest.TestCase):
                 self.assertIn(expected, result.stderr)
 
         # Defining pub fn in_process() inside identity/src/issuance.rs is allowed,
-        # and is_in_process() in gateway is allowed.
+        # and is_in_process() in an adapter is allowed.
         with tempfile.TemporaryDirectory(prefix="gofree-t1-inproc-ok-") as tmp:
             root = pathlib.Path(tmp)
             ident = root / "crates/domains/identity"
@@ -665,15 +749,15 @@ class FamilyIsolation(unittest.TestCase):
             (ident / "Cargo.toml").write_text(
                 '[package]\nname = "setjoin-identity"\nversion = "0.1.0"\n'
             )
-            gw = root / "bins/gateway"
-            (gw / "src").mkdir(parents=True)
-            (gw / "src/lib.rs").write_text("pub fn check() -> bool { is_in_process() }")
-            (gw / "Cargo.toml").write_text(
-                '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
+            adapter = root / "crates/http-adapters"
+            (adapter / "src").mkdir(parents=True)
+            (adapter / "src/lib.rs").write_text("pub fn check() -> bool { is_in_process() }")
+            (adapter / "Cargo.toml").write_text(
+                '[package]\nname = "setjoin-http-adapters"\nversion = "0.1.0"\n'
             )
             (root / "Cargo.toml").write_text(
                 '[workspace]\nresolver = "2"\n'
-                'members = ["crates/domains/identity", "bins/gateway"]\n'
+                'members = ["crates/domains/identity", "crates/http-adapters"]\n'
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],

@@ -1,144 +1,94 @@
-# LDAP listener (#342)
+# LDAP listener
 
-`setjoin-ldap` owns the inbound read-only GAL protocol, separate from the F02
-outbound LDAP sync client. `ldap3_proto` 0.9 is an unmodified MPL-2.0 codec;
-transport, authentication, STARTTLS, admission and directory authorization live
-in this crate. Protocols run inside the gateway process, never behind a TCP proxy.
+`setjoin-ldap` owns the inbound read-only Global Address List (GAL) listener.
+The F02 directory sync client is separate. Setjoin handles transport, admission,
+authentication and directory authorization. `ldap3_proto` 0.9 and
+`ldap3_lber` provide the unmodified BER codec. This crate accepts an
+already-bound listener. It does not enable any production socket by default.
 
-The listener is under construction. Production listener authority remains in Go
-until the recorded listener oracle, interop and shared threat interceptor (#420)
-are qualified. The shared provider is `setjoin-threat` (#420); production authentication must
-use it rather than an allow-all provider.
+## Protocol and directory
 
-## Oracle
+Implicit TLS uses `setjoin-tls` with `aws-lc-rs`, X25519MLKEM768 preference,
+classical fallback and a bounded handshake. Plaintext Bind is refused.
+The server refuses STARTTLS even when a TLS identity is configured for that
+mode. It does not upgrade the connection or accept credentials after refusal.
 
-`oracle/requests.json` contains authored wire requests. The build-tagged recorder
-`mailserver/internal/ldap/listener_oracle_record_test.go` starts the frozen Go
-listener and records actual TCP/TLS BER responses into `oracle/go-sessions.json`.
-Only this adapter is new Go; production Go remains frozen. Record against a fresh
-schema in the task's own disposable DB with `REQUIRE_DB=1`,
-`LDAP_ORACLE_DIR=<absolute oracle path>` and `go test -tags gofree_record
-./internal/ldap -run '^TestRecordLDAPListener$' -count=1` inside the CI image.
-The fixed fixture IDs are deliberately divergent. The corpus uses only disposable
-credentials. Goldens are immutable after their first successful recording.
+Every LDAPMessage carries the request ID and an LDAP application tag. Write
+requests return their own Add, Delete, Modify or ModifyDN response with
+`UnwillingToPerform`. Unsupported extensions receive ExtendedResponse.
+RFC 3909 Cancel requires a single minimally encoded positive MessageID.
+Malformed request values produce ProtocolError. An absent target yields
+NoSuchOperation. Cancel on a live directory operation drops the query future.
 
-Rust tests replay at the listener socket, byte for byte. Use the assigned DSNs,
-`REQUIRE_DB=1`, `cargo test --locked -p setjoin-ldap -- --test-threads=1`.
-No Go upstream participates in replay.
+Bind accepts a simple address or a leading CN attribute, whose type is
+ASCII case-insensitive. Successful Bind mints a sealed UserPrincipal and
+optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
 
-## Qualified initial slices
+- People search and Compare use the bound primary mailbox's read capability.
+  `directory_visible_users` owns visibility. The directory spans local domains
+  under ADR-004 and excludes hidden mailboxes and guests. Mail lookups include
+  canonical aliases and UPNs.
+- Groups and Resources use the optional GAL worker pool for organization-wide
+  read-only queries. Without that pool, they use the bound user's read
+  transaction. Contacts always use the bound user's read transaction.
+- The configured base resolves to the domain entry. A missing naming context
+  returns NoSuchObject. A request for root children returns full OU names.
+- An empty attribute list or `*` selects available user attributes. Named
+  lists apply to photos too. Types-only searches omit values. Unknown
+  attributes and unsupported matching rules evaluate to Undefined in SQL,
+  including under NOT. Compare rejects invalid UTF-8 in textual assertions.
+- The People search limit is at most 1,000. A positive page size may lower
+  the limit. The listener does not implement continuation cookies. Truncation
+  returns SizeLimitExceeded and no paging response control.
 
-Implicit TLS uses centralized `setjoin-tls` (`aws-lc-rs`, `X25519MLKEM768` preferred with classical fallback) with a bounded handshake; plaintext credentials are
-rejected. The staged database authenticator verifies bcrypt and rejects guest
-principals. It is not production admission until its activation owner wires the now-available shared threat/password path. People search/Compare resolve the bound user to its
-primary mailbox before calling `directory_visible_users`; address matching uses
-that function's canonical aliases and UPNs. Root/unknown-base handling, attribute
-order, type-only searches and size caps match recorded Go bytes. Failed rebind clears the old principal (#420 owner-approved security divergence).
+## Admission and cleanup
 
-The generic Extended response is a universal BER SEQUENCE in frozen Go. A small
-encoder adapter changes only that serialization tag using `ldap3_lber`; it does
-not modify the MPL dependency. Go registers no extended-operation OID, so its
-STARTTLS handler is unreachable and a STARTTLS request gets this generic rejection.
+`ThreatPolicy::Disabled` is the unwired default and `serve` refuses it before
+accepting a connection. Install the shared `setjoin-threat` provider via
+`with_threat_gate` or `ThreatPolicy::Enforced`. The socket supplies a canonical
+peer IP. Bind applies feed, IP, country, lockout, rate and conditional access
+checks. It records the credential result, evaluates user policy before binding
+and stores login or login_failed events for provider ldap with an INET peer IP.
 
-The extended corpus adds nonempty Groups/Resources/Contacts, private-contact
-exclusion, department paths, filters, attribute selection, DN bind and configured
-STARTTLS. Record with `LDAP_ORACLE_VARIANT=extended-`; `oracle/cases.py` authors
-only requests and never generates responses. The recorder uses `seed-extra.sql`
-and reuses the original password hash. Standard paged-results cookies are ignored
-by Go's context-tagged ASN.1 cookie field; the size is honored, no response control
-is emitted. Mixed-case `Cn=` extraction also preserves the Go failure.
+LDAP uses `setjoin_authz::basic` with the LDAP surface policy. App passwords
+are checked first. Guest app passwords and account passwords for TOTP users
+are refused. The latter spend one dummy verification. The standard profile
+upgrades below-floor bcrypt and PBKDF2-SM3 hashes through a bounded
+identity-and-old-hash compare-and-swap. The policy gate enforces durable
+revocations, device lockdown, mailbox lifecycle and GAL availability.
+`with_session_registry` enables live eviction.
 
-The third corpus (`LDAP_ORACLE_VARIANT=edges-`) records unsupported filters,
-read-only writes, empty extended requests, SM3 and legacy password upgrades.
-These cases also compare normalized hash-upgrade effects and auth-event counts.
-Frozen Go passed `RemoteAddr.String()` (host:port) to the INET auth-log column,
-so its corpus recorded zero rows; Rust (`#296`, `oracle/divergences.json`
-`ldap-bind-auth-event-log`) calls `setjoin_authz::basic::record_event` with the
-bare canonical peer IP (`provider = 'ldap'`) on Bind success (`login`) and Bind
-failure (`login_failed`), persisting real INET `auth_event_log` rows.
-The staged authenticator uses the shared authz format verifier and pg's bounded,
-identity-and-old-hash CAS. It currently supports the standard upgrade profile;
-production profile selection remains with the shared admission provider.
+A Bind clears the old principal as soon as it is decoded, including on a Busy
+result. It drains previous operations and completes before later operations.
+The reader continues polling for disconnect and Unbind. Abandon sends no
+reply and releases its admission permit immediately.
 
-`tests/interop.rs` uses the existing `deploy/docker/test-ldap` image
-pinned as `setjoin-interop-ldap:local` (`scripts/build-interop-images.sh`, `.github/ci/images.lock`),
-running OpenLDAP `ldapsearch` clients with CA verification. The test never builds or removes images
-(#141). Run it with the assigned DSNs and `REQUIRE_DB=1`. Every client
-container has a task prefix, a 15-second deadline and `--rm`. It covers canonical
-alias lookup, hidden-user exclusion and failed bind.
+Connection capacity defaults to 100 with 0 meaning unlimited. Operation
+capacity is 16 per connection and 128 globally. One more message may wait
+for dispatch. Admission permits last through the bounded response write.
+Oversized BER declarations are rejected before reading their payloads.
+Writes expire after 30 seconds. Disconnect cancels pending SQL. Shutdown
+joins or aborts only this listener's connection tasks.
 
-Go's LDAP package tests leak five fixture users because their cleanup ignores
-primary-mailbox FK failures. Run the Go suite before reloading the disposable
-schema, then run Rust replays. Never run Go and Rust GAL suites simultaneously.
+## Verification
 
-## Session admission and cancellation
+Run `cargo nextest run --profile lane --locked -p setjoin-ldap` from
+`server/` with the assigned disposable PostgreSQL lane, app, worker and
+direct DSNs and `REQUIRE_DB=1`. The listener tests use loopback TCP and
+verified TLS. The client decodes whole messages and checks result types,
+diagnostics, membership, projections, ordering, controls, database effects
+and connection reuse. Each authenticated directory script has a separate
+selector. The suite checks complete, unique input membership.
 
-The server accepts an already-bound listener. Connection cap defaults to 100
-(0 means unlimited); operations default to 16 per connection and 128 globally.
-Reader, writer and bounded in-flight futures are separate; a single extra frame
-may wait before dispatch. Admission permits survive through bounded response
-writes, so nonreading peers cannot free their budget by queueing responses.
-Oversized BER declarations are refused before payload reads; writes expire after
-30 seconds. Listener shutdown joins/aborts only its own connection tasks.
-Disconnect drops outstanding read futures and pg explicitly cancels their SQL.
+`oracle/` contains request-only BER stimuli, synthetic credential inputs,
+seed and cleanup SQL. Keep the deliberately different user and mailbox
+IDs. The test owner prepares and observes state. Runtime pools use the
+application and worker roles. Test-only gates isolate credential and query
+tests. The admission scenarios use the real shared provider.
 
-The no-op Abandon route and its grant leak are frozen Go bugs: primitive 0x50
-consumes a grant, while Go mistakenly exempts 0x70, and the registered no-op
-bypasses the dependency's cancellation fallback. The immutable
-`go-abandon-admission.json` records the stall after sixteen requests. This is
-corrected under the owner-approved #420 security divergence. RFC 3909 Cancel uses Go's built-in extended-operation
-fallback instead: malformed/no-target results have their own recorded corpus;
-active operations are tracked per connection and Cancel drops their query future.
-
-The gateway does not instantiate this listener yet. Shared threat admission
-is qualified in #420; production crypto-profile wiring, socket activation/Go
-listener disable and TLS handover remain with the LDAP activation owner.
-
-
-## Current qualification and remaining handover
-
-The four immutable corpora contain 73 sessions / 130 request frames; the separate
-Abandon observation records sixteen no-response requests and a stalled final
-bind. The crate's socket tests cover all cases, plus real blocked-query
-cancellation, pool-wide admission and OpenLDAP clients. Standard password formats
-also replay the shared Go vectors. The owning pg bounds/scoped transaction tests
-cover the dirty-lease cancellation change.
-
-This is a staged listener implementation, not a completed authority transfer.
-The #420 shared provider is now consumed and replayed through LDAP. The
-standalone LDAP production listener remains Go-owned until its activation owner
-qualifies socket and TLS handover; this task changes no LDAP deployment default.
-
-
-## Shared threat admission and security divergences (#420)
-
-`Server::with_threat_gate` consumes the shared `setjoin-threat` protocol seam.
-The socket supplies its canonical peer IP; Bind normalizes the DN, applies feed,
-IP, country, lockout/rate and CA admission, then records the verified result.
-`threat-go-sessions.json` and the `threat-policy-` supplement are frozen Go TCP/TLS
-observations (recorder variant inputs in the oracle directory). LDAP has no
-production socket swap here; its activation remains with the LDAP listener owner.
-
-Four security fixes are covered (owner decision 2026-11-05, review 2026-11-06):
-clear the previous principal before every Bind; perform user-scoped post-auth CA
-before binding; release Abandon's no-op admission permit; serialize Bind as a
-connection-wide barrier. Original Go goldens are
-unchanged; `oracle/divergences.json` names the exact secure wire observations and
-owner decision. `oracle-mutants` is an explicit test-only build feature restoring
-these bugs. `scripts/dev/test-authrt-ldap-mutants.py` requires all four socket tests
-to reject that build, then reruns the ordinary secure build and cleans fixtures.
-Run the listener target with strict DSNs, one test thread; no test is skipped.
-
-Review hardening (2026-11-06): `ThreatPolicy::Disabled` is the default unwired
-state; `serve` refuses it before accepting any connection. Use
-`with_threat_gate` or explicit `ThreatPolicy::Enforced` for activation. Legacy
-oracle fixtures explicitly inject a test-only gate; production has no allow-all
-provider. Bind clears the previous principal as soon as decoded, drains prior
-operations and completes before dispatching later operations. The reader remains
-active for disconnect/Unbind cancellation. This also clears identity
-when global admission returns Busy. The pipelined valid/failed Bind socket test
-and concurrent-dispatch mutant cover delayed credential completion.
-
-Wave 1.4 (`#542`) + Wave 6A (`#393`): LDAP Bind routes credentials through `setjoin_authz::basic::verify_with_dummy` with `ProtocolSurface::Ldap.basic_policy()` (`Accept::AppPasswordThenAccountPassword`, `GuestAppPasswords::Refuse`, `TotpAccountPassword::Refuse`, constant-time dummy hash including on TOTP account-password refusal per `#393` F7/N3, `Server::dummy_verifications()`), runs `setjoin_authz::policy_gate::check_protocol_post_auth` (durable `session_revocations`, `feature.device_lockdown`, mailbox lifecycle), supports live eviction via `with_session_registry`, and preserves `LdapResultCode::InvalidCredentials` and `oracle-mutants`. Recorded in `oracle/divergences.json`.
-
-Wave 1.8 Phase `546c`: `Server::new` takes the caller's `TxFactory` and optional GAL worker pool. Successful Bind mints a sealed `UserPrincipal` and optional primary `MailboxPrincipal` via `authorize_basic_member` and `TxFactory`. People search and Compare use the bound primary mailbox's read capability. Groups and Resources use the explicitly supplied `DB_WORKER_DSN` pool for organization-wide read-only directory queries. Without that pool they use the bound user's read transaction. Contacts always use the bound user's read transaction.
+`tests/interop.rs` runs OpenLDAP ldapsearch with CA verification for alias
+lookup, hidden-user exclusion and failed Bind. Use the preloaded
+`setjoin-interop-ldap:local` image from
+[`scripts/build-interop-images.sh`](../../../../scripts/build-interop-images.sh)
+and [the image lock](../../../../.github/ci/images.lock). Clients use scoped
+names, a 15-second deadline and `--rm`. Tests do not manage image lifecycle.

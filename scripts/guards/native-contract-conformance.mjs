@@ -31,7 +31,7 @@ const GROUP_PROPERTIES = new Map([
   ["secureStore", "SecureStore"],
   ["vault", "VaultBridge"],
   ["db", "OfflineDbBridge"],
-  ["recoveryBlob", "RecoveryBlobBridge"],
+  ["attachmentCache", "AttachmentCacheBridge"],
   ["attachmentTransfer", "AttachmentTransferBridge"],
   ["driveMirror", "DriveMirrorBridge"],
   ["drive", "DriveBridge"],
@@ -50,7 +50,7 @@ const CAPABILITY_REQUIREMENTS = new Map([
   ["deviceProof", ["deviceProof"]],
   ["driveMirror", ["driveMirror"]],
   ["drive", ["drive"]],
-  ["recoveryBlob", ["recoveryBlob"]],
+  ["attachmentCache", ["attachmentCache"]],
 ]);
 
 class ContractError extends Error {}
@@ -293,7 +293,7 @@ function selfTest(contract) {
   const diagnostics = [
     expectFailure(
       "Electron advertised absent group",
-      () => electronProjection(contract, electronSource.replace(/"recoveryBlob",(\r?\n)\] as const/, '"ghostCapability",$1  "recoveryBlob",$1] as const')),
+      () => electronProjection(contract, electronSource.replace(/"attachmentCache",(\r?\n)\] as const/, '"ghostCapability",$1  "attachmentCache",$1] as const')),
       "unsupported capability ghostCapability",
     ),
     expectFailure(

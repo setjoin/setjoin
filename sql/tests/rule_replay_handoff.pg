@@ -1,0 +1,412 @@
+-- #769. Submission history must work independently of rule attribution.
+BEGIN;
+SELECT plan(34);
+SELECT mk_account('replay-handoff') AS mb \gset
+SELECT user_id AS actor FROM public.account_scope(:mb) \gset
+
+-- Each case gets a new thread with exactly one parent and one reply.
+CREATE FUNCTION pg_temp.submit_reply(p_mb bigint, p_actor bigint, p_case text, p_options jsonb)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    v_parent bigint;
+    v_draft bigint;
+    v_submission jsonb;
+BEGIN
+    INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,received_at)
+    VALUES (p_mb,get_tag_id('Inbox',p_mb),'<'||p_case||'@shop.test>',p_case,
+            'customer@shop.test',p_case,'raw',now())
+    RETURNING id INTO v_parent;
+    SELECT (public.jmap_email_set_create(p_mb, jsonb_build_object('reply', jsonb_build_object(
+        'mailboxIds', jsonb_build_object(get_tag_id('Drafts',p_mb)::text,true),
+        'from', jsonb_build_array(jsonb_build_object('email',m.email)),
+        'to', '[{"email":"customer@shop.test"}]'::jsonb,
+        'subject', p_case||' response', 'inReplyTo', v_parent::text,
+        'bodyValues', '{"text":{"value":"Reply","partId":"text"}}'::jsonb
+    )))#>>'{created,reply,id}')::bigint INTO STRICT v_draft
+      FROM public.mailboxes m WHERE m.id=p_mb AND m.user_id=p_actor;
+    v_submission := public.jmap_email_submission_set(p_mb,p_actor,
+        jsonb_build_object('send',jsonb_build_object('emailId',v_draft::text)||p_options));
+    IF v_submission#>>'{created,send,id}' IS NULL THEN
+        RAISE EXCEPTION 'reply fixture did not submit: %', v_submission;
+    END IF;
+    RETURN (v_submission#>>'{created,send,id}')::bigint;
+END;
+$$;
+
+-- Each endpoint reports [sample matches, replied-thread matches, rescues].
+CREATE FUNCTION pg_temp.previews(p_case text)
+RETURNS jsonb LANGUAGE sql AS $$
+    SELECT jsonb_agg(jsonb_build_array(r->'matchCount', r#>'{hurtBreakdown,replied}',
+                                       r#>'{hurtBreakdown,rescued}') ORDER BY n)
+      FROM (VALUES
+        (1, public.admin_transport_replay(jsonb_build_object('field','subject','op','starts_with',
+            'value',p_case), '[{"type":"archive"}]')),
+        (2, public.admin_dlp_replay('{}',ARRAY[p_case],1::real,'{}',0,'block'))
+      ) v(n,r)
+$$;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit_reply(:mb,:actor,'schedule-test',jsonb_build_object('sendAt',now()+interval '1 hour')) AS scheduled \gset
+SELECT pg_temp.previews('schedule-test') AS before_send \gset
+UPDATE public.scheduled_actions SET fire_at=now()
+ WHERE mailbox_id=:mb AND action_kind='send' AND payload->>'message_id'=:'scheduled';
+SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+ WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.payload->>'message_id'=:'scheduled';
+SELECT is(jsonb_build_array(:'before_send'::jsonb, pg_temp.previews('schedule-test')),
+    '[[[1,0,0],[1,0,0]], [[2,2,0],[2,2,0]]]'::jsonb,
+    'only a completed scheduled handoff enters both samples and protects the whole thread');
+
+-- Email/set rewrites tag memberships when adding an unrelated label.
+INSERT INTO public.tags(mailbox_id,name,tag_type) VALUES (:mb,'Order','user') RETURNING id AS label \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT public.jmap_email_set_update(:mb, jsonb_build_object(:'scheduled',
+    jsonb_build_object('mailboxIds/'||:label,true))) AS relabelled \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(jsonb_build_array(:'relabelled'::jsonb->'updated' ? :'scheduled', pg_temp.previews('schedule-test')),
+    '[true, [[2,2,0],[2,2,0]]]'::jsonb,
+    'adding a label through Email/set preserves the completed handoff and replied thread');
+
+-- Make the queue row due without waiting. The clock can run ahead of the
+-- worker: eligibility follows the first handoff, not the submitted timestamp.
+SELECT pg_temp.submit_reply(:mb,:actor,'defer-test','{"onSendUndoWindowSeconds":30}') AS deferred \gset
+UPDATE public.outbound_queue SET next_attempt_at=now()
+ WHERE mailbox_id=:mb AND message_pk=:deferred;
+SELECT pg_temp.previews('defer-test') AS pending \gset
+SELECT public.drain_outbound_queue(true);
+SELECT is(jsonb_build_array(:'pending'::jsonb, pg_temp.previews('defer-test')),
+    '[[[1,0,0],[1,0,0]], [[2,2,0],[2,2,0]]]'::jsonb,
+    'undoable external mail enters both samples and protects the thread only after release');
+
+SELECT pg_temp.submit_reply(:mb,:actor,'cancel-test',jsonb_build_object('sendAt',now()+interval '1 hour')) AS cancelled \gset
+SELECT public.message_cancel(:mb,:cancelled) AS cancellation \gset
+SELECT pg_temp.submit_reply(:mb,:actor,'undo-test','{"onSendUndoWindowSeconds":30}') AS undone \gset
+SELECT public.undo_send(:mb,:undone) AS retraction \gset
+-- Simulate expiry after undo. The retained Sent-copy metadata is now old.
+UPDATE public.messages SET sent_at=now()-interval '1 hour', scheduled_at=now()-interval '1 hour'
+ WHERE mailbox_id=:mb AND id=:undone;
+SELECT is(jsonb_build_array(:'cancellation'::jsonb->'cancelled', pg_temp.previews('cancel-test'),
+                            :'retraction'::jsonb->'undone', pg_temp.previews('undo-test')),
+    '[true, [[1,0,0],[1,0,0]], true, [[1,0,0],[1,0,0]]]'::jsonb,
+    'cancelled and undone drafts are absent from replay and never protect the parent, even after expiry');
+
+-- Moving a retracted reply cannot turn the earlier Sent metadata into a submission.
+SELECT pg_temp.submit_reply(:mb,:actor,'retract-test','{"onSendUndoWindowSeconds":30}') AS withdrawn \gset
+SELECT public.undo_send(:mb,:withdrawn) AS undo_result \gset
+SET LOCAL ROLE setjoin_app;
+SELECT public.jmap_email_set_update(:mb, jsonb_build_object(:'withdrawn',
+    jsonb_build_object('mailboxIds',jsonb_build_object(public.get_tag_id('Trash',:mb)::text,true)))) AS trashed \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(jsonb_build_array(:'undo_result'::jsonb->'undone', :'trashed'::jsonb->'updated' ? :'withdrawn',
+                            pg_temp.previews('retract-test')),
+    '[true,true, [[1,0,0],[1,0,0]]]'::jsonb,
+    'moving an undone reply to Trash through Email/set never admits it or protects the parent');
+
+-- The copy restored by undo can itself be resubmitted through EmailSubmission.
+SELECT public.jmap_email_submission_set(:mb,:actor,jsonb_build_object('again',
+    jsonb_build_object('emailId',:'undone','sendAt',now()+interval '1 hour')));
+SELECT pg_temp.previews('undo-test') AS rescheduled \gset
+UPDATE public.scheduled_actions SET fire_at=now()
+ WHERE mailbox_id=:mb AND action_kind='send' AND payload->>'message_id'=:'undone';
+SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+ WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.payload->>'message_id'=:'undone';
+SELECT is(jsonb_build_array(:'rescheduled'::jsonb, pg_temp.previews('undo-test')),
+    '[[[1,0,0],[1,0,0]], [[2,2,0],[2,2,0]]]'::jsonb,
+    'rescheduling an undone copy waits for its new handoff before counting it');
+
+-- A client controls $draft and mailboxIds, including on failed or retained
+-- drafts. Neither change is evidence of a successful submission.
+CREATE FUNCTION pg_temp.label_sent(p_mb bigint, p_email bigint)
+RETURNS boolean LANGUAGE sql AS $$
+    SELECT public.jmap_email_set_update(p_mb,jsonb_build_object(p_email::text,jsonb_build_object(
+        'keywords/$draft',false,'mailboxIds',jsonb_build_object(public.get_tag_id('Sent',p_mb)::text,true)
+    )))->'updated' ? p_email::text
+$$;
+SELECT pg_temp.submit_reply(:mb,:actor,'pending-test',jsonb_build_object('sendAt',now()+interval '1 hour')) AS waiting \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.label_sent(:mb,:waiting) AS changed_pending,
+       pg_temp.label_sent(:mb,:cancelled) AS changed_cancelled,
+       pg_temp.label_sent(:mb,:withdrawn) AS changed_undone \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(jsonb_build_array(:'changed_pending'::boolean, :'changed_cancelled'::boolean, :'changed_undone'::boolean,
+            pg_temp.previews('pending-test'),pg_temp.previews('cancel-test'),pg_temp.previews('retract-test')),
+    '[true,true,true, [[1,0,0],[1,0,0]], [[1,0,0],[1,0,0]], [[1,0,0],[1,0,0]]]'::jsonb,
+    'clearing $draft and assigning Sent cannot submit pending, cancelled or undone replies');
+
+SELECT pg_temp.submit_reply(:mb,:actor,'retained-test',
+    '{"onSuccessUpdateEmail":{"#draft":{"keywords/$draft":false}}}') AS immediate \gset
+SELECT is(pg_temp.previews('retained-test'), '[[2,2,0],[2,2,0]]'::jsonb,
+    'the original JMAP draft retained by onSuccessUpdateEmail is never counted as a second reply');
+
+-- A retained source draft may predate the outcome column. Only its newly
+-- accepted Sent copy is a submission, even if the client clears $draft.
+SELECT (public.jmap_email_set_create(:mb,jsonb_build_object('old',jsonb_build_object(
+    'mailboxIds',jsonb_build_object(get_tag_id('Drafts',:mb)::text,true),
+    'from',jsonb_build_array(jsonb_build_object('email',email)),
+    'to','[{"email":"customer@shop.test"}]'::jsonb,'subject','kept-source',
+    'bodyValues','{"text":{"value":"Reply","partId":"text"}}'::jsonb
+)))#>>'{created,old,id}')::bigint AS old_source FROM public.mailboxes WHERE id=:mb \gset
+UPDATE public.messages SET submission_handed_off=NULL WHERE mailbox_id=:mb AND id=:old_source;
+SELECT public.jmap_email_submission_set(:mb,:actor,jsonb_build_object('submit',jsonb_build_object(
+    'emailId',:'old_source','onSuccessUpdateEmail','{"#draft":{"keywords/$draft":false}}'::jsonb
+))) AS kept \gset
+SELECT is(jsonb_build_array(:'kept'::jsonb#>>'{created,submit,id}'<>:'old_source',
+    (SELECT is_draft FROM public.messages WHERE mailbox_id=:mb AND id=:old_source),
+    pg_temp.previews('kept-source')), '[true,false, [[1,0,0],[1,0,0]]]'::jsonb,
+    'submitting a pre-upgrade draft with a retained keyword patch counts exactly the new Sent copy');
+
+RESET ROLE;
+SELECT mk_account('replay-local') AS local_mb \gset
+SELECT email AS local_recipient FROM public.mailboxes WHERE id=:local_mb \gset
+SET LOCAL ROLE setjoin_app;
+SELECT public.jmap_email_set_update(:mb,jsonb_build_object(:'immediate',
+    jsonb_build_object('keywords/$draft',true))) AS redrafted \gset
+SELECT public.jmap_email_get(:mb,ARRAY[:immediate::bigint])#>'{list,0}' AS projected \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit_reply(:mb,:actor,'local-test',jsonb_build_object('onSendUndoWindowSeconds',60,
+    'envelope',jsonb_build_object('rcptTo',jsonb_build_array(jsonb_build_object('email',:'local_recipient'))))) AS local_sent \gset
+SELECT pg_temp.submit_reply(:mb,:actor,'mixed-test',jsonb_build_object('onSendUndoWindowSeconds',60,
+    'envelope',jsonb_build_object('rcptTo',jsonb_build_array(jsonb_build_object('email',:'local_recipient'),
+        jsonb_build_object('email','external@shop.test'))))) AS mixed_sent \gset
+SELECT is(jsonb_build_array(:'redrafted'::jsonb->'updated' ? :'immediate',
+    :'projected'::jsonb#>'{keywords,$draft}', :'projected'::jsonb ? 'submission_handed_off',
+    pg_temp.previews('retained-test'),pg_temp.previews('local-test'),pg_temp.previews('mixed-test')),
+    '[true,true,false, [[2,2,0],[2,2,0]], [[3,2,0],[3,2,0]], [[2,0,0],[2,0,0]]]'::jsonb,
+    'immediate and local-only sends survive keyword edits while a mixed send waits for external release');
+
+UPDATE public.outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message_pk=:mixed_sent;
+SELECT public.drain_outbound_queue(true);
+UPDATE public.outbound_queue SET status='deferred',attempt_count=1,next_attempt_at=now()+interval '1 hour'
+ WHERE mailbox_id=:mb AND message_pk=:mixed_sent;
+SELECT throws_ok(format('SELECT public.undo_send(%s,%s)',:mb,:mixed_sent),
+    'BZ022','Undo window has expired','a deferred retry after first release cannot be undone');
+
+-- Keep the same wire Message-ID on two distinct local copies in one mailbox.
+CREATE FUNCTION pg_temp.deferred_copy(p_mb bigint, p_subject text)
+RETURNS bigint LANGUAGE sql AS $$
+    SELECT public.send(m.user_id,p_mb,'raw-copy','<repeated@shop.test>',m.email,
+        '[{"email":"customer@shop.test"}]','[]','[]',p_subject,NULL,NULL,'mail',NULL,32,false,
+        now()+interval '30 seconds')
+      FROM public.mailboxes m WHERE m.id=p_mb
+$$;
+SELECT pg_temp.deferred_copy(:mb,'copy-first') AS copy_a \gset
+SELECT pg_temp.deferred_copy(:mb,'copy-second') AS copy_b \gset
+SELECT public.undo_send(:mb,:copy_a) AS undone_copy \gset
+UPDATE public.outbound_queue SET next_attempt_at=now()
+ WHERE mailbox_id=:mb AND message_pk=:copy_b;
+SELECT public.drain_outbound_queue(true);
+DELETE FROM public.outbound_queue WHERE mailbox_id=:mb AND message_pk IN (:copy_b,:mixed_sent);
+SELECT is(jsonb_build_array(:'undone_copy'::jsonb->'queueItemsCleared', pg_temp.previews('copy-first'),
+                             pg_temp.previews('copy-second'),pg_temp.previews('mixed-test')),
+    '[1, [[0,0,0],[0,0,0]], [[1,0,0],[1,0,0]], [[3,2,0],[3,2,0]]]'::jsonb,
+    'undo targets only its local copy and first release survives queue cleanup with or without a parent');
+
+SELECT pg_temp.deferred_copy(:mb,'ambiguous-queue') AS ambiguous \gset
+INSERT INTO public.messages(id,mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+                            received_at,scheduled_at,submission_handed_off)
+SELECT id,mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+       received_at-interval '1 month',scheduled_at,false
+  FROM public.messages WHERE mailbox_id=:mb AND id=:ambiguous;
+SELECT throws_ok(format('SELECT public.undo_send(%s,%s)',:mb,:ambiguous),
+    'BZ021','Message not found','an ambiguous local message id cannot authorize undo across partitions');
+
+UPDATE public.outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message_pk=:ambiguous;
+SELECT public.drain_outbound_queue(true);
+SELECT is(pg_temp.previews('ambiguous-queue'),'[[0,0,0],[0,0,0]]'::jsonb,
+    'a queue release without an unambiguous partition cannot admit either copy');
+
+-- A numeric id shared across partitions does not identify a local copy.
+SELECT throws_ok(format('SELECT public.message_schedule(%s,%s,now()+interval ''1 hour'')',:mb,:ambiguous),
+    'BZ020','Message not found','an ambiguous local id cannot schedule either partition');
+SELECT throws_ok(format('SELECT public.message_cancel(%s,%s)',:mb,:ambiguous),
+    'BZ020','Message not found','an ambiguous local id cannot cancel either partition');
+
+SELECT is(public.jmap_email_submission_set(:mb,:actor,jsonb_build_object('ambiguous',
+    jsonb_build_object('emailId',:'ambiguous','onSuccessUpdateEmail','{}'::jsonb)))
+    #>>'{notCreated,ambiguous,type}','notFound',
+    'a retained submission cannot choose one of two source partitions');
+
+-- A stale action must neither authorize a cancellation nor change visibility.
+SELECT pg_temp.submit_reply(:mb,:actor,'stale-cancel',jsonb_build_object('sendAt',now()+interval '1 hour')) AS stale \gset
+UPDATE public.scheduled_actions SET payload=payload||jsonb_build_object('received_at',now()-interval '1 month')
+ WHERE mailbox_id=:mb AND action_kind='send' AND payload->>'message_id'=:'stale';
+SELECT jmap_email_state AS before_cancel FROM public.mailboxes WHERE id=:mb \gset
+SELECT public.message_cancel(:mb,:stale) AS stale_cancel \gset
+SELECT is(jsonb_build_array(:'stale_cancel'::jsonb->'cancelled',
+    (SELECT jmap_email_state=:before_cancel FROM public.mailboxes WHERE id=:mb),
+    (SELECT count(*) FROM public.scheduled_actions WHERE mailbox_id=:mb AND action_kind='send'
+        AND payload->>'message_id'=:'stale'),
+    (SELECT count(*) FROM public.message_tags WHERE message_id=:stale AND received_at=now()
+        AND tag_id=get_tag_id('Scheduled',:mb))), '[false,true,1,1]'::jsonb,
+    'a stale timestamp leaves both the action and mailbox state alone');
+
+-- Two pending actions can exist for an old draft. Once one commits, the
+-- second cancellation can only remove the redundant action.
+SELECT pg_temp.submit_reply(:mb,:actor,'double-test',jsonb_build_object('sendAt',now()+interval '1 hour')) AS twice \gset
+SELECT public.message_schedule(:mb,:twice,now()+interval '2 hours');
+UPDATE public.scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'twice' AND fire_at=now()+interval '1 hour';
+SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+ WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.payload->>'message_id'=:'twice' AND a.fire_at<=now();
+UPDATE public.scheduled_actions SET status='done' WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'twice' AND fire_at<=now();
+SELECT jmap_email_state AS before_cancel FROM public.mailboxes WHERE id=:mb \gset
+SELECT public.message_cancel(:mb,:twice) AS cancel_extra \gset
+SELECT is(jsonb_build_array(:'cancel_extra'::jsonb->'cancelled',
+    (SELECT jmap_email_state=:before_cancel FROM public.mailboxes WHERE id=:mb),
+    (SELECT count(*) FROM public.message_tags WHERE message_id=:twice AND received_at=now()
+        AND tag_id=get_tag_id('Sent',:mb)),pg_temp.previews('double-test')),
+    '[true,true,1, [[2,2,0],[2,2,0]]]'::jsonb,
+    'cancelling the second schedule cannot undo a committed handoff or retag its copy');
+SELECT public.jmap_email_submission_set(:mb,:actor,jsonb_build_object('repeat',
+    jsonb_build_object('emailId',:'twice','sendAt',now()+interval '1 hour'))) AS repeat_send \gset
+SELECT is(jsonb_build_array(:'repeat_send'::jsonb#>>'{notCreated,repeat,type}',
+    (SELECT count(*) FROM public.scheduled_actions WHERE mailbox_id=:mb AND action_kind='send'
+        AND payload->>'message_id'=:'twice' AND status='pending'),pg_temp.previews('double-test')),
+    '["invalidArguments",0, [[2,2,0],[2,2,0]]]'::jsonb,
+    'a completed copy cannot be scheduled a second time or lose reply protection');
+
+-- Scheduling metadata comes from the owned copy and the operation itself.
+SET LOCAL ROLE setjoin_app;
+SELECT public.message_schedule(:mb,:cancelled,now()+interval '1 hour',NULL,jsonb_build_object(
+    'message_id',:twice,'received_at',now()-interval '1 month','undo',true,'actor_user_id',:actor,
+    'webhook_envelope_rcpts','[]'::jsonb,'webhook_envelope_from','other@shop.test')) AS secured \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT payload FROM public.scheduled_actions WHERE mailbox_id=:mb
+    AND id=(:'secured'::jsonb->>'actionId')::uuid),
+    jsonb_build_object('message_id',:cancelled,'received_at',now(),'undo',false),
+    'extra payload cannot redirect a schedule or invent worker attribution and envelope data');
+
+SELECT pg_temp.submit_reply(:mb,:actor,'authority-test',jsonb_build_object('sendAt',now()+interval '1 hour')) AS owner_only \gset
+UPDATE public.scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'owner_only';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format($$SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+    WHERE a.mailbox_id=%s AND a.action_kind='send' AND a.payload->>'message_id'=%L$$,:mb,:'owner_only'),
+    'BZ003',NULL,'a mailbox user cannot declare a scheduled handoff');
+SET LOCAL ROLE setjoin_worker;
+
+CREATE TEMP TABLE saved_action AS
+SELECT a AS snapshot FROM public.scheduled_actions a WHERE a.mailbox_id=:mb AND a.action_kind='send'
+    AND a.payload->>'message_id'=:'owner_only';
+SELECT public.message_cancel(:mb,:owner_only);
+SELECT public.scheduled_action_send(a.snapshot) AS stale_action FROM saved_action a \gset
+SELECT is(jsonb_build_array(:'stale_action'::jsonb->'status',pg_temp.previews('authority-test')),
+    '["permanent_fail", [[1,0,0],[1,0,0]]]'::jsonb,
+    'a stale action snapshot cannot hand off a cancelled schedule');
+
+UPDATE public.scheduled_actions SET fire_at=now()
+ WHERE mailbox_id=:mb AND action_kind='send' AND payload->>'message_id'=:'waiting';
+SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+ WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.payload->>'message_id'=:'waiting';
+SELECT is(pg_temp.previews('pending-test'),'[[2,2,0],[2,2,0]]'::jsonb,
+    'a client-applied Sent label cannot suppress the eventual real queue handoff');
+
+-- Simulate the hot queue being drained before the same action is reclaimed.
+DELETE FROM public.outbound_queue_hot q USING public.scheduled_actions a
+ WHERE q.mailbox_id=:mb AND a.mailbox_id=:mb AND a.action_kind='send'
+   AND a.payload->>'message_id'=:'waiting' AND q.dedup_key=a.dedup_key;
+SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+ WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.payload->>'message_id'=:'waiting';
+SELECT is((SELECT count(*) FROM public.outbound_queue_hot q JOIN public.scheduled_actions a
+    ON q.dedup_key=a.dedup_key AND a.mailbox_id=q.mailbox_id
+    WHERE q.mailbox_id=:mb AND a.action_kind='send' AND a.payload->>'message_id'=:'waiting'),0::bigint,
+    'reclaim after hot queue cleanup never transmits a second copy');
+
+SELECT pg_temp.submit_reply(:mb,:actor,'rollback-test',jsonb_build_object('sendAt',now()+interval '1 hour')) AS rejected \gset
+UPDATE public.scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'rejected';
+RESET ROLE;
+CREATE FUNCTION pg_temp.reject_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE unique_violation USING MESSAGE = 'test rejected queue entry';
+END;
+$$;
+CREATE TRIGGER reject_enqueue BEFORE INSERT ON public.outbound_queue_hot
+    FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_enqueue();
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($$SELECT public.scheduled_action_send(a) FROM public.scheduled_actions a
+    WHERE a.mailbox_id=%s AND a.action_kind='send' AND a.payload->>'message_id'=%L$$,:mb,:'rejected'),
+    '23505','test rejected queue entry','a failed queue write cannot masquerade as a successful reclaim');
+SELECT is(pg_temp.previews('rollback-test'),'[[1,0,0],[1,0,0]]'::jsonb,
+    'failed queue insertion rolls back the Sent transition and leaves no reply');
+RESET ROLE;
+DROP TRIGGER reject_enqueue ON public.outbound_queue_hot;
+SET LOCAL ROLE setjoin_worker;
+
+-- Rows that predate V323 have a NULL outcome. The historical handoff log
+-- must bind the action to the exact owner and partition, even after relabel.
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+                            received_at,is_draft,scheduled_at,sent_at,in_reply_to)
+SELECT :mb,get_tag_id('Sent',:mb), '<'||name||'@old.test>', name, 'me@old.test', name,'raw',
+       now(), draft, CASE WHEN NOT draft THEN now()-interval '1 hour' END, now(), '<original@old.test>'
+  FROM (VALUES ('legacy-sent',true),('legacy-wrong-time',true),('legacy-wrong-owner',true),
+               ('legacy-no-handoff',true),('legacy-released',false),('legacy-undone',false)) c(name,draft);
+WITH actions AS (
+    INSERT INTO public.scheduled_actions(mailbox_id,action_kind,fire_at,status,payload)
+    SELECT CASE WHEN subject='legacy-wrong-owner' THEN :local_mb ELSE :mb END, 'send',now(),'done',
+           jsonb_build_object('message_id',id,'received_at',
+               CASE WHEN subject='legacy-wrong-time' THEN received_at+interval '1 second' ELSE received_at END)
+      FROM public.messages WHERE mailbox_id=:mb AND subject LIKE 'legacy-%' AND is_draft
+    RETURNING id,payload
+)
+INSERT INTO public.scheduled_action_log(action_id,from_status,to_status,outcome,note)
+SELECT a.id,'processing','done','done',CASE WHEN m.subject='legacy-no-handoff' THEN 'skipped' ELSE 'sent' END
+  FROM actions a JOIN public.messages m ON m.mailbox_id=:mb AND m.id=(a.payload->>'message_id')::bigint;
+INSERT INTO public.outbound_queue(mailbox_id,message_pk,message_id,from_addr,rcpt_addrs,raw_ref,status,attempt_count)
+SELECT :mb,id,message_id,from_addr,ARRAY['to@shop.test'],'raw','deferred',1
+  FROM public.messages WHERE mailbox_id=:mb AND subject='legacy-released';
+SELECT is(pg_temp.previews('legacy-'), '[[2,2,0],[2,2,0]]'::jsonb,
+    'pre-upgrade mail needs a completed handoff or released queue item, never an absent row or mismatched action');
+
+SET LOCAL ROLE setjoin_app;
+SELECT results_eq(format($$SELECT m.subject, p.replied
+    FROM public.messages m
+    CROSS JOIN LATERAL public.rule_protection(m.mailbox_id,m.id,m.received_at,m.thread_id,
+        m.from_addr,m.is_flagged,m.pinned_at) p
+    WHERE m.mailbox_id=%s AND m.subject LIKE 'legacy-%%'
+      AND public.rule_replay_eligible(m.mailbox_id,m.id,m.received_at,m.is_draft,m.scheduled_at,m.submission_handed_off)
+    ORDER BY m.subject$$,:mb), $$VALUES ('legacy-released'::text,true), ('legacy-sent',true)$$,
+    'legacy evidence works under mailbox RLS and names the two exact positive cases');
+SELECT is((SELECT replied FROM public.rule_protection(:local_mb,0,now(),'schedule-test',NULL,false,NULL)),false,
+    'a scheduled handoff never protects a thread in a different mailbox');
+SET LOCAL ROLE setjoin_worker;
+
+-- An old completed copy can still have another live action. The existing
+-- worker receipt remains authoritative after queue cleanup.
+SELECT id AS old_sent FROM public.messages WHERE mailbox_id=:mb AND subject='legacy-sent' \gset
+INSERT INTO public.message_tags(message_id,received_at,tag_id,added_by,is_primary)
+VALUES (:old_sent,now(),get_tag_id('Sent',:mb),'user',true);
+SELECT public.enqueue_scheduled_action('send',now()+interval '1 hour',
+    jsonb_build_object('message_id',:old_sent,'received_at',now()),:mb);
+SELECT throws_ok(format('SELECT public.undo_send(%s,%s)',:mb,:old_sent),
+    'BZ022','Undo window has expired','a later action does not reopen undo on a confirmed legacy copy');
+SELECT public.enqueue_scheduled_action('send',now(),
+    jsonb_build_object('message_id',:old_sent,'received_at',now()),:mb) AS duplicate_action \gset
+SELECT is((SELECT public.scheduled_action_send(a)->>'note' FROM public.scheduled_actions a
+    WHERE a.mailbox_id=:mb AND a.id=:'duplicate_action'), 'already handed off',
+    'a second action on a confirmed legacy send cannot transmit another copy');
+
+-- Both rejections keep the draft and must leave the parent unprotected.
+UPDATE public.mailboxes SET sending_quota_reset_at=CURRENT_DATE,sending_sent_today=sending_quota_day
+ WHERE id=:mb AND user_id=:actor;
+SELECT public.jmap_email_submission_set(:mb,:actor,
+    jsonb_build_object('retry',jsonb_build_object('emailId',:'owner_only'))) AS failed_submission \gset
+SELECT is(jsonb_build_array(:'failed_submission'::jsonb#>'{notCreated,retry,type}',pg_temp.previews('authority-test')),
+    '["overQuota", [[1,0,0],[1,0,0]]]'::jsonb,'quota failure cannot admit a reply');
+UPDATE public.mailboxes SET sending_sent_today=0 WHERE id=:mb AND user_id=:actor;
+RESET ROLE;
+UPDATE public.feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO public.approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+SELECT 'mail.external_send','hold-replay',10,'{"external":true}',true,
+       jsonb_build_object('kind','named','user_id',user_id)
+  FROM public.account_scope(:local_mb);
+SET LOCAL ROLE setjoin_worker;
+SELECT public.jmap_email_submission_set(:mb,:actor,
+    jsonb_build_object('held',jsonb_build_object('emailId',:'owner_only'))) AS held_submission \gset
+SELECT is(jsonb_build_array(:'held_submission'::jsonb#>'{created,held,heldForApproval}',pg_temp.previews('authority-test')),
+    '[true, [[1,0,0],[1,0,0]]]'::jsonb,'a held approval preserves the unsent draft without counting a reply');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -1,0 +1,190 @@
+//! Worker startup, readiness and shutdown for spam-trainer.
+use crate::common;
+use common::{boot::CommandBootExt, BoxError};
+use setjoin_conformance::{fixture, harness::Db};
+use std::{
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+fn start_worker(db: &Db, direct: &str) -> Result<common::boot::Child, BoxError> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    cmd.arg("--subsystems=workers");
+    cmd.env_clear().stdout(Stdio::null()).stderr(Stdio::piped());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    for (key, value) in [
+        ("GATEWAY_LISTEN", "127.0.0.1:0"),
+        ("DB_DSN", db.app.as_deref().ok_or("DB_APP_DSN required")?),
+        (
+            "DB_WORKER_DSN",
+            db.worker.as_deref().ok_or("DB_WORKER_DSN required")?,
+        ),
+        ("DB_DIRECT_DSN", direct),
+        ("RUST_WORKERS_ON", "spam-trainer"),
+    ] {
+        cmd.env(key, value);
+    }
+    Ok(cmd.spawn_boot()?)
+}
+
+async fn listener_pid(
+    db: &tokio_postgres::Client,
+    child: &mut common::boot::Child,
+    listener: &str,
+    previous: Option<i32>,
+) -> Result<i32, BoxError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("spam trainer exited before listener was ready: {status}").into());
+        }
+        if let Some(row) = db
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+             AND application_name=$2
+             AND pid IS DISTINCT FROM $1::integer",
+                &[&previous, &listener],
+            )
+            .await?
+        {
+            return Ok(row.get(0));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("spam trainer listener never became ready".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn train_one(
+    db: &tokio_postgres::Client,
+    child: &mut common::boot::Child,
+    user: i64,
+    message: i64,
+) -> Result<(), BoxError> {
+    let payload =
+        serde_json::json!({"user_id":user, "message_id":message, "is_spam":true}).to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("spam trainer exited before model save: {status}").into());
+        }
+        if let Some(row) = db.query_opt(
+            "SELECT octet_length(model_bytes),sample_count FROM user_spam_model WHERE user_id=$1",
+            &[&user],
+        ).await? {
+            assert_eq!(row.get::<_,i32>(0), 16 + (1 << 20) * 24);
+            assert_eq!(row.get::<_,i32>(1), 1);
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("notification never produced a worker model save".into());
+        }
+        db.execute("SELECT pg_notify('spam_train',$1)", &[&payload])
+            .await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("spam-trainer-guard") else {
+        return Ok(());
+    };
+    let mut child = start_worker(&db, &db.direct)?;
+    child.expect_ready().await?;
+    let running = child.try_wait()?.is_none();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(child.wait().expect("setjoind shutdown").success());
+    assert!(running, "spam-trainer must start");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_notification_trains_on_worker_credential_and_shutdown_joins() -> Result<(), BoxError>
+{
+    let Some(db) = Db::for_case("spam-trainer-executable") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "mailsec3b-worker").await?;
+    let b = fixture::account(&owner, "mailsec3b-worker-reconnect").await?;
+    // Make any non-worker write (including app and owner credentials) fail here,
+    // so a green executable test proves DB_WORKER_DSN is used.
+    owner
+        .batch_execute("CREATE FUNCTION spam_trainer_worker_only() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_user <> 'setjoin_worker' THEN RAISE EXCEPTION 'non-worker credential % used by spam trainer', current_user; END IF; RETURN NEW; END $$; CREATE TRIGGER spam_trainer_worker_only BEFORE INSERT OR UPDATE ON user_spam_model FOR EACH ROW EXECUTE FUNCTION spam_trainer_worker_only();")
+        .await?;
+    let result = async {
+        owner
+            .execute(
+                "UPDATE messages SET raw_ref='From: sender@example.test\r\n\r\nfree prize' WHERE id=$1 AND mailbox_id=$2",
+                &[&a.two_labels, &a.mailbox],
+            )
+            .await?;
+        owner
+            .execute(
+                "UPDATE messages SET raw_ref='From: sender2@example.test\r\n\r\nsecond prize' WHERE id=$1 AND mailbox_id=$2",
+                &[&b.two_labels, &b.mailbox],
+            )
+            .await?;
+        let separator = if db.direct.contains('?') { "&" } else { "?" };
+        let listener=format!("setjoin-spam-trainer-{}", std::process::id());
+        let direct = format!(
+            "{}{separator}application_name={listener}",
+            db.direct
+        );
+        let mut child = start_worker(&db, &direct)?;
+        child.expect_ready().await?;
+        let previous: i32 = listener_pid(&owner, &mut child, &listener, None).await?;
+        train_one(&owner, &mut child, a.user, a.two_labels).await?;
+        // Terminate only this child's listener backend in the assigned database.
+        // A subsequent notification must arrive through a newly established connection.
+        let terminated: bool = owner
+            .query_one(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE pid=$1 AND datname=current_database() AND application_name=$2",
+                &[&previous,&listener],
+            )
+            .await?
+            .get(0);
+        assert!(terminated);
+        let reconnected: i32 = listener_pid(&owner, &mut child, &listener, Some(previous)).await?;
+        assert_ne!(reconnected, previous);
+        train_one(&owner, &mut child, b.user, b.two_labels).await?;
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while child.try_wait()?.is_none() {
+            if tokio::time::Instant::now() > deadline {
+                return Err("worker did not stop on SIGTERM".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(child.wait()?.success());
+        let remaining: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name=$1",
+                &[&listener],
+            )
+            .await?
+            .get(0);
+        assert_eq!(remaining, 0, "direct listener survives shutdown");
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    let drop_trigger = owner
+        .batch_execute("DROP TRIGGER IF EXISTS spam_trainer_worker_only ON user_spam_model; DROP FUNCTION IF EXISTS spam_trainer_worker_only();")
+        .await;
+    let remove_a = fixture::remove(&owner, &a).await;
+    let remove_b = fixture::remove(&owner, &b).await;
+    result?;
+    drop_trigger?;
+    remove_a?;
+    remove_b?;
+    Ok(())
+}

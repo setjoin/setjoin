@@ -1,8 +1,4 @@
-//! Secure-behaviour tests for the owner-approved security fixes of 2026-11-05
-//! (#492, #493, #488): mail authentication and the inbound listener. Each bug
-//! restored by a mutant (`scripts/dev/test-smtp-secfix-mutants.py`) must fail one of
-//! these. The recorded frozen-Go corpora stay immutable; the cases they lock a bug
-//! in are listed in `oracle/divergences.json`.
+//! Regression tests for SMTP authentication and inbound delivery (#492, #493, #488).
 use crate::auth_blobs;
 use crate::auth_dns;
 use base64::Engine;
@@ -101,7 +97,7 @@ async fn outbound_signing_emits_a_complete_verifiable_dkim_signature() {
         return;
     };
     let owner = db.connect().await.unwrap();
-    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap();
     for (algorithm, selector, record) in [
         ("rsa-sha256", "sf2rsa", rsa_record()),
         ("ed25519-sha256", "sf2ed", ed_record()),
@@ -136,7 +132,11 @@ async fn outbound_signing_emits_a_complete_verifiable_dkim_signature() {
         .to_vec()
         .replace_from("alice@signer.test", "x@other.test");
     let spoofed = MESSAGE;
+    let mut malformed = MESSAGE.to_vec();
+    let at = malformed.windows(6).position(|w| w == b"alice@").unwrap();
+    malformed[at] = 0xff;
     for (name, raw, forwarded) in [
+        ("invalid From address encoding", malformed.as_slice(), false),
         (
             "forwarded message with another domain's From",
             foreign.as_slice(),
@@ -426,7 +426,7 @@ async fn dmarc_uses_the_public_suffix_list_relaxed_default_subdomain_policy_and_
     ];
     for (name, dns, mail_from, from, want) in cases {
         let live = start(
-            &db.dsn,
+            db.worker_dsn(),
             dns,
             Features {
                 spf: true,
@@ -504,7 +504,7 @@ async fn arc_seal_authenticates_the_incoming_chain_and_uses_the_receiving_domain
         .unwrap()
     };
     // A forged chain (no verifiable signature) is sealed cv=fail, never cv=pass.
-    let live = start(&db.dsn, dns.clone(), features).await;
+    let live = start(db.worker_dsn(), dns.clone(), features).await;
     let mut forged = FORGED.as_bytes().to_vec();
     forged.extend(message(from, "forged"));
     let replies = talk(live.addr, &envelope(from, "alice@smtp1.test", &forged)).await;
@@ -523,7 +523,7 @@ async fn arc_seal_authenticates_the_incoming_chain_and_uses_the_receiving_domain
     );
     reset(&owner).await;
     // No incoming chain: our set is i=1 cv=none.
-    let live = start(&db.dsn, dns.clone(), features).await;
+    let live = start(db.worker_dsn(), dns.clone(), features).await;
     let replies = talk(
         live.addr,
         &envelope(from, "alice@smtp1.test", &message(from, "first")),
@@ -540,12 +540,10 @@ async fn arc_seal_authenticates_the_incoming_chain_and_uses_the_receiving_domain
     );
     reset(&owner).await;
     // A genuinely sealed message verifies at the next hop: i=2 cv=pass.
-    // Stored blobs are LF-normalized by framing::data; re-transmit with wire CRLF.
-    let wire_first = first.replace("\r\n", "\n").replace('\n', "\r\n");
-    let live = start(&db.dsn, dns.clone(), features).await;
+    let live = start(db.worker_dsn(), dns.clone(), features).await;
     let replies = talk(
         live.addr,
-        &envelope(from, "alice@smtp1.test", wire_first.as_bytes()),
+        &envelope(from, "alice@smtp1.test", first.as_bytes()),
     )
     .await;
     assert!(replies[5].starts_with("250"), "{replies:?}");
@@ -566,7 +564,7 @@ async fn arc_seal_authenticates_the_incoming_chain_and_uses_the_receiving_domain
         .unwrap();
     seed_signer(&owner, &[("arcsign.test", "sf2arc", "rsa-sha256")]).await;
     let live = start(
-        &db.dsn,
+        db.worker_dsn(),
         json!({"txt:sf2arc._domainkey.arcsign.test":[rsa_record()]}),
         features,
     )
@@ -674,8 +672,8 @@ async fn mail_is_never_acknowledged_without_a_delivered_recipient() {
         return;
     };
     let owner = fresh(&db).await;
-    let live = start(&db.dsn, json!({}), Features::default()).await;
-    // Every RCPT refused: DATA must not be offered (frozen Go answered 250).
+    let live = start(db.worker_dsn(), json!({}), Features::default()).await;
+    // Every RCPT refused: DATA must not be offered.
     let replies = talk(
         live.addr,
         &[

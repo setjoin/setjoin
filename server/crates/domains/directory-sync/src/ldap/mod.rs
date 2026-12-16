@@ -1,5 +1,5 @@
 //! LDAP sync runtime (#380): wire client, filter admission, and shared helpers.
-//! Background worker engines live in `bins/gateway/src/directory_sync_workers/`.
+//! Background worker engines live in `crates/worker-adapters/src/directory_sync_workers/`.
 pub mod admin;
 pub mod client;
 pub mod filter;
@@ -7,7 +7,7 @@ pub use client::*;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Go `ldaputil.SyncResult`, with Go's JSON field order and tags.
+/// Observable counts for one synchronization cycle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncResult {
     pub checked: i64,
@@ -20,16 +20,13 @@ pub struct SyncResult {
 }
 impl SyncResult {
     pub fn json(&self) -> String {
-        format!(
-            "{{\"checked\":{},\"created\":{},\"updated\":{},\"disabled\":{},\"skipped\":{},\"errors\":{},\"duration\":{}}}\n",
-            self.checked,
-            self.created,
-            self.updated,
-            self.disabled,
-            self.skipped,
-            self.errors,
-            serde_json::to_string(&self.duration).unwrap_or_else(|_| "\"\"".into())
-        )
+        serde_json::json!({
+            "checked":self.checked,"created":self.created,"updated":self.updated,
+            "disabled":self.disabled,"skipped":self.skipped,"errors":self.errors,
+            "duration":self.duration,
+        })
+        .to_string()
+            + "\n"
     }
 }
 
@@ -104,8 +101,8 @@ pub fn canonical_address(raw: &str) -> String {
     }
 }
 
-/// Go `Duration.String()`.
-pub fn go_duration(d: Duration) -> String {
+/// Report subsecond units or a compact hours, minutes and seconds string.
+pub fn format_duration(d: Duration) -> String {
     let ns = d.as_nanos();
     if ns == 0 {
         return "0s".into();
@@ -142,32 +139,9 @@ pub fn go_duration(d: Duration) -> String {
     }
 }
 
-/// Go `fmt.Sprintf("%q", s)` for the ASCII/UTF-8 text this engine quotes.
-pub fn go_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Go `json.Marshal` of a string/value: compact, HTML-escaped.
-pub fn go_json_string(s: &str) -> String {
-    crate::go_escape(&serde_json::to_string(s).expect("string"))
-}
-pub fn go_json(v: &serde_json::Value) -> String {
-    crate::go_escape(&serde_json::to_string(v).expect("value"))
+/// Encode a cursor or timestamp for a PostgreSQL JSONB column.
+pub fn quoted_config(value: &str) -> String {
+    serde_json::Value::String(value.to_owned()).to_string()
 }
 
 /// `time.Now().UTC().Format(time.RFC3339)`.
@@ -288,13 +262,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durations_match_go() {
-        assert_eq!(go_duration(Duration::from_nanos(1_500)), "1.5µs");
-        assert_eq!(go_duration(Duration::from_micros(12_345)), "12.345ms");
-        assert_eq!(go_duration(Duration::from_millis(1500)), "1.5s");
-        assert_eq!(go_duration(Duration::from_secs(62)), "1m2s");
-        assert_eq!(go_duration(Duration::from_secs(3723)), "1h2m3s");
-        assert_eq!(go_duration(Duration::ZERO), "0s");
+    fn duration_uses_compact_units() {
+        assert_eq!(format_duration(Duration::from_nanos(1_500)), "1.5µs");
+        assert_eq!(format_duration(Duration::from_micros(12_345)), "12.345ms");
+        assert_eq!(format_duration(Duration::from_millis(1500)), "1.5s");
+        assert_eq!(format_duration(Duration::from_secs(62)), "1m2s");
+        assert_eq!(format_duration(Duration::from_secs(3723)), "1h2m3s");
+        assert_eq!(format_duration(Duration::ZERO), "0s");
     }
 
     #[test]
@@ -318,8 +292,18 @@ mod tests {
     }
 
     #[test]
-    fn quoting_matches_go() {
-        assert_eq!(go_quote("20260101000000Z"), "\"20260101000000Z\"");
-        assert_eq!(go_quote("a\"b\\"), "\"a\\\"b\\\\\"");
+    fn quoted_config_is_json() -> Result<(), serde_json::Error> {
+        for stamp in ["20260101000000Z", "a\"b\\", "x\u{1}y", "中文\n"] {
+            assert_eq!(
+                serde_json::from_str::<String>(&quoted_config(stamp))?,
+                stamp
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn quoted_config_unambiguous() {
+        assert_eq!(quoted_config("20260101000000Z"), "\"20260101000000Z\"");
+        assert_eq!(quoted_config("a\"b\\"), "\"a\\\"b\\\\\"");
     }
 }

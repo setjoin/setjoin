@@ -73,7 +73,7 @@
 	.sj-pagination__range {
 		margin-right: auto;
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.sj-pagination__label {
 		color: var(--text-secondary);

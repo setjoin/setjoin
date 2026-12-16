@@ -111,8 +111,7 @@ pub fn cert_validity_unix(cert: &X509) -> Result<(i64, i64), String> {
 }
 
 /// Reports whether `cert` is RSA-backed and permitted for `keyEncipherment`
-/// (either KeyUsage absent or `KeyUsage.keyEncipherment` set, matching Go
-/// `smime.IsEncryptionCapable`).
+/// (KeyUsage absent or keyEncipherment set).
 pub fn is_encryption_capable(cert: &X509) -> bool {
     let Ok(pub_key) = cert.public_key() else {
         return false;
@@ -184,8 +183,7 @@ pub fn parse_decrypt_candidate(cert_pem: &str, key_pem: &str) -> Option<DecryptK
 }
 
 /// Reports whether `raw` is already an S/MIME signed message (`multipart/signed`
-/// or `application/pkcs7-mime; smime-type=signed-data`), matching Go's
-/// `smime.IsSignedMessage`.
+/// or `application/pkcs7-mime; smime-type=signed-data`).
 pub fn is_signed_message(raw: &[u8]) -> bool {
     let headers = match split_headers_body(raw) {
         Some((h, _)) => h,
@@ -233,7 +231,7 @@ pub fn is_validly_signed_by(
 }
 
 /// Resolves an active, `from_addr`-matching signing certificate from `candidates`
-/// (preferring `is_default`, matching Go's `smime.ResolveAndSign`) and signs `raw`
+/// (preferring `is_default`) and signs `raw`
 /// into an S/MIME `multipart/signed` message.
 pub fn resolve_and_sign(
     candidates: &[SignCandidate],
@@ -566,7 +564,9 @@ fn extract_header_value(headers: &[u8], name: &str) -> Option<String> {
                 }
                 raw.extend_from_slice(l);
             }
-            return Some(String::from_utf8_lossy(&raw).into_owned());
+            return String::from_utf8(raw)
+                .ok()
+                .filter(|value| !value.contains('\0'));
         }
     }
     None

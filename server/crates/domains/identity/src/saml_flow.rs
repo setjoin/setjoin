@@ -25,9 +25,6 @@ pub enum Consumed {
 /// authority, no backslash or control character, bounded, and never back into the
 /// SAML endpoints (which would loop).
 pub fn relay_target(raw: &str) -> String {
-    if crate::mutants::on("saml-relay-open") {
-        return raw.to_owned();
-    }
     let safe = raw.starts_with('/')
         && !raw.starts_with("//")
         && raw.len() <= 512
@@ -76,7 +73,7 @@ impl Registration {
     }
     /// Per-registration IdP-initiated SSO; default off.
     pub fn idp_initiated(&self) -> bool {
-        self.idp_initiated || crate::mutants::on("saml-idp-initiated-default")
+        self.idp_initiated
     }
     pub fn mappings(&self) -> &[crate::rp::Mapping] {
         &self.mappings
@@ -183,13 +180,13 @@ impl Registration {
         }
         // The purpose and the registration are SP-signed: a cookie for one registration or
         // purpose is not an answer to another.
-        let unbound = crate::mutants::on("saml-purpose-unbound");
-        if claims["reg"].as_i64() != Some(self.id) && !unbound {
+
+        if claims["reg"].as_i64() != Some(self.id) {
             return None;
         }
         let purpose = claims["purpose"].as_str().unwrap_or("").to_owned();
         let flow = claims["flow"].as_str().map(str::to_owned);
-        if !unbound && !(purpose == "login" || (purpose == "link" && flow.is_some())) {
+        if !(purpose == "login" || (purpose == "link" && flow.is_some())) {
             return None;
         }
         Some(Tracking {
@@ -245,7 +242,7 @@ impl Registration {
             .and_then(|v| v["status"].as_str().map(str::to_owned));
         match status.as_deref() {
             Some("consumed") => Consumed::Fresh,
-            Some("replayed") if crate::mutants::on("saml-replay-ignored") => Consumed::Fresh,
+
             Some("replayed") => Consumed::Replayed,
             _ => Consumed::Failed,
         }

@@ -16,7 +16,7 @@ use setjoin_contracts::{
 use setjoin_db::lifecycle::{accepted_contract, LifecycleError};
 use setjoin_pg::{
     mint, operation_hex, AppPool, AuthDb, CommandOutcome, OperationLookup, ProvenContract,
-    ReceiptCommand, Rejection, StatementFailure, Type, VerifiedMailbox, VerifiedUser,
+    Rejection, StatementFailure, Type, VerifiedMailbox, VerifiedUser, WorkerPool, WorkerTx,
 };
 use setjoin_sql_catalog::{RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
 use std::io;
@@ -192,8 +192,93 @@ async fn protected_audit_gucs_are_bound_to_the_authenticated_transaction_and_do_
     .await;
 }
 
+fn submission_pool() -> WorkerPool {
+    WorkerPool::from_dsn(&std::env::var("DB_WORKER_DSN").expect("worker fixture"), 1).unwrap()
+}
+
 #[tokio::test]
-async fn foundation_receipt_tracks_commit_and_decoder_rollback_without_family_metadata() {
+async fn read_only_submission_refuses_dlp_attachment_metadata() {
+    with_env("read_only_submission_dlp", async |_: &Env| {
+        let pool = submission_pool();
+        let mut tx = pool.begin_repeatable_read_only().await.unwrap();
+        let refusal = tx
+            .set_smtp_dlp_attachments("[]")
+            .await
+            .expect_err("read-only worker cannot stage a send");
+        assert_eq!(refusal.sqlstate, None);
+        assert_eq!(
+            refusal.message,
+            "refused by executor: worker read-only transaction refuses set_smtp_dlp_attachments"
+        );
+        tx.rollback().await.unwrap();
+    })
+    .await;
+}
+
+// Use the real worker-scoped reducer. Scheduling a draft exercises successful
+// creation without an outbound connection or a live delivery worker.
+async fn pending_submission(
+    pool: &WorkerPool,
+    mb: &VerifiedMailbox,
+    op: OperationId,
+    message: i64,
+) -> WorkerTx {
+    let mut tx = pool.begin_read_write().await.unwrap();
+    tx.lock_submission(mb.mailbox(), mb.actor(), op)
+        .await
+        .unwrap();
+    let rows = tx
+        .query(
+            "SELECT jmap_email_submission_set($1, $2, jsonb_build_object('test',
+            jsonb_build_object('emailId', $3::bigint::text, 'sendAt', now() + interval '4 hours')))
+            ->'created'->'test'->>'undoStatus'",
+            &[
+                (&mb.mailbox().get(), Type::INT8),
+                (&mb.actor().get(), Type::INT8),
+                (&message, Type::INT8),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get::<_, Option<String>>(0).as_deref(),
+        Some("pending")
+    );
+    tx
+}
+
+async fn scheduled_count(env: &Env) -> i64 {
+    env.owner
+        .query_one(
+            "SELECT count(*) FROM public.scheduled_actions WHERE mailbox_id=$1
+           AND action_kind='send' AND status='pending' AND (payload->>'message_id')::bigint=$2",
+            &[&env.a.mailbox, &env.a.message],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn submission_uuid(env: &Env, operation: OperationId) -> String {
+    let key = format!(
+        "setjoin-jmap-submission:{}:{}:{}",
+        env.a.mailbox,
+        env.a.user,
+        operation_hex(operation)
+    );
+    env.owner
+        .query_one(
+            "SELECT substr(encode(digest($1::text, 'sha256'), 'hex'), 1, 32)",
+            &[&key],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn foundation_receipt_tracks_submission_commit_and_rollback() {
     with_env("foundation_receipt", async |env: &Env| {
         let registered: bool = env
             .owner
@@ -209,72 +294,41 @@ async fn foundation_receipt_tracks_commit_and_decoder_rollback_without_family_me
             "receipt migration must register its schema version"
         );
         let mb = env.a.mailbox_cap();
-        let command = ReceiptCommand {
-            family: "F16",
-            command: "test.receipt",
-        };
-        let mut request = envelope(mb.authority());
-        request
-            .operation
-            .0
-            .copy_from_slice(&env.a.mailbox.to_be_bytes().repeat(2));
-        let op = request.operation;
-        let outcome = env
-            .pool
-            .run_mailbox_write(&request, &mb, deadline(), async move |tx| {
-                let mailbox_id = tx.mailbox().get();
-                let actor_id = tx.actor().get();
-                let op_hex = operation_hex(op);
-                let rows = tx
-                    .query(
-                        "SELECT $1::bigint, $2::bigint, $3::text",
-                        &[
-                            (&mailbox_id, Type::INT8),
-                            (&actor_id, Type::INT8),
-                            (&op_hex, Type::TEXT),
-                        ],
-                    )
-                    .await?;
-                tx.record_receipt(op, command).await?;
-                Ok::<_, StatementFailure>(rows.len())
-            })
-            .await;
-        assert!(
-            matches!(outcome, CommandOutcome::Committed(1)),
-            "{outcome:?}"
-        );
+        let pool = submission_pool();
+        let failed_op = envelope(mb.authority()).operation;
+        let mut tx = pool.begin_read_write().await.unwrap();
+        assert!(tx.record_submission().await.is_err());
+        tx.rollback().await.unwrap();
+
+        let mut tx = pending_submission(&pool, &mb, failed_op, env.a.message).await;
+        // A second scope must not replace the writer's locked key.
+        assert!(tx
+            .lock_submission(env.b.mailbox_cap().mailbox(), mb.actor(), failed_op)
+            .await
+            .is_err());
+        tx.record_submission().await.unwrap();
+        assert!(tx.record_submission().await.is_err());
+        tx.rollback().await.unwrap();
         assert_eq!(
-            env.pool
-                .lookup_mailbox_command(&mb, request.operation, command)
-                .await
-                .unwrap(),
-            OperationLookup::Committed
-        );
-        let committed_operation = request.operation;
-        request.operation.0[0] ^= 0x80;
-        let failed_op = request.operation;
-        let outcome = env
-            .pool
-            .run_mailbox_write(&request, &mb, deadline(), async move |tx| {
-                tx.record_receipt(failed_op, command).await?;
-                Err::<(), _>(StatementFailure {
-                    hint: None,
-                    sqlstate: None,
-                    message: "invalid command response".into(),
-                })
-            })
-            .await;
-        assert!(
-            matches!(outcome, CommandOutcome::RolledBack(_)),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            env.pool
-                .lookup_mailbox_command(&mb, request.operation, command)
-                .await
-                .unwrap(),
+            env.pool.lookup_submission(&mb, failed_op).await.unwrap(),
             OperationLookup::Absent
         );
+        assert_eq!(scheduled_count(env).await, 0);
+
+        let op = envelope(mb.authority()).operation;
+        let mut tx = pending_submission(&pool, &mb, op, env.a.message).await;
+        tx.record_submission().await.unwrap();
+        assert!(matches!(
+            tx.commit_outcome(op, ()).await,
+            CommandOutcome::Committed(())
+        ));
+        assert_eq!(
+            env.pool.lookup_submission(&mb, op).await.unwrap(),
+            OperationLookup::Committed
+        );
+        assert_eq!(scheduled_count(env).await, 1);
+        let committed_operation = submission_uuid(env, op).await;
+        assert_ne!(committed_operation, operation_hex(op));
         let row = env
             .owner
             .query_one(
@@ -284,19 +338,19 @@ async fn foundation_receipt_tracks_commit_and_decoder_rollback_without_family_me
                  CROSS JOIN pg_class c \
                  WHERE r.operation_id=$1::text::uuid \
                    AND c.oid='rust_operation_receipts'::regclass",
-                &[&operation_hex(committed_operation)],
+                &[&committed_operation],
             )
             .await
             .unwrap();
-        assert_eq!(row.get::<_, String>(0), "F16");
-        assert_eq!(row.get::<_, String>(1), "test.receipt");
+        assert_eq!(row.get::<_, String>(0), "jmap");
+        assert_eq!(row.get::<_, String>(1), "submission.set");
         assert!(row.get::<_, bool>(2));
         assert_eq!(row.get::<_, String>(3), "setjoin_owner");
         assert!(!row.get::<_, bool>(4), "receipt contains no user data");
         env.owner
             .execute(
                 "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                &[&operation_hex(committed_operation)],
+                &[&committed_operation],
             )
             .await
             .unwrap();
@@ -346,13 +400,35 @@ async fn command_helper_binds_authenticated_mailbox_actor_and_operation() {
             }
             other => panic!("authenticated command failed: {other:?}"),
         }
-        env.owner
-            .execute(
-                "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                &[&setjoin_pg::operation_hex(request.operation)],
-            )
-            .await
-            .unwrap();
+        let count: i64 = env.owner.query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE operation_id=$1::text::uuid",
+            &[&operation_hex(op)],
+        ).await.unwrap().get(0);
+        assert_eq!(count, 0);
+        let failed_request = envelope(mb.authority());
+        let failed = env
+            .pool
+            .run_mailbox_write(&failed_request, &mb, deadline(), async |tx| {
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE messages SET is_read=TRUE WHERE mailbox_id=$1 AND id=$2",
+                        &[(&env.a.mailbox, Type::INT8), (&env.a.message, Type::INT8)],
+                    )
+                    .await?,
+                    1
+                );
+                Err::<(), _>(StatementFailure {
+                    hint: None,
+                    sqlstate: None,
+                    message: "invalid command response".into(),
+                })
+            })
+            .await;
+        assert!(matches!(
+            failed,
+            CommandOutcome::RolledBack(Rejection::Body(_))
+        ));
+        assert!(!env.is_read(env.a.message).await);
     })
     .await;
 }
@@ -363,48 +439,55 @@ async fn operation_lookup_is_scoped_and_distinguishes_committed_from_absent() {
         let mb = env.a.mailbox_cap();
         let request = envelope(mb.authority());
         let op = request.operation;
-        let command = ReceiptCommand {
-            family: "F16",
-            command: "test.command_lookup",
-        };
-        let result = env
-            .pool
-            .run_mailbox_write(&request, &mb, deadline(), async move |tx| {
-                let mailbox_id = tx.mailbox().get();
-                let actor_id = tx.actor().get();
-                let op_hex = operation_hex(op);
-                let rows = tx
-                    .query(
-                        "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, details) \
-                         VALUES ($1, $2, 'test_command', jsonb_build_object('operation', $3::text)) \
-                         RETURNING 1",
-                        &[
-                            (&mailbox_id, Type::INT8),
-                            (&actor_id, Type::INT8),
-                            (&op_hex, Type::TEXT),
-                        ],
-                    )
-                    .await?;
-                tx.record_receipt(op, command).await?;
-                Ok::<_, StatementFailure>(rows.len())
-            })
-            .await;
-        assert!(matches!(result, CommandOutcome::Committed(1)), "{result:?}");
-
+        let pool = submission_pool();
+        let mut tx = pending_submission(&pool, &mb, op, env.a.message).await;
         assert_eq!(
-            env.pool
-                .lookup_mailbox_command(&mb, request.operation, command)
-                .await
-                .unwrap(),
+            tx.execute(
+                "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, details)
+             VALUES ($1, $2, 'test_command', jsonb_build_object('operation', $3::text))",
+                &[
+                    (&env.a.mailbox, Type::INT8),
+                    (&env.a.user, Type::INT8),
+                    (&operation_hex(op), Type::TEXT),
+                ],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        tx.record_submission().await.unwrap();
+        assert!(matches!(
+            tx.commit_outcome(op, ()).await,
+            CommandOutcome::Committed(())
+        ));
+        assert_eq!(
+            env.pool.lookup_submission(&mb, op).await.unwrap(),
             OperationLookup::Committed
         );
         assert_eq!(
             env.pool
-                .lookup_mailbox_command(&mb, OperationId([0xee; 16]), command)
+                .lookup_submission(&mb, OperationId([0xee; 16]))
                 .await
                 .unwrap(),
             OperationLookup::Absent
         );
+        for (actor, mailbox) in [
+            (env.b.user, env.b.mailbox),
+            (env.b.user, env.a.mailbox),
+            (env.a.user, env.b.mailbox),
+        ] {
+            let other = mint::mailbox(
+                setjoin_pg_mint::AUTHORITY,
+                ActorId::new(actor).unwrap(),
+                MailboxId::new(mailbox).unwrap(),
+                Generation(1),
+            );
+            assert_eq!(
+                env.pool.lookup_submission(&other, op).await.unwrap(),
+                OperationLookup::Absent,
+                "a matching operation ID is insufficient under another actor or mailbox"
+            );
+        }
 
         let audit_sql = "SELECT EXISTS(SELECT 1 FROM mailbox_audit_log \
                          WHERE mailbox_id = $1 AND actor_user_id = $2 \
@@ -443,7 +526,7 @@ async fn operation_lookup_is_scoped_and_distinguishes_committed_from_absent() {
         env.owner
             .execute(
                 "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                &[&op_hex],
+                &[&submission_uuid(env, op).await],
             )
             .await
             .unwrap();
@@ -1318,38 +1401,14 @@ async fn commit_cut_proxy(
 async fn foundation_receipt_resolves_real_commit_loss_without_replaying_command() {
     with_env("receipt_commit_loss", async |env: &Env| {
         let mb = env.a.mailbox_cap();
-        let command = ReceiptCommand {
-            family: "F16",
-            command: "test.commit-loss",
-        };
         for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
-            let mut request = envelope(mb.authority());
-            request
-                .operation
-                .0
-                .copy_from_slice(&env.a.mailbox.to_be_bytes().repeat(2));
-            request.operation.0[0] = if cut == CommitCut::BeforeCommit {
-                0xc1
-            } else {
-                0xc2
-            };
-            let (dsn, proxy) = commit_cut_proxy(&app_dsn(&owner_dsn().unwrap()), cut).await;
-            let pool = AppPool::from_dsn(&dsn, 1).unwrap();
+            let request = envelope(mb.authority());
+            let (dsn, proxy) = commit_cut_proxy(&std::env::var("DB_WORKER_DSN").unwrap(), cut).await;
+            let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
             let op = request.operation;
-            let msg_id = env.a.message;
-            let result = pool
-                .run_mailbox_write(&request, &mb, deadline(), async move |tx| {
-                    let mailbox_id = tx.mailbox().get();
-                    let n = tx
-                        .execute(
-                            "UPDATE messages SET is_read=TRUE WHERE mailbox_id=$1 AND id=$2",
-                            &[(&mailbox_id, Type::INT8), (&msg_id, Type::INT8)],
-                        )
-                        .await?;
-                    tx.record_receipt(op, command).await?;
-                    Ok::<_, StatementFailure>(n)
-                })
-                .await;
+            let mut tx = pending_submission(&pool, &mb, op, env.a.message).await;
+            tx.record_submission().await.unwrap();
+            let result = tx.commit_outcome(op, ()).await;
             assert!(
                 matches!(result, CommandOutcome::Unknown { operation } if operation == request.operation),
                 "{result:?}"
@@ -1364,7 +1423,7 @@ async fn foundation_receipt_resolves_real_commit_loss_without_replaying_command(
             );
             let lookup = env
                 .pool
-                .lookup_mailbox_command(&mb, request.operation, command)
+                .lookup_submission(&mb, request.operation)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1376,13 +1435,13 @@ async fn foundation_receipt_resolves_real_commit_loss_without_replaying_command(
                 }
             );
             assert_eq!(
-                env.is_read(env.a.message).await,
-                cut == CommitCut::AfterCommit
+                scheduled_count(env).await,
+                i64::from(cut == CommitCut::AfterCommit)
             );
             env.owner
                 .execute(
                     "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                    &[&operation_hex(request.operation)],
+                    &[&submission_uuid(env, op).await],
                 )
                 .await
                 .unwrap();
@@ -1395,15 +1454,7 @@ async fn foundation_receipt_resolves_real_commit_loss_without_replaying_command(
 async fn foundation_receipt_lookup_waits_for_in_flight_commit() {
     with_env("receipt_inflight", async |env: &Env| {
         let mb = env.a.mailbox_cap();
-        let mut request = envelope(mb.authority());
-        request
-            .operation
-            .0
-            .copy_from_slice(&env.a.mailbox.to_be_bytes().repeat(2));
-        let command = ReceiptCommand {
-            family: "F16",
-            command: "test.inflight",
-        };
+        let request = envelope(mb.authority());
         let operation = request.operation;
         let blocker = env.a.mailbox + 9_000_000_000_i64;
         // A pool may default to REPEATABLE READ. The lookup still has to take
@@ -1426,32 +1477,17 @@ async fn foundation_receipt_lookup_waits_for_in_flight_commit() {
             .await
             .unwrap();
 
-        let pool = env.pool.clone();
+        let pool = submission_pool();
         let task_mb = mb.clone();
+        let message = env.a.message;
         let task = tokio::spawn(async move {
-            pool.run_mailbox_write(&request, &task_mb, deadline(), async move |tx| {
-                let mailbox_id = tx.mailbox().get();
-                let actor_id = tx.actor().get();
-                let op_hex = operation_hex(operation);
-                let rows = tx
-                    .query(
-                        "WITH audit AS (INSERT INTO mailbox_audit_log \
-                         (mailbox_id, actor_user_id, action, details) VALUES \
-                         ($1, $2, 'test_command', jsonb_build_object('operation', $3::text)) \
-                         RETURNING 1) SELECT pg_advisory_xact_lock($4::bigint)::text FROM audit \
-                         /* gofree-t6-lookup-race */",
-                        &[
-                            (&mailbox_id, Type::INT8),
-                            (&actor_id, Type::INT8),
-                            (&op_hex, Type::TEXT),
-                            (&blocker, Type::INT8),
-                        ],
-                    )
-                    .await?;
-                tx.record_receipt(operation, command).await?;
-                Ok::<_, StatementFailure>(rows.len())
-            })
-            .await
+            let mut tx = pending_submission(&pool, &task_mb, operation, message).await;
+            tx.record_submission().await.unwrap();
+            tx.query(
+                "SELECT pg_advisory_xact_lock($1::bigint)::text /* gofree-t6-lookup-race */",
+                &[(&blocker, Type::INT8)],
+            ).await.unwrap();
+            tx.commit_outcome(operation, 1).await
         });
 
         // Wait until the command is inside its statement, with its receipt
@@ -1477,7 +1513,7 @@ async fn foundation_receipt_lookup_waits_for_in_flight_commit() {
         .await
         .expect("command did not reach the test barrier");
 
-        let mut lookup = Box::pin(lookup_pool.lookup_mailbox_command(&mb, operation, command));
+        let mut lookup = Box::pin(lookup_pool.lookup_submission(&mb, operation));
         let early = tokio::time::timeout(Duration::from_millis(500), &mut lookup).await;
         env.owner
             .query_one("SELECT pg_advisory_unlock($1)", &[&blocker])
@@ -1499,10 +1535,11 @@ async fn foundation_receipt_lookup_waits_for_in_flight_commit() {
             "lookup answered before the in-flight transaction resolved"
         );
         assert_eq!(lookup_result.unwrap(), OperationLookup::Committed);
+        assert_eq!(scheduled_count(env).await, 1);
         env.owner
             .execute(
                 "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                &[&operation_hex(operation)],
+                &[&submission_uuid(env, operation).await],
             )
             .await
             .unwrap();

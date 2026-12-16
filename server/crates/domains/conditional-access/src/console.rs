@@ -105,7 +105,6 @@ pub async fn set_break_glass(
     run_audited(
         factory,
         admin,
-        "ca_break_glass_set",
         operation,
         &format!("{ip}:{ids:?}"),
         &sql::BREAK_GLASS_SET,
@@ -200,7 +199,7 @@ pub async fn why(
             }
             user_id = id;
         } else {
-            let lowered = go_lower(user);
+            let lowered = user.to_lowercase();
             let rows = factory
                 .run_admin_read_contract(admin, &sql::USER_ID_BY_EMAIL, &[&lowered])
                 .await?;
@@ -237,11 +236,6 @@ pub async fn why(
     ))))
 }
 
-/// Go's `strings.ToLower` (full Unicode case mapping).
-pub fn go_lower(text: &str) -> String {
-    text.to_lowercase()
-}
-
 /// Rule B reach check of `POST .../sessions/{userId}/revoke`.
 pub async fn can_reach(
     factory: &TxFactory,
@@ -249,11 +243,7 @@ pub async fn can_reach(
     target: i64,
 ) -> Result<bool, StatementFailure> {
     let actor = admin.actor().get();
-    let contract = if setjoin_contracts::mutants::on("ca-revoke-any-grant") {
-        &sql::CAN_REACH_ANY
-    } else {
-        &sql::CAN_REACH_PERM
-    };
+    let contract = &sql::CAN_REACH_PERM;
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&actor, &target])
         .await?;
@@ -272,7 +262,6 @@ pub async fn revoke_sessions(
     run_audited(
         factory,
         admin,
-        "revoke_user_sessions",
         operation,
         &target.to_string(),
         &sql::REVOKE_USER_SESSIONS,
@@ -288,7 +277,7 @@ pub async fn sessions_log(
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let actor = admin.actor().get();
-    let open_flag = crate::policies::open();
+    let open_flag = false;
     let rows = factory
         .run_admin_read_contract(admin, &sql::SESSIONS_LOG, &[&actor, &open_flag])
         .await?;
@@ -344,11 +333,10 @@ pub async fn instantiate(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = crate::policies::open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
-        "ca_template_instantiate",
         operation,
         slug,
         PolicyLock::FenceOnly,
@@ -387,7 +375,7 @@ pub async fn impact(
     list: Option<&str>,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = crate::policies::open();
+    let open_flag = false;
     read_text(
         factory,
         admin,
@@ -406,11 +394,10 @@ pub async fn import(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = crate::policies::open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_import",
         operation,
         &format!("{mode}:{document}"),
         PolicyLock::FenceOnly,
@@ -532,7 +519,7 @@ pub async fn doctor(
     out.push_str("\n  },\n  \"time_to_first_policy_sec\": ");
     out.push_str(&ttfp.map_or("null".to_string(), |v| v.to_string()));
     out.push_str("\n}\n");
-    Ok(super::go_escape(&out))
+    Ok(out)
 }
 
 /// First `ca_policy_create` to first `ca_policy_promote`, whole seconds, only when the promote

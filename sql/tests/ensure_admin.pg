@@ -1,6 +1,6 @@
 -- pgTAP: ensure_default_admin() idempotency test
 BEGIN;
-SELECT plan(7);
+SELECT plan(19);
 
 -- Arrange the first-call precondition: the security-boundary lane's Go
 -- fixtures run before this file and complete setup (any user row gates the
@@ -15,10 +15,22 @@ TRUNCATE users CASCADE;
 -- has no dangling user reference).
 INSERT INTO public.admin_role_groups VALUES (1, 'Super Admin', 'Full unrestricted access to all admin features.', '{users.read,users.write,users.delete,users.password_reset,users.impersonate,domains.read,domains.write,audit.read,mam.read,mam.write,queue.read,queue.write,reports.read,security.write,roles.manage,compliance.read,compliance.write,backup.read,backup.write,system.config,system.upgrade}', NULL, true, '2026-06-18 16:02:03.142877+08', '2026-06-18 16:02:03.142877+08');
 
--- Test 1: first call creates admin
+-- Reproduce the installed function ownership even when the test loader ran
+-- as the fixture administrator. This change is local to the rolled-back test.
+ALTER FUNCTION public.sender_control_user_seed() OWNER TO setjoin_owner;
+
+-- Test 1: first call creates admin under the local owner credential (SECURITY DEFINER BYPASSRLS).
+SET LOCAL ROLE setjoin_owner;
 SELECT ok(
   (SELECT (ensure_default_admin('admin@pg.test', '\$2a\$10\$hashplaceholder000000000000000000000') ->> 'admin_created')::BOOLEAN IS TRUE),
-  'first call creates admin'
+  'first call creates admin as setjoin_owner'
+);
+RESET ROLE;
+
+SELECT is(
+  (SELECT s.generation FROM public.sender_control_state s
+    JOIN public.users u ON u.id = s.user_id WHERE u.email = 'admin@pg.test'),
+  1::bigint, 'first admin receives initial sender state in the creation transaction'
 );
 
 SELECT is(
@@ -60,11 +72,13 @@ SELECT ok(
 );
 
 -- Second call detects the existing bootstrap admin and changes no authority.
+SET LOCAL ROLE setjoin_owner;
 SELECT results_eq(
   $$ SELECT ensure_default_admin('admin2@pg.test', '\$2a\$10\$hashplaceholder000000000000000000000') $$,
   $$ SELECT '{"admin_created": false, "reason": "setup already completed"}'::JSONB $$,
   'second call skips because admin exists'
 );
+RESET ROLE;
 
 SELECT is(
   (
@@ -81,6 +95,76 @@ SELECT is(
   (SELECT count(*)::INTEGER FROM users WHERE email = 'admin2@pg.test'),
   0,
   'a second bootstrap never creates another user'
+);
+
+SELECT is(
+  (SELECT count(*) FROM public.sender_control_state s
+    JOIN public.users u ON u.id = s.user_id WHERE u.email = 'admin@pg.test'),
+  1::bigint, 'a bootstrap retry leaves exactly one sender state row'
+);
+
+SELECT is(
+  (SELECT count(*) FROM public.users u
+    JOIN public.mailboxes m ON m.user_id = u.id AND m.is_primary
+    JOIN public.mailbox_lifecycle l ON l.mailbox_id = m.id AND l.bound_user_id = u.id
+    WHERE u.email = 'admin@pg.test' AND l.binding_state = 'bound' AND l.was_primary),
+  1::bigint, 'the first primary mailbox has one matching lifecycle row'
+);
+SELECT is(
+  (SELECT count(*) FROM public.users u
+    JOIN public.mailboxes m ON m.user_id = u.id AND m.is_primary
+    JOIN public.mailbox_address_claims c ON c.mailbox_id = m.id
+    WHERE u.email = 'admin@pg.test' AND c.address_kind = 'primary'
+      AND c.normalized_address = lower(m.email)),
+  1::bigint, 'the first mailbox claims its own primary address once'
+);
+SELECT ok(
+  NOT has_function_privilege('setjoin_app',
+    'public.mailbox_lifecycle_mailbox_insert_sync()', 'EXECUTE'),
+  'application code cannot attach the mailbox seed function'
+);
+
+SET LOCAL ROLE setjoin_owner;
+SELECT throws_ok(
+  $$INSERT INTO public.sender_control_state(user_id) VALUES (-1)$$,
+  '42501', NULL, 'the DDL owner cannot directly seed sender state'
+);
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(
+  $$INSERT INTO public.mailbox_lifecycle(mailbox_id, binding_state) VALUES (-1, 'shared')$$,
+  '42501', NULL, 'the application cannot directly seed mailbox lifecycle'
+);
+SELECT throws_ok(
+  $$INSERT INTO public.mailbox_address_claims(normalized_address, mailbox_id, address_kind)
+    VALUES ('direct@pg.test', -1, 'primary')$$,
+  '42501', NULL, 'the application cannot directly claim a mailbox address'
+);
+SELECT throws_ok(
+  $$INSERT INTO public.sender_control_state(user_id) VALUES (-1)$$,
+  '42501', NULL, 'the application cannot directly seed sender state'
+);
+SELECT throws_ok(
+  $$ SELECT ensure_default_admin('admin3@pg.test', '\$2a\$10\$hashplaceholder000000000000000000000') $$,
+  '42501',
+  NULL,
+  'setjoin_app cannot execute ensure_default_admin'
+);
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(
+  $$ SELECT ensure_default_admin('admin4@pg.test', '\$2a\$10\$hashplaceholder000000000000000000000') $$,
+  '42501',
+  NULL,
+  'setjoin_worker cannot execute ensure_default_admin'
+);
+RESET ROLE;
+
+SELECT ok(
+  NOT has_schema_privilege('setjoin_worker', 'public', 'CREATE'),
+  'the worker retains no temporary schema creation rights after installation'
 );
 
 SELECT * FROM finish();

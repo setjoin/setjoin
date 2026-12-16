@@ -139,7 +139,7 @@
    ]
   },
   {
-   "name": "hs_ok_case_insensitive_keys",
+   "name": "hs_reject_case_insensitive_keys",
    "identity": "alpha",
    "allow": [
     {
@@ -176,16 +176,11 @@
      "n": 1,
      "timeout_ms": 3000,
      "conn": 0
-    },
-    {
-     "op": "quiet",
-     "ms": 300,
-     "conn": 0
     }
    ]
   },
   {
-   "name": "hs_ok_unicode_fold_keys",
+   "name": "hs_reject_unicode_fold_keys",
    "identity": "alpha",
    "allow": [
     {
@@ -226,7 +221,7 @@
    ]
   },
   {
-   "name": "hs_ok_extra_fields",
+   "name": "hs_reject_extra_fields",
    "identity": "alpha",
    "allow": [
     {
@@ -2193,6 +2188,39 @@
      "conn": 0
     },
     {
+     "op": "reconnect"
+    },
+    {
+     "op": "send",
+     "body": "{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"alpha.test\",\"ver\":1}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
+     "op": "send",
+     "body": "{\"kind\":\"msg\",\"stanzaId\":\"c2\",\"payload\":{\"peerSeq\":2,\"contentType\":\"application/x-setjoin-chat\",\"payload\":{\"fromAddr\":\"alice@alpha.test\",\"toAddr\":\"carol@zulu.test\",\"body\":\"hi carol\",\"clientMsgId\":\"c2\"}}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
+     "op": "send",
+     "body": "{\"kind\":\"msg\",\"stanzaId\":\"c1\",\"payload\":{\"peerSeq\":1,\"contentType\":\"application/x-setjoin-chat\",\"payload\":{\"fromAddr\":\"alice@alpha.test\",\"toAddr\":\"carol@zulu.test\",\"body\":\"hi carol\",\"clientMsgId\":\"c1\"}}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
      "op": "send",
      "body": "{\"kind\":\"msg\",\"stanzaId\":\"c2\",\"payload\":{\"peerSeq\":2,\"contentType\":\"application/x-setjoin-chat\",\"payload\":{\"fromAddr\":\"alice@alpha.test\",\"toAddr\":\"carol@zulu.test\",\"body\":\"hi carol\",\"clientMsgId\":\"c2\"}}}"
     },
@@ -2419,7 +2447,7 @@
    ]
   },
   {
-   "name": "chat_ack_stanza_invalid_utf8",
+   "name": "chat_invalid_utf8_closes_stream",
    "identity": "alpha",
    "allow": [
     {
@@ -3705,7 +3733,7 @@
    ]
   },
   {
-   "name": "empty_kind_ignored",
+   "name": "bad_empty_kind_halts",
    "identity": "alpha",
    "allow": [
     {
@@ -3748,8 +3776,46 @@
      "body": "null"
     },
     {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
+     "op": "reconnect"
+    },
+    {
+     "op": "send",
+     "body": "{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"alpha.test\",\"ver\":1}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
      "op": "send",
      "body": "{}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
+     "op": "reconnect"
+    },
+    {
+     "op": "send",
+     "body": "{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"alpha.test\",\"ver\":1}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
     },
     {
      "op": "quiet",
@@ -4135,7 +4201,7 @@
    ]
   },
   {
-   "name": "ack_empty_object_is_zero",
+   "name": "ack_empty_object_halts",
    "identity": "alpha",
    "allow": [
     {
@@ -4176,6 +4242,25 @@
     {
      "op": "send",
      "body": "{\"kind\":\"ack\",\"payload\":{}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
+    },
+    {
+     "op": "reconnect"
+    },
+    {
+     "op": "send",
+     "body": "{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"alpha.test\",\"ver\":1}}"
+    },
+    {
+     "op": "read",
+     "n": 1,
+     "timeout_ms": 3000,
+     "conn": 0
     },
     {
      "op": "quiet",

@@ -25,7 +25,7 @@ pub use setjoin_edge_contract::generated::{
 };
 pub use sql::SQL_CONTRACTS;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use setjoin_authz::principals::{AgentPrincipal, PrincipalError, TxFactory, UserPrincipal};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -36,6 +36,9 @@ use setjoin_contracts::{
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
+
+/// Protocol responses must not include diagnostics from the database or blob store.
+pub const SERVICE_UNAVAILABLE_DETAIL: &str = "Agent service unavailable";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentError {
@@ -48,6 +51,9 @@ pub enum AgentError {
     Forbidden(String),
     NotFound(String),
     Conflict(String),
+    UnknownOutcome(OperationId),
+    /// Only a confirmed execution may expose its durable operation ID.
+    UnknownExecution(OperationId),
     Unavailable(String),
 }
 
@@ -158,10 +164,11 @@ pub async fn is_feature_enabled(tx: &TxFactory) -> Result<bool, AgentError> {
         .run_public_read_contract(&sql::AGENT_FEATURE_ENABLED, &[])
         .await
         .map_err(AgentError::from_failure)?;
-    Ok(rows
-        .first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false))
+    let invalid = || AgentError::Unavailable("invalid agent feature flag".into());
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    row.try_get(0).map_err(|_| invalid())
 }
 
 pub(crate) fn unwrap_user_outcome<T>(
@@ -170,37 +177,23 @@ pub(crate) fn unwrap_user_outcome<T>(
     match outcome {
         CommandOutcome::Committed(v) => Ok(v),
         CommandOutcome::RolledBack(rej) => Err(AgentError::from_outcome_rejection(rej)),
-        CommandOutcome::Unknown { .. } => Err(AgentError::Unavailable(
-            "command outcome indeterminate".into(),
-        )),
+        CommandOutcome::Unknown { operation } => Err(AgentError::UnknownOutcome(operation)),
     }
 }
 
 pub(crate) fn parse_reducer_json(rows: &[setjoin_pg::Row]) -> Result<Value, StatementFailure> {
-    rows.first()
-        .and_then(|r| r.try_get::<_, String>(0).ok())
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .ok_or_else(|| StatementFailure {
-            sqlstate: None,
-            hint: None,
-            message: "missing agent reducer JSON result".into(),
-        })
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid agent reducer JSON result".into(),
+    };
+    let [row] = rows else { return Err(invalid()) };
+    let raw: String = row.try_get(0).map_err(|_| invalid())?;
+    setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| invalid())
 }
 
 pub fn parse_reducer_json_owned(rows: Vec<setjoin_pg::Row>) -> Result<Value, StatementFailure> {
     parse_reducer_json(&rows)
-}
-
-pub fn step_up_problem_json(reason: &str, required_factors: &Value, instance: &str) -> String {
-    json!({
-        "type": "reauth_required",
-        "title": "Fresh interactive step-up verification required",
-        "status": 403,
-        "detail": reason,
-        "instance": instance,
-        "required_factors": required_factors,
-    })
-    .to_string()
 }
 
 pub async fn record_agent_audit(
@@ -242,7 +235,6 @@ pub async fn record_agent_audit(
                 &meta_json,
                 &client_ip,
             ],
-            None,
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())

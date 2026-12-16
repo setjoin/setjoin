@@ -64,6 +64,9 @@ test.describe('Agent OAuth 2.1 browser consent flow @user', () => {
 
   test.beforeEach(async ({ page }) => {
     await installAuthenticatedShellMocks(page);
+    await page.route(/\/api\/auth\/(?:passkeys|webauthn\/credentials)(?:\?|$)|\/auth\/webauthn\/credentials(?:\?|$)/, (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
+    );
   });
 
   test('renders OAuth consent preview, enforces step-up, and redirects to callback on approve', async ({
@@ -76,9 +79,6 @@ test.describe('Agent OAuth 2.1 browser consent flow @user', () => {
       consoleError: /status of 403/,
     });
 
-    await page.route(/\/api\/auth\/(?:passkeys|webauthn\/credentials)(?:\?|$)|\/auth\/webauthn\/credentials(?:\?|$)/, (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
-    );
     await page.route(/\/api\/auth\/mfa\/reauth(?:\?|$)|\/auth\/mfa\/reauth(?:\?|$)/, (route) =>
       route.fulfill({
         status: 200,

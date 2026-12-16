@@ -27,7 +27,7 @@
 -- jmap_changes_journal (journal_op.pg); messages (rls_smtp_delivery.pg);
 -- ca_signin_log (ca_signin_log.pg).
 BEGIN;
-SELECT plan(48);
+SELECT plan(54);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- Group 1: mail-core (message_tags, jmap_entity_state, saved_searches) —
@@ -154,8 +154,8 @@ SELECT is((SELECT count(*) FROM session_revocations WHERE user_id = :u2 AND jti 
 RESET ROLE;
 
 -- ══════════════════════════════════════════════════════════════════════════
--- Group 5: approval engine (approval_requests, held_inbound_messages,
--- hr_expense_receipts) — app.current_user_id GUC = the requester or approver
+-- Group 5: approval_requests and held_inbound_messages.
+-- app.current_user_id GUC = the requester or approver
 -- named in the row itself (approval_requests_row_visibility's OR ladder).
 -- ══════════════════════════════════════════════════════════════════════════
 SELECT mk_account('bafReq') AS mb3 \gset
@@ -180,42 +180,36 @@ INSERT INTO distribution_groups (id, mailbox_id, moderated, moderator_mailbox_id
   VALUES (970001, :mb3, true, :mb4);
 SET LOCAL ROLE setjoin_app;
 SELECT set_config('app.current_user_id', :u4::text, true);
+SELECT set_config('app.current_mailbox_id', :mb4::text, true);
+SELECT throws_ok($$SELECT group_moderation_hold(970001,'ext@outside.test','s3://raw-baf','{}','{}')$$,
+  '42501', NULL, 'without group mailbox visibility the moderator cannot create a domainless request');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:mb3,:u4,'read',:u3);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u4::text, true);
+SELECT set_config('app.current_mailbox_id', :mb4::text, true);
 SELECT group_moderation_hold(970001, 'ext@outside.test', 's3://raw-baf', '{}'::jsonb, '{}'::jsonb) AS bafheldreq \gset
 SELECT ok(:bafheldreq > 0,
   'group_moderation_hold: app role (the moderator) parks a held inbound message under setjoin_app (held_inbound_messages ALLOW)');
 SELECT is((SELECT count(*) FROM held_inbound_messages WHERE approval_request_id = :bafheldreq)::int, 1,
   'the held-message row is readable back by the approver GUC');
+SELECT is((SELECT domain_id FROM approval_requests WHERE id = :bafheldreq),
+          (SELECT domain_id FROM mailboxes WHERE id = :mb3), 'the held request belongs to the group domain');
 RESET ROLE;
 
--- hr_expense_receipts: proves the fix for the flip-blocker this proof
--- ORIGINALLY found (and was left PENDING for). hr_request_create is SECURITY
--- INVOKER and internally calls approval_match_policies() over approval_policies
--- (FORCE-RLS admin-only, approval_policies_admin_only V070/V073). Before the
--- fix a non-admin employee — the reducer's only realistic caller — saw ZERO
--- policy rows under setjoin_app → required=false → RETURN NULL (no receipt row,
--- silent approval bypass). The fix (arch #A4/#80) made approval_match_policies
--- SECURITY DEFINER + worker-owned (approval_match_policies.sql): matching is a
--- fail-closed SYSTEM decision over org config, returning only a decision, never
--- policy rows — so a non-admin now gets policies APPLIED without reading them.
--- This case runs as setjoin_app under a NON-admin requester's GUC (u3 holds no
--- admin_role_assignments) — the exact production shape that returned NULL before.
-INSERT INTO blobs (sha256, minio_ref, size_bytes, content_type)
-  VALUES ('baf00receipt000000000000000000000000000000000000000000000001', 'minio:baf-receipt-1', 2048, 'application/pdf');
-INSERT INTO approval_policies (consumer_type, name, priority, conditions, requires_approval, approver_spec)
-  VALUES ('hr.expense', 'baf-expense-all', 9200, '{}'::jsonb, true, jsonb_build_object('kind','named','user_id',:u4));
+-- A non-admin sees no policy rows but the worker-owned matcher must
+-- still apply mandatory moderation. Exercise the real requester GUC.
+INSERT INTO approval_policies (consumer_type,name,enabled,priority,conditions,requires_approval,approver_spec)
+VALUES ('mail.external_send','baf-require',true,9200,'{"external":true}',true,
+        jsonb_build_object('kind','named','user_id',:u4))
+RETURNING id AS bafpolicy \gset
 SET LOCAL ROLE setjoin_app;
 SELECT set_config('app.current_user_id', :u3::text, true);
-SELECT hr_request_create(:u3, 'hr.expense',
-         jsonb_build_object(
-           'currency','USD', 'total_cents', 6000,
-           'line_items', jsonb_build_array(jsonb_build_object(
-             'amount_cents', 6000, 'description','taxi', 'category','travel',
-             'receipt_sha256','baf00receipt000000000000000000000000000000000000000000000001',
-             'receipt_filename','taxi.pdf')))) AS bafhrid \gset
-SELECT ok(:bafhrid > 0,
-  'hr_request_create: NON-admin employee files an expense under setjoin_app — approval_match_policies (now DEFINER) matches, so the request is created (hr_expense_receipts ALLOW; pre-fix this returned NULL)');
-SELECT is((SELECT count(*) FROM hr_expense_receipts WHERE approval_request_id = :bafhrid AND blob_sha256 = 'baf00receipt000000000000000000000000000000000000000000000001')::int, 1,
-  'the receipt row is readable back by the requester GUC (hr_expense_receipts_via_request)');
+SELECT is((SELECT count(*) FROM approval_policies WHERE id=:bafpolicy),0::bigint,
+          'a non-admin requester cannot read mail policies');
+SELECT ok((SELECT required AND winner_policy_id=:bafpolicy AND approver_spec->>'user_id'=:u4::text
+             FROM approval_match_policies('mail.external_send','{"external":true}')),
+          'the non-admin requester remains subject to the matching mail policy');
 RESET ROLE;
 
 -- ══════════════════════════════════════════════════════════════════════════
@@ -342,6 +336,21 @@ SELECT lives_ok(
   'chat_poll_vote: a member votes under setjoin_app (chat_poll_votes ALLOW)');
 SELECT is((SELECT count(*) FROM chat_poll_votes WHERE poll_id = :bafpollid AND user_id = :u6)::int, 1,
   'the vote row is readable back by the voter GUC');
+RESET ROLE;
+
+-- Group 10: exercise both device_registry write paths as the non-admin member.
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u6::text, true);
+SELECT is((rust_threat_device(:u6, 'baf-device', 'pgTAP', '192.0.2', 'US')->>'new')::boolean, true,
+  'rust_threat_device: first sign-in records a new device under setjoin_app');
+SELECT is((SELECT auth_count::int FROM device_registry
+            WHERE user_id = :u6 AND device_hash = 'baf-device'), 1,
+  'rust_threat_device: owner reads back the inserted device_registry row');
+SELECT is((rust_threat_device(:u6, 'baf-device', 'pgTAP', '192.0.2', 'CA')->>'changed')::boolean, true,
+  'rust_threat_device: repeat sign-in detects the country change');
+SELECT is((SELECT auth_count::int FROM device_registry
+            WHERE user_id = :u6 AND device_hash = 'baf-device' AND country = 'CA'), 2,
+  'rust_threat_device: owner reads back the updated device_registry row');
 RESET ROLE;
 
 SELECT * FROM finish();

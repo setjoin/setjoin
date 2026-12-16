@@ -175,15 +175,8 @@ impl AuthServer {
             );
         match flow.persist(&worker).await {
             setjoin_pg::CommandOutcome::Committed(_) => {}
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply =
-                    Self::failure(503, "identity link authorization could not start", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return reply;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "identity link authorization could not start", "")
             }
             _ => return Self::failure(503, "identity link authorization could not start", ""),
         }
@@ -246,30 +239,14 @@ impl AuthServer {
         let Some(link) = link else {
             return Self::failure(400, "invalid identity unlink", "");
         };
-        // Go decodes one JSON value through a 16KiB MaxBytesReader. Return as
-        // soon as that value is complete; trailing bytes are never decoded.
-        use http_body_util::BodyExt;
-        let mut raw = Vec::new();
-        let reason = loop {
-            match super::ingress::fields(&raw, &["reason"]) {
-                Ok(fields) => break fields.get("reason").filter(|s| !s.is_empty()).cloned(),
-                Err(e) if !e.is_eof() => break None,
-                _ => {}
-            }
-            if raw.len() == 16 << 10 {
-                break None;
-            }
-            match req.body_mut().frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        raw.extend_from_slice(&data[..data.len().min((16 << 10) - raw.len())]);
-                    }
-                }
-                _ => break None,
-            }
-        };
-        let Some(reason) = reason else {
-            return Self::failure(400, "invalid identity unlink", "");
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Unlink {
+            reason: String,
+        }
+        let reason = match setjoin_http_wire::input::read_json_object(&mut req, 16 << 10).await {
+            Ok(Unlink { reason }) if !reason.is_empty() => reason,
+            _ => return Self::failure(400, "invalid identity unlink", ""),
         };
         let worker = self
             .recovery_worker
@@ -287,14 +264,8 @@ impl AuthServer {
                     .header("content-type", "application/json"),
                 body(raw),
             ),
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity unlink commit failed", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "identity unlink commit failed", "")
             }
             setjoin_pg::CommandOutcome::RolledBack(
                 setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
@@ -420,13 +391,24 @@ impl AuthServer {
             }
         };
         let (mut response, mut relay) = (None::<String>, None::<String>);
-        for (key, value) in form_urlencoded::parse(&raw) {
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return self
+                .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
+                .await;
+        };
+        let (fields, malformed) = setjoin_http_wire::query::parse_query(Some(text));
+        if malformed {
+            return self
+                .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
+                .await;
+        }
+        for (key, value) in fields {
             let slot = match &*key {
                 "SAMLResponse" => &mut response,
                 "RelayState" => &mut relay,
                 _ => continue,
             };
-            if slot.replace(value.into_owned()).is_some() {
+            if slot.replace(value).is_some() {
                 return self
                     .acs_refuse(
                         &reg,
@@ -551,16 +533,12 @@ impl AuthServer {
             Some(t) => &t.uri,
             None => &relay,
         });
-        let unbound = setjoin_identity::mutants::on("saml-purpose-unbound");
+
         // A link-purpose answer (SP-signed into the tracking cookie) never mints a session and
         // never provisions: it is held for the same session's same-site completion request,
         // because the IdP's cross-site POST carries no SameSite=Strict cookie.
-        let link_purpose = if unbound {
-            link_flow.is_some()
-        } else {
-            tracking.as_ref().is_some_and(|t| t.purpose == "link")
-        };
-        if link_purpose && !unbound && !setjoin_identity::mutants::on("saml-link-purpose-mints") {
+        let link_purpose = tracking.as_ref().is_some_and(|t| t.purpose == "link");
+        if link_purpose {
             let held = match tracking.as_ref().and_then(|t| t.flow.as_deref()) {
                 Some(flow) => reg.hold_link(worker, flow, &claims.name_id, &groups).await,
                 None => None,
@@ -600,32 +578,12 @@ impl AuthServer {
         }
         let assertion = reg.assertion(&claims, groups);
         let req = Request::from_parts(parts, body(raw.clone()));
-        let linking = unbound && link_flow.is_some();
-        let (mut reply, actor) = if let (true, Some(flow)) = (linking, link_flow) {
-            let (mut reply, actor) =
-                boxed(|| self.saml_link_callback(&req, Some(&assertion), None, &reg, &flow)).await;
-            append_header(
-                reply.headers_mut(),
-                "set-cookie",
-                &format!(
-                    "identity_link_flow=; Path=/; Max-Age=0; HttpOnly{}; SameSite=Strict",
-                    if secure { "; Secure" } else { "" }
-                ),
-            );
-            (reply, actor)
-        } else {
-            boxed(|| self.saml_login(&req, &raw, &assertion, &reg, &claims, &target)).await
-        };
+
+        let (mut reply, actor) =
+            boxed(|| self.saml_login(&req, &raw, &assertion, &reg, &claims, &target)).await;
         if reply.status().is_redirection() {
-            setjoin_identity::saml::audit(
-                &self.auth_db,
-                reg.id(),
-                "success",
-                actor,
-                &ip,
-                if linking { "link" } else { "login" },
-            )
-            .await;
+            setjoin_identity::saml::audit(&self.auth_db, reg.id(), "success", actor, &ip, "login")
+                .await;
         } else {
             setjoin_identity::saml::audit(
                 &self.auth_db,
@@ -676,9 +634,7 @@ impl AuthServer {
             Ok(setjoin_identity::rp::Lookup::Existing(resolution)) => resolution,
             Ok(setjoin_identity::rp::Lookup::Missing(miss)) => {
                 // The OIDC RP's provisioning policy, unchanged (#546).
-                if !(reg.jit() || self.config.jit_enabled)
-                    && !setjoin_identity::mutants::on("saml-jit-always")
-                {
+                if !(reg.jit() || self.config.jit_enabled) {
                     return (Self::failure(401, "user not found", path), None);
                 }
                 let Some(email) = reg.email(claims) else {
@@ -705,7 +661,7 @@ impl AuthServer {
                         .and_then(|row| row.try_get::<_, bool>(0).ok())
                         .unwrap_or(true)
                 });
-                if taken.unwrap_or(true) && !setjoin_identity::mutants::on("saml-jit-collision") {
+                if taken.unwrap_or(true) {
                     return (
                         Self::failure(409, "explicit account linking is required", path),
                         None,
@@ -862,14 +818,8 @@ impl AuthServer {
                 }
                 _ => Self::rp_classified_link_failure(&value, req.uri().path()),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity link commit failed", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "identity link commit failed", "")
             }
             _ => Self::failure(503, "identity link transaction unavailable", ""),
         };
@@ -887,10 +837,10 @@ impl AuthServer {
     ) -> Response<Body> {
         let ip = self.client_ip(&req).to_string();
         let secure = self.totp_secure(&req);
-        let token = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""))
-            .get("token")
-            .cloned()
-            .unwrap_or_default();
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid identity link flow", req.uri().path());
+        };
+        let token = query.get("token").map_or("", String::as_str);
         let Some(flow) = super::rp::cookie_value(req.headers(), "identity_link_flow") else {
             return Self::failure(401, "linking session expired", req.uri().path());
         };
@@ -898,7 +848,7 @@ impl AuthServer {
             return Self::failure(400, "invalid identity link flow", req.uri().path());
         }
         let (mut reply, actor) =
-            boxed(|| self.saml_link_callback(&req, None, Some(&token), &reg, &flow)).await;
+            boxed(|| self.saml_link_callback(&req, None, Some(token), &reg, &flow)).await;
         append_header(
             reply.headers_mut(),
             "set-cookie",

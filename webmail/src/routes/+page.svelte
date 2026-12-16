@@ -8,7 +8,8 @@
 	import { logger } from '$lib/logger';
 	import { onMount, onDestroy } from 'svelte';
 	import { t } from '$lib/i18n';
-	import { httpRequest, typedFetch } from '$lib/http';
+	import { typedFetch } from '$lib/http';
+	import { createEdgeClient } from '$lib/edge/client';
 	import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
 
 	// D-I.3: show a flash when redirected here after secure-account
@@ -37,25 +38,41 @@
 	let showManual = $state(false);
 	let discoverTimeout: ReturnType<typeof setTimeout> | null = null;
 
+	let discovery: AbortController | null = null;
+
+	function cancelDiscovery() {
+		if (discoverTimeout !== null) clearTimeout(discoverTimeout);
+		discoverTimeout = null;
+		discovery?.abort();
+		discovery = null;
+	}
+
 	async function discoverServer(mail: string) {
+		discoverTimeout = null;
 		const domain = mail.split('@')[1];
 		if (!domain) return;
+		const request = new AbortController();
+		discovery = request;
 		try {
 			const data = await typedFetch<{ url: string; login_field?: 'email' | 'upn'; login_domain_hint?: string }>(
 				`/api/discover?domain=${encodeURIComponent(domain)}`,
-				{ loginRedirect: null }
+				{ loginRedirect: null, signal: request.signal }
 			);
+			if (request.signal.aborted) return;
 			discoveredServer = data.url;
 			serverURL = data.url;
 			loginField = data.login_field || 'email';
 			loginDomainHint = data.login_domain_hint || '';
 		} catch { /* discovery failed — user can enter server manually */ }
+		finally {
+			if (discovery === request) discovery = null;
+		}
 	}
 
 	function onEmailInput(value: string) {
 		email = value;
 		discoveredServer = '';
-		if (discoverTimeout) clearTimeout(discoverTimeout);
+		cancelDiscovery();
 		if (value.includes('@')) {
 			discoverTimeout = setTimeout(() => discoverServer(value), 500);
 		}
@@ -93,14 +110,12 @@
 
 		// #331: discover configured OIDC providers so each SSO button targets ?provider=<name>.
 		try {
-			const pr = await httpRequest('/auth/oidc/providers', { loginRedirect: null });
-			if (pr.ok) {
-				const pd = await pr.json() as { providers?: Array<{ name?: unknown }> };
-				if (Array.isArray(pd.providers)) {
-					oidcProviders = pd.providers
-						.filter((p): p is { name: string } => typeof p?.name === 'string' && p.name.trim().length > 0)
-						.map((p) => ({ name: p.name }));
-				}
+			const discoveryClient = createEdgeClient({ loginRedirect: null });
+			const { data } = await discoveryClient.GET('/auth/oidc/providers');
+			if (Array.isArray(data?.providers)) {
+				oidcProviders = data.providers
+					.filter((p) => typeof p?.name === 'string' && p.name.trim().length > 0)
+					.map((p) => ({ name: p.name }));
 			}
 		} catch { /* fail-open — omit OIDC buttons when unavailable */ }
 	});
@@ -148,6 +163,7 @@
 	let countdownTimer: ReturnType<typeof setInterval> | null = null;
 
 	onDestroy(() => {
+		cancelDiscovery();
 		if (countdownTimer) clearInterval(countdownTimer);
 	});
 
@@ -165,6 +181,7 @@
 
 	async function handleSubmit(e: SubmitEvent) {
 		e.preventDefault();
+		cancelDiscovery();
 		// The TOTP step lives inside the same <form>; an Enter-key submit there
 		// must verify the code, not re-run the password flow.
 		if (mfaEnrollmentRequired) {

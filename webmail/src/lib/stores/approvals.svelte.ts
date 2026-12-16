@@ -1,8 +1,8 @@
 import { registerAuthSessionTeardown } from '$lib/stores/auth';
-import type { ApprovalRequest } from '$lib/types/approvals';
+import { isPersonalApproval, type ApprovalRequest } from '$lib/types/approvals';
 
 export function countPendingApprovals(pendingForMe: ApprovalRequest[], userEmail: string): number {
-	return pendingForMe.filter((r) => r.requesterEmail !== userEmail).length;
+	return pendingForMe.filter((r) => isPersonalApproval(r) && r.requesterEmail !== userEmail).length;
 }
 
 // Singleton for the pending-count rail badge; hydrated lazily after idle and updated by ApprovalsApp.

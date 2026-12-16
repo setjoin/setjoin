@@ -1,0 +1,550 @@
+//! Decode each queued message and check its aggregate against the exact
+//! domain rows admitted by the report worker.
+use crate::common::BoxError;
+use serde::Deserialize;
+use setjoin_conformance::harness::Db;
+use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::dmarc_report::DmarcReport;
+
+const HOST: &str = "mx.dmarc5-oracle.test";
+const SUFFIX: &str = "dmarc5-oracle.test";
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `(domain, report_uri, begin, end, total, none, pass, fail, temperror, permerror, policy, created)`
+struct Row(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    i32,
+    [i32; 5],
+    Option<&'static str>,
+    &'static str,
+);
+const OLD: &str = "2 hours";
+const NEW: &str = "10 minutes";
+const D1: (&str, &str) = ("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z");
+const D2: (&str, &str) = ("2026-10-02T00:00:00Z", "2026-10-03T00:00:00Z");
+
+fn seeds(case: &str) -> Vec<Row> {
+    let rua = "mailto:rua@reports.test";
+    match case {
+        "mailto-basic" => vec![
+            Row(
+                "one",
+                rua,
+                D1.0,
+                D1.1,
+                4,
+                [1, 3, 0, 0, 0],
+                Some("one.dmarc5-oracle.test"),
+                OLD,
+            ),
+            Row(
+                "one",
+                rua,
+                D2.0,
+                D2.1,
+                5,
+                [0, 4, 0, 1, 0],
+                Some("one.dmarc5-oracle.test"),
+                OLD,
+            ),
+        ],
+        "failures-fail" => vec![Row(
+            "two",
+            rua,
+            D1.0,
+            D1.1,
+            7,
+            [0, 3, 3, 1, 0],
+            Some("Org & <Co> \"q\" 'a'"),
+            OLD,
+        )],
+        "rua-forms" => vec![
+            Row(
+                "size",
+                "mailto:a@x.test!10m",
+                D1.0,
+                D1.1,
+                2,
+                [0, 2, 0, 0, 0],
+                None,
+                OLD,
+            ),
+            Row(
+                "list",
+                "https://x.test/r,mailto:b@x.test,mailto:c@x.test",
+                D1.0,
+                D1.1,
+                3,
+                [0, 3, 0, 0, 0],
+                None,
+                OLD,
+            ),
+            Row(
+                "https",
+                "https://only.test/r",
+                D1.0,
+                D1.1,
+                1,
+                [0, 1, 0, 0, 0],
+                None,
+                OLD,
+            ),
+            Row(
+                "space",
+                " mailto:d@x.test ",
+                D1.0,
+                D1.1,
+                1,
+                [0, 1, 0, 0, 0],
+                None,
+                OLD,
+            ),
+            Row("empty", "", D1.0, D1.1, 1, [0, 1, 0, 0, 0], None, OLD),
+        ],
+        "recent-and-zero" => vec![
+            Row("fresh", rua, D1.0, D1.1, 3, [0, 3, 0, 0, 0], None, NEW),
+            Row("zero", rua, D1.0, D1.1, 0, [0, 0, 0, 0, 0], None, OLD),
+        ],
+        "two-uris" => vec![
+            Row(
+                "twice",
+                "mailto:first@x.test",
+                D1.0,
+                D1.1,
+                2,
+                [0, 2, 0, 0, 0],
+                None,
+                OLD,
+            ),
+            Row(
+                "twice",
+                "mailto:second@x.test",
+                D2.0,
+                D2.1,
+                2,
+                [0, 2, 0, 0, 0],
+                None,
+                OLD,
+            ),
+        ],
+        "null-policy" => vec![Row("plain", rua, D1.0, D1.1, 2, [0, 2, 0, 0, 0], None, OLD)],
+        "mixed-age" => vec![
+            Row("mixed", rua, D1.0, D1.1, 2, [0, 2, 0, 0, 0], None, OLD),
+            Row("mixed", rua, D2.0, D2.1, 2, [0, 0, 2, 0, 0], None, NEW),
+        ],
+        "empty" => vec![],
+        other => panic!("unknown case {other}"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Feedback {
+    version: u8,
+    report_metadata: Metadata,
+    policy_published: Policy,
+    record: Vec<Record>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    org_name: String,
+    email: String,
+    report_id: String,
+    date_range: Range,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Range {
+    begin: i64,
+    end: i64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    domain: String,
+    adkim: String,
+    aspf: String,
+    p: String,
+    pct: u8,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    row: ReportRow,
+    auth_results: Results,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportRow {
+    source_ip: String,
+    count: i32,
+    policy_evaluated: Evaluation,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Evaluation {
+    disposition: String,
+    dkim: String,
+    spf: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Results {
+    dkim: Auth,
+    spf: Auth,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Auth {
+    domain: String,
+    result: String,
+}
+
+fn check_report(
+    queued: &tokio_postgres::Row,
+    domain: &str,
+    recipient: &str,
+    source: &[&Row],
+    since: i64,
+) -> Result<(), BoxError> {
+    use mailparse::MailHeaderMap;
+    use std::io::Read;
+    let from = format!("dmarc-reports@{HOST}");
+    let id = queued.get::<_, &str>(0);
+    assert_eq!(queued.get::<_, &str>(1), from);
+    assert_eq!(queued.get::<_, Vec<String>>(2), [recipient]);
+    assert_eq!(queued.get::<_, &str>(3), "pending");
+    assert_eq!(queued.get::<_, i32>(5), 0);
+    let raw = queued.get::<_, &str>(4);
+    assert!(raw.ends_with("--\r\n"));
+    assert!(!raw.contains("<feedback>"));
+    let mail = mailparse::parse_mail(raw.as_bytes())?;
+    let header = |name: &str| mail.headers.get_first_value(name).unwrap();
+    assert_eq!(mail.headers.len(), 7);
+    assert_eq!(header("From"), format!("DMARC Reporter <{from}>"));
+    assert_eq!(header("To"), recipient);
+    assert_eq!(
+        header("Subject"),
+        format!("Report Domain: {domain} Submitter: {HOST}")
+    );
+    assert_eq!(header("Message-ID"), id);
+    assert_eq!(header("MIME-Version"), "1.0");
+    assert_eq!(mail.ctype.mimetype, "multipart/mixed");
+    let seconds = mailparse::dateparse(&header("Date"))?;
+    assert!((since..=jiff::Timestamp::now().as_second()).contains(&seconds));
+    assert_eq!(id, format!("<dmarc-report-{domain}-{seconds}@{HOST}>"));
+    let boundary = &mail.ctype.params["boundary"];
+    let nanos = boundary
+        .strip_prefix("dmarc-")
+        .ok_or("wrong MIME boundary")?
+        .parse::<i64>()?;
+    assert_eq!(nanos / 1_000_000_000, seconds);
+    assert_eq!(raw.matches(&format!("--{boundary}")).count(), 3);
+    assert_eq!(mail.subparts.len(), 2);
+    let text = &mail.subparts[0];
+    assert_eq!(text.ctype.mimetype, "text/plain");
+    assert_eq!(text.ctype.params["charset"], "utf-8");
+    assert_eq!(
+        text.get_body()?.trim_end(),
+        format!("This is a DMARC aggregate report for {domain}.")
+    );
+    let attachment = &mail.subparts[1];
+    assert_eq!(attachment.ctype.mimetype, "application/gzip");
+    assert_eq!(
+        attachment
+            .headers
+            .get_first_value("Content-Disposition")
+            .as_deref(),
+        Some("attachment; filename=dmarc.xml.gz")
+    );
+    assert_eq!(
+        attachment
+            .headers
+            .get_first_value("Content-Transfer-Encoding")
+            .as_deref(),
+        Some("base64")
+    );
+    let bytes = attachment.get_body_raw()?;
+    let mut xml = String::new();
+    flate2::read::GzDecoder::new(bytes.as_slice()).read_to_string(&mut xml)?;
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feedback>"));
+    let feedback: Feedback = quick_xml::de::from_str(&xml)?;
+    assert_eq!(feedback.version, 1);
+    let org = source.last().unwrap().6.unwrap_or(domain);
+    let meta = feedback.report_metadata;
+    assert_eq!(meta.org_name, org);
+    assert_eq!(meta.email, from);
+    let report_epoch = meta
+        .report_id
+        .strip_prefix(&format!("{domain}."))
+        .ok_or("wrong report domain")?
+        .parse::<i64>()?;
+    assert!((since..=seconds).contains(&report_epoch));
+    let epoch = |v: &str| v.parse::<jiff::Timestamp>().unwrap().as_second();
+    assert_eq!(
+        meta.date_range.begin,
+        source.iter().map(|r| epoch(r.2)).min().unwrap()
+    );
+    assert_eq!(
+        meta.date_range.end,
+        source.iter().map(|r| epoch(r.3)).max().unwrap()
+    );
+    let policy = feedback.policy_published;
+    assert_eq!(policy.domain, org);
+    assert_eq!(policy.adkim, "r");
+    assert_eq!(policy.aspf, "r");
+    assert_eq!(policy.p, "none");
+    assert_eq!(policy.pct, 100);
+    let mut records = feedback.record.iter();
+    for row in source {
+        let [none, pass, fail, temp, perm] = row.5;
+        assert_eq!(none + pass + fail + temp + perm, row.4);
+        for (outcome, count) in [
+            ("pass", pass),
+            ("fail", fail),
+            ("none", none),
+            ("temperror", temp),
+            ("permerror", perm),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let record = records.next().ok_or("missing DMARC outcome")?;
+            assert_eq!(record.row.count, count);
+            assert_eq!(record.row.source_ip, "0.0.0.0");
+            let evaluated = &record.row.policy_evaluated;
+            assert_eq!(evaluated.disposition, "none");
+            let verdict = if outcome == "pass" { "pass" } else { "fail" };
+            assert_eq!(evaluated.spf, verdict);
+            assert_eq!(evaluated.dkim, verdict);
+            for auth in [&record.auth_results.spf, &record.auth_results.dkim] {
+                assert_eq!(auth.domain, org);
+                assert_eq!(auth.result, outcome);
+            }
+        }
+    }
+    assert!(records.next().is_none(), "unexpected outcome");
+    Ok(())
+}
+
+async fn observed_rows(owner: &tokio_postgres::Client) -> Result<Vec<String>, BoxError> {
+    Ok(owner
+        .query(
+            "SELECT to_jsonb(r)::text FROM dmarc_reports r ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+async fn case(name: &str) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case(name) else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    // Isolate the worker-wide sweep and restore pre-existing rows.
+    let stash: Vec<String> = owner
+        .query("SELECT to_jsonb(r)::text FROM dmarc_reports r", &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    owner
+        .batch_execute(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM dmarc_reports; COMMIT;",
+        )
+        .await?;
+    let result = async {
+        let source=seeds(name);
+        for Row(domain, uri, begin, end, total, c, policy, age) in &source {
+            let domain = format!("{domain}.{SUFFIX}");
+            owner
+                .execute(
+                    &format!("INSERT INTO dmarc_reports (domain, report_uri, begin_time, end_time, total_count, count_none, count_pass, count_fail, count_temperror, count_permperror, policy_domain, created_at) \
+                     VALUES ($1,$2,$3::text::timestamptz,$4::text::timestamptz,$5,$6,$7,$8,$9,$10,$11,now() - interval '{age}')"),
+                    &[&domain, &uri, &begin, &end, &total, &c[0], &c[1], &c[2], &c[3], &c[4], &policy],
+                )
+                .await?;
+        }
+        // Publishing consumes all rows for its domain, including recent
+        // rows. Two eligible report URIs select the first by URI order.
+        let targets:&[(&str,&str)]=match name {
+            "mailto-basic"=>&[("one","rua@reports.test")],
+            "failures-fail"=>&[("two","rua@reports.test")],
+            "rua-forms"=>&[("space","d@x.test"),("list","b@x.test"),("size","a@x.test")],
+            "two-uris"=>&[("twice","first@x.test")],
+            "null-policy"=>&[("plain","rua@reports.test")],
+            "mixed-age"=>&[("mixed","rua@reports.test")],
+            "empty"|"recent-and-zero"=>&[],
+            _=>unreachable!(),
+        };
+        let before=observed_rows(&owner).await?;
+        assert_eq!(before.len(),source.len());
+        let retained=before.into_iter().zip(&source).filter_map(|(before,row)|{
+            (!targets.iter().any(|(domain,_)|*domain==row.0)).then_some(before)
+        }).collect::<Vec<_>>();
+        let since=jiff::Timestamp::now().as_second();
+        let worker=DmarcReport::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?, HOST.into());
+        for _ in 0..2 {
+            worker.tick().await;
+            let rows=owner.query(
+                "SELECT message_id,from_addr,rcpt_addrs,status,raw_ref,attempt_count::int
+                 FROM outbound_queue WHERE from_addr=$1 ORDER BY id",
+                &[&format!("dmarc-reports@{HOST}")],
+            ).await?;
+            assert_eq!(rows.len(),targets.len(),"report count for {name}");
+            for (queued,(domain,recipient)) in rows.iter().zip(targets) {
+                let inputs=source.iter().filter(|r|r.0==*domain).collect::<Vec<_>>();
+                check_report(queued,&format!("{domain}.{SUFFIX}"),recipient,&inputs,since)?;
+            }
+            assert_eq!(observed_rows(&owner).await?,retained,"{name}: untouched rows");
+        }
+        Ok(())
+    }
+    .await;
+    owner
+        .batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM dmarc_reports; DELETE FROM outbound_queue WHERE from_addr = 'dmarc-reports@mx.dmarc5-oracle.test'; COMMIT;")
+        .await?;
+    for row in &stash {
+        owner
+            .execute("INSERT INTO dmarc_reports SELECT * FROM jsonb_populate_record(NULL::dmarc_reports, $1::text::jsonb)", &[row])
+            .await?;
+    }
+    result
+}
+
+macro_rules! cases {
+    ($($fn:ident = $name:literal;)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $fn() -> Result<(), BoxError> {
+            case($name).await
+        }
+    )*};
+}
+cases! {
+    mailto_basic_tick = "mailto-basic";
+    failures_fail_tick = "failures-fail";
+    rua_forms_tick = "rua-forms";
+    recent_and_zero_tick = "recent-and-zero";
+    two_uris_tick = "two-uris";
+    null_policy_tick = "null-policy";
+    mixed_age_tick = "mixed-age";
+    empty_tick = "empty";
+}
+
+/// Real source-IP attribution and separate SPF and DKIM results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dmarc_report_resolves_real_source_ip_and_splits_outcomes() -> Result<(), BoxError> {
+    use base64::Engine as _;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("dmarc-report-real-source-ip") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let stash: Vec<String> = owner
+        .query("SELECT to_jsonb(r)::text FROM dmarc_reports r", &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    owner
+        .batch_execute(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM dmarc_reports; COMMIT;",
+        )
+        .await?;
+    let domain = format!("realip.{SUFFIX}");
+    let trace_msg_id = format!("<trace-realip-{}@test>", std::process::id());
+    let result = async {
+        owner
+            .execute(
+                "INSERT INTO dmarc_reports \
+                 (domain, report_uri, begin_time, end_time, total_count, count_none, count_pass, count_fail, \
+                  count_temperror, count_permperror, policy_domain, policy_pct, spf_pass_count, dkim_pass_count, created_at) \
+                 VALUES \
+                 ($1, 'mailto:rua@realip.test', '2026-10-01T00:00:00Z'::timestamptz, '2026-10-02T00:00:00Z'::timestamptz, \
+                  5, 0, 3, 2, 0, 0, 'older-org.test', 50, 3, 0, now() - interval '3 hours'), \
+                 ($1, 'mailto:rua@realip.test', '2026-10-02T00:00:00Z'::timestamptz, '2026-10-03T00:00:00Z'::timestamptz, \
+                  2, 0, 2, 0, 0, 0, 'latest-org.test', 100, 2, 2, now() - interval '2 hours')",
+                &[&domain],
+            )
+            .await?;
+        owner
+            .execute(
+                "INSERT INTO message_trace (message_id, event, from_addr, rcpt_addr, remote_host, details, occurred_at) \
+                 VALUES ($1, 'received', $2, 'rcpt@local.test', '203.0.113.99', '{\"source_ip\":\"203.0.113.99\"}'::jsonb, '2026-10-01T12:00:00Z'::timestamptz)",
+                &[&trace_msg_id, &format!("sender@{domain}")],
+            )
+            .await?;
+        DmarcReport::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?, HOST.into())
+            .tick()
+            .await;
+        let raw: String = owner
+            .query_one(
+                "SELECT raw_ref FROM outbound_queue WHERE from_addr = 'dmarc-reports@mx.dmarc5-oracle.test' AND rcpt_addrs = ARRAY['rua@realip.test'] ORDER BY id DESC LIMIT 1",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(raw.contains("Content-Disposition: attachment; filename=dmarc.xml.gz\r\n"));
+        assert!(!raw.contains("<feedback>"));
+        let marker = "Content-Transfer-Encoding: base64\r\n\r\n";
+        let start = raw.find(marker).ok_or("missing base64 marker")? + marker.len();
+        let end = raw[start..]
+            .find("\r\n--dmarc-")
+            .ok_or("missing closing boundary")?
+            + start;
+        let b64: String = raw[start..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let gz = base64::engine::general_purpose::STANDARD.decode(&b64)?;
+        let mut xml = String::new();
+        GzDecoder::new(&gz[..]).read_to_string(&mut xml)?;
+        assert!(
+            xml.contains("<org_name>latest-org.test</org_name>"),
+            "expected deterministic latest org_name, got: {xml}"
+        );
+        assert!(
+            xml.contains("<source_ip>203.0.113.99</source_ip>"),
+            "expected resolved source_ip 203.0.113.99, got: {xml}"
+        );
+        // First row had 3 pass (spf pass, dkim fail) and 2 fail — must NOT collapse all 5 to fail.
+        assert!(
+            xml.contains("<count>3</count>")
+                && xml.contains("<dkim>fail</dkim>")
+                && xml.contains("<spf>pass</spf>"),
+            "expected accurate per-row spf/dkim evaluation, got: {xml}"
+        );
+        assert!(
+            xml.contains("<count>2</count>"),
+            "expected separate fail/pass records, got: {xml}"
+        );
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    owner
+        .execute(
+            "DELETE FROM message_trace WHERE message_id = $1",
+            &[&trace_msg_id],
+        )
+        .await?;
+    owner
+        .batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM dmarc_reports; DELETE FROM outbound_queue WHERE from_addr = 'dmarc-reports@mx.dmarc5-oracle.test'; COMMIT;")
+        .await?;
+    for row in &stash {
+        owner
+            .execute("INSERT INTO dmarc_reports SELECT * FROM jsonb_populate_record(NULL::dmarc_reports, $1::text::jsonb)", &[row])
+            .await?;
+    }
+    result
+}

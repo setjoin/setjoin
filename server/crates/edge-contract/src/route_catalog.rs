@@ -1,13 +1,110 @@
 //! Native gateway and auth registrations grouped by their shared ownership and admission.
 
-use crate::routes::{Middleware, Mount, RouteGroup, RouteLimit, Target};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    LocalRust,
+    RustAuth,
+}
+
+/// Per-route budgets selected by a native HTTP registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteLimit {
+    BookingWrite,
+    Admin,
+    Auth,
+    BookingRead,
+    MeetGuestRead,
+    MeetGuestWrite,
+    Setup,
+    Telemetry,
+    LinkProtect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Middleware {
+    pub session: bool,
+    pub limiter: Option<RouteLimit>,
+}
+
+/// External path exposure. Dual registrations accept root and literal /api spellings.
+/// Their primary spelling breaks ties with independently registered literal paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mount {
+    Root,
+    Api,
+    DualRoot,
+    DualApi,
+}
+
+impl Mount {
+    pub fn dual(self) -> bool {
+        matches!(self, Self::DualRoot | Self::DualApi)
+    }
+    pub fn api_primary(self) -> bool {
+        matches!(self, Self::Api | Self::DualApi)
+    }
+}
+
+/// App routers run their own method checks after authentication and entitlement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum App {
+    Chat,
+    Drive,
+    Meet,
+}
+
+/// The listener or router that owns a registration. The public gateway can
+/// delegate to auth, but direct auth operations never enter its route set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    Auth,
+    DirectAuth,
+    Outer,
+    /// Standalone native handlers added outside the recorded outer mux.
+    Endpoint,
+    Nested(App),
+    Root,
+    App(App),
+}
+
+impl Scope {
+    pub fn gateway(self) -> bool {
+        !matches!(self, Self::Auth | Self::DirectAuth)
+    }
+
+    pub fn outer(self) -> bool {
+        matches!(self, Self::Outer | Self::Root | Self::App(_))
+    }
+
+    pub fn fallback(self) -> bool {
+        matches!(self, Self::Root | Self::App(_))
+    }
+}
+
+/// Registrations sharing an owner and middleware. Missing middleware inherits the
+/// surrounding mux; explicit middleware with no limiter shadows a limited subtree.
+pub struct RouteGroup {
+    pub scope: Scope,
+    pub family: usize,
+    pub target: Target,
+    pub mount: Mount,
+    pub middleware: Option<Middleware>,
+    pub registrations: &'static [(&'static str, &'static str)],
+}
 
 pub static ROUTE_GROUPS: &[RouteGroup] = &[
     RouteGroup {
-        listener: "auth",
+        scope: Scope::DirectAuth,
         family: 21,
         target: Target::RustAuth,
-        outer: false,
+        mount: Mount::Root,
+        middleware: None,
+        registrations: &[("POST", "/admin/reload")],
+    },
+    RouteGroup {
+        scope: Scope::Auth,
+        family: 21,
+        target: Target::RustAuth,
         mount: Mount::Root,
         middleware: None,
         registrations: &[
@@ -15,7 +112,6 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("GET", "/.well-known/jwks.json"),
             ("GET", "/.well-known/oauth-authorization-server"),
             ("GET", "/.well-known/setjoin"),
-            ("POST", "/admin/reload"),
             ("GET", "/api/v1/version"),
             ("POST", "/auth/admin/users/{id}/impersonate"),
             ("POST", "/auth/backup-codes/generate"),
@@ -40,9 +136,11 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("POST", "/auth/mfa/reauth"),
             ("GET", "/auth/oidc/callback"),
             ("POST", "/auth/oidc/link"),
+            ("GET", "/auth/oidc/link/complete"),
             ("GET", "/auth/oidc/login"),
             ("GET", "/auth/oidc/op/complete"),
             ("POST", "/auth/oidc/op/complete"),
+            ("GET", "/auth/oidc/providers"),
             ("PUT", "/auth/password"),
             ("GET", "/auth/password-policy"),
             ("POST", "/auth/push/status"),
@@ -52,6 +150,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("POST", "/auth/revoke"),
             ("POST", "/auth/saml/{idp}/acs"),
             ("POST", "/auth/saml/{idp}/link"),
+            ("GET", "/auth/saml/{idp}/link/complete"),
             ("GET", "/auth/saml/{idp}/login"),
             ("GET", "/auth/saml/{idp}/metadata"),
             ("POST", "/auth/scim/disable"),
@@ -87,10 +186,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 1,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -237,10 +335,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 2,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Root,
         middleware: None,
         registrations: &[
@@ -259,10 +356,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 2,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -291,10 +387,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 3,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -348,10 +443,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 4,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -400,10 +494,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 5,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -480,10 +573,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 5,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -495,10 +587,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 6,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -546,10 +637,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 6,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -571,10 +661,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 6,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -583,10 +672,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/link-protect")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 6,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -601,10 +689,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 7,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -647,10 +734,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 7,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -662,10 +748,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 7,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -674,10 +759,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("PUT", "/admin/offline/enabled")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 8,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -752,30 +836,12 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("PUT", "/admin/system/jit-defaults"),
             ("GET", "/admin/system/maintenance-window"),
             ("PUT", "/admin/system/maintenance-window"),
-            ("POST", "/admin/system/recovery/artifacts/{id}/accept"),
-            ("GET", "/admin/system/recovery/incidents"),
-            ("POST", "/admin/system/recovery/incidents"),
-            ("POST", "/admin/system/recovery/incidents/{id}/approve"),
-            ("GET", "/admin/system/recovery/incidents/{id}/artifacts"),
-            ("POST", "/admin/system/recovery/incidents/{id}/close"),
-            ("GET", "/admin/system/recovery/signals"),
             ("GET", "/admin/system/schema-version"),
             ("GET", "/admin/system/status"),
             ("POST", "/admin/system/upgrade/apply"),
             ("POST", "/admin/system/upgrade/check"),
             ("POST", "/admin/system/upgrade/rollback"),
             ("GET", "/admin/system/upgrade/status"),
-            ("GET", "/admin/system/upgrades"),
-            ("POST", "/admin/system/upgrades/challenges"),
-            ("POST", "/admin/system/upgrades/challenges/complete"),
-            ("POST", "/admin/system/upgrades/intents"),
-            ("GET", "/admin/system/upgrades/intents/{id}"),
-            ("POST", "/admin/system/upgrades/intents/{id}/cancel"),
-            ("GET", "/admin/system/upgrades/intents/{id}/diagnostics"),
-            ("POST", "/admin/system/upgrades/preview"),
-            ("GET", "/admin/system/upgrades/recovery-context"),
-            ("POST", "/admin/system/upgrades/recovery-sets"),
-            ("POST", "/admin/system/upgrades/restore-proofs"),
             ("GET", "/admin/system/version"),
             ("GET", "/admin/system/welcome-email"),
             ("PUT", "/admin/system/welcome-email"),
@@ -797,10 +863,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 8,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::DualApi,
         middleware: Some(Middleware {
             session: false,
@@ -809,10 +874,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/setup/status")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 8,
         target: Target::RustAuth,
-        outer: true,
         mount: Mount::DualRoot,
         middleware: Some(Middleware {
             session: false,
@@ -821,10 +885,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/terms/accept"), ("GET", "/terms/pending")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 8,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -836,19 +899,17 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 8,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: None,
         registrations: &[("GET", "/admin/switches"), ("PUT", "/admin/switches/{key}")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 9,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -868,26 +929,38 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("DELETE", "/admin/rules/{id}"),
             ("GET", "/admin/rules/{id}"),
             ("PUT", "/admin/rules/{id}"),
-            ("POST", "/admin/rules/{id}/test"),
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 9,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
             limiter: Some(RouteLimit::Admin),
         }),
-        registrations: &[("PATCH", "/admin/rules/{id}")],
+        registrations: &[
+            ("PATCH", "/admin/rules/{id}"),
+            ("POST", "/admin/dlp/replay"),
+            ("POST", "/admin/rules/replay"),
+        ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 9,
         target: Target::LocalRust,
-        outer: true,
+        mount: Mount::Api,
+        middleware: Some(Middleware {
+            session: true,
+            limiter: None,
+        }),
+        registrations: &[("POST", "/settings/rules/replay")],
+    },
+    RouteGroup {
+        scope: Scope::Outer,
+        family: 9,
+        target: Target::LocalRust,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -904,10 +977,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 10,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -923,10 +995,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 10,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -938,10 +1009,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 10,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -955,10 +1025,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 11,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -987,10 +1056,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 11,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -999,10 +1067,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/me/guest-invites")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::App(App::Chat),
         family: 12,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1011,10 +1078,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("*", "/chat/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Nested(App::Chat),
         family: 12,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: None,
         registrations: &[
@@ -1066,10 +1132,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 12,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1085,10 +1150,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::App(App::Meet),
         family: 13,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1097,10 +1161,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("*", "/meet"), ("*", "/meet/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 13,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1109,10 +1172,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/meet/webhook")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 13,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::DualRoot,
         middleware: Some(Middleware {
             session: false,
@@ -1121,10 +1183,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("*", "/rtc"), ("*", "/rtc/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Nested(App::Meet),
         family: 13,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: None,
         registrations: &[
@@ -1170,10 +1231,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 13,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1182,10 +1242,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/admin/meet/recordings")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 13,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1194,10 +1253,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/public/meet/{slug}/join-request/{id}")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 13,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1206,17 +1264,26 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/public/meet/{slug}/join-request")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::App(App::Drive),
         family: 14,
         target: Target::LocalRust,
-        outer: true,
+        mount: Mount::Api,
+        middleware: Some(Middleware {
+            session: true,
+            limiter: None,
+        }),
+        registrations: &[("*", "/drive/")],
+    },
+    RouteGroup {
+        scope: Scope::Outer,
+        family: 14,
+        target: Target::LocalRust,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
             limiter: None,
         }),
         registrations: &[
-            ("*", "/drive/"),
             ("GET", "/me/sharing"),
             ("PUT", "/me/sharing/default"),
             ("DELETE", "/me/sharing/default/{id}"),
@@ -1225,10 +1292,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 14,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1243,10 +1309,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Nested(App::Drive),
         family: 14,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: None,
         registrations: &[
@@ -1321,10 +1386,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 15,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1339,10 +1403,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 15,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1356,32 +1419,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 16,
         target: Target::LocalRust,
-        outer: true,
-        mount: Mount::Api,
-        middleware: Some(Middleware {
-            session: true,
-            limiter: Some(RouteLimit::Admin),
-        }),
-        registrations: &[
-            ("POST", "/recovery/artifacts/{id}/fork-consent"),
-            ("GET", "/recovery/incidents"),
-            ("POST", "/recovery/uploads"),
-            ("DELETE", "/recovery/uploads/{sessionId}"),
-            ("POST", "/recovery/uploads/{sessionId}/finalize"),
-            (
-                "POST",
-                "/recovery/uploads/{sessionId}/items/{itemId}/commit",
-            ),
-        ],
-    },
-    RouteGroup {
-        listener: "gateway",
-        family: 16,
-        target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1390,10 +1430,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/blobs/{sha256}"), ("PUT", "/blobs/{sha256}")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 16,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1402,22 +1441,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/mail-attachment/{sha256}")],
     },
     RouteGroup {
-        listener: "gateway",
-        family: 16,
-        target: Target::LocalRust,
-        outer: true,
-        mount: Mount::Api,
-        middleware: Some(Middleware {
-            session: true,
-            limiter: Some(RouteLimit::Recovery),
-        }),
-        registrations: &[("PUT", "/recovery/uploads/{sessionId}/items/{itemId}")],
-    },
-    RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 17,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1436,10 +1462,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 17,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1448,10 +1473,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("*", "/caldav/"), ("*", "/carddav/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 17,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1463,10 +1487,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 17,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1479,10 +1502,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 18,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1492,15 +1514,13 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("GET", "/.well-known/jmap"),
             ("POST", "/jmap"),
             ("GET", "/jmap/download/{accountId}/{blobId}/{name}"),
-            ("GET", "/jmap/recovery-raw/{accountId}/{messageId}"),
             ("POST", "/jmap/upload/{accountId}"),
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 18,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1516,10 +1536,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 18,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -1528,10 +1547,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("GET", "/jmap/eventsource"), ("GET", "/jmap/ws")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 18,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1540,10 +1558,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/mail/attachment-transfer-token")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 19,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1580,10 +1597,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 19,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1595,10 +1611,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 20,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1607,10 +1622,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/assist/complete"), ("POST", "/assist/stream")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::DualRoot,
         middleware: Some(Middleware {
             session: true,
@@ -1619,10 +1633,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("*", "/auth/admin/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::RustAuth,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -1648,10 +1661,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::RustAuth,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -1672,10 +1684,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -1684,10 +1695,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("*", "/authorize/"), ("*", "/oauth"), ("*", "/oauth/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::RustAuth,
-        outer: true,
         mount: Mount::DualRoot,
         middleware: Some(Middleware {
             session: true,
@@ -1696,10 +1706,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/auth/admin/users/{id}/impersonate")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::RustAuth,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1713,10 +1722,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1732,10 +1740,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 21,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1764,19 +1771,17 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Root,
         family: 22,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: None,
         registrations: &[("*", "/"), ("*", "/api/")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 22,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -1806,10 +1811,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 22,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: true,
@@ -1821,10 +1825,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Outer,
         family: 22,
         target: Target::LocalRust,
-        outer: true,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1833,10 +1836,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         registrations: &[("POST", "/telemetry")],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 22,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Root,
         middleware: Some(Middleware {
             session: false,
@@ -1854,10 +1856,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 22,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: false,
@@ -1889,10 +1890,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 22,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1912,10 +1912,9 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
     RouteGroup {
-        listener: "gateway",
+        scope: Scope::Endpoint,
         family: 22,
         target: Target::LocalRust,
-        outer: false,
         mount: Mount::Api,
         middleware: Some(Middleware {
             session: true,
@@ -1938,7 +1937,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
 /// Family 9 uses the same native registrations for gateway dispatch and EdgeContract coverage.
 pub fn rule_registrations() -> impl Iterator<Item = (&'static str, &'static str)> {
     registrations().filter_map(|(group, method, path)| {
-        (group.listener == "gateway" && group.family == 9).then_some((method, path))
+        (group.scope.gateway() && group.family == 9).then_some((method, path))
     })
 }
 

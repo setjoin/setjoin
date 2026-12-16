@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Author IMAP FETCH/SEARCH/STORE stimuli (#344). Stimuli only: the Go recorder
-(listener_oracle_messages_record_test.go) fills `response` and `effects`.
-Same step grammar as cases.py; extra action kind `sql` runs owner SQL on both sides."""
+"""Author FETCH, SEARCH, STORE and UID requests with SQL fixture actions."""
 import json
 from pathlib import Path
 
@@ -10,12 +8,12 @@ ALICE = "imap2-app-token-alice"
 BOB = "imap2-app-token-bob"
 
 
-def step(request, until, **extra):
-    return dict(request=request, until=until, **extra)
+def step(request, **extra):
+    return dict(request=request, **extra)
 
 
 def cmd(tag, text):
-    return step(f"{tag} {text}\r\n", tag)
+    return step(f"{tag} {text}\r\n")
 
 
 def login(tag="l1", user="alice@imap2.test", token=ALICE):
@@ -49,7 +47,7 @@ def build():
         cmd("f13", "FETCH 1:2,*:6 (UID)"), cmd("f14", "FETCH 2,2,1:3 (UID)"), cmd("f15", "FETCH 4:* BODY[]"),
         cmd("f16", "fetch 1 (ENVELOPE)"), cmd("f17", "FETCH 1:1,x,2 (UID)"), cmd("f18", "FETCH +2 (UID)"),
         cmd("f19", "FETCH -1 (UID)"), cmd("f20", "FETCH 1:*:3 (UID)"), cmd("f21", "FETCH 1: (UID)"),
-        cmd("f22", "FETCH :2 (UID)"), cmd("f23", "FETCH *:* (UID)"), step("f24\tFETCH\t1\t(UID)\r\n", "f24"),
+        cmd("f22", "FETCH :2 (UID)"), cmd("f23", "FETCH *:* (UID)"), step("f24\tFETCH\t1\t(UID)\r\n"),
     ]))
     s.append(run("fetch-uid-forms", [
         login(), select(),
@@ -95,7 +93,7 @@ def build():
         cmd("q1", "UID SEARCH ALL"), cmd("q2", "UID SEARCH UNSEEN"), cmd("q3", "UID SEARCH FROM example"),
         cmd("q4", "UID SEARCH SUBJECT nothingmatches"), cmd("q5", "UID SEARCH"), cmd("q6", "uid search deleted"),
         cmd("q7", "UID SEARCH KEYWORD Label"), cmd("q8", "SEARCH DELETED UNSEEN"),
-        step("q9\tUID\tSEARCH\tSEEN\r\n", "q9"), cmd("q10", "UID  SEARCH   FLAGGED"),
+        step("q9\tUID\tSEARCH\tSEEN\r\n"), cmd("q10", "UID  SEARCH   FLAGGED"),
     ]))
     s.append(run("store-relative-flags", [
         login(), select(),
@@ -146,7 +144,7 @@ def build():
         cmd("c1", "FETCH 1:* (FLAGS)"),
     ]))
     s.append(run("pipelined-and-mixed", [
-        login(), step("p0 SELECT Inbox\r\np1 FETCH 1 (FLAGS)\r\np2 STORE 1 +FLAGS (\\Seen)\r\np3 SEARCH SEEN\r\np4 UID FETCH 5 (UID)\r\np5 NOOP\r\n", "p5"),
+        login(), step("p0 SELECT Inbox\r\np1 FETCH 1 (FLAGS)\r\np2 STORE 1 +FLAGS (\\Seen)\r\np3 SEARCH SEEN\r\np4 UID FETCH 5 (UID)\r\np5 NOOP\r\n"),
         cmd("p6", "STORE 2 +FLAGS (\\Seen)"), cmd("p7", "SEARCH SEEN UNFLAGGED"), cmd("p8", "LOGOUT"),
     ]))
     null_subject = ("INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,body_text,size_bytes,thread_id,imap_uid,raw_ref,received_at) "
@@ -155,7 +153,7 @@ def build():
     null_uid = ("INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,body_text,size_bytes,thread_id,imap_uid,raw_ref,received_at) "
                 "VALUES (9344104,9344021,0,'<mid-9@imap2.test>','null uid row','erin@example.com','[\"alice@imap2.test\"]','[]','null uid row',300,'t4',NULL,'blob/4','2025-03-07 13:23:33+00');"
                 "INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid) SELECT m.id,m.received_at,t.id,TRUE,m.imap_uid FROM messages m JOIN tags t ON t.mailbox_id=m.mailbox_id AND t.name='Inbox' WHERE m.id=9344104")
-    s.append(run("null-columns-fail-whole-command", [
+    s.append(run("nullable-message-fields", [
         login(), select(), cmd("n0", "FETCH 1:* (UID)"),
         dict(action=dict(kind="sql", sql=null_subject)),
         cmd("n1", "FETCH 1:* (UID)"), cmd("n2", "SEARCH ALL"), cmd("n3", "UID FETCH 8 (UID)"), cmd("n4", "STORE 1 +FLAGS (\\Seen)"),

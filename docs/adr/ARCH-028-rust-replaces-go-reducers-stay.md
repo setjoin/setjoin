@@ -5,6 +5,8 @@
 **Authority:** owner decision 2026-10-29 (after the #217 Rust-vs-Go measurement); spec
 setjoin/setjoin#209; amends [ARCH-026](ARCH-026-per-command-rust-authority-transfer.md)
 
+> **Tracker note · 2026-12-16.** The original `#209`, `#214` and `#217` refer to the private tracker. The later closure note uses [public #142](https://github.com/setjoin/setjoin/issues/142). See [historical issue numbers](../README.md#historical-issue-numbers) for the evidence and unresolved mappings.
+
 ## Context
 
 The rewrite target of 2026-10-11 moved business logic out of PL/pgSQL reducers into Rust

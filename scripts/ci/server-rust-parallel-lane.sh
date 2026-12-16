@@ -5,7 +5,7 @@
 #   LANE_MODE=serial              the reference lane: plain `cargo test` on one database
 #
 # Both modes run scripts/guards/check-server-rust.sh unchanged otherwise (family isolation,
-# cargo-deny, bench-mark-read, adequacy), so a missing, ignored
+# cargo-deny, bench-mark-read and native test evidence), so a missing, ignored
 # or skipped case is red in both.
 #
 # Inputs (the workflow exports them; a dev host sets them by hand):
@@ -18,26 +18,40 @@
 #   LANE_WORKER_PASSWORD password for setjoin_worker (DB_WORKER_DSN); random when unset
 #   LANE_JOBS         concurrent tests (default 5)
 #   LANE_ARTIFACT_DIR where the log, junit.xml and test lists land
-#   LANE_QUICK        1 = debug run: only `cargo nextest run -E "$LANE_NEXTEST_FILTER"` on the
-#                     workspace (no other check, skipped tests allowed); never a lane result
-#   LANE_COVERAGE     0 = the replays and mutants run but oracle coverage does not;
-#                     unset/1 = coverage runs (single-pass profile verification when
-#                     LANE_COVERAGE_PROF_DIR is set, else standalone measure_coverage). The hosted
-#                     workflow also sets SERVER_RUST_STAGES, SERVER_RUST_NEXTEST_ARCHIVE/_EXTRACT_TO/
-#                     _PARTITION/_FILTER_FILE/_SELECT, LANE_ADEQUACY_SHARD/_BINARIES/_COVERAGE_ONLY,
-#                     LANE_COVERAGE_MAP/_PROF_DIR/_SHARD_ENTRIES (see check-server-rust.sh)
-#   LANE_ADEQUACY_JOBS replays and mutants run side by side (default LANE_JOBS)
+#   LANE_QUICK        1 = manual nextest filter via LANE_NEXTEST_FILTER, never a lane result
+#   LANE_LIST          unfiltered nextest list from the archive build
+#   LANE_SHARD         K/N, assigned by the hosted matrix
+#   LANE_SOURCE_SHA    checkout SHA used to bind hosted evidence to this run and attempt
+#   LANE_SHARD_COVERAGE_PROF_DIR fresh directory for isolated sparse test profiles
 #   LANE_SKIP_SCHEMA  1 = reuse an existing ${prefix}tpl (dev host iteration)
 #   LANE_DB_POOL      1 = pre-create LANE_JOBS reusable slot DBs (${prefix}slot_0..N-1) with
 #                     fail-closed fast reset + automatic re-clone on failure/drift (default 1
 #                     when LANE_MODE=parallel and LANE_QUICK!=1; 0 disables pool)
 #   LANE_LEAK_GUARD   0 = do not make the base database refuse connections during the nextest
-#                     and adequacy phases (default 1: a test that bypasses its clone fails loudly)
-set -uo pipefail
+#                     phase (default 1: a test that bypasses its clone fails loudly)
+set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
+ART="${LANE_ARTIFACT_DIR:-$ROOT/test-results/server-rust-lane}"
+mkdir -p "$ART"
+ART="$(cd "$ART" && pwd)"
+export LANE_ARTIFACT_DIR="$ART"
+rm -f "$ART/lane-complete.txt" "$ART/lane.log" "$ART/junit.xml" "$ART/rust-coverage.json" "$ART/lane-evidence.json"
 MODE="${LANE_MODE:-parallel}"
+case "$MODE" in
+  parallel|serial) ;;
+  *) echo "invalid LANE_MODE: $MODE" >&2; exit 2 ;;
+esac
+if [[ "${LANE_QUICK:-}" == 1 ]]; then
+  [[ "$MODE" == parallel ]] || { echo "debug filter requires parallel mode" >&2; exit 2; }
+  export SERVER_RUST_STAGES=workspace SERVER_RUST_NEXTEST_FILTER="${LANE_NEXTEST_FILTER:?}"
+fi
+if [[ -n "${LANE_SHARD:-}${LANE_SHARD_COVERAGE_PROF_DIR:-}${SERVER_RUST_NEXTEST_ARCHIVE:-}" ]]; then
+  [[ "$MODE" == parallel && "${SERVER_RUST_STAGES:-}" == workspace ]] || { echo "invalid shard stages" >&2; exit 2; }
+  : "${LANE_SHARD:?}" "${LANE_LIST:?}" "${LANE_SHARD_COVERAGE_PROF_DIR:?}" "${SERVER_RUST_NEXTEST_ARCHIVE:?}"
+  [[ -s "$ART/binaries.json" ]] || { echo "missing binaries.json" >&2; exit 2; }
+fi
 HOST="${LANE_PG_HOST:-127.0.0.1}"
 PORT="${LANE_PG_PORT:?LANE_PG_PORT is required}"
 PGU="${LANE_PG_USER:-postgres}"
@@ -45,9 +59,6 @@ PREFIX="${LANE_DB_PREFIX:-gofree_e2e_lane_}"
 case "$PREFIX" in *_e2e_*) ;; *) echo "LANE_DB_PREFIX must contain _e2e_ (load-test-schema.sh guard)" >&2; exit 2 ;; esac
 : "${PGPASSWORD:?PGPASSWORD is required}"
 export PGPASSWORD
-ART="${LANE_ARTIFACT_DIR:-$ROOT/test-results/server-rust-lane}"
-mkdir -p "$ART"
-rm -f "$ART/lane-complete.txt"  # the receipt is written only when the lane reaches its end
 TPL="${PREFIX}tpl" BASE="${PREFIX}base"
 APP_PW="${LANE_APP_PASSWORD:-$(openssl rand -hex 16)}"
 WORKER_PW="${LANE_WORKER_PASSWORD:-$(openssl rand -hex 16)}"
@@ -72,17 +83,13 @@ if [[ "${LANE_SKIP_SCHEMA:-}" != 1 ]]; then
   # once (DB_APP_DSN / DB_WORKER_DSN consumers under Wave 1.9 #547 fail-closed boot).
   admin -c "ALTER ROLE setjoin_app LOGIN PASSWORD '$APP_PW'" || exit 1
   admin -c "ALTER ROLE setjoin_worker LOGIN PASSWORD '$WORKER_PW'" || exit 1
-  # Season the sequences: the oracles normalise ids by substring replacement
-  # (`<admin>`, `<other>`), which collides with small literals when every id starts at 1,
-  # whereas the long-lived shared database the goldens were recorded against has large ids.
-  # A fresh clone per test would otherwise see ids 1, 2, 3... (LANE_SEQUENCE_FLOOR=0 disables).
+  # Keep unrelated IDs distinct across domains in fresh test databases.
   floor="${LANE_SEQUENCE_FLOOR:-100000}"
   if [[ "$floor" -gt 0 ]]; then
     psql -h "$HOST" -p "$PORT" -U "$PGU" -d "$TPL" -X -q -v ON_ERROR_STOP=1 <<SQL || exit 1
 DO \$\$
 DECLARE r record; n int := 0;
 BEGIN
-  -- distinct value per sequence: equal ids across tables would defeat the normalisers too
   FOR r IN SELECT schemaname, sequencename, last_value, max_value FROM pg_sequences
            WHERE schemaname = 'public' ORDER BY sequencename LOOP
     n := n + 1;
@@ -130,7 +137,12 @@ sweep_lane_dbs() {
 }
 
 POOL_DIR=""
+DAV_DIR=""
 cleanup_lane_pool() {
+  if [[ -n "$DAV_DIR" && -d "$DAV_DIR" ]]; then
+    rm -rf -- "$DAV_DIR"
+    DAV_DIR=""
+  fi
   if [[ -n "$POOL_DIR" && -d "$POOL_DIR" ]]; then
     rm -rf "$POOL_DIR" 2>/dev/null || true
     POOL_DIR=""
@@ -139,12 +151,45 @@ cleanup_lane_pool() {
 }
 trap cleanup_lane_pool EXIT
 
+# Only the shard with the catalog probe runs nested offline Cargo builds.
+# Populate the same job-local registry using the checked-in workspace lock.
+if [[ -n "${LANE_SHARD:-}" ]]; then
+  plan_dir="$(dirname -- "${SERVER_RUST_NEXTEST_FILTER_FILE:?}")"
+  cargo_plan="$(<"$plan_dir/shard-cargo.txt")"
+  case "$cargo_plan" in
+    catalog-probe)
+      stamp "fetching locked inputs for the offline schema catalog probe"
+      cargo fetch --locked --manifest-path "$ROOT/server/Cargo.toml" --target x86_64-unknown-linux-gnu
+      ;;
+    none) ;;
+    *)
+      echo "invalid shard Cargo prerequisite" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+# The hosted lane image has system pip but no DAV clients. In particular the
+# relay uses Python -I with an empty environment, so PYTHONPATH has no effect.
+# The unsharded precheck and debug filters can select either live client too.
+if [[ -n "${GITHUB_RUN_ID:-}" && ",${SERVER_RUST_STAGES:-static,workspace,roots}," == *,workspace,* ]]; then
+  if [[ -z "${LANE_SHARD:-}" ]] || grep -Eq 'binary_id\(=setjoind::(caldav|carddav)\)' "${SERVER_RUST_NEXTEST_FILTER_FILE:?}"; then
+    stamp "installing pinned DAV test clients"
+    DAV_DIR="$(mktemp -d)"
+    python3 -m venv --without-pip "$DAV_DIR"
+    export SETJOIN_DAV_PYTHON="$DAV_DIR/bin/python"
+    python3 -m pip --disable-pip-version-check --python "$SETJOIN_DAV_PYTHON" install \
+      --no-cache-dir --only-binary=:all: --require-hashes -r "$ROOT/scripts/ci/dav-clients.txt"
+    "$SETJOIN_DAV_PYTHON" -I -B -c 'import aiohttp, caldav, vdirsyncer.storage.dav'
+  fi
+fi
+
 # Sweep any stale clones or pool slots left over from an interrupted previous run.
 sweep_lane_dbs "startup"
 
 # ── reusable N-slot DB reset pool (default ON for parallel non-quick workspace runs) ──
 if [[ -z "${LANE_DB_POOL:-}" ]]; then
-  if [[ "$MODE" == parallel && "${LANE_QUICK:-}" != 1 && ",${SERVER_RUST_STAGES:-static,workspace,roots,adequacy}," == *,workspace,* ]]; then
+  if [[ "$MODE" == parallel && "${LANE_QUICK:-}" != 1 && ",${SERVER_RUST_STAGES:-static,workspace,roots}," == *,workspace,* ]]; then
     LANE_DB_POOL=1
   else
     LANE_DB_POOL=0
@@ -169,49 +214,30 @@ if [[ "$LANE_DB_POOL" == 1 && "$MODE" == parallel ]]; then
   export LANE_DB_POOL_META="$LANE_POOL_META"
 fi
 
-# ── quick debug run ───────────────────────────────────────────────────────────────────
-if [[ "${LANE_QUICK:-}" == 1 ]]; then
-  groups="$(mktemp)"
-  python3 scripts/ci/server-rust-lane-groups.py >"$groups" || exit 1
-  (cd server && cargo nextest run --workspace --locked --offline --no-fail-fast --profile lane \
-    --tool-config-file "lane:$groups" -j "$LANE_JOBS" --color never --success-output never \
-    --failure-output immediate-final ${LANE_NEXTEST_FILTER:+-E "$LANE_NEXTEST_FILTER"}) 2>&1 | tee "$ART/lane.log"
-  rc="${PIPESTATUS[0]}"
-  [[ -f server/target/nextest/lane/junit.xml ]] && cp server/target/nextest/lane/junit.xml "$ART/junit.xml"
-  stamp "quick end rc=$rc"
-  echo "rc=$rc" >"$ART/lane-complete.txt"
-  exit "$rc"
-fi
-
-# ── the lane ──────────────────────────────────────────────────────────────────────────
+# All modes take the same evidence path. Preserve failures from either the
+# command or tee and never issue a passing completion after a partial export.
 stamp "check-server-rust.sh"
-bash scripts/guards/check-server-rust.sh 2>&1 | tee "$ART/lane.log"
-rc="${PIPESTATUS[0]}"
+rc=0
+bash scripts/guards/check-server-rust.sh 2>&1 | tee "$ART/lane.log" || rc=$?
 stamp "check-server-rust.sh rc=$rc"
-
-# nextest keeps its store under the workspace (server/target/nextest), not CARGO_TARGET_DIR.
-# An archive run keeps it under the extracted target dir instead.
-for JUNIT in "$ROOT/server/target/nextest/lane/junit.xml" "${CARGO_TARGET_DIR:-/nonexistent}/nextest/lane/junit.xml" \
-  "${SERVER_RUST_NEXTEST_EXTRACT_TO:-/nonexistent}/target/nextest/lane/junit.xml"; do
-  [[ -f "$JUNIT" ]] && { cp "$JUNIT" "$ART/junit.xml"; break; }
-done
-
-if [[ "$rc" -eq 0 && -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" && -f "$ART/binaries.json" ]]; then
-  stamp "export-rust-shard-coverage.py"
-  extract_root="${SERVER_RUST_NEXTEST_EXTRACT_TO:-$ROOT/server}"
-  if ! python3 "$ROOT/scripts/ci/export-rust-shard-coverage.py" \
+if [[ "$rc" -eq 0 && -n "${LANE_SHARD:-}" ]]; then
+  python3 "$ROOT/scripts/ci/export-rust-shard-coverage.py" \
+    --lane-list "$LANE_LIST" --shard "$LANE_SHARD" \
     --prof-dir "$LANE_SHARD_COVERAGE_PROF_DIR" \
     --binaries "$ART/binaries.json" \
-    --extract-root "$extract_root" \
-    --clean \
-    --output "$ART/rust-coverage.json" 2>&1 | tee -a "$ART/lane.log"; then
-    rc=1
-  fi
+    --extract-root "${SERVER_RUST_NEXTEST_EXTRACT_TO:?}" \
+    --clean --output "$ART/rust-coverage.json" 2>&1 | tee -a "$ART/lane.log" || rc=$?
 fi
 
-# ── leak sweep: only this lane's clones and pool slots ───────────────────────────────
 cleanup_lane_pool
 trap - EXIT
+if [[ "$rc" -eq 0 ]]; then
+  if [[ -n "${LANE_SHARD:-}" ]]; then
+    python3 scripts/ci/merge-lane-shards.py --record "$LANE_SHARD" --list "$LANE_LIST" --results "$ART" || rc=$?
+  elif [[ "${LANE_JOB_TAG:-}" == roots ]]; then
+    python3 scripts/ci/merge-lane-shards.py --record roots --results "$ART" || rc=$?
+  fi
+fi
 stamp "end rc=$rc"
 echo "rc=$rc" >"$ART/lane-complete.txt"
 exit "$rc"

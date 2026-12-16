@@ -154,36 +154,6 @@ pub const APPS_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const APPS_OPERATION_REQUEST: SqlContract = SqlContract {
-    id: "platform.apps_operation_request",
-    domain: "platform",
-    sql: "SELECT office_app_operation_request($1, $2, $3, $4, $5::text::uuid, $6::text::jsonb, $7)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const APPS_OPERATION_RECOVER: SqlContract = SqlContract {
-    id: "platform.apps_operation_recover",
-    domain: "platform",
-    sql: "SELECT office_app_operation_recover_request($1, $2::text::uuid, $3, $4)::text",
-    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
 // ---- auth_methods ----
 
 pub const AUTH_METHODS_LIST: SqlContract = SqlContract {
@@ -1327,7 +1297,7 @@ pub const STORAGE_MIGRATION_ROW_STATUS: SqlContract = SqlContract {
 pub const SYSTEM_SCHEMA_VERSION: SqlContract = SqlContract {
     id: "platform.system_schema_version",
     domain: "platform",
-    sql: "SELECT COALESCE(MAX(version), 0)::bigint FROM schema_migrations",
+    sql: "SELECT version::bigint FROM schema_migrations ORDER BY version",
     params: &[],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::AdminRead,
@@ -1587,12 +1557,12 @@ pub const UPDATES_PUSH_NOTIFY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-// ---- upgrades (release-first control plane) ----
+// ---- private operator backup evidence ----
 
-pub const UPGRADE_CONSOLE_READ: SqlContract = SqlContract {
-    id: "platform.upgrade_console_read",
+pub const BACKUP_RECOVERY_CONTEXT_READ: SqlContract = SqlContract {
+    id: "platform.backup_recovery_context_read",
     domain: "platform",
-    sql: "SELECT upgrade_console_read($1::bigint)::text",
+    sql: "SELECT public.backup_recovery_context_read($1::bigint)::text",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
@@ -1600,120 +1570,21 @@ pub const UPGRADE_CONSOLE_READ: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const UPGRADE_RECOVERY_CONTEXT_READ: SqlContract = SqlContract {
-    id: "platform.upgrade_recovery_context_read",
+pub const BACKUP_RECOVERY_SET_READ: SqlContract = SqlContract {
+    id: "platform.backup_recovery_set_read",
     domain: "platform",
-    sql: "SELECT upgrade_recovery_context_read($1::bigint)::text",
-    params: &[Type::INT8],
+    sql: "SELECT public.backup_recovery_set_read($1::bigint,$2::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
 
-pub const UPGRADE_INTENT_READ: SqlContract = SqlContract {
-    id: "platform.upgrade_intent_read",
+pub const BACKUP_RECOVERY_SET_RECORD: SqlContract = SqlContract {
+    id: "platform.backup_recovery_set_record",
     domain: "platform",
-    sql: "SELECT upgrade_intent_read($1::bigint)::text",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const UPGRADE_INTENT_DIAGNOSTICS: SqlContract = SqlContract {
-    id: "platform.upgrade_intent_diagnostics",
-    domain: "platform",
-    sql: "SELECT upgrade_intent_diagnostics($1::bigint,$2::bigint)::text",
-    params: &[Type::INT8, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const UPGRADE_INTENT_PREVIEW: SqlContract = SqlContract {
-    id: "platform.upgrade_intent_preview",
-    domain: "platform",
-    sql: "SELECT upgrade_intent_preview($1::bigint,$2::text,$3::text,CASE WHEN $4::bigint IS NULL THEN NULL ELSE 'epoch'::timestamptz+$4::bigint*interval '1 microsecond' END)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const UPGRADE_CHALLENGE_COMPLETE: SqlContract = SqlContract {
-    id: "platform.upgrade_challenge_complete",
-    domain: "platform",
-    sql: "SELECT upgrade_challenge_complete($1::bigint,$2::text::uuid,$3::bytea,$4::bytea,$5::text[],$6::text)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::BYTEA,
-        Type::BYTEA,
-        Type::TEXT_ARRAY,
-        Type::TEXT,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const UPGRADE_CHALLENGE_ISSUE: SqlContract = SqlContract {
-    id: "platform.upgrade_challenge_issue",
-    domain: "platform",
-    sql: "SELECT upgrade_challenge_issue($1::bigint,$2::text,$3::text,CASE WHEN $4::bigint IS NULL THEN NULL ELSE 'epoch'::timestamptz+$4::bigint*interval '1 microsecond' END,$5::text,$6::text::uuid)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const UPGRADE_INTENT_REQUEST: SqlContract = SqlContract {
-    id: "platform.upgrade_intent_request",
-    domain: "platform",
-    sql: "SELECT upgrade_intent_request($1::bigint,$2::text,$3::text,CASE WHEN $4::bigint IS NULL THEN NULL ELSE 'epoch'::timestamptz+$4::bigint*interval '1 microsecond' END,$5::text,$6::text::uuid,$7::text::uuid)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const UPGRADE_INTENT_CANCEL: SqlContract = SqlContract {
-    id: "platform.upgrade_intent_cancel",
-    domain: "platform",
-    sql: "SELECT upgrade_intent_cancel($1::bigint,$2::bigint,$3::bigint,$4::text)::text",
-    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const UPGRADE_RECOVERY_SET_RECORD: SqlContract = SqlContract {
-    id: "platform.upgrade_recovery_set_record",
-    domain: "platform",
-    sql: "SELECT upgrade_recovery_set_record($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::int,$6::text,$7::text::jsonb,'epoch'::timestamptz+$8::bigint*interval '1 microsecond','epoch'::timestamptz+$9::bigint*interval '1 microsecond')::text",
+    sql: "SELECT public.backup_recovery_set_record($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::int,$6::text,$7::text::jsonb,$8::text::timestamptz,$9::text::timestamptz)::text",
     params: &[
         Type::INT8,
         Type::TEXT,
@@ -1722,8 +1593,8 @@ pub const UPGRADE_RECOVERY_SET_RECORD: SqlContract = SqlContract {
         Type::INT4,
         Type::TEXT,
         Type::TEXT,
-        Type::INT8,
-        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
     ],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,
@@ -1731,17 +1602,17 @@ pub const UPGRADE_RECOVERY_SET_RECORD: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const UPGRADE_RESTORE_PROOF_RECORD: SqlContract = SqlContract {
-    id: "platform.upgrade_restore_proof_record",
+pub const BACKUP_RESTORE_PROOF_RECORD: SqlContract = SqlContract {
+    id: "platform.backup_restore_proof_record",
     domain: "platform",
-    sql: "SELECT upgrade_restore_proof_record($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::text::jsonb,'epoch'::timestamptz+$6::bigint*interval '1 microsecond')::text",
+    sql: "SELECT public.backup_restore_proof_record($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::text::jsonb,$6::text::timestamptz)::text",
     params: &[
         Type::INT8,
         Type::TEXT,
         Type::TEXT,
         Type::TEXT,
         Type::TEXT,
-        Type::INT8,
+        Type::TEXT,
     ],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,
@@ -1920,8 +1791,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ALERTS_UNSUPPRESS,
     ALERTS_CONFIG_SET,
     APPS_LIST,
-    APPS_OPERATION_REQUEST,
-    APPS_OPERATION_RECOVER,
     AUTH_METHODS_LIST,
     AUTH_METHODS_UPDATE,
     BRANDING_GET,
@@ -2009,17 +1878,10 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     UPDATES_DEVICES_BY_PLATFORM,
     UPDATES_DEVICES_LIST,
     UPDATES_PUSH_NOTIFY,
-    UPGRADE_CONSOLE_READ,
-    UPGRADE_RECOVERY_CONTEXT_READ,
-    UPGRADE_INTENT_READ,
-    UPGRADE_INTENT_DIAGNOSTICS,
-    UPGRADE_INTENT_PREVIEW,
-    UPGRADE_CHALLENGE_COMPLETE,
-    UPGRADE_CHALLENGE_ISSUE,
-    UPGRADE_INTENT_REQUEST,
-    UPGRADE_INTENT_CANCEL,
-    UPGRADE_RECOVERY_SET_RECORD,
-    UPGRADE_RESTORE_PROOF_RECORD,
+    BACKUP_RECOVERY_CONTEXT_READ,
+    BACKUP_RECOVERY_SET_READ,
+    BACKUP_RECOVERY_SET_RECORD,
+    BACKUP_RESTORE_PROOF_RECORD,
     WEBHOOKS_LIST,
     WEBHOOKS_DELIVERIES,
     WEBHOOKS_CREATE,

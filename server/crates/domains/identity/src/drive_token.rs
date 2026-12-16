@@ -33,7 +33,7 @@ impl Issuer {
         // Owner-approved security fix 2026-11-05 (#495): an impersonated source
         // keeps its `act` provenance in the derived Drive token.
         if let Some(act) = source.act() {
-            if !setjoin_contracts::mutants::on("drive-token-drops-act") {
+            {
                 claims["act"] = json!(act);
             }
         }
@@ -82,7 +82,7 @@ impl Issuer {
         }
         let mut claims = json!({"uid":req.user_id,"email":req.email,"typ":"access","scp":"drive","iss":self.issuer,"aud":["mailserver-gateway"],"iat":now,"exp":expiry});
         if let Some(act) = req.actor_id {
-            if !setjoin_contracts::mutants::on("drive-token-drops-act") {
+            {
                 claims["act"] = json!(act);
             }
         }

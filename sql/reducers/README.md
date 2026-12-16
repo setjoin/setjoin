@@ -10,6 +10,22 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ## Function Index
 
+### Backup recovery
+
+V336 delivers the following functions across single-function files under `sql/reducers/`.
+All four actor-facing functions require an enabled, unconfined administrator
+with live organization-wide `system.upgrade`. The server supplies the actor.
+
+| Function | File | Purpose | Key parameters | Effects |
+| --- | --- | --- | --- | --- |
+| `installation_identity_read` | installation_identity_read.sql | Read the installation and timeline UUIDs for Exchange and operators | none | Read only |
+| `backup_require_authority` | backup_require_authority.sql | Check authority inside the worker-owned functions | actor | Raises BZ250 on refusal |
+| `backup_recovery_context_read` | backup_recovery_context_read.sql | Read identity, schema, counts and sample IDs | actor | Read only |
+| `backup_recovery_set_record` | backup_recovery_set_record.sql | Store verified evidence or replay an exact active tuple | actor, set, timeline, release, schema, digest, checks, signed lifetime | Core audit and `backup_recovery_set_changed` on insert |
+| `backup_recovery_set_read` | backup_recovery_set_read.sql | Read an explicit set or the newest on this timeline, including freshness and latest proof | actor, optional set | Read only |
+| `backup_restore_proof_record` | backup_restore_proof_record.sql | Store a separate isolated rehearsal | actor, proof, set, target, checks, proof time | Core audit and `backup_restore_proof_changed` on insert |
+| `backup_upgrade_input` | backup_upgrade_input.sql | Return current identity and newest matching registration to the locked owner | none | Read only |
+
 ### Feature registry authority
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
@@ -28,13 +44,13 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 | `office_provider_qualification_target` | office_provider_qualification_target.sql | Returns the exact generation/config/revision inputs that qualification must prove. | actor, provider | none |
 | `office_provider_qualify` | office_provider_qualify.sql | Binds discovery/editor/save evidence and managed revision to a provider generation. | actor, provider, evidence, receipt, reason | audit + provider health + notify |
 | `office_provider_activate` | office_provider_activate.sql | Activates only the exact live qualification under a generation fence. | actor, provider, generation, qualification, reason | audit + notify |
-| `office_app_operation_request` | office_app_operation_request.sql | Queues the closed Collabora install goal idempotently after reducer authorization. | actor, app, kind, request, idempotency, reason | audit + notify |
+| `office_app_operation_request` | office_app_operation_request.sql | Retired managed Collabora install entry point: enforces apps.manage (`BZ323`) then refuses new operations (`BZ327`). | actor, app, kind, request, idempotency, reason | none |
 | `office_app_operation_claim_next` | office_app_operation_claim_next.sql | Claims or lease-reclaims the next accepted managed operation for one installation. | installation, executor, lease | notify |
 | `office_app_operation_heartbeat` | office_app_operation_heartbeat.sql | Extends only the current executor/generation lease. | operation, executor, generation, lease | none |
 | `office_app_operation_advance` | office_app_operation_advance.sql | Generation-fenced lifecycle transition with bounded public/private facts. | operation, executor, generation, state, facts | audit + notify |
 | `office_app_install_commit` | office_app_install_commit.sql | Atomically records the immutable revision and terminal install state after exact execution proof. | operation, executor, generation, artifact/runtime receipts | audit + notify |
-| `office_app_operation_recover_request` | office_app_operation_recover_request.sql | Authorizes explicit recovery of a paused operation and advances its generation. | actor, operation, generation, reason | audit + notify |
-| `office_app_admin_list` | office_app_admin_list.sql | Secret-free app/revision/operation/readiness/allowed-action admin projection. | actor | none |
+| `office_app_operation_recover_request` | office_app_operation_recover_request.sql | Retired managed Collabora recovery entry point: enforces apps.manage (`BZ323`) then refuses new recovery requests (`BZ327`). | actor, operation, generation, reason | none |
+| `office_app_admin_list` | office_app_admin_list.sql | Secret-free historical revision/operation and readiness admin projection (always advertises `allowedActions: []` and `managedDeliveryEnabled: false`). | actor | none |
 
 ### Account provisioning (identity lifecycle)
 
@@ -104,6 +120,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
+| `blob_uploaded_by` | blob_upload_account.sql | Check a verified upload against the caller's original charge or dedup record. Both are bookkeeping and cascade on blob deletion. Email/set also accepts a verified upload. Avatar reads additionally require an owned live reference. | p_user_id, p_blob_sha256 | Read only |
 | `blob_upload_account` | blob_upload_account.sql | User-scoped blob upload accounting — the reducer-authoritative admission+charge+GC-reactivation transition. Called by the blob gateway AFTER hash-verified streaming to `tmp/blob-upload/*`, BEFORE the temp→canonical promote. ONE transaction lands: content-addressed `blobs` INSERT (a sha256 conflict is a DEDUP — no new bytes, nothing charged), the measured-byte charge to the uploading user (`blob_user_charges` → `blob_user_usage`, V235 ref triggers; measured from the streamed body so chunked uploads pay real bytes), the quota bound (`blob_user_usage` read `FOR UPDATE` serializes simultaneous uploads per user; over-bound raises BZ001 `over_quota`, aborting the whole write — no `blobs` row, no charge, no staging work item), Mark-and-Sweep GC reactivation (`blob_gc_reactivate_v2` — atomically enqueueing delayed `blob.promote_verify` if previously `purging`), and durable `blob.promote_recover` WorkQueue enqueue when `p_staging_key` is supplied (`blob_cleanup_queue` & `blobs.ref_count` retired in V293). BZ040 `invalidArguments` defense-in-depth validation. Install record: `dbschema/V243__blob_upload_account.sql` (updated in `V292`/`V293`; the reducer file stays the live `CREATE OR REPLACE` source). | p_user_id (auth claims — R2), p_blob_sha256, p_minio_ref, p_size_bytes (measured), p_content_type, p_grace_minutes, p_quota_bytes (≤0 = OFF), p_staging_key (DEFAULT NULL) | none |
 
 ### MDM admin wipe arming (med-shard3-014)
@@ -122,16 +139,23 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ### Core Delivery & Sending
 
+`send` snapshots the exact mailbox parent or an unresolved result before an
+external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescue).
+
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `deliver` | deliver_group_vacation.sql | Deliver inbound message to mailbox: alias resolution, group expansion, spam check, quota enforcement, vacation auto-reply (A5: internal-vs-external body selection by sender locality + `external_audience` all/contacts/none gate); copies `message_attachments` rows from p_source_message_id/p_source_received_at (DEFAULT NULL — set on send()'s local-delivery fan-out so the delivered copy's Email/get shows attachments/inlineImages; NULL for SMTP inbound/system sends) | p_raw_ref, p_message_id, p_from_addr, p_rcpt_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_size_bytes, p_spam_score, p_source_message_id, p_source_received_at | `notify_state_change(mailbox_id, folder_tag_id, message_id, 'created')` |
-| `deliver_json` | deliver_json.sql | Thin jsonb-keyed wrapper over `deliver()`: unpacks the 32 stored deliver args (keyed by parameter name) positionally. Single owner of the key→position mapping used by both the live Go inbound path and `group_moderation_approval_decide`'s replay | p_params (jsonb) | (delegates to `deliver()`) |
-| `send` | send.sql | Send outbound message: NULL-safe ownership/delegation authorization with exact grant semantics (`send_as`/`full_access` may use the selected shared primary or aliases; `send_on_behalf` may use only the delegate's own canonical address or an alias on their enabled primary mailbox), DLP check, local delivery + SMTP queue, identity rules (signature, auto-BCC) | p_user_id, p_mailbox_id, p_raw_ref, p_from_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_send_at, p_source_message_id/p_source_received_at (DEFAULT NULL: draft to copy message_attachments from — threaded to deliver() for local recipients; carried in the T7 approval replay payload) | `notify_state_change(mailbox_id, Sent_tag_id, sent_id, 'created')` |
-| `dlp_evaluate_draft` | dlp_evaluate_draft.sql | Compose-time DLP dry-run (Purview policy tips): wraps the SAME `dlp_check()` send.sql step 5a enforces, read-only (no insert/state-bump/notify). Returns policy name + action + a coarse reason_kind — never the regex/keyword or matched text (evasion-oracle guard). **Parity invariant, binding:** any change to send.sql 5a's `dlp_check` call convention (or to `dlp_check` itself) must change this reducer in the SAME commit — pinned by `dlp_evaluate_draft.pg` tests 12-14 (block/warn/clean parity between this reducer and `send()`'s actual enforcement for identical input). | p_mailbox_id, p_recipients (reserved, unused v1), p_subject, p_body_text, p_body_html | none (read-only) |
+| `deliver_json`, `deliver_json_internal`, `deliver_internal` | deliver_json.sql, deliver_json_internal.sql, deliver_internal.sql | Map the 32 stored arguments once for SMTP and moderation. Ordinary group delivery returns NULL. Held replay requires a surviving copy for a member of the authorized group. | p_params, held group and expected member from reducer context | same as `deliver` |
+| `mail_external_approval_decide` | mail_external_approval_decide.sql | Enforce decision authority, then replay the original submission with its approved request id scoped to this function | request id, actor, decision, comment | approval audit and notifications, denial NDR or send and publication on release |
+| `dlp_check` | dlp_check.sql | Canonical outbound & draft DLP evaluator over `dlp_policies` (regex, keyword confidence, attachment type/size) under a cooperative 500ms `clock_timestamp()` budget checked between and after operations raising `57014` without altering `statement_timeout` | p_mailbox_id, p_domain_id, p_subject, p_body_text, p_body_html, p_attachments | none (read-only) |
+| `dlp_check_outbound` | dlp_check_outbound.sql | Calls `dlp_check()`, logs `dlp_violations` when `p_message_id IS NOT NULL`, and raises `BZ005` on blocking verdicts (`dlp_blocked` structured `HINT`) | p_mailbox_id, p_domain_id, p_subject, p_body_text, p_body_html, p_attachments, p_message_id | Inserts into `dlp_violations` when matched & `p_message_id` set |
+| `send` | send.sql | Send outbound message: NULL-safe ownership/delegation authorization with exact grant semantics (`send_as`/`full_access` may use the selected shared primary or aliases; `send_on_behalf` may use only the delegate's own canonical address or an alias on their enabled primary mailbox), pre-approval blocking DLP (`BZ005` via `dlp_check_outbound` before external-send hold with zero side effects), full post-Sent current-policy DLP (preserving `[]`/`NULL` parity with `dlp_evaluate_draft`), local delivery + SMTP queue, identity rules (signature, auto-BCC), the submitted copy’s handoff outcome and exact parent rescue on accepted owner replies | p_user_id, p_mailbox_id, p_raw_ref, p_from_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject, p_send_at, p_source_message_id/p_source_received_at (DEFAULT NULL: draft to copy message_attachments from — threaded to deliver() for local recipients; carried alongside snapshotted `dlp_attachments` in the T7 approval replay payload; SMTP supplies `app.smtp_dlp_attachments`) | `notify_state_change(mailbox_id, Sent_tag_id, sent_id, 'created')` |
+| `dlp_evaluate_draft` | dlp_evaluate_draft.sql | Compose-time DLP dry-run (Purview policy tips): delegates directly to the SAME `dlp_check()` (`dlp_check.sql`) `dlp_check_outbound` / send.sql step 5a enforces (including its cooperative `clock_timestamp()` budget), read-only (no insert/state-bump/notify), passing `NULL` when attachment metadata is absent. Returns policy name + action + a coarse reason_kind — never the regex/keyword or matched text (evasion-oracle guard). **Parity invariant, binding:** any change to `dlp_check`'s signature or call convention must change this reducer in the SAME commit — pinned by `dlp_evaluate_draft.pg` tests 12-17 (block/warn/clean and budget `57014` parity between this reducer and `send()`). | p_mailbox_id, p_recipients (reserved, unused v1), p_subject, p_body_text, p_body_html | none (read-only) |
 | `send_read_receipt` | send.sql | Queue an MDN (RFC 3798) read receipt for display notification. **ADR-003 mailbox-keyed**: `p_mailbox_id` is the account **mailbox id**; ownership scopes by `mb.id = p_mailbox_id` (BZ002 forbidden otherwise); the sender user (for the `read_receipt_policy` gate) is resolved via `account_scope()`. Track A privacy gate honors never/ask/always. **DB backstop (V090):** a `BEFORE INSERT ON read_receipts` trigger (`read_receipt_never_guard`) re-derives the policy via the same `message → account_scope() → get_read_receipt_policy()` chain and RAISEs **BZ073** on a DIRECT insert when policy = `never` (fail-open otherwise); the reducer's own inserts (never `never`) always pass. Any new writer of `read_receipts` MUST go through this reducer. | p_mailbox_id (mailbox id), p_message_id, p_recipient_email, p_consent | Inserts into outbound_queue |
 | `message_snooze` | message_snooze.sql | B1: snooze a message until a future time — applies the exclusive Snoozed tag AND enqueues a `snooze` scheduled_action (A6 two-facts); the dispatcher + snooze handler wake it | p_mailbox_id, p_message_id, p_until | `notify_state_change(mailbox_id, Snoozed_tag_id, message_id, 'updated')` |
 | `import_message` | import_export.sql | Import a message into a target mailbox (migration/ICS/VCF import) | p_user_id, p_mailbox_id, p_tag_id, p_message_id, p_subject, p_from_addr, p_raw_ref, p_date | `pg_notify('tag:{mailbox_id}', ...)` |
-| `undo_send` | message_lifecycle.sql | "Undo send" window action (owner-scoped R3): enforces unexpired undo window (pending/enqueued future `send` action or future deferred `outbound_queue` row; BZ022 `undo_expired`), cancels pending `send` action, swaps Sent→Drafts, and deletes owner-scoped outbound rows from `outbound_queue` and `outbound_queue_hot`. BZ021 not-found/not-owned; BZ022 not-sent/undo-expired. | p_mailbox_id, p_message_id | via `cancel_scheduled_action`; mutates message_tags + outbound queues |
+| `message_schedule` / `message_cancel` | message_lifecycle.sql | Resolve one local copy and bind the action to its receipt timestamp. Preserve completed handoffs when removing redundant actions. | mailbox, message and scheduling options | scheduling caller or a cancellation that restores Drafts calls `notify_state_change` |
+| `undo_send` | message_lifecycle.sql | Claim an unexpired initial queue row or scheduled action for the exact local copy and restore Drafts. Reject ambiguous copies (BZ021), expired windows and retries (BZ022). | p_mailbox_id, p_message_id | queue cancellation, unsent outcome and `notify_state_change` |
 | `classify_focus` | classify_focus.sql | Deterministic (NOT ML) Focused/Other inbox classifier. Returns TRUE = "Other". First match wins: (1) per-sender `focus_sender_overrides` → NOT its `focused`; (2) sender in the owner's contacts → Focused; (3) internal sender (local mailbox/domain) → Focused; (4) List-Id present → Other; (5) first-time external → Other; (6) else Focused. Called from `deliver()` in the Inbox arm. STABLE, read-only. | p_mailbox_id, p_from_addr, p_is_external, p_is_first_time, p_list_id | none (read-only) |
 | `set_message_focus` | set_message_focus.sql | Move a message between Focused and Other and remember the per-sender preference. `p_focused=TRUE` removes the `Other` tag; `FALSE` adds it. Sender read server-side (R1-scoped to `p_mailbox_id`, never client-supplied); user resolved via `account_scope()`; upserts `focus_sender_overrides`. BZ019 if the mailbox has no Other tag; BZ006 if the message is not in the mailbox. | p_message_id, p_received_at, p_focused, p_mailbox_id | `notify_state_change(mailbox_id, Other_tag_id, message_id, 'updated')` |
 
@@ -144,7 +168,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 | `reclaim_expired_scheduled_actions` | scheduled_actions_dispatch.sql | Crash recovery: expired `processing` lease → `pending` (logged) | — | scheduled_action_log |
 | `run_scheduled_action` | scheduled_actions_dispatch.sql | Thin kind→handler router (BZ036 unknown kind) | p_action | per-handler |
 | `enqueue_scheduled_action` / `cancel_scheduled_action` | scheduled_action_enqueue.sql | Single writer to schedule/cancel a deferred action (owner-scoped; BZ036/BZ037) | p_kind, p_fire_at, p_payload, p_mailbox_id, p_dedup_key | — |
-| `scheduled_action_send` | scheduled_action_send.sql | `send` handler: Scheduled→Sent + enqueue outbound_queue_hot keyed by dedup_key (exactly-once egress) | p_action | `notify_state_change(mailbox_id, Sent_tag_id, message_id, 'updated')` |
+| `scheduled_action_send` | scheduled_action_send.sql | Lock the due worker action, add Sent, enqueue once and record the exact copy's outcome and eligible owner reply in one transaction | p_action | `notify_state_change(mailbox_id, Sent_tag_id, message_id, 'created')` |
 | `scheduled_action_snooze` | scheduled_action_snooze.sql | `snooze` handler: clear Snoozed + restore Inbox via transition_message_location | p_action | `notify_state_change(mailbox_id, snooze_tag_id, message_id, 'updated')` |
 | `scheduled_action_remind` | scheduled_action_remind.sql | `remind` handler: upsert fire-once reminders ledger, then bump+push via `bump_reminder_state('reminder_fired', {reminderId})` (the reminder seam — no longer inlines the bump+notify; off the Check E allowlist) | p_action | `bump_reminder_state` (the reminder seam) |
 | `scheduled_action_dsn` | scheduled_action_dsn.sql | `dsn` handler (WAVE 9, V091): the bounce Delivery Status Notification relocated out of the synchronous AFTER UPDATE trigger on `outbound_queue`. Resolves the ORIGINAL SENDER via `resolve_identity` (address-aware — alias/UPN safe; non-local → `permanent_fail`), builds the byte-for-byte-preserved multipart/report MIME, and `deliver()`s it to the sender's PRIMARY mailbox email. Idempotent on reclaim via a deterministic DSN Message-ID (`<dsn-‹queue_id›@mailserver.local>`) + `dedup_key='dsn:'||queue_id`. A `deliver()` raise → dispatcher `retry` (never a bounce-status rollback). | p_action {queue_id} | via `deliver` (lands the DSN in the sender's Inbox) |
@@ -161,11 +185,11 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 | `jmap_email_get` | jmap_email.sql | Return Email objects by ID with full body, keywords, tags (row fields via `message_to_jmap_email`; adds request-guarded mailboxIds/inlineImages/attachments) | p_mailbox_id, p_ids, p_properties | Reads jmap_email_state |
 | `jmap_email_query` | jmap_email.sql | Search/filter emails (inMailbox, **inArchive** (A2 — no location-group tag), text, from, to, cc, bcc, subject, body, hasAttachment, hasKeyword, before, after, minSize, maxSize) with sort/pagination; total order (#223): every sort ends with `m.id` in the sort key's direction (default `received_at DESC, id DESC`), matching the Rust inbox-list read, so position paging never repeats or skips equal-key messages (`tests/jmap_email_query_tiebreak.pg`) | p_mailbox_id, p_filter, p_sort, p_position, p_limit | Reads jmap_email_state |
 | `jmap_email_changes` | jmap_email.sql | Return email IDs changed since state token (MVP: empty, clients fall back to full resync) | p_mailbox_id, p_since_state | Reads jmap_email_state |
-| `jmap_email_set_create` | jmap_email.sql | Create new email messages (drafts / composed messages) with full RFC 5322 raw message generation | p_mailbox_id, p_creates | batch-collapsed `bump_email_state` + precise `created` journal rows + `app_notify`/`emit_wakeup_bell` (#554) |
-| `jmap_email_set_update` | jmap_email.sql | Update emails: keywords ($seen, $flagged, etc.), mailboxIds (tag-based multi-label assignment), and **flagDueAt/flagReminderAt** (A2 follow-up flag; clearing $flagged nulls both) | p_mailbox_id, p_updates | per-message bump_tag_mailbox_state in-loop on a real mailboxIds change; one post-loop `bump_email_state` + `updated` journal rows + one push on `tag:{mailbox_id}`, only for messages whose fields/labels actually changed (#219: no-op, no effect) |
+| `jmap_email_set_create` | jmap_email.sql | Create new email messages (drafts / composed messages) with full RFC 5322 raw message generation and exact local reply parent metadata, initially unsent | p_mailbox_id, p_creates | batch-collapsed `bump_email_state` + precise `created` journal rows + `app_notify`/`emit_wakeup_bell` (#554) |
+| `jmap_email_set_update` | jmap_email.sql | Update emails: keywords ($seen, $flagged, etc.), mailboxIds (tag-based multi-label assignment), and **flagDueAt/flagReminderAt** (A2 follow-up flag; clearing $flagged nulls both) | p_mailbox_id, p_updates | record a rescue on a real return to Inbox and bump_tag_mailbox_state in-loop on a real mailboxIds change; one post-loop `bump_email_state` + `updated` journal rows + one push on `tag:{mailbox_id}`, only for messages whose fields/labels actually changed (#219: no-op, no effect) |
 | `jmap_email_set_destroy` | jmap_email.sql | Move to Trash (if not already) or soft-delete (if already in Trash) | p_mailbox_id, p_ids | batch-collapsed `bump_email_state` + precise `destroyed` journal rows (capturing `collection_id`/`imap_uid`) + `app_notify`/`emit_wakeup_bell` (#554) |
 | `jmap_email_query_deleted` | jmap_email.sql | List soft-deleted emails for recovery/review with pagination; embeds full Email objects inline in `list` (row fields via `message_to_jmap_email` + deletedAt + detached mailboxIds `{}`) so a trash-view client needs no Email/get round-trip | p_mailbox_id, p_limit, p_position | Reads messages where is_deleted |
-| `jmap_email_recover` | jmap_email.sql | Restore soft-deleted emails to Inbox with pre-mutation quota check | p_mailbox_id, p_ids | batch-collapsed `bump_email_state` + precise `created` journal rows + `app_notify`/`emit_wakeup_bell` (#554) |
+| `jmap_email_recover` | jmap_email.sql | Restore soft-deleted emails to Inbox with pre-mutation quota check and record an eligible Inbox return | p_mailbox_id, p_ids | batch-collapsed `bump_email_state` + precise `created` journal rows + `app_notify`/`emit_wakeup_bell` (#554) |
 | `jmap_email_purge` | jmap_email.sql | Permanently delete soft-deleted emails (dedup-safe: orphans blob if no other message shares raw_ref) | p_mailbox_id, p_ids, p_notify | conditional batch-collapsed `bump_email_state` + precise `destroyed` journal rows (capturing `collection_id`/`imap_uid`) + `app_notify`/`emit_wakeup_bell` (#554) |
 | `purge_deleted_messages` | jmap_email.sql | Cron: auto-hard-delete messages soft-deleted >30 days ago (dedup-safe, skips failures) | _none_ | N/A (batch cron) |
 
@@ -173,7 +197,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_email_submission_set` | jmap_email_submission.sql | Submit a draft for sending: loads draft, optionally swaps raw_ref to a processed (signed and/or encrypted) blob, nulls body cols + stamps crypto_type when encrypted (SP1), calls send(), removes draft message | p_mailbox_id, p_user_id, p_submissions, p_processed_raw_ref (DEFAULT NULL: creationId→processed-blob-ref map; renamed from p_signed_raw_ref in V027), p_is_encrypted (DEFAULT NULL: creationId→bool, V027/SP1) | per-submission `notify_state_change` (via send() / scheduled branch); reads authoritative newState — no open-coded bump |
+| `jmap_email_submission_set` | jmap_email_submission.sql | Resolve one draft and optionally swap raw_ref to a signed or encrypted blob. Null body columns and stamp crypto_type when encrypted (SP1). Schedule in place or call send(). A retained source draft stays unsent across the success patch. | p_mailbox_id, p_user_id, p_submissions, p_processed_raw_ref (DEFAULT NULL: creationId→processed-blob-ref map; renamed from p_signed_raw_ref in V027), p_is_encrypted (DEFAULT NULL: creationId→bool, V027/SP1) | per-submission `notify_state_change` (via send() / scheduled branch); reads authoritative newState — no open-coded bump |
 | `jmap_email_submission_get` | jmap_email_submission.sql | B2: list pending/deferred submissions (`scheduled_actions` send rows) with sendAt/undoSendBefore and `notFound` for missing requested IDs, filtered by p_mailbox_id (#259) | p_mailbox_id, p_ids | Reads jmap_email_state |
 | `jmap_email_submission_query` | jmap_email_submission.sql | B2: return ids and pre-pagination `total` of pending/deferred submissions ordered by sendAt, enforcing `before`/`after`/`undoStatus`/`emailIds`/`identityIds`/`threadIds` filters (#259) | p_mailbox_id, p_filter, p_position, p_limit | Reads jmap_email_state |
 
@@ -236,6 +260,10 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ### JMAP Contacts
 
+`jmap_contact_set_create` and `jmap_contact_set_update` require personal upload
+provenance for a nonempty avatar. Empty or null clears it, omission on an edit
+keeps it. The address book is always bound to the caller's mailbox.
+
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `jmap_addressbook_get` | jmap_contact.sql | Return AddressBook objects with contact counts | p_mailbox_id, p_ids | Reads addressbooks.jmap_state |
@@ -261,7 +289,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_task_get` | jmap_task.sql | Return Task objects with assignee info, linked message/event IDs. **Personal/shared split (Phase 1):** the unfiltered listing excludes list-owned tasks (`AND list_id IS NULL`, unless `p_ids` is given — an explicit-id deep link still resolves a list task on the caller's own mailbox) | p_mailbox_id, p_ids | Reads tasks.jmap_state |
+| `jmap_task_get` | jmap_task.sql | Return Task objects with linked message/event IDs. Resolve assignee labels through `directory_visible_users(p_mailbox_id)` for both explicit and unfiltered reads. Preserve the task and its assignment even when directory visibility hides the name and email. **Personal/shared split (Phase 1):** the unfiltered listing excludes list-owned tasks (`AND list_id IS NULL`, unless `p_ids` is given — an explicit-id deep link still resolves a list task on the caller's own mailbox) | p_mailbox_id, p_ids | Reads tasks.jmap_state |
 | `jmap_task_query` | jmap_task.sql | Search tasks by status, assignee, due date, text, parent with sort/pagination. **Personal/shared split (Phase 1):** always excludes list-owned tasks (`AND list_id IS NULL`) — Task/query has no explicit-id concept, so a list task never surfaces here | p_mailbox_id, p_filter, p_sort, p_position, p_limit | Reads tasks.jmap_state |
 | `jmap_task_changes` | jmap_task.sql | Return task IDs changed since state token | p_mailbox_id, p_since_state | Reads tasks.jmap_state |
 | `jmap_task_set_create` | jmap_task.sql | Create task with all link fields (linkedMessageId, linkedEventId, categories, recurrence). **Assignment authz:** the client sends `assigneeEmail` (a string), resolved to an INTERNAL `users.id` in-reducer via `resolve_identity` (enabled, address-aware); a present-but-unresolvable email fails loud (BZ040 → notCreated), absent/blank = unassigned. The raw `assigneeUserId` is IGNORED (closes the cross-tenant email/name enumeration oracle jmap_task_get exposed). **Assignment notification:** when the resolved assignee differs from the mailbox owner, `notify_task_assignee` best-effort-delivers a one-off message into the assignee's own mailbox (closes the prior silent no-op); a self-assign is not notified; a delivery failure is swallowed (does not fail the create). | p_mailbox_id, p_creates | per-row tasks.jmap_state bump + `notify_task_state('task_created')` push on `task:{mailbox}` (D2); assignment (if to someone other than the owner) also `deliver()`s into the assignee's mailbox |
@@ -333,13 +361,34 @@ User-owned lists (`task_lists`/`task_list_members`, V112) with explicit membersh
 | `rule_forwarding_keep` | rule_forwarding_keep.sql | Read the keep preference for a losslessly editable forwarding program; NULL for mixed or unbound actions | p_actions | none |
 | `rule_personal_create` / `rule_personal_update` / `rule_personal_delete` | rule_personal_crud.sql | Primary mailbox-scoped CRUD, with locked cap and effective-program validation for create and update | mailbox, actor, target rule ID and supplied fields | mailbox audit, Rule state, owner-only sync intent |
 | `rule_template_create` / `rule_template_update` / `rule_template_delete` / `rule_template_visibility_set` | rule_template_crud.sql | Global pipeline authorization, template and visibility writes and system-template immutability | actor, target template ID and supplied fields | core admin audit |
+| `rule_config_update` | rule_config_update.sql | Lock the owned rule, check live pipeline authority and validate effective conditions before conversion to transport. | actor, target rule, supplied fields | core admin audit without program data |
 | `rule_config_template_create` | rule_config_template_create.sql | Globally authorized instantiation uses the shared mailbox lock and cap while permitting admin template actions | actor, primary mailbox, bound program | core admin audit, mailbox audit, Rule state, owner-only sync intent |
 | `rule_config_forwarding_save` | rule_config_forwarding_save.sql | Create or edit a forwarding rule in the actor's primary mailbox, comparing the observed actions under lock on edit | p_actor, p_mailbox_id, p_rule_id, p_observed_actions, p_address, p_keep_original | existing configuration audit |
 | `apply_action` | rule_engine.sql | Apply a single action to a message (move_to, archive, mute_thread, flag, mark_read, categorize, delete, discard, forward_to, add_header, bcc, append_footer, redirect). Forwarding requires one valid recipient and exact mailbox-scoped source MIME. `p_organize_only=TRUE` suppresses send-time actions | p_message_id, p_received_at, p_mailbox_id, v_action, p_rule_id, p_organize_only=FALSE | `notify_state_change(mailbox_id, tag_id)` per mutating action (tag_id set for move_to/delete, the removed location or `Muted` for archive/mute_thread; NULL for flag/mark_read/categorize/discard/bcc/append_footer/redirect). bcc/append_footer/redirect mutate the `messages` row's bcc_addrs/body_text/body_html/to_addrs/cc_addrs columns directly; `send()` re-reads them post-apply_rules (send.sql step 5.2) so they reach the real outbound recipient set — see rule_engine.sql for the append_footer wire-fidelity caveat (raw_ref is not rewritten) |
-| `rule_conditions_match` | rule_engine_or.sql | Evaluate a complete persisted rule. A flat array is an implicit AND. Scalar roots do not match. | p_message (RECORD), p_program (JSONB) | N/A (STABLE helper) |
-| `rule_condition_node` | rule_engine_or.sql | Visit each predicate to validate stored operands. Compare message data only for children still needed to decide the group. | p_message (RECORD), p_node (JSONB), p_compare (BOOLEAN) | N/A (STABLE helper) |
+| `rule_personal_replay` | rule_personal_replay.sql | Check the primary owner, validate an unsaved program and return bounded [matches and exceptions](../DOX.md#policy-replay-and-protection). | primary mailbox, conditions, actions | None, app read |
+| `rule_replay_match` | rule_replay_match.sql | Match a validated program against a candidate. A failed numeric conversion for one message skips that match as it does during delivery. | message, conditions, server-computed protection | None |
+| `admin_transport_replay` | admin_transport_replay.sql | Validate a transport draft and count recent matches and HURT collisions, with capped header samples. | conditions, actions | None, worker-only read |
+| `admin_dlp_replay` | admin_dlp_replay.sql | Count recent matches and HURT collisions grouped by first reason. | regexes, keywords, confidence, extensions, size cap, action | None, worker-only read |
+| `dlp_candidate_reason` | dlp_candidate_reason.sql | Evaluate one candidate against one message without returning matched content. | DLP terms, message fields and attachment metadata | None, worker-only helper |
+| `rule_replay_eligible` | rule_replay_eligible.sql | Check [submission handoff](../DOX.md#policy-replay-and-protection) for replay and replied threads. Apply the mailbox and deletion filters separately. | mailbox, message id and received timestamp, draft flag, scheduled timestamp, server outcome, optional outbound evidence requirement | None |
+| `rule_protection` | rule_protection.sql | Check replied threads, flags or pins, trusted addresses and recent rescues. | mailbox and message keys, metadata, optional server-computed trust | None |
+| `rule_contact_addresses` | rule_contact_addresses.sql | Normalize and bound contact email addresses for GIN lookup before full trust comparison. | contact emails | None |
+| `rule_trusted_senders` | rule_trusted_senders.sql | Intersect at most 1,000 senders with scoped safe and contact addresses using indexed normalized keys. | mailbox and candidate addresses | None |
+| `rule_hides_message` | rule_hides_message.sql | Classify transport and personal actions that can hide mail. | actions | None |
+| `rule_conditions_match` | rule_engine_or.sql | Evaluate a complete persisted rule. A flat array is an implicit AND. Scalar roots do not match. | p_message (RECORD), p_program (JSONB), optional computed protection | N/A (STABLE helper) |
+| `rule_condition_node` | rule_engine_or.sql | Visit each predicate to validate stored operands. Compare message data only for children still needed to decide the group. | p_message (RECORD), p_node (JSONB), p_compare (BOOLEAN), optional computed protection | N/A (STABLE helper) |
 | `eval_conditions` | rule_engine_or.sql | Evaluate condition group recursively (AND/OR/NOT operators, nested groups) | v_msg (RECORD), v_conds (JSONB) | N/A (STABLE helper) |
-| `apply_rules` | rule_engine_or.sql | Evaluate and apply matching rules for a message (transport rules first, then per-mailbox; stop_processing support). `p_organize_only=TRUE` skips the entire forwarding rule and suppresses other send-time actions. On delivery, pending forwarding jobs and the rule's local effects commit together, with all forwards queued before discard; `p_rule_id` non-NULL evaluates ONLY that one rule (single-rule apply); both default to the original all-rules/full-effect behaviour | p_message_id, p_received_at, p_mailbox_id, p_side, p_organize_only=FALSE, p_rule_id=NULL | trace() per rule applied |
+| `rule_apply_action` | rule_apply_action.sql | Shared implementation behind the void `apply_action` and the evaluator. Return true for admitted actions, including idempotent repeats. Fully suppressed programs earn no match. | exact message, mailbox, action, rule id, organize-only flag | Same effects as `apply_action` |
+| `apply_rules` | rule_engine_or.sql | Evaluate and apply matching rules for a message (transport rules first, then per-mailbox; stop_processing support). `p_organize_only=TRUE` checks current submission eligibility, skips future and deleted messages, skips the entire forwarding rule and suppresses other send-time actions. On delivery, pending forwarding jobs and the rule's local effects commit together, with all forwards queued before discard; `p_rule_id` non-NULL evaluates ONLY that one rule (single-rule apply); both default to the original all-rules/full-effect behaviour | p_message_id, p_received_at, p_mailbox_id, p_side, p_organize_only=FALSE, p_rule_id=NULL, worker overload also takes p_sweep_id and optional internally computed p_trusted | trace per rule and atomic personal application claim, counters, Rule state, audit and sync intent |
+| `rule_message_in_inbox` | rule_message_in_inbox.sql | Check persisted Inbox membership by exact message key and mailbox | mailbox, message, received timestamp | stable read |
+| `imap_batch_move_location` | imap_batch_move_location.sql | Apply aligned IMAP MOVE entries in order and record a rescue on a real Inbox return | message ids, received timestamps, target, mailbox, provenance | location state, membership UIDs, notifications and eligible rescues |
+| `resolve_reply_parent` | resolve_reply_parent.sql | Resolve a local Email id or single unambiguous Message-ID inside one mailbox | mailbox, inReplyTo JSON | stable read |
+| `verified_reply_parent` | verified_reply_parent.sql | Check the live local key and wire reference at release without choosing a replacement by Message-ID | mailbox, parent id, received timestamp, header | stable read |
+| `rule_rescue` | rule_rescue.sql | Mark each eligible application once after an owner Inbox return or accepted submission | mailbox, message, received timestamp, event kind, reply actor | rescue time and sender digest, rescue_count, Rule state, mailbox audit, sync intent |
+| `rule_rescue_deferred_reply` | rule_rescue_deferred_reply.sql | On first release of an undoable send, including early ForceRetry, mark one unambiguous local copy as handed off and verify its parent if present | outbound queue trigger | private outcome and eligible rule_rescue |
+| `rule_sender_hash` | rule_sender_hash.sql | Normalize sender address with mailbox scope into deterministic digest for rescue matching | mailbox, sender | None |
+| `rule_was_rescued` | rule_was_rescued.sql | Check exact message or normalized sender during the 168-hour [rescue window](../DOX.md#rule-attribution-and-rescue) | mailbox, optional message and received timestamp, optional sender | stable read under mailbox RLS |
+| `prune_rule_applications` | prune_rule_applications.sql | Remove the oldest expired rows, skipping locked ones | worker batch size 1 to 5,000 | bounded physical cleanup, no state change |
 | `rules_apply_retroactive` | rules_apply_retroactive.sql | Authenticate the mailbox owner and enqueue a sweep. Return active duplicate handles before enforcing the three-sweep cap across V321 and legacy rows. | p_mailbox_id, p_rule_id=NULL, p_window='90d' | Sweep, mailbox audit, Rule state and first `rules.retro_chunk` work item |
 | `rules_retro_execute_chunk` | rules_retro_workqueue.sql | Apply a bounded organize-only chunk under the work item, mailbox and sweep locks. Commit progress and successor with fenced completion. | Work item id, claim generation, worker id, chunk limit | Matching actions own their state changes and notifications |
 | `scheduled_action_rules_retro` | scheduled_action_rules_retro.sql | Worker handler for pre-V321 sweeps. Process up to 5,000 messages in organize-only mode and save progress in the action payload. | p_action | Matching actions own their state changes and notifications |
@@ -352,7 +401,7 @@ User-owned lists (`task_lists`/`task_list_members`, V112) with explicit membersh
 | `quick_step_list` | quick_steps.sql | List the mailbox's quick steps as JSON (ordered by position) | p_mailbox_id | N/A (STABLE) |
 | `quick_step_set` | quick_steps.sql | Create (id NULL) / update (id given) a macro; validates name + ≥1 action + the action allowlist at write time | p_mailbox_id, p_id, p_name, p_icon, p_actions | none (config table) — `BZ040`/`BZ041`/`BZ043` |
 | `quick_step_delete` | quick_steps.sql | Delete a macro (R3 ownership in WHERE) | p_mailbox_id, p_id | none |
-| `quick_step_apply` | quick_steps.sql | Run a macro's actions against a message via `apply_action` (re-checks msg ownership R3 + the allowlist at apply time) | p_mailbox_id, p_id, p_message_id, p_received_at | per-action via `apply_action` + a final `notify_state_change(mailbox_id, NULL)` — `BZ042`/`BZ043` |
+| `quick_step_apply` | quick_steps.sql | Recheck ownership and allowlist, then run the complete macro under the mailbox lock. Compare persisted Inbox membership at its endpoints. | p_mailbox_id, p_id, p_message_id, p_received_at | per-action via `apply_action`, eligible owner rescue and a final `notify_state_change(mailbox_id, NULL)` — `BZ042`/`BZ043` |
 
 ### Saved searches (named per-mailbox saved-search folders)
 
@@ -375,6 +424,23 @@ Wires the pre-existing baseline `email_templates` table (no migration). `body_ht
 | `email_template_list` | email_templates.sql | List the mailbox's templates as JSON `[{id,name,subject,bodyHtml}]` (ordered by name) | p_mailbox_id | N/A (STABLE) |
 | `email_template_set` | email_templates.sql | Create / upsert-by-name a template (ON CONFLICT (mailbox_id,name) replaces subject+body_html; body_html verbatim); validates non-empty name | p_mailbox_id, p_name, p_subject, p_body_html | none (config table) — `BZ040` (empty name) |
 | `email_template_delete` | email_templates.sql | Delete a template (R3 ownership in WHERE; foreign id is a no-op → `{deleted:false}`) | p_mailbox_id, p_id | none |
+
+### Authentication and threat reducers
+
+These functions share [the SQL ownership and verification contract](../DOX.md#authentication-and-threat-reducers).
+
+| Function | File | Purpose | Key parameters | State and notifications |
+|---|---|---|---|---|
+| `detect_spray` | detect_spray.sql | Check recent failures across distinct usernames | source IP, window, threshold | Read only |
+| `lockout_check`, `lockout_clear`, `lockout_arm`, `lockout_list`, `lockout_count` | lockout_accessors.sql | Check and manage account and IP lockouts | keys, duration, filter, paging | Clear or arm a lockout |
+| `lockout_escalate` | lockout_escalate.sql | Record a failure and escalate at the threshold | lockout key, threshold | Arming or rearming inserts an audit row and triggers notification in the same transaction |
+| `prune_old_lockouts` | prune_lockouts.sql | Expire stale lockout records | threshold, retention hours | Deletes eligible rows |
+| `prune_used_password_reset_tokens` | prune_used_password_reset_tokens.sql | Prune consumed password-reset tokens | age | Deletes eligible rows |
+| `push_lockout_acquire`, `push_lockout_record`, `push_lockout_count_locked` | push_lockout_accessors.sql | Serialize push-MFA decisions | user, failure count, expiry | Worker-only lock and counter writes |
+| `recovery_budget_acquire`, `recovery_budget_record` | recovery_budget_accessors.sql | Serialize recovery budget decisions | user, attempt count, window | Worker-only lock and counter writes |
+| `rust_threat_device` | rust_threat_device.sql | Track a device for a verified principal | user, device hash, agent, prefix, country | Upserts device history |
+| `rust_threat_feed_replace` | rust_threat_feed_replace.sql | Replace the global feed if valid entries exist | CIDRs | Worker-only replacement |
+| `rust_threat_signin` | rust_threat_signin.sql | Record an authentication event | user, result, protocol, method, IP, country | Inserts a login event |
 
 ### Auth Policy
 
@@ -472,7 +538,7 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `ensure_default_admin` | ensure_admin.sql | Create first admin user + domain + primary mailbox + governed built-in Super Admin assignment (idempotent if admin already exists; local-admin markers never substitute for RBAC authority) | p_email, p_password_hash | Inserts users, domains, mailboxes, admin_role_assignments |
+| `ensure_default_admin` | ensure_admin.sql | Worker-owned SECURITY DEFINER bootstrap (owner-only EXECUTE): create first admin user + domain + primary mailbox + governed built-in Super Admin assignment (idempotent if admin already exists; local-admin markers never substitute for RBAC authority) | p_email, p_password_hash | Inserts users, domains, mailboxes, admin_role_assignments |
 
 ### Identity resolver seams (ADR-003 / ADR-004)
 
@@ -486,7 +552,7 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `effective_capabilities` | effective_capabilities.sql | Compute per-account effective app entitlements + feature flags for `/jmap/session`. Its seven app flags delegate to the user entitlement authority; member absent rows remain allowed. | `p_mailbox_id BIGINT` | none — STABLE, no notify |
+| `effective_capabilities` | effective_capabilities.sql | Compute per-account effective app entitlements + feature flags for `/jmap/session`. Seven apps use `check_user_app_entitlement`. Approvals reflects personal requests and pending assignments for members. | `p_mailbox_id BIGINT` | none — STABLE, no notify |
 | `check_user_app_entitlement` | check_user_app_entitlement.sql | User-id entitlement authority for members and mailbox-less guests. Effective access is the app toggle intersected with an explicit row; absent member rows allow, absent guest rows deny, unknown/missing users deny. Worker-owned SECURITY DEFINER with pinned search path. | `p_user_id BIGINT, p_app TEXT` | none — STABLE, no notify |
 | `check_app_entitlement` | check_app_entitlement.sql | Mailbox-keyed compatibility wrapper: resolves the owner through `account_scope()` and delegates to `check_user_app_entitlement`; missing mailboxes deny. | `p_mailbox_id BIGINT, p_app TEXT` | none — STABLE, no notify |
 | `set_app_entitlement` | set_app_entitlement.sql | Admin CRUD for member entitlements with one audit row per call. Missing users raise BZ033; guest targets raise BZ226 because guest rows are profile-derived. | `p_target_user_id BIGINT, p_app TEXT, p_enabled BOOLEAN, p_admin_user_id BIGINT` | Inserts admin_audit_log |
@@ -509,12 +575,15 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 |----------|------|---------|----------------|----------------------|
 | `set_vacation` | set_vacation.sql | Upsert the mailbox's Automatic-Replies (OOO) config: enabled, subject, internal body (`body_text`/`body_html`), external body (`body_external`/`body_external_html`), schedule (`start_date`/`end_date`), and `external_audience` ∈ all/contacts/none. `p_mailbox_id`-scoped (R2/R3). BZ046 invalid audience, BZ047 start>end. vacation_settings is **not** a synced JMAP object → **no state bump**. | `p_mailbox_id, p_enabled, p_subject, p_body_text, p_body_html, p_body_external, p_body_external_html, p_start_date DEFAULT NULL, p_end_date DEFAULT NULL, p_external_audience DEFAULT 'all'` | none — not JMAP-stateful |
 | `get_vacation` | set_vacation.sql | Read the OOO config for the owning mailbox (`mailbox_id = p_mailbox_id`, R1). STABLE, returns the `vacation_settings` row. | `p_mailbox_id BIGINT` | none — read-only |
-| `set_approval_delegation` | set_approval_delegation.sql | Upsert (delete-then-insert) or clear the caller's out-of-office **approval** entrust (QoL #23). `p_user_id`-scoped (R2/R3 by propagation; `approval_delegations` has no RLS on purpose — see the V105 header). NULL delegate clears. BZ119 on invalid window / self / cross-domain delegate. Not JMAP-stateful → no state bump. | `p_user_id, p_delegate_user_id, p_starts_at DEFAULT NULL, p_ends_at DEFAULT NULL` | none — not JMAP-stateful |
+| `set_approval_delegation` | set_approval_delegation.sql | Set or clear the caller's out-of-office approval delegate. V286 FORCE RLS applies. The worker-owned command binds the caller, locks the user and validates the window and same-domain delegate. | `p_user_id, p_delegate_user_id, p_starts_at DEFAULT NULL, p_ends_at DEFAULT NULL` | user delegation revision, core audit, `approval_delegation_changed` |
 | `get_approval_delegation` | get_approval_delegation.sql | Read the caller's approval entrust (`delegator_user_id = p_user_id`, R1). STABLE, returns the `approval_delegations` row (or none). | `p_user_id BIGINT` | none — read-only |
 | `approval_active_delegate` | approval_active_delegate.sql | Resolve who an approval should route to: the caller's active delegate if an in-window `approval_delegations` row exists, else the caller. STABLE; single-hop. Called by `approval_resolve_approver` before the approver is snapshotted. | `p_user_id BIGINT` | none — read-only |
-| `hr_request_create` | hr_request_create.sql | HR consumer create wrapper (4th/5th approval-engine consumers — `hr.leave`\|`hr.expense`). Validates the form (BZ124 field errors, BZ126 missing receipt blob), builds the policy-match context (`long_leave`/`over_tier`), then routes through the shared engine seam (`approval_match_policies` → `approval_resolve_approver` → `approval_request_create`). Inserts `hr_expense_receipts` rows for expense line items carrying a `receipt_sha256` (tracked as a live root by Mark-and-Sweep GC). Returns NULL (no row) when no policy matched or a skip policy won. | `p_requester BIGINT, p_kind TEXT, p_form JSONB` | `approval_created`/`approval_skipped` audit (via `approval_request_create`/inline); no `jmap_*_state` bump (approvals are poll-based) |
-| `approval_request_cancel` | approval_request_cancel.sql | Engine-level (all 5 consumers, never per-consumer) requester withdrawal of a pending request — closes the spec §10.1 "Cancel while pending" gap. Consumer-agnostic: never reads `payload`/`consumer_type` (D1). Atomic pending-guard mirrors `approval_decide`. BZ125 on not-found/not-requester/not-pending (deliberately indistinguishable — no ownership oracle). | `p_request_id BIGINT, p_actor BIGINT` | `approval_cancelled` audit; `approval_decided` NOTIFY; no `jmap_*_state` bump |
-| `hr_approval_decide` | hr_approval_decide.sql | HR consumer decide wrapper (`hr.leave`\|`hr.expense` — identical apply). Shape mirrors `rbac_approval_decide` minus the window-open: on `approval_decide`'s `'approved'`, marks the request `'applied'` + audit. v1 apply is record-keeping only (no HRIS/balance write). | `p_request_id BIGINT, p_actor BIGINT, p_decision TEXT, p_comment TEXT` | `approval_applied` audit; no `jmap_*_state` bump |
+| `approval_personal_consumer` | approval_personal_consumer.sql | Identify personal decision consumers for capabilities, cancellation and expiry. | consumer type | read-only |
+| `approval_resolve_approver` | approval_resolve_approver.sql | Resolve an approver spec and substitute one active delegate for a user. | requester, approver spec | read-only |
+| `approval_request_create` | approval_request_create.sql | Store a caller-scoped request with a resolved approver. Moderation may have an external requester. | consumer, requester, subject, payload, policy, approver kind and reference, TTL, optional domain | revision 1, core audit, `approval_created` |
+| `approval_decide` | approval_decide.sql | Consumer wrappers lock and decide an unexpired pending request. Separate the requester from the reviewer and require the assigned user or active role group. | request, actor, decision, comment | revision, core audit, `approval_decided` |
+| `approval_request_cancel` | approval_request_cancel.sql | Withdraw the requester's pending personal request. | request, actor | revision, core audit, `approval_decided` |
+| `approval_expire_due` | approval_expire_due.sql | Worker sweeps at most 100 due personal requests, skipping locked rows and applying consumer cleanup. | none | revision, core audit, `approval_decided` |
 
 ### Admin Display Helpers
 
@@ -607,14 +676,14 @@ truth, loaded by `reload-reducers.sh`'s fixed-point iteration — no per-reducer
 | `drive_space_set_classification` | drive_space_set_classification.sql | Upgrade-only classification/retention/worm_mode change (BZ140 role gate; BZ142 no-downgrade via the V114 trigger) | p_user_id, p_space_id, p_classification, p_retention_days, p_worm_mode | `drive_notify_change` |
 | `drive_space_set_policy` | drive_space_set_policy.sql | Manager-only policy knobs (export_policy, upload limits, audit_reads, share mode) | p_user_id, p_space_id, p_policy | `drive_notify_change` |
 | `drive_space_set_quota` | drive_space_set_quota.sql | `drive.manage` admin-only quota_bytes change | p_user_id, p_space_id, p_quota_bytes | `drive_notify_change` |
-| `drive_member_grant` | drive_member_grant.sql | Manager-only membership grant/role-change; R4 stub raises BZ141 on an approval-routed share (P5 replaces) | p_user_id, p_space_id, p_target_user_id, p_role | `drive_notify_change` |
+| `drive_member_grant` | drive_member_grant.sql | Manager-only membership grant or role change. Approval-routed shares create a pending request for `drive_share_approval_decide`. | p_user_id, p_space_id, p_target_user_id, p_role | `drive_notify_change` |
 | `drive_member_revoke` | drive_member_revoke.sql | Manager-only revoke, or self-revoke (leave) | p_user_id, p_space_id, p_target_user_id | `drive_notify_change` |
 | `drive_node_create` | drive_node_create.sql | Create folder/file node (editor+); BZ147 duplicate live name, BZ143 cross-space parent | p_user_id, p_space_id, p_parent_id, p_kind, p_name | `drive_notify_change` |
 | `drive_node_rename` | drive_node_rename.sql | Rename in place (BZ147 duplicate) | p_user_id, p_node_id, p_new_name | `drive_notify_change` |
 | `drive_node_move` | drive_node_move.sql | Move within a space (BZ143 cross-space, BZ147 duplicate, cycle guard — I-3) | p_user_id, p_node_id, p_new_parent_id | `drive_notify_change` |
 | `drive_node_trash` / `drive_node_restore` / `drive_node_destroy` | drive_node_trash.sql / drive_node_restore.sql / drive_node_destroy.sql | Recursive tier-1 trash lifecycle; destroy decrements quota + nulls `drive_files.head_version_id` before the version DELETE (FK order) | p_user_id, p_node_id | `drive_notify_change` |
 | `drive_chunk_register` | drive_chunk_register.sql | Register a staged chunk inside the same transaction as canonical promote: recompute/lock scope, take the shared per-chunk advisory lock, upsert chunk+claim, and invalidate a stale zero-ref GC queue verdict | p_user_id, p_space_id, p_sha256, p_size_bytes | — |
-| `drive_file_put_version` | drive_file_put_version.sql | Core write: manifest→version, atomic quota charge (R2), anti-oracle manifest proof (BZ144, I-4), conflict-sibling on stale base (I-9) | p_user_id, p_node_id, p_manifest | `drive_notify_change` |
+| `drive_file_put_version` | drive_file_put_version.sql | Verify the manifest (BZ144, I-4), apply [checkout rules](../DOX.md#drive-version-checkouts), charge quota atomically (R2) and preserve conflicting work on a branch (I-9) | p_user_id, p_file_node_id, p_manifest | `drive_notify_change` |
 | `drive_watch_set` / `drive_watch_remove` | drive_watch_set.sql / drive_watch_remove.sql | Per-user per-node watch subscription CRUD | p_user_id, p_node_id | — |
 | `drive_version_prune` | drive_version_prune.sql | Keep-newest-N version pruning (heads excluded); called by the maintenance worker, not P1-scheduled yet | p_node_id, p_keep | — |
 | `drive_maintenance_sweep` | drive_maintenance_sweep.sql | Worker tick dispatcher (arch-hardening C6 — was one monolithic body, now calls out to named per-concern reducers): watch/claim pruning + journal housekeeping, plus (P5/P6, once wired) WORM retry, the two-level trash cadence (→ `drive_sweep_age_trash`), and audit-alarm evaluation (→ `drive_alarm_evaluate`). Returns counts incl. `trashAged`/`trashDestroyed`/`alarmsFired` for the worker's slog line | — | — |
@@ -630,7 +699,7 @@ truth, loaded by `reload-reducers.sh`'s fixed-point iteration — no per-reducer
 | `drive_file_lock` / `drive_file_unlock` / `drive_lock_list` | drive_file_lock.sql / drive_file_unlock.sql / drive_lock_list.sql | Soft/hard checkout + heartbeat (mode may only escalate on re-acquire), TTL 5–1440min, audited break (LR-4: manager ∨ subtree folder-admin ∨ `drive.manage`); unlock/list are `SECURITY DEFINER` (LR-12 — break/admin-read must cross the own-row-only RLS) | p_user_id, p_node_id, p_mode, p_branch_id | `drive_access_audit` (`lock.acquire/release/break`) + `app_notify('drive', …)` (not journaled — presence, not a tree change) |
 | `drive_branch_create` / `drive_branch_rename` / `drive_branch_set_status` | drive_branch_create.sql / drive_branch_rename.sql / drive_branch_set_status.sql | Named movable ref forked from a version; case-insensitive per-file name uniqueness (BZ150); `set_status` only flips open↔review (merge/discard are `drive_branch_resolve`-only) | p_user_id, p_file_node_id/p_branch_id, p_name/p_status | `drive_access_audit` (`branch.create/rename/review`) + `drive_notify_change` |
 | `drive_branch_resolve` | drive_branch_resolve.sql | The four verbs (ff/adopt/keep_both/discard) — pointer moves + parentage only, never synthesized bytes (I-13); authorization = manager ∨ subtree folder-admin ∨ (creator when no folder admin is set) | p_user_id, p_branch_id, p_verb, p_new_name | `drive_access_audit` (`branch.merge/discard`) + `drive_notify_change` |
-| `drive_file_put_version` (P4 upgrade) | drive_file_put_version.sql | Per-ref saves (`p_branch_id`), same-txn hard-lock rejection (BZ149, I-12), conflict→auto-branch on a stale OR soft-locked base (I-9, LR-5/LR-7) | p_user_id, p_file_node_id, p_manifest, p_base_version_id, p_branch_id | `drive_access_audit` + `drive_notify_change` + `drive_notify_event('branch.conflict', …)` |
+| `drive_file_put_version` (V330, V332) | drive_file_put_version.sql | Wait for checkout changes and read the same-ref lock as the saving actor. Another editor's live hard lock raises BZ149 with holderId before any charge. A soft lock or stale base creates a branch. Replay the same author’s save by source ref, base and content without a second charge. | p_user_id, p_file_node_id, p_manifest, p_base_version_id, p_branch_id | Accepted saves call `drive_access_audit` and `drive_notify_change`. Conflicts also call `drive_notify_event('branch.conflict', …)`. |
 | `drive_folder_admin_grant` / `drive_folder_admin_revoke` | drive_folder_admin_grant.sql / drive_folder_admin_revoke.sql | Manager-only delegation of a subtree admin (§5.5 v1-lite) | p_user_id, p_folder_node_id, p_grantee | `drive_access_audit` (`folderadmin.grant/revoke`) + `drive_notify_change` |
 | `drive_folder_member_grant` / `drive_folder_member_revoke` | drive_folder_member_grant.sql / drive_folder_member_revoke.sql | The delegated half: a folder admin adds/removes editor/viewer membership within their own subtree — never manager. `SECURITY DEFINER` (re-checks `drive_subtree_admin` itself; crosses the manager-only `drive_space_members` write policy) | p_user_id, p_space_id, p_folder_node_id, p_grantee, p_role | `drive_access_audit` (`member.grant/revoke`, notes=`folder-admin`) + `drive_notify_change` |
 | `drive_version_label_set` / `drive_version_label_remove` | drive_version_label_set.sql / drive_version_label_remove.sql | Idempotent tag on a version (LR-11: space resolved through `drive_file_versions`, the table has no `space_id` of its own) | p_user_id, p_version_id, p_label | `drive_access_audit` (`label.set/remove`) + `drive_notify_change` |
@@ -683,7 +752,7 @@ See `docs/reducer-error-codes.md#BZ139` for the BZ139–BZ150 registry.
 | `sender_control_*`, `sender_list_*` | Personal sender disclosure and generation-fenced actions | Stable `users.id`; never delegated shared-mail policy |
 | `mail_work_*`, `mail_comment_*`, `notify_mailwork_state` | Shared thread work/comments, calm notification preferences, business-calendar SLA, first-response/daily aggregate metrics, digest delivery, collaborator catalog and independent state | Current mailbox delegation rechecked in-transaction; policy changes require full access and CAS; plain text only; 5-person/20-conversation analytics floor |
 | `mail_work_action_enqueue`, `mail_work_outbox_dispatch_internal` | Queue and idempotently apply approved Task/Chat/Drive actions | Exact visible target; authorization rechecked at admission and dispatch; safe locator-only payloads; durable effect receipt |
-| `webhook_user_deleted_publish`, `webhook_user_changed_publish`, `webhook_migration_terminal_publish`, `webhook_mail_committed_publish`, `smtp_inbound_deliver`, `smtp_submission_send`, `webhook_publication_claim`, `webhook_publication_fanout`, `webhook_publication_complete`, `webhook_publication_prune`, `webhook_delivery_claim`, `webhook_delivery_complete` | Enroll user CRUD, migration terminal and committed mail facts in their owning transactions, then lease, scope-match, durably fan out, admit HTTP work, settle/retry and retain without copying URL/secrets into the publication or delivery-claim fact (V260: the delivery claim carries NO signing secret — the dispatcher loads/opens webhook_subscriptions.secret_enc per claim via the process codec, which also lazily re-seals a legacy plaintext row) | Exact `{user_id}`/`{job_id}`/mail `{from,to}` payloads; reducer-derived user/mailbox subject; worker-only mail wrappers/helper; deterministic per-message/per-recipient identity; self/organization SQL predicate; `(subscription,event)` idempotency; bounded publication and delivery leases; `SKIP LOCKED` delivery fairness; lease-owner-fenced completion |
+| `webhook_user_deleted_publish`, `webhook_user_changed_publish`, `webhook_migration_terminal_publish`, `webhook_mail_committed_publish`, `smtp_inbound_deliver`, `smtp_submission_send`, `webhook_publication_claim`, `webhook_publication_fanout`, `webhook_publication_complete`, `webhook_publication_prune`, `webhook_delivery_claim`, `webhook_delivery_complete` | Enroll user CRUD, migration terminal and committed mail facts in their owning transactions, then lease, scope-match, durably fan out, admit HTTP work, settle/retry and retain without copying URL/secrets into the publication or delivery-claim fact (V260: the delivery claim carries NO signing secret — the dispatcher loads/opens webhook_subscriptions.secret_enc per claim via the process codec, which also lazily re-seals a legacy plaintext row) | Exact `{user_id}`/`{job_id}`/mail `{from,to}` payloads; reducer-derived user/mailbox subject; worker-only mail wrappers/helper; deterministic per-message/per-recipient identity; self/organization SQL predicate; `(subscription,event)` idempotency with one digest-bearing receipt after log pruning and a conflict check under the unique key lock; bounded publication and delivery leases; `SKIP LOCKED` delivery fairness; lease-owner-fenced completion |
 | `mail_draft_*` | Stable shared-draft sessions, leases, immutable revision receipts and atomic replacement | Current delegate grant, lease epoch, revision, sender and message tuple all bound before mutation/submission |
 | `identity_mailbox_invariant_snapshot`, `identity_source_rebind_preview` plus transition execute/rollback | Move lifecycle authority between verified AD/LDAP/SCIM links without changing Setjoin/mailbox identity | Exact source/link generations, recovery proof, step-up/approval, session fencing, byte-identical mailbox/address invariant |
 
@@ -752,22 +821,7 @@ bypassing writer. BZ278–BZ281 registered in `reducererr.codeClass` +
 |----------|------|---------|----------------|----------------------|
 | `meeting_lobby_mint_fence` | meeting_lobby.sql | SECURITY DEFINER + worker ownership: the durable admitted re-mint window (the `identity_media_mint_fence` genre) behind `meeting_join_request_poll`'s BOTH admitted arms. Records the FIRST admitted mint per join request in `meeting_lobby_mint_fences` (one immutable row; CHECK-pinned 15-minute horizon = `admittedReMintWindow` = the V125 pending-expiry interval; the row derives `g:`/`u:` identity from the request itself, never the caller), fails closed BZ329 past the window (the poll catches it and answers its bare `{"state":"expired"}` shape), never extends, and never sweeps an expired row — the tombstone IS the closed marker, cascading with its request. `meeting_lobby_mint_fences` is FORCE RLS with ZERO policies (the `identity_media_admissions` deny-all posture) | join request id | none — the fence is a capability bound, not a business event (the admit decision was already pushed by `meeting_admit`) |
 
-## Client-assisted continuity and mail recovery (V180–V181; all flags default OFF)
-
-| Reducer | Purpose | Bound / authority |
-|---|---|---|
-| `continuity_admin_status` | Return sanitized local timeline/installation state and authenticated newer-timeline signals for the recovery console | `system.recovery`; bounded signal page; no mail content or client token |
-| `continuity_client_witness_record` | Verify account/installation scope and persist one replay-safe client witness observation | Account-bound token digest; newer timeline required for a credible signal |
-| `continuity_context_issue` | Issue the authoritative account/timeline/state/boot context used by compact client witnesses | Caller mailbox scope; dedicated continuity key metadata only |
-| `continuity_recovery_receipt_context` | Return exact immutable raw-MIME/blob inventory and timeline context before Go signs a receipt | Received or terminal-sent mail only; current owner/delegate scope |
-| `mail_recovery_authority` | Single internal authority helper for incident, user, mailbox, device, timeline, and approval admission | Intake flag, incident expiry/status, current ownership/delegation, and approval rechecked on every call |
-| `mail_recovery_incident_open`, `mail_recovery_incident_list`, `mail_recovery_incident_approve`, `mail_recovery_incident_close` | Open/list/approve/close a bounded recovery incident from credible witness digests | Unscoped `system.recovery`, reason, optional independent approver, ≤7-day expiry; close aborts incomplete sessions |
-| `mail_recovery_user_incident_list` | Show an affected user only approved/open incidents they may contribute to | Current user plus own/full-access mailbox scope; capped page |
-| `mail_recovery_upload_begin`, `mail_recovery_upload_chunk_record`, `mail_recovery_upload_item_verify`, `mail_recovery_upload_abort` | Idempotently admit a signed inventory, advance exact acknowledged offsets, verify item hashes, or abort | User/device/account/session/idempotency fenced; fixed-size/range/cumulative caps |
-| `mail_recovery_uploads_expire`, `mail_recovery_chunk_cleanup_complete` | Expire stale sessions and durably settle exact object-chunk cleanup | Worker-owned and safe while intake is OFF; terminal evidence retained |
-| `mail_recovery_artifact_quarantine`, `mail_recovery_artifact_list` | Classify verified exact bytes into quarantine and expose sanitized provenance for review | ClamAV-clean result required; tamper/dedup/fork classification is reducer-owned |
-| `mail_recovery_fork_consent` | Record explicit affected-user consent for one verified fork | Current user/mailbox authority; does not accept or ingest |
-| `mail_recovery_artifact_ingest` | Accept one verified quarantine artifact as a new recovered copy | Explicit admin resolution, user fork consent when needed, idempotent lineage; message/tag/state/audit/notify in one transaction; blob refcount trigger-owned |
+## Reducer errors
 
 All reducers use:
 ```sql
@@ -793,15 +847,12 @@ See `docs/reducer-error-codes.md` for the full error code registry.
 ## Audit Commands
 
 ```bash
-# Find DELETEs without ownership check (expected: zero results)
-grep -rn 'DELETE FROM' mailserver/sql/reducers/ | grep -v 'user_id\|mailbox_id\|account_id\|p_account'
-
-# Find SELECTs potentially missing ownership filter
-grep -rn 'WHERE.*=.*\$' --include="*.go" mailserver/gateway/internal/ authserver/internal/ \
-  | grep -v 'user_id\|mailbox_id\|account_id\|domain_id'
+# Verify mailbox scoping and audit coverage for all reducers.
+bash scripts/guards/check-account-scope.sh
+bash scripts/guards/check-audit-coverage.sh
 
 # Count reducer functions (exclude README itself)
-grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql' | wc -l
+grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 ```
 
 ## Related Documentation
@@ -813,12 +864,45 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 - `docs/ref/RULES.md` — Rule engine condition grammar and action catalog
 - `docs/ref/CRASH_RECOVERY.md` — Startup recovery procedure
 
-## Rust Approvals parity (#269)
+## Approval governance
 
-| Reducer | Contract |
-| --- | --- |
-| `rust_approval_policy_create(p_actor BIGINT, p_body JSONB) → BIGINT` | Global policy data transaction: live manage grant in each statement; consumer maximum priority plus insert. Frozen Go's best-effort audit remains a separate transaction in the HTTP adapter. `rust_approval_policy_create.pg` and F10 HTTP recordings cover app/owner denial and committed effects. |
-| `rust_approval_policy_update` / `rust_approval_policy_delete` / `rust_approval_policy_reorder` | F10 Rust parity data transactions, same-statement live approvals.manage fence; post-commit audit follows frozen Go separately. |
+The four SQL commands return one bigint. Supply the verified actor, the
+connection-derived IP as text (empty when unavailable) and a user transaction
+with the matching `app.current_user_id`. Decode the result before commit.
+See [SQL lifecycle and permissions](../DOX.md#approval-governance).
+
+| Command | Result |
+|---|---|
+| `rust_approval_policy_create(actor bigint, body jsonb, ip text)` | The positive policy ID, appended at maximum priority plus one. |
+| `rust_approval_policy_update(actor bigint, id bigint, body jsonb, ip text)` | 1 for a valid nonempty patch, 0 for a missing or excluded target. |
+| `rust_approval_policy_delete(actor bigint, id bigint, ip text)` | 1 for deletion, 0 for a missing or excluded target. A referenced policy raises 23503. |
+| `rust_approval_policy_reorder(actor bigint, body jsonb, ip text)` | 1 for an exact, nonempty permutation of the consumer's IDs, including disabled policies. |
+
+`approval_policy_mutate` is the worker-owned mutation authority. It uses
+`approval_policy_manager` to recheck the enabled actor's current global
+`approvals.manage` grant. Denial raises 42501, invalid input BZ040 and priority
+conflicts 23505. Reordering stages disjoint negative priorities and requires
+both updates to affect every ID. A valid unchanged patch or identical order
+still advances the consumer generation and produces one audit and one
+notification. Audit and notification errors propagate to the caller.
+
+`approval_policy_valid` checks the complete merged policy. Create requires
+`consumerType`, a nonblank `name`, `conditions` and `approverSpec`. The booleans
+`enabled` and `requiresApproval` default to false. A patch cannot change the
+consumer, ID or priority. Reject duplicate keys before JSONB conversion.
+Reorder accepts only `consumerType` and `orderedIds`. IDs are positive bigints.
+
+| Consumer | Optional condition keys |
+|---|---|
+| `mail.external_send` | `external` boolean and `recipient_domain` |
+| `guest.invite` | `host_domain_id` and `invited_domain` |
+| `drive.share`, `drive.export` | `classification` (regular, secure, gxp), `space_id`, and export-only `action` (download, print) |
+| `rbac.jit_activation`, `mail.group_moderation` | Empty object only. The role and group retain their own assignment rules. |
+
+The approver kind is `default_admin`, `named` with `user_id`, `role_group` with
+`role_group_id`, or `manager`. Only a manager can have a fallback array.
+Fallback entries may specify a named user or default admin. Non-Drive manager
+fallbacks can also specify `skip`. A top-level skip is invalid.
 
 ### Rust Drive core transaction wrappers (#274)
 
@@ -849,10 +933,11 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 | `rust_contacts_import_write` | rust_contacts_import_write.sql | Frozen-Go contacts import row (`contactStore.insert`/`upsert`): one INSERT..SELECT with the owner-mailbox book check in its WHERE; upsert regenerates the etag. Returns RowsAffected. | owner mailbox, book, vCard fields, upsert flag | contacts row (journal best-effort as Go) |
 | `rust_contacts_import_remove` | rust_contacts_import_remove.sql | Frozen-Go vCard overwrite delete (`contactStore.remove`) with the owner-mailbox join in its WHERE. Returns RowsAffected. | owner mailbox, book, vCard UID | contacts row |
 
-`rust_guest_invite.sql` composes frozen Go's direct provisioning/profile/mint,
-reinvite/mint, and approved-consumer/mint transactions. Its prepare helper takes
-only the digest and returns transport metadata for validation before commit.
-Workers use the established worker credential; these wrappers add no grants.
+`rust_guest_invite.sql` creates invitations atomically with direct provisioning,
+reinvitation or approval. Only a digest enters the preparation function. It returns
+delivery metadata for validation before commit. Profile and invitation lifetimes
+use fixed 24-hour intervals and reject overflowing dates. These wrappers retain
+the worker credential and grant no additional permissions.
 
 ### Rust admin role transactions (#278)
 
@@ -956,9 +1041,14 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Contract | Parameters | Effects |
 |---|---|---|---|---|
-| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Global policy map upsert plus deduplicated global row count; serializes per key with advisory xact locks (`ORDER BY hashtext(key), key`) and UPDATE-then-INSERT so `device_id IS NULL` keys never duplicate (#217). | policy map | data only; checked notify is a later transaction |
-| `rust_mam_group_policy_set` | rust_mam_group_policy_set.sql | Frozen-Go group map upserts in one transaction under the authenticated admin GUC. | group type/id, policy map | data only; checked notify is a later transaction |
-| `rust_mam_device_policy_set` | rust_mam_device_policy_set.sql | Frozen-Go per-device map transaction; same-statement domain reach, atomic scope refusal (BZ081). Evidence and notification remain later transactions. | resolved device id, live domain scope, policy map | policy data only |
+| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Serialize per key in hash order and update NULL-device rows in place (#217). | policy map | `policy_updated` with global count |
+| `rust_mam_group_policy_set` | rust_mam_group_policy_set.sql | Upsert a group map. | group type/id, map | `group_policy_updated` |
+| `rust_mam_group_policy_delete` | rust_mam_group_policy_delete.sql | Remove one group key. | group type/id, key | `group_policy_updated` on removal |
+| `rust_mam_device_reachable` | rust_mam_device_reachable.sql | Check the verified writer and domain for device mutations. | resolved device id, scope | read only |
+| `rust_mam_device_policy_set` | rust_mam_device_policy_set.sql | Upsert keys and require one scoped event or abort with BZ081. | resolved device id, scope, map | `policy_applied` evidence and `policy_updated` |
+| `rust_mam_device_policy_delete` | rust_mam_device_policy_delete.sql | Remove one reachable device key. | resolved device id, key, scope | `policy_updated` on removal |
+| `rust_mam_device_event` | rust_mam_device_event.sql | Record the scoped lock or unlock event. | resolved device id, scope, lock | `device_locked` or `device_unlocked` |
+| `rust_mam_notify` | rust_mam_notify.sql | Publish inside the command transaction under the writer grant. | device id, version, action | `device_policy` via `public.app_notify` |
 
 ### Rust Compliance eDiscovery (#289)
 
@@ -1097,10 +1187,10 @@ Workers use the established worker credential; these wrappers add no grants.
 | Function | File | Contract | Authority | Effects |
 |---|---|---|---|---|
 | `rust_identity_rp_settle` | rust_identity_rp_settle.sql | Committed SSO strict entitlement settlement before mint; never rewrites the account address (#547) | nonce-bound, verified external assertion resolves user | entitlements only; no login token |
-| `rust_identity_rp_mint` | rust_identity_rp_mint.sql | Frozen local/normalized identity fence and refresh anchor | resolved assertion user and exact normalized generations | owned refresh anchor; opaque receipt |
+| `rust_identity_rp_mint` | rust_identity_rp_mint.sql | Frozen local/normalized identity fence and refresh anchor | resolved assertion user and exact normalized generations | owned refresh anchor |
 | `rust_identity_rp_map` | rust_identity_rp_map.sql | Frozen strict exact-provider distribution/admin/department mapping; called inside settlement or authorized link transaction | sealed resolved/linked user, deployment mappings, verified bounded groups | provenance/assignments/department; first distribution grant records provenance (#530, two statements) |
-| `rust_identity_rp_link_begin` | rust_identity_rp_link_begin.sql | Frozen live-session one-use elevation before IdP redirect | verified fresh AAL2 principal and cookie-session binding | elevation; opaque receipt |
-| `rust_identity_rp_link_finish` | rust_identity_rp_link_finish.sql | Authorized link, strict mappings and normalized grants in one transaction | sealed flow, exact live session and verified IdP pair | link/events/identity_link notify, grants, consumed elevation; opaque receipt |
+| `rust_identity_rp_link_begin` | rust_identity_rp_link_begin.sql | Frozen live-session one-use elevation before IdP redirect | verified fresh AAL2 principal and cookie-session binding | elevation |
+| `rust_identity_rp_link_finish` | rust_identity_rp_link_finish.sql | Authorized link, strict mappings and normalized grants in one transaction | sealed flow, exact live session and verified IdP pair | link/events/identity_link notify, grants, consumed elevation |
 
 | `rust_migration_apply_aux_object` | rust_migration_apply_aux_object.sql | Auxiliary source-object transaction (#446, #317): begin/replay decision, owned projection destroy/create via `jmap_calendar_event_set_create`/`jmap_contact_set_create`, completion; job-derived mailbox/user, worker-only credential. | p_job_id, p_operation_id, p_object_type, p_source_object_id, p_source_version, p_source_folder_id, p_source_change, p_content_hash, p_objects, p_parse_error | calendar/contact state and notify via existing projection reducers |
 
@@ -1108,14 +1198,14 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Contract | Authority | Effects |
 |---|---|---|---|---|
-| `rust_identity_saml_link_begin` | rust_identity_saml_link_begin.sql | Existing one-use SAML elevation and opaque receipt commit before redirect | verified fresh AAL2 principal and exact live cookie/JTI/hash | owned elevation; opaque receipt |
+| `rust_identity_saml_link_begin` | rust_identity_saml_link_begin.sql | Commit one-use SAML elevation before redirect | verified fresh AAL2 principal and exact live cookie/JTI/hash | owned elevation |
 | `rust_identity_saml_consume` | rust_identity_saml_consume.sql | SAML ACS replay cache: consume request and assertion IDs once until NotOnOrAfter plus skew (#546) | verified assertion ID and SP-signed request ID, registration id | worker-only `saml_assertion_replay` rows |
 | `rust_identity_saml_link_hold` | rust_identity_saml_link_hold.sql | Hold a verified link-purpose SAML assertion for the same session's same-site completion, two minutes (#546) | verified assertion subject/groups, SP-signed link flow id, one-time token hash | worker-only `saml_link_completions` row |
 | `rust_identity_saml_link_take` | rust_identity_saml_link_take.sql | Single-use take of the held assertion for its registration and link flow (#546) | registration, link flow, token hash | deletes the row |
 | `rust_identity_rp_link_hold` | rust_identity_rp_link_hold.sql | Hold a verified link-purpose OIDC assertion for the same session's same-site completion, two minutes (#547) | verified assertion issuer/subject/groups, sealed link flow id, one-time token hash | worker-only `oidc_link_completions` row |
 | `rust_identity_rp_link_take` | rust_identity_rp_link_take.sql | Single-use take of the held OIDC assertion for its provider and link flow (#547) | provider key, link flow, token hash | deletes the row |
-| `rust_identity_saml_link_finish` | rust_identity_saml_link_finish.sql | Authorized SAML link, mappings and normalized grants in one transaction (#546) | sealed flow, exact live session and verified (IdP entity, NameID) | link/events/identity_link notify, grants, consumed elevation; opaque receipt |
-| `rust_identity_unlink` | rust_identity_unlink.sql | Existing owned unlink and opaque receipt in one transaction | verified fresh AAL2 principal | detach; grants/session/token revocation; existing audit/notify; receipt |
+| `rust_identity_saml_link_finish` | rust_identity_saml_link_finish.sql | Authorized SAML link, mappings and normalized grants in one transaction (#546) | sealed flow, exact live session and verified (IdP entity, NameID) | link/events/identity_link notify, grants, consumed elevation |
+| `rust_identity_unlink` | rust_identity_unlink.sql | Unlink the verified session owner in one transaction | verified fresh AAL2 principal | detach; grants/session/token revocation; existing audit/notify |
 
 | `rust_smtp_inbound_security` | rust_smtp_inbound_security.sql | SMTP6 worker-only transaction wrapper matching frozen Go: group moderation, `smtp_inbound_deliver`, and atomic quarantine of every new copy; ownership derives from envelope resolution | deliver params, envelope, moderation flag, condemnation | publication subject + delivered/held/rejected/deferred outcome |
 
@@ -1287,7 +1377,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `agent_mail_upsert_draft` | `agent_mail_upsert_draft.sql` | Creates or updates an owned/delegated draft message (`is_draft = TRUE`), excluding `Spam`/`Quarantined`, and records `agent_grant_id` in `mailbox_audit_log.details`. | `p_mailbox_id`, `p_actor_user_id`, `p_draft_id`, `p_draft` | `bump_email_state` + `append_email_change` + `app_notify` |
+| `agent_mail_upsert_draft` | `agent_mail_upsert_draft.sql` | Creates or updates an owned/delegated draft, excluding Spam and Quarantined. Omitted `inReplyTo` preserves the exact reply key. Edits synchronize thread, header and parent. Empty or unresolved references detach. | `p_mailbox_id`, `p_actor_user_id`, `p_draft_id`, `p_draft` | `bump_email_state` + `append_email_change` + `app_notify`, audit with agent grant |
 | `agent_mail_organize` | `agent_mail_organize.sql` | Updates read/flagged flags, non-sensitive tags, archive (removing `'location'` tags), and snooze (`message_snooze`), hard-rejecting `Trash`, `Spam`, and `Quarantined`, and records `agent_grant_id` in `mailbox_audit_log.details`. | `p_mailbox_id`, `p_actor_user_id`, `p_message_ids`, `p_ops` | `bump_email_state` + `append_email_change` + `app_notify` |
 | `agent_calendar_propose_mutate` | `agent_calendar_propose_mutate.sql` | Creates or updates own non-attendee calendar events; rejects attendee-bearing inputs, existing attendee-bearing events, shared-calendar mutations, and `delete` (`calendar:act`). | `p_mailbox_id`, `p_actor_user_id`, `p_actor_email`, `p_action`, `p_event_id`, `p_payload` | `notify_calendar_state` + `app_notify` |
 | `agent_drive_write_preflight` | `agent_drive_write.sql` | Verifies Drive `write_local` capability (`create_child` / `modify_content`) and hard-excludes `secure`, `gxp`, chat-bound, and meeting-bound spaces. | `p_user_id`, `p_space_id`, `p_parent_id`, `p_node_id` | Read only |
@@ -1302,7 +1392,7 @@ Workers use the established worker credential; these wrappers add no grants.
 | `agent_pending_action_reject` | `agent_pending_action_reject.sql` | Human confirmation rejection (`pending -> rejected`) with metadata audit and state notification. | `p_user_id`, `p_action_id`, `p_reason`, `p_ip` | `app_notify('agent_pending')` + `emit_wakeup_bell('sync')` + `agent_audit_log` |
 | `agent_pending_action_claim_and_execute` | `agent_pending_action_claim_and_execute.sql` | Atomic single-use claim (`status = 'pending' AND expires_at > now()`) + savepoint-isolated domain execution (`mail_send`, `mail_trash`, `calendar_propose_mutate`, `drive_share`, `drive_delete`, `chat_post_message`) + dual-layer audit + `mail.external_send`/`drive.share` hold classification. | `p_user_id`, `p_action_id`, `p_ip` | domain bumps + `app_notify('agent_pending')` + `agent_audit_log` + `mailbox_audit_log`/`drive_audit_log`/`chat_audit_log` |
 | `expire_and_purge_agent_pending_actions` | `expire_and_purge_agent_pending_actions.sql` | Worker-only (`setjoin_worker`, `BZ003`) sweep expiring due `pending` rows and purging terminal/expired rows older than 30 days while retaining `agent_audit_log`. | none | `app_notify('agent_pending')` for expired rows |
-| `agent_pending_action_draft_snapshot` | `agent_pending_action_draft_snapshot.sql` | Read-only helper returning non-Spam/non-Quarantined draft fields (including sorted attachment metadata) plus canonical `draftSnapshotSha256` for zero-drift `mail_send` confirmation staging. | `p_user_id`, `p_mailbox_id`, `p_draft_id` | Read only |
+| `agent_pending_action_draft_snapshot` | `agent_pending_action_draft_snapshot.sql` | Returns non-Spam/non-Quarantined draft fields and sorted attachment metadata. The digest binds wire references and the private reply parent key. `agent_pending_action_claim_and_execute` rechecks this snapshot under the draft lock. | `p_user_id`, `p_mailbox_id`, `p_draft_id` | Read only |
 | `agent_pending_action_trash_precheck` | `agent_pending_action_trash_precheck.sql` | Read-only precheck rejecting `Spam`/`Quarantined`/missing messages and returning safe subject previews for `mail_trash` staging. | `p_user_id`, `p_mailbox_id`, `p_message_ids` | Read only |
 
 ### Agent Access 7: Drive & Chat `*:act` Precheck Reducers (`#725`)

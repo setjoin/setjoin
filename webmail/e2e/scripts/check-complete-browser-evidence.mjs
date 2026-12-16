@@ -175,8 +175,29 @@ function assertStatuses(phase, tests) {
 
 function verifyMainSkips(mainTests, reports, manifest) {
   const rules = manifest.mainSkipRules ?? [];
+  const external = new Set();
+  for (const gate of manifest.externalGates ?? []) {
+    const spec = gate.browserCase;
+    if (!spec) continue;
+    // An out-of-band installer is never counted as a completed browser case.
+    const matches = mainTests.filter((test) =>
+      test.project === spec.project && test.file === spec.file && test.title === spec.title,
+    );
+    if (!gate.command?.trim() || !gate.reason?.trim() || gate.includedIn?.length !== 0 ||
+        !gate.requires?.length || !spec.skipReason?.trim() || matches.length !== 1 ||
+        external.has(matches[0]) || rules.some((rule) => matchesRule(matches[0], rule))) {
+      fail('invalid, ambiguous or missing external browser case for ' + gate.id);
+    }
+    const [test] = matches;
+    if (test.status === 'skipped' &&
+        (test.skipReasons.length !== 1 || test.skipReasons[0] !== spec.skipReason)) {
+      fail('unexpected external browser skip reason for ' + gate.id);
+    }
+    external.add(test);
+  }
   const skipped = mainTests.filter((test) => test.status === 'skipped');
   for (const test of skipped) {
+    if (external.has(test)) continue;
     const rule = rules.find((candidate) => matchesRule(test, candidate));
     if (!rule) fail(`main skip has no exact manifest rule: ${describeTest(test)}`);
     if (rule.type === 'native' || rule.type === 'not-applicable') continue;

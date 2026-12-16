@@ -1,9 +1,9 @@
 //! Admin identity (F01) slice `roles`: role groups, memberships, the permission
 //! catalog and a user's effective permissions.
-use super::{count as count_one, deadline, done, envelope, invalid, s, sql, FAMILY};
+use super::{count as count_one, deadline, decode_rows, done, envelope, invalid, s, sql};
 use serde_json::json;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
 /// `roles.manage`: the only gate of every route in this slice.
 pub const ROLES_MANAGE: [&str; 1] = ["roles.manage"];
@@ -30,7 +30,6 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "backup.write",
     "system.config",
     "system.upgrade",
-    "system.recovery",
     "identity.write",
     "users.create",
     "users.suspend",
@@ -171,7 +170,6 @@ const CONSOLES: [(&str, &[&str]); 5] = [
             "chat.ediscovery",
             "drive.view",
             "federation.manage",
-            "system.recovery",
         ],
     ),
 ];
@@ -326,7 +324,7 @@ fn role_json(r: &RoleRow) -> String {
     )
 }
 
-/// `GET /admin/roles`; a row that fails to scan is skipped, as Go does.
+/// `GET /admin/roles`.
 pub async fn roles(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -335,11 +333,7 @@ pub async fn roles(
     let rows = factory
         .run_admin_read_contract(admin, &sql::ROLES_LIST, &[&domain_scope])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(role_row)
-        .map(|r| role_json(&r))
-        .collect();
+    let out: Vec<String> = decode_rows(&rows, |row| role_row(row).map(|r| role_json(&r)))?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -361,21 +355,19 @@ pub async fn role(
     let members = factory
         .run_admin_read_contract(admin, &sql::ROLE_MEMBERS, &[&id, &actor, &domain_scope])
         .await?;
-    let items: Vec<String> = members
-        .iter()
-        .filter_map(|r| {
-            let user: i64 = r.try_get(0).ok()?;
-            let email: String = r.try_get(1).ok()?;
-            let name: String = r.try_get(2).ok()?;
-            let over: Option<i64> = r.try_get(3).ok()?;
-            let by: i64 = r.try_get(4).ok()?;
-            let at: String = r.try_get(5).ok()?;
-            let expires: Option<String> = r.try_get(6).ok()?;
-            let manageable: bool = r.try_get(7).ok()?;
-            let scope_type: Option<String> = r.try_get(8).ok()?;
-            let scope_id: Option<i64> = r.try_get(9).ok()?;
-            let set_name: Option<String> = r.try_get(10).ok()?;
-            Some(format!(
+    let items: Vec<String> = decode_rows(&members, |r| {
+        let user: i64 = r.try_get(0).ok()?;
+        let email: String = r.try_get(1).ok()?;
+        let name: String = r.try_get(2).ok()?;
+        let over: Option<i64> = r.try_get(3).ok()?;
+        let by = json!(r.try_get::<_, Option<i64>>(4).ok()?);
+        let at: String = r.try_get(5).ok()?;
+        let expires: Option<String> = r.try_get(6).ok()?;
+        let manageable: bool = r.try_get(7).ok()?;
+        let scope_type: Option<String> = r.try_get(8).ok()?;
+        let scope_id: Option<i64> = r.try_get(9).ok()?;
+        let set_name: Option<String> = r.try_get(10).ok()?;
+        Some(format!(
                 "{{\"userId\":{user},\"userEmail\":{},\"displayName\":{}{},\"grantedBy\":{by},\"grantedAt\":{}{},\"manageable\":{manageable}{}{}{}}}",
                 s(&email),
                 s(&name),
@@ -392,8 +384,7 @@ pub async fn role(
                     .map(|n| format!(",\"setName\":{}", s(&n)))
                     .unwrap_or_default(),
             ))
-        })
-        .collect();
+    })?;
     Ok(Some(done(format!(
         "{{\"members\":[{}],\"role\":{}}}",
         items.join(","),
@@ -409,18 +400,15 @@ pub async fn catalog(
     let rows = factory
         .run_admin_read_contract(admin, &sql::PERMISSIONS_CATALOG, &[])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(|r| {
-            Some(format!(
-                "{{\"key\":{},\"category\":{},\"description\":{},\"isSensitive\":{}}}",
-                s(&r.try_get::<_, String>(0).ok()?),
-                s(&r.try_get::<_, String>(1).ok()?),
-                s(&r.try_get::<_, String>(2).ok()?),
-                r.try_get::<_, bool>(3).ok()?
-            ))
-        })
-        .collect();
+    let out: Vec<String> = decode_rows(&rows, |r| {
+        Some(format!(
+            "{{\"key\":{},\"category\":{},\"description\":{},\"isSensitive\":{}}}",
+            s(&r.try_get::<_, String>(0).ok()?),
+            s(&r.try_get::<_, String>(1).ok()?),
+            s(&r.try_get::<_, String>(2).ok()?),
+            r.try_get::<_, bool>(3).ok()?
+        ))
+    })?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 
@@ -435,11 +423,11 @@ pub async fn effective_permissions(
     if domain_scope > 0 {
         let rows = factory
             .run_admin_read_contract(admin, &sql::USER_IN_DOMAIN, &[&id, &domain_scope])
-            .await;
+            .await?;
         let inside = rows
-            .ok()
-            .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-            .unwrap_or(false);
+            .first()
+            .and_then(|r| r.try_get::<_, bool>(0).ok())
+            .ok_or_else(invalid)?;
         if !inside {
             return Ok(None);
         }
@@ -462,18 +450,15 @@ pub async fn effective_permissions(
     let rows = factory
         .run_admin_read_contract(admin, &sql::EFFECTIVE_SOURCES, &[&id])
         .await?;
-    let sources: Vec<String> = rows
-        .iter()
-        .filter_map(|r| {
-            Some(format!(
-                "{{\"roleGroupId\":{},\"roleName\":{},\"permissions\":{}{}}}",
-                r.try_get::<_, i64>(0).ok()?,
-                s(&r.try_get::<_, String>(1).ok()?),
-                list(&text_array(r, 2)?),
-                scalar_opt("effectiveScope", r.try_get::<_, Option<i64>>(3).ok()?)
-            ))
-        })
-        .collect();
+    let sources: Vec<String> = decode_rows(&rows, |r| {
+        Some(format!(
+            "{{\"roleGroupId\":{},\"roleName\":{},\"permissions\":{}{}}}",
+            r.try_get::<_, i64>(0).ok()?,
+            s(&r.try_get::<_, String>(1).ok()?),
+            list(&text_array(r, 2)?),
+            scalar_opt("effectiveScope", r.try_get::<_, Option<i64>>(3).ok()?)
+        ))
+    })?;
     let consoles = match consoles(&perms) {
         Some(ids) => format!(
             "[{}]",
@@ -523,43 +508,6 @@ pub async fn users_all_in_domain(
         .ok_or_else(invalid)
 }
 
-/// Go's `RequireReason`: whether `roles` is a reason-required audit area.
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    let area = "roles";
-    factory
-        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
-/// The durable `sensitive_action.reason_missing` row Go writes before its 400.
-pub async fn missing_reason(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    operation: [u8; 16],
-) {
-    let actor = user.user().get();
-    let perm = "roles.manage";
-    let env = envelope(user.user(), user.generation(), operation, ip);
-    let _ = factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MISSING_REASON_AUDIT,
-            &[&actor, &ip, &perm],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "reason_missing",
-            }),
-            |rows| count_one(&rows).map(|_| ()),
-        )
-        .await;
-}
-
 /// Go's `mapProtectionErr` audit: autocommit, so it survives the rollback.
 pub async fn protection_denied(
     factory: &TxFactory,
@@ -579,10 +527,6 @@ pub async fn protection_denied(
             deadline(),
             &sql::PROTECTION_DENIED_AUDIT,
             &[&actor, &target, &after, &ip],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "admin_protection.denied",
-            }),
             |rows| count_one(&rows).map(|_| ()),
         )
         .await;
@@ -626,10 +570,6 @@ pub async fn create_role(
                 &role.domain_scope,
                 &ip,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_create",
-            }),
             |rows, _audited| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),
@@ -693,10 +633,6 @@ pub async fn update_role(
                 &classes,
                 &ip,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_update",
-            }),
             |rows, _audited| verdict(&rows, 204),
         )
         .await
@@ -723,10 +659,6 @@ pub async fn delete_role(
             deadline(),
             &sql::ROLE_DELETE,
             &[&domain_scope, &id, &ip],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_delete",
-            }),
             |rows, _audited| verdict(&rows, 204),
         )
         .await
@@ -792,10 +724,6 @@ pub async fn assign_member(
                 &detail,
                 &ip,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_assign",
-            }),
             |rows, _audited| verdict(&rows, 201),
         )
         .await
@@ -824,10 +752,6 @@ pub async fn remove_member(
             deadline(),
             &sql::ROLE_REMOVE,
             &[&domain_scope, &role, &user, &ip],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_revoke",
-            }),
             |rows, _audited| verdict(&rows, 204),
         )
         .await
@@ -881,10 +805,6 @@ pub async fn enqueue_bulk(
                 &job.scope_id,
                 &job.eligible,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_bulk_enqueue",
-            }),
             |rows| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),

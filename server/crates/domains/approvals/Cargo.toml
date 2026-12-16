@@ -16,7 +16,7 @@ sha2 = "=0.10.9"
 serde = { version = "=1.0.230", features = ["derive"] }
 
 base64 = "=0.22.1"
-hmac = "=0.12.1"
+ring = "=0.17.14"
 tokio = { version = "=1.54.1", features = ["rt", "time", "macros"] }
 tokio-postgres = "0.7.18"
 

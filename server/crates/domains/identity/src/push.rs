@@ -52,10 +52,6 @@ pub async fn password_grant(
     let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
     let claims = serde_json::Value::Object(session.claims().clone()).to_string();
     let user = session.user();
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-password-grant",
-    });
     exec.run_user_proof_command_contract(
         actor,
         OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -111,10 +107,6 @@ pub async fn totp_grant(
     let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
     let claims = serde_json::Value::Object(session.claims().clone()).to_string();
     let user = session.user();
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-totp-grant",
-    });
     exec.run_user_proof_command_contract(
         actor,
         OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -181,10 +173,6 @@ pub async fn generate_backups(
     let slot = &generated;
     let ready = std::sync::atomic::AtomicBool::new(false);
     let stage = &ready;
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-backup-generate",
-    });
     let outcome = exec
         .run_user_async_proof_command_contract_with_tail(
             actor,
@@ -304,10 +292,6 @@ pub async fn consume_backup(
             }))
         }
     };
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-backup-consume",
-    });
     exec.run_user_command_contract(
         actor,
         OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -350,11 +334,7 @@ pub async fn register_native(
     let actor = ActorId::new(user).expect("sealed session");
     let claims = serde_json::Value::Object(proof.claims().clone()).to_string();
     let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
-    let receipted = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-native-register",
-    });
-    let outcome = receipted
+    let outcome = exec
         .run_user_command_contract(
             actor,
             OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -435,10 +415,6 @@ pub async fn harvest(
     if !approved {
         return CommandOutcome::Committed(false);
     }
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-push-harvest",
-    });
     exec.run_user_command_contract(
         ActorId::new(user).expect("signed pending principal"),
         OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -592,10 +568,6 @@ pub async fn approve(
     let Ok(actor) = ActorId::new(user) else {
         return invalid();
     };
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-push-approve",
-    });
     exec.run_user_proof_command_contract(
         actor,
         OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -742,10 +714,6 @@ pub(super) async fn generate_for(
     let Ok(actor) = ActorId::new(user) else {
         return CommandOutcome::RolledBack(Rejection::Unavailable);
     };
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-push-send",
-    });
     let result = exec
         .run_user_command_contract(
             actor,

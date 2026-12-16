@@ -279,14 +279,14 @@ fn raw_facts<'de, D: serde::Deserializer<'de>>(
     <Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(d).map(Some)
 }
 fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
-    // Preserve RawMessage key order on the ordinary path. Go's A0 decoder
+    // Preserve signed facts in their original key order. A0
     // permits duplicate typed fields (last wins), unlike its V1 successor.
     if let Ok(value) = serde_json::from_slice(raw) {
         return Ok(value);
     }
     let value: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|e| crate::offline::json_diagnostic(raw, &e))?;
-    serde_json::from_value(value).map_err(|e| crate::offline::json_diagnostic(raw, &e))
+        serde_json::from_slice(raw).map_err(|e| crate::offline::json_diagnostic(&e))?;
+    serde_json::from_value(value).map_err(|e| crate::offline::json_diagnostic(&e))
 }
 fn input(path: &str) -> Result<(Input, String), Failure> {
     let raw = crate::offline::bounded(path, 16 << 20)?;

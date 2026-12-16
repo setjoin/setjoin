@@ -333,21 +333,9 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(identity)/conditional-access/auth-strengths/+page.svelte": {
-		"occurrences": [
-			"{#each s.combinations as combo, ci}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(identity)/conditional-access/auth-strengths/AuthStrengthMatrix.svelte": {
 		"occurrences": [
 			"{#each FACTORS as factor}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/(identity)/conditional-access/named-locations/+page.svelte": {
-		"occurrences": [
-			"{#each loc.cidrs as cidr}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},

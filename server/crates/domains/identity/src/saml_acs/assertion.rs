@@ -71,9 +71,7 @@ pub fn claims(canonical: &str, expect: &Expect<'_>) -> Result<Claims, Fail> {
 
 fn response_checks<'a, 'i>(root: Node<'a, 'i>, expect: &Expect<'_>) -> Result<Node<'a, 'i>, Fail> {
     // A signed Response vouches for its own attributes, so they are all required.
-    if root.attribute("Destination") != Some(expect.acs_url)
-        && !crate::mutants::on("saml-destination")
-    {
+    if root.attribute("Destination") != Some(expect.acs_url) {
         return Err(bad("destination", "Destination is not this ACS"));
     }
     let status = root
@@ -81,11 +79,11 @@ fn response_checks<'a, 'i>(root: Node<'a, 'i>, expect: &Expect<'_>) -> Result<No
         .find(|c| is_el(*c, SAMLP, "Status"))
         .and_then(|s| s.children().find(|c| is_el(*c, SAMLP, "StatusCode")))
         .and_then(|c| c.attribute("Value"));
-    if status != Some(SUCCESS) && !crate::mutants::on("saml-status") {
+    if status != Some(SUCCESS) {
         return Err(bad("status", "the IdP did not report success"));
     }
     if let Some(issuer) = child_els(root, SAML, "Issuer").next() {
-        if xml::text_of(issuer) != expect.idp_entity_id && !crate::mutants::on("saml-issuer") {
+        if xml::text_of(issuer) != expect.idp_entity_id {
             return Err(bad("issuer", "Response Issuer is not the registered IdP"));
         }
     }
@@ -102,7 +100,7 @@ pub fn check_response_irt(root: Node<'_, '_>, expect: &Expect<'_>) -> Result<(),
     match (root.attribute("InResponseTo"), expect.in_response_to) {
         (Some(got), Some(want)) if got == want => Ok(()),
         (None, _) => Ok(()),
-        _ if crate::mutants::on("saml-in-response-to") => Ok(()),
+
         _ => Err(bad(
             "inresponseto",
             "Response is not an answer to this login",
@@ -119,7 +117,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
         .filter(|s| !s.is_empty() && s.len() <= 512)
         .ok_or_else(|| bad("structure", "Assertion has no ID"))?;
     let issuer = one(a, "Issuer")?;
-    if xml::text_of(issuer) != expect.idp_entity_id && !crate::mutants::on("saml-issuer") {
+    if xml::text_of(issuer) != expect.idp_entity_id {
         return Err(bad("issuer", "Assertion Issuer is not the registered IdP"));
     }
     if issuer
@@ -128,11 +126,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     {
         return Err(bad("issuer", "unexpected Issuer format"));
     }
-    let skew = if crate::mutants::on("saml-skew") {
-        3600
-    } else {
-        SKEW
-    };
+    let skew = SKEW;
     // Subject: one NameID, exactly one bearer confirmation.
     let subject = one(a, "Subject")?;
     let name_id_node = one(subject, "NameID")?;
@@ -143,18 +137,15 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
             "NameID is empty, oversized or has control characters",
         ));
     }
-    if name_id_node.attribute("Format") == Some(TRANSIENT)
-        && !crate::mutants::on("saml-transient-nameid")
-    {
+    if name_id_node.attribute("Format") == Some(TRANSIENT) {
         return Err(bad("nameid", "a transient NameID is not a stable subject"));
     }
     let confirmation = one(subject, "SubjectConfirmation")?;
-    if confirmation.attribute("Method") != Some(BEARER) && !crate::mutants::on("saml-bearer") {
+    if confirmation.attribute("Method") != Some(BEARER) {
         return Err(bad("subject", "only bearer confirmation is accepted"));
     }
     let data = one(confirmation, "SubjectConfirmationData")?;
-    if data.attribute("Recipient") != Some(expect.acs_url) && !crate::mutants::on("saml-recipient")
-    {
+    if data.attribute("Recipient") != Some(expect.acs_url) {
         return Err(bad("recipient", "Recipient is not this ACS"));
     }
     if data.attribute("NotBefore").is_some() {
@@ -172,14 +163,12 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
                 "bearer confirmation has no valid NotOnOrAfter",
             )
         })?;
-    if expect.now >= scd_end.saturating_add(skew) && !crate::mutants::on("saml-expiry") {
+    if expect.now >= scd_end.saturating_add(skew) {
         return Err(bad("conditions", "the assertion has expired"));
     }
     // The replay cache keeps a row until the assertion can no longer be presented, so
     // an assertion that could be presented for years is refused instead.
-    if scd_end > expect.now.saturating_add(MAX_LIFETIME + skew)
-        && !crate::mutants::on("saml-lifetime")
-    {
+    if scd_end > expect.now.saturating_add(MAX_LIFETIME + skew) {
         return Err(bad(
             "conditions",
             "the assertion's validity is unreasonably long",
@@ -189,7 +178,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     match (irt, expect.in_response_to) {
         (Some(got), Some(want)) if got == want => {}
         (None, None) => {}
-        _ if crate::mutants::on("saml-in-response-to") => {}
+
         _ => {
             return Err(bad(
                 "inresponseto",
@@ -201,13 +190,13 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     let conditions = one(a, "Conditions")?;
     if let Some(end) = conditions.attribute("NotOnOrAfter") {
         let end = time(end).ok_or_else(|| bad("conditions", "invalid NotOnOrAfter"))?;
-        if expect.now >= end.saturating_add(skew) && !crate::mutants::on("saml-expiry") {
+        if expect.now >= end.saturating_add(skew) {
             return Err(bad("conditions", "the assertion has expired"));
         }
     }
     if let Some(start) = conditions.attribute("NotBefore") {
         let start = time(start).ok_or_else(|| bad("conditions", "invalid NotBefore"))?;
-        if expect.now < start.saturating_sub(skew) && !crate::mutants::on("saml-not-before") {
+        if expect.now < start.saturating_sub(skew) {
             return Err(bad("conditions", "the assertion is not yet valid"));
         }
     }
@@ -221,14 +210,14 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
                     .iter()
                     .any(|ours| *ours == xml::text_of(aud))
             });
-            if !accepted && !crate::mutants::on("saml-audience") {
+            if !accepted {
                 return Err(bad("audience", "the assertion is not for this SP"));
             }
         } else if !is_el(condition, SAML, "OneTimeUse") {
             return Err(bad("conditions", "unknown condition"));
         }
     }
-    if restrictions == 0 && !crate::mutants::on("saml-audience") {
+    if restrictions == 0 {
         return Err(bad(
             "audience",
             "the assertion carries no audience restriction",
@@ -240,7 +229,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     };
     if let Some(end) = statement.attribute("SessionNotOnOrAfter") {
         let end = time(end).ok_or_else(|| bad("conditions", "invalid SessionNotOnOrAfter"))?;
-        if expect.now >= end.saturating_add(skew) && !crate::mutants::on("saml-expiry") {
+        if expect.now >= end.saturating_add(skew) {
             return Err(bad("conditions", "the IdP session has ended"));
         }
     }

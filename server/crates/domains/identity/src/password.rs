@@ -210,24 +210,17 @@ pub async fn change(
         {
             return Err(reply(503, "credential update fence unavailable"));
         }
-        let by_email = setjoin_contracts::mutants::on("password-keyed-on-email");
+
         // Owner-approved security fix 2026-11-05 (#490): the credential row
         // is the signed uid's, never whichever row the signed email names.
-        let rows = if by_email {
-            exec.read_contract(
-                &crate::sql::PASSWORD_L182,
-                &[(&proof.user(), Type::INT8), (&email, Type::TEXT)],
-            )
-            .await
-        } else {
-            exec.read_user_scoped_contract(
+        let rows = exec
+            .read_user_scoped_contract(
                 actor,
                 &crate::sql::PASSWORD_L184,
                 &[(&proof.user(), Type::INT8), (&email, Type::TEXT)],
             )
             .await
-        }
-        .map_err(|_| reply(403, "invalid current password"))?;
+            .map_err(|_| reply(403, "invalid current password"))?;
         let stored: String = rows
             .first()
             .ok_or_else(|| reply(403, "invalid current password"))?

@@ -171,6 +171,11 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": [
         {
+          "consumer": "blobs",
+          "mode": "read_only",
+          "reason": "An avatar download binds the address book to its owner through mailbox_id."
+        },
+        {
           "consumer": "jmap",
           "mode": "read_only",
           "reason": "Addressbook metadata lookup."
@@ -468,6 +473,12 @@
       "rls_posture": "enforced",
       "read_contracts": []
     },
+    "approval_policy_generations": {
+      "owner": "approvals",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "approval_requests": {
       "owner": "approvals",
       "security_class": "user_scoped",
@@ -583,6 +594,18 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "backup_recovery_sets": {
+      "owner": "foundation",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
+    "backup_restore_proofs": {
+      "owner": "foundation",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "backup_runs": {
       "owner": "platform",
       "security_class": "system_only",
@@ -618,6 +641,13 @@
           "reason": "Storage DR scan compares blob_gc_state against blob_live_catalog() to report GC state drift (#551)."
         }
       ]
+    },
+    "blob_dedup_uploads": {
+      "owner": "blobs",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
     },
     "blob_user_charges": {
       "owner": "blobs",
@@ -806,6 +836,11 @@
           "consumer": "guests",
           "mode": "read_only",
           "reason": "Guest detail and listing SQL queries project joined chat channel memberships."
+        },
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP presence limits the requested user IDs to members sharing a channel with the authenticated user."
         }
       ]
     },
@@ -1012,14 +1047,13 @@
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "addressbook_id -> addressbooks.mailbox_id",
-      "read_contracts": []
-    },
-    "continuity_client_witnesses": {
-      "owner": "foundation",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "blobs",
+          "mode": "read_only",
+          "reason": "A personal contact must still refer to the requested avatar."
+        }
+      ]
     },
     "crash_events": {
       "owner": "platform",
@@ -1970,19 +2004,6 @@
       "rls_scope_column": "approval_request_id -> approval_requests.requester_user_id",
       "read_contracts": []
     },
-    "hr_expense_receipts": {
-      "owner": "approvals",
-      "security_class": "user_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "approval_request_id -> approval_requests.requester_user_id",
-      "read_contracts": [
-        {
-          "consumer": "blobs",
-          "mode": "read_only",
-          "reason": "Approval receipt blob authorization lookup in blobs domain."
-        }
-      ]
-    },
     "identity_address_quarantine": {
       "owner": "identity",
       "security_class": "system_only",
@@ -2243,6 +2264,18 @@
       "rls_scope_column": "tag_id -> tags.mailbox_id",
       "read_contracts": []
     },
+    "installation_identity": {
+      "owner": "foundation",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": [
+        {
+          "consumer": "mailboxes",
+          "mode": "read_only",
+          "reason": "Exchange assessment reads installation UUIDs through installation_identity_read()."
+        }
+      ]
+    },
     "ip_rules": {
       "owner": "mail-security",
       "security_class": "org_global",
@@ -2312,54 +2345,6 @@
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "draft_session_id -> mail_draft_collaboration.mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_incident_accounts": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_incidents": {
-      "owner": "blobs",
-      "security_class": "org_global",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "mail_recovery_ledger": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_quarantine_artifacts": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_upload_chunks": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "session_id -> mail_recovery_upload_sessions.mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_upload_items": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "session_id -> mail_recovery_upload_sessions.mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_upload_sessions": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
     "mail_thread_comment_mentions": {
@@ -3205,7 +3190,13 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "owner_user_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP looks up recipient certificates saved by the authenticated sender."
+        }
+      ]
     },
     "reminders": {
       "owner": "calendar",
@@ -3238,6 +3229,18 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "retired_approval_records": {
+      "owner": "approvals",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": [
+        {
+          "consumer": "blobs",
+          "mode": "read_only",
+          "reason": "Keep archived receipt digests live during garbage collection."
+        }
+      ]
+    },
     "rule_template_visibility": {
       "owner": "rules",
       "security_class": "user_scoped",
@@ -3249,6 +3252,13 @@
       "owner": "rules",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "rule_applications": {
+      "owner": "rules",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
     "rules": {
@@ -3331,6 +3341,12 @@
           "reason": "Scheduled compliance export job status lookup."
         }
       ]
+    },
+    "schema_migration_evidence": {
+      "owner": "foundation",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
     },
     "schema_migrations": {
       "owner": "foundation",
@@ -3474,7 +3490,13 @@
       "owner": "mail-security",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP checks S/MIME certificate fingerprints against recorded revocations before encryption."
+        }
+      ]
     },
     "smime_journal_certs": {
       "owner": "compliance",
@@ -3486,7 +3508,13 @@
       "owner": "mail-security",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP rejects blocked S/MIME certificate fingerprints before encryption."
+        }
+      ]
     },
     "smime_trust_anchors": {
       "owner": "mail-security",
@@ -3715,30 +3743,6 @@
       "rls_scope_column": "user_id",
       "read_contracts": []
     },
-    "upgrade_challenges": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_control_state": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": [
-        {
-          "consumer": "mailboxes",
-          "mode": "read_only",
-          "reason": "Upgrade control state lookup in mailboxes exchange assessment."
-        }
-      ]
-    },
-    "upgrade_elevations": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
     "upgrade_history": {
       "owner": "foundation",
       "security_class": "system_only",
@@ -3750,48 +3754,6 @@
           "reason": "Upgrade history lookup in platform system status."
         }
       ]
-    },
-    "upgrade_intent_events": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_intents": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_readiness": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_recovery_sets": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_release_catalog": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_restore_proofs": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "upgrade_schema_migration_evidence": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
     },
     "used_password_reset_tokens": {
       "owner": "identity",
@@ -3924,7 +3886,13 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "user_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP reads the authenticated user's signing and decryption keys and looks up public certificates by recipient email."
+        }
+      ]
     },
     "user_spam_model": {
       "owner": "mail-security",

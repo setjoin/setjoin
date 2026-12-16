@@ -1,6 +1,6 @@
 # ADR: ARCH-037 — Post-Go modular monolith topology (`setjoind` subsystems, `AuthAuthority` seam, and separate `asrbotd`)
 
-- **Status:** Accepted & Implemented (post-Go target architecture; landed in Wave 1, PR `#613`; under [ARCH-041](ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md) and [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md), `setjoin-updater`, `release`, and Release-N `setjoin-server`/`setjoin-auth` shims are retired pre-GA, leaving `setjoind`, `mailctl`, and optional `asrbotd`)
+- **Status:** Accepted. [PR #613](https://github.com/setjoin/setjoin/pull/613) delivered the post-Go Wave 1 foundation in November 2026. [ARCH-041](ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md) and [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) set the cutover target. Track retirement of the split launchers in [#759](https://github.com/setjoin/setjoin/issues/759) and updater retirement in [#778](https://github.com/setjoin/setjoin/issues/778). See [runtime and release evidence](../agents/PROGRAM_STATUS.md#runtime-and-release-evidence) for the inspected revision.
 - **Date:** 2026-11-22
 - **Authority:** Wayfinder map [setjoin/setjoin#520](https://github.com/setjoin/setjoin/issues/520), resolved in [setjoin/setjoin#525](https://github.com/setjoin/setjoin/issues/525)
 - **Numbering note:** Originally drafted as `ARCH-030` in `#525`; renumbered to `ARCH-037` because `ARCH-030` is reserved for `#317` ([server/tests/conformance/jmap/README.md](../../server/tests/conformance/jmap/README.md)).

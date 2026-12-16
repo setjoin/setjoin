@@ -18,25 +18,23 @@ Every database query **must** satisfy all four rules. No exceptions.
 
 ## Rule 1: SELECT Must Filter by Ownership
 
-### Go (gateway/authserver)
+### Rust request handlers
 
-```go
-// CORRECT — ownership filter in WHERE
-row := h.pool.QueryRow(ctx,
-    `SELECT id, name FROM mailboxes WHERE id = $1 AND user_id = $2`,
-    mailboxID, user.UserID)
+Bind the verified user or authorized mailbox to the SQL contract.
+A request ID selects a target. For example, in the following queries
+`$1` is the requested ID and `$2` comes from the verified user.
 
-// CORRECT — ownership via JOIN
-rows, _ := h.pool.Query(ctx,
-    `SELECT m.id, m.subject FROM messages m
-     JOIN mailboxes mb ON mb.id = m.mailbox_id
-     WHERE m.id = $1 AND mb.user_id = $2`,
-    messageID, user.UserID)
+```sql
+SELECT id, name FROM mailboxes WHERE id = $1 AND user_id = $2;
 
-// WRONG — no ownership filter
-row := h.pool.QueryRow(ctx,
-    `SELECT id, name FROM mailboxes WHERE id = $1`, mailboxID)
+SELECT m.id, m.subject FROM messages m
+JOIN mailboxes mb ON mb.id = m.mailbox_id
+WHERE m.id = $1 AND mb.user_id = $2;
 ```
+
+Read the [complete result](../../server/crates/pg/DOX.md#complete-query-results-760)
+before returning data. A later failure invalidates the whole response.
+Check required rows and decode errors even after earlier valid rows.
 
 ### PL/pgSQL reducers
 
@@ -51,49 +49,30 @@ SELECT * INTO v_row FROM messages WHERE id = p_message_id;
 
 **Rule of thumb:** If a function receives `p_mailbox_id`, grep the function body — the parameter must appear in every SELECT FROM a user-data table. `check-account-scope.sh` Check H enforces the floor of this (param-is-used); the per-statement scoping is a review item (ARCH-006 §residual). Check B inspects function argument declarations and rejects the retired `p_account_id` name for every SQL type, including aliases and domains.
 
-### Global/admin queries — the exception that proves the rule
+### Global and administration queries
 
-Queries against shared tables (`system_config`, `domains`, `feature_toggles`) must verify the admin role (the permission-gated admin handlers / `requireAdmin`) before execution. (An admin-only RLS policy would also satisfy this, but native RLS is deferred — see Rule 4.) These tables are org-wide by design and are out of the per-user R4 boundary; the gateway-ownership guard does not require a per-user predicate on them.
+Use the appropriate permission and scope for organization-wide resources
+such as `system_config`, `domains` and `feature_toggles`. Follow the
+[table ownership manifest](../../config/table-ownership-manifest.json)
+for each table’s isolation and access class.
 
 ## Rule 2: INSERT Must Set Ownership from Auth
 
-```go
-// CORRECT — user_id from auth context
-h.pool.Exec(ctx,
-    `INSERT INTO rules (mailbox_id, name, ...) VALUES ($1, $2, ...)`,
-    verifiedMailboxID, req.Name, ...)  // mailboxID pre-validated against user.UserID
-
-// WRONG — user_id or mailbox_id from request body
-h.pool.Exec(ctx,
-    `INSERT INTO rules (mailbox_id, name, ...) VALUES ($1, $2, ...)`,
-    req.MailboxID, req.Name, ...)  // req.MailboxID could be ANY mailbox
-```
-
-**`user_id` and `mailbox_id` must never come from `req.*`.** They must come from:
-- `user.UserID` / `claims.UserID` (auth middleware)
-- A server-side lookup validated against the authenticated user
-- A trusted internal context (delivery, journal, retention)
+Bind owner columns to a sealed user or mailbox principal, a server-side
+lookup validated against that principal, or the trusted internal delivery,
+journal or retention context. Request fields cannot supply authority.
+For a rule insert, the verified mailbox supplies `mailbox_id`. The client
+can provide the rule name and other supported rule fields.
 
 ## Rule 3: UPDATE/DELETE Must Verify Ownership
 
-```go
-// CORRECT — both resource ID AND ownership in WHERE
-h.pool.Exec(ctx,
-    `DELETE FROM rules WHERE id = $1
-     AND mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = $2)`,
-    ruleID, user.UserID)
+Repeat ownership in the same SQL statement as the mutation. A separate
+ownership check can go stale. For a rule deletion use both the requested
+rule ID and the verified mailbox ID.
 
-// WRONG — only resource ID in WHERE (IDOR — CWE-639)
-h.pool.Exec(ctx, `DELETE FROM rules WHERE id = $1`, ruleID)
-
-// WRONG — ownership checked in separate query (TOCTOU race — CWE-367)
-var owned bool
-h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rules WHERE id = $1 AND mailbox_id = ...)`, ruleID).Scan(&owned)
-// ... time passes, another request modifies the row ...
-h.pool.Exec(ctx, `DELETE FROM rules WHERE id = $1`, ruleID)  // race window!
+```sql
+DELETE FROM rules WHERE id = $1 AND mailbox_id = $2;
 ```
-
-**The ownership check must be in the same SQL statement as the mutation.** Separate SELECT-then-mutate is a TOCTOU vulnerability.
 
 ### Defense-in-depth for reducers
 
@@ -115,7 +94,7 @@ DELETE FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
 > **both** in application code (`p_mailbox_id` / `ScopedTx` / `PolicyGate`
 > predicates guarded in CI) **and** by **unconditional fail-closed PostgreSQL
 > `ENABLE` + `FORCE ROW LEVEL SECURITY`**. Starting in Release N+1 (`#547`),
-> `setjoin-server` and `setjoin-auth` unconditionally refuse to start (exit `1`)
+> `setjoind` unconditionally refuses to start (exit `1`)
 > if `DB_DSN` connects as a superuser, a `BYPASSRLS` role, or any role that owns
 > (directly or via `pg_has_role(..., 'MEMBER')`) a `FORCE RLS` table; if
 > `DB_WORKER_DSN` is omitted or shares a role with `DB_DSN`; if an explicitly
@@ -145,16 +124,15 @@ ARCH-003). Need the user/domain behind a mailbox? Resolve through the **one seam
 write-side inverse `provision_account(...)`. R1/R3 (above) are how each statement
 inside a reducer carries that scope.
 
-### 2. Raw gateway queries (IMAP/SMTP/CalDAV/CardDAV/JMAP/admin)
+### 2. Gateway queries
 
-The Go gateway issues raw user-data queries the reducer layer never sees. Each must
-carry an ownership predicate (`mailbox_id`/`user_id` in WHERE/JOIN) — R1/R2/R3 apply
-verbatim. A query with **no** ownership scoping is a cross-mailbox leak.
+R1–R3 apply to direct user-data reads and writes as well as reducers.
+Require scope in a predicate for reads, updates and deletes. Merely
+returning an ownership column in a projection leaves the rows unscoped.
 
-### 3. The positive CI guards (the load-bearing compensating controls)
+### 3. CI checks
 
-Because RLS is deferred, the steady state is fail-open: a forgotten predicate leaks and
-nothing at the DB layer denies it. These guards convert that to **fail-closed-at-CI**:
+The following checks complement mandatory runtime RLS.
 
 - **`scripts/guards/check-account-scope.sh`** — over the reducer layer. **Negative** checks
   A–G catch a *wrong* predicate (the `user_id`/`mailbox_id` confusion, a retired
@@ -166,27 +144,10 @@ nothing at the DB layer denies it. These guards convert that to **fail-closed-at
   ARCH-006 §residual). Reducer fixtures use **divergent `user_id != mailbox_id`** ids
   (`mk_account`/`mk_shared_mailbox`) so the confusion class is un-maskable; Check D
   fails on a coincident-id fixture.
-- **`scripts/check-gateway-ownership.sh`** — **positive** over the raw gateway
-  user-data query literals. Every one must carry a scoping token
-  (`mailbox_id`/`user_id`/`account_id`/`domain_id`, or an FK-collection handle
-  `tag_id`/`folder_id`/`calendar_id`/`addressbook_id` that is mailbox-owned one hop
-  away) **in a predicate context** (WHERE / JOIN…ON / AND / OR / HAVING / USING, or
-  the WHERE of an UPDATE/DELETE) — a token that only labels a SELECT-projection /
-  INSERT-column-list / VALUES / RETURNING column does **not** count (it does not
-  scope rows; this is the recall.go:56 info-disclosure IDOR shape) — **or** be on
-  the explicit, reason-commented allowlist (R2-INSERTs that set the ownership column
-  from auth, admin reports, org-wide GAL per ADR-004, the delivery/SMTP path, SCIM
-  provisioning, prior-ownership-checked user reads). A new unscoped raw query, or one
-  carrying its ownership column only in the projection, fails CI.
-  - **Covered tables (UDT_RE — keep in sync with the guard):** messages,
-    message_tags, tags, quarantined_messages, mailboxes, contacts, contact_groups,
-    contact_group_members, calendars, calendar_events, addressbooks, tasks, aliases,
-    rules, vacation_settings, read_receipts, folders, message_snooze, signatures,
-    drafts, user_spam_model, user_sender_list, user_smime_certs, user_signatures,
-    user_imap_settings, message_attachments (owned transitively via `message_id →
-    messages`), app_passwords, sessions. Not covered (org-wide/admin/system by
-    design): message_trace and other trace/journal tables, system_config, domains,
-    feature_toggles, signing_keys, threat/audit tables.
+- [Rust SQL contracts](../../scripts/guards/check-rust-sql-contracts.sh)
+  checks the static catalog and rejects SQL interpolation. The database
+  step verifies the registered statements against disposable PostgreSQL
+  using application and worker credentials.
 
 - **`scripts/guards/check-table-ownership-manifest.sh`** (`config/table-ownership-manifest.json`,
   Issue #539) — **positive** static guard over all logical base/parent tables in
@@ -205,9 +166,10 @@ nothing at the DB layer denies it. These guards convert that to **fail-closed-at
   Ships with `scripts/guards/check-table-ownership-manifest-selftest.sh` (auto-discovered by
   `scripts/run-guards.sh`) proving all failure modes fire.
 
-All three guards ship with a `-selftest.sh` that injects a violation and asserts the guard
-fires (a guard that never fires is theater); all run **selftest-first** in
-`scripts/test.sh`.
+Review the ownership predicate in each statement. Check isolation under
+the application role, including missing or foreign scope. See the
+[PostgreSQL contract](../../server/crates/pg/DOX.md) for the credentials
+and transaction boundaries.
 
 ### State vs transition invariants (when a rule is a `CHECK`)
 
@@ -226,9 +188,9 @@ keyed on transaction-scoped `set_config` GUCs injected by `ScopedTx` / `PolicyGa
 is the **mandatory fail-closed runtime control**. `scripts/provision-roles.sql` and
 `mailctl schema provision-roles` provision the constrained `setjoin_app` (`NOSUPERUSER
 NOBYPASSRLS`, owns nothing), `setjoin_worker` (`BYPASSRLS`, cross-tenant workers),
-`setjoin_owner` (DDL/migrations), and `setjoin_updater` roles.
+and `setjoin_owner` (DDL/migrations) roles.
 
-`setjoin-server`, `setjoin-auth`, `mailctl schema preflight`, `setjoin-updater`,
+`setjoind`, `mailctl schema preflight`,
 `install.sh`, and `upgrade.sh` all enforce Release N+1 (`FailClosedReleaseNPlus1`)
 unconditionally with zero production bypass flags (guarded by
 `scripts/guards/check-rls-fail-closed.sh`). Single-DSN permissive installs and
@@ -239,25 +201,10 @@ for operator preflight and provisioning steps.
 
 ## Query Builder Restrictions
 
-### No string concatenation into SQL
-
-```go
-// WRONG — SQL injection (A03:2021)
-query := `SELECT id, url FROM webhook_subscriptions WHERE event_types @> '["` + eventType + `"]'::jsonb`
-
-// CORRECT — parameterized
-eventJSON, _ := json.Marshal([]string{eventType})
-query := `SELECT id, url FROM webhook_subscriptions WHERE event_types @> $1::jsonb`
-rows, _ := pool.Query(ctx, query, string(eventJSON))
-```
-
-### No fmt.Sprintf for user-controlled values
-
-`fmt.Sprintf` with `%s`/`%d` for SQL fragments is prohibited unless the value is:
-- A hardcoded constant in the same function
-- From an allow-list (e.g., validated sort column names)
-
-Parameters (`$1`, `$2`) must carry all user-supplied values.
+Use typed SQL parameters (`$1`, `$2`) for every user-supplied value,
+including JSON. Choose sort columns or other structural alternatives
+from fixed code-owned statements. Avoid interpolation or concatenation
+of request data into SQL.
 
 ---
 
@@ -269,40 +216,26 @@ Before merging any PR that touches database queries, verify:
 - [ ] **INSERT:** `user_id`/`mailbox_id` comes from auth context, never `req.*`
 - [ ] **UPDATE:** WHERE clause includes both `id` AND ownership column
 - [ ] **DELETE:** WHERE clause includes both `id` AND ownership column
-- [ ] **Per-user isolation:** Every raw gateway user-data query carries an ownership predicate (or is allowlisted in `check-gateway-ownership.sh`), AND new/modified user-data tables have `ENABLE` + `FORCE ROW LEVEL SECURITY` policies verified under `setjoin_app` (ARCH-006 / Release N+1 `#547`)
-- [ ] **Injection:** No string concatenation or `fmt.Sprintf` with user input into SQL
+- [ ] User-data statements carry an ownership predicate. Verify the
+      applicable `ENABLE` and `FORCE ROW LEVEL SECURITY` policies under `setjoin_app`.
+- [ ] SQL uses parameters for user input.
 - [ ] **TOCTOU:** No separate SELECT-then-mutate ownership patterns (must be in same SQL statement)
-- [ ] **Index:** The ownership column (`mailbox_id`) is leading in composite indexes (already true for the hot paths; matters for the deferred RLS too)
+- [ ] Check that composite indexes support the ownership predicate on hot paths.
 - [ ] **Reducers:** `p_mailbox_id` is referenced in the body and scopes the user-data statements (Check H is the floor; per-statement scoping on review)
 
 ---
 
 ## Audit Commands
 
-Run these before claiming a feature is complete:
+Run the affected checks from the repository root.
 
 ```bash
-# Find queries missing user_id in WHERE (Go)
-grep -rn 'WHERE.*=.*\$' --include="*.go" mailserver/gateway/internal/ authserver/internal/ \
-  | grep -v 'user_id\|mailbox_id\|account_id\|domain_id'
-
-# Find DELETEs without ownership check (SQL)
-grep -rn 'DELETE FROM' sql/reducers/ \
-  | grep -v 'user_id\|mailbox_id\|account_id\|p_account'
-
-# Find INSERTs using req.* for ownership (Go)
-grep -rn 'req\.MailboxID\|req\.UserID\|req\.UserId' --include="*.go" mailserver/gateway/internal/handlers/
-
-# Per-user isolation: the positive CI guards (load-bearing) PLUS native RLS on the
-# messages/message_tags hot tables (W6/V004 — latent until the prod DSN switch):
-bash scripts/guards/check-account-scope.sh        # reducer layer (negative A–G + positive H)
-bash scripts/guards/check-table-ownership-manifest.sh  # schema ownership, FORCE RLS ratchet, Rust cross-domain & R1-R3 guard
-bash scripts/check-gateway-ownership.sh    # raw gateway query surface (positive)
-# Native RLS is now ENABLE+FORCE on messages + message_tags only (V004); confirm:
-#   psql -d <db> -tAc "SELECT relname, relforcerowsecurity FROM pg_class
-#     WHERE relname IN ('messages','message_tags');"   -- expect both 't'
-# (no-op until the runtime connects as the non-owner setjoin_app role — Deploy gate above)
-
-# Check for string concatenation in SQL
-grep -rn '"\s*+\s*' --include="*.go" mailserver/ authserver/ | grep -i 'select\|insert\|update\|delete\|query\|exec'
+bash scripts/guards/check-account-scope.sh
+bash scripts/guards/check-table-ownership-manifest.sh
+bash scripts/guards/check-rls-fail-closed.sh
 ```
+
+Run `bash scripts/guards/check-rust-sql-contracts.sh` and the affected
+pgTAP isolation cases with the [disposable database roles](../../server/DOX.md#database-verification-prerequisites).
+Follow the [verification guide](../guides/VERIFICATION_COMMANDS.md) for
+the relevant live tests.

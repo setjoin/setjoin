@@ -1,7 +1,7 @@
 -- pgTAP: CHECK constraints on email, name, username, display_name columns
--- Requires V054__email_check_constraints.sql to be applied first.
+-- Includes the V325 domain name check for ASCII-encoded international labels.
 BEGIN;
-SELECT plan(27);
+SELECT plan(40);
 
 -- ============================================================================
 -- Fixtures: create domain, user, mailbox, addressbook needed for FK-constrained inserts
@@ -208,13 +208,40 @@ SELECT lives_ok(
   'domains.name: accepts multi-level domain'
 );
 
--- NOTE: xn--b1aew.xn--p1ai (IDN punycode) is a valid TLD but the schema
--- CHECK constraint requires TLD to match [A-Za-z]{2,} (letters only), which
--- rejects punycode TLDs containing digits/hyphens. This is tracked as a
--- product bug in domains_name_check (V054__email_check_constraints.sql).
--- The test is skipped here to avoid masking the product bug while keeping
--- the suite green. See: schema/001_domains.sql + V054 migration.
-SELECT skip('IDN punycode TLD xn--p1ai rejected by domains_name_check (schema constraint too strict)', 1);
+SELECT lives_ok(
+  $$ INSERT INTO domains (name) VALUES ('xn--b1aew.xn--p1ai') $$,
+  'domains.name: accepts an encoded label and top-level label'
+);
+
+SELECT lives_ok(
+  $$ INSERT INTO domains (name) VALUES ('example.XN--FIQS8S') $$,
+  'domains.name: accepts an uppercase ASCII encoding'
+);
+
+-- 57 copies of é encode as the 63-byte suffix below.
+SELECT lives_ok(
+  $$ INSERT INTO domains (name)
+     VALUES (repeat(repeat('b', 63) || '.', 2) || repeat('d', 61) || '.xn--9c' || repeat('a', 57)) $$,
+  'domains.name: accepts 253 bytes with a 63-byte encoded label'
+);
+
+SELECT throws_ok(
+  format('INSERT INTO domains (name) VALUES (%L)', invalid.name),
+  '23514', NULL, 'domains.name: rejects ' || invalid.reason
+)
+FROM (VALUES
+  ('example.123', 'numeric final label'),
+  ('example.abc9', 'ordinary final label containing digits'),
+  ('example.xy--p1ai', 'incorrect encoding prefix'),
+  ('example.xn--', 'empty encoded label'),
+  ('example.xn---p1ai', 'leading hyphen in payload'),
+  ('example.xn--p1ai-', 'trailing hyphen in payload'),
+  ('example.xn--p_1ai', 'underscore in payload'),
+  ('example.xn--123', 'digits without an encoded terminator'),
+  (repeat('b', 64) || '.xn--p1ai', 'overlong label before an encoded suffix'),
+  (repeat(repeat('b', 63) || '.', 2) || repeat('d', 62) || '.xn--9c' || repeat('a', 57), '254-byte encoded domain'),
+  ('example.xn--' || repeat('a', 60), 'encoded label longer than 63 bytes')
+) AS invalid(name, reason);
 
 -- Invalid domain names
 SELECT throws_ok(
@@ -241,4 +268,5 @@ SELECT throws_ok(
   'domains.name: rejects trailing dot (FQDN form)'
 );
 
+SELECT * FROM finish();
 ROLLBACK;

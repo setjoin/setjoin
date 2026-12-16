@@ -1,0 +1,229 @@
+-- Exercise the live row triggers under the same owners as an installation.
+BEGIN;
+SELECT plan(49);
+
+WITH functions AS (
+  SELECT p.oid, p.proowner, p.prosecdef, p.proconfig
+    FROM pg_catalog.pg_proc p
+   WHERE p.oid IN (
+     'public.mailbox_lifecycle_mailbox_delete_guard()'::regprocedure,
+     'public.mailbox_lifecycle_mailbox_update_sync()'::regprocedure,
+     'public.mailbox_lifecycle_alias_sync()'::regprocedure
+   )
+)
+SELECT is(
+  (SELECT count(*) FROM functions
+    WHERE proowner = 'setjoin_worker'::regrole AND prosecdef
+      AND proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
+      AND NOT has_function_privilege('setjoin_app', oid, 'EXECUTE')),
+  3::bigint, 'all three trigger functions use the private worker context after provisioning'
+);
+SELECT ok(NOT has_schema_privilege('setjoin_worker','public','CREATE'),
+          'the worker does not retain temporary schema creation rights');
+
+-- A privileged fixture can attach the functions to a different relation.
+-- Each must reject that context before inspecting any NEW or OLD fields.
+CREATE TEMP TABLE wrong_lifecycle_source (n integer);
+INSERT INTO wrong_lifecycle_source VALUES (1);
+CREATE TRIGGER mailbox_lifecycle_alias_sync AFTER INSERT ON wrong_lifecycle_source
+FOR EACH ROW EXECUTE FUNCTION public.mailbox_lifecycle_alias_sync();
+CREATE TRIGGER mailbox_lifecycle_mailbox_update AFTER UPDATE ON wrong_lifecycle_source
+FOR EACH ROW EXECUTE FUNCTION public.mailbox_lifecycle_mailbox_update_sync();
+CREATE TRIGGER mailbox_lifecycle_mailbox_delete BEFORE DELETE ON wrong_lifecycle_source
+FOR EACH ROW EXECUTE FUNCTION public.mailbox_lifecycle_mailbox_delete_guard();
+SELECT throws_ok('INSERT INTO wrong_lifecycle_source VALUES (2)', '42501', NULL,
+                 'alias synchronization requires the original alias relation');
+SELECT throws_ok('UPDATE wrong_lifecycle_source SET n=2', '42501', NULL,
+                 'mailbox synchronization requires the original mailbox relation');
+SELECT throws_ok('DELETE FROM wrong_lifecycle_source', '42501', NULL,
+                 'mailbox cleanup requires the original mailbox relation');
+
+-- Keep the V339 insert guard independent of the alias INSERT trigger above.
+CREATE TEMP TABLE wrong_mailbox_seed_source (n integer);
+CREATE TRIGGER mailbox_lifecycle_mailbox_insert AFTER INSERT ON wrong_mailbox_seed_source
+FOR EACH ROW EXECUTE FUNCTION public.mailbox_lifecycle_mailbox_insert_sync();
+SELECT throws_ok('INSERT INTO wrong_mailbox_seed_source VALUES (1)', '42501', NULL,
+                 'mailbox seeding requires the original mailbox relation');
+
+SELECT mk_account('state-owner') AS own_mb, mk_account('state-other') AS other_mb \gset
+SELECT user_id AS own_user, domain_id AS domain, email AS prior
+  FROM mailboxes WHERE id = :own_mb \gset
+SELECT user_id AS other_user FROM mailboxes WHERE id = :other_mb \gset
+SELECT set_config('app.current_user_id', :'own_user', true) AS acting_user,
+       set_config('app.current_mailbox_id', :'own_mb', true) AS acting_mailbox \gset
+SET LOCAL ROLE setjoin_app;
+SELECT ok(NOT mailbox_lifecycle_enabled(), 'the compatibility path is enabled by default');
+SELECT lives_ok(format(
+  'UPDATE mailboxes SET enabled=false, receive_enabled=false WHERE id=%s AND user_id=%s',
+  :own_mb, :own_user), 'an owner can update their own mailbox');
+SELECT is(
+  (SELECT ROW(access_state,delivery_state,generation)::text
+     FROM mailbox_lifecycle WHERE mailbox_id=:own_mb AND bound_user_id=:own_user),
+  '(suspended,rejecting,2)', 'the paired lifecycle row changes exactly once');
+SELECT lives_ok(format(
+  'UPDATE mailboxes SET email=%L WHERE id=%s AND user_id=%s',
+  'state-primary@mk.test', :own_mb, :own_user), 'an owner can rename their primary address');
+SELECT ok(EXISTS(SELECT FROM mailbox_address_claims
+                  WHERE mailbox_id=:own_mb AND address_kind='primary'
+                    AND normalized_address='state-primary@mk.test')
+          AND NOT EXISTS(SELECT FROM mailbox_address_claims
+                          WHERE mailbox_id=:own_mb AND normalized_address=lower(:'prior')),
+          'the primary claim follows its own mailbox');
+SELECT lives_ok(format(
+  'INSERT INTO aliases(mailbox_id,email,domain_id) VALUES (%s,%L,%s)',
+  :own_mb, 'State-Alias@mk.test', :domain), 'an owner can add an alias');
+SELECT is((SELECT count(*) FROM mailbox_address_claims
+            WHERE mailbox_id=:own_mb AND address_kind='alias'
+              AND normalized_address='state-alias@mk.test' AND claim_state='active'),
+          1::bigint, 'the alias has one normalized active claim');
+SELECT id AS alias_id FROM aliases WHERE mailbox_id=:own_mb AND lower(email)='state-alias@mk.test' \gset
+SELECT lives_ok(format(
+  'UPDATE aliases SET email=%L WHERE id=%s AND mailbox_id=%s',
+  'state-renamed@mk.test', :alias_id, :own_mb), 'an owner can rename an alias');
+SELECT is((SELECT array_agg(normalized_address ORDER BY normalized_address)
+             FROM mailbox_address_claims WHERE mailbox_id=:own_mb AND address_kind='alias'),
+          ARRAY['state-renamed@mk.test'], 'the alias replaces its previous claim');
+SELECT ok((jmap_identity_set_update(:own_mb, jsonb_build_object(
+            'a'||:alias_id::text, jsonb_build_object('name','Updated')))->'updated')
+            ? ('a'||:alias_id::text), 'JMAP can edit alias metadata');
+SELECT is((SELECT count(*) FROM mailbox_address_claims
+            WHERE mailbox_id=:own_mb AND normalized_address='state-renamed@mk.test'
+              AND address_kind='alias' AND claim_state='active'),
+          1::bigint, 'metadata updates keep the live alias claim');
+SELECT throws_ok(format(
+  'INSERT INTO aliases(mailbox_id,email,domain_id) VALUES (%s,%L,%s)',
+  :other_mb, 'state-foreign@mk.test', :domain), '42501', NULL,
+  'an app caller cannot insert an alias in another mailbox');
+SELECT throws_ok(format(
+  'INSERT INTO mailbox_address_claims(normalized_address,mailbox_id,address_kind) VALUES (%L,%s,%L)',
+  'state-extra@mk.test', :own_mb, 'alias'), '42501', NULL,
+  'an app caller cannot write address claims directly');
+SELECT lives_ok(format('DELETE FROM aliases WHERE id=%s AND mailbox_id=%s', :alias_id, :own_mb),
+                'an owner can release their alias');
+SELECT ok(NOT EXISTS(SELECT FROM mailbox_address_claims WHERE mailbox_id=:own_mb AND address_kind='alias'),
+          'the alias no longer reserves its address');
+RESET ROLE;
+SELECT ok(EXISTS(SELECT FROM mailbox_lifecycle WHERE mailbox_id=:other_mb
+                  AND bound_user_id=:other_user AND generation=1)
+          AND (SELECT count(*) FROM mailbox_address_claims WHERE mailbox_id=:other_mb)=1,
+          'the other mailbox retains its original state and claim');
+SELECT mk_shared_mailbox('state-delete') AS drop_mb \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(rust_admin_mailbox_delete(:drop_mb, :domain), 'the worker can delete a scoped shared mailbox');
+SELECT ok(NOT EXISTS(SELECT FROM mailbox_lifecycle WHERE mailbox_id=:drop_mb)
+          AND NOT EXISTS(SELECT FROM mailbox_address_claims WHERE mailbox_id=:drop_mb)
+          AND EXISTS(SELECT FROM mailbox_lifecycle WHERE mailbox_id=:own_mb),
+          'only the deleted mailbox loses lifecycle and address rows');
+RESET ROLE;
+
+-- The address policy adds the old primary as an alias before changing the mailbox.
+SELECT email AS old_primary FROM mailboxes WHERE id=:other_mb \gset
+UPDATE users SET address_policy_enabled=true WHERE id=:other_user;
+INSERT INTO email_address_policies(priority,name,primary_template,cond_domain_ids)
+VALUES (10,'Lifecycle test','state-policy@{domain}',ARRAY[:domain]::bigint[]);
+SELECT is(email_address_policy_apply(:other_mb,:other_user),'state-policy@mk.test',
+          'the policy changes the primary address');
+SELECT ok(EXISTS(SELECT FROM aliases a JOIN mailbox_address_claims c
+                   ON c.mailbox_id=a.mailbox_id AND c.normalized_address=lower(a.email)
+                  WHERE a.mailbox_id=:other_mb AND a.email=:'old_primary'
+                    AND c.address_kind='alias' AND c.claim_state='active'),
+          'the old primary remains reserved as an alias');
+SELECT ok(EXISTS(SELECT FROM mailbox_address_claims
+                  WHERE mailbox_id=:other_mb AND normalized_address='state-policy@mk.test'
+                    AND address_kind='primary' AND claim_state='active'),
+          'the new primary owns its own claim');
+SELECT ok((mailbox_lifecycle_parity_report()->>'eligible')::boolean,
+          'the policy leaves no missing or unexpected claims');
+
+SELECT mk_account('state-retained') AS held_mb \gset
+INSERT INTO domains(name,is_local) VALUES('lifecycle-alt.test',true) RETURNING id AS alt_domain \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES(:own_user,1,:own_user);
+INSERT INTO aliases(mailbox_id,email,domain_id)
+VALUES (:held_mb,'state-held@mk.test',:domain),(:other_mb,'state-live@mk.test',:domain);
+UPDATE feature_toggles SET enabled=true WHERE key='feature.mailbox_lifecycle_retention';
+UPDATE email_address_policies SET primary_template='state-enabled@{domain}' WHERE name='Lifecycle test';
+SELECT is(email_address_policy_apply(:other_mb,:other_user),'state-enabled@mk.test',
+          'address policy can run on an active mailbox with retention enabled');
+SELECT ok(EXISTS(SELECT FROM aliases a JOIN mailbox_address_claims c
+                   ON c.mailbox_id=a.mailbox_id AND c.normalized_address=lower(a.email)
+                  WHERE a.mailbox_id=:other_mb AND a.email='state-policy@mk.test'
+                    AND c.address_kind='alias' AND c.claim_state='active')
+          AND (mailbox_lifecycle_parity_report()->>'eligible')::boolean,
+          'the second change preserves the prior primary and claim parity');
+SELECT mailbox_lifecycle_transition(:own_user,:held_mb,gen_random_uuid(),'detach_retain',1,
+       repeat('a',64),'retain the mailbox') AS detached \gset
+SELECT generation AS retained_gen FROM mailbox_address_claims
+ WHERE mailbox_id=:held_mb AND normalized_address='state-held@mk.test' AND claim_state='retained' \gset
+SELECT 'a'||id AS held_alias FROM aliases WHERE mailbox_id=:held_mb AND email='state-held@mk.test' \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT ok((jmap_identity_set_update(:held_mb,jsonb_build_object(
+            :'held_alias',jsonb_build_object('name','Metadata','signature','Signed',
+                                            'replyTo','delivery@mk.test')))->'updated') ? :'held_alias',
+          'metadata edits do not change a retained address');
+SELECT ok(EXISTS(SELECT FROM aliases a JOIN mailbox_address_claims c
+                   ON c.mailbox_id=a.mailbox_id AND c.normalized_address=lower(a.email)
+                  WHERE a.mailbox_id=:held_mb AND a.email='state-held@mk.test'
+                    AND a.display_name='Metadata' AND a.signature='Signed'
+                    AND a.reply_to='delivery@mk.test' AND c.claim_state='retained'
+                    AND c.released_at IS NULL AND c.generation=:retained_gen),
+          'editing metadata preserves claim state and generation');
+SELECT throws_ok(format(
+  'UPDATE aliases SET domain_id=%s WHERE mailbox_id=%s AND email=%L',
+  :alt_domain,:held_mb,'state-held@mk.test'),'BZ314',NULL,'retained alias domain cannot change');
+SELECT throws_ok(format(
+  'UPDATE aliases SET is_primary=NOT is_primary WHERE mailbox_id=%s AND email=%L',
+  :held_mb,'state-held@mk.test'),'BZ314',NULL,'retained alias primary status cannot change');
+SELECT throws_ok(format(
+  'UPDATE aliases SET bcc_send=%L WHERE mailbox_id=%s AND email=%L',
+  'delivery@mk.test',:held_mb,'state-held@mk.test'),'BZ314',NULL,'retained alias routing cannot change');
+SELECT throws_ok(format(
+  'UPDATE aliases SET created_at=created_at+interval ''1 second'' WHERE mailbox_id=%s AND email=%L',
+  :held_mb,'state-held@mk.test'),'BZ314',NULL,'retained alias creation time cannot change');
+SELECT throws_ok(format(
+  'UPDATE aliases SET id=-id WHERE mailbox_id=%s AND email=%L',
+  :held_mb,'state-held@mk.test'),'BZ314',NULL,'retained alias ID cannot change');
+SELECT throws_ok(format(
+  'INSERT INTO aliases(mailbox_id,email,domain_id) VALUES(%s,%L,%s)',
+  :held_mb,'state-new@mk.test',:domain),'BZ314',NULL,'a retained mailbox cannot acquire another alias');
+SELECT throws_ok(format(
+  'UPDATE aliases SET mailbox_id=%s WHERE mailbox_id=%s AND email=%L',
+  :held_mb,:other_mb,'state-live@mk.test'),'BZ314',NULL,'moving an alias into retention is refused');
+SELECT throws_ok(format(
+  'UPDATE aliases SET mailbox_id=%s WHERE mailbox_id=%s AND email=%L',
+  :other_mb,:held_mb,'state-held@mk.test'),'BZ314',NULL,'moving an alias out of retention is refused');
+SELECT throws_ok(format(
+  'UPDATE aliases SET email=%L WHERE mailbox_id=%s AND email=%L',
+  'State-Held@mk.test',:held_mb,'state-held@mk.test'),'BZ314',NULL,'case-only renames are address mutations');
+SELECT throws_ok(format(
+  'UPDATE aliases SET email=%L WHERE mailbox_id=%s AND email=%L',
+  'state-replacement@mk.test',:held_mb,'state-held@mk.test'),'BZ314',NULL,'a retained alias cannot be renamed');
+SELECT throws_ok(format('UPDATE mailboxes SET email=upper(email) WHERE id=%s AND user_id IS NULL',
+                        :held_mb),'BZ314',NULL,'a retained primary refuses a case-only rename');
+SELECT throws_ok(format('DELETE FROM mailboxes WHERE id=%s AND user_id IS NULL',:held_mb),
+                 'BZ313',NULL,'only approved purge can remove the retained mailbox');
+RESET ROLE;
+
+-- A real mailbox deletion removes lifecycle state before the alias FK cascade.
+SELECT mk_shared_mailbox('state-cascade') AS cascade_mb \gset
+INSERT INTO aliases(mailbox_id,email,domain_id) VALUES (:cascade_mb,'state-cascade@mk.test',:domain);
+SET LOCAL ROLE setjoin_worker;
+SELECT lives_ok(format('DELETE FROM mailboxes WHERE id=%s AND user_id IS NULL',:cascade_mb),
+                'a parent deletion permits its alias cascade');
+SELECT ok(NOT EXISTS(SELECT FROM aliases WHERE mailbox_id=:cascade_mb)
+          AND NOT EXISTS(SELECT FROM mailbox_address_claims WHERE mailbox_id=:cascade_mb),
+          'a completed cascade leaves no alias or claim');
+
+-- Missing state alone cannot authorize release while the mailbox still exists.
+DELETE FROM mailbox_lifecycle WHERE mailbox_id=:other_mb;
+SELECT throws_ok(format('DELETE FROM aliases WHERE mailbox_id=%s AND email=%L',
+                        :other_mb,'state-live@mk.test'),'42501',NULL,
+                 'direct alias deletion fails closed without lifecycle state');
+SELECT throws_ok(format('UPDATE mailboxes SET enabled=false WHERE id=%s AND user_id=%s',
+                        :other_mb,:other_user),'42501',NULL,
+                 'a mailbox update fails closed without lifecycle state');
+SELECT throws_ok(format('INSERT INTO aliases(mailbox_id,email,domain_id) VALUES (%s,%L,%s)',
+                        :other_mb,'state-missing@mk.test',:domain),'42501',NULL,
+                 'direct alias insertion fails closed without lifecycle state');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

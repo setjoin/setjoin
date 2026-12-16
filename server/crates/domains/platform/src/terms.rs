@@ -1,6 +1,5 @@
-//! Platform slice `terms-remaining`, group `terms`: the admin terms-of-use editor
-//! (`/admin/terms-of-use`), Go's `ToUHandler`.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+//! Terms-of-use documents and their audited mutations.
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -39,9 +38,11 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Document {
     pub name: String,
-    pub version: i64,
+    pub version: i32,
     pub body_md: String,
     pub lang: String,
     pub require_scroll: bool,
@@ -49,7 +50,12 @@ pub struct Document {
 }
 impl Document {
     pub fn valid(&self) -> bool {
-        !self.name.is_empty() && !self.body_md.is_empty() && self.version >= 1
+        !self.name.is_empty()
+            && !self.body_md.is_empty()
+            && self.version >= 1
+            && [&self.name, &self.body_md, &self.lang]
+                .iter()
+                .all(|text| !text.contains('\0'))
     }
     fn lang(&self) -> &str {
         if self.lang.is_empty() {
@@ -94,14 +100,13 @@ pub async fn create(
             &sql::TERMS_CREATE,
             &[
                 &doc.name,
-                &doc.version,
+                &i64::from(doc.version),
                 &doc.body_md,
                 &lang,
                 &doc.require_scroll,
                 &doc.enabled,
                 &ip,
             ],
-            Some(command("tou_create")),
             |rows, _audited| {
                 let doc = status_of(&rows)?;
                 Ok(Done::Created(doc["id"].as_i64().ok_or_else(invalid)?))
@@ -131,14 +136,13 @@ pub async fn update(
             &[
                 &id,
                 &doc.name,
-                &doc.version,
+                &i64::from(doc.version),
                 &doc.body_md,
                 &lang,
                 &doc.require_scroll,
                 &doc.enabled,
                 &ip,
             ],
-            Some(command("tou_update")),
             |rows, _audited| outcome(&status_of(&rows)?),
         )
         .await
@@ -165,7 +169,6 @@ pub async fn delete(
             deadline(),
             &sql::TERMS_DELETE,
             &[&id, &ip],
-            Some(command("tou_delete")),
             |rows, _audited| outcome(&status_of(&rows)?),
         )
         .await

@@ -13,10 +13,10 @@
 #[cfg(any(feature = "mint", feature = "worker-pool"))]
 use crate::AdminWorkerPool;
 use crate::{
-    capability::{run_pool_read_iterated, run_pool_user_command_inner, WorkerAuthInner},
+    capability::{run_pool_user_command_inner, WorkerAuthInner},
     pipeline::{execute_read_pipeline, Preamble},
-    AppPool, CommandOutcome, Param, ProvenStatement, ReceiptCommand, Rejection, Row, SqlContract,
-    SqlScope, StatementFailure, ToSql, Type,
+    AppPool, CommandOutcome, Param, ProvenStatement, Rejection, Row, SqlContract, SqlScope,
+    StatementFailure, ToSql, Type,
 };
 use setjoin_contracts::ids::{ActorId, OperationId};
 use std::future::Future;
@@ -141,7 +141,6 @@ fn validate_params(
 pub struct AuthDb {
     app: AppPool,
     worker: WorkerAuthInner,
-    user_receipt: Option<ReceiptCommand>,
 }
 
 impl AuthDb {
@@ -152,7 +151,6 @@ impl AuthDb {
         Self {
             app,
             worker: worker.into_inner(),
-            user_receipt: None,
         }
     }
 
@@ -170,7 +168,6 @@ impl AuthDb {
                 pool,
                 audit_keys: keys,
             },
-            user_receipt: None,
         }
     }
 
@@ -182,16 +179,6 @@ impl AuthDb {
                 .app
                 .with_audit_keys(encryption_key.clone(), audit_hmac_key.clone()),
             worker: self.worker.with_audit_keys(encryption_key, audit_hmac_key),
-            user_receipt: self.user_receipt,
-        }
-    }
-
-    /// Attach code-owned commit receipt metadata to subsequent user commands.
-    pub fn with_user_receipt(&self, command: ReceiptCommand) -> Self {
-        Self {
-            app: self.app.clone(),
-            worker: self.worker.clone(),
-            user_receipt: Some(command),
         }
     }
 
@@ -231,20 +218,6 @@ impl AuthDb {
             .await
     }
 
-    /// Run a pre-auth or worker `BEGIN READ ONLY` `SELECT` [`SqlContract`] with
-    /// Go-compatible deferred-iteration semantics on the private worker credential.
-    pub async fn read_iterated_contract(
-        &self,
-        contract: &'static SqlContract,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        validate_params(contract, params)?;
-        Self::check_pre_auth_scope(contract)?;
-        self.worker
-            .run_pre_auth_read_iterated(contract.sql, params)
-            .await
-    }
-
     /// Run an actor-scoped read-only `SELECT` [`SqlContract`] with
     /// `SET LOCAL app.current_user_id = actor` on `setjoin_app` (for
     /// `UserScoped`) or `setjoin_worker` (for `WorkerBypass`).
@@ -278,38 +251,6 @@ impl AuthDb {
             SqlScope::WorkerBypass => {
                 self.worker
                     .run_worker_user_scoped_read_pipelined(actor, contract.sql, params)
-                    .await
-            }
-            _ => unreachable!("checked by check_user_scope"),
-        }
-    }
-
-    /// Run an actor-scoped `SELECT` [`SqlContract`] with Go-compatible
-    /// deferred-iteration semantics and `SET LOCAL app.current_user_id = actor`.
-    pub async fn read_user_scoped_iterated_contract(
-        &self,
-        actor: ActorId,
-        contract: &'static SqlContract,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        validate_params(contract, params)?;
-        Self::check_user_scope(contract)?;
-        match contract.scope {
-            SqlScope::UserScoped => {
-                let preamble = Preamble {
-                    mailbox: String::new(),
-                    actor: actor.decimal(),
-                    agent_grant_id: String::new(),
-                    operation_id: None,
-                    audit_keys: self.app.audit_keys_arc().clone(),
-                    lock_key: None,
-                };
-                run_pool_read_iterated(self.app.setjoin_pool(), &preamble, contract.sql, params)
-                    .await
-            }
-            SqlScope::WorkerBypass => {
-                self.worker
-                    .run_worker_user_scoped_read_iterated(actor, contract.sql, params)
                     .await
             }
             _ => unreachable!("checked by check_user_scope"),
@@ -402,7 +343,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             contract.sql,
@@ -446,7 +386,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             proof_contract.sql,
@@ -498,7 +437,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             proof_contract.sql,
@@ -558,7 +496,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             proof_contract.sql,
@@ -579,7 +516,6 @@ impl AuthDb {
         &self,
         scope: &str,
         operation: OperationId,
-        command: ReceiptCommand,
         contract: &'static SqlContract,
         params: &[Param<'_>],
         decode: D,
@@ -600,7 +536,7 @@ impl AuthDb {
             ));
         }
         self.worker
-            .run_protocol_command(scope, operation, command, contract.sql, params, decode)
+            .run_protocol_command(scope, operation, contract.sql, params, decode)
             .await
     }
 
@@ -624,18 +560,6 @@ impl AuthDb {
         }
         self.worker
             .run_protocol_tx(contract.sql, params, decode)
-            .await
-    }
-
-    /// Look up an anonymous protocol operation receipt on the worker pool.
-    pub async fn lookup_protocol_operation(
-        &self,
-        scope: &str,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<bool, StatementFailure> {
-        self.worker
-            .lookup_protocol_operation(scope, operation, command)
             .await
     }
 }

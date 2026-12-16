@@ -1,0 +1,59 @@
+-- The same eligibility predicate protects both the 90-day preview and a
+-- destructive WorkQueue sweep. Its cursor still counts every row examined.
+BEGIN;
+SELECT plan(7);
+
+SELECT mk_account('sweep-eligible') AS mb \gset
+SELECT user_id AS actor FROM public.account_scope(:mb) \gset
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,from_addr,subject,thread_id,
+    raw_ref,received_at,is_draft,scheduled_at,submission_handed_off,is_deleted,is_flagged)
+SELECT :mb,public.get_tag_id('Inbox',:mb), '<' || x.label || '@sender.test>', 'notice@sender.test',
+       x.label, x.label, 'raw', now() - x.age * interval '1 hour',
+       x.draft, CASE WHEN x.scheduled THEN now()+interval '1 day' END, x.handed_off, x.deleted, x.marked
+FROM (VALUES
+    ('future',    -1, false, false, NULL,  false, false),
+    ('draft',      0, true,  false, NULL,  false, true),
+    ('scheduled',  1, false, true,  NULL,  false, true),
+    ('queued',     2, true,  true,  false, false, false),
+    ('undone',     3, false, false, false, false, false),
+    ('tombstone',  4, false, false, true,  true,  true),
+    ('handed-off', 5, true,  true,  true,  false, false),
+    ('ordinary',   6, false, false, NULL,  false, false)
+) AS x(label,age,draft,scheduled,handed_off,deleted,marked);
+
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL ROLE setjoin_app;
+SELECT public.rule_personal_replay(:mb,'[]','[{"type":"discard"}]') AS replay \gset
+SELECT is(jsonb_build_array(:'replay'::jsonb->'matchCount', :'replay'::jsonb->'hurtCount',
+    (SELECT jsonb_agg(x->>'subject' ORDER BY n)
+       FROM jsonb_array_elements(:'replay'::jsonb->'sampleMatches') WITH ORDINALITY AS m(x,n))),
+    '[2,0,["handed-off","ordinary"]]'::jsonb,
+    'preview includes confirmed handoff but excludes flagged drafts, pending, undone and deleted copies');
+SELECT public.rule_personal_create(:mb,:actor,'Eligibility',true,1,'server',
+    '[]','[{"type":"discard"}]',false) AS rule_id \gset
+SELECT public.rules_apply_retroactive(:mb,:rule_id,'90d') AS sweep \gset
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT public.rules_retro_execute_chunk(id,claim_generation,'eligibility',5)->>'status'
+    FROM public.work_queue_claim('eligibility',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'processing','a full batch of ineligible rows advances the sweep');
+SELECT ok((SELECT processed=5 AND total_estimate=7 AND cursor_received_at=now()-interval '4 hours'
+    FROM public.rules_retro_sweeps WHERE mailbox_id=:mb AND id=:'sweep'),
+    'bounded progress counts inspected rows, even with no eligible messages');
+SELECT ok((SELECT count(*) FROM public.messages WHERE mailbox_id=:mb)=8 AND NOT EXISTS (
+    SELECT 1 FROM public.rule_applications WHERE mailbox_id=:mb AND sweep_id=:'sweep'),
+    'the worker leaves flagged drafts, scheduled mail, undone mail and tombstones untouched');
+SELECT is((SELECT public.rules_retro_execute_chunk(id,claim_generation,'eligibility',5)->>'status'
+    FROM public.work_queue_claim('eligibility',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'done','the successor reaches eligible mail after the skipped batch');
+SELECT results_eq(format('SELECT subject FROM public.messages WHERE mailbox_id=%s ORDER BY received_at DESC',:mb),
+    $$VALUES ('future'::text),('draft'),('scheduled'),('queued'),('undone'),('tombstone')$$,
+    'discard removes only the exact two eligible messages shown in preview');
+SELECT ok((SELECT processed=7 AND NOT truncated FROM public.rules_retro_sweeps
+    WHERE mailbox_id=:mb AND id=:'sweep') AND (SELECT match_count=2 FROM public.rules
+    WHERE mailbox_id=:mb AND id=:rule_id) AND (SELECT count(*) FROM public.rule_applications
+    WHERE mailbox_id=:mb AND sweep_id=:'sweep')=2,
+    'progress and match attribution stay distinct across skipped rows');
+SELECT * FROM finish();
+ROLLBACK;

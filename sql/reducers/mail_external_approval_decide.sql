@@ -13,7 +13,9 @@ CREATE OR REPLACE FUNCTION mail_external_approval_decide(
   p_actor      bigint,
   p_decision   text,
   p_comment    text
-) RETURNS text AS $$
+) RETURNS text
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
   v_status text;
   v_p      jsonb;
@@ -22,12 +24,18 @@ DECLARE
   v_recipient jsonb;
   v_ordinal bigint;
   v_origin text;
+  v_previous_request text;
 BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
+  SELECT payload INTO v_p FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'mail.external_send'
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE = 'BZ108';
+  END IF;
+
   IF v_status = 'approved' THEN
-    -- only the consumer wrapper reads payload; it holds every send() arg verbatim.
-    SELECT payload INTO v_p FROM approval_requests WHERE id = p_request_id;
 
     -- Replay the original submission. p_skip_approval => true bypasses the hold so this
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
@@ -38,6 +46,11 @@ BEGIN
     v_origin := v_p->>'p_webhook_origin';
     PERFORM set_config('app.webhook_origin',COALESCE(v_origin,''),true);
     PERFORM set_config('app.webhook_envelope_rcpts',v_rcpts::text,true);
+    -- Pass only the row handle. send() checks the approved row and original
+    -- mailbox under its lock. Restore the prior context after this one send.
+    -- A failed send aborts this transaction and its local settings together.
+    v_previous_request := current_setting('app.mail_approval_request_id',true);
+    PERFORM set_config('app.mail_approval_request_id',p_request_id::text,true);
     v_sent_id := send(
       (v_p->>'p_user_id')::bigint,
       (v_p->>'p_mailbox_id')::bigint,
@@ -60,8 +73,12 @@ BEGIN
       (v_p->>'p_source_message_id')::bigint,
       (v_p->>'p_source_received_at')::timestamptz
     );
+    PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
 
-    IF v_sent_id IS NOT NULL AND v_origin IN ('smtp_submission','jmap_submission') THEN
+    IF v_sent_id IS NULL THEN
+      RAISE EXCEPTION 'approved send did not complete' USING ERRCODE = 'BZ108';
+    END IF;
+    IF v_origin IN ('smtp_submission','jmap_submission') THEN
       FOR v_recipient,v_ordinal IN
         SELECT value,ordinality FROM jsonb_array_elements(v_rcpts) WITH ORDINALITY
       LOOP
@@ -73,7 +90,12 @@ BEGIN
       END LOOP;
     END IF;
 
-    UPDATE approval_requests SET status = 'applied' WHERE id = p_request_id;
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.external_send'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
 
     PERFORM audit_write(
       p_actor, 'approval_applied', 'approval_request', p_request_id,

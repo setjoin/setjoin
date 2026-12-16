@@ -223,9 +223,12 @@ describe('admin DMARC monitor page', () => {
 		expect(alert).not.toHaveTextContent('Request failed (500)');
 	});
 
-	it('falls back to empty lists when payloads omit failures/days and byDomain is empty', async () => {
+	it.each([
+		{ byDomain: [] },
+		{ byDomain: null },
+	])('shows empty states when failures/days are absent and byDomain is $byDomain', async ({ byDomain }) => {
 		api.adminFetch.mockImplementation(
-			dispatcher(res({ pass: 0, fail: 0, none: 0, temperror: 2, byDomain: [] }), res({}), res({})),
+			dispatcher(res({ pass: 0, fail: 0, none: 0, temperror: 2, byDomain }), res({}), res({})),
 		);
 		render(DmarcPage);
 

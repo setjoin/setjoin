@@ -4,114 +4,12 @@ use setjoin_contracts::ids::{ActorId, OperationId};
 use setjoin_pg::{AuthDb, CommandOutcome, StatementFailure, Type};
 use sha2::{Digest, Sha256};
 
-/// Code-owned lookup categories; request JSON never supplies receipt names.
-#[derive(Clone, Copy)]
-pub enum Operation {
-    Remove,
-    Cycle,
-    Begin,
-    Setup,
-    Confirm,
-    BootstrapSetup,
-    BootstrapConfirm,
-    BootstrapGrant,
-    Mint,
-    PasswordGrant,
-    TotpGrant,
-    BackupGenerate,
-    BackupConsume,
-    NativeRegister,
-    PushHarvest,
-    PushApprove,
-    PushSend,
-    WebauthnPossessionBegin,
-    WebauthnPossessionFinish,
-    RecoveryBudget,
-    RecoveryPush,
-}
-impl Operation {
-    fn command(self) -> &'static str {
-        match self {
-            Self::Remove => "mfa-remove",
-            Self::Cycle => "mfa-cycle",
-            Self::Begin => "mfa-begin",
-            Self::Setup => "mfa-setup",
-            Self::Confirm => "mfa-confirm",
-            Self::BootstrapSetup => "mfa-bootstrap-setup",
-            Self::BootstrapConfirm => "mfa-bootstrap-confirm",
-            Self::BootstrapGrant => "mfa-bootstrap-grant",
-            Self::Mint => "mfa-mint",
-            Self::RecoveryBudget => "mfa-recovery-budget",
-            Self::RecoveryPush => "mfa-recovery-push",
-            Self::PasswordGrant => "mfa-password-grant",
-            Self::TotpGrant => "mfa-totp-grant",
-            Self::BackupGenerate => "mfa-backup-generate",
-            Self::BackupConsume => "mfa-backup-consume",
-            Self::NativeRegister => "mfa-native-register",
-            Self::PushHarvest => "mfa-push-harvest",
-            Self::PushApprove => "mfa-push-approve",
-            Self::PushSend => "mfa-push-send",
-            Self::WebauthnPossessionBegin => "mfa-webauthn-possession-begin",
-            Self::WebauthnPossessionFinish => "mfa-webauthn-possession-finish",
-        }
-    }
-}
-fn receipted(exec: &AuthDb, operation: Operation) -> AuthDb {
-    exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: operation.command(),
-    })
-}
-/// Fresh verified authority, durable revocation and current enabled identity
-/// precede actor-bound receipt lookup under the original user/operation lock.
-pub async fn lookup_operation(
-    exec: &AuthDb,
-    session: &Session,
-    operation: OperationId,
-    kind: Operation,
-) -> Result<bool, StatementFailure> {
-    let invalid = || StatementFailure {
-        sqlstate: None,
-        hint: None,
-        message: "TOTP lookup authority unavailable".into(),
-    };
-    if !matches!(session.text("typ"), "access" | "mfa_pending") || session.bound() {
-        return Err(invalid());
-    }
-    let actor = ActorId::new(session.user()).map_err(|_| invalid())?;
-    let op = setjoin_pg::operation_hex(operation);
-    let claims = serde_json::Value::Object(session.claims().clone()).to_string();
-    let result = exec
-        .run_user_command_contract(
-            actor,
-            operation,
-            &crate::sql::USER_OPERATION_LOOKUP,
-            &[
-                (&session.user(), Type::INT8),
-                (&op, Type::TEXT),
-                (&kind.command(), Type::TEXT),
-                (&claims, Type::TEXT),
-            ],
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await;
-    match result {
-        CommandOutcome::Committed(found) => Ok(found),
-        _ => Err(invalid()),
-    }
-}
-
 pub async fn remove(
     exec: &AuthDb,
     session: &Session,
     token: &str,
     ip: &str,
 ) -> CommandOutcome<String, StatementFailure> {
-    let exec = receipted(exec, Operation::Remove);
     let user = session.user();
     let Ok(actor) = ActorId::new(user) else {
         return CommandOutcome::Committed("invalid".into());
@@ -264,7 +162,6 @@ pub(crate) async fn cycle_for(
     user: i64,
     presented: &str,
 ) -> CommandOutcome<String, StatementFailure> {
-    let exec = receipted(exec, Operation::Cycle);
     let Ok(actor) = ActorId::new(user) else {
         return CommandOutcome::Committed("invalid".into());
     };
@@ -338,7 +235,6 @@ async fn unit_command(
     sql: &'static setjoin_pg::SqlContract,
     params: &[setjoin_pg::Param<'_>],
 ) -> Result<(), Failure> {
-    let exec = receipted(exec, Operation::Begin);
     let actor = ActorId::new(user).map_err(|_| internal())?;
     match exec
         .run_user_command_contract(
@@ -486,14 +382,6 @@ async fn stage(
     token: &str,
     bootstrap: bool,
 ) -> CommandOutcome<serde_json::Value, StatementFailure> {
-    let exec = receipted(
-        exec,
-        if bootstrap {
-            Operation::BootstrapSetup
-        } else {
-            Operation::Setup
-        },
-    );
     use ring::rand::SecureRandom;
     let user = session.user();
     let Ok(actor) = ActorId::new(user) else {
@@ -574,7 +462,6 @@ pub async fn confirm(
     presented: &str,
     ip: &str,
 ) -> CommandOutcome<serde_json::Value, StatementFailure> {
-    let exec = receipted(exec, Operation::Confirm);
     let user = session.user();
     let Ok(actor) = ActorId::new(user) else {
         return CommandOutcome::Committed(serde_json::json!({"status":"internal"}));
@@ -847,7 +734,6 @@ pub async fn mint(
     expiry: i64,
     family: &str,
 ) -> CommandOutcome<serde_json::Value, StatementFailure> {
-    let exec = receipted(exec, Operation::Mint);
     let user = pending.user();
     let Ok(actor) = ActorId::new(user) else {
         return CommandOutcome::Committed(serde_json::json!({"status":"identity_changed"}));
@@ -895,7 +781,6 @@ where
     F: FnOnce(&serde_json::Value) -> FF,
     FF: std::future::Future<Output = ()>,
 {
-    let exec = receipted(exec, Operation::BootstrapConfirm);
     let user = pending.user();
     let Ok(actor) = ActorId::new(user) else {
         return CommandOutcome::Committed(serde_json::json!({"status":"confirm_failed"}));

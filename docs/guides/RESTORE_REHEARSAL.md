@@ -1,8 +1,16 @@
 # Isolated application restore rehearsal
 
-This runbook proves that one Setjoin recovery set can restore. It does not create
-the recovery set and it is not a platform-snapshot check. The resulting proof is
-separate evidence: a successful backup never implies a successful restore.
+Record the recovery-set ID, digest, source identity and cutoff. Keep the
+following evidence separate. A successful backup never implies a successful restore.
+
+| Operator status | Required evidence |
+| --- | --- |
+| Recovery point created | A committed application set with all components verified for the source installation and timeline. Reverify the exact UUID before use. |
+| Restore proven | A successful isolated restore of that set on a distinct cluster, with all checks below recorded against the target ID. |
+| Platform snapshot | An operator attestation recording the provider, snapshot identity, scope and time. It confers neither application status. |
+
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. For
+PostgreSQL WAL/PITR or lost object data, follow [application recovery](UPGRADE_RECOVERY.md).
 
 ## Non-negotiable isolation
 
@@ -30,15 +38,15 @@ mailctl backup create --pre-upgrade \
 ```
 
 Copy only the returned recovery-set UUID and the required secrets through the
-approved secret-transfer path. On the isolated operator host, authenticate all
+approved secret-transfer path. On the source operator host with the private control socket, authenticate all
 DB/list/blob/config objects before touching the target:
 
 ```bash
 mailctl backup verify --pre-upgrade \
   --recovery-key-file /run/setjoin-rehearsal/recovery-set.key \
   --protected-key-file /run/setjoin-rehearsal/db-encryption.key \
-  --reason "verify recovery set in isolated rehearsal" \
-  11111111-1111-4111-8111-111111111111 --json
+  --reason "verify recovery set in isolated rehearsal" --json \
+  11111111-1111-4111-8111-111111111111
 ```
 
 Do not continue unless this returns exit 0, the expected recovery-set UUID, and
@@ -49,13 +57,26 @@ present or same-sized object is not sufficient.
 
 1. Record the source and target PostgreSQL system identifiers using
    `SELECT system_identifier FROM pg_control_system();`; they must differ.
-2. Provision the standard Setjoin owner, worker, updater, and app roles on the
-   target, then restore the manifest-bound custom dump with `pg_restore`.
-3. Restore configuration with its encrypted marker preserved and make the
-   protected configuration key available only to the isolated services.
-4. Restore every manifest-bound blob into the isolated namespace. Do not point
+2. As the bootstrap administrator, run the complete [role provisioning
+   script](../../scripts/provision-roles.sql) in the empty target database.
+   Its default grants cover extensions created during restore. Configure
+   separate target logins for `setjoin_owner`, `setjoin_worker` and
+   `setjoin_app`. Assign the database to `setjoin_owner`.
+3. Restore the manifest-bound custom dump with `pg_restore --exit-on-error`,
+   retaining ownership and grants. Before starting services, run
+   `mailctl schema provision-roles --yes` with the target's direct owner
+   connection to reapply restrictions after PostgreSQL assigns default grants.
+   Run `mailctl schema preflight` and compare role memberships and privileges
+   with the source. Stop on any error or difference.
+4. Preserve the `encrypted` flag and give only the isolated services access to
+   the protected configuration key. The [auth service](../../server/bins/auth/DOX.md#runtime)
+   also needs the source installation's `JWT_SECRET` from the same cutoff to
+   open the signing keys stored in PostgreSQL.
+   `mailctl backup verify` does not test that decryption. If startup reports
+   `open signing key`, stop and check the secret against the recovery point.
+5. Restore every manifest-bound blob into the isolated namespace. Do not point
    the target at the production bucket, even read-only.
-5. Start the target in setup mode with outbound SMTP, push, webhooks,
+6. Start the target in setup mode with outbound SMTP, push, webhooks,
    federation, and public listeners disabled.
 
 ## Required proof checks
@@ -72,9 +93,10 @@ All checks are mandatory and must refer to the same recovery-set UUID:
 - readiness is green while production endpoints remain unreachable/absent.
 
 Record only booleans, opaque IDs, counts, timestamps, and digests. Never attach
-addresses, MIME, configuration values, tokens, DSNs, or raw logs. The source
-Admin Updates screen records the proof through the bounded
-`POST /api/admin/system/upgrades/restore-proofs` API after all checks pass.
+addresses, MIME, configuration values, tokens, DSNs, or raw logs. After all checks pass, use the authenticated source operator socket to
+record the isolated target evidence with
+`mailctl backup record-restore-proof --file proof.json --json`. Keep the
+proof ID, recovery-set ID and distinct target ID with the rehearsal record.
 
 ## Destroy or retain explicitly
 
@@ -84,12 +106,7 @@ requires retention, record its owner, expiry, network isolation, and deletion
 ticket. A restore proof older than 90 days is shown as stale-warning evidence;
 it is not silently treated as a current rehearsal.
 
-The repository contract smoke is `bash scripts/guards/check-upgrade-contracts.sh`. The
-reusable disposable runtime entry is `scripts/deploy/transactional-updater-rehearsal.sh`
-after provisioning one or more named nodes with
-`scripts/deploy/unified-deployment-readiness.sh`; `PROVISION_ENVS="a b"` selects the
-minimal two-node source/isolated-target topology and `RESUME_INSTALL=1` is the
-guarded retry path for an interrupted disposable install. The 2026-08-01 Ubuntu
-run completed every check above under recovery set
-`740e89ee-41b1-4862-9128-18f1ebd941bc`; its sanitized durable record is
-`docs/verification/2026-08-01-transactional-updater-u3-u4-local.md`.
+Run `bash scripts/guards/check-upgrade-contracts.sh` for the local lifecycle
+checks. Provision a separate disposable target for the real restore using
+[unified deployment readiness](UNIFIED_DEPLOYMENT_READINESS.md). Keep
+historical rehearsal records separate from signed package acceptance.

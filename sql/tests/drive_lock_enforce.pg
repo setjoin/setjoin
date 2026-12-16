@@ -1,7 +1,7 @@
 -- mailserver/sql/tests/drive_lock_enforce.pg — I-12: lock enforcement inside
 -- drive_file_put_version, no TOCTOU (spec §10 row, verbatim).
 BEGIN;
-SELECT plan(17);
+SELECT plan(26);
 -- M=manager, A=editor(holder), B=editor(second saver), FA=subtree folder admin
 SELECT mk_account('dlea') AS mba \gset
 SELECT mk_account('dleb') AS mbb \gset
@@ -25,44 +25,66 @@ SELECT (drive_file_put_version(:m, :nid, repeat('a',64), 10, NULL, NULL,
 -- 1. HARD lock by A on main, unexpired -> B's save to main is rejected, and
 -- NOTHING changed (head unchanged, no new version row, no quota charge).
 SELECT drive_file_lock(:a, :nid, 'hard');
-SELECT drive_space_quota_charge(:sid, 0);   -- no-op, just to read used_bytes below cleanly
-SELECT used_bytes AS ub0 FROM drive_spaces WHERE id=:sid \gset
+SELECT used_bytes AS ub0, change_seq AS seq0 FROM drive_spaces WHERE id=:sid \gset
 SELECT drive_chunk_register(:b, :sid, repeat('2',64), 10);
+-- Exercise the same constrained editor as the HTTP save. Only the holder
+-- can update the checkout, but every editor must observe it when saving.
+SELECT set_config('app.current_user_id', :b::text, true);
+SET LOCAL ROLE setjoin_app;
 SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 10, NULL, %s,
   '[{"sha256":"%s","size":10}]', NULL, 'b') $$, :b, :nid, repeat('c',64), :h1, repeat('2',64)),
   'BZ149', NULL, 'hard lock rejects another user''s save to the locked ref');
+RESET ROLE;
 SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid), :h1::bigint, 'head unchanged after BZ149');
 SELECT is((SELECT count(*) FROM drive_file_versions WHERE file_node_id=:nid)::int, 1, 'no new version row after BZ149');
 SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), :ub0::bigint, 'quota unchanged after BZ149');
+SELECT is((SELECT change_seq FROM drive_spaces WHERE id=:sid), :seq0::bigint, 'change sequence unchanged after BZ149');
+SELECT is((SELECT count(*) FROM drive_file_branches WHERE file_node_id=:nid), 0::bigint, 'no conflict branch after BZ149');
+SELECT ok(EXISTS (SELECT 1 FROM drive_upload_claims
+                  WHERE user_id=:b AND scope_key='g' AND sha256=repeat('2',64)),
+          'rejected save preserves the upload claim for a later save');
 SELECT drive_file_unlock(:a, :nid, false);
 
 -- 2. SOFT lock by A on main -> B saves from the CURRENT (non-stale) base ->
 -- NO error, auto-branches anyway (soft protects the holder's expectation of
 -- main even from a fresh base), main head UNCHANGED.
 SELECT drive_file_lock(:a, :nid, 'soft');
+SET LOCAL ROLE setjoin_app;
 SELECT drive_file_put_version(:b, :nid, repeat('d',64), 10, NULL, :h1,
   format('[{"sha256":"%s","size":10}]', repeat('2',64))::jsonb, NULL, 'b') AS r2 \gset
+RESET ROLE;
 SELECT is((:'r2'::jsonb->>'conflict')::boolean, TRUE, 'soft lock forces auto-branch even from a current base');
 SELECT ok((:'r2'::jsonb->>'branchId') IS NOT NULL, 'auto-branch created');
+SELECT ok(EXISTS (
+  SELECT 1 FROM drive_file_branches
+   WHERE id=(:'r2'::jsonb->>'branchId')::bigint AND space_id=:sid AND file_node_id=:nid
+     AND head_version_id=(:'r2'::jsonb->>'versionId')::bigint
+     AND auto_created AND created_by=:b AND forked_from_version_id=:h1
+), 'auto-branch preserves the editor''s version and fork point');
 SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid), :h1::bigint, 'main head UNCHANGED under a soft lock');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), :ub0::bigint + 10, 'soft lock save charged once');
 SELECT drive_file_unlock(:a, :nid, false);
 
 -- 3. Hard lock EXPIRED -> B's save lands clean, head advances.
 SELECT drive_file_lock(:a, :nid, 'hard');
-UPDATE drive_file_locks SET expires_at = now() - interval '1 minute' WHERE node_id=:nid;
+UPDATE drive_file_locks SET expires_at = now() - interval '1 minute' WHERE node_id=:nid AND user_id=:a;
 SELECT drive_chunk_register(:b, :sid, repeat('3',64), 10);
+SET LOCAL ROLE setjoin_app;
 SELECT drive_file_put_version(:b, :nid, repeat('e',64), 10, NULL, :h1,
   format('[{"sha256":"%s","size":10}]', repeat('3',64))::jsonb, NULL, 'b') AS r3 \gset
+RESET ROLE;
 SELECT is((:'r3'::jsonb->>'conflict')::boolean, FALSE, 'expired hard lock: save lands clean');
 SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),
   (:'r3'::jsonb->>'versionId')::bigint, 'head advanced past the expired lock');
-DELETE FROM drive_file_locks WHERE node_id=:nid;
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), :ub0::bigint + 20, 'expired lock save charged once');
+DELETE FROM drive_file_locks WHERE node_id=:nid AND user_id=:a;
 
 -- 4. Hard lock by A on a BRANCH R -> B's save to MAIN is free (per-ref
 -- match); B's save to R is BZ149.
 SELECT drive_branch_create(:m, :nid, 'R', (:'r3'::jsonb->>'versionId')::bigint) AS rbid \gset
 SELECT drive_file_lock(:a, :nid, 'hard', :rbid);
 SELECT drive_chunk_register(:b, :sid, repeat('4',64), 10);
+SET LOCAL ROLE setjoin_app;
 SELECT drive_file_put_version(:b, :nid, repeat('f',64), 10, NULL, (:'r3'::jsonb->>'versionId')::bigint,
   format('[{"sha256":"%s","size":10}]', repeat('4',64))::jsonb, NULL, 'b') AS r4 \gset
 SELECT is((:'r4'::jsonb->>'conflict')::boolean, FALSE, 'main save is free while the lock is held on a different ref (R)');
@@ -71,12 +93,21 @@ SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 10, NULL,
   '[{"sha256":"%s","size":10}]', NULL, 'b', %s) $$,
   :b, :nid, repeat('7',64), :rbid, repeat('4',64), :rbid),
   'BZ149', NULL, 'save to the LOCKED ref (R) itself → BZ149');
+RESET ROLE;
+SELECT is((SELECT head_version_id FROM drive_file_branches WHERE id=:rbid AND file_node_id=:nid),
+  (:'r3'::jsonb->>'versionId')::bigint, 'hard-locked branch head is unchanged');
+SELECT is((SELECT count(*) FROM drive_file_versions WHERE file_node_id=:nid), 4::bigint,
+          'only the unlocked main save creates another version');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), :ub0::bigint + 30, 'no charge for rejected branch save');
 
 -- 5. A (the holder) saves under their own hard lock -> clean, head advances.
 SELECT drive_chunk_register(:a, :sid, repeat('5',64), 10);
+SELECT set_config('app.current_user_id', :a::text, true);
+SET LOCAL ROLE setjoin_app;
 SELECT drive_file_put_version(:a, :nid, repeat('8',64), 10, NULL,
   (SELECT head_version_id FROM drive_file_branches WHERE id=:rbid),
   format('[{"sha256":"%s","size":10}]', repeat('5',64))::jsonb, NULL, 'a', :rbid) AS r5 \gset
+RESET ROLE;
 SELECT is((:'r5'::jsonb->>'conflict')::boolean, FALSE, 'the lock holder''s own save under their own hard lock is clean');
 SELECT is((SELECT head_version_id FROM drive_file_branches WHERE id=:rbid),
   (:'r5'::jsonb->>'versionId')::bigint, 'branch head advanced by the holder''s own save');
@@ -91,9 +122,12 @@ SELECT drive_file_lock(:a, :nid, 'hard', :rbid);
 SELECT drive_file_unlock(:fa, :nid, true);
 SELECT ok(EXISTS (SELECT 1 FROM drive_audit_log WHERE space_id=:sid AND action='lock.break' AND user_id=:fa), 'subtree folder-admin break audited');
 SELECT drive_chunk_register(:b, :sid, repeat('6',64), 10);
+SELECT set_config('app.current_user_id', :b::text, true);
+SET LOCAL ROLE setjoin_app;
 SELECT drive_file_put_version(:b, :nid, repeat('9',64), 10, NULL,
   (SELECT head_version_id FROM drive_file_branches WHERE id=:rbid),
   format('[{"sha256":"%s","size":10}]', repeat('6',64))::jsonb, NULL, 'b', :rbid) AS r6 \gset
+RESET ROLE;
 SELECT is((:'r6'::jsonb->>'conflict')::boolean, FALSE, 'after the break, B''s save lands clean');
 
 SELECT * FROM finish();

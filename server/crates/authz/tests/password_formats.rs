@@ -1,28 +1,62 @@
-//! Public stored-format seam, replaying frozen Go vectors unchanged.
+//! Stored password formats through the public verification API.
+use setjoin_authz::password::{hash, standard_upgrade, verify};
+use setjoin_config_secret::CryptoProfile;
+
 #[test]
-fn go_recorded_password_formats() {
-    let corpus: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/shared-vectors/goldens/pwhash.json"
-    ))
-    .unwrap();
-    for case in corpus["cases"].as_array().unwrap() {
-        assert_eq!(
-            setjoin_authz::password::verify(
-                case["input"]["hash"].as_str().unwrap(),
-                case["input"]["password"].as_str().unwrap()
-            ),
-            case["output"]["password_valid"].as_bool().unwrap(),
-            "{}",
-            case["name"]
-        );
+fn supported_storage_profiles_round_trip_and_reject_mismatches() {
+    for profile in [
+        CryptoProfile::Standard,
+        CryptoProfile::Smx,
+        CryptoProfile::Hybrid,
+    ] {
+        let stored = hash("fixture-password", profile).unwrap();
+        let prefix = if matches!(profile, CryptoProfile::Standard) {
+            "$2a$10$"
+        } else {
+            "$sm3$100000$"
+        };
+        assert!(stored.starts_with(prefix));
+        assert!(verify(&stored, "fixture-password"));
+        assert!(!verify(&stored, "not-the-fixture"));
+        assert!(standard_upgrade(&stored, "fixture-password").is_none());
     }
 }
+
 #[test]
-fn standard_upgrade_keeps_go_bcrypt_version() {
-    let hash = "$2b$04$A5ox0PnnBJzfk5U44aU2f.rG2Qap1gfazGCHrnK/6M21ieIW2Ty8G";
-    let upgraded = setjoin_authz::password::standard_upgrade(hash, "fixture-password").unwrap();
-    assert!(
-        upgraded.starts_with("$2a$10$"),
-        "Go GenerateFromPassword uses 2a/10"
-    );
+fn malformed_and_incomplete_storage_is_refused() {
+    for stored in [
+        "",
+        "invalid",
+        "$sm3$0$YQ$YQ",
+        "$sm3$1$$YQ",
+        "$sm3$1$YQ$",
+        "$sm3$1$YQ",
+        "$sm3$1$?$YQ",
+    ] {
+        assert!(!verify(stored, "fixture-password"));
+    }
+}
+
+#[test]
+fn existing_low_work_factors_upgrade_to_the_standard_cost() {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+    let plain = "fixture-password";
+    let bcrypt = bcrypt::hash(plain, 4).unwrap();
+    let mut derived = [0u8; 32];
+    let salt = b"stored-format-test";
+    pbkdf2::pbkdf2_hmac::<sm3::Sm3>(plain.as_bytes(), salt, 1000, &mut derived);
+    let sm3 = [
+        "",
+        "sm3",
+        "1000",
+        &STANDARD_NO_PAD.encode(salt),
+        &STANDARD_NO_PAD.encode(derived),
+    ]
+    .join("$");
+    for old in [bcrypt, sm3] {
+        assert!(verify(&old, plain));
+        let replaced = standard_upgrade(&old, plain).unwrap();
+        assert!(replaced.starts_with("$2a$10$"));
+        assert!(verify(&replaced, plain));
+    }
 }

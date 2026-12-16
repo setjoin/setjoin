@@ -128,17 +128,7 @@ impl CodeCipher {
         // (owner-approved security fix 2026-11-05, #523): Go access tokens live
         // five minutes, so every legacy token is already dead, and CFB is
         // malleable (bit flips rewrite the subject).
-        #[cfg(feature = "oracle-mutants")]
-        if crate::mutants::on("oidc-cfb-legacy") {
-            use cfb_mode::cipher::{AsyncStreamCipher, KeyIvInit};
-            let bytes = B64.decode(token).ok()?;
-            let (iv, cipher) = bytes.split_at_checked(16)?;
-            let mut plain = cipher.to_vec();
-            cfb_mode::Decryptor::<aes::Aes256>::new_from_slices(&self.key, iv)
-                .ok()?
-                .decrypt(&mut plain);
-            return String::from_utf8(plain).ok();
-        }
+
         None
     }
 }

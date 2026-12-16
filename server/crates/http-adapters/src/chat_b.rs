@@ -1,0 +1,639 @@
+//! Member messages, reactions, polls, search and cached images.
+use crate::{Body, BoxFuture, Intercept, RequestContext};
+use http_body_util::BodyExt;
+use hyper::{Method, Request, Response};
+use setjoin_authz::token::KeySource;
+use setjoin_contracts::han;
+use setjoin_http_wire::input::read_json_object;
+use setjoin_pg::AppPool;
+use std::sync::Arc;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    body: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reaction {
+    emoji: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Vote {
+    option_id: i64,
+}
+
+pub struct ChatBRoute<K: KeySource + 'static> {
+    pub exec: AppPool,
+    pub keys: Arc<K>,
+    pub issuer: String,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
+}
+impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
+    fn requires_session(&self, _req: &Request<Body>) -> bool {
+        true
+    }
+    fn matches(&self, r: &Request<Body>) -> bool {
+        if matches!(*r.method(), Method::GET | Method::HEAD)
+            && crate::routes::path_score("/api/chat/unfurl/image/{sha256}", r.uri().path())
+                .is_some()
+        {
+            return true;
+        }
+
+        if matches!(*r.method(), Method::GET | Method::HEAD)
+            && crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path()).is_some()
+        {
+            return true;
+        }
+
+        if r.method() == Method::POST
+            && crate::routes::path_score("/api/chat/polls/{id}/close", r.uri().path()).is_some()
+        {
+            return true;
+        }
+
+        if r.method() == Method::POST
+            && crate::routes::path_score("/api/chat/polls/{id}/vote", r.uri().path()).is_some()
+        {
+            return true;
+        }
+
+        if r.method() == Method::DELETE
+            && crate::routes::path_score("/api/chat/scheduled/{actionId}", r.uri().path()).is_some()
+        {
+            return true;
+        }
+
+        if matches!(*r.method(), Method::GET | Method::HEAD)
+            && crate::routes::path_score("/api/chat/scheduled", r.uri().path()).is_some()
+        {
+            return true;
+        }
+
+        if r.method() == Method::POST
+            && [
+                "/api/chat/messages/{id}/reactions",
+                "/api/chat/messages/{id}/pin",
+                "/api/chat/messages/{id}/translate",
+            ]
+            .iter()
+            .any(|p| crate::routes::path_score(p, r.uri().path()).is_some())
+        {
+            return true;
+        }
+
+        (matches!(*r.method(), Method::GET | Method::HEAD)
+            && (crate::routes::path_score("/api/chat/search", r.uri().path()).is_some()
+                || crate::routes::path_score("/api/chat/my-threads", r.uri().path()).is_some()
+                || crate::routes::path_score("/api/chat/saves", r.uri().path()).is_some()
+                || crate::routes::path_score("/api/chat/messages/{id}/thread", r.uri().path())
+                    .is_some()))
+            || (r.method() == Method::POST
+                && crate::routes::path_score("/api/chat/messages/{id}/save", r.uri().path())
+                    .is_some())
+            || (matches!(*r.method(), Method::PATCH | Method::DELETE)
+                && crate::routes::path_score("/api/chat/messages/{id}", r.uri().path()).is_some())
+    }
+    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        Box::pin(async move {
+            setjoin_authz::authorize_user_request(&exec, &keys, &issuer, &h, s)
+                .await
+                .is_some()
+        })
+    }
+    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
+        let store = self.store.clone();
+        let language = crate::chat_channels::problem_language(r.headers());
+        let work = async move {
+            let mut nonce = [0; 16];
+            if getrandom::getrandom(&mut nonce).is_err() {
+                let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), [0; 16]);
+                return c.problem(503, "service unavailable", &id);
+            }
+            let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), nonce);
+            // Require a literal API mount, independently of the decoded route.
+            if r.uri().path().split('/').nth(1).is_some_and(|p| p != "api") {
+                let mut response = crate::jmap::reply::response(
+                    "404 page not found\n".into(),
+                    c.identity.proto,
+                    id,
+                );
+                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                response.headers_mut().insert(
+                    "content-type",
+                    hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                return response;
+            }
+            let decoded = setjoin_http_wire::query::path_text(r.uri().path());
+            let instance = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
+
+            let verdict =
+                crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::User).await;
+            let auth = match verdict {
+                Ok(auth) => auth,
+                Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
+            };
+            match setjoin_chat::channels::enabled(&factory).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return opaque_not_found(&c, id),
+            }
+            let client_ip = c.identity.client_ip.to_string();
+            let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
+                return crate::chat::problem(500, "request failed", &instance, &c, id);
+            };
+            if !setjoin_chat::members::app_entitled(&factory, &user)
+                .await
+                .unwrap_or(false)
+            {
+                setjoin_chat::members::app_blocked(&factory, &user, &client_ip, nonce).await;
+                let mut response = crate::chat::problem(
+                    403,
+                    "Access to this application is not permitted for your account.",
+                    &instance,
+                    &c,
+                    id,
+                );
+                let body = crate::chat::problem_json(
+                    "https://setjoin.com/errors/forbidden",
+                    "Forbidden",
+                    403,
+                    "Access to this application is not permitted for your account.",
+                    &instance,
+                    None,
+                );
+                *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(body))
+                    .map_err(|never| match never {})
+                    .boxed();
+                return response;
+            }
+
+            if r.method() == Method::POST
+                && crate::routes::path_score("/api/chat/messages/{id}/translate", r.uri().path())
+                    .is_some()
+            {
+                let language = crate::chat_channels::problem_language(r.headers());
+                return crate::translate::serve(
+                    &exec,
+                    &factory,
+                    &auth,
+                    r,
+                    instance.as_str(),
+                    &language,
+                    &c,
+                    id,
+                    nonce,
+                )
+                .await;
+            }
+            if r.method() == Method::POST
+                && crate::routes::path_score("/api/chat/messages/{id}/reactions", r.uri().path())
+                    .is_some()
+            {
+                let path = instance.as_str();
+                let Some(message) =
+                    message_id(r.uri().path(), "reactions").and_then(|s| s.parse::<i64>().ok())
+                else {
+                    return super::chat::problem(400, "invalid id", path, &c, id);
+                };
+                let Ok(Reaction { emoji }) = read_json_object(&mut r, 1 << 20).await else {
+                    return super::chat::problem(400, "invalid JSON", path, &c, id);
+                };
+                return match setjoin_chat::members::reaction(
+                    &factory, &user, message, &emoji, nonce,
+                )
+                .await
+                {
+                    setjoin_pg::CommandOutcome::Committed(present) => crate::jmap::reply::response(
+                        serde_json::json!({"present":present}).to_string() + "\n",
+                        c.identity.proto,
+                        id,
+                    ),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if r.method() == Method::POST
+                && crate::routes::path_score("/api/chat/messages/{id}/pin", r.uri().path())
+                    .is_some()
+            {
+                let path = instance.as_str();
+                let Some(message) =
+                    message_id(r.uri().path(), "pin").and_then(|s| s.parse::<i64>().ok())
+                else {
+                    return super::chat::problem(400, "invalid message id", path, &c, id);
+                };
+                return match setjoin_chat::members::pin(&factory, &user, message, nonce).await {
+                    setjoin_pg::CommandOutcome::Committed(pinned) => crate::jmap::reply::response(
+                        serde_json::json!({"pinned":pinned}).to_string() + "\n",
+                        c.identity.proto,
+                        id,
+                    ),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if crate::routes::path_score("/api/chat/scheduled", r.uri().path()).is_some() {
+                let path = instance.as_str();
+                return match setjoin_chat::members::scheduled(&factory, &user).await {
+                    Ok(value) => read_reply(&value, instance.as_str(), &c, id),
+                    Err(ref e) => failure(e, path, &c, id),
+                };
+            }
+            if r.method() == Method::POST
+                && crate::routes::path_score("/api/chat/polls/{id}/vote", r.uri().path()).is_some()
+            {
+                let path = instance.as_str();
+                let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
+                    String::from_utf8(crate::routes::unescape(s))
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()
+                }) else {
+                    return super::chat::problem(400, "invalid id", path, &c, id);
+                };
+                let Ok(Vote { option_id: option }) = read_json_object(&mut r, 1 << 20).await else {
+                    return super::chat::problem(400, "invalid JSON", path, &c, id);
+                };
+                return match setjoin_chat::members::vote(&factory, &user, poll, option, nonce).await
+                {
+                    setjoin_pg::CommandOutcome::Committed(_) => no_content(&c, id),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if r.method() == Method::POST
+                && crate::routes::path_score("/api/chat/polls/{id}/close", r.uri().path()).is_some()
+            {
+                let path = instance.as_str();
+                let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
+                    String::from_utf8(crate::routes::unescape(s))
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()
+                }) else {
+                    return super::chat::problem(400, "invalid poll id", path, &c, id);
+                };
+                return match setjoin_chat::members::close(&factory, &user, poll, nonce).await {
+                    setjoin_pg::CommandOutcome::Committed(_) => no_content(&c, id),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path()).is_some() {
+                let path = instance.as_str();
+                let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
+                    String::from_utf8(crate::routes::unescape(s))
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()
+                }) else {
+                    return super::chat::problem(400, "invalid poll id", path, &c, id);
+                };
+                return match setjoin_chat::members::results(&factory, &user, poll).await {
+                    Ok(value) => read_reply(&value, instance.as_str(), &c, id),
+                    Err(ref error) => failure(error, path, &c, id),
+                };
+            }
+            if crate::routes::path_score("/api/chat/unfurl/image/{sha256}", r.uri().path())
+                .is_some()
+            {
+                let raw = r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(5)
+                    .map(crate::routes::unescape)
+                    .unwrap_or_default();
+                let Some(store) = store else {
+                    return opaque_not_found(&c, id);
+                };
+                if raw.len() != 64
+                    || !raw
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                {
+                    return opaque_not_found(&c, id);
+                }
+                let hash = String::from_utf8(raw).expect("ASCII hash");
+                let content_type =
+                    match setjoin_chat::members::image_type(&factory, &user, &hash).await {
+                        Ok(Some(t)) => t,
+                        _ => return opaque_not_found(&c, id),
+                    };
+                let Ok(bytes) = store.unfurl_image(&hash).await else {
+                    return crate::chat::problem(
+                        500,
+                        "failed to load preview image",
+                        &instance,
+                        &c,
+                        id,
+                    );
+                };
+                let mut response =
+                    crate::jmap::reply::response(String::new(), c.identity.proto, id);
+                response.headers_mut().remove("content-type");
+                if !content_type.is_empty() {
+                    if let Ok(value) = content_type.parse() {
+                        response.headers_mut().insert("content-type", value);
+                    }
+                }
+                response.headers_mut().insert(
+                    "content-security-policy",
+                    hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
+                );
+                // Advertise the size for small objects only. Large GETs use
+                // chunked framing, and HEAD omits both the body and chunking.
+                if r.method() != Method::HEAD && bytes.len() > 2048 {
+                    response.headers_mut().insert(
+                        "transfer-encoding",
+                        hyper::header::HeaderValue::from_static("chunked"),
+                    );
+                }
+                *response.body_mut() = if r.method() == Method::HEAD && bytes.len() > 2048 {
+                    let stream = futures_util::stream::once(async move {
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(hyper::body::Frame::data(
+                            bytes::Bytes::from(bytes),
+                        ))
+                    });
+                    http_body_util::StreamBody::new(stream).boxed()
+                } else {
+                    http_body_util::Full::new(bytes::Bytes::from(bytes))
+                        .map_err(|never| match never {})
+                        .boxed()
+                };
+                return response;
+            }
+            if r.method() == Method::DELETE
+                && crate::routes::path_score("/api/chat/scheduled/{actionId}", r.uri().path())
+                    .is_some()
+            {
+                let path = instance.as_str();
+                let raw = r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .map(crate::routes::unescape)
+                    .unwrap_or_default();
+                let Some(action) = uuid(&raw) else {
+                    return super::chat::problem(400, "invalid actionId", path, &c, id);
+                };
+                return match setjoin_chat::members::cancel(&factory, &user, &action, nonce).await {
+                    setjoin_pg::CommandOutcome::Committed(_) => no_content(&c, id),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if r.method() == Method::DELETE {
+                let path = instance.as_str();
+                let message = message_id(r.uri().path(), "").and_then(|s| s.parse::<i64>().ok());
+                let Some(message) = message else {
+                    return super::chat::problem(400, "invalid message id", path, &c, id);
+                };
+                return match setjoin_chat::members::delete(&factory, &user, message, nonce).await {
+                    setjoin_pg::CommandOutcome::Committed(seq) => crate::jmap::reply::response(
+                        serde_json::json!({"seq":seq}).to_string() + "\n",
+                        c.identity.proto,
+                        id,
+                    ),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if r.method() == Method::PATCH {
+                let path = instance.as_str();
+                let message = message_id(r.uri().path(), "").and_then(|s| s.parse::<i64>().ok());
+                let Some(message) = message else {
+                    return super::chat::problem(400, "invalid id", path, &c, id);
+                };
+                let Ok(Edit { body }) = read_json_object(&mut r, 1 << 20).await else {
+                    return super::chat::problem(400, "invalid JSON", path, &c, id);
+                };
+                return match setjoin_chat::members::edit(&factory, &user, message, &body, nonce)
+                    .await
+                {
+                    setjoin_pg::CommandOutcome::Committed(seq) => crate::jmap::reply::response(
+                        serde_json::json!({"seq":seq}).to_string() + "\n",
+                        c.identity.proto,
+                        id,
+                    ),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if r.method() == Method::POST {
+                let path = instance.as_str();
+                let message =
+                    message_id(r.uri().path(), "save").and_then(|s| s.parse::<i64>().ok());
+                let Some(message) = message else {
+                    return super::chat::problem(400, "invalid message id", path, &c, id);
+                };
+                return match setjoin_chat::members::save(&factory, &user, message, nonce).await {
+                    setjoin_pg::CommandOutcome::Committed(saved) => crate::jmap::reply::response(
+                        serde_json::json!({"saved":saved}).to_string() + "\n",
+                        c.identity.proto,
+                        id,
+                    ),
+                    setjoin_pg::CommandOutcome::RolledBack(ref error) => {
+                        rejection(error, path, &c, id)
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
+                    }
+                };
+            }
+            if crate::routes::path_score("/api/chat/search", r.uri().path()).is_some() {
+                let path = instance.as_str();
+                let query = super::chat::query_bytes(&r, "q").unwrap_or_default();
+                if query.is_empty() {
+                    return super::chat::problem(400, "q is required", path, &c, id);
+                }
+                let Ok(query) = String::from_utf8(query) else {
+                    return super::chat::problem(500, "request failed", path, &c, id);
+                };
+                let mut filters = Vec::new();
+                for name in ["in", "from", "before"] {
+                    let value = super::chat::query(&r, name)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<i64>())
+                        .transpose();
+                    let Ok(value) = value else {
+                        return super::chat::problem(400, &format!("invalid {name}"), path, &c, id);
+                    };
+                    filters.push(value);
+                }
+                let has = super::chat::query_bytes(&r, "has")
+                    .filter(|s| !s.is_empty())
+                    .map(String::from_utf8)
+                    .transpose();
+                let Ok(has) = has else {
+                    return super::chat::problem(500, "request failed", path, &c, id);
+                };
+                let search = setjoin_chat::members::Search {
+                    query: &query,
+                    channel: filters[0],
+                    author: filters[1],
+                    before: filters[2],
+                    has: has.clone(),
+                    han: query.chars().any(han::contains),
+                };
+                if let Some(facade) = r
+                    .extensions()
+                    .get::<Arc<crate::search_facade::GatewaySearchFacade>>()
+                {
+                    if let Some(value) = facade
+                        .try_chat_search_actor(
+                            user.user(),
+                            &query,
+                            filters[0],
+                            filters[1],
+                            filters[2],
+                            has.as_deref(),
+                        )
+                        .await
+                    {
+                        return read_reply(&value, instance.as_str(), &c, id);
+                    }
+                }
+                return match setjoin_chat::members::search(&factory, &user, search).await {
+                    Ok(value) => read_reply(&value, instance.as_str(), &c, id),
+                    Err(ref error) => failure(error, path, &c, id),
+                };
+            }
+            if crate::routes::path_score("/api/chat/my-threads", r.uri().path()).is_some() {
+                let path = instance.as_str();
+                let limit = super::chat::query(&r, "limit")
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<i64>())
+                    .transpose();
+                let Ok(limit) = limit else {
+                    return super::chat::problem(400, "invalid limit", path, &c, id);
+                };
+                return match setjoin_chat::members::my_threads(&factory, &user, limit).await {
+                    Ok(value) => read_reply(&value, instance.as_str(), &c, id),
+                    Err(ref error) => failure(error, path, &c, id),
+                };
+            }
+            if let Some(message) = message_id(r.uri().path(), "thread") {
+                let path = instance.as_str();
+                let Ok(message) = message.parse::<i64>() else {
+                    return super::chat::problem(400, "invalid message id", path, &c, id);
+                };
+                return match setjoin_chat::members::thread(&factory, &user, message).await {
+                    Ok(value) => read_reply(&value, instance.as_str(), &c, id),
+                    Err(ref error) => failure(error, path, &c, id),
+                };
+            }
+            match setjoin_chat::members::saves(&factory, &user).await {
+                Ok(value) => read_reply(&value, instance.as_str(), &c, id),
+                Err(ref error) => failure(error, &instance, &c, id),
+            }
+        };
+        Box::pin(async move {
+            let mut response = work.await;
+            if response.headers().contains_key("content-language") {
+                response.headers_mut().insert(
+                    "content-language",
+                    language.parse().expect("validated language tag"),
+                );
+            }
+            response
+        })
+    }
+}
+
+fn message_id(path: &str, suffix: &str) -> Option<String> {
+    let p: Vec<_> = path.split('/').collect();
+    if p.len() != (if suffix.is_empty() { 5 } else { 6 })
+        || crate::routes::unescape(p[1]) != b"api"
+        || crate::routes::unescape(p[2]) != b"chat"
+        || crate::routes::unescape(p[3]) != b"messages"
+        || (!suffix.is_empty() && crate::routes::unescape(p[5]) != suffix.as_bytes())
+    {
+        return None;
+    }
+    Some(setjoin_http_wire::query::path_text(p[4]))
+}
+
+fn failure(
+    error: &setjoin_pg::StatementFailure,
+    path: &str,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    crate::chat_channels::failure(error, path, c, id, "en")
+}
+fn rejection(
+    error: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>,
+    path: &str,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    match error {
+        setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => {
+            failure(e, path, c, id)
+        }
+        _ => super::chat::problem(500, "request failed", path, c, id),
+    }
+}
+
+fn no_content(c: &RequestContext, id: String) -> Response<Body> {
+    setjoin_http_wire::response::no_content(c.identity.proto, &id)
+}
+fn uuid(raw: &[u8]) -> Option<String> {
+    setjoin_contracts::ids::parse_uuid(std::str::from_utf8(raw).ok()?)
+}
+
+fn opaque_not_found(c: &RequestContext, id: String) -> Response<Body> {
+    let mut response = crate::chat::problem(404, "not found", "", c, id);
+    response.headers_mut().remove("content-language");
+    response
+}
+
+fn read_reply(raw: &str, path: &str, c: &RequestContext, id: String) -> Response<Body> {
+    match crate::jmap::reply::compact_json(raw) {
+        Some(value) => crate::jmap::reply::response(value + "\n", c.identity.proto, id),
+        None => crate::chat::problem(500, "request failed", path, c, id),
+    }
+}

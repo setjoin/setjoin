@@ -9,11 +9,16 @@
 //! 5. Strict surface isolation (`sja_...` rejected on HTTP/JMAP/settings; human JWT rejected on `/mcp` and `/api/v1/agent/me`).
 //! 6. Step-up gated widening (`PATCH`), immediate revocation (`DELETE`), immediate disabled-user fail-closed, and metadata-only `GET /api/v1/agent/audit`.
 
-use crate::common;
+use crate::host_fixture as common;
 use serde_json::{json, Value};
 use std::process::Command;
 use std::time::Duration;
 use tokio_postgres::NoTls;
+
+#[path = "agent_access/execution.rs"]
+mod execution;
+#[path = "agent_access/invitations.rs"]
+mod invitations;
 
 const JWT_SECRET: &str = common::TEST_JWT_SECRET;
 
@@ -36,6 +41,28 @@ async fn clear_rate_limits(owner: &tokio_postgres::Client) {
         .execute("DELETE FROM rate_limit_counters", &[])
         .await
         .expect("clear rate_limit_counters");
+}
+
+async fn assert_invalid_agent_json(request: reqwest::RequestBuilder, body: &[u8]) {
+    let response = request
+        .header("x-request-id", "agent-invalid-command")
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("invalid Agent command");
+    let path = response.url().path().to_owned();
+    assert_eq!(response.status(), 400, "{path}");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/problem+json"
+    );
+    assert_eq!(response.headers()["x-request-id"], "agent-invalid-command");
+    let problem: Value = response.json().await.unwrap();
+    assert_eq!(problem["status"], 400);
+    assert_eq!(problem["code"], "invalid_json", "{path}");
+    assert_eq!(problem["instance"], path);
 }
 
 #[tokio::test]
@@ -69,7 +96,6 @@ async fn agent_access_foundation_end_to_end() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -140,6 +166,7 @@ async fn agent_access_foundation_end_to_end() {
     let no_stepup = client
         .post(format!("{base}/api/v1/agent/grants"))
         .header("authorization", format!("Bearer {access_token}"))
+        .header("x-request-id", "grant-step-up")
         .header("content-type", "application/json")
         .header("sec-fetch-site", "same-origin")
         .body(json!({"name": "CLI Agent"}).to_string())
@@ -147,6 +174,8 @@ async fn agent_access_foundation_end_to_end() {
         .await
         .expect("no step-up create");
     assert_eq!(no_stepup.status(), 403);
+    assert_eq!(no_stepup.headers()["x-request-id"], "grant-step-up");
+    assert_eq!(no_stepup.headers()["cache-control"], "no-store");
     assert_eq!(
         no_stepup
             .headers()
@@ -158,6 +187,7 @@ async fn agent_access_foundation_end_to_end() {
     assert_eq!(no_stepup_json["type"], "reauth_required");
     assert_eq!(no_stepup_json["status"], 403);
     assert_eq!(no_stepup_json["instance"], "/api/v1/agent/grants");
+    assert_eq!(no_stepup_json["required_factors"], json!([]));
     assert!(no_stepup_json["title"]
         .as_str()
         .is_some_and(|s| !s.is_empty()));
@@ -181,6 +211,28 @@ async fn agent_access_foundation_end_to_end() {
         .as_str()
         .expect("reauth_token");
 
+    // A malformed command must not consume the single-use proof. Repeat
+    // Webmail's matching header and body token on the accepted retry.
+    for body in [
+        br#"["CLI Agent",null,null,null,null]"#.as_slice(),
+        br#"{"name":"CLI Agent","Scopes":["mail:act"]}"#,
+        br#"{"name":"CLI Agent","extra":null}"#,
+        br#"{"name":"CLI Agent","\u006eame":"duplicate"}"#,
+        br#"{"name":"CLI Agent","extra":"\uD800"}"#,
+        b"{\"name\":\"CLI Agent\",\"extra\":\"\xff\"}",
+        br#"{"name":"CLI Agent"} {}"#,
+        br#"{"name":null}"#,
+    ] {
+        assert_invalid_agent_json(
+            client
+                .post(format!("{base}/api/v1/agent/grants"))
+                .bearer_auth(access_token)
+                .header("x-reauth-token", stepup_create_tok),
+            body,
+        )
+        .await;
+    }
+
     // Mint grant with step-up (omits scopes -> defaults to read-only).
     let created_resp = client
         .post(format!("{base}/api/v1/agent/grants"))
@@ -188,7 +240,10 @@ async fn agent_access_foundation_end_to_end() {
         .header("x-reauth-token", stepup_create_tok)
         .header("content-type", "application/json")
         .header("sec-fetch-site", "same-origin")
-        .body(json!({"name": "CLI Agent"}).to_string())
+        .body(
+            json!({"name": "CLI Agent", "ttlSeconds": null, "reauthToken": stepup_create_tok})
+                .to_string(),
+        )
         .send()
         .await
         .expect("create grant");
@@ -205,6 +260,49 @@ async fn agent_access_foundation_end_to_end() {
         json!(["mail:read", "calendar:read", "drive:read", "chat:read"])
     );
     assert_eq!(created["grant"]["allowDelegatedMailboxes"], false);
+
+    assert_invalid_agent_json(
+        client
+            .patch(format!("{base}/api/v1/agent/grants/{grant_id}"))
+            .bearer_auth(access_token),
+        br#"{"name":"Unwanted change","scopes_typo":null}"#,
+    )
+    .await;
+    for (path, body) in [
+        ("mail/search", r#"{"query":"abc","Limit":1}"#),
+        ("calendar/freebusy", r#"["a","b",null,null,null]"#),
+        ("drive/search", r#"[null,null,null,null]"#),
+        ("mail/drafts", r#"{"to":[[null,"a@example.test"]]}"#),
+        (
+            "mail/send",
+            r#"{"cc":[{"email":"a@example.test","extra":1}]}"#,
+        ),
+        ("mail/organize", r#"{"messageIds":[],"mark_read":true}"#),
+        ("mail/trash", r#"{"messageIds":[],"unknown":false}"#),
+        (
+            "calendar/events",
+            r#"{"action":"create","attendees":[[null,"a@example.test",null]]}"#,
+        ),
+        (
+            "calendar/events",
+            r#"{"action":"create","attendees":[{"email":"a@example.test","extra":null}]}"#,
+        ),
+        ("drive/drafts", r#"{"content":"notes","node_id":1}"#),
+        (
+            "drive/share",
+            r#"{"spaceId":1,"role":"reader","extra":null}"#,
+        ),
+        ("drive/delete", r#"{"nodeId":"1","Permanent":true}"#),
+        ("chat/messages", r#"{"body":"text","channel_id":"1"}"#),
+    ] {
+        assert_invalid_agent_json(
+            client
+                .post(format!("{base}/api/v1/agent/{path}"))
+                .bearer_auth(raw_sja),
+            body.as_bytes(),
+        )
+        .await;
+    }
 
     // Replay of consumed single-use step-up MUST fail.
     let replay_resp = client
@@ -244,6 +342,8 @@ async fn agent_access_foundation_end_to_end() {
         .expect("list grants");
     assert_eq!(list_resp.status(), 200);
     let list_text = list_resp.text().await.expect("list text");
+    assert!(list_text.contains("CLI Agent"));
+    assert!(!list_text.contains("Unwanted change"));
     assert!(
         !list_text.contains(raw_sja),
         "list must never return secret token"
@@ -330,6 +430,119 @@ async fn agent_access_foundation_end_to_end() {
         .expect("tools array");
     assert!(tools.iter().any(|t| t["name"] == "agent_who_am_i"));
 
+    // MCP retains JSON-RPC error bodies, including an unknown id when the
+    // document cannot be parsed and a known id for invalid tool parameters.
+    let mcp = || {
+        client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(raw_sja)
+            .header("content-type", "application/json")
+    };
+    for body in [
+        br#"{"jsonrpc":"2.0","id":7,"method":"ping","m\u0065thod":"ping"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"x":0,"\u0078":1}}"#,
+        br#"{"jsonrpc":"2.0","id":7,"method":"ping","extra":"\uD800"}"#,
+        br#"{"jsonrpc":"2.0","id":7,"method":"ping"} {}"#,
+        b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"extra\":\"\xff\"}",
+    ] {
+        let response = mcp().body(body).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let rpc: Value = response.json().await.unwrap();
+        assert_eq!(rpc["jsonrpc"], "2.0");
+        assert_eq!(rpc["error"]["code"], -32700);
+        assert_eq!(rpc.get("id"), Some(&Value::Null));
+    }
+
+    let positional: Value = mcp().body(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"agent_who_am_i","arguments":[]}}"#
+    ).send().await.unwrap().json().await.unwrap();
+    assert_eq!(positional["id"], 7);
+    assert_eq!(positional["error"]["code"], -32602);
+
+    let tool_audit = "SELECT count(*) FROM agent_audit_log WHERE agent_grant_id=$1::text::uuid
+        AND tool_or_action IN ('mail_search','calendar_list','calendar_freebusy','calendar_propose_mutate')";
+    let before: i64 = owner
+        .query_one(tool_audit, &[&grant_id])
+        .await
+        .unwrap()
+        .get(0);
+
+    for (tool, args) in [
+        ("agent_who_am_i", json!({"unexpected":true})),
+        (
+            "mail_search",
+            json!({"unreadOnly":false,"unread_only":true}),
+        ),
+        ("mail_search", json!({"limit": 2147483648_i64})),
+        ("mail_search", json!({"hasAttachment":1})),
+        ("mail_search", json!({"after":" "})),
+        ("mail_search", json!({"before":"2026-02-30T01:01:01Z"})),
+        ("calendar_list", json!({"start":"today"})),
+        ("calendar_list", json!({"end":""})),
+        (
+            "calendar_freebusy",
+            json!({"start":" ","end":"2026-01-01T00:00:00Z"}),
+        ),
+        (
+            "calendar_freebusy",
+            json!({"start":"2026-01-01T00:00:00Z","end":"tomorrow"}),
+        ),
+        (
+            "calendar_propose_mutate",
+            json!({"action":"create","start":" "}),
+        ),
+        (
+            "mail_send",
+            json!({"to":[{"email":"a@example.test"}],"ttlSeconds":"later"}),
+        ),
+        ("mail_trash", json!({"messageIds":["1",{}]})),
+        ("drive_search", json!({"spaceIds":[1,false]})),
+        (
+            "mail_organize",
+            json!({"messageIds":["1"],"addTags":["x",3]}),
+        ),
+        ("mail_upsert_draft", json!({"to":[[null,"a@example.test"]]})),
+        (
+            "mail_send",
+            json!({"cc":[{"email":"a@example.test","extra":1}]}),
+        ),
+        (
+            "calendar_propose_mutate",
+            json!({"action":"create","attendees":[[null,"a@example.test",null]]}),
+        ),
+    ] {
+        let rpc: Value = mcp()
+            .body(
+                json!({
+                    "jsonrpc":"2.0", "id":8, "method":"tools/call",
+                    "params":{"name":tool,"arguments":args}
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rpc["id"], 8);
+        assert_eq!(rpc["result"]["isError"], true, "{tool}");
+        let detail: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(detail["error"], "invalid_arguments", "{tool}");
+    }
+
+    assert_eq!(
+        owner
+            .query_one(tool_audit, &[&grant_id])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        before,
+        "invalid arguments must not reach tool handlers"
+    );
+
     let sse_call_resp = client
         .post(format!("{base}/mcp"))
         .header("authorization", format!("Bearer {raw_sja}"))
@@ -340,7 +553,7 @@ async fn agent_access_foundation_end_to_end() {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": { "name": "agent_who_am_i", "arguments": {} }
+                "params": { "name": "agent_who_am_i", "arguments": {}, "_meta":{"progressToken":"read"} }
             })
             .to_string(),
         )
@@ -371,6 +584,46 @@ async fn agent_access_foundation_end_to_end() {
     let agent_me_json: Value = agent_me_resp.json().await.expect("agent/me json");
     assert_eq!(agent_me_json["userId"], user_id);
     assert_eq!(agent_me_json["grantId"], grant_id);
+
+    for (path, bearer) in [
+        ("actions?limit=1&%6cimit=2", access_token),
+        ("audit?limit=2147483648", access_token),
+        ("calendar/list?mailboxId=bad", raw_sja),
+        ("calendar/list?ownerEmail=a&ownerEmail=b", raw_sja),
+        ("chat/channels?limit=1;offset=0", raw_sja),
+        ("chat/channels?offset=9223372036854775808", raw_sja),
+        ("mail/threads/%FF", raw_sja),
+    ] {
+        let response = client
+            .get(format!("{base}/api/v1/agent/{path}"))
+            .bearer_auth(bearer)
+            .header("x-request-id", "agent-invalid-url")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+        assert_eq!(response.headers()["x-request-id"], "agent-invalid-url");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["status"], 400);
+    }
+
+    let head = client
+        .head(format!("{base}/mcp"))
+        .header("x-request-id", "agent-head")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 401);
+    assert_eq!(head.headers()["x-request-id"], "agent-head");
+    assert!(head.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("resource_metadata="));
+    assert!(head.bytes().await.unwrap().is_empty());
 
     // 5. Strict surface isolation: sja_ rejected on human/JMAP/settings; JWT rejected on /mcp & /agent/me.
     for human_path in [
@@ -501,6 +754,7 @@ async fn agent_access_foundation_end_to_end() {
         "expected multiple metadata-only audit rows: {audit_json}"
     );
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     // Restore toggle OFF cleanly.
     owner
         .execute(
@@ -509,6 +763,7 @@ async fn agent_access_foundation_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 async fn mint_grant_with_jwt(
@@ -926,7 +1181,6 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -1408,6 +1662,7 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         );
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     // Restore toggles cleanly.
     owner
         .execute(
@@ -1416,10 +1671,21 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 async fn spawn_agent_mock_s3(
     objects: std::collections::HashMap<String, Vec<u8>>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    agent_bucket(objects, None).await
+}
+
+async fn agent_bucket(
+    objects: std::collections::HashMap<String, Vec<u8>>,
+    invitations: Option<tokio::sync::mpsc::UnboundedSender<invitations::Upload>>,
 ) -> (
     std::net::SocketAddr,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -1448,11 +1714,13 @@ async fn spawn_agent_mock_s3(
             };
             let map = map.clone();
             let gets = gets_clone.clone();
+            let invitations = invitations.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let map = map.clone();
                     let gets = gets.clone();
+                    let invitations = invitations.clone();
                     async move {
                         let method = req.method().clone();
                         let path = req.uri().path().to_owned();
@@ -1495,6 +1763,24 @@ async fn spawn_agent_mock_s3(
                                 .unwrap());
                         }
                         if method == hyper::Method::PUT && path.starts_with("/mailblobs/") {
+                            if let (Some(uploads), Some(key)) =
+                                (invitations, path.strip_prefix("/mailblobs/imip/"))
+                            {
+                                let (accept, decision) = tokio::sync::oneshot::channel();
+                                uploads
+                                    .send(invitations::Upload {
+                                        key: format!("imip/{key}"),
+                                        body: body_bytes.clone(),
+                                        accept,
+                                    })
+                                    .expect("invitation observer");
+                                if !decision.await.unwrap_or(false) {
+                                    return Ok(Response::builder()
+                                        .status(403)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                }
+                            }
                             map.lock()
                                 .unwrap()
                                 .insert(path.clone(), body_bytes.to_vec());
@@ -1981,7 +2267,6 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -2378,6 +2663,7 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         );
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive_compliance', 'feature.chat')",
@@ -2385,6 +2671,7 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2695,7 +2982,6 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -2854,6 +3140,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
                     "name": "mail_upsert_draft",
                     "arguments": {
                         "draft_id": draft_id_str,
+                        "in_reply_to": inbox_msg_id.to_string(),
                         "subject": "Agent Draft 723 Updated",
                         "body_text": "AGENT_DRAFT_BODY_SECRET_723_V2"
                     }
@@ -2868,6 +3155,33 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .await
         .unwrap();
     assert_eq!(draft_mcp_update["result"]["isError"], false);
+
+    // A text edit preserves the parent selected through MCP. An explicit
+    // empty reference detaches the draft and restores its original thread.
+    for (change, expected_thread) in [
+        (
+            json!({"draftId": draft_id_str, "subject": "Still a reply"}),
+            json!(format!("th723-in-{nonce}")),
+        ),
+        (
+            json!({"draftId": draft_id_str, "inReplyTo": ""}),
+            draft_json["threadId"].clone(),
+        ),
+    ] {
+        let edited = client
+            .post(format!("{base}/api/v1/agent/mail/drafts"))
+            .header("authorization", format!("Bearer {alice_write_sja}"))
+            .header("content-type", "application/json")
+            .body(change.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edited.status(), 200);
+        assert_eq!(
+            edited.json::<Value>().await.unwrap()["threadId"],
+            expected_thread
+        );
+    }
 
     // Delegated mailbox: denied without allow_delegated_mailboxes, allowed with it.
     let deleg_denied = client
@@ -3251,6 +3565,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         );
     }
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive_compliance', 'feature.chat')",
@@ -3258,6 +3573,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3417,7 +3733,8 @@ async fn agent_pending_action_confirmation_flow_724() {
             .unwrap();
     }
 
-    let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
+    let (uploads, mut invitations) = tokio::sync::mpsc::unbounded_channel();
+    let (s3_addr, _) = agent_bucket(std::collections::HashMap::new(), Some(uploads)).await;
 
     // The same operator policy applies to Alice's Agent token and human confirmation.
     // The committed MMDB resolves the fixture client at 203.0.113.5 to US.
@@ -3449,7 +3766,6 @@ async fn agent_pending_action_confirmation_flow_724() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -3501,6 +3817,16 @@ async fn agent_pending_action_confirmation_flow_724() {
         false,
     )
     .await;
+    let (second_grant_token, _) = mint_grant_with_jwt(
+        &client,
+        &base,
+        &alice_jwt,
+        password,
+        "Alice Other Grant",
+        &["mail:act"],
+        false,
+    )
+    .await;
     let (bob_jwt, _, _) = login_and_mint_grant(
         &client,
         &base,
@@ -3520,6 +3846,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await
         .unwrap();
 
+    let before_stage = crate::common::operation_receipts(&owner).await.unwrap();
     // 1. MCP mail_send stages PendingAgentAction and returns -32042 URL-mode elicitation.
     let mcp_send: Value = client
         .post(format!("{base}/mcp"))
@@ -3590,6 +3917,21 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap();
     assert_eq!(bob_confirm_get.status(), 404);
 
+    // Invalid decisions must leave the action pending for its owner.
+    for decision in [
+        r#"["approve",null]"#,
+        r#"{"decision":"approve","Reason":"unexpected"}"#,
+        r#"{"decision":"approve","decision":"reject"}"#,
+    ] {
+        assert_invalid_agent_json(
+            client
+                .post(format!("{base}/api/v1/agent/confirm/{action_id}"))
+                .bearer_auth(&alice_jwt),
+            decision.as_bytes(),
+        )
+        .await;
+    }
+
     // 3. Agent polls status via REST GET /api/v1/agent/actions/{actionId} -> pending.
     let poll_pending: Value = client
         .get(format!("{base}/api/v1/agent/actions/{action_id}"))
@@ -3615,6 +3957,10 @@ async fn agent_pending_action_confirmation_flow_724() {
     assert_eq!(preview_resp["toolName"], "mail_send");
     assert_eq!(preview_resp["status"], "pending");
 
+    assert_eq!(
+        crate::common::operation_receipts(&owner).await.unwrap(),
+        before_stage
+    );
     let req1 = client
         .post(format!("{base}/api/v1/agent/confirm/{action_id}"))
         .header("authorization", format!("Bearer {alice_jwt}"))
@@ -3639,6 +3985,20 @@ async fn agent_pending_action_confirmation_flow_724() {
     let win_resp = if r1.status() == 200 { r1 } else { r2 };
     let win_json: Value = win_resp.json().await.unwrap();
     assert_eq!(win_json["status"], "executed");
+    let poll = |grant: &str| {
+        client
+            .get(format!("{base}/api/v1/agent/actions/{action_id}"))
+            .bearer_auth(grant)
+            .send()
+    };
+    let committed = poll(&alice_act_sja).await.unwrap();
+    assert_eq!(committed.status(), 200);
+    assert_eq!(
+        committed.json::<Value>().await.unwrap()["status"],
+        "executed"
+    );
+    assert_eq!(poll(&second_grant_token).await.unwrap().status(), 404);
+    execution::assert_effects(&owner, &alice_act_grant_id).await;
 
     // Verify dual-layer audit attribution on mailbox_audit_log + agent_audit_log.
     let mb_audit_grant: String = owner
@@ -3797,71 +4157,19 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap();
     let calendar_start: String = calendar_times.get(0);
     let calendar_end: String = calendar_times.get(1);
-    let cal_create_stage = client
-        .post(format!("{base}/api/v1/agent/calendar/events"))
-        .header("authorization", format!("Bearer {alice_act_sja}"))
-        .header("content-type", "application/json")
-        .body(
-            json!({
-                "action": "create",
-                "title": "Team Sync 724",
-                "start": calendar_start,
-                "end": calendar_end,
-                "attendees": [{"email": bob_email, "name": "Bob"}]
-            })
-            .to_string(),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cal_create_stage.status(), 202);
-    let cal_ticket: Value = cal_create_stage.json().await.unwrap();
-    let cal_action_id = cal_ticket["actionId"].as_str().unwrap();
-
-    let cal_approve: Value = client
-        .post(format!("{base}/api/v1/agent/confirm/{cal_action_id}"))
-        .header("authorization", format!("Bearer {alice_jwt}"))
-        .header("content-type", "application/json")
-        .header("sec-fetch-site", "same-origin")
-        .body(json!({"decision": "approve"}).to_string())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(cal_approve["status"], "executed");
-    let created_ev_id = cal_approve["resultSummary"]["eventId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let cal_cancel_stage = client
-        .post(format!("{base}/api/v1/agent/calendar/events"))
-        .header("authorization", format!("Bearer {alice_act_sja}"))
-        .header("content-type", "application/json")
-        .body(json!({"action": "cancel", "eventId": created_ev_id}).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cal_cancel_stage.status(), 202);
-    let cancel_ticket: Value = cal_cancel_stage.json().await.unwrap();
-    let cancel_approve: Value = client
-        .post(format!(
-            "{base}/api/v1/agent/confirm/{}",
-            cancel_ticket["actionId"].as_str().unwrap()
-        ))
-        .header("authorization", format!("Bearer {alice_jwt}"))
-        .header("content-type", "application/json")
-        .header("sec-fetch-site", "same-origin")
-        .body(json!({"decision": "approve"}).to_string())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(cancel_approve["status"], "executed");
+    invitations::Flow {
+        client: &client,
+        base: &base,
+        agent: &alice_act_sja,
+        human: &alice_jwt,
+        owner: &owner,
+        mailbox: alice_mb,
+        sender: &alice_email,
+        recipient: &bob_email,
+        uploads: &mut invitations,
+    }
+    .exercise(&calendar_start, &calendar_end)
+    .await;
 
     // 8. 10-pending limit + ScheduleRunner expiry/30d purge retaining audit + grant revoke cascade cancel.
     let mut staged_ids = Vec::new();
@@ -3991,6 +4299,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap()
         .get(0);
     assert_eq!(ent_status, "pending");
+    assert_eq!(poll(&alice_act_sja).await.unwrap().status(), 404);
     owner
         .execute(
             "SELECT public.set_app_entitlement($1, 'mail', TRUE, $1)",
@@ -4017,6 +4326,8 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap()
         .get(0);
     assert_eq!(open_after_revoke, 0);
+    assert_eq!(poll(&alice_act_sja).await.unwrap().status(), 401);
+    execution::assert_effects(&owner, &alice_act_grant_id).await;
     let cancelled_preview: Value = client
         .get(format!("{base}/api/v1/agent/confirm/{}", staged_ids[1]))
         .header("authorization", format!("Bearer {alice_jwt}"))
@@ -4063,6 +4374,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .get(0);
     assert!(audit_retained);
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
@@ -4084,6 +4396,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4382,7 +4695,6 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -4955,7 +5267,9 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         .unwrap()
         .get(0);
     assert!(chat_audit_ok);
+    execution::assert_effects(&owner, &alice_act_grant_id).await;
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.drive_compliance', 'feature.chat', 'feature.federation')",
@@ -4963,6 +5277,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }
 
 #[tokio::test]
@@ -5002,7 +5317,6 @@ async fn agent_pending_actions_list_and_session_capability_726() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -5180,6 +5494,36 @@ async fn agent_pending_actions_list_and_session_capability_726() {
     assert!(ids_1.contains(&alice_action_2.as_str()));
     assert_eq!(ids_1.len(), 2);
 
+    // The last row is malformed. Neither endpoint can substitute an empty payload.
+    let last = ids_1.last().unwrap();
+    let payload: String = owner
+        .query_one(
+            "SELECT payload::text FROM public.agent_pending_actions WHERE id=$1::text::uuid",
+            &[last],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let set_payload =
+        "UPDATE public.agent_pending_actions SET payload=$2::text::jsonb WHERE id=$1::text::uuid";
+    owner.execute(set_payload, &[last, &"[]"]).await.unwrap();
+    for path in [
+        "actions?status=pending".to_owned(),
+        format!("confirm/{last}"),
+    ] {
+        let failed = client
+            .get(format!("{base}/api/v1/agent/{path}"))
+            .bearer_auth(&alice_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), 503, "{path}");
+        let error = failed.json::<Value>().await.unwrap();
+        assert!(error.get("actions").is_none());
+        assert!(error.get("payload").is_none());
+    }
+    owner.execute(set_payload, &[last, &payload]).await.unwrap();
+
     // Reject one action -> pendingCount drops to 1.
     let rej = client
         .post(format!("{base}/api/v1/agent/confirm/{alice_action_1}"))
@@ -5228,6 +5572,7 @@ async fn agent_pending_actions_list_and_session_capability_726() {
         .unwrap();
     assert_eq!(list_3["pendingCount"], 0);
 
+    let finish_result = proc.finish_checked(&notify_sock).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
@@ -5235,4 +5580,5 @@ async fn agent_pending_actions_list_and_session_capability_726() {
         )
         .await
         .unwrap();
+    finish_result.expect("test host must stop cleanly");
 }

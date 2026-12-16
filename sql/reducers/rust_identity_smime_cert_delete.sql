@@ -2,7 +2,7 @@
 -- domain: p_user_id comes only from the verified actor, never a mailbox id.
 -- Opaque phase verdicts preserve Go's HTTP projections without exposing SQL
 -- details. The exception block rolls back the WHOLE delete/promote pair before
--- returning a failure; the Rust decoder also rolls back its outer receipt.
+-- returning a failure. The Rust decoder also rolls back its transaction.
 CREATE OR REPLACE FUNCTION rust_identity_smime_cert_delete(
     p_user_id bigint, p_cert_id bigint
 ) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$

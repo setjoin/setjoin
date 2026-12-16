@@ -1,0 +1,98 @@
+-- Lifecycle authority is evaluated after the request row lock, including
+-- for SECURITY DEFINER consumer wrappers.
+BEGIN;
+SELECT plan(33);
+SELECT mk_account('approval-owner') AS owner_mb, mk_account('approval-actor') AS actor_mb,
+       mk_account('approval-other') AS other_mb \gset
+SELECT user_id AS own FROM mailboxes WHERE id = :owner_mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :actor_mb \gset
+SELECT user_id AS other FROM mailboxes WHERE id = :other_mb \gset
+SELECT approval_request_create('guest.invite', :own, 'review', '{}', NULL, 'user', :actor, 60) AS req \gset
+SELECT approval_request_create('guest.invite', :own, 'boundary', '{}', NULL, 'user', :actor, 60) AS due \gset
+UPDATE approval_requests SET expires_at = now() WHERE id = :due;
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+SELECT consumer, :own, 'protected', '{}', 'user', :actor, now() + interval '1 hour'
+FROM unnest(ARRAY['identity.transition','mailbox.purge']) consumer;
+SELECT is((SELECT revision FROM approval_requests WHERE id = :req), 1::bigint, 'a new request starts at revision one');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_created'
+           AND payload::jsonb = jsonb_build_object('request_id', :req, 'consumer_type', 'guest.invite')),
+          1::bigint, 'creation retains the existing notification contract');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :other::text, true);
+SELECT throws_ok(format('SELECT guest_invite_approval_decide(%s,%s,''deny'',NULL)', :req, :actor),
+          'BZ107', NULL, 'a different principal cannot act through a worker-owned consumer');
+SELECT set_config('app.current_user_id', :actor::text, true);
+SELECT throws_ok(format('SELECT approval_decide(%s,%s,''approve'',NULL)', :due, :actor),
+          'BZ108', NULL, 'decision refuses expiry equality before a sweep');
+SELECT throws_ok(format('SELECT approval_decide(%s,%s,''deny'',NULL)', id, :actor),
+          'BZ108', NULL, consumer_type || ' requires its dedicated decision')
+  FROM approval_requests WHERE subject = 'protected' AND requester_user_id = :own;
+SELECT throws_ok(format('SELECT %I(%s,%s,''deny'',NULL)', fn, :req, :actor),
+                 'BZ108', NULL, fn || ' cannot deny a different consumer')
+  FROM unnest(ARRAY['rbac_approval_decide','drive_export_approval_decide','drive_share_approval_decide',
+                    'group_moderation_approval_decide','mail_external_approval_decide']) fn;
+SELECT set_config('app.current_user_id', :own::text, true);
+SELECT throws_ok(format('SELECT approval_request_cancel(%s,%s)', :due, :own),
+          'BZ125', NULL, 'cancel refuses expiry equality');
+SELECT throws_ok(format('SELECT approval_request_cancel(%s,%s)', id, :own),
+          'BZ125', NULL, consumer_type || ' requires its dedicated cancellation')
+  FROM approval_requests WHERE subject = 'protected' AND requester_user_id = :own;
+SELECT throws_ok('SELECT approval_expire_due()', '42501', NULL, 'the sweep requires worker authority');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM approval_requests WHERE requester_user_id = :own AND status = 'pending'),
+          4::bigint, 'denials do not decide, apply or cancel any requests');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_request' AND target_id = :req
+             AND action <> 'approval_created'), 0::bigint, 'denials leave no other audit for this request');
+UPDATE users SET enabled = false WHERE id = :actor;
+SELECT throws_ok(format('SELECT approval_decide(%s,%s,''deny'',NULL)', :req, :actor),
+          'BZ107', NULL, 'disabled reviewer cannot decide');
+UPDATE users SET enabled = true WHERE id = :actor;
+CREATE FUNCTION pg_temp.fail_decision_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'late approval event fault';
+END;
+$$;
+CREATE TRIGGER fail_decision_enqueue AFTER INSERT ON notify_intents
+  FOR EACH ROW WHEN (NEW.channel IN ('approval_created','approval_decided'))
+  EXECUTE FUNCTION pg_temp.fail_decision_enqueue();
+SELECT set_config('app.current_user_id', :actor::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT guest_invite_approval_decide(%s,%s,''deny'',NULL)', :req, :actor),
+                 'P0001', 'late approval event fault', 'queue failure rejects a decision');
+SELECT set_config('app.current_user_id', :own::text, true);
+SELECT throws_ok(format('SELECT approval_request_cancel(%s,%s)', :req, :own),
+                 'P0001', 'late approval event fault', 'queue failure rejects a cancellation');
+SELECT throws_ok(format('SELECT approval_request_create(''guest.invite'',%s,''fault'',''{}'',NULL,''user'',%s,60)', :own, :actor),
+                 'P0001', 'late approval event fault', 'queue failure rejects a creation');
+RESET ROLE;
+SELECT throws_ok('SELECT approval_expire_due()', 'P0001', 'late approval event fault',
+                 'queue failure rejects the worker expiry');
+DROP TRIGGER fail_decision_enqueue ON notify_intents;
+SELECT is((SELECT count(*) FROM approval_requests WHERE requester_user_id = :own AND status = 'pending'),
+          4::bigint, 'failed commands leave all existing requests pending and create none');
+SELECT is((SELECT revision FROM approval_requests WHERE id = :req), 1::bigint,
+          'failed commands do not move the live request revision');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_request'
+             AND target_id IN (:req,:due)), 2::bigint, 'only the two initial creation audits survive');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_decided'),
+          0::bigint, 'failed decisions, cancellation and expiry leave no notification');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_created'),
+          2::bigint, 'failed creation leaves only the original notifications');
+SELECT set_config('app.current_user_id', :actor::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT status FROM guest_invite_approval_decide(:req, :actor, 'deny', NULL)),
+          'denied', 'assigned active reviewer can deny via the matching consumer');
+SELECT throws_ok(format('SELECT guest_invite_approval_decide(%s,%s,''approve'',NULL)', :req, :actor),
+          'BZ108', NULL, 'a second request cannot reverse the first decision');
+RESET ROLE;
+SELECT is((SELECT revision FROM approval_requests WHERE id = :req), 2::bigint,
+          'only a single decision advances the revision');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_request' AND target_id = :req
+             AND action = 'approval_denied' AND user_id = :actor), 1::bigint, 'verified decision actor audited once');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_decided'
+             AND payload::jsonb = jsonb_build_object('request_id', :req, 'status', 'denied')),
+          1::bigint, 'exactly one decision intent retains its existing shape');
+SELECT is((SELECT status FROM approval_requests WHERE id = :due), 'pending', 'only the expiry worker resolves due requests');
+SELECT * FROM finish();
+ROLLBACK;

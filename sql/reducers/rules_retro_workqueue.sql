@@ -39,6 +39,7 @@ DECLARE
     v_expected_seq INT;
     v_mailbox_id BIGINT;
     v_batch_cap INT;
+    v_needs_trust BOOLEAN;
     v_msg RECORD;
     v_chunk_done INT := 0;
     v_last_received_at TIMESTAMPTZ;
@@ -58,7 +59,8 @@ BEGIN
     SELECT * INTO v_item FROM public.work_items WHERE id = p_work_item_id FOR UPDATE;
     IF NOT FOUND OR v_item.kind <> 'rules.retro_chunk' OR v_item.status <> 'leased'
        OR v_item.claim_generation IS DISTINCT FROM p_claim_generation
-       OR v_item.locked_by IS DISTINCT FROM p_worker_id THEN
+       OR v_item.locked_by IS DISTINCT FROM p_worker_id
+       OR v_item.lease_expires_at IS NULL OR v_item.lease_expires_at <= clock_timestamp() THEN
         RETURN jsonb_build_object('status', 'lease_lost');
     END IF;
 
@@ -97,22 +99,38 @@ BEGIN
 
     IF v_status IS NULL THEN
         v_batch_cap := LEAST(p_chunk_limit, GREATEST(0, 5000 - v_sweep.processed));
+        SELECT EXISTS (
+            SELECT 1 FROM public.rules r
+             WHERE r.mailbox_id = v_mailbox_id AND NOT r.is_transport_rule AND r.enabled
+               AND r.run_on IN ('server','both')
+               AND (v_sweep.apply_all OR r.id = v_sweep.target_rule_id)
+               AND r.conditions @? '$.** ? (@.field == "protected")'
+        ) INTO v_needs_trust;
         FOR v_msg IN
-            SELECT id, received_at FROM public.messages
-             WHERE mailbox_id = v_mailbox_id
-               AND (v_sweep.cutoff_at IS NULL OR received_at >= v_sweep.cutoff_at)
-               AND received_at <= v_sweep.upper_bound_at
-               AND (v_sweep.cursor_received_at IS NULL
-                    OR (received_at, id) < (v_sweep.cursor_received_at, v_sweep.cursor_message_id))
-             ORDER BY received_at DESC, id DESC
-             LIMIT v_batch_cap + 1
+            WITH batch AS MATERIALIZED (
+                SELECT id, received_at, from_addr FROM public.messages
+                 WHERE mailbox_id = v_mailbox_id
+                   AND (v_sweep.cutoff_at IS NULL OR received_at >= v_sweep.cutoff_at)
+                   AND received_at <= v_sweep.upper_bound_at
+                   AND (v_sweep.cursor_received_at IS NULL
+                        OR (received_at, id) < (v_sweep.cursor_received_at, v_sweep.cursor_message_id))
+                 ORDER BY received_at DESC, id DESC
+                 LIMIT v_batch_cap + 1
+            ), trusted AS MATERIALIZED (
+                SELECT sender FROM public.rule_trusted_senders(v_mailbox_id,
+                    ARRAY(SELECT DISTINCT from_addr FROM batch))
+                 WHERE v_needs_trust
+            )
+            SELECT b.id, b.received_at, CASE WHEN v_needs_trust THEN t.sender IS NOT NULL END AS trusted
+              FROM batch b LEFT JOIN trusted t ON t.sender = lower(btrim(b.from_addr))
+             ORDER BY b.received_at DESC, b.id DESC
         LOOP
             IF v_chunk_done = v_batch_cap THEN
                 v_more := TRUE;
                 EXIT;
             END IF;
             PERFORM public.apply_rules(
-                v_msg.id, v_msg.received_at, v_mailbox_id, 'server', TRUE, v_sweep.target_rule_id);
+                v_msg.id, v_msg.received_at, v_mailbox_id, 'server', TRUE, v_sweep.target_rule_id, v_sweep_id, v_msg.trusted);
             v_chunk_done := v_chunk_done + 1;
             v_last_received_at := v_msg.received_at;
             v_last_id := v_msg.id;
@@ -139,7 +157,10 @@ BEGIN
         END IF;
     END IF;
 
-    IF NOT public.work_queue_complete(p_work_item_id, v_item.claim_generation, p_worker_id) THEN
+    -- The row lock fences reclamation but cannot extend the lease. Roll
+    -- back the actions, evidence, cursor and successor if time ran out.
+    IF v_item.lease_expires_at <= clock_timestamp()
+       OR NOT public.work_queue_complete(p_work_item_id, v_item.claim_generation, p_worker_id) THEN
         RAISE EXCEPTION 'rules_retro_execute_chunk: work_queue_complete fence lost';
     END IF;
     RETURN jsonb_build_object('status', v_status);

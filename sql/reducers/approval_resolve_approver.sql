@@ -24,13 +24,18 @@ BEGIN
     v_out_kind := 'user';
     v_out_ref  := (p_approver_spec->>'user_id')::bigint;
 
+  ELSIF v_kind = 'default_admin' THEN
+    v_out_kind := 'user';
+    SELECT (value#>>'{}')::bigint INTO v_out_ref
+      FROM public.system_config WHERE key = 'approval.default_approver_user_id';
+
   ELSIF v_kind = 'role_group' THEN
     v_out_kind := 'role_group';
     v_out_ref  := (p_approver_spec->>'role_group_id')::bigint;
 
   ELSE
-    -- kind = 'manager' (or any unknown kind — same fail-closed path): look up the
-    -- requester's direct manager.
+    -- Manager is also the historical fail-closed path for unrecognized root
+    -- kinds. An old root skip never becomes an effective exemption.
     SELECT manager_id INTO v_manager FROM users WHERE id = p_requester;
     IF v_manager IS NOT NULL THEN
       v_out_kind := 'user';

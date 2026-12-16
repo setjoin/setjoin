@@ -1,4 +1,4 @@
-//! Telemetry report data shape (DB ingest lives in `bins/gateway/src/telemetry.rs`).
+//! Telemetry report data shape (DB ingest lives in `crates/http-adapters/src/telemetry.rs`).
 use std::collections::BTreeMap;
 
 pub struct Report {

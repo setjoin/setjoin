@@ -108,7 +108,6 @@ pub(super) fn execute(
         "eap" => eap(api, o, action, args),
         "mailbox" => mailbox(api, o, action, args),
         "audit" => audit(api, o, action, args),
-        "upgrade" => upgrade(api, o, action, args),
         "quarantine" => quarantine(api, o, action, args),
         "feature" => feature(api, o, action, args),
         "device" => device(api, o, action, args),
@@ -342,7 +341,7 @@ fn policy_template(api: &Api, o: &Options, args: &[String]) -> Result<(), Failur
             .request("GET", "/admin/mam/policies", None, true)
             .map_err(|e| format!("failed to fetch policies: {e}"))?;
         let path = dir.join(format!("{name}.json"));
-        private_write(&path, crate::client::go_json(&v, true).as_bytes(), 0o600)?;
+        private_write(&path, crate::client::json_text(&v, true).as_bytes(), 0o600)?;
         if !o.quiet {
             println!("Template saved: {}", path.display());
         }
@@ -381,10 +380,11 @@ fn policy_template(api: &Api, o: &Options, args: &[String]) -> Result<(), Failur
             format!(
                 "read template {name}: open {}: {}",
                 path.display(),
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
-        let v: Value = serde_json::from_str(&raw).map_err(|e| format!("parse template: {e}"))?;
+        let v: Value =
+            crate::offline::strict(raw.as_bytes()).map_err(|e| format!("parse template: {e}"))?;
         let mut policies = serde_json::Map::new();
         for p in array(&v["global"]) {
             if !text(p, "policy_key").is_empty() {
@@ -408,7 +408,7 @@ fn policy_template(api: &Api, o: &Options, args: &[String]) -> Result<(), Failur
         }
         for p in array(&v["groups"]) {
             if !text(p, "group_type").is_empty() && !text(p, "policy_key").is_empty() {
-                let _=api.request("PUT","/admin/mam/policies/group",Some(serde_json::json!({"group_type":text(p,"group_type"),"group_id":crate::client::go_value(&p["group_id"]).parse::<i64>().unwrap_or(0),"policies":{text(p,"policy_key"):text(p,"policy_value")}})),true);
+                let _=api.request("PUT","/admin/mam/policies/group",Some(serde_json::json!({"group_type":text(p,"group_type"),"group_id":crate::client::display_value(&p["group_id"]).parse::<i64>().unwrap_or(0),"policies":{text(p,"policy_key"):text(p,"policy_value")}})),true);
             }
         }
         if !o.quiet {
@@ -595,187 +595,8 @@ pub(super) fn owns(cmd: &str) -> bool {
     }
     matches!(
         cmd,
-        "feature"
-            | "device"
-            | "policy"
-            | "quarantine"
-            | "upgrade"
-            | "audit"
-            | "mailbox"
-            | "eap"
-            | "ca"
+        "feature" | "device" | "policy" | "quarantine" | "audit" | "mailbox" | "eap" | "ca"
     )
-}
-
-fn upgrade(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
-    if action == "status" {
-        let v = api.with_headers("GET", "/admin/system/upgrades", None, true, &[], 2 << 20)?;
-        o.output(&v);
-        return Ok(());
-    }
-    if action == "history" {
-        let v = api.with_headers("GET", "/admin/system/upgrades", None, true, &[], 2 << 20)?;
-        if o.json {
-            o.output(&v["history"]);
-        } else {
-            for t in array(&v["history"]) {
-                println!(
-                    "{}  {}  {}  {}",
-                    crate::client::go_value(&t["createdAt"]),
-                    crate::client::go_value(&t["intentId"]),
-                    crate::client::go_value(&t["releaseId"]),
-                    crate::client::go_value(&t["state"])
-                );
-            }
-        }
-        return Ok(());
-    }
-    if action == "watch" {
-        let id = canonical(
-            &need(
-                args,
-                1,
-                "usage: mailctl upgrade watch <intent-id> [--interval 2s] [--timeout 10m]",
-            )?[0],
-        )?;
-        let fs = crate::flags::parse(
-            "upgrade watch",
-            &args[1..],
-            &["interval", "timeout"],
-            &[],
-            false,
-        );
-        let interval = duration(if fs.set("interval") {
-            fs.get("interval")
-        } else {
-            "2s"
-        });
-        let timeout = duration(if fs.set("timeout") {
-            fs.get("timeout")
-        } else {
-            "10m"
-        });
-        if !fs.positional.is_empty()
-            || interval.is_none_or(|d| d.as_secs_f64() < 0.25 || d.as_secs() > 60)
-            || timeout.is_none_or(|d| d.is_zero() || d.as_secs() > 86400)
-        {
-            return Err("invalid watch interval or timeout".into());
-        }
-        let interval = interval.unwrap();
-        let timeout = timeout.unwrap();
-        let deadline = std::time::Instant::now() + timeout;
-        let mut prior = String::new();
-        loop {
-            let v = api.with_headers(
-                "GET",
-                &format!("/admin/system/upgrades/intents/{id}"),
-                None,
-                true,
-                &[],
-                1 << 20,
-            )?;
-            let state = text(&v, "state");
-            if state != prior {
-                if o.json {
-                    o.output(&v);
-                } else {
-                    println!("{}  {state}", crate::client::go_value(&v["updatedAt"]));
-                }
-                prior = state.into();
-            }
-            if [
-                "verified",
-                "rolled_back",
-                "failed",
-                "recovery_required",
-                "cancelled",
-                "expired",
-            ]
-            .contains(&state)
-            {
-                return if ["verified", "rolled_back", "cancelled"].contains(&state) {
-                    Ok(())
-                } else {
-                    Err(format!("upgrade reached terminal state {state}").into())
-                };
-            }
-            if std::time::Instant::now() + interval > deadline {
-                return Err(
-                    format!("upgrade watch timed out after {}", duration_text(timeout)).into(),
-                );
-            }
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "synchronous mailctl CLI upgrade watch polling loop"
-            )]
-            std::thread::sleep(interval);
-        }
-    }
-    if action == "cancel" {
-        let id = canonical(
-            &need(
-                args,
-                1,
-                "usage: mailctl upgrade cancel <intent-id> --generation <n> --reason <text>",
-            )?[0],
-        )?;
-        let fs = crate::flags::parse(
-            "upgrade cancel",
-            &args[1..],
-            &["generation", "reason"],
-            &[],
-            false,
-        );
-        if !fs.positional.is_empty() {
-            return Err("invalid cancel arguments".into());
-        }
-        canonical(fs.get("generation")).map_err(|_| "invalid --generation")?;
-        let reason = fs.get("reason");
-        if reason.len() < 8 || reason.len() > 1024 {
-            return Err("--reason must contain 8-1024 characters".into());
-        }
-        let v = api.with_headers(
-            "POST",
-            &format!("/admin/system/upgrades/intents/{id}/cancel"),
-            Some(serde_json::json!({"expectedGeneration":fs.get("generation"),"reason":reason})),
-            true,
-            &[("X-Audit-Reason", reason.into())],
-            0,
-        )?;
-        o.output(&v);
-        return Ok(());
-    }
-    if action == "diagnostics" {
-        let id = canonical(
-            &need(
-                args,
-                1,
-                "usage: mailctl upgrade diagnostics <intent-id> --output <file>",
-            )?[0],
-        )?;
-        let fs = crate::flags::parse("upgrade diagnostics", &args[1..], &["output"], &[], false);
-        if !fs.positional.is_empty() || fs.get("output").is_empty() {
-            return Err("--output is required".into());
-        }
-        let v = api.with_headers(
-            "GET",
-            &format!("/admin/system/upgrades/intents/{id}/diagnostics"),
-            None,
-            true,
-            &[],
-            1 << 20,
-        )?;
-        let data = format!("{}\n", crate::client::go_json(&v, true));
-        publish_new(fs.get("output"), data.as_bytes())
-            .map_err(|e| format!("write diagnostics output: {e}"))?;
-        println!("Sanitized diagnostics written to {}", fs.get("output"));
-        return Ok(());
-    }
-    // upgrade actions
-    Err(format!(
-        "unknown upgrade action: {action} (try: status, watch, cancel, history, diagnostics)"
-    )
-    .into())
 }
 
 fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
@@ -787,10 +608,7 @@ fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fa
         } else {
             let path = fs.get("out");
             let mut file = std::fs::File::create(path).map_err(|e| {
-                format!(
-                    "create {path}: open {path}: {}",
-                    crate::flags::go_io_error(&e)
-                )
+                format!("create {path}: open {path}: {}", crate::flags::io_error(&e))
             })?;
             std::io::copy(&mut resp, &mut file).map_err(|e| format!("write: {e}"))?;
             println!("Audit log exported to {path}");
@@ -851,16 +669,6 @@ fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fa
     Err(format!("unknown audit action: {action} (try: export, verify-chain)").into())
 }
 
-fn canonical(raw: &str) -> Result<String, Failure> {
-    if raw
-        .parse::<i64>()
-        .is_ok_and(|n| n > 0 && n.to_string() == raw)
-    {
-        Ok(raw.into())
-    } else {
-        Err(format!("invalid decimal identifier {raw:?}").into())
-    }
-}
 pub(super) fn duration(raw: &str) -> Option<std::time::Duration> {
     let mut s = raw;
     let mut total = 0.0;
@@ -928,7 +736,7 @@ pub(super) fn publish_new(path: &str, data: &[u8]) -> Result<(), Failure> {
             format!(
                 "create temporary private artifact: open {}: {}",
                 temp.display(),
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
     struct Cleanup(std::path::PathBuf);
@@ -944,14 +752,14 @@ pub(super) fn publish_new(path: &str, data: &[u8]) -> Result<(), Failure> {
         format!(
             "write temporary private artifact: write {}: {}",
             temp.display(),
-            crate::flags::go_io_error(&e)
+            crate::flags::io_error(&e)
         )
     })?;
     f.sync_all().map_err(|e| {
         format!(
             "sync temporary private artifact: sync {}: {}",
             temp.display(),
-            crate::flags::go_io_error(&e)
+            crate::flags::io_error(&e)
         )
     })?;
     drop(f);
@@ -959,7 +767,7 @@ pub(super) fn publish_new(path: &str, data: &[u8]) -> Result<(), Failure> {
         format!(
             "publish new private artifact: link {} {path}: {}",
             temp.display(),
-            crate::flags::go_io_error(&e)
+            crate::flags::io_error(&e)
         )
     })?;
     std::fs::remove_file(&temp).map_err(|e| format!("temporary artifact cleanup failed: {e}"))?;
@@ -976,10 +784,7 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
         }
         let v = api.with_headers("GET", "/admin/mailboxes/retained", None, true, &[], 1 << 20)?;
         if !v.is_array() && !v.is_null() {
-            return Err(
-                "json: cannot unmarshal object into Go value of type []map[string]interface {}"
-                    .into(),
-            );
+            return Err("invalid response: expected an array of retained mailboxes".into());
         }
         o.output(&v);
         return Ok(());
@@ -1510,7 +1315,8 @@ fn eap_fields(f: &crate::flags::Flags, body: &mut Value) -> Result<(), Failure> 
         ("cond-ad-ou", "condAdOu"),
     ] {
         if !f.get(k).is_empty() {
-            body[out] = serde_json::from_str(f.get(k)).map_err(|e| format!("marshal: {e}"))?;
+            body[out] =
+                crate::offline::strict(f.get(k).as_bytes()).map_err(|e| format!("marshal: {e}"))?;
         }
     }
     if !f.get("duplicate-resolution").is_empty() {
@@ -1520,20 +1326,7 @@ fn eap_fields(f: &crate::flags::Flags, body: &mut Value) -> Result<(), Failure> 
 }
 
 fn decimal(raw: &str, label: &str) -> Result<i64, Failure> {
-    raw.parse::<i64>().map_err(|e| {
-        format!(
-            "invalid {label} {raw:?}: strconv.ParseInt: parsing {raw:?}: {}",
-            if matches!(
-                e.kind(),
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
-            ) {
-                "value out of range"
-            } else {
-                "invalid syntax"
-            }
-        )
-        .into()
-    })
+    crate::flags::decimal(raw, label).map_err(Failure::from)
 }
 
 fn ca(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
@@ -2029,8 +1822,7 @@ fn ca_state(state: &str, alias: &str) -> String {
     }
 }
 pub(super) fn json_arg(raw: &str, prefix: &str) -> Result<Value, Failure> {
-    serde_json::from_str(raw)
-        .map_err(|e| format!("{prefix}{}", crate::client::json_error(raw, &e, false)).into())
+    crate::offline::strict(raw.as_bytes()).map_err(|e| format!("{prefix}{e}").into())
 }
 
 fn ca_exit(e: Failure) -> Failure {
@@ -2057,13 +1849,8 @@ pub(super) fn read_path(path: &str) -> Result<String, Failure> {
             .map_err(|e| e.to_string())?;
         Ok(s)
     } else {
-        std::fs::read_to_string(path).map_err(|e| {
-            format!(
-                "read {path}: open {path}: {}",
-                crate::flags::go_io_error(&e)
-            )
-            .into()
-        })
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("read {path}: open {path}: {}", crate::flags::io_error(&e)).into())
     }
 }
 fn read_document(f: &crate::flags::Flags, read_doc: bool) -> Result<String, Failure> {
@@ -2106,14 +1893,11 @@ fn ca_diff(api: &Api, args: &[String]) -> Result<(), Failure> {
 }
 
 fn json_always(v: &Value) {
-    println!("{}", crate::client::go_json_generic(v, true));
+    println!("{}", crate::client::json_text(v, true));
 }
 
 pub(super) fn compact_json(raw: &str) -> Result<String, Failure> {
-    json_arg(
-        raw,
-        "marshal: error calling MarshalJSON for type json.RawMessage: ",
-    )?;
+    json_arg(raw, "invalid JSON: ")?;
     let mut out = String::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -2134,12 +1918,7 @@ pub(super) fn compact_json(raw: &str) -> Result<String, Failure> {
             out.push(c);
         }
     }
-    Ok(out
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
+    Ok(out)
 }
 pub(super) fn raw_map(body: &Value, fields: &[(&str, &str)]) -> Result<String, Failure> {
     let mut entries = Vec::new();
@@ -2150,11 +1929,11 @@ pub(super) fn raw_map(body: &Value, fields: &[(&str, &str)]) -> Result<String, F
             .map(|(_, raw)| *raw);
         let value = match raw {
             Some(s) => compact_json(s)?,
-            None => crate::client::go_json(v, false),
+            None => crate::client::json_text(v, false),
         };
         entries.push(format!(
             "{}:{value}",
-            crate::client::go_json(&k.clone().into(), false)
+            crate::client::json_text(&k.clone().into(), false)
         ));
     }
     Ok(format!("{{{}}}", entries.join(",")))
@@ -2467,7 +2246,7 @@ pub(super) fn wire_request(
         method,
         path,
         Some("application/json"),
-        body.map(|v| crate::client::go_json(&v, false).into_bytes()),
+        body.map(|v| crate::client::json_text(&v, false).into_bytes()),
         headers,
         limit,
     )?;
@@ -2475,25 +2254,18 @@ pub(super) fn wire_request(
 }
 pub(super) fn wire_decode(shape: &str, raw: &[u8]) -> Result<(Value, String), Failure> {
     let s = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+    let original: Value =
+        crate::offline::strict(raw).map_err(|e| format!("invalid JSON response: {e}"))?;
     let ordered = crate::wire_b::json(shape, s)?;
     let mut value = serde_json::from_str(&ordered).unwrap();
-    let original: Value = serde_json::from_slice(raw).unwrap();
     restore_empty_collections(&mut value, &original);
     Ok((value, ordered))
 }
 pub(super) fn wire_output(o: &Options, ordered: &str) {
     if !o.quiet {
-        println!("{}", escape_json_text(ordered));
+        println!("{ordered}");
     }
 }
-pub(super) fn escape_json_text(s: &str) -> String {
-    s.replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
 fn approval_key(v: &Value) -> String {
     format!("{}\0{}", text(v, "consumerType"), text(v, "name"))
 }
@@ -2589,7 +2361,7 @@ fn terminal_password() -> Result<String, Failure> {
     }
     let mut old = std::mem::MaybeUninit::<libc::termios>::uninit();
     if unsafe { libc::tcgetattr(libc::STDIN_FILENO, old.as_mut_ptr()) } != 0 {
-        return Err(crate::flags::go_io_error(&std::io::Error::last_os_error())
+        return Err(crate::flags::io_error(&std::io::Error::last_os_error())
             .replace(
                 "Inappropriate ioctl for device (os error 25)",
                 "inappropriate ioctl for device",
@@ -2884,7 +2656,7 @@ fn role(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fai
         }
         let s = crate::wire_b::json(
             "roleExport",
-            &crate::client::go_json(&serde_json::json!({"roles":entries}), false),
+            &crate::client::json_text(&serde_json::json!({"roles":entries}), false),
         )?;
         wire_output(&Options::default(), &s);
         return Ok(());
@@ -3272,93 +3044,16 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
             serde_json::json!({"expectedGeneration":generation,"qualificationId":f.get("qualification"),"scope":scope}),
         );
     }
-    if action == "install" {
-        let f = crate::flags::parse(
-            "office install",
-            args,
-            &[
-                "provider",
-                "generation",
-                "profile",
-                "ingress",
-                "reason",
-                "idempotency-key",
-            ],
-            &[],
-            false,
-        );
-        let generation = f.get("generation").parse::<i64>().unwrap_or(0);
-        if !f.positional.is_empty() || generation <= 0 {
-            return Err("usage: mailctl office install --generation N --profile managed-customer-proxy --ingress JSON --reason TEXT --yes".into());
-        }
-        if !o.yes {
-            return Err(
-                "managed CODE installation changes the local container runtime; re-run with --yes"
-                    .into(),
-            );
-        }
-        let key = if f.get("idempotency-key").is_empty() {
-            new_uuid()?
-        } else {
-            f.get("idempotency-key").into()
-        };
-        if uuid(&key).is_none_or(|s| s != key) {
-            return Err("--idempotency-key must be one canonical UUID".into());
-        }
-        let ingress = json_object(
-            flag_default(&f, "ingress", "{}"),
-            "--ingress must be a JSON object: ",
-        )?;
-        return office_mutation(
-            api,
-            o,
-            "POST",
-            "/admin/apps/collabora-code/operations",
-            f.get("reason"),
-            &key,
-            serde_json::json!({"kind":"install","providerId":flag_default(&f,"provider","collabora"),"expectedProviderGeneration":generation,"idempotencyKey":key,"request":{"profile":flag_default(&f,"profile","managed-customer-proxy"),"ingress":ingress,"catalogRevision":1}}),
-        );
-    }
-    if action == "recover" {
-        let f = crate::flags::parse(
-            "office recover",
-            args,
-            &["operation", "generation", "reason"],
-            &[],
-            false,
-        );
-        let generation = f.get("generation").parse::<i64>().unwrap_or(0);
-        if !f.positional.is_empty() || generation <= 0 {
-            return Err(
-                "usage: mailctl office recover --operation UUID --generation N --reason TEXT --yes"
-                    .into(),
-            );
-        }
-        let operation = f.get("operation");
-        if uuid(operation).is_none_or(|s| s != operation) {
-            return Err("--operation must be one canonical UUID".into());
-        }
-        if !o.yes {
-            return Err(
-                "managed CODE recovery re-inventories local runtime state; re-run with --yes"
-                    .into(),
-            );
-        }
-        return office_mutation(
-            api,
-            o,
-            "POST",
-            &format!("/admin/apps/collabora-code/operations/{operation}/recover"),
-            f.get("reason"),
-            "",
-            serde_json::json!({"expectedGeneration":generation}),
-        );
+    if action == "install" || action == "recover" {
+        return Err(format!(
+            "managed Office {action} is retired under ARCH-042; configure an external provider with `mailctl office configure`, `qualify`, and `activate`"
+        ).into());
     }
     if action == "doctor" || action == "diagnostics" {
         return office_report(api, o, action, args);
     }
     // office actions
-    Err(format!("unknown office action: {action} (try: doctor, diagnostics, status, configure, qualify, activate, install, recover)").into())
+    Err(format!("unknown office action: {action} (try: doctor, diagnostics, status, configure, qualify, activate)").into())
 }
 
 pub(super) fn flag_default<'a>(f: &'a crate::flags::Flags, key: &str, default: &'a str) -> &'a str {
@@ -3399,10 +3094,7 @@ fn json_object(raw: &str, prefix: &str) -> Result<Value, Failure> {
         } else {
             "string"
         };
-        return Err(format!(
-            "{prefix}json: cannot unmarshal {ty} into Go value of type map[string]interface {{}}"
-        )
-        .into());
+        return Err(format!("{prefix}expected a JSON object, got {ty}").into());
     }
     Ok(v)
 }
@@ -3539,7 +3231,7 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
             } else {
                 "officeDiagnosticsReport"
             },
-            &crate::client::go_json(&doc, false),
+            &crate::client::json_text(&doc, false),
         )?;
         wire_output(o, &ordered);
     } else if !o.quiet {
@@ -3631,7 +3323,7 @@ fn on_off(value: bool) -> &'static str {
     }
 }
 
-// Go's MarshalIndent formats embedded RawMessage values too; serde emits them verbatim.
+// RawValue preserves field order. Indent the embedded fields for operator reports.
 pub(super) fn ordered_pretty(raw: &str) -> String {
     let compact = compact_json(raw).expect("serialized JSON is valid");
     let chars = compact.chars().collect::<Vec<_>>();

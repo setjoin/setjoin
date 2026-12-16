@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""lane-binaries.py LIST_JSON: print {binary-id: binary-path} from `cargo nextest list
---message-format json` (the build job's list). The shards extract the archive to the same
-absolute target dir, so these paths are valid there; the adequacy gate launches them directly."""
+"""Emit the exact executable map for the build job's nextest list."""
+
 import json
 import sys
+from pathlib import Path
 
-document = json.load(open(sys.argv[1]))
-print(json.dumps({binary: suite["binary-path"] for binary, suite in sorted(document["rust-suites"].items())}, indent=1))
+from lane_selection import read_list
+
+try:
+    _, binaries = read_list(Path(sys.argv[1]))
+    print(json.dumps(binaries, sort_keys=True, indent=1))
+except (OSError, TypeError, ValueError) as error:
+    raise SystemExit(f"lane-binaries: {error}")

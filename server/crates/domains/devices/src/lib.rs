@@ -6,7 +6,7 @@
 //! the domain scope are resolved live from the governed grants via
 //! `AdminPrincipal` / `AdminPermissionProof`.
 #![forbid(unsafe_code)]
-pub mod gojson;
+pub mod input;
 pub mod lockdown;
 pub mod mam;
 pub mod mdm;
@@ -21,7 +21,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F07";
@@ -62,13 +62,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -91,7 +84,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -104,12 +96,11 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).expect("string")
 }
 pub(crate) fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 pub(crate) fn opt(v: &Option<String>) -> Option<String> {
     v.as_deref().map(s)

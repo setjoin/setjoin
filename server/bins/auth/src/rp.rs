@@ -30,23 +30,15 @@ impl AuthServer {
             }),
         )
     }
-    pub(super) async fn rp_login(&self, req: Request<Body>) -> Response<Body> {
+    pub(super) fn rp_login(&self, req: Request<Body>) -> Response<Body> {
         // Lax (#548): the IdP's redirect to the callback is a cross-site top-level GET, which a
         // browser does not send SameSite=Strict cookies on. State, nonce and PKCE bind the callback.
-        let site = if setjoin_identity::mutants::on("oidc-login-cookies-strict") {
-            "Strict"
-        } else {
-            "Lax"
-        };
-        self.rp_login_site(req, site).await
-    }
-    /// `site` is the flow cookies' SameSite. An explicit link uses `Lax` (#547): the IdP's
-    /// redirect back to the callback is a cross-site navigation that must carry them.
-    async fn rp_login_site(&self, req: Request<Body>, site: &str) -> Response<Body> {
         let Some(registry) = &self.rp else {
             return Self::not_found();
         };
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         let requested = query.get("provider").map_or("", String::as_str);
         // #331: when only one OIDC provider is configured, omit ?provider= defaults to it.
         let provider = if requested.is_empty() {
@@ -57,6 +49,18 @@ impl AuthServer {
         let Some(provider) = provider else {
             return Self::failure(400, "unknown OIDC provider", req.uri().path());
         };
+        self.rp_login_site(req, "Lax", &provider, &query)
+    }
+
+    /// `site` is the flow cookies' SameSite. An explicit link uses `Lax` (#547): the IdP's
+    /// redirect back to the callback is a cross-site navigation that must carry them.
+    fn rp_login_site(
+        &self,
+        req: Request<Body>,
+        site: &str,
+        provider: &setjoin_identity::rp::Provider,
+        query: &std::collections::BTreeMap<String, String>,
+    ) -> Response<Body> {
         let flow = match provider.authorization() {
             Ok(flow) => flow,
             Err(_) => return Self::failure(500, "internal error", req.uri().path()),
@@ -116,7 +120,7 @@ impl AuthServer {
 
 pub(super) fn cookie_value(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
     for line in headers.get_all("cookie") {
-        let text = String::from_utf8_lossy(line.as_bytes());
+        let text = std::str::from_utf8(line.as_bytes()).ok()?;
         for part in text.split(';') {
             let part = part.trim();
             let (key, raw) = part.split_once('=').unwrap_or((part, ""));
@@ -143,13 +147,15 @@ impl AuthServer {
         if self.rp.is_none() {
             return Self::not_found();
         }
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         // #351/#454: login-time CA & device-trust flags decide natively before token
         // exchange or any identity/profile write.
         let (ca_enabled, dt_enabled) = match self.ca_flags().await {
             Ok(v) => v,
             Err(()) => return Self::failure(500, "internal error", req.uri().path()),
         };
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
         if cookie_value(req.headers(), "oidc_state").as_deref()
             != Some(query.get("state").map_or("", String::as_str))
         {
@@ -233,7 +239,7 @@ impl AuthServer {
             // A request that does carry the session (same-site IdP) completes directly.
             let strict_session =
                 cookie_value(req.headers(), "access_token").is_some_and(|s| !s.is_empty());
-            if !strict_session && !setjoin_identity::mutants::on("oidc-link-needs-strict-cookies") {
+            if !strict_session {
                 let reply =
                     boxed(|| self.rp_link_hold(&req, &assertion, &provider, &name, &flow)).await;
                 return self.rp_clear(reply, &req, true);
@@ -370,11 +376,7 @@ impl AuthServer {
         // Clear with the same SameSite attribute the flow cookies were set with (Lax, #548).
         // Browsers do store cookies of any SameSite value on a top-level navigation response,
         // so this is consistency, not a requirement.
-        let site = if setjoin_identity::mutants::on("oidc-clear-cookies-strict") {
-            "Strict"
-        } else {
-            "Lax"
-        };
+        let site = "Lax";
         let secure = if self.totp_secure(req) {
             "; Secure"
         } else {
@@ -427,7 +429,7 @@ impl AuthServer {
         {
             Ok(user) => user,
             Err(error) => {
-                let mut reply = Self::failure(
+                return Self::failure(
                     if error.message.ends_with("reconciliation failed") {
                         409
                     } else {
@@ -436,12 +438,6 @@ impl AuthServer {
                     &error.message,
                     path,
                 );
-                if error.message == "SSO entitlement commit failed" {
-                    if let Some(op) = error.hint {
-                        set_header(reply.headers_mut(), "x-operation-id", &(op));
-                    }
-                }
-                return reply;
             }
         };
         // #454: the verified user is known only after settlement; read the risk once here,
@@ -634,14 +630,8 @@ impl AuthServer {
                     "federated identity changed before SSO settlement",
                 )
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity token commit failed", path);
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return reply;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "identity token commit failed", path)
             }
             _ => return Self::failure(500, "An internal error occurred. Please try again.", path),
         }
@@ -664,15 +654,7 @@ impl AuthServer {
             )
             .await;
         }
-        let mut reply = self.mfa_response(tokens, self.totp_secure(req));
-        // Frozen deferredTokenResponse.flushTo replaced Set-Cookie wholesale,
-        // dropping the callback's four clears on a normalized successful mint, so
-        // the single-use flow cookies stayed live for up to 10 minutes. Owner-
-        // approved security fix #530: the clears are always sent.
-        if resolution.normalized() && setjoin_identity::mutants::on("rp-keeps-flow-cookies") {
-            reply.extensions_mut().insert(ReplaceFlowHeaders);
-        }
-        reply
+        self.mfa_response(tokens, self.totp_secure(req))
     }
 }
 
@@ -716,7 +698,9 @@ impl AuthServer {
                 )),
             );
         }
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         let Some(provider) = self
             .rp
             .as_ref()
@@ -731,15 +715,8 @@ impl AuthServer {
         let worker = self.recovery_worker.as_ref().unwrap_or(&self.auth_db);
         match flow.persist(worker).await {
             setjoin_pg::CommandOutcome::Committed(_) => {}
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply =
-                    Self::failure(503, "identity link authorization could not start", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return reply;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "identity link authorization could not start", "")
             }
             _ => return Self::failure(503, "identity link authorization could not start", ""),
         }
@@ -747,11 +724,7 @@ impl AuthServer {
             Ok(s) => s,
             Err(_) => return Self::failure(500, "identity link flow could not start", ""),
         };
-        let site = if setjoin_identity::mutants::on("oidc-link-cookies-strict") {
-            "Strict"
-        } else {
-            "Lax"
-        };
+        let site = "Lax";
         let value = format!(
             "identity_link_flow={sealed}; Path=/; Max-Age=600; HttpOnly{}; SameSite={site}",
             if self.totp_secure(&req) {
@@ -760,7 +733,7 @@ impl AuthServer {
                 ""
             }
         );
-        let mut reply = self.rp_login_site(req, site).await;
+        let mut reply = self.rp_login_site(req, site, &provider, &query);
         let rest = reply
             .headers()
             .get_all("set-cookie")
@@ -882,14 +855,8 @@ impl AuthServer {
                 }
                 _ => Self::rp_classified_link_failure(&value, req.uri().path()),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity link commit failed", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "identity link commit failed", "")
             }
             _ => Self::failure(503, "identity link transaction unavailable", ""),
         }
@@ -1003,7 +970,9 @@ impl AuthServer {
         if self.rp.is_none() {
             return Self::not_found();
         }
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         let token = query.get("token").cloned().unwrap_or_default();
         let Some(provider) = self
             .rp

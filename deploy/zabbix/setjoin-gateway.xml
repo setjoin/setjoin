@@ -13,7 +13,7 @@
       <uuid>f1e2d3c4b5a69788796a5b4c3d2e1f0</uuid>
       <template>SetJoin Gateway</template>
       <name>SetJoin Gateway</name>
-      <description>SetJoin gateway and bounded identity-safety monitoring via the authenticated Prometheus /metrics endpoint. Items marked [future] require additional gateway gauge exports.</description>
+      <description>Setjoin server and identity-safety monitoring via the authenticated Prometheus /metrics endpoint. Items marked [future] require additional gateway gauge exports.</description>
       <groups>
         <group><name>Templates/Applications</name></group>
       </groups>
@@ -36,7 +36,7 @@
           </triggers>
         </item>
 
-        <!-- Queue depth — gateway_smtp_queue_depth gauge exists in handler.go -->
+        <!-- Queue depth — gateway_smtp_queue_depth gauge exists in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000002</uuid>
           <name>SMTP outbound queue depth</name>
@@ -60,7 +60,7 @@
           </triggers>
         </item>
 
-        <!-- Queue oldest — [future] gateway_queue_oldest_seconds not yet in handler.go -->
+        <!-- Queue oldest — [future] gateway_queue_oldest_seconds not yet in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000004</uuid>
           <name>Oldest queued item age (seconds) [future]</name>
@@ -84,7 +84,7 @@
           </triggers>
         </item>
 
-        <!-- Replication lag — [future] gateway_db_replication_lag not yet in handler.go -->
+        <!-- Replication lag — [future] gateway_db_replication_lag not yet in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000006</uuid>
           <name>DB replication lag (seconds) [future]</name>
@@ -108,7 +108,7 @@
           </triggers>
         </item>
 
-        <!-- DB connections — [future] gateway_db_connections not yet in handler.go -->
+        <!-- DB connections — [future] gateway_db_connections not yet in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000008</uuid>
           <name>DB connections [future]</name>
@@ -126,7 +126,7 @@
           </triggers>
         </item>
 
-        <!-- S3 latency — [future] gateway_s3_operation_duration_seconds not yet in handler.go -->
+        <!-- S3 latency — [future] gateway_s3_operation_duration_seconds not yet in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000010</uuid>
           <name>S3 operation latency (seconds) [future]</name>
@@ -144,7 +144,7 @@
           </triggers>
         </item>
 
-        <!-- Auth failures — gateway_request_4xx_total counter exists in handler.go -->
+        <!-- Auth failures — gateway_request_4xx_total counter exists in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000011</uuid>
           <name>Auth failures (total 4xx)</name>
@@ -162,7 +162,7 @@
           </triggers>
         </item>
 
-        <!-- TLS cert expiry — [future] gateway_tls_cert_expiry_seconds not yet in handler.go -->
+        <!-- TLS cert expiry — [future] gateway_tls_cert_expiry_seconds not yet in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000012</uuid>
           <name>TLS certificate expiry (seconds until) [future]</name>
@@ -186,7 +186,7 @@
           </triggers>
         </item>
 
-        <!-- MAM non-compliant devices — [future] gateway_mam_noncompliant_devices not yet in handler.go -->
+        <!-- MAM non-compliant devices — [future] gateway_mam_noncompliant_devices not yet in the setjoind metrics handler -->
         <item>
           <uuid>00000000000000000000000000000014</uuid>
           <name>MAM non-compliant devices [future]</name>

@@ -8,7 +8,7 @@
 //! direct `UPDATE users`). Admin dashboard reads run via `AdminReadTx`; admin model switches
 //! execute `SPAM_MODEL_*` (`WorkerBypass` over `user_spam_model` with FORCE RLS `V287`)
 //! through the gateway composition root so no extra `admin_audit_log` row breaks Go parity.
-use super::{command, deadline, done, envelope, invalid, mailbox_envelope, s, sql};
+use super::{deadline, done, envelope, invalid, mailbox_envelope, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
@@ -29,20 +29,19 @@ async fn count(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     contract: &'static setjoin_sql_catalog::SqlContract,
-) -> i64 {
-    match factory.run_admin_read_contract(admin, contract, &[]).await {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, i64>(0).ok())
-            .unwrap_or(0),
-        Err(_) => 0,
-    }
+) -> Result<i64, StatementFailure> {
+    let rows = factory
+        .run_admin_read_contract(admin, contract, &[])
+        .await?;
+    super::first_i64(&rows)
 }
 
-/// `GET /admin/spam`: Go ignores every scan error (the field keeps its zero value), so each
-/// aggregate degrades to 0 on its own. The batch-load gauges are the Go delivery path's
-/// process-local counters; standalone F06 callers default to an idle store.
-pub async fn dashboard(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
+/// An absent toggle means disabled. A failed read or malformed model must
+/// fail the entire report, so a missing aggregate cannot look like zero.
+pub async fn dashboard(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
     dashboard_with_stats(factory, admin, Default::default()).await
 }
 
@@ -50,92 +49,73 @@ pub async fn dashboard_with_stats(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     stats: setjoin_spam::BatchStats,
-) -> String {
+) -> Result<String, StatementFailure> {
     let (batch_models, batch_bytes, batch_loads, batch_hits) = (
         stats.resident_models,
         stats.resident_bytes,
         stats.loads,
         stats.hits,
     );
-    let enabled = match factory
+    let toggles = factory
         .run_admin_read_contract(admin, &sql::SPAM_DASHBOARD_ENABLED, &[])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, bool>(0).ok())
-            .unwrap_or(false),
-        Err(_) => false,
+        .await?;
+    let enabled = if toggles.is_empty() {
+        false
+    } else {
+        flag(toggles)?
     };
-    // One statement per Go query: a failing one only zeroes its own fields.
-    let (models, samples): (i64, i64) = match factory
+    let totals = factory
         .run_admin_read_contract(admin, &sql::SPAM_DASHBOARD_TOTALS, &[])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
-            .unwrap_or_default(),
-        Err(_) => (0, 0),
-    };
-    let average: f64 = match factory
+        .await?;
+    let totals = totals.first().ok_or_else(invalid)?;
+    let models: i64 = totals.try_get(0).map_err(|_| invalid())?;
+    let samples: i64 = totals.try_get(1).map_err(|_| invalid())?;
+    let average: f64 = factory
         .run_admin_read_contract(admin, &sql::SPAM_DASHBOARD_AVG, &[])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, String>(0).ok())
-            .and_then(|t| t.parse().ok())
-            .unwrap_or(0.0),
-        Err(_) => 0.0,
-    };
-    let disabled = count(factory, admin, &sql::SPAM_DASHBOARD_DISABLED).await;
-    let active = count(factory, admin, &sql::SPAM_DASHBOARD_ACTIVE).await;
-    let (fp, fneg, classified): (i64, i64, i64) = match factory
+        .await?
+        .first()
+        .ok_or_else(invalid)?
+        .try_get::<_, String>(0)
+        .map_err(|_| invalid())?
+        .parse()
+        .map_err(|_| invalid())?;
+    let disabled = count(factory, admin, &sql::SPAM_DASHBOARD_DISABLED).await?;
+    let active = count(factory, admin, &sql::SPAM_DASHBOARD_ACTIVE).await?;
+    let counts = factory
         .run_admin_read_contract(admin, &sql::SPAM_DASHBOARD_COUNTS, &[])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
-            .unwrap_or_default(),
-        Err(_) => (0, 0, 0),
-    };
+        .await?;
+    let counts = counts.first().ok_or_else(invalid)?;
+    let fp: i64 = counts.try_get(0).map_err(|_| invalid())?;
+    let fneg: i64 = counts.try_get(1).map_err(|_| invalid())?;
+    let classified: i64 = counts.try_get(2).map_err(|_| invalid())?;
     let rate = if classified > 0 {
         fp as f64 / classified as f64
     } else {
         0.0
     };
     let mut top = vec![];
-    if let Ok(rows) = factory
+    let rows = factory
         .run_admin_read_contract(admin, &sql::SPAM_DASHBOARD_TOP, &[])
-        .await
-    {
-        for r in &rows {
-            // A row whose Scan fails is skipped, as Go's.
-            let (Ok(id), Ok(email), Ok(n), Ok(at), Ok(kb), Ok(off)) = (
-                r.try_get::<_, i64>(0),
-                r.try_get::<_, String>(1),
-                r.try_get::<_, i32>(2),
-                r.try_get::<_, String>(3),
-                r.try_get::<_, i32>(4),
-                r.try_get::<_, bool>(5),
-            ) else {
-                continue;
-            };
-            top.push(format!(
+        .await?;
+    for r in &rows {
+        let id: i64 = r.try_get(0).map_err(|_| invalid())?;
+        let email: String = r.try_get(1).map_err(|_| invalid())?;
+        let n: i32 = r.try_get(2).map_err(|_| invalid())?;
+        let at: String = r.try_get(3).map_err(|_| invalid())?;
+        let kb: i32 = r.try_get(4).map_err(|_| invalid())?;
+        let off: bool = r.try_get(5).map_err(|_| invalid())?;
+        top.push(format!(
                 "{{\"user_id\":{id},\"email\":{},\"sample_count\":{n},\"trained_at\":{},\"model_size_kb\":{kb},\"disabled\":{off}}}",
                 s(&email),
                 s(&at)
             ));
-        }
     }
-    done(format!(
+    Ok(done(format!(
         "{{\"enabled\":{enabled},\"total_models\":{models},\"total_samples\":{samples},\"avg_samples\":{},\"active_week\":{active},\"disabled_users\":{disabled},\"total_fp\":{fp},\"total_fn\":{fneg},\"total_classified\":{classified},\"fp_rate\":{},\"top_users\":[{}],\"feature_size\":1048576,\"min_samples\":50,\"batch_load_resident_models\":{batch_models},\"batch_load_resident_bytes\":{batch_bytes},\"batch_load_loads\":{batch_loads},\"batch_load_hits\":{batch_hits}}}",
         go_float(average),
         go_float(rate),
         top.join(",")
-    ))
+    )))
 }
 
 /// Which model switch an admin asked for.
@@ -159,11 +139,12 @@ impl Raw {
             .first()
             .and_then(|r| r.try_get::<_, String>(0).ok())
             .ok_or_else(invalid)?;
-        // `json.Unmarshal` into a string field leaves "" for null or a non-string.
-        let generation = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v["generation"].as_str().map(str::to_owned))
-            .unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|_| invalid())?;
+        let generation = parsed["generation"]
+            .as_str()
+            .filter(|value| value.parse::<i64>().is_ok_and(|generation| generation > 0))
+            .ok_or_else(invalid)?
+            .to_owned();
         Ok(Raw { body, generation })
     }
 }
@@ -182,8 +163,7 @@ pub async fn sender_list_read(
 }
 
 /// `PUT /settings/senders` with the center ON: the existing `sender_list_replace` reducer,
-/// called with exactly Go's arguments (its own idempotency record replaces our receipt's
-/// role for replays).
+/// called with exactly Go's arguments. Its own idempotency record controls replay.
 #[allow(clippy::too_many_arguments)]
 pub async fn sender_list_replace(
     factory: &TxFactory,
@@ -209,7 +189,6 @@ pub async fn sender_list_replace(
             deadline(),
             &sql::SPAM_SENDER_LIST_REPLACE,
             &[&uid, &operation_id, &generation, &digest, safe, blocked],
-            Some(command("senders.replace.generation")),
             Raw::from,
         )
         .await
@@ -236,7 +215,6 @@ pub async fn never_block(
             deadline(),
             &sql::SPAM_NEVER_BLOCK,
             &[&uid, &sender],
-            Some(command("senders.never_block")),
             flag,
         )
         .await
@@ -306,7 +284,6 @@ pub async fn sender_control_action(
                 &a.digest,
                 &a.target_operation,
             ],
-            Some(command("sender_control.action")),
             Raw::from,
         )
         .await
@@ -357,7 +334,6 @@ pub async fn trusted_write(
             deadline(),
             contract,
             &[&uid, &sender],
-            Some(command(name)),
             |_| Ok(true),
         )
         .await
@@ -373,63 +349,50 @@ fn json_bool(b: bool) -> &'static str {
     }
 }
 
-/// `GET /settings/external-sender`: each of Go's three reads degrades on error.
-pub async fn external_get(factory: &TxFactory, user: &UserPrincipal) -> String {
+/// Only an absent domain override and an unset global setting have defaults.
+/// Propagate failures from every query, including late global reads.
+pub async fn external_get(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<String, StatementFailure> {
     let uid = user.user().get();
-    let (user_enabled, email) = match factory
+    let users = factory
         .run_user_read_contract(user, &sql::SPAM_EXTERNAL_USER, &[&uid])
-        .await
-    {
-        Ok(rows) => match rows.first() {
-            Some(r) => match (r.try_get::<_, bool>(0), r.try_get::<_, String>(1)) {
-                (Ok(a), Ok(b)) => (a, b),
-                _ => (true, String::new()),
-            },
-            None => (true, String::new()),
-        },
-        Err(_) => (true, String::new()),
-    };
-    let domain = email.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
+        .await?;
+    let row = users.first().ok_or_else(invalid)?;
+    let user_enabled: bool = row.try_get(0).map_err(|_| invalid())?;
+    let email: String = row.try_get(1).map_err(|_| invalid())?;
     let mut domain_part = String::new();
-    if !email.is_empty() && !domain.is_empty() {
-        if let Ok(rows) = factory
+    if let Some((_, domain)) = email.rsplit_once('@').filter(|(_, d)| !d.is_empty()) {
+        let rows = factory
             .run_user_read_contract(user, &sql::SPAM_EXTERNAL_DOMAIN, &[&domain])
-            .await
-        {
-            // Go scans warn_color into a plain string: a NULL fails the whole Scan.
-            if let Some(r) = rows.first() {
-                if let (Ok(enabled), Ok(text), Ok(color)) = (
-                    r.try_get::<_, bool>(0),
-                    r.try_get::<_, Option<String>>(1),
-                    r.try_get::<_, String>(2),
-                ) {
-                    domain_part = format!(
-                        "\"domainEnabled\":{},\"domainWarnColor\":{},",
-                        json_bool(enabled),
-                        s(&color)
-                    );
-                    if let Some(text) = text {
-                        domain_part.push_str(&format!("\"domainWarnText\":{},", s(&text)));
-                    }
-                }
+            .await?;
+        if let Some(r) = rows.first() {
+            let enabled: bool = r.try_get(0).map_err(|_| invalid())?;
+            let text: Option<String> = r.try_get(1).map_err(|_| invalid())?;
+            let color: String = r.try_get(2).map_err(|_| invalid())?;
+            domain_part = format!(
+                "\"domainEnabled\":{},\"domainWarnColor\":{},",
+                json_bool(enabled),
+                s(&color)
+            );
+            if let Some(text) = text {
+                domain_part.push_str(&format!("\"domainWarnText\":{},", s(&text)));
             }
         }
     }
-    let global = match factory
+    let global = factory
         .run_user_read_contract(user, &sql::SPAM_EXTERNAL_GLOBAL, &[])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, String>(0).ok())
-            .is_none_or(|v| v != "false"),
-        Err(_) => true,
+        .await?;
+    let global = match global.first() {
+        Some(r) => r.try_get::<_, String>(0).map_err(|_| invalid())? != "false",
+        None => true,
     };
-    done(format!(
+    Ok(done(format!(
         "{{{domain_part}\"globalEnabled\":{},\"userEnabled\":{}}}",
         json_bool(global),
         json_bool(user_enabled)
-    ))
+    )))
 }
 
 /// `PUT /settings/external-sender`: update via `rust_user_external_sender_warning_set`.
@@ -453,7 +416,6 @@ pub async fn external_put(
             deadline(),
             &sql::SPAM_EXTERNAL_PUT,
             &[&uid, &enabled],
-            Some(command("external_sender.set")),
             |_| Ok(true),
         )
         .await
@@ -484,7 +446,6 @@ pub async fn report(
             deadline(),
             &sql::SPAM_REPORT,
             &[&uid, &message, &kind, &note],
-            Some(command("report")),
             flag,
         )
         .await

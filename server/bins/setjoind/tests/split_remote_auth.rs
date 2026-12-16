@@ -2,7 +2,7 @@
 //! `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE` talking to `--subsystems=auth` over
 //! loopback via `RemoteAuthAuthority`) (#543).
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -38,7 +38,6 @@ async fn split_edge_boots_without_private_keys_and_uses_remote_auth_authority() 
         .arg("--subsystems=auth")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &auth_cfg)
         .env("NOTIFY_SOCKET", &auth_notify_path)
@@ -63,11 +62,10 @@ async fn split_edge_boots_without_private_keys_and_uses_remote_auth_authority() 
         .arg("--subsystems=http,protocols,workers")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("NOTIFY_SOCKET", &edge_notify_path)
         .env("GATEWAY_LISTEN", edge_addr.to_string())
-        .env("GATEWAY_RUST_AUTH_UPSTREAM", format!("http://{auth_addr}"))
+        .env("AUTHSERVER_URL", format!("http://{auth_addr}"))
         .env("DB_ENCRYPTION_KEY", TEST_DB_ENC_KEY)
         .env("INTERNAL_API_KEY", INTERNAL_KEY);
     let mut edge_proc = common::OwnedChild::spawn(&mut edge_cmd);
@@ -143,7 +141,7 @@ fn settings_validation_allows_edge_smx_without_private_keys_and_requires_them_on
     env.insert("MINIO_ACCESS_KEY".into(), "minio".into());
     env.insert("MINIO_SECRET_KEY".into(), "miniosecret".into());
     env.insert("CRYPTO_ALGORITHM_PROFILE".into(), "smx".into());
-    let settings = setjoin_gateway::configuration::Settings::parse("", &env).unwrap();
+    let settings = setjoin_http_adapters::configuration::Settings::parse("", &env).unwrap();
 
     let edge = setjoin_boot::Subsystems {
         http: true,

@@ -21,6 +21,9 @@ mod oidc_oracle;
 mod oracle;
 #[path = "push_oracle.rs"]
 mod push_oracle;
+#[allow(dead_code)]
+#[path = "saml_oracle/harness.rs"]
+mod saml; // precheck: helper
 #[path = "saml_oracle.rs"]
 mod saml_oracle;
 #[path = "webauthn_oracle.rs"]

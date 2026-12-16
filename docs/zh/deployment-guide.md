@@ -1,219 +1,48 @@
-# SetJoin 部署指南（中文）
+# Setjoin 单机部署指南
 
-> 本文档涵盖 SetJoin 在中国市场的部署方案，包括国产化平台适配、信创认证路径、国内云服务商集成。
+第一次部署请先阅读[单机安装手册](../guides/SINGLE_NODE_SETUP.md)。本文说明中文操作顺序，具体文件格式、镜像摘要和命令以同一版本的安装手册为准。已有实例请直接使用[升级手册](../guides/UPGRADE.md)。
 
-## 目录
+## 先确认版本和平台
 
-1. [系统要求](#系统要求)
-2. [支持的国产化平台](#支持的国产化平台)
-3. [快速安装](#快速安装)
-4. [数据库配置](#数据库配置)
-5. [TLS 证书配置](#tls-证书配置)
-6. [DNS 配置](#dns-配置)
-7. [网络要求与 ICP 备案](#网络要求与-icp-备案)
-8. [等保 (MLPS) 合规建议](#等保-mlps-合规建议)
-9. [高可用部署](#高可用部署)
-10. [监控与运维](#监控与运维)
+首个 Core GA 的[目标环境](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)是 **Ubuntu 24.04 LTS x86_64、PostgreSQL 18、PgBouncer 和本机 SeaweedFS**。单机安装器用于少于 100 人、无自动故障切换的部署。其他拓扑请参考[高可用设计](../guides/HA_OVERVIEW.md)。
 
----
+- **准备正式安装**时，先核对[发布清单和签名](../ref/TRANSACTIONAL_RELEASE.md)、独立取得的信任根和交付物摘要。缺少可信介质或对应的[安装、补丁和恢复验证](https://github.com/setjoin/setjoin/issues/803)时，不应承诺该版本已通过生产验收。
+- **本地开发**时，使用指定提交的干净副本，按照[开发构建](../guides/VERIFICATION_COMMANDS.md#development-build)编译 Rust 和 Webmail，再运行[协议检查](../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)。数据库测试使用独立、可丢弃的 PostgreSQL 17 测试库。测试脚本会改变数据，严禁接入生产库。
+- **评估国产平台**时，按[信创平台说明](xinchuang-overview.md)核对具体 CPU、操作系统、数据库和客户环境的实测记录。能交叉编译 ARM64 只说明该构建目标存在。
 
-## 系统要求
+## 服务和构建产物
 
-### 最小硬件配置
+[架构说明](../architecture.md)介绍邮件流和职责边界。`setjoind.service` 运行 `setjoind --subsystems=all`，处理 HTTP、登录认证、邮件协议和后台任务。systemd 持有 `setjoind.socket` 和[已启用的协议套接字](../../deploy/generated/unit-catalog.sh)。Webmail、登录和 MFA 共用同一个 HTTPS 站点。
 
-| 资源 | 最低要求 | 推荐配置 |
-|------|----------|----------|
-| CPU | 4 核 | 8 核及以上 |
-| 内存 | 8 GB | 16 GB 及以上 |
-| 磁盘 | 100 GB SSD | 500 GB NVMe SSD 及以上 |
-| 网络 | 100 Mbps | 1 Gbps |
+`mailctl` 用于管理、迁移和备份。可选的 `asrbotd` 用于会议字幕。默认单机安装关闭会议和字幕，无需安装 LiveKit、Valkey、Egress 或 FunASR。旧版 Release-N 的独立网关和认证启动器不适用于此版本。
 
-### 操作系统
+## 安装顺序
 
-SetJoin 支持以下操作系统：
+1. **选定一套完整的交付物。** 正式环境从已验证的安装包根目录操作。仅做源码安装评估时，先在 `webmail/` 执行 `npm ci`，回到仓库根目录执行 `bash scripts/ci/build.sh`。检查 `server/setjoind`、`server/mailctl`、`server/asrbotd` 和 `webmail/build/`。缺少依赖时脚本会跳过 Webmail，不能据此判定构建完整。
+2. **准备专用数据库。** 使用 PostgreSQL 18.6 或后续 18.x 补丁版本，并安装匹配的 contrib 和 pgTAP 扩展包。首次安装需要空数据库、没有既存 Setjoin 角色的专用集群和临时引导管理员。安装器负责创建角色、加载迁移并重新加载 PL/pgSQL Reducer，完成后停用临时管理员。
+3. **准备 PgBouncer。** 参考[事务池示例](../../deploy/pgbouncer.ini)与[凭据预置步骤](../guides/SINGLE_NODE_SETUP.md#2-provision-postgresql-and-pgbouncer)。两个连接提示必须指向同一数据库。第一个提供应用和工作进程的池化地址，第二个提供直连 PostgreSQL 的地址。示例分别使用本机端口 5433 和 5432。
+4. **准备对象存储。** 按[本机 SeaweedFS 步骤](../guides/SINGLE_NODE_SETUP.md#3-provision-local-seaweedfs)先生成并预置同一组 S3 密钥，再挂载身份配置文件并启动固定摘要的镜像。仅在回环地址开放 9000 端口，验证 `mailblobs` 存储桶的读写权限。
+5. **运行安装器。** 在所选版本的根目录执行 `sudo bash deploy/scripts/install.sh`，核对主机名、HTTPS 监听地址、两条数据库连接和 S3 端点。首次管理员由本机 `mailctl bootstrap-admin` 创建。若中途失败，保留脱敏记录，先查明已完成的步骤，切勿重复初始化数据库。
 
-| 操作系统 | 版本 | 架构 |
-|----------|------|------|
-| CentOS / RHEL | 7.9+, 8.x, 9.x | x86_64 |
-| Ubuntu Server | 20.04 LTS, 22.04 LTS | x86_64 |
-| Debian | 11 (Bullseye), 12 (Bookworm) | x86_64 |
+应用请求通过 `DB_DSN` 使用受行级安全策略约束的 `setjoin_app`。直连的 `DB_DIRECT_DSN` 用于监听数据库通知。跨租户任务使用独立的 `DB_WORKER_DSN`。迁移专用的 `DB_OWNER_DSN` 不得传给运行时服务。用安装器生成的配置文件启动服务，勿把整个 `config.env` 或数据库凭据文件载入服务。
 
----
+## 验证和日常操作
 
-## 支持的国产化平台
-
-### 国产操作系统（信创适配）
-
-| 操作系统 | 版本 | 说明 |
-|----------|------|------|
-| **麒麟 Kylin** | V10 (SP1/SP2) | 基于 openEuler，支持 x86_64 和 ARM64 (鲲鹏/飞腾) |
-| **统信 UOS** | V20 (1050+) | 基于 Deepin，支持 x86_64 和 ARM64 |
-| **openEuler** | 22.03 LTS+ | 华为开源操作系统，支持鲲鹏处理器 |
-
-### 国产数据库
-
-SetJoin 默认使用 PostgreSQL 作为主数据库。国产化环境中可选用：
-
-| 数据库 | 版本 | 说明 |
-|--------|------|------|
-| **PolarDB for PostgreSQL** | PG 15+ | 基于 PostgreSQL，100% 原生兼容 |
-| **GaussDB** | 3.x (openGauss) | 华为 cloud-native 数据库，PostgreSQL 协议兼容 |
-
-**连接配置示例（PolarDB for PostgreSQL）：**
+在安装主机上查看服务及日志。
 
 ```bash
-# PolarDB for PostgreSQL 使用标准 PostgreSQL 连接
-DB_DSN="postgres://mail:password@polardb-host:5432/mailserver?sslmode=disable"
-DB_DIRECT_DSN="postgres://mail:password@polardb-host:5432/mailserver?sslmode=disable"
+sudo setjoinctl status
+systemctl status setjoind.service setjoind.socket
+journalctl -u setjoind.service --since "5 min ago"
 ```
 
-**连接配置示例（PolarDB for PostgreSQL）：**
+按[安装后检查](../guides/SINGLE_NODE_SETUP.md#5-verify-the-installation)验证受信任的 HTTPS 证书、`/health`、`/ready` 和 `/.well-known/jwks.json`。确认管理员可以登录，使用测试邮箱收发邮件、同步并读取附件。安装服务成功只完成了其中一步。
 
-```bash
-DB_DSN="postgres://mail:password@polardb-host:54321/mailserver"
-DB_DIRECT_DSN="postgres://mail:password@polardb-host:54321/mailserver"
-```
+## TLS 和 DNS
 
-### 国产密码算法（国密）
+按[证书续期与 PEM 部署](../guides/EDGE_TLS_ACME_MIGRATION.md)配置受信任的证书和私钥。内置 ACME 已退役。仅开放业务实际启用的监听端口。数据库、连接池和 S3 回环端口不应对外开放。
 
-SetJoin 支持 SM2/SM3/SM4 国密算法（详见 Stage 3.2）：
-
-- **SM2**：用于 TLS 证书加密和数字签名（替代 RSA/ECC）
-- **SM3**：用于数据完整性校验和密码哈希（替代 SHA-256）
-- **SM4**：用于数据库字段级加密（替代 AES-256）
-
----
-
-## 快速安装
-
-### 使用安装脚本
-
-```bash
-# 克隆代码仓库
-git clone https://github.com/your-org/setjoin.git /opt/setjoin
-
-# 运行安装脚本
-cd /opt/setjoin
-sudo bash scripts/install.sh
-
-# 按提示完成：
-# 1. 选择安装类型（单机/集群）
-# 2. 输入数据库连接信息
-# 3. 配置域名和 TLS 证书
-# 4. 设置管理员账户
-```
-
-### 手动安装步骤
-
-1. **安装 PostgreSQL**（或/金仓数据库）
-
-```bash
-# CentOS/RHEL/Kylin
-sudo dnf install -y postgresql16-server
-sudo postgresql-16-setup initdb
-sudo systemctl enable --now postgresql-16
-```
-
-2. **初始化数据库**
-
-```bash
-psql -U postgres -c "CREATE USER mail WITH PASSWORD 'your-password';"
-psql -U postgres -c "CREATE DATABASE mailserver OWNER mail;"
-cd /opt/setjoin/sql/dbschema
-psql -U mail -d mailserver -f V001__baseline.sql
-# 然后应用前向迁移（V002+）：mailctl schema apply  （或 deploy/scripts/install.sh 一并完成）
-```
-
-3. **配置环境变量**
-
-```bash
-# /etc/setjoin/env.conf
-LISTEN_ADDR=":80"
-HOSTNAME="mail.example.com"
-DB_DSN="postgres://mail:password@127.0.0.1:6432/mailserver"
-DB_DIRECT_DSN="postgres://mail:password@127.0.0.1:5432/mailserver"
-JWT_SECRET="your-jwt-secret-at-least-32-chars"
-DB_ENCRYPTION_KEY="your-32-char-aes-encryption-key"
-```
-
-4. **启动服务**
-
-```bash
-bash scripts/dev/dev.sh
-# 或使用 systemd：
-sudo systemctl start setjoin-gateway setjoin-authserver
-```
-
----
-
-## 数据库配置
-
-### PostgreSQL 调优
-
-针对中国市场的典型邮件负载（300-10,000 用户），建议以下 PostgreSQL 参数：
-
-```ini
-# postgresql.conf
-shared_buffers = 4GB
-effective_cache_size = 12GB
-maintenance_work_mem = 1GB
-wal_buffers = 64MB
-work_mem = 64MB
-random_page_cost = 1.1
-effective_io_concurrency = 200
-max_connections = 200
-```
-
-### PgBouncer 连接池
-
-SetJoin 使用 PgBouncer 管理数据库连接池。在中国电信/联通/移动网络环境下，建议适当增加连接超时时间：
-
-```ini
-# pgbouncer.ini
-pool_mode = transaction
-default_pool_size = 25
-max_client_conn = 200
-server_idle_timeout = 600
-query_timeout = 30
-```
-
----
-
-## TLS 证书配置
-
-### 使用 Let's Encrypt（国际通用）
-
-```bash
-certbot certonly --standalone -d mail.example.com
-# 证书路径：
-# /etc/letsencrypt/live/mail.example.com/fullchain.pem
-# /etc/letsencrypt/live/mail.example.com/privkey.pem
-```
-
-### 使用中国金融认证中心 (CFCA) 证书
-
-```bash
-# 向 CFCA（中国金融认证中心）或国内 CA 申请 SSL 证书
-# 下载证书文件后配置：
-TLS_CERT="/etc/setjoin/certs/cfca-cert.pem"
-TLS_KEY="/etc/setjoin/certs/cfca-key.pem"
-```
-
-### 使用 SM2 国密证书（Stage 3.2）
-
-```bash
-# SM2 双证书模式：签名证书 + 加密证书
-TLS_SIGN_CERT="/etc/setjoin/certs/sm2_sign.pem"
-TLS_SIGN_KEY="/etc/setjoin/certs/sm2_sign_key.pem"
-TLS_ENC_CERT="/etc/setjoin/certs/sm2_enc.pem"
-TLS_ENC_KEY="/etc/setjoin/certs/sm2_enc_key.pem"
-```
-
----
-
-## DNS 配置
-
-### 必备 DNS 记录
+以下为 DNS 记录示例。发布前请替换域名、地址、公钥和策略，并核对实际发信路径。
 
 | 记录类型 | 名称 | 值 | 说明 |
 |----------|------|-----|------|
@@ -223,122 +52,8 @@ TLS_ENC_KEY="/etc/setjoin/certs/sm2_enc_key.pem"
 | TXT | default._domainkey.example.com | `v=DKIM1; k=rsa; p=<公钥>` | DKIM 记录 |
 | TXT | _dmarc.example.com | `v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com` | DMARC 记录 |
 
-### 国内 DNS 服务商
+## 升级和恢复
 
-| 服务商 | 说明 |
-|--------|------|
-| DNSPod（腾讯云） | 国内最大的 DNS 托管服务 |
-| 阿里云 DNS | 阿里云域名解析服务 |
-| 华为云 DNS | 华为云域名解析服务 |
-| CloudFlare（中国网络） | 与京东云合作的国内节点 |
+按[升级手册](../guides/UPGRADE.md)准备 `mailctl backup` 恢复集及校验结果，在[独立环境演练还原](../guides/RESTORE_REHEARSAL.md)。仅有数据库转储无法恢复附件和配置。禁止单独回退未同步的数据库虚拟机快照。遇到中断时，保留状态和凭据，按[恢复手册](../guides/UPGRADE_RECOVERY.md)处理。
 
-### 国内网络注意事项
-
-- 中国电信、联通、移动三网互联可能存在延迟，建议使用多线 BGP IP
-- DNSSEC 配置可能受 GFW 影响，建议在国内 DNS 服务商处配置
-- 部分地区的运营商可能拦截 SMTP 端口 25（仅企业宽带/专线开放）
-
----
-
-## 网络要求与 ICP 备案
-
-### ICP 备案
-
-根据《互联网信息服务管理办法》，在中国大陆提供邮件服务需要完成 ICP 备案。
-
-- **ICP 备案号**：向接入服务商（阿里云、腾讯云、华为云等）申请
-- **公安备案**：根据《计算机信息网络国际联网安全保护管理办法》完成
-- **邮件服务专项备案**：部分地区通信管理局要求邮件服务单独备案
-
-### 端口开放
-
-| 端口 | 协议 | 用途 | 国内可用性 |
-|------|------|------|-----------|
-| 25 | SMTP | 入站邮件接收 | 仅企业宽带/IDC 开放 |
-| 465 | SMTPS | 加密邮件提交 | 通常开放 |
-| 587 | SMTP | 邮件提交 (STARTTLS) | 推荐使用 |
-| 993 | IMAPS | 加密邮件收取 | 通常开放 |
-| 80 | HTTP | 网页邮箱访问 | 需 ICP 备案 |
-| 443 | HTTPS | 加密网页访问 | 需 ICP 备案 |
-
----
-
-## 等保 (MLPS) 合规建议
-
-根据《信息安全技术 网络安全等级保护基本要求》（GB/T 22239-2019）：
-
-### 等保二级要求（适用 300-1,000 用户部署）
-
-- **身份鉴别**：启用密码 + MFA 双重认证
-- **访问控制**：基于角色的访问控制 (RBAC)，管理员分权
-- **安全审计**：启用审计日志，保存不少于 6 个月
-- **通信保密性**：启用 TLS 1.2+ 加密
-- **数据完整性**：使用 DKIM 签名确保邮件完整性
-
-### 等保三级要求（适用 1,000+ 用户或政府/金融行业）
-
-除二级要求外，还需满足：
-
-- **双因子认证**：强制 MFA（TOTP 或 SM2 数字证书）
-- **国密算法**：使用 SM2/SM3/SM4 国密算法套件
-- **三权分立**：系统管理员、安全管理员、审计管理员分设
-- **审计日志保存 12 个月以上**
-- **数据备份与恢复**：异地备份、灾难恢复演练
-- **入侵防范**：启用威胁检测管线（Spamhaus、GeoIP、密码喷洒检测等）
-- **可信验证**：基于可信根的计算环境验证
-
----
-
-## 高可用部署
-
-### 推荐架构（500+ 用户）
-
-```
-                      ┌─────────────┐
-                      │   负载均衡   │ (Nginx/HAProxy)
-                      └──────┬──────┘
-              ┌──────────────┼──────────────┐
-        ┌─────┴─────┐  ┌─────┴─────┐  ┌─────┴─────┐
-        │ Gateway 1 │  │ Gateway 2 │  │ Gateway 3 │
-        └─────┬─────┘  └─────┬─────┘  └─────┬─────┘
-              └──────────────┼──────────────┘
-                      ┌──────┴──────┐
-                      │   PgBouncer │
-                      └──────┬──────┘
-              ┌──────────────┼──────────────┐
-        ┌─────┴─────┐  ┌─────┴─────┐  ┌─────┴─────┐
-        │  PG 主库  │  │  PG 备库  │  │  PG 备库  │
-        │(Pgpool-II)│  │(Pgpool-II)│  │(Pgpool-II)│
-        └───────────┘  └───────────┘  └───────────┘
-```
-
-### 国内云服务商部署选项
-
-| 云服务商 | 推荐产品 |
-|----------|----------|
-| **阿里云** | ECS (云服务器) + RDS PostgreSQL + SLB (负载均衡) + OSS (对象存储) |
-| **华为云** | ECS + GaussDB + ELB + OBS |
-| **腾讯云** | CVM + TencentDB for PostgreSQL + CLB + COS |
-
----
-
-## 监控与运维
-
-### 内置监控
-
-SetJoin 提供 Prometheus 指标端点 (`/metrics`) 和健康检查端点 (`/health`, `/ready`)。
-
-### 日志管理
-
-- 应用日志：标准输出，支持 journald 或文件
-- 审计日志：存储在数据库中，通过管理后台查看
-- 日志轮转：建议使用 logrotate 管理日志文件
-
-### 备份策略
-
-- 数据库备份：使用 `pg_dump` 每日全量备份 + WAL 归档
-- Blob 存储备份：SetJoin 内置增量备份引擎，支持 S3/OSS 目标
-
----
-
-> 更多部署问题请参阅 [常见问题 (FAQ)](./faq.md)。
+[部署就绪演练](../guides/UNIFIED_DEPLOYMENT_READINESS.md)在专用环境中验证不同阶段，不能替代所选签名版本的单机实测。参阅[常见问题](faq.md)和[中文索引](README.md)。

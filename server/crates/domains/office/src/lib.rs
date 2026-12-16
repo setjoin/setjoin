@@ -11,7 +11,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub fn token_hash(token: &str) -> String {
@@ -136,10 +136,6 @@ pub async fn lock(
             deadline(),
             &sql::WOPI_LOCK_APPLY,
             &[&launch, &hash, &operation, &value, &old],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "office_wopi_lock_apply",
-            }),
             |rows| decode(&rows),
         )
         .await
@@ -167,41 +163,32 @@ where
     let acl = p["aclMode"] == "acl";
     let env = user_envelope(user.user(), user.generation(), id);
     factory
-        .run_user_effect_write(
-            user,
-            ReceiptCommand {
-                family: "F15",
-                command: "drive_chunk_register",
-            },
-            &env,
-            deadline(),
-            async move |tx| {
-                let scope: String = if acl {
-                    let rows = tx
-                        .query_contract(&sql::CHUNK_SCOPE_ACL, &[&actor, &space, &node, &epoch])
-                        .await?;
-                    rows.first().ok_or_else(invalid)?.get(0)
-                } else {
-                    tx.query_contract(&sql::CHUNK_UPLOAD_REQUIRE, &[&actor, &space])
-                        .await?[0]
-                        .get(0)
-                };
-                tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
+        .run_user_effect_write(user, &env, deadline(), async move |tx| {
+            let scope: String = if acl {
+                let rows = tx
+                    .query_contract(&sql::CHUNK_SCOPE_ACL, &[&actor, &space, &node, &epoch])
                     .await?;
-                promote(format!("drive/{scope}/{sha}")).await?;
-                if acl {
-                    tx.query_contract(
-                        &sql::CHUNK_REGISTER_BOUND,
-                        &[&actor, &space, &node, &epoch, &sha, &size],
-                    )
+                rows.first().ok_or_else(invalid)?.get(0)
+            } else {
+                tx.query_contract(&sql::CHUNK_UPLOAD_REQUIRE, &[&actor, &space])
+                    .await?[0]
+                    .get(0)
+            };
+            tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
+                .await?;
+            promote(format!("drive/{scope}/{sha}")).await?;
+            if acl {
+                tx.query_contract(
+                    &sql::CHUNK_REGISTER_BOUND,
+                    &[&actor, &space, &node, &epoch, &sha, &size],
+                )
+                .await?;
+            } else {
+                tx.query_contract(&sql::CHUNK_REGISTER, &[&actor, &space, &sha, &size])
                     .await?;
-                } else {
-                    tx.query_contract(&sql::CHUNK_REGISTER, &[&actor, &space, &sha, &size])
-                        .await?;
-                }
-                Ok(())
-            },
-        )
+            }
+            Ok(())
+        })
         .await
 }
 
@@ -243,10 +230,6 @@ pub async fn save(
                 &s.manifest,
                 &s.lock,
             ],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "office_save_accept",
-            }),
             |rows| decode(&rows),
         )
         .await
@@ -305,10 +288,6 @@ pub async fn configure(
                 &p.config,
                 &p.reason,
             ],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "office_provider_configure",
-            }),
             |rows, _| decode(&rows),
         )
         .await
@@ -333,50 +312,12 @@ pub async fn activate(
             deadline(),
             &sql::ADMIN_ACTIVATE,
             &[&provider, &generation, &qualification, &scope, &reason],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "office_provider_activate",
-            }),
             |rows, _| decode(&rows),
         )
         .await
 }
 
-/// Google UUID Parse forms, including the zero UUID accepted by Go's admin edge.
-pub fn uuid(raw: &str) -> Option<String> {
-    if !raw.is_ascii() {
-        return None;
-    }
-    let raw = if raw.len() == 45 && raw[..9].eq_ignore_ascii_case("urn:uuid:") {
-        &raw[9..]
-    } else if raw.len() == 38 {
-        &raw[1..37]
-    } else {
-        raw
-    };
-    let hex = if raw.len() == 36 {
-        if [8, 13, 18, 23].iter().any(|&i| raw.as_bytes()[i] != b'-') {
-            return None;
-        }
-        raw.replace('-', "")
-    } else if raw.len() == 32 {
-        raw.to_owned()
-    } else {
-        return None;
-    };
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let h = hex.to_ascii_lowercase();
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    ))
-}
+pub use setjoin_contracts::ids::parse_uuid as uuid;
 
 pub async fn remove(
     factory: &TxFactory,
@@ -393,10 +334,6 @@ pub async fn remove(
             deadline(),
             &sql::ADMIN_REMOVE,
             &[&provider, &reason],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "office_provider_remove",
-            }),
             |rows, _| decode(&rows),
         )
         .await
@@ -419,10 +356,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "console.denied",
-            }),
             |_| Ok(()),
         )
         .await
@@ -483,10 +416,6 @@ pub async fn qualify(
                 &p.receipt,
                 &p.reason,
             ],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "office_provider_qualify",
-            }),
             |rows, _| decode(&rows),
         )
         .await
@@ -507,10 +436,6 @@ pub async fn reason_missing(
             deadline(),
             &sql::REASON_MISSING,
             &[&actor, &ip],
-            Some(ReceiptCommand {
-                family: "F15",
-                command: "sensitive_action.reason_missing",
-            }),
             |_| Ok(()),
         )
         .await

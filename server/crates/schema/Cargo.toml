@@ -7,3 +7,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[build-dependencies]
+sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
+tempfile = "=3.27.0"

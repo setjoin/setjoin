@@ -1,6 +1,6 @@
 -- pgTAP: Issue #481 — Mailbox delete vs journaled mutation lock ordering & cascade 23503 fix.
 BEGIN;
-SELECT plan(47);
+SELECT plan(46);
 
 -- ───────────────────────────────────────────────────────────────────────────
 -- Fixture: divergent user_id != mailbox_id accounts with populated calendars,
@@ -375,10 +375,10 @@ SELECT ok(
 --    calendar batch pre-lock assertions.
 -- ───────────────────────────────────────────────────────────────────────────
 SELECT ok(
-  position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('deliver(text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure)) > 0
-  AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('deliver(text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure))
-      < position('IF NOT check_quota(v_mailbox.id' IN pg_get_functiondef('deliver(text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure)),
-  'deliver pre-locks mailboxes FOR UPDATE before check_quota'
+  position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure)) > 0
+  AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure))
+      < position('IF NOT check_quota(v_mailbox.id' IN pg_get_functiondef('deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure)),
+  'deliver_internal pre-locks mailboxes FOR UPDATE before check_quota'
 );
 
 SELECT ok(
@@ -400,13 +400,6 @@ SELECT ok(
   AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('jmap_email_set_create(bigint,jsonb)'::regprocedure))
       < position('check_quota(' IN pg_get_functiondef('jmap_email_set_create(bigint,jsonb)'::regprocedure)),
   'jmap_email_set_create pre-locks mailboxes FOR UPDATE before check_quota'
-);
-
-SELECT ok(
-  position('FROM mailboxes WHERE id=v_prelock_mailbox_id FOR UPDATE' IN pg_get_functiondef('mail_recovery_artifact_ingest(bigint,uuid,text,text)'::regprocedure)) > 0
-  AND position('FROM mailboxes WHERE id=v_prelock_mailbox_id FOR UPDATE' IN pg_get_functiondef('mail_recovery_artifact_ingest(bigint,uuid,text,text)'::regprocedure))
-      < position('check_quota(' IN pg_get_functiondef('mail_recovery_artifact_ingest(bigint,uuid,text,text)'::regprocedure)),
-  'mail_recovery_artifact_ingest pre-locks mailboxes FOR UPDATE before check_quota'
 );
 
 SELECT ok(

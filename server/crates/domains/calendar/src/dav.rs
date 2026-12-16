@@ -1,15 +1,45 @@
 //! CalDAV's owned-data backend. All caller identity comes from sealed principals;
 //! Resource SQL carries the verified user in the same ownership predicate.
-use crate::{actor_scoped_op, command, deadline, user_envelope};
+use crate::{deadline, invalid, user_envelope};
+use serde_json::{json, Value};
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
-use setjoin_pg::{CommandOutcome, OperationLookup, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, ReadWrite, Row, StatementFailure, UserTx};
 
 pub struct Calendar {
     pub id: i64,
     pub mailbox: i64,
     pub name: String,
     pub timezone: String,
+}
+
+fn decode_calendar(row: &Row) -> Result<Calendar, StatementFailure> {
+    Ok(Calendar {
+        id: row.try_get(0).map_err(|_| invalid())?,
+        mailbox: row.try_get(1).map_err(|_| invalid())?,
+        name: row.try_get(2).map_err(|_| invalid())?,
+        timezone: row.try_get(3).map_err(|_| invalid())?,
+    })
+}
+
+fn decode_event(row: &Row) -> Result<Value, StatementFailure> {
+    let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+    let event: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    // Check the required columns before rendering anything. The schema
+    // permits nullable dates on tasks and journals, and legacy null ETags.
+    if event["id"].as_i64().is_none_or(|id| id <= 0)
+        || event["calendar_id"].as_i64().is_none_or(|id| id <= 0)
+        || event["uid"].as_str().is_none_or(str::is_empty)
+        || !event["title"].is_string()
+        || !event["component_type"].is_string()
+        || !event["all_day"].is_boolean()
+        || !event["sequence"].is_i64()
+        || !event["status"].is_string()
+        || !event["transp"].is_string()
+    {
+        return Err(invalid());
+    }
+    Ok(event)
 }
 
 pub async fn calendars(
@@ -20,15 +50,7 @@ pub async fn calendars(
     let rows = tx_factory
         .run_user_read_contract(user, &crate::sql::DAV_CALENDARS, &[&uid])
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| Calendar {
-            id: r.get(0),
-            mailbox: r.get(1),
-            name: r.get(2),
-            timezone: r.get(3),
-        })
-        .collect())
+    rows.iter().map(decode_calendar).collect()
 }
 
 pub async fn calendar(
@@ -40,12 +62,7 @@ pub async fn calendar(
     let rows = tx_factory
         .run_user_read_contract(user, &crate::sql::DAV_CALENDAR, &[&id, &uid])
         .await?;
-    Ok(rows.first().map(|r| Calendar {
-        id: r.get(0),
-        mailbox: r.get(1),
-        name: r.get(2),
-        timezone: r.get(3),
-    }))
+    rows.first().map(decode_calendar).transpose()
 }
 
 /// Resolve the resource master; detached occurrences never own a resource URI.
@@ -54,18 +71,28 @@ pub async fn event(
     user: &UserPrincipal,
     calendar: i64,
     uid: &str,
-) -> Result<Option<String>, StatementFailure> {
+) -> Result<Option<Value>, StatementFailure> {
     let user_id = user.user().get();
     let rows = tx_factory
         .run_user_read_contract(user, &crate::sql::DAV_EVENT, &[&calendar, &uid, &user_id])
         .await?;
-    Ok(rows.first().map(|r| r.get(0)))
+    rows.first().map(decode_event).transpose()
 }
 
 /// Decode rows returned by `sql::DAV_TIMEZONE_CATALOG`.
-pub fn decode_timezone_catalog(rows: &[Row]) -> Vec<(i64, String, String)> {
+pub fn decode_timezone_catalog(
+    rows: &[Row],
+) -> Result<Vec<(i64, String, String)>, StatementFailure> {
     rows.iter()
-        .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?, r.try_get(2).ok()?)))
+        .map(|row| {
+            // A daylight-only definition has no standard offset to cache.
+            let standard: Option<String> = row.try_get(2).map_err(|_| invalid())?;
+            Ok((
+                row.try_get(0).map_err(|_| invalid())?,
+                row.try_get(1).map_err(|_| invalid())?,
+                standard.unwrap_or_default(),
+            ))
+        })
         .collect()
 }
 
@@ -84,16 +111,25 @@ pub async fn owned_timezone(
             &[&calendar, &tzid, &uid],
         )
         .await?;
-    Ok(rows.first().and_then(|r| r.get(0)))
+    rows.first()
+        .map(|row| row.try_get(0).map_err(|_| invalid()))
+        .transpose()
+        .map(Option::flatten)
+}
+
+pub struct DetachedOccurrence {
+    pub event: Value,
+    pub recurrence_id: jiff::Timestamp,
 }
 
 /// Ordered detached occurrences sharing the master's UID, under the same owner.
+/// Both projection and reconciliation require a usable recurrence ID.
 pub async fn overrides(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
     calendar: i64,
     uid: &str,
-) -> Result<Vec<String>, StatementFailure> {
+) -> Result<Vec<DetachedOccurrence>, StatementFailure> {
     let user_id = user.user().get();
     let rows = tx_factory
         .run_user_read_contract(
@@ -102,11 +138,23 @@ pub async fn overrides(
             &[&calendar, &uid, &user_id],
         )
         .await?;
-    Ok(rows.iter().map(|r| r.get(0)).collect())
+    rows.iter()
+        .map(|row| {
+            let event = decode_event(row)?;
+            let (_, _, recurrence_id) = event["recurrence_override"]
+                .as_str()
+                .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
+                .ok_or_else(invalid)?;
+            Ok(DetachedOccurrence {
+                event,
+                recurrence_id,
+            })
+        })
+        .collect()
 }
 
-/// Master resources in the collection, preserving Go's start-order and optional
-/// PROPFIND limit. Filter bounds are RFC3339 instants decoded by the adapter.
+/// Master resources in start order with an optional PROPFIND limit.
+/// Filter bounds are RFC3339 instants decoded by the adapter.
 pub async fn events(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -114,7 +162,7 @@ pub async fn events(
     after: &str,
     before: &str,
     limit: Option<i64>,
-) -> Result<Vec<String>, StatementFailure> {
+) -> Result<Vec<Value>, StatementFailure> {
     let uid = user.user().get();
     let rows = tx_factory
         .run_user_read_contract(
@@ -123,7 +171,7 @@ pub async fn events(
             &[&calendar, &uid, &after, &before, &limit],
         )
         .await?;
-    Ok(rows.iter().map(|r| r.get(0)).collect())
+    rows.iter().map(decode_event).collect()
 }
 
 pub async fn sync(
@@ -141,7 +189,9 @@ pub async fn sync(
             &[&mailbox, &calendar, &since, &uid],
         )
         .await?;
-    Ok(rows.first().map(|r| r.get(0)))
+    rows.first()
+        .map(|row| row.try_get(0).map_err(|_| crate::invalid()))
+        .transpose()
 }
 
 pub async fn free_busy(
@@ -163,19 +213,52 @@ pub async fn free_busy(
     Ok(())
 }
 
-fn remap_unknown(
-    outcome: CommandOutcome<String, StatementFailure>,
-    external: OperationId,
-) -> CommandOutcome<String, StatementFailure> {
-    match outcome {
-        CommandOutcome::Unknown { .. } => CommandOutcome::Unknown {
-            operation: external,
-        },
-        other => other,
-    }
+pub struct SavedEvent {
+    pub id: i64,
+    pub etag: String,
 }
 
-/// One canonical reducer call under user scope with actor-bound durable receipt.
+async fn stored_etag(
+    tx: &mut UserTx<ReadWrite>,
+    id: i64,
+    user: i64,
+) -> Result<String, StatementFailure> {
+    let rows = tx
+        .query_contract(&crate::sql::DAV_EVENT_ETAG, &[&id, &user])
+        .await?;
+    let etag = crate::decode_text0(&rows)?;
+    if etag.is_empty() {
+        return Err(invalid());
+    }
+    Ok(etag)
+}
+
+/// A committed reducer can reject the item. Only an acknowledged master
+/// requires a version, and that lookup must succeed before COMMIT.
+async fn saved_event(
+    tx: &mut UserTx<ReadWrite>,
+    rows: &[Row],
+    user: i64,
+    existing: Option<i64>,
+) -> Result<Option<SavedEvent>, StatementFailure> {
+    let result: Value = serde_json::from_str(&crate::decode_text0(rows)?).map_err(|_| invalid())?;
+    let id = if let Some(id) = existing {
+        (result["updated"] == json!([id]) && result["notUpdated"] == json!({})).then_some(id)
+    } else {
+        result["created"]["k1"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|_| result["notCreated"] == json!({}))
+    };
+    let Some(id) = id.filter(|&id| id > 0) else {
+        return Ok(None);
+    };
+    Ok(Some(SavedEvent {
+        id,
+        etag: stored_etag(tx, id, user).await?,
+    }))
+}
+
 pub async fn create(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -183,42 +266,25 @@ pub async fn create(
     calendar: i64,
     payload: &str,
     operation: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<Option<SavedEvent>, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
-    let env = user_envelope(user, scoped, &format!("create:{calendar}:{payload}"));
-    remap_unknown(
-        tx_factory
-            .run_user_write_contract_pipelined(
-                user,
-                &env,
-                deadline(),
-                &crate::sql::DAV_CREATE,
-                &[&uid, &calendar, &email, &payload],
-                Some(command("caldav-put-create")),
-                |rows| {
-                    Ok(rows
-                        .first()
-                        .map(|r| r.get(0))
-                        .unwrap_or_else(|| "{}".into()))
-                },
-            )
-            .await,
-        external,
-    )
-}
-
-pub async fn event_etag(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    id: i64,
-) -> Result<String, StatementFailure> {
-    let uid = user.user().get();
-    let rows = tx_factory
-        .run_user_read_contract(user, &crate::sql::DAV_EVENT_ETAG, &[&id, &uid])
-        .await?;
-    Ok(rows.first().map(|r| r.get(0)).unwrap_or_default())
+    let env = user_envelope(
+        user,
+        OperationId(operation),
+        &format!("create:{calendar}:{payload}"),
+    );
+    tx_factory
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(
+                    &crate::sql::DAV_CREATE,
+                    &[&uid, &calendar, &email, &payload],
+                )
+                .await?;
+            let saved = saved_event(tx, &rows, uid, None).await?;
+            Ok(saved)
+        })
+        .await
 }
 
 pub async fn update(
@@ -228,34 +294,25 @@ pub async fn update(
     event: i64,
     payload: &str,
     operation: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<Option<SavedEvent>, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
     let env = user_envelope(
         user,
-        scoped,
+        OperationId(operation),
         &format!("update:{calendar}:{event}:{payload}"),
     );
-    remap_unknown(
-        tx_factory
-            .run_user_write_contract_pipelined(
-                user,
-                &env,
-                deadline(),
-                &crate::sql::DAV_UPDATE,
-                &[&uid, &calendar, &event, &payload],
-                Some(command("caldav-put-update")),
-                |rows| {
-                    Ok(rows
-                        .first()
-                        .map(|r| r.get(0))
-                        .unwrap_or_else(|| "{}".into()))
-                },
-            )
-            .await,
-        external,
-    )
+    tx_factory
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(
+                    &crate::sql::DAV_UPDATE,
+                    &[&uid, &calendar, &event, &payload],
+                )
+                .await?;
+            let saved = saved_event(tx, &rows, uid, Some(event)).await?;
+            Ok(saved)
+        })
+        .await
 }
 
 pub async fn occurrence(
@@ -268,32 +325,22 @@ pub async fn occurrence(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
     let env = user_envelope(
         user,
-        scoped,
+        OperationId(operation),
         &format!("occurrence:{calendar}:{event}:{instant}:{patch}"),
     );
-    remap_unknown(
-        tx_factory
-            .run_user_write_contract_pipelined(
-                user,
-                &env,
-                deadline(),
+    tx_factory
+        .run_user_write(user, &env, deadline(), async |tx| {
+            tx.query_contract(
                 &crate::sql::DAV_OCCURRENCE,
                 &[&uid, &calendar, &event, &instant, &patch],
-                Some(command("caldav-put-occurrence")),
-                |rows| {
-                    Ok(rows
-                        .first()
-                        .map(|r| r.get(0))
-                        .unwrap_or_else(|| "{}".into()))
-                },
             )
-            .await,
-        external,
-    )
+            .await?;
+            let version = stored_etag(tx, event, uid).await?;
+            Ok(version)
+        })
+        .await
 }
 
 pub async fn destroy(
@@ -302,30 +349,29 @@ pub async fn destroy(
     calendar: i64,
     event: i64,
     operation: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
-    let env = user_envelope(user, scoped, &format!("destroy:{calendar}:{event}"));
-    remap_unknown(
-        tx_factory
-            .run_user_write_contract_pipelined(
-                user,
-                &env,
-                deadline(),
-                &crate::sql::DAV_DESTROY,
-                &[&uid, &calendar, &event],
-                Some(command("caldav-delete")),
-                |rows| {
-                    Ok(rows
-                        .first()
-                        .map(|r| r.get(0))
-                        .unwrap_or_else(|| "{}".into()))
-                },
-            )
-            .await,
-        external,
-    )
+    let env = user_envelope(
+        user,
+        OperationId(operation),
+        &format!("destroy:{calendar}:{event}"),
+    );
+    tx_factory
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(&crate::sql::DAV_DESTROY, &[&uid, &calendar, &event])
+                .await?;
+            let [row] = rows.as_slice() else {
+                return Err(invalid());
+            };
+            let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+            let result: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+            if result["destroyed"] != json!([event]) || result["notDestroyed"] != json!({}) {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// Go RequireApp's independent, best-effort routine denial audit.
@@ -347,7 +393,6 @@ pub async fn blocked_audit(
             deadline(),
             &crate::sql::DAV_BLOCKED_AUDIT,
             &[&uid, &ip],
-            None,
             |_| Ok(()),
         )
         .await
@@ -356,41 +401,5 @@ pub async fn blocked_audit(
         CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
         | CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(e)) => Err(e),
         _ => Err(crate::invalid()),
-    }
-}
-
-/// Receipt categories are code-owned; HTTP input cannot choose arbitrary
-/// families or receipt names. Lookup requires a freshly verified user proof.
-#[derive(Clone, Copy)]
-pub enum Operation {
-    Create,
-    Update,
-    Occurrence,
-    Delete,
-}
-impl Operation {
-    fn command(self) -> &'static str {
-        match self {
-            Self::Create => "caldav-put-create",
-            Self::Update => "caldav-put-update",
-            Self::Occurrence => "caldav-put-occurrence",
-            Self::Delete => "caldav-delete",
-        }
-    }
-}
-
-pub async fn lookup_operation(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    operation: OperationId,
-    kind: Operation,
-) -> Result<bool, StatementFailure> {
-    let scoped = actor_scoped_op(user.user(), operation);
-    match tx_factory
-        .lookup_user_command(user, scoped, command(kind.command()))
-        .await?
-    {
-        OperationLookup::Committed => Ok(true),
-        _ => Ok(false),
     }
 }

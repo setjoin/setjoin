@@ -2,33 +2,17 @@
 # ──────────────────────────────────────────────────────────────────────────
 # check-api-namespace.sh — /api namespace invariants.
 #
-# WHY. The gateway serves the webmail SPA and the JSON API from one origin.
-# JSON API routes are canonically served under /api (main.go mounts the API
-# mux via StripPrefix); only the pinned protocol/outward surfaces in
-# scripts/api-pinned-prefixes.txt stay at the URL root. This layout ended the
-# SPA-route-shadow bug class (a GET JSON route on an SPA page path rendered
-# the page blank on refresh — 27 routes were affected before the migration).
-#
-# INVARIANTS:
-#  1. SYNC — apiPinnedPrefixes in cmd/mailserverd/main.go and
-#     scripts/api-pinned-prefixes.txt are the same set (the SW list and this
-#     guard both derive from the file; main.go embeds its own copy).
-#  2. PINNED-SHADOW — no pinned GET route may exactly equal an SPA page path
-#     (pinned routes bypass the SPA fallback, so they CAN still shadow).
-#     Known product overlap: /downloads (gateway HTML page predates the SPA
-#     page — see TODOS.md).
-#  3. CLIENT — webmail src must not fetch app-JSON at root paths: any
-#     fetch/httpRequest/typedFetch/EventSource literal must start with /api,
-#     a pinned prefix, or a static-asset path. (adminFetch is exempt — its
-#     API_BASE seam prepends /api.)
+# The API and the webmail SPA share an origin. Guard pinned GETs that
+# shadow an SPA page and reject direct app-JSON fetches outside /api.
+# setjoind resolves mounts using the EdgeContract registrations. The client
+# allowlist in scripts/api-pinned-prefixes.txt covers external protocol URLs.
+# adminFetch prepends /api and static asset paths are exempt.
 #
 # Usage: scripts/guards/check-api-namespace.sh [--self-test]
 # ──────────────────────────────────────────────────────────────────────────
 source "$(dirname "$0")/../_base.sh"
 
 PINNED_FILE="$ROOT/scripts/api-pinned-prefixes.txt"
-INVENTORY="${ROUTE_INVENTORY_FILE:-$ROOT/server/bins/gateway/data/route-inventory.json}"
-INVENTORY_READER="$ROOT/scripts/guards/route-inventory-json.mjs"
 ROUTES_DIR="$ROOT/webmail/src/routes"
 WEBMAIL_SRC="$ROOT/webmail/src"
 
@@ -44,11 +28,11 @@ fail=0
 
 check_pinned_shadow() {
   local hit=0 p routes
-  routes="$(API_PINNED_PREFIXES_FILE="$PINNED_FILE" node "$INVENTORY_READER" routes "$INVENTORY")" || return 1
+  routes="$(python3 "$ROOT/scripts/guards/edge_routes.py")" || return 1
   while IFS= read -r p; do
     while IFS= read -r pin; do
       if [ "$p" = "$pin" ] || case "$p" in "$pin"/*) true ;; *) false ;; esac; then
-        if grep -qxF "GET $p" <<<"$routes"; then
+        if grep -qxF -e "GET $p" -e "* $p" <<<"$routes"; then
           echo "  [PINNED-SHADOW] GET $p is pinned AND an SPA page — the page is unreachable." >&2
           hit=1
         fi
@@ -87,22 +71,19 @@ check_client_literals() {
 
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-  mkdir -p "$tmp/routes/foo" "$tmp/src"
-  : > "$tmp/routes/foo/+page.svelte"
-  printf '/foo\n/auth\n' > "$tmp/pinned.txt"
-  cat > "$tmp/route-inventory.json" <<'EOF'
-{"schema_version":1,"owner":"merged","operations":[{"method":"GET","path":"/foo","pattern":"GET /foo","owner":"gateway","mount":"/","middleware":"none","visibility":"public","satisfying_masks":["00000"]}]}
-EOF
+  mkdir -p "$tmp/routes/health" "$tmp/src"
+  : > "$tmp/routes/health/+page.svelte"
+  printf '/health\n/auth\n' > "$tmp/pinned.txt"
   cat > "$tmp/src/app.svelte" <<'EOF'
 fetch('/admin/users')
 fetch('/api/admin/users')
 fetch('/auth/login')
 EOF
-  INVENTORY="$tmp/route-inventory.json" PINNED_FILE="$tmp/pinned.txt" ROUTES_DIR="$tmp/routes" WEBMAIL_SRC="$tmp/src"
+  PINNED_FILE="$tmp/pinned.txt" ROUTES_DIR="$tmp/routes" WEBMAIL_SRC="$tmp/src"
   shadow_rc=0; shadow_out="$(check_pinned_shadow 2>&1)" || shadow_rc=$?
   client_rc=0; client_out="$(check_client_literals 2>&1)" || client_rc=$?
   if [ $shadow_rc -ne 0 ] && grep -qF '[PINNED-SHADOW]' <<<"$shadow_out" && [ $client_rc -ne 0 ] && grep -qF '[CLIENT]' <<<"$client_out"; then
-    echo "check-api-namespace self-test: OK (fires on pinned-shadow /foo + root fetch /admin/users; passes /api + pinned)"
+    echo "check-api-namespace self-test: OK (fires on pinned-shadow /health + root fetch /admin/users; passes /api + pinned)"
     exit 0
   fi
   echo "check-api-namespace SELF-TEST FAILED: shadow=$shadow_rc(want!=0) client=$client_rc(want!=0)" >&2

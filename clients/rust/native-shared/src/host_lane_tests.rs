@@ -81,7 +81,7 @@ fn napi_boundary_delegation_contract() {
     mam_projection_and_wipe_latch();
     db_plane_allows_and_refuses(&format!("{}/cache.db", dir.path()));
     batch_and_migration_plane(&dir);
-    recovery_blob_plane(&format!("{}/blob.db", dir.path()));
+    attachment_cache_plane(&format!("{}/blob.db", dir.path()));
     drive_tasks_delegate_to_the_floor(&dir);
 }
 
@@ -165,25 +165,24 @@ fn locked_session_fails_closed() {
 
     // Wrapper-level argument validation precedes the session check.
     expect_reason(
-        recovery_blob_write_begin("app".into(), "a".repeat(64), 0),
-        "blob size must be positive",
-        "locked blob begin size=0",
+        attachment_cache_offset("a".repeat(64), 0),
+        "attachment size must be positive",
+        "locked attachment size=0",
     );
     expect_reason(
-        recovery_blob_write_chunk("app".into(), "h".into(), -1, vec![1u8].into()),
-        "blob offset must be non-negative",
-        "locked blob chunk offset=-1",
+        attachment_cache_append("a".repeat(64), 5, -1, vec![1u8].into()),
+        "invalid attachment size or offset",
+        "locked negative offset",
     );
     expect_reason(
-        recovery_blob_read_chunk("app".into(), "h".into(), -1, 1),
-        "blob offset must be non-negative",
-        "locked blob read offset=-1",
-    );
-    // With valid arguments it is the locked session that refuses.
-    expect_reason(
-        recovery_blob_write_begin("app".into(), "a".repeat(64), 8),
+        attachment_cache_offset("a".repeat(64), 8),
         "vault locked",
-        "locked blob begin",
+        "locked attachment offset",
+    );
+    expect_reason(
+        attachment_cache_append("a".repeat(64), 5, 0, vec![1u8].into()),
+        "vault locked",
+        "locked attachment append",
     );
 }
 
@@ -378,15 +377,15 @@ fn batch_and_migration_plane(dir: &LaneDir) {
     )
     .unwrap();
 
-    // Migration through the bundled manifest: fresh → v2, JSON-version result.
+    // Migration through the bundled manifest: fresh → v3, JSON-version result.
     assert_eq!(
-        db_migrate_store(app.clone(), 2).unwrap(),
-        r#"{"version":2}"#
+        db_migrate_store(app.clone(), 3).unwrap(),
+        r#"{"version":3}"#
     );
     // A current store re-migrating is a clean no-op at the same version.
     assert_eq!(
-        db_migrate_store(app.clone(), 2).unwrap(),
-        r#"{"version":2}"#
+        db_migrate_store(app.clone(), 3).unwrap(),
+        r#"{"version":3}"#
     );
 
     // Batch happy path over the migrated schema: two inserts + one update.
@@ -402,15 +401,13 @@ fn batch_and_migration_plane(dir: &LaneDir) {
     )
     .unwrap();
     assert_eq!(changed, 3.0, "two inserts + one update");
-    assert!(
-        db_query(
-            app.clone(),
-            "SELECT id FROM messages WHERE id = ?1".into(),
-            r#"["m1"]"#.into(),
-        )
-        .unwrap()
-        .contains("m1")
-    );
+    assert!(db_query(
+        app.clone(),
+        "SELECT id FROM messages WHERE id = ?1".into(),
+        r#"["m1"]"#.into(),
+    )
+    .unwrap()
+    .contains("m1"));
     // Reads are admitted (freeze read/DML contract) and add no changed rows.
     assert_eq!(
         db_transaction_batch(
@@ -424,18 +421,12 @@ fn batch_and_migration_plane(dir: &LaneDir) {
 
     // Refused shapes — every denial precedes mutation.
     for (what, statements) in [
-        (
-            "batch empty",
-            "[]" ,
-        ),
+        ("batch empty", "[]"),
         (
             "batch transaction control",
             r#"[{"sql": "BEGIN"}, {"sql": "INSERT INTO messages (id) VALUES ('x')}]"#,
         ),
-        (
-            "batch DDL",
-            r#"[{"sql": "CREATE TABLE stolen (x)}]"#,
-        ),
+        ("batch DDL", r#"[{"sql": "CREATE TABLE stolen (x)}]"#),
         (
             "batch smuggled multi-statement",
             r#"[{"sql": "INSERT INTO messages (id) VALUES ('a'); INSERT INTO messages (id) VALUES ('b')}]"#,
@@ -444,10 +435,7 @@ fn batch_and_migration_plane(dir: &LaneDir) {
             "batch budget overflow",
             r#"[{"sql": "INSERT INTO messages (id) VALUES (?1)", "params": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}]"#,
         ),
-        (
-            "batch bad statements JSON",
-            "not json",
-        ),
+        ("batch bad statements JSON", "not json"),
     ] {
         let budget = if what == "batch budget overflow" {
             r#"{"maxStatements":64,"maxParamBytes":16}"#.to_string()
@@ -513,7 +501,7 @@ fn batch_and_migration_plane(dir: &LaneDir) {
         "foreign-app",
         "migrate foreign app",
     );
-    for target in [0, 3, 1] {
+    for target in [0, 4, 1, 2] {
         let what = format!("migrate target {target}");
         expect_reason(
             db_migrate_store(app.clone(), target),
@@ -526,73 +514,40 @@ fn batch_and_migration_plane(dir: &LaneDir) {
     db_wipe("lane-drive".into()).unwrap();
 }
 
-/// The generic recovery blob plane through the wrappers: boundary argument
-/// validation, an ordered write → commit → read → ref cycle with content
-/// verification, overlap denial, and abort discarding a partial write.
-fn recovery_blob_plane(db_path: &str) {
-    let app = "lane-blob".to_string();
-    db_open(db_path.to_string(), app.clone(), "standard".into()).unwrap();
-
-    // Commit verifies the chunk bytes against the DECLARED content digest, so
-    // declare the real one: sha256("hello").
+/// Host-only, bounded attachment caching through the same N-API exports.
+fn attachment_cache_plane(db_path: &str) {
+    db_open(db_path.to_string(), "mail".into(), "standard".into()).unwrap();
     let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".to_string();
-    let begin = recovery_blob_write_begin(app.clone(), sha.clone(), 5).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&begin).unwrap();
-    let handle = v["handle"].as_str().expect("write handle").to_string();
-    assert_eq!(v["nextOffset"].as_i64(), Some(0));
-
+    assert_eq!(attachment_cache_offset(sha.clone(), 5).unwrap(), Some(0.0));
     assert_eq!(
-        recovery_blob_write_chunk(app.clone(), handle.clone(), 0, b"hello".to_vec().into())
-            .unwrap(),
+        attachment_cache_append(sha.clone(), 5, 0, b"he".to_vec().into()).unwrap(),
+        2.0
+    );
+    expect_reason(
+        attachment_cache_append(sha.clone(), 5, 0, b"XX".to_vec().into()),
+        "overlapping",
+        "overlap denied",
+    );
+    assert_eq!(attachment_cache_offset(sha.clone(), 5).unwrap(), Some(2.0));
+    assert_eq!(
+        attachment_cache_append(sha.clone(), 5, 2, b"llo".to_vec().into()).unwrap(),
         5.0
     );
-    // Replaying a DIFFERENT payload at an accepted offset is corruption, not
-    // idempotence.
+    assert_eq!(attachment_cache_offset(sha.clone(), 5).unwrap(), None);
+    assert!(attachment_cache_offset(sha, 6).is_err());
+    assert!(db_query(
+        "mail".into(),
+        "SELECT bytes FROM oc_attachment_chunks".into(),
+        "[]".into()
+    )
+    .is_err());
+    let wrong = "b".repeat(64);
     expect_reason(
-        recovery_blob_write_chunk(app.clone(), handle.clone(), 0, b"XXXXX".to_vec().into()),
-        "overlapping blob chunk",
-        "overlapping chunk",
+        attachment_cache_append(wrong.clone(), 4, 0, b"abcd".to_vec().into()),
+        "hash/size verification failed",
+        "bad payload never published",
     );
-    // Re-beginning the same digest/size is the resume cursor.
-    let resume = recovery_blob_write_begin(app.clone(), sha.clone(), 5).unwrap();
-    assert!(
-        resume.contains(r#""nextOffset":5"#),
-        "resume must acknowledge the accepted chunk: {resume}"
-    );
-    assert_eq!(
-        recovery_blob_write_commit(app.clone(), handle).unwrap(),
-        sha,
-        "commit returns the verified digest"
-    );
-
-    let open = recovery_blob_read_open(app.clone(), sha.clone()).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&open).unwrap();
-    let read_handle = v["handle"].as_str().expect("read handle").to_string();
-    assert_eq!(v["size"].as_i64(), Some(5));
-    assert_eq!(
-        recovery_blob_read_chunk(app.clone(), read_handle.clone(), 0, 5)
-            .unwrap()
-            .to_vec(),
-        b"hello".to_vec()
-    );
-    recovery_blob_read_close(app.clone(), read_handle).unwrap();
-
-    assert_eq!(recovery_blob_ref(app.clone(), sha.clone()).unwrap(), 1.0);
-    assert_eq!(recovery_blob_unref(app.clone(), sha).unwrap(), 0.0);
-
-    // Abort discards the partial write; a fresh begin for the same digest
-    // starts over at offset 0 (the aborted handle is gone).
-    let sha2 = "cd".repeat(32);
-    let b2 = recovery_blob_write_begin(app.clone(), sha2.clone(), 4).unwrap();
-    let v: serde_json::Value = serde_json::from_str(&b2).unwrap();
-    let h2 = v["handle"].as_str().expect("abort handle").to_string();
-    recovery_blob_write_chunk(app.clone(), h2.clone(), 0, b"abcd".to_vec().into()).unwrap();
-    recovery_blob_write_abort(app.clone(), h2).unwrap();
-    let restarted = recovery_blob_write_begin(app.clone(), sha2, 4).unwrap();
-    assert!(
-        restarted.contains(r#""nextOffset":0"#),
-        "aborted write must restart from zero: {restarted}"
-    );
+    assert_eq!(attachment_cache_offset(wrong, 4).unwrap(), Some(0.0));
 }
 
 /// The drive AsyncTask bodies (`compute()` — the exact code the libuv

@@ -1,14 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// isOfflineAvailable is now store.ts's version (reads window.setjoinNative?.db).
-// getCacheSizeBytes/getFreeSpaceBytes/syncNow still delegate to $lib/native.getNative.
-vi.mock('$lib/native', () => ({
-	isNative: vi.fn(),
-	hasCapability: vi.fn(),
-	getNative: vi.fn()
-}));
-
-import * as native from '$lib/native';
 import {
 	isOfflineAvailable,
 	getCacheSizeBytes,
@@ -21,7 +12,7 @@ function setNativeDb(db: object | null) {
 	if (db === null) {
 		delete (window as unknown as { setjoinNative?: unknown }).setjoinNative;
 	} else {
-		(window as unknown as { setjoinNative: { db: object } }).setjoinNative = { db };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db };
 	}
 }
 
@@ -45,7 +36,19 @@ describe('storeFacade', () => {
 		expect(isOfflineAvailable()).toBe(false);
 	});
 
-	it('isOfflineAvailable is true when window.setjoinNative.db is present', () => {
+	it.each([
+		{ version: 1, capabilities: ['mailDb'] },
+		{ version: 2, capabilities: [] },
+		{ capabilities: ['mailDb'] },
+	])('never opens a mail store on a legacy or unadvertised bridge %j', async (bridge) => {
+		const sizeBytes = vi.fn();
+		(window as unknown as { setjoinNative: object }).setjoinNative = { ...bridge, db: { sizeBytes } };
+		expect(isOfflineAvailable()).toBe(false);
+		expect(await getCacheSizeBytes()).toBe(0);
+		expect(sizeBytes).not.toHaveBeenCalled();
+	});
+
+	it('isOfflineAvailable is true with a current mailDb bridge', () => {
 		setNativeDb({});
 		expect(isOfflineAvailable()).toBe(true);
 	});
@@ -62,8 +65,6 @@ describe('storeFacade', () => {
 		const bridge = { sizeBytes, freeBytes };
 		// Drive isOfflineAvailable() via db bridge presence (store.ts path).
 		setNativeDb(bridge);
-		// getNative() is still used by db() to read the bridge methods.
-		(native.getNative as ReturnType<typeof vi.fn>).mockReturnValue({ db: bridge });
 		expect(await getCacheSizeBytes()).toBe(6_000_000);
 		expect(await getFreeSpaceBytes()).toBe(94_000_000);
 		// size is scoped to the 'mail' store (one DB file per app).

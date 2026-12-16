@@ -26,6 +26,7 @@ fn dsn() -> Option<String> {
 fn mailctl(dsn: &str, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_mailctl"))
         .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| key == "LLVM_PROFILE_FILE"))
         .env("DB_DSN", dsn)
         .args(args)
         .output()

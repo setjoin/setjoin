@@ -357,6 +357,7 @@ DECLARE
   v_uid         TEXT;
   v_created     JSONB := '{}'::JSONB;
   v_notCreated  JSONB := '{}'::JSONB;
+  v_avatar      TEXT;
   v_old_state   BIGINT;
   v_new_state   BIGINT;
 BEGIN
@@ -384,6 +385,16 @@ BEGIN
         CONTINUE;
       END IF;
 
+      v_avatar := NULLIF(v_obj->>'avatar', '');
+      IF v_avatar IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM account_scope(p_mailbox_id) a
+        WHERE blob_uploaded_by(a.user_id, v_avatar)
+      ) THEN
+        v_notCreated := v_notCreated || jsonb_build_object(
+          v_client_key, jsonb_build_object('type', 'invalidArguments', 'description', 'avatar unavailable')
+        );
+        CONTINUE;
+      END IF;
       v_uid := COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT);
 
       INSERT INTO contacts (
@@ -408,7 +419,7 @@ BEGIN
         v_obj->>'notes',
         (v_obj->>'birthday')::DATE,
         (v_obj->>'anniversary')::DATE,
-        v_obj->>'avatar',
+        v_avatar,
         COALESCE(array(SELECT jsonb_array_elements_text(v_obj->'categories')), '{}'),
         encode(digest(v_uid || now()::TEXT, 'md5'), 'hex')
       )
@@ -449,6 +460,7 @@ DECLARE
   v_patch       JSONB;
   v_updated     JSONB := '[]'::JSONB;
   v_notUpdated  JSONB := '{}'::JSONB;
+  v_avatar      TEXT;
   v_old_state   BIGINT;
   v_new_state   BIGINT;
 BEGIN
@@ -459,6 +471,16 @@ BEGIN
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP
     BEGIN
+      v_avatar := NULLIF(v_patch->>'avatar', '');
+      IF v_avatar IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM account_scope(p_mailbox_id) a
+        WHERE blob_uploaded_by(a.user_id, v_avatar)
+      ) THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(
+          v_id::TEXT, jsonb_build_object('type', 'invalidArguments', 'description', 'avatar unavailable')
+        );
+        CONTINUE;
+      END IF;
       UPDATE contacts c SET
         display_name = COALESCE(v_patch->>'displayName', c.display_name),
         first_name = COALESCE(v_patch->>'firstName', c.first_name),
@@ -474,8 +496,9 @@ BEGIN
         notes = COALESCE(v_patch->>'notes', c.notes),
         birthday = COALESCE((v_patch->>'birthday')::DATE, c.birthday),
         anniversary = COALESCE((v_patch->>'anniversary')::DATE, c.anniversary),
-        avatar_sha256 = COALESCE(v_patch->>'avatar', c.avatar_sha256),
-        categories = COALESCE(array(SELECT jsonb_array_elements_text(v_patch->'categories')), c.categories),
+        avatar_sha256 = CASE WHEN v_patch ? 'avatar' THEN v_avatar ELSE c.avatar_sha256 END,
+        categories = CASE WHEN v_patch ? 'categories'
+          THEN ARRAY(SELECT jsonb_array_elements_text(v_patch->'categories')) ELSE c.categories END,
         updated_at = now(),
         etag = encode(digest(c.vcard_uid || now()::TEXT, 'md5'), 'hex')
         -- No inline jmap_state bump: the contacts domain token is

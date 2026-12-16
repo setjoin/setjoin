@@ -233,17 +233,6 @@ pub const SUBSCRIPTION_COUNT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SUBSCRIPTION_COUNT_UNSCOPED_MUTANT: SqlContract = SqlContract {
-    id: "calendar.subscription_count_unscoped_mutant",
-    domain: "calendar",
-    sql: "SELECT count(*) FROM calendar_subscriptions WHERE user_id = $1",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::AuthPreScope,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SUBSCRIBE: SqlContract = SqlContract {
     id: "calendar.subscribe",
     domain: "calendar",
@@ -763,17 +752,6 @@ pub const CARDDAV_GAL_USERS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const CARDDAV_GAL_USERS_MUTANT: SqlContract = SqlContract {
-    id: "calendar.carddav.gal_users_mutant",
-    domain: "calendar",
-    sql: "SELECT (to_jsonb(v)||jsonb_build_object('manager_name',mgr.display_name,'updated_micros',(extract(epoch FROM u.updated_at)*1000000)::bigint,'rev',to_char(u.updated_at AT TIME ZONE 'UTC','YYYYMMDD\"T\"HH24MISS\"Z\"')))::text FROM mailboxes caller CROSS JOIN LATERAL directory_visible_users(caller.id) v JOIN users u ON u.id=v.id LEFT JOIN users mgr ON mgr.id=u.manager_id AND mgr.enabled WHERE caller.user_id=$1 AND caller.is_primary AND ($2::bigint IS NULL OR v.id=$2) AND ($3='' OR v.display_name ILIKE $4 OR v.address_blob ILIKE $4) ORDER BY v.display_name LIMIT $5",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const CARDDAV_GAL_RECORD: SqlContract = SqlContract {
     id: "calendar.carddav.gal_record",
     domain: "calendar",
@@ -807,6 +785,56 @@ pub const CARDDAV_PRIMARY_MAILBOX: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const DAV_EVENT_ATTENDEES: SqlContract = SqlContract {
+    id: "calendar.dav.event_attendees",
+    domain: "calendar",
+    sql: "SELECT ea.email, COALESCE(ea.name, ''), ea.role, ea.status, ea.rsvp FROM event_attendees ea JOIN calendar_events ce ON ce.id = ea.event_id JOIN calendars c ON c.id = ce.calendar_id JOIN mailboxes mb ON mb.id = c.mailbox_id WHERE ea.event_id = $1 AND mb.user_id = $2 ORDER BY ea.id",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::named("email", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("role", Type::TEXT),
+        ColumnSpec::named("status", Type::TEXT),
+        ColumnSpec::named("rsvp", Type::BOOL),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_OWNER_EMAIL: SqlContract = SqlContract {
+    id: "calendar.dav.owner_email",
+    domain: "calendar",
+    sql: "SELECT u.email FROM users u JOIN mailboxes m ON m.user_id = u.id WHERE m.id = $1 AND m.user_id = $2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("email", Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_PRIMARY_MAILBOX: SqlContract = SqlContract {
+    id: "calendar.dav.primary_mailbox",
+    domain: "calendar",
+    sql: "SELECT id FROM mailboxes WHERE user_id = $1 ORDER BY is_primary DESC, id ASC LIMIT 1",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CALDAV_CREATE_CALENDAR: SqlContract = SqlContract {
+    id: "calendar.dav.create_calendar",
+    domain: "calendar",
+    sql: "SELECT caldav_create_calendar($1, $2, $3, $4, $5)",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::INT8)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     FLAG,
     ENTITLED_APP,
@@ -822,7 +850,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     FREE_BUSY_MULTI,
     SUBSCRIPTIONS_LIST,
     SUBSCRIPTION_COUNT,
-    SUBSCRIPTION_COUNT_UNSCOPED_MUTANT,
     SUBSCRIBE,
     UNSUBSCRIBE,
     OWNED_MAILBOX_FOR_BOOK,
@@ -861,8 +888,11 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CARDDAV_UPDATE,
     CARDDAV_DELETE,
     CARDDAV_GAL_USERS,
-    CARDDAV_GAL_USERS_MUTANT,
     CARDDAV_GAL_RECORD,
     CARDDAV_GAL_SYNC,
     CARDDAV_PRIMARY_MAILBOX,
+    DAV_EVENT_ATTENDEES,
+    DAV_OWNER_EMAIL,
+    DAV_PRIMARY_MAILBOX,
+    CALDAV_CREATE_CALENDAR,
 ];

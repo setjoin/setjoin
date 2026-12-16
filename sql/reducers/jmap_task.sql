@@ -20,21 +20,29 @@ BEGIN
   v_state := entity_state(p_mailbox_id, 'Task');
 
   FOR v_row IN
-    SELECT t.*,
-      u.email AS assignee_email,
-      u.display_name AS assignee_name
-    FROM tasks t
-    LEFT JOIN users u ON u.id = t.assignee_user_id
-    WHERE t.mailbox_id = p_mailbox_id
-      AND (p_ids IS NULL OR t.id = ANY(p_ids))
-      -- Personal/shared split (shared task lists Phase 1): the unfiltered
-      -- personal view excludes tasks that live in a shared list (they surface
-      -- via TaskList/tasks + the assigned-to-me view instead) — a task moved
-      -- into a list must leave the owner's personal Task list, not appear
-      -- twice. An EXPLICIT id lookup (p_ids given — deep links) still resolves
-      -- a list task as long as it's on the caller's own mailbox (ownership
-      -- unchanged; list tasks keep mailbox_id = the creating member).
-      AND (p_ids IS NOT NULL OR t.list_id IS NULL)
+    WITH requested AS (
+      SELECT t.*
+      FROM tasks t
+      WHERE t.mailbox_id = p_mailbox_id
+        AND (p_ids IS NULL OR t.id = ANY(p_ids))
+        -- Personal/shared split (shared task lists Phase 1): the unfiltered
+        -- personal view excludes tasks that live in a shared list (they surface
+        -- via TaskList/tasks + the assigned-to-me view instead) — a task moved
+        -- into a list must leave the owner's personal Task list, not appear
+        -- twice. An EXPLICIT id lookup (p_ids given — deep links) still resolves
+        -- a list task as long as it's on the caller's own mailbox (ownership
+        -- unchanged; list tasks keep mailbox_id = the creating member).
+        AND (p_ids IS NOT NULL OR t.list_id IS NULL)
+    )
+    SELECT t.*, u.email AS assignee_email, u.display_name AS assignee_name
+    FROM requested t
+    -- A direct users join under application RLS only labels the caller.
+    -- Resolve visible people once, and skip the directory on unassigned lists.
+    LEFT JOIN (
+      SELECT v.id, v.email, v.display_name
+      FROM directory_visible_users(p_mailbox_id) v
+      WHERE EXISTS (SELECT 1 FROM requested WHERE assignee_user_id IS NOT NULL)
+    ) u ON u.id = t.assignee_user_id
     -- Manual sort_order (QoL #20) leads: the client renders tasks in the order
     -- Task/get returns them (it re-sorts, ignoring the Task/query id order), so
     -- the persisted drag order MUST win here too — the old derived keys only

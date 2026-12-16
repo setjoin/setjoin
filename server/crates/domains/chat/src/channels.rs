@@ -1,5 +1,5 @@
 //! User-scoped Chat reducers. Membership is the authority; mailbox is independent.
-use crate::{deadline, envelope, receipt, sql};
+use crate::{deadline, envelope, sql};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, SqlContract, StatementFailure, ToSql};
 
@@ -200,15 +200,7 @@ where
 {
     let env = envelope(user.user(), user.generation(), operation, name);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(receipt(name)),
-            decode,
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, decode)
         .await
 }
 

@@ -44,13 +44,8 @@ BEGIN
       'operationId',o.id::text,'appId',o.app_id,'kind',o.kind,'state',o.state,
       'stateGeneration',o.state_generation,'phase',o.phase,'progress',o.progress,
       'error',o.error,
-      'allowedActions',CASE WHEN o.state='paused_recoverable'
-        THEN jsonb_build_array('recover') ELSE '[]'::jsonb END,
-      'recovery',CASE WHEN o.state='paused_recoverable' THEN jsonb_build_object(
-        'problem',COALESCE(o.error->>'code','EXECUTION_INTERRUPTED'),
-        'effect','provider routing remains unchanged',
-        'remedy','run the guarded recovery action after inspecting runtime state')
-        ELSE NULL END,
+      'allowedActions','[]'::jsonb,
+      'recovery',NULL,
       'createdAt',o.created_at,'updatedAt',o.updated_at)
       ORDER BY o.created_at DESC)
       FROM public.office_app_operations o
@@ -58,7 +53,7 @@ BEGIN
     'features',jsonb_build_object(
       'officeEditing',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.office_editing'),false),
       'officeLocalOpen',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.office_local_open'),false),
-      'officeManagedDelivery',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.office_managed_delivery'),false))
+      'officeManagedDelivery',false)
   );
 END;
 $$;

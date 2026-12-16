@@ -23,7 +23,7 @@ RestartSec=5
 LimitNOFILE=65536
 
 # Security hardening — same sandbox floor as the sibling units in this
-# directory (mailserver.service.template, authserver.service.template).
+# directory (setjoind.service.template).
 #
 # Network exposure: master/volume/S3 listen on 9333/8080/9000. The weed flags
 # that restrict binds/advertised addresses differ across SeaweedFS releases;

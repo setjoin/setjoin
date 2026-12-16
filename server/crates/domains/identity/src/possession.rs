@@ -31,10 +31,6 @@ pub async fn begin(
     };
     let hash = format!("{:x}", Sha256::digest(challenge.as_bytes()));
     let claims = Value::Object(session.claims().clone()).to_string();
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-webauthn-possession-begin",
-    });
     exec.run_user_command_contract(
         actor,
         OperationId(*uuid::Uuid::new_v4().as_bytes()),
@@ -133,10 +129,6 @@ pub async fn finish(
         format!("{:x}", Sha256::digest(token.as_bytes()))
     };
     let claims = Value::Object(session.claims().clone()).to_string();
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-webauthn-possession-finish",
-    });
     exec.run_user_proof_command_contract(
         actor,
         OperationId(*uuid::Uuid::new_v4().as_bytes()),

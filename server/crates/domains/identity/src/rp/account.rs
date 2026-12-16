@@ -58,11 +58,7 @@ impl VerifiedClaims {
         // `email_verified` vouches for the `email` claim only. Frozen Go also fell
         // back to preferred_username/upn, which the IdP does not verify and which
         // drove JIT creation and the per-login email update (security fix #530).
-        let fallback: &[&str] = if crate::mutants::on("rp-email-fallback") {
-            &["email", "preferred_username", "upn"]
-        } else {
-            &["email"]
-        };
+        let fallback: &[&str] = &["email"];
         let email = fallback
             .iter()
             .find_map(|k| self.raw[*k].as_str().filter(|s| !s.is_empty()))
@@ -202,7 +198,7 @@ impl Assertion {
             };
             let mut address_hit = false;
             // SAML: the link is (registration, NameID), never an address (#546).
-            if user.is_none() && (self.kind == "oidc" || crate::mutants::on("saml-link-by-email")) {
+            if user.is_none() && (self.kind == "oidc") {
                 let address = setjoin_authz::address::canonical(&self.email);
                 let rows = worker
                     .read_contract(
@@ -341,11 +337,6 @@ impl Assertion {
         let user = resolution.user.user;
         let operation = setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
         let outcome = worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "rp-settle",
-            })
             .run_user_command_contract(
                 setjoin_contracts::ids::ActorId::new(user)
                     .map_err(|_| failed("SSO entitlement transaction unavailable"))?,
@@ -450,29 +441,24 @@ impl Resolution {
         let user = self.user.user;
         let hash = Sha256::digest(refresh.as_bytes()).to_vec();
         let fence = self.fence.as_ref().map(Value::to_string);
-        exec.clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "rp-mint",
-            })
-            .run_user_command_contract(
-                setjoin_contracts::ids::ActorId::new(user).expect("resolved user"),
-                setjoin_contracts::ids::OperationId(
-                    *uuid::Uuid::parse_str(family)
-                        .expect("generated family")
-                        .as_bytes(),
-                ),
-                &crate::sql::RP_ACCOUNT_L449,
-                &[
-                    (&user, Type::INT8),
-                    (&fence, Type::TEXT),
-                    (&hash, Type::BYTEA),
-                    (&expiry, Type::INT8),
-                    (&family, Type::TEXT),
-                ],
-                json_row,
-            )
-            .await
+        exec.run_user_command_contract(
+            setjoin_contracts::ids::ActorId::new(user).expect("resolved user"),
+            setjoin_contracts::ids::OperationId(
+                *uuid::Uuid::parse_str(family)
+                    .expect("generated family")
+                    .as_bytes(),
+            ),
+            &crate::sql::RP_ACCOUNT_L449,
+            &[
+                (&user, Type::INT8),
+                (&fence, Type::TEXT),
+                (&hash, Type::BYTEA),
+                (&expiry, Type::INT8),
+                (&family, Type::TEXT),
+            ],
+            json_row,
+        )
+        .await
     }
 }
 
@@ -484,15 +470,15 @@ impl Missing<'_> {
     ) -> Result<Resolution, StatementFailure> {
         let a = self.assertion;
         let email = normalized_email(&a.email).ok_or_else(|| failed("user creation failed"))?;
-        let (local, domain) = email
+        let (local, _) = email
             .split_once('@')
             .ok_or_else(|| failed("user creation failed"))?;
         // Owner-approved security fix 2026-11-05 (#547): identity model v2 is always active, so the
         // settlement that follows reconciles with normalized=true and needs the authentication
         // link. Create user and link together through the same reducer; only a serving source keeps
         // the mint fence.
-        let through_link = self.normalized || !crate::mutants::on("rp-jit-shadow-orphan");
-        let (user, fence) = if through_link {
+
+        let (user, fence) = {
             let rows = worker
                 .protocol_query_contract(
                     &crate::sql::RP_ACCOUNT_L484,
@@ -509,7 +495,7 @@ impl Missing<'_> {
             let value = json_row(&rows).map_err(|_| failed("user creation failed"))?;
             // `identity_auth_jit` answers a soft address collision as {state:'blocked'}: an
             // existing person holds the address and email is not proof, so a link is required.
-            if value["state"] == "blocked" && !crate::mutants::on("rp-jit-blocked-500") {
+            if value["state"] == "blocked" {
                 return Err(failed("explicit account linking is required"));
             }
             let user = number(&value, "userId").map_err(|_| failed("user creation failed"))?;
@@ -525,34 +511,6 @@ impl Missing<'_> {
                 None
             };
             (user, fence)
-        } else {
-            let rows = worker
-                .protocol_query_contract(
-                    &crate::sql::RP_ACCOUNT_L515,
-                    &[
-                        (&local, Type::TEXT),
-                        (&email, Type::TEXT),
-                        (&a.subject, Type::TEXT),
-                        (&a.issuer, Type::TEXT),
-                        (&domain, Type::TEXT),
-                        (&a.kind, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(|_| failed("user creation failed"))?;
-            let user = rows
-                .first()
-                .ok_or_else(|| failed("user creation failed"))?
-                .try_get::<_, i64>(0)
-                .map_err(|_| failed("user creation failed"))?;
-            // Go's separate best-effort legacy mailbox statement via owning mailboxes reducer.
-            let _ = worker
-                .protocol_statement_contract(
-                    &crate::sql::RP_MAILBOX_ENSURE_PRIMARY,
-                    &[(&user, Type::INT8)],
-                )
-                .await;
-            (user, None)
         };
         let rows = worker
             .read_contract(&crate::sql::RP_ACCOUNT_L277, &[(&user, Type::INT8)])
@@ -598,11 +556,6 @@ impl Resolution {
         let family = operation.to_string();
         let fence = f.to_string();
         worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "rp-mint",
-            })
             .run_user_async_proof_command_contract_with_tail(
                 setjoin_contracts::ids::ActorId::new(user).expect("resolved principal"),
                 setjoin_contracts::ids::OperationId(*operation.as_bytes()),

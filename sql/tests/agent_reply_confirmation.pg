@@ -1,0 +1,91 @@
+-- A confirmed draft must still designate the parent seen at staging.
+BEGIN;
+SELECT plan(6);
+UPDATE feature_toggles SET enabled=true WHERE key='feature.agent_access';
+INSERT INTO domains(name,is_local) VALUES ('reply-confirm.test',true) RETURNING id AS domain \gset
+INSERT INTO users(id,username,domain_id,email,display_name,password_hash)
+VALUES (973101,'alice',:domain,'alice@reply-confirm.test','Alice','x');
+INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+VALUES (973111,973101,:domain,'alice@reply-confirm.test','Alice','personal',true);
+INSERT INTO agent_grants(user_id,name,token_hash,token_prefix,scopes,expires_at)
+VALUES (973101,'Reply confirmation',repeat('5',64),'sja_5555',ARRAY['mail:write_local','mail:act'],
+        now()+interval '1 day') RETURNING id AS grant_id \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at)
+SELECT 973111,get_tag_id('Inbox',973111),'<same@sender.test>','sender@sender.test',
+       'thread-'||n,'original',now()-interval '1 day' FROM generate_series(1,2) n;
+SELECT min(id) AS a,max(id) AS b FROM messages WHERE mailbox_id=973111 \gset
+
+CREATE FUNCTION pg_temp.stage(p_draft bigint,p_digest text) RETURNS uuid LANGUAGE sql AS $$
+  SELECT (agent_pending_action_stage(
+    973101,current_setting('app.current_agent_grant_id')::uuid,'personal_token','mail_send','mail:act',973111,
+    jsonb_build_object('mailboxId',973111,'draftId',p_draft::text,'draftSnapshotSha256',p_digest,
+        'inReplyTo',(SELECT in_reply_to FROM messages WHERE id=p_draft AND mailbox_id=973111)),
+    repeat('6',64),'Send draft')->>'actionId')::uuid
+$$;
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id='973101';
+SET LOCAL app.current_mailbox_id='973111';
+SET LOCAL app.current_agent_grant_id=:'grant_id';
+SELECT (agent_mail_upsert_draft(973111,973101,NULL,
+    '{"to":[{"email":"sender@sender.test"}],"subject":"Order","bodyText":"Same body"}')->>'draftId')::bigint
+    AS draft \gset
+SELECT agent_mail_upsert_draft(973111,973101,:draft,jsonb_build_object('inReplyTo',:'a'));
+SELECT pg_temp.stage(:draft,agent_pending_action_draft_snapshot(973101,973111,:draft)->>'draftSnapshotSha256')
+    AS pending \gset
+SELECT agent_mail_upsert_draft(973111,973101,:draft,jsonb_build_object('inReplyTo',:'b'));
+SET LOCAL ROLE setjoin_worker;
+SELECT agent_pending_action_claim_and_execute(973101,:'pending') AS drifted \gset
+SELECT ok(:'drifted'::jsonb->>'status'='failed'
+    AND :'drifted'::jsonb->>'errorDetail' LIKE '%draft_modified_after_staging%'
+    AND NOT EXISTS (SELECT 1 FROM outbound_queue_hot WHERE mailbox_id=973111),
+    'changing only the exact parent of a draft with a duplicate wire Message-ID requires fresh confirmation');
+
+-- The V321 public snapshot returned this value for both the plain draft
+-- and a reply with otherwise identical fields.
+\set legacy_digest '4a82d9135b0a0013c158bece85994222f21fb5f88afc199f81929832aed0d890'
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.stage(:draft,:'legacy_digest') AS legacy_reply \gset
+SELECT agent_mail_upsert_draft(973111,973101,:draft,'{"inReplyTo":""}');
+SET LOCAL ROLE setjoin_worker;
+SELECT agent_pending_action_claim_and_execute(973101,:'legacy_reply') AS detached \gset
+SELECT ok(:'detached'::jsonb->>'status'='failed'
+    AND :'detached'::jsonb->>'errorDetail' LIKE '%draft_modified_after_staging%',
+    'clearing a pre-upgrade staged reply cannot turn its old digest into a valid plain send');
+
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.stage(:draft,:'legacy_digest') AS legacy_plain \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(agent_pending_action_claim_and_execute(973101,:'legacy_plain')->>'status','executed',
+    'an unchanged plain draft can still be confirmed with the pre-upgrade digest');
+
+SET LOCAL ROLE setjoin_app;
+SELECT (agent_mail_upsert_draft(973111,973101,NULL,
+    jsonb_build_object('to','[{"email":"sender@sender.test"}]'::jsonb,'subject','Order',
+                       'bodyText','Same body','inReplyTo',:'a'))->>'draftId')::bigint AS reply \gset
+SELECT pg_temp.stage(:reply,:'legacy_digest') AS legacy_unbound \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is(agent_pending_action_claim_and_execute(973101,:'legacy_unbound')->>'status','failed',
+    'the pre-upgrade digest cannot authorize a reply whose parent it never bound');
+
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.stage(:reply,agent_pending_action_draft_snapshot(973101,973111,:reply)->>'draftSnapshotSha256')
+    AS wrong_time \gset
+SET LOCAL ROLE setjoin_worker;
+UPDATE messages SET reply_parent_received_at=reply_parent_received_at+interval '1 microsecond'
+ WHERE mailbox_id=973111 AND id=:reply;
+SELECT is(agent_pending_action_claim_and_execute(973101,:'wrong_time')->>'status','failed',
+    'a changed parent partition timestamp invalidates the staged reply');
+SET LOCAL ROLE setjoin_app;
+SELECT agent_mail_upsert_draft(973111,973101,:reply,jsonb_build_object('inReplyTo',:'a'));
+SET LOCAL TIME ZONE 'UTC';
+SELECT pg_temp.stage(:reply,agent_pending_action_draft_snapshot(973101,973111,:reply)->>'draftSnapshotSha256')
+    AS fresh \gset
+SET LOCAL ROLE setjoin_worker;
+SET LOCAL TIME ZONE 'Asia/Shanghai';
+SELECT is(agent_pending_action_claim_and_execute(973101,:'fresh')->>'status','executed',
+    'a freshly staged unmodified reply can be confirmed across transaction time zones');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -45,7 +45,7 @@ describe('setup readiness page', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
-	it('redirects to /auth/login when initialized is true without rescheduling', async () => {
+	it('redirects to the login page when initialized is true without rescheduling', async () => {
 		const replace = vi.fn();
 		Object.defineProperty(window, 'location', {
 			value: { host: 'localhost', origin: 'http://localhost', href: 'http://localhost/setup', replace },
@@ -62,10 +62,55 @@ describe('setup readiness page', () => {
 
 		render(SetupPage);
 		await vi.advanceTimersByTimeAsync(0);
-		expect(replace).toHaveBeenCalledWith('/auth/login');
+		expect(replace).toHaveBeenCalledWith('/');
 
 		await vi.advanceTimersByTimeAsync(5000);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('returns to the login page when the previously open setup endpoint retires', async () => {
+		const replace = vi.fn();
+		Object.defineProperty(window, 'location', {
+			value: { host: 'localhost', origin: 'http://localhost', href: 'http://localhost/setup', replace },
+			writable: true,
+			configurable: true,
+		});
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(Response.json({ initialized: false }))
+			.mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		render(SetupPage);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for local setup to complete');
+		expect(replace).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(replace).toHaveBeenCalledExactlyOnceWith('/');
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([404, 503])('keeps polling on an initial %i', async (code) => {
+		const replace = vi.fn();
+		Object.defineProperty(window, 'location', {
+			value: { host: 'localhost', origin: 'http://localhost', href: 'http://localhost/setup', replace },
+			writable: true,
+			configurable: true,
+		});
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(new Response('Unavailable', { status: code }))
+			.mockResolvedValueOnce(Response.json({ initialized: false }))
+			.mockResolvedValueOnce(new Response('Unavailable', { status: 503 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		render(SetupPage);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.getByRole('status')).toHaveTextContent('temporarily unavailable');
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for local setup');
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(screen.getByRole('status')).toHaveTextContent('temporarily unavailable');
+		expect(replace).not.toHaveBeenCalled();
 	});
 
 	it('shows unavailable state on 401/503 without triggering a login redirect', async () => {

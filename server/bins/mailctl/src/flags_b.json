@@ -102,32 +102,6 @@
     "help": "",
     "override_error": "invalid purge-execute flags"
   },
-  "upgrade watch": {
-    "flags": {
-      "interval": "Duration",
-      "timeout": "Duration"
-    },
-    "mode": "continue",
-    "help": "Usage of upgrade watch:\n  -interval duration\n    \tpoll interval (default 2s)\n  -timeout duration\n    \tmaximum watch duration (default 10m0s)\n",
-    "override_error": "invalid watch interval or timeout"
-  },
-  "upgrade cancel": {
-    "flags": {
-      "generation": "String",
-      "reason": "String"
-    },
-    "mode": "continue",
-    "help": "Usage of upgrade cancel:\n  -generation string\n    \texpected decimal state generation\n  -reason string\n    \taudited cancellation reason\n",
-    "override_error": "invalid cancel arguments"
-  },
-  "upgrade diagnostics": {
-    "flags": {
-      "output": "String"
-    },
-    "mode": "continue",
-    "help": "Usage of upgrade diagnostics:\n  -output string\n    \tnew local JSON evidence file\n",
-    "override_error": "--output is required"
-  },
   "ca create": {
     "flags": {
       "name": "String",
@@ -140,7 +114,7 @@
       "actions": "String"
     },
     "mode": "continue",
-    "help": "Usage of ca create:\n  -actions string\n    \tActions JSON (default \"{}\")\n  -conditions string\n    \tConditions JSON (default \"{}\")\n  -desc string\n    \tDescription\n  -enabled string\n    \tDEPRECATED: use --state. true→on, false→off\n  -name string\n    \tPolicy name (required)\n  -scope string\n    \tScope type: user, group, domain, global (default \"user\")\n  -state string\n    \tPolicy state: report_only, on, off (default \"report_only\")\n  -target string\n    \tScope target\n",
+    "help": "Usage of ca create:\n  -actions string\n    \tActions JSON (default \"{}\")\n  -conditions string\n    \tConditions JSON (default \"{}\")\n  -desc string\n    \tDescription\n  -enabled string\n    \tDEPRECATED: use --state. true\u2192on, false\u2192off\n  -name string\n    \tPolicy name (required)\n  -scope string\n    \tScope type: user, group, domain, global (default \"user\")\n  -state string\n    \tPolicy state: report_only, on, off (default \"report_only\")\n  -target string\n    \tScope target\n",
     "override_error": null
   },
   "ca update": {
@@ -156,7 +130,7 @@
       "actions": "String"
     },
     "mode": "exit",
-    "help": "Usage of ca update:\n  -actions string\n    \tActions JSON\n  -conditions string\n    \tConditions JSON\n  -desc string\n    \tDescription\n  -enabled string\n    \tDEPRECATED: use --state. true→on, false→off\n  -id int\n    \tPolicy ID (required)\n  -name string\n    \tPolicy name\n  -scope string\n    \tScope type\n  -state string\n    \tPolicy state: report_only, on, off\n  -target string\n    \tScope target\n",
+    "help": "Usage of ca update:\n  -actions string\n    \tActions JSON\n  -conditions string\n    \tConditions JSON\n  -desc string\n    \tDescription\n  -enabled string\n    \tDEPRECATED: use --state. true\u2192on, false\u2192off\n  -id int\n    \tPolicy ID (required)\n  -name string\n    \tPolicy name\n  -scope string\n    \tScope type\n  -state string\n    \tPolicy state: report_only, on, off\n  -target string\n    \tScope target\n",
     "override_error": null
   },
   "ca validate": {
@@ -261,7 +235,7 @@
       "duplicate-resolution": "String"
     },
     "mode": "exit",
-    "help": "Usage of eap create:\n  -additional string\n    \tAdditional templates JSON array, e.g. '[\"a@{domain}\"]'\n  -cond-ad-ou string\n    \tAD OU condition JSON array, e.g. '[\"OU=Sales\"]'\n  -cond-department string\n    \tDepartment condition JSON array, e.g. '[\"Sales\"]'\n  -cond-domain-ids string\n    \tDomain IDs condition JSON array, e.g. '[5,6]'\n  -cond-mailbox-type string\n    \tMailbox type condition JSON array, e.g. '[\"personal\"]'\n  -duplicate-resolution string\n    \tDuplicate resolution strategy (numeric_suffix, …)\n  -enabled\n    \tEnable policy (default true)\n  -name string\n    \tPolicy name (required)\n  -overwrite\n    \tOverwrite existing directory address\n  -primary string\n    \tPrimary address template, e.g. {given_name}.{surname}@{domain} (required)\n",
+    "help": "Usage of eap create:\n  -additional string\n    \tAdditional templates JSON array, e.g. '[\"a@{domain}\"]'\n  -cond-ad-ou string\n    \tAD OU condition JSON array, e.g. '[\"OU=Sales\"]'\n  -cond-department string\n    \tDepartment condition JSON array, e.g. '[\"Sales\"]'\n  -cond-domain-ids string\n    \tDomain IDs condition JSON array, e.g. '[5,6]'\n  -cond-mailbox-type string\n    \tMailbox type condition JSON array, e.g. '[\"personal\"]'\n  -duplicate-resolution string\n    \tDuplicate resolution strategy (numeric_suffix, \u2026)\n  -enabled\n    \tEnable policy (default true)\n  -name string\n    \tPolicy name (required)\n  -overwrite\n    \tOverwrite existing directory address\n  -primary string\n    \tPrimary address template, e.g. {given_name}.{surname}@{domain} (required)\n",
     "override_error": null
   },
   "eap update": {
@@ -835,16 +809,6 @@
     "help": "Usage of office diagnostics:\n  -json\n    \tJSON output\n  -quiet\n    \tSuppress output\n",
     "override_error": null
   },
-  "office recover": {
-    "flags": {
-      "operation": "String",
-      "generation": "Int64",
-      "reason": "String"
-    },
-    "mode": "continue",
-    "help": "Usage of office recover:\n  -generation int\n    \texpected operation generation\n  -operation string\n    \tpaused operation UUID\n  -reason string\n    \taudit reason\n",
-    "override_error": "usage: mailctl office recover --operation UUID --generation N --reason TEXT --yes"
-  },
   "office configure": {
     "flags": {
       "provider": "String",
@@ -887,19 +851,6 @@
     "mode": "continue",
     "help": "Usage of office activate:\n  -generation int\n    \texpected provider generation\n  -provider string\n    \tprovider identifier (default \"collabora\")\n  -qualification string\n    \tqualification UUID\n  -reason string\n    \taudit reason\n  -scope string\n    \trouting scope JSON (default \"{}\")\n",
     "override_error": "usage: mailctl office activate --generation N --qualification UUID --scope JSON --reason TEXT --yes"
-  },
-  "office install": {
-    "flags": {
-      "provider": "String",
-      "generation": "Int64",
-      "profile": "String",
-      "ingress": "String",
-      "reason": "String",
-      "idempotency-key": "String"
-    },
-    "mode": "continue",
-    "help": "Usage of office install:\n  -generation int\n    \texpected inactive provider generation\n  -idempotency-key string\n    \tcanonical UUID; generated when omitted\n  -ingress string\n    \tingress configuration JSON (default \"{}\")\n  -profile string\n    \tmanaged ingress profile (default \"managed-customer-proxy\")\n  -provider string\n    \tprovider identifier (default \"collabora\")\n  -reason string\n    \taudit reason\n",
-    "override_error": "usage: mailctl office install --generation N --profile managed-customer-proxy --ingress JSON --reason TEXT --yes"
   },
   "audit export": {
     "flags": {

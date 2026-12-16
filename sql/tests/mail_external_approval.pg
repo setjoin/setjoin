@@ -6,7 +6,7 @@
 -- Seed ids: 95500 (domain), 95501/95502 (users), 95511 (mailbox) — no conflict with other 955xx files.
 
 BEGIN;
-SELECT plan(20);
+SELECT plan(32);
 
 -- fixtures: local domain + sender (user+mailbox) + approver. competitor.test is NOT in
 -- domains ⇒ external (send()'s domain check: NOT EXISTS local domain).
@@ -74,6 +74,10 @@ SELECT is(
      (SELECT id FROM approval_requests WHERE requester_user_id=95501 AND status='pending' ORDER BY id DESC LIMIT 1),
      95502, 'approve', 'ok to send')),
   'applied', 'approve returns applied');
+
+SELECT is((SELECT revision FROM approval_requests WHERE requester_user_id = 95501
+             AND consumer_type = 'mail.external_send' AND status = 'applied'),
+          2::bigint, 'approve and apply in one command advance a single revision');
 
 -- b2: the Sent copy now exists (replay ran the full send path)
 SELECT is(
@@ -172,6 +176,35 @@ SELECT is(
 SELECT is(
   (SELECT COUNT(*)::int FROM messages WHERE id=95520),
   1, 'held submission keeps the draft (not deleted)');
+
+-- The held JMAP draft was created before this mandatory policy existed.
+-- Approval authorizes release only through send(), where DLP runs again.
+SELECT id AS held FROM approval_requests WHERE requester_user_id = 95501
+ AND consumer_type = 'mail.external_send' AND status = 'pending' \gset
+SELECT sending_sent_today AS quota, jmap_email_state AS email_state
+ FROM mailboxes WHERE id = 95511 \gset
+SELECT count(*) AS publications FROM webhook_publications WHERE event_type = 'mail.sent' \gset
+INSERT INTO dlp_policies(domain_id, name, enabled, priority, action, keywords, applies_to_all)
+VALUES (95500, 'block held subject', true, -10, 'block', ARRAY['HeldSub'], true);
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,95502,''approve'',NULL)', :held),
+                 'BZ005', NULL, 'a new DLP block is enforced when a held JMAP submission is released');
+SELECT is((SELECT revision FROM approval_requests WHERE id = :held), 1::bigint,
+          'DLP block rolls back the decision revision');
+SELECT is((SELECT status FROM approval_requests WHERE id = :held), 'pending', 'blocked release leaves the request pending');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_request' AND target_id = :held
+             AND action IN ('approval_approved','approval_applied')), 0::bigint, 'blocked release writes no decision audit');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_decided'
+             AND payload::jsonb->>'request_id' = :held::text), 0::bigint, 'blocked release enqueues no decision intent');
+SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id = 95511), :quota::integer, 'blocked release uses no sending quota');
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id = 95511), :email_state::bigint, 'blocked release leaves mailbox state unchanged');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id = 95511 AND subject = 'HeldSub'),
+          1::bigint, 'only the draft remains after the release fails');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id = 95511 AND message_id = '<held-sub@apprmail.test>'),
+          0::bigint, 'blocked release enqueues no mail');
+SELECT is((SELECT count(*) FROM webhook_publications WHERE event_type = 'mail.sent'),
+          :publications::bigint, 'blocked release publishes no mail event');
+SELECT is(mail_external_approval_decide(:held,95502,'deny','blocked'), 'denied',
+          'a pending request can still be denied after blocked release');
 
 SELECT * FROM finish();
 ROLLBACK;

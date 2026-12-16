@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinHandle,
@@ -24,9 +23,10 @@ impl<T> Drop for OwnedTask<T> {
 
 /// Multiplex the foundation's one-connection fault seam: intake/monitoring reads
 /// pass through, while the delivery transaction's actual COMMIT is intercepted.
-async fn proxy(
+pub(super) async fn proxy(
     dsn: &str,
     cut: CommitCut,
+    first_only: bool,
 ) -> (
     String,
     watch::Sender<bool>,
@@ -44,6 +44,13 @@ async fn proxy(
     let tail = tail.split_once(' ').map(|(_, tail)| tail).unwrap_or("");
     let proxied = format!("host=127.0.0.1 port={port} {tail}");
     let backend = dsn.to_owned();
+    let target: tokio_postgres::Config = dsn.parse().unwrap();
+    let host = match target.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
+        None => "127.0.0.1".into(),
+        _ => panic!("commit cut requires a TCP database"),
+    };
+    let database_port = *target.get_ports().first().unwrap_or(&5432);
     let (stop, mut rx) = watch::channel(false);
     let cuts = Arc::new(AtomicUsize::new(0));
     let seen = cuts.clone();
@@ -55,6 +62,14 @@ async fn proxy(
              _=rx.changed()=>break,
              accepted=listener.accept()=>{
               let(mut client,_)=accepted.unwrap();
+              if first_only && first.is_none() {
+                  let host = host.clone();
+                  bridges.spawn(async move {
+                      let mut server = TcpStream::connect((host.as_str(), database_port)).await.unwrap();
+                      let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                  });
+                  continue;
+              }
               let(port,inner)=if let Some(first)=first.take(){first}else{let(dsn,task)=commit_cut_proxy(&backend,cut).await;let cfg:tokio_postgres::Config=dsn.parse().unwrap();(cfg.get_ports()[0],task)};
               let seen=seen.clone();
               bridges.spawn(async move{
@@ -88,7 +103,8 @@ async fn lost_commit(cut: CommitCut) {
         .batch_execute(include_str!("../oracle/seed.sql"))
         .await
         .unwrap();
-    let (dsn, proxy_stop, proxy_task, cuts) = proxy(&db.dsn, cut).await;
+    let before = crate::smtp_receipts(&owner, "inbound").await;
+    let (dsn, proxy_stop, proxy_task, cuts) = proxy(db.worker_dsn(), cut, false).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
@@ -96,43 +112,28 @@ async fn lost_commit(cut: CommitCut) {
         .with_database(setjoin_pg::WorkerPool::from_dsn(&dsn, 8).unwrap());
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
-        let mut socket = TcpStream::connect(addr).await.unwrap();
-        let corpus: serde_json::Value =
-            serde_json::from_str(include_str!("../oracle/delivery-go.json")).unwrap();
-        for (index, step) in corpus[0]["steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .take(6)
-            .enumerate()
-        {
-            socket
-                .write_all(step["send"].as_str().unwrap().as_bytes())
-                .await
-                .unwrap();
-            let expected = if index == 5 {
-                "451 4.3.0 Temporary failure, please try again later\r\n"
-            } else {
-                step["reply"].as_str().unwrap()
-            };
-            let mut actual = vec![0; expected.len()];
-            tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                actual,
-                expected.as_bytes(),
-                "a lost COMMIT must never report success"
-            );
+        let mut socket = crate::smtp_peer::Peer::connect(addr).await;
+        let scripts: serde_json::Value =
+            serde_json::from_str(include_str!("../oracle/delivery-requests.json")).unwrap();
+        let steps = scripts[0]["steps"].as_array().unwrap();
+        assert_eq!(scripts[0]["name"], "deliver-and-repeat");
+        socket.reply(220, "mailserver ESMTP").await;
+        socket
+            .send(steps[1]["send"].as_str().unwrap().as_bytes())
+            .await;
+        socket.ehlo(None).await;
+        for (step, (code, text)) in steps[2..6].iter().zip([
+            (250, "OK"),
+            (250, "OK"),
+            (354, "Start mail input; end with <CRLF>.<CRLF>"),
+            (451, "4.3.0 Temporary failure, please try again later"),
+        ]) {
+            socket.send(step["send"].as_str().unwrap().as_bytes()).await;
+            socket.reply(code, text).await;
         }
-        socket.write_all(b"QUIT\r\n").await.unwrap();
-        let mut end = Vec::new();
-        tokio::time::timeout(Duration::from_secs(15), socket.read_to_end(&mut end))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(end, b"221 Bye\r\n");
+        socket.send(b"QUIT\r\n").await;
+        socket.reply(221, "Bye").await;
+        socket.closed().await;
         tokio::time::timeout(Duration::from_secs(3), async {
             while cuts.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await
@@ -159,6 +160,12 @@ async fn lost_commit(cut: CommitCut) {
         let expected = if cut == CommitCut::BeforeCommit { 0 } else { 1 };
         assert_eq!(count, expected, "commit outcome");
         assert_eq!(state, expected, "atomic state bump");
+        let fresh = db.connect().await.unwrap();
+        assert_eq!(
+            crate::smtp_receipts(&fresh, "inbound").await - before,
+            expected,
+            "one receipt in the same transaction as the accepted delivery"
+        );
     })
     .catch_unwind()
     .await;

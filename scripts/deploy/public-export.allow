@@ -1,10 +1,10 @@
 # Gitleaks findings accepted in the public tree. One shell glob per line, matched
 # against the tree-relative path (`*` also matches `/`). Every entry is test key
-# material, a recorded oracle/golden vector, a vendored upstream reference, doc
+# material, a protocol sample, a vendored upstream reference, doc
 # example text, or a reviewed literal (the 2026-11-13 scan, gitleaks 8.30.1, found no
 # real secret). Read a new finding before adding its path; keep entries narrow.
 
-# Rust conformance goldens, oracle recordings, test fixtures
+# Rust integration tests, protocol samples and local test certificates
 server/tests/conformance/*
 server/crates/protocols/smtp/oracle/*
 server/crates/protocols/federation/oracle/*
@@ -12,17 +12,15 @@ server/bins/*/tests/*
 server/crates/*/tests/*
 server/crates/config-secret/src/tests.rs
 # PEM header string matches in parsing code (no key material)
-server/bins/gateway/src/jmap/recovery.rs
-server/bins/gateway/src/recovery_begin.rs
-# Go and SQL tests
-*_test.go
+server/crates/domains/jmap/src/http/recovery.rs
+server/crates/domains/blobs/src/http/recovery_begin.rs
+# SQL and browser tests
 sql/tests/*.pg
 webmail/e2e/*.spec.ts
 # Test and rehearsal scripts with fixed throwaway credentials
 scripts/*/*.test.sh
 scripts/*/*.test.mjs
 scripts/dev/test-scim.sh
-scripts/dev/test-secfix3-mutants.py
 scripts/deploy/ga-fresh-install-smoke.sh
 scripts/deploy/unified-deployment-d2.sh
 deploy/scripts/test-livekit-render.sh

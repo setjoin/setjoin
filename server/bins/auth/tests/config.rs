@@ -134,6 +134,27 @@ fn smx_profile_keeps_go_s_sixteen_byte_secret_floor() {
 }
 
 #[test]
+fn empty_request_database_is_refused_before_auth_startup() {
+    if std::env::var_os("IDLOGIN1_CONFIG_PROBE").is_some() {
+        for unified in [false, true] {
+            let result = setjoin_auth::Config::from_env_for(unified);
+            assert_eq!(result.err().as_deref(), Some("DB_DSN required"));
+        }
+        return;
+    }
+    let out = child("empty_request_database_is_refused_before_auth_startup")
+        .env("DB_DSN", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn webauthn_relying_party_environment_overrides_yaml() {
     if std::env::var_os("IDLOGIN1_CONFIG_PROBE").is_some() {
         let cfg = setjoin_auth::Config::from_env().unwrap();

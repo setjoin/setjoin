@@ -16,10 +16,15 @@ DECLARE
 BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
+  SELECT requester_user_id, payload INTO v_req
+    FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'rbac.jit_activation'
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match rbac.jit_activation' USING ERRCODE = 'BZ108';
+  END IF;
+
   IF v_status = 'approved' THEN
-    -- read the stored activation params (only the consumer wrapper may read payload)
-    SELECT requester_user_id, payload INTO v_req
-      FROM approval_requests WHERE id = p_request_id;
 
     -- open the time-boxed window using the same clamp/cap logic as self-service;
     -- returns NULL when the eligible assignment was revoked/expired since the request was created.
@@ -36,7 +41,12 @@ BEGIN
       RAISE EXCEPTION 'assignment no longer eligible at apply' USING ERRCODE = 'BZ110';
     END IF;
 
-    UPDATE approval_requests SET status = 'applied' WHERE id = p_request_id;
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'rbac.jit_activation'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
 
     PERFORM audit_write(
       p_actor,

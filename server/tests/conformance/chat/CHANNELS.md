@@ -1,79 +1,69 @@
-# F12 channel HTTP oracle (#267)
+# Channel HTTP cases (#267, #553, #760)
 
-The 27 `sub-router-a` registrations use `gateway/tests/chat_channels_recorded.rs`.
-Each sends real HTTP through the front door. Frozen Go is the recording authority;
-ordinary replay has no Go upstream. The bundled inventory and production adapter
-are shared by the executable and replay. The route catalog binds every golden,
-row-effect recording, replay selector, status mutant and handler coverage source.
+Run the `chat_channels::` group of `suite_chat` on disposable PostgreSQL.
+The [Chat domain](../../../crates/domains/chat/DOX.md) and the executable use
+the same application-role transactions and local route registrations.
+The route sweep checks 28 channel registrations, including the change feed.
 
-| Routes (under `/chat`) | Test prefix |
+| Registration under `/api/chat` | Test prefix |
 | --- | --- |
 | GET `/conversations`, `/channels/browse` | `conversations`, `browse` |
 | POST `/channels`, PATCH `/channels/{id}` | `create`, `update` |
 | POST `/dm`, `/dm/federated` | `dm`, `federated_dm` |
-| POST `/channels/{id}/join`, `/typing`, `/read`, PUT `/notif` | `join`, `typing`, `mark_read`, `notif` |
-| GET `/channels/{id}/members`, `/members/search` | `roster`, `mention_search` |
-| POST `/channels/{id}/members`, DELETE `/members/{userId}` | `add_member`, `remove_member` |
-| POST `/channels/{id}/members/guest-preview`, `/space` | `preview`, `space` |
-| GET `/channels/{id}/messages`, `/messages/since`, `/pins`, `/readers` | `messages`, `since`, `pins`, `readers` |
-| POST `/channels/{id}/messages`, `/messages/schedule`, `/polls` | `send`, `schedule`, `poll` |
-| GET/POST `/channels/{id}/federation`, POST `/federation/invite`, `/federation/remove` | `federation_roster`, `federation_bind`, `federation_invite`, `federation_remove` |
 
-All registrations have success, foreign-principal and invalid-input recordings;
-mutators also have repeat and row-effect recordings. Preview is a read despite
-its POST method. Cross-principal cases retain frozen Go's actual results:
-public discovery, creation and local DM opening are organization-wide; private
-channel data is membership-scoped. A valid federated-DM creation receives 500
-under the constrained app credential because the canonical invoker-rights
-`federation_dm_ensure` insert is denied by channel RLS. Its recordings preserve
-that refusal. There is no accepted divergence or SQL/Go change.
+For the remaining routes, append the listed suffix to `/api/chat/channels/{id}`.
 
-The independent observer compares full fixture channel/member/message rows,
-Chat audit acts, send counters, push intents and poll rows. Relevant routes add
-mentions, attachments, poll options/votes, ScheduledAction rows, Drive spaces/
-changes/audits/ACL generations, or federation rooms/members/peer cursors/outbox.
-Core audits and commit-ordered notifications to both principals are separate.
-Chat/Drive audit chains are verified before opaque checksum normalization.
-Generated IDs and clocks are normalized only in declared identity/clock fields;
-sequence numbers, ownership and business values remain observable. Rust receipts
-are excluded under the foundation contract. Oversized bodies use a byte-count
-request descriptor to keep immutable fixtures small.
+| Method and suffix | Test prefix |
+| --- | --- |
+| POST `/join`, `/typing`, `/read`, PUT `/notif` | `join`, `typing`, `mark_read`, `notif` |
+| GET `/members`, `/members/search` | `roster`, `mention_search` |
+| POST `/members`, DELETE `/members/{userId}` | `add_member`, `remove_member` |
+| POST `/members/guest-preview`, `/space` | `preview`, `space` |
+| GET `/messages`, `/messages/since`, `/changes`, `/pins`, `/readers` | `messages`, `since`, `changes`, `pins`, `readers` |
+| POST `/messages`, `/messages/schedule`, `/polls` | `send`, `schedule`, `poll` |
+| GET and POST `/federation`, POST `/federation/invite`, `/federation/remove` | `federation_roster`, `federation_bind`, `federation_invite`, `federation_remove` |
 
-Both identity currencies remain distinct: each fixture's user and real primary
-mailbox IDs differ. Runtime reducers receive only the verified actor and execute
-under the constrained `setjoin_app` credential with transaction-local user scope.
-No worker pool or fabricated mailbox substitutes for that actor.
+## Required behavior
 
-Native invariants cover both actual COMMIT cuts for the reducer transaction,
-503 plus operation lookup without replay, all 27 routes under global/inventory
-rollback, zero Go counters during native replay, and the real missing-notify
-mutant. The existing compliance oracle supplies the family's audit, authority
-filter and double-bump mutants. Private fault/mutant schemas are removed; no
-canonical reducer is altered.
+Use distinct local principals. Public discovery, creation and local DMs
+allow organization-wide access. Private content checks membership.
+Guest preview is a read despite the POST method. A valid federated DM
+returns 200 under `setjoin_app` (#295). Room binding takes its local domain
+from trusted configuration. The tests observe peer records, the outbox
+and cursor movement without launching a federation listener.
 
-URL-bearing sends are native (#418). Their additional immutable recordings
-cover the send response and detached cache/claim/apply effects; the original
-non-URL corpus and operation-recovery cases remain authoritative.
-Typing with federation enabled stays native (#347); admitted signals use the
-detached, user-scoped federation producer and its socket-level regression.
-Shared authz's unsupported tokens and security preconditions retain their existing
-Go deferrals pending identity #112–#114. No shared-effect worker transfers here.
+Explicit actor or mailbox fields outside the documented request schema fail
+before mutation. Keep the original ambiguous, malformed and oversized inputs.
+Where an identity-bearing body used to exercise a write, submit the documented
+body as its own step after checking the refusal. Preserve raw JSON payload
+precision. The change-feed cases cover an empty result, foreign membership,
+bad channel IDs and duplicate, negative or zero query bounds.
 
-Recording requires a covered frozen-Go executable, `GOFREE_RECORD_GO_BINARY`,
-`GOFREE_GO_SOURCE`, optional `GOFREE_GO_COVERAGE_DIR`, an existing
-`GOFREE_RESOURCE_LEDGER`, and a task-specific `GOFREE_RESOURCE_PREFIX`. Goldens
-are exclusive-create. Replays clear recording variables. Use the assigned
-`TEST_DB_DSN`/`DB_DIRECT_DSN` and constrained `DB_APP_DSN`, `REQUIRE_DB=1`, and
-`RUST_TEST_THREADS=1`; toggle and audit windows require serial database cases.
-Room binding supplies the same trusted local-domain configuration to both
-processes; no TLS/federation listener is started by that recorder option.
+Read both users' complete rows before the request. Derive each change from
+the fixture and compare all columns. Include memberships, messages, mentions,
+attachments, changes, counters, push intents, polls and votes, scheduled
+actions, Drive spaces, ACL generations, members, audits, federation and
+preview state as applicable. Verify channel audit chains, an unchanged set of
+operation receipts, admin actions and ordered notification payloads after every
+step, including repeats and refused requests. Typing remains local when
+federation is enabled (#347).
 
-Go statement measurements and deferred boundaries: [coverage](CHANNELS_COVERAGE.md).
+The `send_url_` cases check disabled enrichment, cache hits, failed claims,
+foreign and invalid-type denials, malformed path escapes, raw query escapes
+and repeats (#418). After 30 ordinary sends, the first sender must skip
+enrichment while a second member can still enrich. The test waits for
+detached cache and apply effects before comparing them.
 
-#418 URL cases use `send_url_*`: disabled enrichment, cached apply, failed-fetch
-claim/cache, foreign/invalid-type denials, malformed path versus raw query,
-repeat and per-sender admission. The budget case sends 30 plain messages, then
-checks that one sender skips enrichment while a second member still enriches.
-Native replays require zero Go counters and committed-step receipts. Both actual
-COMMIT-loss cuts now send a cached URL and require no detached enrichment after
-Unknown. Fetch/image behavior is independently pinned by the worker oracle.
+The budget case keeps its eleven PostgreSQL subscriptions for all 32 requests.
+Each request takes fresh snapshots and checks its own audit and receipt window.
+Drain every subscription through its sentinel, including quiet channels.
+The next request must see late notifications. Verify the channel set when
+handing it back. Keep the first 31 sends inside one SQL minute and the
+60-second admission window. Before the federation sender runs, the outbox row
+must have a null `sent_operation` as well as a null `acked_at`.
+
+Both COMMIT cuts
+send a cached URL and require 503 without an operation ID or enrichment.
+On a fresh connection, verify the sender's conversation list and send a
+typing request.
+See [worker cases](../chat-b/WORKERS.md) for the independent fetch tests.

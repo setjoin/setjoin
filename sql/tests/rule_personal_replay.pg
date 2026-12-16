@@ -1,0 +1,163 @@
+-- Personal replay runs with the same scoped application credential as Settings.
+BEGIN;
+SELECT plan(17);
+SELECT mk_account('replay-owner') AS mb, mk_account('replay-other') AS other_mb \gset
+SELECT user_id AS actor, email AS addr FROM public.mailboxes WHERE id = :mb \gset
+SELECT user_id AS other_actor FROM public.mailboxes WHERE id = :other_mb \gset
+SELECT isnt(:mb::bigint, :actor::bigint, 'the mailbox is not the actor id');
+
+-- The owner sample includes archived mail with no tag membership.
+INSERT INTO public.messages(mailbox_id, folder_id, message_id, subject, from_addr,
+    thread_id, raw_ref, received_at, body_text, is_flagged)
+SELECT m.owner_id, get_tag_id('Inbox', m.owner_id), '<' || m.subject || '>', m.subject,
+       'invoices@example.test', m.thread_id, 'raw', now() - m.age, 'private invoice text', m.marked
+  FROM (VALUES
+    (:mb, 'Invoice', 'today', interval '0 days', true),
+    (:mb, 'Reminder', 'other', interval '1 day', false),
+    (:other_mb, 'Invoice from another mailbox', 'today', interval '0 days', true)
+  ) m(owner_id, subject, thread_id, age, marked);
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL statement_timeout = '2s';
+SELECT public.rule_personal_replay(:mb,
+    '{"field":"subject","op":"starts_with","value":"invoice"}', '[{"type":"archive"}]') AS preview \gset
+SELECT is(jsonb_build_array(:'preview'::jsonb->'totalScanned', :'preview'::jsonb->'matchCount',
+    :'preview'::jsonb->'hurtCount', :'preview'::jsonb#>'{hurtMatches,0,reasons}',
+    :'preview'::jsonb#>'{sampleMatches,0,subject}', :'preview'::jsonb->'suggestedException',
+    position('private invoice' in :'preview')),
+    '[2,1,1,["marked"],"Invoice",{"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]},0]'::jsonb,
+    'scans only the primary mailbox and returns safe headers, the reason and a live exclusion');
+
+
+SELECT public.rule_personal_replay(:mb,
+    jsonb_build_array('{"operator":"OR","conditions":[
+      {"field":"subject","op":"contains","value":"invoice"},
+      {"field":"subject","op":"equals","value":"reminder"}
+    ]}'::jsonb, :'preview'::jsonb->'suggestedException'),
+    '[{"type":"archive"}]') AS narrowed \gset
+SELECT is(jsonb_build_array(:'narrowed'::jsonb->'matchCount',
+    :'narrowed'::jsonb#>'{sampleMatches,0,subject}', :'narrowed'::jsonb->'hurtCount',
+    :'narrowed'::jsonb->'hurtMatches', :'narrowed'::jsonb->'suggestedException'),
+    '[1,"Reminder",0,[],null]'::jsonb,
+    'the returned exception narrows a nested unsaved rule, keeping only unprotected matches');
+
+
+-- An overlapping thread, label, sender and rescue still counts once.
+RESET ROLE;
+INSERT INTO public.addressbooks(mailbox_id,name) VALUES (:mb,'Personal') RETURNING id AS book \gset
+INSERT INTO public.contacts(addressbook_id,vcard_uid,display_name,emails)
+VALUES (:book,'one','Supplier','[{"address":" Contact@Example.test "}]');
+INSERT INTO public.user_sender_list(user_id,sender,list_type)
+VALUES (:actor,'Invoices@example.test','safe'), (:actor,'Supplier@example.test','safe'),
+       (:other_actor,'Customer@example.test','safe');
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,
+    raw_ref,received_at,is_answered,pinned_at,submission_handed_off,is_draft,scheduled_at)
+SELECT x.owner_id,get_tag_id('Inbox',x.owner_id), '<' || x.subject || '>', x.subject, x.sender,
+       x.thread_id,'raw', now() - x.age, x.answered, CASE WHEN x.pinned THEN now() END,
+       x.handed_off,x.draft,CASE WHEN x.scheduled THEN now()-interval '1 day' END
+FROM (VALUES
+    (:mb, 'History',    'old@example.test',      'today',  interval '91 days', true,  false, NULL,  false, false),
+    (:mb, 'Reply',      'mail@example.test',     'today',  interval '2 days', false, false, NULL,  false, false),
+    (:mb, 'Pinned',     'pin@example.test',      'pin',    interval '3 days', false, true,  NULL,  false, false),
+    (:mb, 'Contact',    'contact@example.test',  'book',   interval '4 days', false, false, NULL,  false, false),
+    (:mb, 'Safe',       'supplier@example.test', 'list',   interval '5 days', false, false, NULL,  false, false),
+    (:mb, 'Rescued',    'returned@example.test', 'rescue', interval '6 days', false, false, NULL,  false, false),
+    (:mb, 'Sender',     'Returned@example.test', 'sender', interval '7 days', false, false, NULL,  false, false),
+    (:mb, 'Other',      'customer@example.test', 'other',  interval '8 days', false, false, NULL,  false, false),
+    (:mb, 'Scheduled',  'send@example.test',     'wait',   interval '9 days', false, false, false, true,  true),
+    (:mb, 'Handed off', 'send@example.test',     'sent',   interval '10 days',false, false, true,  true,  true),
+    (:mb, 'Undone',     'send@example.test',     'undo',   interval '11 days',false, false, false, false, false),
+    (:mb, 'Cutoff',     'sent@example.test',     'old',    interval '90 days',false, false, NULL,  false, false),
+    (:mb, 'Too old',    'sent@example.test',     'old',    interval '90 days 1 microsecond',false,false,NULL,false,false),
+    (:mb, 'Future',     'sent@example.test',     'next',   interval '-1 second',false,false,NULL,false,false),
+    (:other_mb,'Foreign','customer@example.test','other',  interval '1 day',true,false,NULL,false,false)
+) x(owner_id,subject,sender,thread_id,age,answered,pinned,handed_off,draft,scheduled);
+INSERT INTO public.rule_applications(mailbox_id,message_id,received_at,rule_id,rescued_at,rescue_kind,sender_hash)
+SELECT mailbox_id,id,received_at,42,now(),'inbox',
+       CASE WHEN subject = 'Invoice' THEN NULL ELSE public.rule_sender_hash(mailbox_id,from_addr) END
+  FROM public.messages WHERE (mailbox_id=:mb AND subject IN ('Invoice','Rescued'))
+     OR (mailbox_id=:other_mb AND subject='Foreign');
+
+SET LOCAL ROLE setjoin_app;
+SELECT public.rule_personal_replay(:mb,'[]','[{"type":"mute_thread"}]') AS all_mail \gset
+SELECT is((SELECT jsonb_agg(jsonb_build_array(x->>'subject',x->'reasons') ORDER BY i)
+             FROM jsonb_array_elements(:'all_mail'::jsonb->'hurtMatches') WITH ORDINALITY AS hits(x,i)),
+    '[["Invoice",["replied","marked","trusted","rescued"]],["Reminder",["trusted"]],
+      ["Reply",["replied"]],["Pinned",["marked"]],["Contact",["trusted"]],["Safe",["trusted"]],
+      ["Rescued",["rescued"]],["Sender",["rescued"]]]'::jsonb,
+    'four signals are independent, overlap counts once and another mailbox cannot confer protection');
+SELECT is(jsonb_build_array(:'all_mail'::jsonb->'totalScanned', :'all_mail'::jsonb->'matchCount',
+    :'all_mail'::jsonb->'hurtCount', (SELECT jsonb_agg(x->>'subject' ORDER BY i)
+    FROM jsonb_array_elements(:'all_mail'::jsonb->'sampleMatches') WITH ORDINALITY AS hits(x,i))),
+    '[11,11,8,["Invoice","Reminder","Reply","Pinned","Contact","Safe","Rescued","Sender","Other","Handed off","Cutoff"]]'::jsonb,
+    'includes exactly 90 days and successful handoff, excluding pending, undone, older and future copies');
+SELECT throws_ok(format('SELECT public.rule_personal_replay(%s,%L,%L)', :other_mb,'[]','[]'),
+    '42501', NULL,'RLS and primary owner checks prevent selecting a different mailbox');
+SET LOCAL app.current_mailbox_id = :'other_mb';
+SELECT throws_ok(format('SELECT public.rule_personal_replay(%s,%L,%L)', :other_mb,'[]','[]'),
+    '42501', NULL,'a delegated mailbox scope does not confer owner access');
+SET LOCAL app.current_mailbox_id = :'mb';
+
+
+SELECT results_eq(format($$
+    SELECT a, (public.rule_personal_replay(%s,'[]',jsonb_build_array(action))->>'hurtCount')::int
+      FROM (VALUES
+        ('archive','{"type":"archive"}'::jsonb),('delete','{"type":"delete"}'),
+        ('discard','{"type":"discard"}'),('mute','{"type":"mute_thread"}'),
+        ('move','{"type":"move_to","params":{"folder":"Trash"}}'),
+        ('inbox','{"type":"move_to","params":{"role":"Inbox"}}'),
+        ('flag','{"type":"flag"}'),('read','{"type":"mark_read"}')
+      ) x(a,action)$$,:mb),
+    $$VALUES ('archive'::text,8),('delete',8),('discard',8),('mute',8),('move',8),('inbox',0),('flag',0),('read',0)$$,
+    'only hiding actions produce collisions for the same matched program');
+SELECT throws_ok(format($$SELECT public.rule_personal_replay(%s,%L,'[]')$$,:mb,
+    '{"field":"protected","op":"is_true","value":false}'), '22P02', NULL,
+    'a caller cannot supply a value for live protection');
+SELECT throws_ok(format($$SELECT public.rule_personal_replay(%s,%L,'[]')$$,:mb,
+    '{"field":"subject","op":"matches_regex","value":"["}'), '2201B', NULL,
+    'the delivery regex engine validates before evaluation');
+SELECT throws_ok(format($$SELECT public.rule_personal_replay(%s,'[]',%L)$$,:mb,
+    '[{"type":"forward_to","params":{"address":"desk@example.test"}}]'), '22P02', NULL,
+    'send-time actions remain unavailable on the personal preview');
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok($$SELECT public.admin_transport_replay('{"field":"protected","op":"is_true"}','[]')$$,
+    '22P02', NULL, 'transport programs cannot query mailbox protection');
+
+RESET ROLE;
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref)
+VALUES (:mb,get_tag_id('Inbox',:mb),'<number>','1234','numeric@example.test','count','raw');
+SET LOCAL ROLE setjoin_app;
+SELECT is(public.rule_personal_replay(:mb,'{"field":"subject","op":"gt","value":1000}',
+    '[{"type":"flag"}]')->>'matchCount','1',
+    'a valid numeric condition skips unconvertible message text just as delivery does');
+RESET ROLE;
+SET LOCAL statement_timeout = DEFAULT;
+INSERT INTO public.contacts(addressbook_id,vcard_uid,display_name,emails)
+SELECT :book,'other-'||n,'Other',jsonb_build_array(jsonb_build_object('address', n || '@book.test'))
+  FROM generate_series(1,2500) n;
+ANALYZE public.contacts;
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,
+    raw_ref,received_at,body_text,is_flagged)
+SELECT :mb,get_tag_id('Inbox',:mb),'<'||n||'>','Bulk '||n,n||'@bulk.test','thread-'||n,
+       'raw',now(),'sensitive body',true FROM generate_series(1,1001) n;
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL statement_timeout = '2s';
+SELECT public.rule_personal_replay(:mb,'{"field":"body","op":"contains","value":"sensitive body"}',
+    '[{"type":"delete"}]') AS bulk \gset
+SELECT is(jsonb_build_array(:'bulk'::jsonb->'totalScanned', :'bulk'::jsonb->'matchCount',
+    :'bulk'::jsonb->'hurtCount', jsonb_array_length(:'bulk'::jsonb->'sampleMatches'),
+    jsonb_array_length(:'bulk'::jsonb->'hurtMatches'), :'bulk'::jsonb#>'{sampleMatches,0,subject}',
+    :'bulk'::jsonb#>'{hurtMatches,24,subject}', position('sensitive body' in :'bulk')),
+    '[1000,1000,1000,25,25,"Bulk 1001","Bulk 977",0]'::jsonb,
+    'a body condition matches within budget without returning text, both header lists stop at 25');
+SELECT is(public.rule_personal_replay(:mb,'{"field":"subject","op":"equals","value":"Bulk 1"}',
+    '[{"type":"discard"}]')->>'matchCount','0','preselects the 1,000 newest ids before matching');
+SELECT is(public.rule_personal_replay(:mb, jsonb_build_array(:'bulk'::jsonb->'suggestedException'),
+    '[{"type":"discard"}]')->>'matchCount','0','all protected messages are excluded at the sample limit');
+SELECT is(current_setting('statement_timeout'),'2s','replay does not widen the transaction deadline');
+
+SELECT * FROM finish();
+ROLLBACK;

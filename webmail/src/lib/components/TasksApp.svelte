@@ -148,12 +148,12 @@
 			if (target.kind === 'list') await deleteListTask(target.listId, taskId, false);
 			else await deleteTask(taskId);
 		},
-		async refresh(target) {
+		async refresh(target, isCurrent) {
 			if (target.kind === 'list') {
 				const seq = nextListRefreshSeq(target.listId);
 				let published = false;
 				try {
-					published = (await refreshListTaskTarget(target.listId)) === true;
+					published = (await refreshListTaskTarget(target.listId, isCurrent)) === true;
 				} catch (e) {
 					if (!alive || listRefreshSeqById[target.listId] !== seq) return;
 					throw e;
@@ -169,7 +169,7 @@
 				}
 				return;
 			}
-			await runPersonalRefresh(undefined, true);
+			await runPersonalRefresh(undefined, true, isCurrent);
 		},
 	});
 
@@ -352,10 +352,10 @@
 		...(recurrencePreset === 'CUSTOM' ? [{ value: 'CUSTOM', label: t('tasks.recurrence_custom') }] : [])
 	]);
 
-	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false): Promise<void> {
+	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<void> {
 		if (!alive || signal?.aborted) return;
 		const seq = ++tasksRefreshSeq;
-		const isCurrent = () => alive && seq === tasksRefreshSeq && !signal?.aborted;
+		const isCurrent = () => alive && seq === tasksRefreshSeq && !signal?.aborted && (ownsRead?.() ?? true);
 		personalRefreshError = '';
 		personalLoading = true;
 		try {
@@ -584,8 +584,11 @@
 			description: [maxLength(5000)],
 		}, { title: normalize(form.title), description: normalize(form.description) });
 		if (!result.valid) { formErrors = result.errors; return; }
+		const session = modalMode === 'create' ? getWebmailSyncCoordinator('member') : null;
+		const generation = session?.sessionGeneration;
+		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation));
+		const ownsDialog = () => ownsRead() && modalEpoch === operationEpoch && actionTargetEquals(target, currentActionTarget());
 		try {
-			let taskRefreshError: unknown | undefined;
 			const data: Partial<Task> = {
 				title: form.title,
 				description: form.description || undefined,
@@ -608,31 +611,27 @@
 				// Create path parses parentId as BIGINT with no NULLIF — omit when empty
 				// (an empty string would error); a present id nests the new subtask.
 				if (form.parentId) data.parentId = form.parentId;
-				taskRefreshError = (await taskActions.create(target, data)).refreshError;
+				const created = await taskActions.create(target, data, ownsRead);
+				if (ownsDialog()) closeModal();
+				// A later dialog owns its own form, while the board still owns this read.
+				const issue = await created.refresh;
+				if (ownsRead()) reportRefreshErrorIfCurrent(created.target, issue);
 			} else if (modalMode === 'edit' && editingTask) {
 				// Update path uses NULLIF(...,'') so a present '' clears the parent
 				// (back to top-level); the reducer rejects self/cross-tenant parents.
 				data.parentId = form.parentId;
-				taskRefreshError = (await taskActions.update(target, editingTask.id, data)).refreshError;
-			}
-			if (
-				alive &&
-				modalEpoch === operationEpoch &&
-				actionTargetEquals(target, currentActionTarget())
-			) {
-				closeModal();
-				reportRefreshErrorIfCurrent(target, taskRefreshError);
+				const updated = await taskActions.update(target, editingTask.id, data);
+				if (ownsDialog()) {
+					closeModal();
+					reportRefreshErrorIfCurrent(target, updated.refreshError);
+				}
 			}
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (
-				alive &&
-				modalEpoch === operationEpoch &&
-				actionTargetEquals(target, currentActionTarget())
-			) {
+			if (ownsDialog()) {
 				formServerError = parseError(e).message;
 				await tick();
-				formServerErrorElement?.focus();
+				if (ownsDialog()) formServerErrorElement?.focus();
 			}
 		}
 	}
@@ -1543,7 +1542,7 @@
 		padding: 0.75rem 1rem 0.25rem;
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-transform: uppercase;
 		letter-spacing: 0.05em;
 	}
@@ -1551,7 +1550,7 @@
 	.task-view-empty {
 		padding: 0.25rem 1rem 0.5rem;
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.list-color-dot {

@@ -6,12 +6,9 @@
 -- at DECIDE time (G2). WORM-pending version → BZ145 (G1: export blocked while
 -- pending). All failure modes for bad version/membership are BZ139 (no oracle).
 --
--- Deliberately diverges from hr_request_create's "no policy matched → RETURN
--- NULL (skip, no request)" shape: gxp export/print is a hard compliance floor
--- (drive_policy_resolve always resolves 'approval' for gxp), so a caller here
--- must NEVER see a bypass. When approval_match_policies finds nothing (or only
--- skip policies), we do NOT return/skip like hr — we re-resolve a fail-closed
--- default approver (requester's manager) and still create a pending request.
+-- GxP export and print always require approval. If no mandatory policy
+-- matches, resolve the requester's manager or configured default approver
+-- and create a pending request.
 CREATE OR REPLACE FUNCTION drive_export_request(
   p_user_id     bigint,
   p_version_id  bigint,

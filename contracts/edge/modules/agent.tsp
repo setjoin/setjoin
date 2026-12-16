@@ -1,7 +1,9 @@
 import "@typespec/http";
+import "@typespec/openapi";
 import "../common/problem.tsp";
 
 using TypeSpec.Http;
+using TypeSpec.OpenAPI;
 using SetjoinEdge.Common;
 
 namespace SetjoinEdge.Agent;
@@ -33,6 +35,7 @@ model AgentGrantSummary {
 }
 
 @doc("Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).")
+@extension("additionalProperties", false)
 model CreateAgentGrantRequest {
   name: string;
   scopes?: string[];
@@ -48,6 +51,7 @@ model CreateAgentGrantResponse {
 }
 
 @doc("Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).")
+@extension("additionalProperties", false)
 model UpdateAgentGrantRequest {
   name?: string;
   scopes?: string[];
@@ -117,6 +121,7 @@ model AgentMailAttachmentMeta {
 }
 
 @doc("Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).")
+@extension("additionalProperties", false)
 model AgentMailSearchRequest {
   query?: string;
   from?: string;
@@ -244,6 +249,7 @@ model AgentCalendarEventResponse {
   body: AgentUntrustedContent | null;
 }
 
+@extension("additionalProperties", false)
 model AgentCalendarFreeBusyRequest {
   start: string;
   end: string;
@@ -273,6 +279,7 @@ model AgentCalendarFreeBusyResponse {
 }
 
 @doc("Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).")
+@extension("additionalProperties", false)
 model AgentDriveSearchRequest {
   query?: string;
   spaceId?: int64;
@@ -564,12 +571,14 @@ model AgentChatMessagesOkResponse {
   @body body: AgentChatMessagesResponse;
 }
 
+@extension("additionalProperties", false)
 model AgentMailAddressInput {
   name?: string;
   email: string;
 }
 
 @doc("Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).")
+@extension("additionalProperties", false)
 model AgentMailUpsertDraftRequest {
   draftId?: string;
   mailboxId?: int64;
@@ -598,6 +607,7 @@ model AgentMailUpsertDraftOkResponse {
 }
 
 @doc("Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).")
+@extension("additionalProperties", false)
 model AgentMailOrganizeRequest {
   messageIds: string[];
   mailboxId?: int64;
@@ -622,6 +632,7 @@ model AgentMailOrganizeOkResponse {
   @body body: AgentMailOrganizeResponse;
 }
 
+@extension("additionalProperties", false)
 model AgentCalendarAttendeeInput {
   name?: string;
   email: string;
@@ -629,6 +640,7 @@ model AgentCalendarAttendeeInput {
 }
 
 @doc("Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).")
+@extension("additionalProperties", false)
 model AgentCalendarMutateRequest {
   action: string;
   eventId?: string;
@@ -664,6 +676,7 @@ model AgentCalendarMutateOkResponse {
 }
 
 @doc("Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).")
+@extension("additionalProperties", false)
 model AgentDriveWriteDraftRequest {
   spaceId?: int64;
   parentId?: int64;
@@ -712,6 +725,7 @@ model AgentConfirmationRequiredAcceptedResponse {
 }
 
 @doc("Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).")
+@extension("additionalProperties", false)
 model AgentMailSendRequest {
   draftId?: string;
   mailboxId?: int64;
@@ -727,6 +741,7 @@ model AgentMailSendRequest {
 }
 
 @doc("Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).")
+@extension("additionalProperties", false)
 model AgentMailTrashRequest {
   messageIds: string[];
   mailboxId?: int64;
@@ -734,6 +749,7 @@ model AgentMailTrashRequest {
 }
 
 @doc("Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).")
+@extension("additionalProperties", false)
 model AgentDriveShareRequest {
   spaceId: int64;
   folderNodeId?: string;
@@ -744,6 +760,7 @@ model AgentDriveShareRequest {
 }
 
 @doc("Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).")
+@extension("additionalProperties", false)
 model AgentDriveDeleteRequest {
   nodeId: string;
   spaceId?: int64;
@@ -752,6 +769,7 @@ model AgentDriveDeleteRequest {
 }
 
 @doc("Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).")
+@extension("additionalProperties", false)
 model AgentChatPostMessageRequest {
   action?: string;
   channelId?: string;
@@ -801,6 +819,7 @@ model AgentPendingActionsListOkResponse {
 }
 
 @doc("Human confirmation decision on a PendingAgentAction (approve or reject).")
+@extension("additionalProperties", false)
 model AgentConfirmDecisionRequest {
   decision: "approve" | "reject";
   reason?: string;
@@ -887,6 +906,7 @@ interface AgentOperations {
     @query limit?: int32,
   ):
     | AgentAuditOkResponse
+    | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem
     | TooManyRequestsProblem
@@ -1356,6 +1376,7 @@ model AdminAgentOverviewResponse {
 }
 
 @doc("Request to enable or disable feature.agent_access organization-wide.")
+@extension("additionalProperties", false)
 model AdminAgentFeatureSetRequest {
   enabled: boolean;
   reason?: string;
@@ -1368,6 +1389,7 @@ model AdminAgentFeatureSetResponse {
 }
 
 @doc("Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.")
+@extension("additionalProperties", false)
 model AdminAgentPolicySetRequest {
   maxScopes: string[];
   allowedClientIds?: string[];
@@ -1389,6 +1411,7 @@ model AdminAgentPolicySetResponse {
 }
 
 @doc("Request to add or update an admin-allowlisted OAuth 2.1 client.")
+@extension("additionalProperties", false)
 model AdminAgentOAuthClientUpsertRequest {
   clientId: string;
   clientName: string;
@@ -1403,6 +1426,7 @@ model AdminAgentOAuthClientResponse {
 }
 
 @doc("Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.")
+@extension("additionalProperties", false)
 model AdminAgentOAuthClientRevokeRequest {
   clientId: string;
   revokeActiveGrants?: boolean;
@@ -1444,6 +1468,7 @@ model AdminAgentGrantsResponse {
 }
 
 @doc("Optional justification for admin emergency revocation of a user AgentGrant.")
+@extension("additionalProperties", false)
 model AdminAgentGrantRevokeRequest {
   reason?: string;
 }

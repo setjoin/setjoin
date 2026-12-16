@@ -1,7 +1,7 @@
 //! Unified 12-surface `PolicyGate` admission seam (#542).
 //!
 //! Enforces fixed zero-DB-first gate ordering across every user-facing
-//! protocol surface in `bins/gateway` and protocol listeners:
+//! protocol surface in `bins/setjoind` and protocol listeners:
 //!
 //! 0. **Zero-DB cheap rejection:** TLS/STARTTLS & protocol syntax/framing,
 //!    atomic `Chain::basic_allowed()` / `Chain::kerberos_allowed()`, CSRF/Origin
@@ -393,12 +393,7 @@ pub enum GateCredential<'a> {
     /// Narrow HS256+HKDF attachment download/transfer token.
     AttachmentToken(&'a str),
     /// Username/email + password (DAV Basic, IMAP, SMTP submission, LDAP).
-    Password {
-        email: &'a str,
-        secret: &'a str,
-        /// Test-only switch for `smtp-no-dummy-hash` mutant harness (default `true`).
-        run_dummy_hash: bool,
-    },
+    Password { email: &'a str, secret: &'a str },
     /// HTTP `Authorization: Negotiate <spnego>` (CalDAV/CardDAV/DriveNativeToken).
     Negotiate { headers: &'a HeaderMap },
     /// Opaque `sja_...` Agent Access personal token (exclusively `ProtocolSurface::Agent`).
@@ -1922,11 +1917,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 self.verify_attachment_token(raw, now)
             }
 
-            GateCredential::Password {
-                email,
-                secret,
-                run_dummy_hash,
-            } => {
+            GateCredential::Password { email, secret } => {
                 let policy = req
                     .surface
                     .basic_policy()
@@ -1961,7 +1952,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     email,
                     secret,
                     policy,
-                    *run_dummy_hash,
                 )
                 .await;
                 let (auth_kind, verified) = match verdict {
@@ -3620,7 +3610,10 @@ mod tests {
             rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
             audit: setjoin_pg::SqlAuditPosture::Standard,
         };
-        assert!(gate.run_pre_auth_read_contract(&PRE_AUTH_TEST, &[]).await.is_err());
+        assert!(gate
+            .run_pre_auth_read_contract(&PRE_AUTH_TEST, &[])
+            .await
+            .is_err());
 
         // check_optional_guest_belt with no header returns Ok(()), and with invalid JWT returns Ok(())
         let mut h = HeaderMap::new();
@@ -3690,10 +3683,16 @@ mod tests {
 
         // EdgeLimiter denial on Http
         let mut csrf_h = HeaderMap::new();
-        csrf_h.insert(hyper::header::HOST, hyper::header::HeaderValue::from_static("mail.test"));
+        csrf_h.insert(
+            hyper::header::HOST,
+            hyper::header::HeaderValue::from_static("mail.test"),
+        );
         let req_http = GateRequest {
             surface: ProtocolSurface::Http,
-            credential: GateCredential::Jwt { token: "bad", from_cookie: false },
+            credential: GateCredential::Jwt {
+                token: "bad",
+                from_cookie: false,
+            },
             client_ip: ip,
             user_agent: "ua",
             scheme: "https",
@@ -3709,7 +3708,10 @@ mod tests {
             drive_path: false,
             now_secs: Some(1_700_000_000.0),
         };
-        assert!(matches!(gate_krb.admit(&req_http).await, Err(GateDenial::EdgeRateLimited)));
+        assert!(matches!(
+            gate_krb.admit(&req_http).await,
+            Err(GateDenial::EdgeRateLimited)
+        ));
     }
 }
 

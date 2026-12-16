@@ -11,7 +11,6 @@ use crate::{
     db::{FedDb, JsonbText, RawJsonb},
     error::FedError,
     flags::Flags,
-    gojson,
     log::Logger,
     receiver::Receiver,
     stream::PeerStream,
@@ -22,6 +21,7 @@ use crate::{
 };
 use setjoin_pg::Type;
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -81,6 +81,9 @@ struct Cursors {
     sent: i64,
     /// Highest seq the peer durably acked (mirror of federation_peers.last_acked_seq).
     acked: i64,
+    /// Bind acknowledgements to the exact sent content. Keep the active
+    /// window plus one prior window for late, out-of-order acknowledgements.
+    pending: BTreeMap<i64, String>,
 }
 
 pub struct Sender {
@@ -119,7 +122,11 @@ impl Sender {
             receiver,
             log,
             window: DEFAULT_WINDOW,
-            cursors: Mutex::new(Cursors { sent: 0, acked: 0 }),
+            cursors: Mutex::new(Cursors {
+                sent: 0,
+                acked: 0,
+                pending: BTreeMap::new(),
+            }),
             wake: Notify::new(),
             ephemeral_in: TokenBucket::new(EPHEMERAL_BUCKET, EPHEMERAL_REFILL),
             replay_in: TokenBucket::new(REPLAY_BUCKET, REPLAY_REFILL),
@@ -210,6 +217,7 @@ impl Sender {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         c.sent = acked;
         c.acked = acked;
+        c.pending.clear();
         Ok(())
     }
 
@@ -237,11 +245,20 @@ impl Sender {
             let rows = pg(self
                 .db
                 .query(
-                    "SELECT peer_seq, stanza_id, content_type, payload
-			   FROM federation_outbox
-			  WHERE peer_domain=$1 AND peer_seq > $2
-			  ORDER BY peer_seq
-			  LIMIT $3",
+                    "WITH frames AS MATERIALIZED (
+                        SELECT o.peer_domain, o.peer_seq, o.stanza_id, o.content_type, o.payload,
+                               public.federation_outbox_operation(o) AS operation
+                          FROM public.federation_outbox o
+                         WHERE o.peer_domain=$1 AND o.peer_seq > $2
+                         ORDER BY o.peer_seq LIMIT $3 FOR UPDATE
+                     ), pinned AS (
+                        UPDATE public.federation_outbox o SET sent_operation=f.operation
+                          FROM frames f
+                         WHERE o.peer_domain=$1 AND o.peer_seq=f.peer_seq
+                           AND o.sent_operation IS DISTINCT FROM f.operation
+                     )
+                     SELECT peer_seq, stanza_id, content_type, payload, operation::text
+                       FROM frames ORDER BY peer_seq",
                     &[
                         (&self.peer, Type::TEXT),
                         (&low, Type::INT8),
@@ -259,8 +276,17 @@ impl Sender {
                 let ct: String = row.try_get(2).map_err(|e| FedError::other(e.to_string()))?;
                 let payload: Option<JsonbText> =
                     row.try_get(3).map_err(|e| FedError::other(e.to_string()))?;
+                let operation: String =
+                    row.try_get(4).map_err(|e| FedError::other(e.to_string()))?;
                 if !self
-                    .send_outbox_row(seq, &stanza, &ct, payload.map(|p| p.0), &mut expected_sent)
+                    .send_outbox_row(
+                        seq,
+                        &stanza,
+                        &ct,
+                        payload.map(|p| p.0),
+                        operation,
+                        &mut expected_sent,
+                    )
                     .await?
                 {
                     break;
@@ -279,6 +305,7 @@ impl Sender {
         stanza: &str,
         ct: &str,
         payload: Option<Vec<u8>>,
+        operation: String,
         expected_sent: &mut i64,
     ) -> Result<bool, FedError> {
         let env = MsgEnvelope {
@@ -295,6 +322,12 @@ impl Sender {
             if c.sent < *expected_sent {
                 return Ok(false);
             }
+            if c.pending.get(&seq).is_some_and(|saved| *saved != operation) {
+                return Err(FedError::other(
+                    "federation: changed outbox frame on replay",
+                ));
+            }
+            c.pending.insert(seq, operation);
             let prev = c.sent;
             if seq > c.sent {
                 c.sent = seq;
@@ -367,32 +400,51 @@ impl Sender {
     /// next reconnect, so it is a protocol violation that halts the peer; the
     /// guard runs before the database is touched.
     async fn apply_ack(&self, peer_seq: i64) -> Result<(), FedError> {
-        let sent = self
-            .cursors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sent;
-        if peer_seq < 0 || peer_seq > sent {
-            return Err(FedError::other(format!(
-                "federation: forged ack {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
-                self.peer
-            )));
-        }
+        let operation = {
+            let c = self
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sent = c.sent;
+            if peer_seq < 0 || peer_seq > sent {
+                return Err(FedError::other(format!(
+                    "federation: forged ack {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
+                    self.peer
+                )));
+            }
+            match c.pending.get(&peer_seq) {
+                Some(operation) => Some(operation.clone()),
+                None if peer_seq <= c.acked => None,
+                None => return Err(FedError::other("federation: ack for an unsent frame")),
+            }
+        };
+        let operation = match operation {
+            Some(operation) => operation,
+            None => {
+                let Some(operation) = pg(self.db.unsettled_operation(&self.peer, peer_seq).await)?
+                else {
+                    return Ok(()); // Already settled, possibly reaped.
+                };
+                operation
+            }
+        };
         self.db
-            .query(
-                "SELECT federation_ack($1,$2)",
-                &[(&self.peer, Type::TEXT), (&peer_seq, Type::INT8)],
-            )
+            .acknowledge(&self.peer, peer_seq, &operation)
             .await
             .map_err(|e| {
-                FedError::other(format!("federation: ack {peer_seq} for {}: {e}", self.peer))
+                FedError::other(format!(
+                    "federation: ack {peer_seq} for {} operation={operation}: {e}",
+                    self.peer
+                ))
             })?;
         let mut c = self
             .cursors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        c.pending.remove(&peer_seq);
         if peer_seq > c.acked {
             c.acked = peer_seq;
+            c.pending.retain(|seq, _| *seq > peer_seq - self.window);
         }
         Ok(())
     }
@@ -539,40 +591,30 @@ impl Sender {
     }
 }
 
-/// `{"op":..,"roomId":..,"fromAddr":..,"toAddr":..}` (Go: `ephemeralPayload`).
-fn decode_ephemeral(payload: &[u8]) -> Result<(String, String), gojson::JsonError> {
-    let (mut op, mut room) = (String::new(), String::new());
-    let mut first_err = None;
-    if let Some(members) = gojson::object_members(payload)? {
-        for m in members {
-            let target = if gojson::key_matches(&m.key, "op") {
-                Some(&mut op)
-            } else if gojson::key_matches(&m.key, "roomId") {
-                Some(&mut room)
-            } else {
-                None
-            };
-            if let Some(t) = target {
-                match gojson::field_string(m.value) {
-                    Ok(Some(s)) => *t = s,
-                    Ok(None) => {}
-                    Err(e) => first_err = first_err.or(Some(e)),
-                }
-            }
-        }
+fn decode_ephemeral(payload: &[u8]) -> serde_json::Result<(String, String)> {
+    use setjoin_contracts::json::{parse_json, Object};
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Ephemeral {
+        op: String,
+        #[serde(default)]
+        room_id: String,
+        #[serde(default, rename = "fromAddr")]
+        _from: String,
+        #[serde(default, rename = "toAddr")]
+        _to: String,
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok((op, room)),
-    }
+    let frame = parse_json::<Object<Ephemeral>>(payload)?.0;
+    Ok((frame.op, frame.room_id))
 }
 
 pub fn encode_ephemeral(op: &str, room_id: &str) -> Vec<u8> {
     let mut o = b"{\"op\":".to_vec();
-    gojson::push_string(&mut o, op);
+    wire::push_string(&mut o, op);
     if !room_id.is_empty() {
         o.extend_from_slice(b",\"roomId\":");
-        gojson::push_string(&mut o, room_id);
+        wire::push_string(&mut o, room_id);
     }
     o.push(b'}');
     o
@@ -583,27 +625,26 @@ pub fn encode_ephemeral_dm(from_addr: &str, to_addr: &str) -> Vec<u8> {
     let mut o = b"{\"op\":\"typing\"".to_vec();
     if !from_addr.is_empty() {
         o.extend_from_slice(b",\"fromAddr\":");
-        gojson::push_string(&mut o, from_addr);
+        wire::push_string(&mut o, from_addr);
     }
     if !to_addr.is_empty() {
         o.extend_from_slice(b",\"toAddr\":");
-        gojson::push_string(&mut o, to_addr);
+        wire::push_string(&mut o, to_addr);
     }
     o.push(b'}');
     o
 }
 
 fn decode_verdict(raw: &[u8]) -> Option<(bool, bool)> {
-    let members = gojson::object_members(raw).ok()??;
-    let (mut ok, mut relay) = (false, false);
-    for m in members {
-        if gojson::key_matches(&m.key, "ok") {
-            ok = gojson::field_bool(m.value).ok()?.unwrap_or(ok);
-        } else if gojson::key_matches(&m.key, "relay") {
-            relay = gojson::field_bool(m.value).ok()?.unwrap_or(relay);
-        }
+    #[derive(serde::Deserialize)]
+    struct Verdict {
+        ok: bool,
+        #[serde(default)]
+        relay: bool,
     }
-    Some((ok, relay))
+
+    let verdict: Verdict = serde_json::from_slice(raw).ok()?;
+    Some((verdict.ok, verdict.relay))
 }
 
 #[cfg(test)]
@@ -617,6 +658,15 @@ mod tests {
 
     struct NoopDb;
     impl FedDb for NoopDb {
+        fn acknowledge<'a>(
+            &'a self,
+            _peer: &'a str,
+            _seq: i64,
+            _operation: &'a str,
+        ) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
         fn query<'a>(
             &'a self,
             _sql: &'a str,
@@ -705,6 +755,7 @@ mod tests {
                 "s1",
                 "application/x-setjoin-chat",
                 Some(b"{}".to_vec()),
+                "opaque".into(),
                 &mut expected_sent,
             )
             .await

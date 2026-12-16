@@ -1,26 +1,7 @@
-#![allow(dead_code)]
-//! Owner-approved functional fix (#548, decision 2026-11-09): the four OIDC login flow cookies are
-//! SameSite=Lax so the IdP's cross-site redirect to the callback carries them.
-//! `scripts/dev/test-oidclax-mutants.py` restores Strict (feature `oracle-mutants`,
-//! `SETJOIN_OIDCLAX_MUTANT`) and requires this test to fail.
-#[allow(unused_imports)]
-use crate::common;
-include!("rp_oracle/harness.rs");
-#[path = "rp_oracle/flows.rs"]
-mod flows;
-#[path = "rp_oracle/idp.rs"]
-mod idp;
-#[path = "rp_oracle/link.rs"]
-mod link;
-#[path = "rp_oracle/observation.rs"]
-mod observation;
-#[path = "rp_oracle/settlement.rs"]
-mod settlement;
+//! Cross-site provider redirects use Lax cookies (#548).
+use crate::rp::*;
 use setjoin_conformance::fixture as fx;
 
-fn fixture() -> Value {
-    serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json")).unwrap()
-}
 
 
 const FLOW: [&str; 4] = ["oidc_state", "oidc_nonce", "oidc_provider", "oidc_verifier"];
@@ -43,7 +24,7 @@ fn browser_cookies(set: &[String]) -> String {
 async fn a_cross_site_idp_redirect_carrying_only_lax_cookies_completes_the_login() {
     let _serial = SERIAL.lock().await;
     let env = flows::Env::start(false).await.unwrap();
-    // A failed assertion (a restored-bug mutant) skips the cleanup below: clear what it left.
+    // A failed assertion skips the cleanup below: clear what it left.
     settlement::cleanup_leftovers(&env.c).await.unwrap();
     let a = fx::account(&env.c, "idfed2-actor").await.unwrap();
     let result = async {
@@ -58,7 +39,7 @@ async fn a_cross_site_idp_redirect_carrying_only_lax_cookies_completes_the_login
             assert!(cookie.contains("SameSite=Lax") && !cookie.contains("SameSite=Strict"), "login flow cookie must be SameSite=Lax: {cookie}");
             assert!(cookie.contains("HttpOnly") && cookie.contains("Max-Age=600"), "{cookie}");
         }
-        let (_, flow) = flows::normalize_flow(login)?;
+        let flow=flows::flow(login,"GET",None)?;
         let code = env.idp.state.code(&flow["oidc_verifier"], &flow["oidc_nonce"], json!({"email": email, "email_verified": true}));
         let path = setjoin_identity::oidc::query_response("/auth/oidc/callback", &[("state", &flow["oidc_state"]), ("code", &code)], false);
         let cookie = browser_cookies(&set);

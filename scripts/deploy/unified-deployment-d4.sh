@@ -82,6 +82,7 @@ psql_env() {
 set -Eeuo pipefail
 sql="$1"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "$sql"
 INNER
 }
@@ -161,42 +162,31 @@ mailctl_exec() {
     -e MAILCTL_SERVER="$API_BASE" \
     -e MAILCTL_TOKEN="$ADMIN_TOKEN" \
     -e SSL_CERT_FILE=/etc/setjoin/tls/server.pem \
-    "$A" /opt/setjoin/mailctl "$@"
+    "$A" /opt/setjoin/current/mailctl "$@"
 }
 
 stage_current_build() {
-  say "Install current worktree build on disposable A"
+  say "Verify current immutable build on disposable A"
   docker exec -i "$A" bash -s <<'INNER'
 set -Eeuo pipefail
-cp -a /mnt/repo-src/. /root/setjoin/
-rm -rf /root/setjoin/.git
-cd /root/setjoin/mailserver/webmail
-npm run build
-cd /root/setjoin/server-rust
-cargo build --release --locked -p setjoin-gateway -p setjoin-auth -p setjoin-mailctl
-target_dir="${CARGO_TARGET_DIR:-/root/setjoin/server/target}"
-install -m 0755 "$target_dir/release/setjoin-server" /tmp/setjoin-server.d4
-install -m 0755 "$target_dir/release/setjoin-auth" /tmp/setjoin-auth.d4
-install -m 0755 "$target_dir/release/mailctl" /tmp/mailctl.d4
 cd /root/setjoin
-bash deploy/scripts/upgrade.sh /tmp/setjoin-server.d4 /tmp/mailctl.d4 \
-  /root/setjoin/webmail/build /tmp/setjoin-auth.d4
+# Provisioning staged this checkout. A changed source requires a fresh stack.
+for path in server/{Cargo.toml,Cargo.lock,bins,crates} webmail/src; do
+  diff -qr "/mnt/repo-src/$path" "$path"
+done
+cmp server/setjoind /opt/setjoin/current/setjoind
+cmp server/mailctl /opt/setjoin/current/mailctl
+diff -qr webmail/build /opt/setjoin/current/webmail
+bash deploy/scripts/upgrade.sh refresh-setjoind-env
 curl -skf --max-time 5 https://127.0.0.1/ready >/dev/null
 INNER
-  printf 'current_build_upgrade=PASS\n' | tee "$EVIDENCE_DIR/build.txt"
+  printf 'current_build_verified=PASS\n' | tee "$EVIDENCE_DIR/build.txt"
 }
 
 refresh_mailctl_build() {
-  say "Refresh mailctl before resumed orchestration"
-  docker exec -i "$A" bash -s <<'INNER'
-set -Eeuo pipefail
-cp -a /mnt/repo-src/server/. /root/setjoin/server/
-cd /root/setjoin/server-rust
-cargo build --release --locked -p setjoin-mailctl
-target_dir="${CARGO_TARGET_DIR:-/root/setjoin/server/target}"
-install -m 0755 "$target_dir/release/mailctl" /opt/setjoin/mailctl
-INNER
-  docker exec "$A" /opt/setjoin/mailctl version \
+  say "Verify the matching mailctl before resumed orchestration"
+  docker exec "$A" cmp /root/setjoin/server/mailctl /opt/setjoin/current/mailctl
+  docker exec "$A" /opt/setjoin/current/mailctl version \
     >"$EVIDENCE_DIR/mailctl-resume-version.txt"
 }
 
@@ -508,7 +498,7 @@ enable_model_and_wait_for_syncs() {
     SELECT count(*) FROM identity_source_batches
      WHERE source_id=$source_id AND state='completed'
   ")" -ge 1 ] || die "first normalized LDAP batch did not complete"
-  docker exec "$A" systemctl restart setjoin-gateway
+  docker exec "$A" systemctl restart setjoind
   for _ in $(seq 1 90); do
     [ "$(psql_env "$A" "
       SELECT count(*) FROM identity_source_batches

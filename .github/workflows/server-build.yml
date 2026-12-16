@@ -1,0 +1,66 @@
+name: Server release build
+
+on:
+  push:
+    tags: ['v[0-9][0-9][0-9][0-9].[0-9]*.[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind repository, event, tag, workspace version and HEAD
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == setjoin/setjoin && "$GITHUB_EVENT_NAME" == push ]]
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_SHA" == "$(git rev-parse HEAD)" ]]
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$GITHUB_REF" == "refs/tags/v$version" ]]
+          [[ "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]]
+          python3 -Bc 'import sys; sys.path.insert(0,"deploy/packages"); from build import source; source()'
+      - name: Exercise native package formats and admission failures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm debsigs
+          bash scripts/guards/test-check-server-release-build.sh
+          REQUIRE_NATIVE_PACKAGES=1 python3 -B scripts/deploy/test-package-server-release.py
+          docker compose -f deploy/oci/compose.yml config --no-interpolate --quiet
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Build locked application and matching webmail
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          cargo +1.97.1 build --locked --release --manifest-path server/Cargo.toml -p setjoind -p setjoin-mailctl -p setjoin-asrbot
+          npm --prefix webmail ci
+          npm --prefix webmail run build
+          git diff --exit-code HEAD
+      - name: Assemble unsigned owner inputs
+        run: |
+          set -euo pipefail
+          bin_stage="$(mktemp -d)"
+          trap 'rm -rf "$bin_stage"' EXIT
+          for bin in setjoind mailctl asrbotd; do
+            install -m 0755 "server/target/release/$bin" "$bin_stage/$bin"
+            [[ "$(stat -c '%h' "$bin_stage/$bin")" == 1 ]]
+          done
+          bash scripts/deploy/package-server-release.sh amd64 "$bin_stage/setjoind" "$bin_stage/mailctl" webmail/build payload --asrbotd "$bin_stage/asrbotd"
+          tar -czf payload.tar.gz payload
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: server-linux-amd64-${{ github.sha }}
+          path: payload.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: manifest-linux-amd64-${{ github.sha }}
+          path: payload/release.json
+          if-no-files-found: error

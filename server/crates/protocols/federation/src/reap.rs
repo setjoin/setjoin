@@ -13,7 +13,7 @@ impl Reaper {
     pub fn new(db: Arc<dyn FedDb>) -> Self {
         Self { db }
     }
-    /// One bounded reducer pass on the worker credential, exactly as frozen Go.
+    /// One bounded reducer pass on the worker credential.
     pub async fn tick(&self) -> Result<(), String> {
         self.db
             .query(

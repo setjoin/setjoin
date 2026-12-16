@@ -1,84 +1,63 @@
+import { createHmac, hkdfSync } from 'node:crypto';
 import { test, expect } from './fixtures/test';
-import { createHmac } from 'node:crypto';
-import { psql } from './helpers';
+import { holdPost, moderationState } from './fixtures/approvals';
 
-// Approve-by-email confirmation page — GET/POST /approvals/email/{token}.
-// The route is UNAUTHENTICATED; security rests entirely on the HMAC token, so a
-// test must mint a token the gateway will accept. The token format is
-// base64url(json).base64url(HMAC-SHA256(json-b64)) using the gateway's
-// JWT_SECRET (the same key linkprotect uses) — reproduced byte-for-byte here.
-// The e2e gateway runs with the fixed secret below (see start-test-stack.sh).
-
-const SECRET = 'test-e2e-secret-key-at-least-32-chars!!';
-const sq = (s: string) => s.replace(/'/g, "''");
-
-/** Go's base64.URLEncoding: URL-safe alphabet, padding RETAINED. */
-function b64url(buf: Buffer): string {
-  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+// Reproduce the v1 wire vector with the disposable stack's synthetic root.
+// The live worker's delivered-link round trip belongs to the Rust mail suite.
+function emailPath(post: ReturnType<typeof holdPost>): string {
+  const signingKey = hkdfSync('sha256', Buffer.alloc(32, 0x42),
+    'setjoin/approval-email/v1', 'setjoin/approval-email/signing/hmac-sha256', 32);
+  const padded = (b: Buffer) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+  const claims = `{"v":1,"p":"approval-email","r":${post.id},"a":${post.approver},"d":"approve","e":${post.expiresAt},"consumer":"mail.group_moderation","revision":${post.revision}}`;
+  const payload = padded(Buffer.from(claims));
+  const signature = createHmac('sha256', Buffer.from(signingKey)).update(payload).digest();
+  return `/approvals/email/${payload}.${padded(signature)}`;
 }
 
-/**
- * Mint a signed approval-email token. The payload MUST byte-match Go's
- * json.Marshal(ApprovalEmailClaims{RequestID,ApproverUserID,Decision,ExpiresAt})
- * — compact, struct-field order r,a,d,e — because the HMAC is taken over the
- * base64url of those exact bytes.
- */
-function mintToken(requestId: string, approverId: string, decision: 'approve' | 'deny', expUnix: number): string {
-  const payload = `{"r":${requestId},"a":${approverId},"d":"${decision}","e":${expUnix}}`;
-  const payloadB64 = b64url(Buffer.from(payload, 'utf-8'));
-  const sig = createHmac('sha256', SECRET).update(payloadB64).digest();
-  return `${payloadB64}.${b64url(sig)}`;
-}
-
-function userId(email: string): string {
-  return psql(`SELECT id FROM users WHERE email = '${sq(email)}'`);
-}
-
-// group_moderation with no held row applies cleanly on approve (see approvals-app spec).
-function seedGroupModRequest(subject: string, approverId: string): string {
-  // CTE-wrap so psql -tA returns ONLY the id (a bare INSERT...RETURNING also
-  // prints the "INSERT 0 1" command tag, which would corrupt the minted token).
-  return psql(`
-    WITH ins AS (
-      INSERT INTO approval_requests
-        (consumer_type, requester_user_id, subject, payload, status, approver_kind, approver_ref, expires_at)
-      VALUES ('mail.group_moderation', NULL, '${sq(subject)}', '{}'::jsonb, 'pending', 'user', ${approverId}, now() + interval '1 hour')
-      RETURNING id
-    ) SELECT id FROM ins`);
-}
+// Exercise the unauthenticated form. Its action contains a signed capability,
+// so keep this page's network and DOM out of retained Playwright traces.
+test.use({ storageState: { cookies: [], origins: [] }, trace: 'off' });
 
 test.describe('Approve-by-email confirmation page @admin', () => {
-  // Token-driven unauthenticated page — pin to one project so the two project
-  // runs don't seed/decide overlapping requests in parallel.
-  test.beforeEach(() => {
-  });
-
   test('a valid token renders the page and approves the request', async ({ page }) => {
-    const admin = userId('admin@test.local');
-    const subj = `E2E email ${Date.now()}`;
-    const id = seedGroupModRequest(subj, admin);
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    const token = mintToken(id, admin, 'approve', exp);
+    const post = holdPost();
+    const path = emailPath(post);
+    const preview = await page.goto(path).catch(() => {
+      throw new Error('Could not open the approval confirmation page.');
+    });
+    expect(preview?.status()).toBe(200);
+    await expect(page.getByRole('heading', { name: 'Approval Request' })).toBeVisible();
+    await expect(page.getByText(post.subject, { exact: true })).toBeVisible();
+    expect(moderationState(post)).toEqual({ status: 'pending', revision: 1, held: 1, delivered: 0 });
 
-    // ── GET: prefetch-safe confirmation page (no state change yet) ──
-    await page.goto(`/approvals/email/${token}`);
-    await expect(page.getByText(subj)).toBeVisible({ timeout: 10000 });
-    expect(statusFor(id)).toBe('pending');
+    const ack = page.waitForResponse(r =>
+      new URL(r.url()).pathname === path && r.request().method() === 'POST',
+    );
+    await page.getByRole('button', { name: 'Approve this request' }).click();
+    const reply = await ack;
+    expect(reply.status()).toBe(200);
+    expect(reply.request().postDataBuffer()?.length ?? 0).toBe(0);
+    await expect(page.getByRole('heading', { name: 'Decision recorded' })).toBeVisible();
+    await expect(page.getByRole('main')).toContainText('You have approved this request.');
+    expect(moderationState(post)).toEqual({ status: 'applied', revision: 2, held: 0, delivered: 1 });
 
-    // ── POST: submit the decision ──
-    const submit = page.getByRole('button', { name: /approve/i });
-    await expect(submit).toBeVisible();
-    await submit.click();
-    await expect(page.getByText(/approved this request|you have approved/i)).toBeVisible({ timeout: 10000 });
-
-    // Applied server-side.
-    expect(statusFor(id)).toBe('applied');
+    const replay = await page.evaluate(async () => {
+      const response = await fetch(location.href, { method: 'POST' });
+      const html = new DOMParser().parseFromString(await response.text(), 'text/html');
+      return { status: response.status, heading: html.querySelector('h1')?.textContent, forms: html.forms.length };
+    });
+    expect(replay).toEqual({ status: 200, heading: 'This approval is no longer active', forms: 0 });
+    expect(moderationState(post)).toEqual({ status: 'applied', revision: 2, held: 0, delivered: 1 });
   });
 
-  test('an invalid token shows the error page', async ({ page }) => {
-    await page.goto('/approvals/email/not-a-valid-token.deadbeef');
-    await expect(page.getByText(/invalid or expired/i)).toBeVisible({ timeout: 10000 });
+  test('an invalid token shows the error page', async ({ page, allowExpectedErrors }) => {
+    allowExpectedErrors({
+      reason: 'The invalid approval link must return the bad-request page.',
+      http: { method: 'GET', status: 400, url: /\/approvals\/email\/not-a-valid-token\.deadbeef$/ },
+    });
+    const response = await page.goto('/approvals/email/not-a-valid-token.deadbeef');
+    expect(response?.status()).toBe(400);
+    await expect(page.getByRole('heading', { name: 'Invalid or expired link' })).toBeVisible();
+    await expect(page.getByRole('button')).toHaveCount(0);
   });
 });
-
-const statusFor = (id: string): string => psql(`SELECT status FROM approval_requests WHERE id = ${id}`);

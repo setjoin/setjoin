@@ -20,6 +20,8 @@ ARCHITECTURE_R2="${TEST_GATE_ARCHITECTURE_R2:-$ROOT/scripts/ci/verify-architectu
 ARCHITECTURE_R2_METRICS="${TEST_GATE_ARCHITECTURE_R2_METRICS:-$ROOT/scripts/guards/check-architecture-r2-dx-metrics.sh}"
 LANE_WORKFLOW="${TEST_GATE_LANE_WORKFLOW:-$ROOT/.github/workflows/server-rust-lane.yml}"
 RUN_GUARDS="${TEST_GATE_RUN_GUARDS:-$ROOT/scripts/run-guards.sh}"
+RUST_GUARD="${TEST_GATE_RUST_GUARD:-$ROOT/scripts/guards/check-server-rust.sh}"
+RUST_RUNNER="${TEST_GATE_RUST_RUNNER:-$ROOT/scripts/ci/server-rust-parallel-lane.sh}"
 CI_TEST_DIR="${TEST_GATE_CI_TEST_DIR:-$ROOT/scripts/ci}"
 GUARDS_DIR="${TEST_GATE_GUARDS_DIR:-$ROOT/scripts/guards}"
 
@@ -44,7 +46,7 @@ require_job_literal() {
   if ! awk -v header="  ${job}:" -v literal="$literal" '
     $0 == header { in_job = 1; next }
     in_job && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
-    in_job && index($0, literal) { found = 1 }
+    in_job && $0 !~ /^[[:space:]]*#/ && index($0, literal) { found = 1 }
     END { exit(found ? 0 : 1) }
   ' "$file"; then
     echo "test-gate-wiring: $label is missing required wiring in job $job: $literal" >&2
@@ -93,7 +95,8 @@ run_check() {
   require_literal "$ARCHITECTURE_R2" "src/routes/admin/(system)/features/features.test.ts" 'Architecture R2 registry UI reconciliation gate' || failed=1
   require_literal "$ARCHITECTURE_R2_METRICS" 'node "$METRICS" validate "$aggregate"' 'Architecture R2 local metrics consumer' || failed=1
   require_literal "$TEST_SH" 'bash "$ROOT/scripts/load-test-schema.sh"' 'scripts/test.sh schema reload' || failed=1
-  require_literal "$TEST_SH" 'run-pgtap-evidence.sh" test-results/pgtap/mailserver.tap' 'scripts/test.sh pgTAP evidence' || failed=1
+  require_literal "$TEST_SH" 'run-pgtap-evidence.sh" test-results/pgtap/sql.tap' 'scripts/test.sh pgTAP evidence' || failed=1
+  require_literal "$TEST_SH" '"$ROOT/sql/tests/"*.pg' 'scripts/test.sh complete pgTAP selection' || failed=1
   require_literal "$TEST_SH" 'report-changed-coverage.mjs" --mode enforce' 'scripts/test.sh changed-coverage enforcement' || failed=1
   require_literal "$VERIFY_ALL" 'bash "$ROOT/scripts/test.sh"' 'scripts/verify-all.sh canonical core gate' || failed=1
   require_literal "$VERIFY_ALL" 'bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e' 'scripts/verify-all.sh supported browser runner' || failed=1
@@ -103,12 +106,12 @@ run_check() {
   require_literal "$PLAYWRIGHT_RUNNER" 'PLAYWRIGHT_CONNECT_WS_ENDPOINT' 'supported browser endpoint input' || failed=1
   require_literal "$PLAYWRIGHT_RUNNER" 'this Linux host is outside the supported browser matrix' 'unsupported Linux fail-closed gate' || failed=1
   require_literal "$WORKFLOW" 'run: npm run test:coverage' 'Webmail CI' || failed=1
-  require_literal "$WORKFLOW" 'COVERAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}' 'Webmail merge-base coverage input' || failed=1
+  require_job_literal "$WORKFLOW" 'webmail-tests' "COVERAGE_BASE: \${{ github.event.pull_request.base.sha || github.event.before || (github.ref == 'refs/heads/main' && 'HEAD^' || 'refs/remotes/origin/main') }}" 'Webmail merge-base coverage input' || failed=1
   require_job_literal "$WORKFLOW" 'webmail-tests' 'fetch-depth: 0' 'Webmail merge-base checkout history' || failed=1
   require_literal "$WORKFLOW" 'run: node scripts/ci/report-changed-coverage.mjs --mode enforce' 'Webmail changed-coverage enforcement' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'pgtap' 'bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt' 'server-rust lane pgTAP execution through the known-red runner' || failed=1
-  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/mailserver.tap' 'pgTAP lane runner mailserver evidence' || failed=1
-  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/authserver.tap' 'pgTAP lane runner authserver evidence' || failed=1
+  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'for suite in sql/tests/*.pg' 'pgTAP lane complete selection' || failed=1
+  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/sql.tap' 'pgTAP lane unified evidence' || failed=1
   require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'STALE known-red pgTAP' 'pgTAP known-red ratchet' || failed=1
   require_literal "$LANE_WORKFLOW" 'needs: [plan, debug, build, roots, pgtap, guards,' 'server-rust lane aggregate gates on pgTAP and guards' || failed=1
   require_literal "$LANE_WORKFLOW" 'shard, queue]' 'server-rust lane aggregate gates on the merge-queue decision (queue appended last)' || failed=1
@@ -117,10 +120,21 @@ run_check() {
   require_job_literal "$LANE_WORKFLOW" 'queue' 'GH_TOKEN: ${{ github.token }}' 'server-rust lane queue step passes the token for the failed-run lookup' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'plan' 'needs: queue' 'server-rust lane plan waits for the queue decision' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'build' "needs.plan.outputs.mode != 'gone'" 'server-rust lane build does not run for a queue entry that left the queue' || failed=1
-  require_job_literal "$LANE_WORKFLOW" 'shard' 'scripts/ci/lane-shard-plan.py' 'server-rust lane shard job runs route-aligned single-pass shard planner' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'build' 'cargo nextest list --workspace --locked --message-format json' 'complete nextest selection' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'build' 'scripts/ci/lane-shard-plan.py --validate' 'validate unfiltered build selection' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'shard' 'scripts/ci/lane-shard-plan.py --lane-list "$LANE_LIST"' 'native shard planner' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'shard' 'SERVER_RUST_NEXTEST_FILTER_FILE="$PLAN_DIR/shard-filter.toml"' 'apply planned selector filter' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'shard' 'LANE_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}' 'shard assignment' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'shard' 'SERVER_RUST_STAGES: workspace' 'shard executes the workspace tests' || failed=1
+  require_literal "$RUST_GUARD" 'scripts/ci/lane_evidence.py' 'validate actual nextest JUnit' || failed=1
+  require_literal "$RUST_GUARD" 'scripts/ci/test-lane-nextest.py' 'pinned archive smoke in roots' || failed=1
+  require_literal "$RUST_RUNNER" 'scripts/ci/export-rust-shard-coverage.py' 'shard profile reconciliation and LLVM export' || failed=1
+  require_literal "$RUST_RUNNER" 'scripts/ci/merge-lane-shards.py --record "$LANE_SHARD"' 'bind shard proof to this run' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'shard' 'LANE_SHARD_COVERAGE_PROF_DIR=' 'server-rust lane shard job captures shard-wide coverage profiles' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'aggregate' 'fetch-depth: 0' 'server-rust lane aggregate merge-base checkout history' || failed=1
-  require_literal "$LANE_WORKFLOW" '--verify-rust-coverage' 'server-rust lane aggregate verifies shard Rust coverage exports' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' 'scripts/ci/merge-lane-shards.py --list results/lane-list/lane-list.json' 'verify each shard against the build list and coverage' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' '--fail-missing' 'Rust coverage rejects missing evidence' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' 'steps.verified.outcome ==' 'require valid shard exports before reporting coverage' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'aggregate' 'report-rust-changed-coverage.py' 'server-rust lane aggregate runs Rust changed-line coverage gate' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'aggregate' "RUST_COVERAGE_MODE: \${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}" 'server-rust lane aggregate enforces Rust changed-line coverage on merge_group' || failed=1
   require_literal "$ROOT/scripts/ci/lane-job-gate.py" '"roots", "pgtap", "guards", "shard"' 'server-rust lane aggregate requires the guards job' || failed=1
@@ -144,7 +158,7 @@ run_check() {
   require_literal "$E2E_STACK" 'SMTP_INBOUND_ADDR="127.0.0.1:${SMTP_INBOUND_PORT}"' 'E2E loopback SMTP inbound listener' || failed=1
   require_literal "$E2E_STACK" 'SMTP_SUBMISSION_ADDR="127.0.0.1:${SMTP_SUBMISSION_PORT}"' 'E2E loopback SMTP submission listener' || failed=1
   require_literal "$E2E_STACK" 'IMAP_ADDR="127.0.0.1:${IMAP_PORT}"' 'E2E loopback IMAP listener' || failed=1
-  require_literal "$E2E_STACK" 'if ! kill -0 "$AUTH_PID"' 'E2E child-exit readiness fence' || failed=1
+  require_literal "$E2E_STACK" 'if { [ -n "$AUTH_PID" ] && ! kill -0 "$AUTH_PID" 2>/dev/null; } || ! kill -0 "$GW_PID"' 'E2E unified host and optional auth child-exit readiness fence' || failed=1
   require_literal "$E2E_STACK" 'if [ "$ready" -ne 1 ]' 'E2E readiness timeout fence' || failed=1
   forbid_unittest_skip_in_dir "$CI_TEST_DIR" 'scripts/ci/test-*.py' || failed=1
   forbid_unittest_skip_in_dir "$GUARDS_DIR" 'scripts/guards/test-*.py' || failed=1
@@ -180,6 +194,12 @@ if [[ "${1:-}" == "--self-test" ]]; then
   WORKFLOW="$tmp/workflow-shallow-webmail.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: shallow webmail checkout was accepted" >&2
+    exit 1
+  fi
+  sed '/COVERAGE_BASE:/s/github.event.before .*/github.event.before }}/' "$original_workflow" >"$tmp/workflow-no-dispatch-base.yml"
+  WORKFLOW="$tmp/workflow-no-dispatch-base.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: missing manual Webmail coverage base was accepted" >&2
     exit 1
   fi
   WORKFLOW="$original_workflow"
@@ -223,6 +243,32 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   LANE_WORKFLOW="$original_lane"
+  for required in 'lane-shard-plan.py --validate' 'lane-shard-plan.py --lane-list' 'SERVER_RUST_NEXTEST_FILTER_FILE=' \
+    'LANE_SHARD_COVERAGE_PROF_DIR=' 'merge-lane-shards.py --list' '--fail-missing' 'steps.verified.outcome =='; do
+    grep -Fv -- "$required" "$original_lane" >"$tmp/lane-missing-step.yml"
+    LANE_WORKFLOW="$tmp/lane-missing-step.yml"
+    if run_check >/dev/null 2>&1; then
+      echo "test-gate-wiring self-test: accepted missing lane wiring $required" >&2
+      exit 1
+    fi
+  done
+  LANE_WORKFLOW="$original_lane"
+  original_guard="$RUST_GUARD"
+  grep -Fv 'scripts/ci/lane_evidence.py' "$original_guard" >"$tmp/no-junit.sh"
+  RUST_GUARD="$tmp/no-junit.sh"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: accepted nextest without JUnit verification" >&2
+    exit 1
+  fi
+  RUST_GUARD="$original_guard"
+  original_runner="$RUST_RUNNER"
+  grep -Fv 'scripts/ci/export-rust-shard-coverage.py' "$original_runner" >"$tmp/no-export.sh"
+  RUST_RUNNER="$tmp/no-export.sh"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: accepted shard without coverage export" >&2
+    exit 1
+  fi
+  RUST_RUNNER="$original_runner"
   printf 'export default {}\n' >"$tmp/playwright.config.ts"
   original_playwright_config="$PLAYWRIGHT_CONFIG"
   PLAYWRIGHT_CONFIG="$tmp/playwright.config.ts"
@@ -254,6 +300,14 @@ if [[ "${1:-}" == "--self-test" ]]; then
     echo "test-gate-wiring self-test: E2E stack without loopback IMAP was accepted" >&2
     exit 1
   fi
+  for child in AUTH_PID GW_PID; do
+    sed "/kill -0 .*\$$child/d" "$original_e2e_stack" >"$tmp/e2e-no-child-check.sh"
+    E2E_STACK="$tmp/e2e-no-child-check.sh"
+    if run_check >/dev/null 2>&1; then
+      echo "test-gate-wiring self-test: accepted missing liveness check for $child" >&2
+      exit 1
+    fi
+  done
   E2E_STACK="$original_e2e_stack"
 
   mkdir -p "$tmp/ci-skip"

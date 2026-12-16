@@ -1,5 +1,5 @@
 //! Operator backup and restore processes. Privileged credentials never enter argv.
-mod recovery;
+pub(crate) mod recovery;
 use crate::{client::Failure, flags};
 use setjoin_backup::{store::Store, TempFile};
 use std::{
@@ -209,17 +209,40 @@ fn credentials(f: &flags::Flags) -> Result<(String, String), Failure> {
     ))
 }
 fn private_file(path: &str, label: &str, min: u64, max: u64) -> Result<Vec<u8>, Failure> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let m = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("read {label}: lstat {path}: {}", flags::go_io_error(&e)))?;
-    if !m.is_file() || m.permissions().mode() & 0o077 != 0 || m.len() < min || m.len() > max {
+        .map_err(|e| format!("read {label}: lstat {path}: {}", flags::io_error(&e)))?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.mode() & 0o7777 != 0o600
+        || m.len() < min
+        || m.len() > max
+    {
         return Err(format!(
             "{label} must be a regular non-symlink 0600 file of {min}-{max} bytes"
         )
         .into());
     }
-    std::fs::read(path)
-        .map_err(|e| format!("read {label}: open {path}: {}", flags::go_io_error(&e)).into())
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| format!("cannot open {label}"))?;
+    let actual = file
+        .metadata()
+        .map_err(|_| format!("cannot inspect {label}"))?;
+    if m.dev() != actual.dev() || m.ino() != actual.ino() {
+        return Err(format!("{label} changed").into());
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("cannot read {label}"))?;
+    if bytes.len() as u64 != m.len() {
+        return Err(format!("{label} changed").into());
+    }
+    Ok(bytes)
 }
 fn credential_file(path: &str, label: &str) -> Result<String, Failure> {
     let raw = private_file(path, label, 1, 4096)?;
@@ -518,17 +541,12 @@ fn control(
         .send()
         .map_err(|e| format!("POST {path}: {e}"))?;
     let status = response.status().as_u16();
-    let body = response.text().map_err(|e| e.to_string())?;
+    let body = response.bytes().map_err(|e| e.to_string())?;
+    let body = std::str::from_utf8(&body).map_err(|_| "invalid UTF-8 control response")?;
     if status >= 400 {
         return Err(format!("gateway returned HTTP {status}: {}", body.trim()).into());
     }
-    serde_json::from_str(&body).map_err(|e| {
-        format!(
-            "decode response: {}",
-            crate::client::json_error(&body, &e, true)
-        )
-        .into()
-    })
+    crate::offline::strict(body.as_bytes()).map_err(|e| format!("decode response: {e}").into())
 }
 fn restore(args: &[String]) -> Result<(), Failure> {
     let cfg = restore_config(args)?;
@@ -642,9 +660,10 @@ pub(super) fn api(
             options.list(&api.request("GET", "/admin/system/backup/list", None, true)?);
             Ok(())
         }
+        "record-restore-proof" => recovery::restore_proof(api, options, args),
         "create" | "verify" => recovery::run(api, options, action, args),
         _ => {
-            Err(format!("unknown backup action: {action} (try: run, list, create, verify)").into())
+            Err(format!("unknown backup action: {action} (try: run, list, create, verify, record-restore-proof)").into())
         }
     }
 }

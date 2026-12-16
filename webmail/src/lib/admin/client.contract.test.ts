@@ -44,8 +44,8 @@ const contracts: Contract[] = [
 	['adminAlertAck', ['db_ping'], '/api/admin/alerts/ack', 'POST'],
 	['adminAlertUnsuppress', ['db_ping'], '/api/admin/alerts/unsuppress', 'POST'],
 	['adminMailboxList', ['alice', 7], '/api/admin/mailboxes?q=alice&user_id=7'],
-	['adminMailboxCreate', [{ userId: 7, name: 'Archive' }], '/api/admin/mailboxes', 'POST'],
-	['adminMailboxUpdate', [9, { enabled: false }], '/api/admin/mailboxes/9', 'PUT'],
+	['adminMailboxCreate', [{ userId: 7, displayName: 'Archive', email: 'archive@example.test', type: 'personal' }], '/api/admin/mailboxes', 'POST'],
+	['adminMailboxUpdate', [9, { enabled: false, deletedPurgeDays: 14, spamPurgeDays: null }], '/api/admin/mailboxes/9', 'PUT'],
 	['adminMailboxDelete', [9], '/api/admin/mailboxes/9', 'DELETE'],
 	['adminMailboxFolders', [9], '/api/admin/mailboxes/9/folders'],
 	['adminMailboxCreateFolder', [9, { name: 'Projects' }], '/api/admin/mailboxes/9/folders', 'POST'],
@@ -81,7 +81,7 @@ const contracts: Contract[] = [
 	['saveM365Config', [{ client_id: 'id', client_secret: 'secret', cloud: 'global' }], '/api/admin/migration/source/m365', 'PUT'],
 	['deleteGlobalSourceConfig', ['imap'], '/api/admin/migration/source/imap', 'DELETE'],
 	['adminGetGroupMappings', [], '/api/admin/identity/group-mappings'],
-	['adminListEAPolicies', [], '/api/admin/email-address-policies'],
+	['adminListEAPolicies', [], '/api/admin/email-address-policies-list'],
 	['adminDeleteEAPolicy', [6], '/api/admin/email-address-policies/6', 'DELETE'],
 	['adminReorderEAPolicies', [[6, 4]], '/api/admin/email-address-policies/reorder', 'POST'],
 	['adminApplyEAPolicy', [6], '/api/admin/email-address-policies/apply', 'POST'],
@@ -164,6 +164,160 @@ describe('admin REST helper endpoint contracts', () => {
 		expect(options.method ?? 'GET').toBe(method);
 		expect(options.credentials).toBe('include');
 		if (url.startsWith('/api/admin')) expect(options.cache).toBe('no-store');
+	});
+
+	it('loads stored approver references into the picker, including named manager fallbacks', async () => {
+		const row = { consumerType: 'mail.external_send', name: 'Review' };
+		fetchMock.mockResolvedValueOnce(Response.json([
+			{ ...row, id: 1, approverSpec: { kind: 'named', user_id: 12 } },
+			{ ...row, id: 2, approverSpec: { kind: 'role_group', role_group_id: 8 } },
+			{ ...row, id: 3, approverSpec: {
+				kind: 'manager', fallback: [{ kind: 'named', user_id: 5 }, { kind: 'skip' }],
+			} },
+			{ ...row, id: 4, approverSpec: { kind: 'named', userId: 9 } },
+		]));
+		await expect(admin.adminListApprovalPolicies('mail.external_send')).resolves.toStrictEqual([
+			{ ...row, id: 1, approverSpec: { kind: 'named', userId: 12 } },
+			{ ...row, id: 2, approverSpec: { kind: 'role_group', roleGroupId: 8 } },
+			{ ...row, id: 3, approverSpec: {
+				kind: 'manager', fallback: [{ kind: 'named', userId: 5 }, { kind: 'skip' }],
+			} },
+			{ ...row, id: 4, approverSpec: { kind: 'named', userId: 9 } },
+		]);
+	});
+
+	it('projects writable approval fields and sends stored reference names only within approverSpec', async () => {
+		const fields = {
+			name: 'Review', enabled: false, conditions: { external: false, recipient_domain: 'outside.example' }, requiresApproval: true,
+		};
+		const policy: admin.ApprovalPolicy = {
+			...fields, id: 4, consumerType: 'mail.external_send', priority: 3,
+			createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z',
+			approverSpec: { kind: 'named', userId: 12 },
+		};
+		await admin.adminCreateApprovalPolicy(policy);
+		await admin.adminUpdateApprovalPolicy(4, {
+			...policy, approverSpec: { kind: 'role_group', roleGroupId: 8 },
+		});
+		await admin.adminUpdateApprovalPolicy(4, {
+			approverSpec: { kind: 'manager', fallback: [{ kind: 'named', userId: 5 }, { kind: 'skip' }] },
+		});
+		await admin.adminUpdateApprovalPolicy(4, { enabled: false });
+		await admin.adminReorderApprovalPolicies(policy.consumerType, [4, 7]);
+		const requests = fetchMock.mock.calls.map(([url, init]) => [
+			url, init.method, JSON.parse(init.body),
+		]);
+		expect(requests).toEqual([
+			['/api/admin/approval-policies', 'POST', {
+				...fields, consumerType: policy.consumerType, approverSpec: { kind: 'named', user_id: 12 },
+			}],
+			['/api/admin/approval-policies/4', 'PUT', {
+				...fields, approverSpec: { kind: 'role_group', role_group_id: 8 },
+			}],
+			['/api/admin/approval-policies/4', 'PUT', {
+				approverSpec: { kind: 'manager', fallback: [{ kind: 'named', user_id: 5 }, { kind: 'skip' }] },
+			}],
+			['/api/admin/approval-policies/4', 'PUT', { enabled: false }],
+			['/api/admin/approval-policies/reorder', 'POST', {
+				consumerType: policy.consumerType, orderedIds: [4, 7],
+			}],
+		]);
+	});
+
+	it('never sends stale approver keys when changing the policy target', async () => {
+		const stale = { userId: 21, roleGroupId: 8, fallback: [{ kind: 'named' as const, userId: 5 }], oldField: true };
+		await admin.adminUpdateApprovalPolicy(4, { approverSpec: { kind: 'named', ...stale } });
+		await admin.adminUpdateApprovalPolicy(4, { approverSpec: { kind: 'role_group', ...stale } });
+		await admin.adminUpdateApprovalPolicy(4, { approverSpec: { kind: 'default_admin', ...stale } });
+		await admin.adminUpdateApprovalPolicy(4, {
+			approverSpec: { kind: 'manager', ...stale, fallback: [{ kind: 'skip', ...stale }, { kind: 'named', ...stale }] },
+		});
+		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([
+			{ approverSpec: { kind: 'named', user_id: 21 } },
+			{ approverSpec: { kind: 'role_group', role_group_id: 8 } },
+			{ approverSpec: { kind: 'default_admin' } },
+			{ approverSpec: { kind: 'manager', fallback: [{ kind: 'skip' }, { kind: 'named', user_id: 21 }] } },
+		]);
+	});
+
+	it('creates email address policies with arrays for null lists and keeps omitted filters absent', async () => {
+		const fields = {
+			name: 'Europe',
+			primaryTemplate: '{first_initial}{surname}@{domain}',
+			enabled: false,
+			condDomainIds: [2, 3],
+		};
+		await admin.adminCreateEAPolicy({
+			...fields,
+			condDepartment: null,
+			condMailboxType: null,
+			additionalTemplates: null,
+		});
+		const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/admin/email-address-policies');
+		expect(options.method).toBe('POST');
+		expect(JSON.parse(String(options.body))).toEqual({
+			...fields,
+			condDepartment: [],
+			condMailboxType: [],
+			additionalTemplates: [],
+		});
+	});
+
+	it('sends cleared lists as arrays when updating an email address policy without losing populated lists', async () => {
+		const fields = {
+			name: 'Sales',
+			primaryTemplate: '{first_initial}{surname}@{domain}',
+			condDepartment: ['Sales'],
+			condMailboxType: ['personal'],
+			additionalTemplates: ['{surname}@{domain}'],
+		};
+		await admin.adminUpdateEAPolicy(6, { ...fields, condDomainIds: null, condAdOu: null });
+		const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/admin/email-address-policies/6');
+		expect(options.method).toBe('PUT');
+		expect(JSON.parse(String(options.body))).toEqual({
+			...fields,
+			condDomainIds: [],
+			condAdOu: [],
+		});
+	});
+
+	it('previews a match count with explicit empty filters and no omitted keys added', async () => {
+		fetchMock.mockResolvedValueOnce(Response.json({ count: 12 }));
+		await expect(admin.adminMatchCountEAPolicy({
+			condDepartment: null,
+			condDomainIds: [42],
+			condAdOu: null,
+		})).resolves.toEqual({ count: 12 });
+		const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/admin/email-address-policies/match-count');
+		expect(options.method).toBe('POST');
+		expect(JSON.parse(String(options.body))).toEqual({
+			condDepartment: [],
+			condDomainIds: [42],
+			condAdOu: [],
+		});
+	});
+
+	it('preserves recipient preview IDs and the explicit null policy ID for apply-all', async () => {
+		await admin.adminPreviewEAPolicy(6, 7, 8);
+		await admin.adminApplyEAPolicy();
+		const [url, preview] = fetchMock.mock.calls[0] as [string, RequestInit];
+		const [applyUrl, apply] = fetchMock.mock.calls[1] as [string, RequestInit];
+		expect(url).toBe('/api/admin/email-address-policies/6/preview');
+		expect(JSON.parse(String(preview.body))).toEqual({ policyId: 6, userId: 7, mailboxId: 8 });
+		expect(applyUrl).toBe('/api/admin/email-address-policies/apply');
+		expect(JSON.parse(String(apply.body))).toEqual({ policyId: null });
+	});
+
+	it('normalizes each empty MAM policy layer without losing policies in the other layer', async () => {
+		const policy = { id: 2, policy_key: 'clipboard', policy_value: 'deny', updated_at: '2026-12-01T00:00:00Z' };
+		const group = { ...policy, group_type: 'department', group_id: 8 };
+		fetchMock.mockResolvedValueOnce(Response.json({ global: null, groups: [group] }));
+		await expect(admin.adminMAMListPolicies()).resolves.toEqual({ global: [], groups: [group] });
+		fetchMock.mockResolvedValueOnce(Response.json({ global: [policy], groups: null }));
+		await expect(admin.adminMAMListPolicies()).resolves.toEqual({ global: [policy], groups: [] });
 	});
 
 	it('adminGetTLSPolicy and adminPutTLSPolicy preserve pqc_enabled and omitted pqc_enabled via edge client', async () => {

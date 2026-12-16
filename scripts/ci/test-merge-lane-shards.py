@@ -1,326 +1,436 @@
 #!/usr/bin/env python3
-"""Tests for scripts/ci/merge-lane-shards.py: the hosted lane's completeness verdict, run on a
-synthetic results tree (no cargo, no database).  python3 scripts/ci/test-merge-lane-shards.py"""
-import contextlib
-import importlib.util
-import io
+"""Exercise the actual planner, verifier, completion and aggregate CLIs."""
+
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from unittest import mock
 
-SCRIPT = Path(__file__).with_name("merge-lane-shards.py")
-LIST = {"rust-suites": {
-    "a::x": {"testcases": {"t1": {}, "t2": {}, "skipme": {"ignored": True}}},
-    "b::y": {"testcases": {"t1": {}, "t2": {}}},
-}}
+CI = Path(__file__).parent
+RUN_ID = "a91c6624-c201-4128-b978-b0fe5cde11fb"
+AUTH = "setjoin-auth"
+HOST = "setjoind::suite_misc"
 
 
-REPLAYS = [f"r{i}" for i in range(10)]
-COVERAGE = ["c0", "c1", "c2"]
-HASH = "h" * 8
-
-
-def receipt(shard, replays=(), coverage=(), manifest_hash=HASH):
-    return {"shard": shard, "manifest_hash": manifest_hash, "replays": list(replays), "coverage": list(coverage)}
-
-
-def junit(cases, failed=()):
-    rows = []
-    for binary, name in cases:
-        body = "<failure/>" if (binary, name) in failed else ""
-        rows.append(f'<testcase classname="{binary}" name="{name}">{body}</testcase>')
-    return "<testsuites><testsuite>" + "".join(rows) + "</testsuite></testsuites>"
-
-
-class MergeLaneShards(unittest.TestCase):
-    def setUp(self):
-        spec = importlib.util.spec_from_file_location("merge_lane_shards", SCRIPT)
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
-        self.tmp = tempfile.TemporaryDirectory(prefix="merge-lane-shards-")
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.results = self.root / "results"
-        self.list = self.root / "lane-list.json"
-        self.list.write_text(json.dumps(LIST))
-        self.make("lane-result-roots")
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]), "replay summary: 6 passed, 0 failed\n",
-                  receipt=receipt("1/2", REPLAYS[:6]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 4 passed, 0 failed\n",
-                  receipt=receipt("2/2", REPLAYS[6:]))
-        self.make("lane-result-coverage-1", None, "coverage summary: 2 entries measured\n",
-                  receipt=receipt("1/2", coverage=COVERAGE[:2]))
-        self.make("lane-result-coverage-2", None, "coverage summary: 1 entries measured\n",
-                  receipt=receipt("2/2", coverage=COVERAGE[2:]))
-
-    def make(self, name, junit_text=None, log="", rc="rc=0\n", receipt=None):
-        directory = self.results / name
-        directory.mkdir(parents=True, exist_ok=True)
-        if receipt is not None:
-            (directory / "adequacy-receipt.json").write_text(json.dumps(receipt))
-        if rc is not None:
-            (directory / "lane-complete.txt").write_text(rc)
-        (directory / "lane.log").write_text(log)
-        if junit_text is not None:
-            (directory / "junit.xml").write_text(junit_text)
-
-    def run_merge(self, coverage=True):
-        argv = ["merge-lane-shards.py", "--list", str(self.list), "--results", str(self.results), "--shards", "2"]
-        if coverage:
-            argv += ["--coverage-shards", "2"]
-        out, code = io.StringIO(), 0
-        with mock.patch.object(sys, "argv", argv), mock.patch.object(self.module, "manifest", lambda: {"replays": REPLAYS, "coverage": COVERAGE, "hash": HASH}), \
-                contextlib.redirect_stdout(out):
-            try:
-                self.module.main()
-            except SystemExit as error:
-                code = error.code if isinstance(error.code, int) else 1
-        return code, out.getvalue()
-
-    def test_a_complete_run_is_green(self):
-        code, out = self.run_merge()
-        self.assertEqual(code, 0, out)
-        self.assertIn("coverage complete", out)
-
-    def test_a_test_that_never_ran_is_red(self):
-        self.make("lane-result-shard-2", junit([("b::y", "t1")]), "replay summary: 4 passed, 0 failed\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("never ran", out)
-
-    def test_a_test_in_two_shards_is_red(self):
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2"), ("a::x", "t1")]), "replay summary: 4 passed, 0 failed\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("ran twice", out)
-
-    def test_a_failure_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")], failed={("a::x", "t2")}),
-                  "replay summary: 6 passed, 0 failed\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("failed", out)
-
-    def test_a_db_skip_marker_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]),
-                  "SETJOIN-PG-DB-SKIP (reason=no-dsn) test=x\nreplay summary: 6 passed, 0 failed\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("skip marker", out)
-
-    def test_a_shard_without_its_receipt_is_red(self):
-        (self.results / "lane-result-shard-2" / "lane-complete.txt").unlink()
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("did not finish", out)
-
-    def test_a_nonzero_receipt_is_red(self):
-        self.make("lane-result-roots", rc="rc=1\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("lane-result-roots: rc=1", out)
-
-    def test_replays_that_do_not_add_up_to_the_manifest_are_red(self):
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 3 passed, 0 failed\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("replays:", out)
-
-    def test_a_failed_replay_is_red(self):
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 3 passed, 1 failed\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("1 failed", out)
-
-    def test_coverage_that_does_not_add_up_to_the_entries_is_red(self):
-        self.make("lane-result-coverage-2", None, "coverage summary: 0 entries measured\n")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("coverage:", out)
-
-    def test_a_missing_coverage_shard_is_red(self):
-        (self.results / "lane-result-coverage-2" / "lane-complete.txt").unlink()
-        code, out = self.run_merge()
-        self.assertEqual(code, 1)
-        self.assertIn("lane-result-coverage-2: did not finish", out)
-
-    def test_a_duplicate_slice_hiding_a_missing_one_is_red(self):
-        # shard 2 re-ran shard 1's slice: the counts still add up to 10, one slice never ran
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 4 passed, 0 failed\n",
-                  receipt=receipt("2/2", REPLAYS[:4]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("never ran", out)
-        self.assertIn("ran twice", out)
-
-    def test_duplicate_coverage_routes_are_red(self):
-        self.make("lane-result-coverage-2", None, "coverage summary: 1 entries measured\n",
-                  receipt=receipt("2/2", coverage=["c0"]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("coverage entries", out)
-
-    def test_an_empty_inventory_is_red(self):
-        self.list.write_text(json.dumps({"rust-suites": {}}))
-        for name in ("lane-result-shard-1", "lane-result-shard-2"):
-            (self.results / name / "junit.xml").write_text("<testsuites/>")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("empty", out)
-
-    def test_zero_executed_tests_are_red(self):
-        for name in ("lane-result-shard-1", "lane-result-shard-2"):
-            (self.results / name / "junit.xml").write_text("<testsuites/>")
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("no test executed", out)
-
-    def test_a_receipt_with_the_wrong_manifest_hash_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]), "replay summary: 6 passed, 0 failed\n",
-                  receipt=receipt("1/2", REPLAYS[:6], manifest_hash="stale"))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("manifest hash", out)
-
-    def test_a_receipt_for_another_shard_selector_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]), "replay summary: 6 passed, 0 failed\n",
-                  receipt=receipt("2/2", REPLAYS[:6]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("selector", out)
-
-    def test_a_missing_shard_receipt_is_red(self):
-        (self.results / "lane-result-shard-2" / "adequacy-receipt.json").unlink()
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("lane-result-shard-2: no adequacy receipt", out)
-
-    def test_a_missing_coverage_receipt_is_red(self):
-        (self.results / "lane-result-coverage-1" / "adequacy-receipt.json").unlink()
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("lane-result-coverage-1: no adequacy receipt", out)
-
-    def test_nextest_junit_verified_shard_receipts_are_green(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]), "replay summary: 6 passed, 0 failed\n",
-                  receipt=receipt("nextest:1/2", REPLAYS[:6]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 4 passed, 0 failed\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 0, out)
-        self.assertIn("coverage complete", out)
-
-    def test_nextest_junit_receipt_omission_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]), "replay summary: 5 passed, 0 failed\n",
-                  receipt=receipt("nextest:1/2", REPLAYS[:5]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 4 passed, 0 failed\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("never ran", out)
-
-    def test_nextest_junit_receipt_wrong_shard_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]), "replay summary: 6 passed, 0 failed\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[:6]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]), "replay summary: 4 passed, 0 failed\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("selector", out)
-
-    def test_nextest_junit_receipt_prefix_rejected_for_coverage(self):
-        self.make("lane-result-coverage-1", None, "coverage summary: 2 entries measured\n",
-                  receipt=receipt("nextest:1/2", coverage=COVERAGE[:2]))
-        code, out = self.run_merge()
-        self.assertEqual(code, 1, out)
-        self.assertIn("selector", out)
-
-    def test_single_pass_coverage_shards_zero_is_green(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]),
-                  "replay summary: 6 passed, 0 failed\ncoverage summary: 2 entries measured\n",
-                  receipt=receipt("nextest:1/2", REPLAYS[:6], COVERAGE[:2]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]),
-                  "replay summary: 4 passed, 0 failed\ncoverage summary: 1 entries measured\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:], COVERAGE[2:]))
-        code, out = self.run_merge(coverage=False)
-        self.assertEqual(code, 0, out)
-        self.assertIn("single-pass", out)
-        self.assertIn("coverage complete", out)
-
-    def test_single_pass_missing_coverage_entry_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]),
-                  "replay summary: 6 passed, 0 failed\ncoverage summary: 1 entries measured\n",
-                  receipt=receipt("nextest:1/2", REPLAYS[:6], COVERAGE[:1]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]),
-                  "replay summary: 4 passed, 0 failed\ncoverage summary: 1 entries measured\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:], COVERAGE[2:]))
-        code, out = self.run_merge(coverage=False)
-        self.assertEqual(code, 1, out)
-        self.assertIn("coverage entries never ran", out)
-
-    def test_single_pass_duplicate_coverage_entry_is_red(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]),
-                  "replay summary: 6 passed, 0 failed\ncoverage summary: 2 entries measured\n",
-                  receipt=receipt("nextest:1/2", REPLAYS[:6], COVERAGE[:2]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]),
-                  "replay summary: 4 passed, 0 failed\ncoverage summary: 1 entries measured\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:], ["c0"]))
-        code, out = self.run_merge(coverage=False)
-        self.assertEqual(code, 1, out)
-        self.assertIn("coverage entries ran twice", out)
-
-    def test_single_pass_rejects_plain_shard_selector_for_coverage(self):
-        self.make("lane-result-shard-1", junit([("a::x", "t1"), ("a::x", "t2")]),
-                  "replay summary: 6 passed, 0 failed\ncoverage summary: 2 entries measured\n",
-                  receipt=receipt("1/2", REPLAYS[:6], COVERAGE[:2]))
-        self.make("lane-result-shard-2", junit([("b::y", "t1"), ("b::y", "t2")]),
-                  "replay summary: 4 passed, 0 failed\ncoverage summary: 1 entries measured\n",
-                  receipt=receipt("nextest:2/2", REPLAYS[6:], COVERAGE[2:]))
-        code, out = self.run_merge(coverage=False)
-        self.assertEqual(code, 1, out)
-        self.assertIn("selector", out)
-
-
-    def test_verify_rust_coverage_accepts_valid_shard_exports(self):
-        for name in ("lane-result-shard-1", "lane-result-shard-2"):
-            (self.results / name / "rust-coverage.json").write_text(
-                json.dumps({"data": [{"files": [{"filename": "server/crates/a/src/lib.rs", "segments": []}]}]})
-            )
-        argv = [
-            "merge-lane-shards.py", "--list", str(self.list), "--results", str(self.results),
-            "--shards", "2", "--coverage-shards", "2", "--verify-rust-coverage",
-        ]
-        out, code = io.StringIO(), 0
-        with mock.patch.object(sys, "argv", argv), mock.patch.object(
-            self.module, "manifest", lambda: {"replays": REPLAYS, "coverage": COVERAGE, "hash": HASH}
-        ), contextlib.redirect_stdout(out):
-            try:
-                self.module.main()
-            except SystemExit as error:
-                code = error.code if isinstance(error.code, int) else 1
-        self.assertEqual(code, 0, out.getvalue())
-
-    def test_verify_rust_coverage_missing_shard_export_is_red(self):
-        (self.results / "lane-result-shard-1" / "rust-coverage.json").write_text(
-            json.dumps({"data": [{"files": []}]})
+def junit(tests, run_id=RUN_ID):
+    """The lane profile stores libtest's captured stdout for every passing test."""
+    totals = {"skipped": "0", "errors": "0", "failures": "0"}
+    root = ET.Element(
+        "testsuites", name="nextest-run", tests=str(len(tests)), uuid=run_id, **totals
+    )
+    for binary in sorted({b for b, _ in tests}):
+        names = [name for b, name in tests if b == binary]
+        suite = ET.SubElement(
+            root, "testsuite", name=binary, tests=str(len(names)), **totals
         )
-        argv = [
-            "merge-lane-shards.py", "--list", str(self.list), "--results", str(self.results),
-            "--shards", "2", "--coverage-shards", "2", "--verify-rust-coverage",
+        for name in names:
+            case = ET.SubElement(suite, "testcase", name=name, classname=binary)
+            ET.SubElement(case, "system-out").text = (
+                f"\nrunning 1 test\ntest {name} ... ok\n\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n\n"
+            )
+            ET.SubElement(case, "system-err")
+    return root
+
+
+def build_list(tests):
+    suites = {}
+    for binary, name in tests:
+        suite = suites.setdefault(
+            binary,
+            {
+                "status": "listed",
+                "binary-id": binary,
+                "binary-path": f"/target/{binary}",
+                "testcases": {},
+            },
+        )
+        suite["testcases"][name] = {
+            "kind": "test",
+            "ignored": False,
+            "filter-match": {"status": "matches"},
+        }
+    return {"test-count": len(tests), "rust-suites": suites}
+
+
+class Lane(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = dict(
+            os.environ,
+            GITHUB_RUN_ID="719",
+            GITHUB_RUN_ATTEMPT="3",
+            LANE_SOURCE_SHA="a" * 40,
+        )
+        self.path = self.root / "lane-list.json"
+        self.tests = [
+            (AUTH, "nested::success"),
+            (HOST, "nested::success"),
+            (AUTH, "deny"),
+            (HOST, "rollback"),
         ]
-        out, code = io.StringIO(), 0
-        with mock.patch.object(sys, "argv", argv), mock.patch.object(
-            self.module, "manifest", lambda: {"replays": REPLAYS, "coverage": COVERAGE, "hash": HASH}
-        ), contextlib.redirect_stdout(out):
-            try:
-                self.module.main()
-            except SystemExit as error:
-                code = error.code if isinstance(error.code, int) else 1
-        self.assertEqual(code, 1, out.getvalue())
-        self.assertIn("rust-coverage.json", out.getvalue())
+        self.path.write_text(json.dumps(build_list(self.tests)))
+        self.report = self.root / "junit.xml"
+        self.log = self.root / "lane.log"
+        self.log.write_text(f" Nextest run ID {RUN_ID} with nextest profile: lane\n")
+
+    def cli(self, script, *args, error=None):
+        result = subprocess.run(
+            [sys.executable, CI / script, *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(error, result.stderr)
+
+    def verify(self, *args, error=None):
+        self.cli(
+            "lane_evidence.py",
+            "--list",
+            self.path,
+            "--log",
+            self.log,
+            "--junit",
+            self.report,
+            *args,
+            error=error,
+        )
+
+    def test_actual_passing_multiset_must_equal_planned_full_names(self):
+        ET.ElementTree(junit(self.tests[::-1])).write(self.report)
+        self.verify()
+        for tests, why in (
+            (self.tests[1:], "missing"),
+            (self.tests + [(AUTH, "foreign")], "unexpected"),
+            (self.tests + [self.tests[0]], "duplicate"),
+            (self.tests[1:] + [self.tests[1]], "duplicate"),
+            ([], "empty"),
+        ):
+            with self.subTest(tests=tests):
+                ET.ElementTree(junit(tests)).write(self.report)
+                self.verify(error=why)
+
+    def test_status_counts_and_libtest_output_must_prove_one_real_success(self):
+        for tag in (
+            "failure",
+            "error",
+            "skipped",
+            "ignored",
+            "flakyFailure",
+            "flakyError",
+            "rerunFailure",
+            "rerunError",
+            "retry",
+        ):
+            with self.subTest(tag=tag):
+                root = junit(self.tests)
+                ET.SubElement(root.find(".//testcase"), tag)
+                ET.ElementTree(root).write(self.report)
+                self.verify(error=tag)
+        for path, key, value, why in (
+            (".", "tests", "7", "tests"),
+            ("testsuite", "tests", "0", "tests"),
+            (".", "skipped", "1", "skipped"),
+            ("testsuite", "failures", "1", "failures"),
+            ("testsuite", "errors", "1", "errors"),
+            ("testsuite/testcase", "classname", HOST, "classname"),
+            ("testsuite/testcase", "status", "flaky", "status"),
+            ("testsuite/testcase", "retries", "1", "retries"),
+        ):
+            with self.subTest(path=path, key=key):
+                root = junit(self.tests)
+                root.find(path).set(key, value)
+                ET.ElementTree(root).write(self.report)
+                self.verify(error=why)
+        for bad in (
+            "",
+            "1 passed",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured;",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured;",
+        ):
+            with self.subTest(stdout=bad):
+                root = junit(self.tests)
+                root.find(".//system-out").text = bad
+                ET.ElementTree(root).write(self.report)
+                self.verify(error="libtest")
+        root = junit(self.tests)
+        root.find(".//system-out").text *= 2
+        ET.ElementTree(root).write(self.report)
+        self.verify(error="libtest")
+        root = junit(self.tests)
+        ET.SubElement(root, "testcase", name="hidden")
+        ET.ElementTree(root).write(self.report)
+        self.verify(error="testcase")
+
+    def test_missing_stale_or_ambiguous_xml_and_skip_markers_fail_closed(self):
+        self.verify(error="one fresh")
+        self.report.write_text("")
+        self.verify(error="empty")
+        self.report.write_text("<testsuites>")
+        self.verify(error="invalid XML")
+        ET.ElementTree(junit(self.tests)).write(self.report)
+        other = self.root / "second.xml"
+        other.write_bytes(self.report.read_bytes())
+        self.verify("--junit", other, error="one fresh")
+        self.verify("--junit", self.report)
+        self.log.write_text(
+            " Nextest run ID 67624ce3-5bad-4194-bafa-713b32a6b2ee with nextest profile: lane\n"
+        )
+        self.verify(error="run ID")
+        self.log.write_text("")
+        self.verify(error="empty")
+        ok = f" Nextest run ID {RUN_ID} with nextest profile: lane\n"
+        marker = "SETJOIN-PG-DB-SKIP (reason=no-db)"
+        self.log.write_text(ok + marker)
+        self.verify(error="skip marker")
+        self.log.write_text(ok)
+        for channel in ("system-out", "system-err"):
+            root = junit(self.tests)
+            node = root.find(".//" + channel)
+            node.text = marker + "\n" + (node.text or "")
+            ET.ElementTree(root).write(self.report)
+            self.verify(error="skip marker")
+
+    def test_pr_filters_allow_only_the_unassigned_complement(self):
+        doc = build_list(self.tests)
+        auth = doc["rust-suites"][AUTH]
+        auth.update(status="skipped", testcases={})
+        doc["test-count"] = 2
+        host = doc["rust-suites"][HOST]["testcases"]
+        host["rollback"].update(ignored=True)
+        host["rollback"]["filter-match"] = {
+            "status": "mismatch",
+            "reason": "expression",
+        }
+        self.path.write_text(json.dumps(doc))
+        ET.ElementTree(junit([self.tests[1]])).write(self.report)
+        self.verify("--filtered")
+        self.verify(error="suite status")
+        host["rollback"]["filter-match"] = {"status": "matches"}
+        self.path.write_text(json.dumps(doc))
+        self.verify("--filtered", error="ignored")
+        host["rollback"].update(ignored=False)
+        host["rollback"]["filter-match"] = {"status": "mismatch", "reason": "ignored"}
+        self.path.write_text(json.dumps(doc))
+        self.verify("--filtered", error="filter-match")
+        for case in host.values():
+            case["filter-match"] = {"status": "mismatch", "reason": "expression"}
+        self.path.write_text(json.dumps(doc))
+        self.verify("--filtered", error="zero runnable")
+
+    def test_archive_uses_the_build_plan_independently_of_filter_and_xml(self):
+        self.cli(
+            "lane-shard-plan.py",
+            "--lane-list",
+            self.path,
+            "--shard",
+            "1/2",
+            "--out-dir",
+            self.root,
+        )
+        config = self.root / "shard-filter.toml"
+        args = ["--shard", "1/2", "--filter", config]
+        # SHA-256 order prefixes 1c9ed, 387f1, 876dd, c4992.
+        ET.ElementTree(junit([self.tests[1], self.tests[2]])).write(self.report)
+        self.verify(*args)
+        ET.ElementTree(junit([self.tests[0], self.tests[3]])).write(self.report)
+        self.verify(*args, error="missing")
+        self.cli(
+            "lane-shard-plan.py",
+            "--lane-list",
+            self.path,
+            "--shard",
+            "2/2",
+            "--out-dir",
+            self.root,
+        )
+        self.verify(*args, error="filter differs")
+
+    def complete_artifacts(self):
+        self.roots = self.root / "lane-result-roots"
+        self.roots.mkdir()
+        (self.roots / "lane.log").write_text(
+            "passed workspace-doc and bench-mark-read\n"
+        )
+        self.record(self.roots, "roots")
+        self.shards = []
+        self.plans = [[self.tests[1], self.tests[2]], [self.tests[0], self.tests[3]]]
+        for k, tests in enumerate(self.plans, 1):
+            shard = self.root / f"lane-result-shard-{k}"
+            self.shards.append(shard)
+            shard.mkdir()
+            run_id = str(k) + RUN_ID[1:]
+            (shard / "lane.log").write_text(
+                f" Nextest run ID {run_id} with nextest profile: lane\n"
+                " Summary [0.01s] 2 tests run: 2 passed, 2 skipped\n"
+            )
+            ET.ElementTree(junit(tests, run_id)).write(shard / "junit.xml")
+            file = {
+                "filename": "/repo/server/crates/sample/src/lib.rs",
+                "segments": [
+                    [1, 1, k, True, True, False],
+                    [3, 2, 0, False, False, False],
+                ],
+            }
+            (shard / "rust-coverage.json").write_text(
+                json.dumps({"data": [{"files": [file]}]})
+            )
+            self.record(shard, f"{k}/2")
+
+    def record(self, directory, role):
+        args = ["--list", self.path] if role != "roots" else []
+        self.cli(
+            "merge-lane-shards.py", "--record", role, "--results", directory, *args
+        )
+        (directory / "lane-complete.txt").write_text("rc=0\n")
+
+    def merge(self, error=None):
+        self.cli(
+            "merge-lane-shards.py",
+            "--list",
+            self.path,
+            "--results",
+            self.root,
+            "--shards",
+            "2",
+            error=error,
+        )
+
+    def test_merge_recomputes_each_assignment_instead_of_accepting_the_union(self):
+        self.complete_artifacts()
+        self.merge()
+        for first, second in (
+            (self.plans[1], self.plans[0]),
+            ([self.tests[1], self.tests[3]], [self.tests[0], self.tests[2]]),
+            (self.tests, []),
+        ):
+            for k, tests in enumerate((first, second), 1):
+                ET.ElementTree(junit(tests, str(k) + RUN_ID[1:])).write(
+                    self.shards[k - 1] / "junit.xml"
+                )
+            self.merge(error="test(s)")
+
+    def test_every_job_must_finish_in_this_run_with_its_own_evidence(self):
+        self.complete_artifacts()
+        for key, replacement in (
+            ("GITHUB_RUN_ID", "718"),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("LANE_SOURCE_SHA", "b" * 40),
+        ):
+            with self.subTest(key=key):
+                old = self.env[key]
+                self.env[key] = replacement
+                self.merge(error="stale")
+                self.env[key] = old
+        extra = self.root / "lane-result-shard-3"
+        extra.mkdir()
+        self.merge(error="directories")
+        extra.rmdir()
+        self.shards[0].rename(extra)
+        self.merge(error="directories")
+        extra.rename(self.shards[0])
+        for directory in [self.roots, self.shards[0]]:
+            for file, bad, why in (
+                ("lane-complete.txt", None, "lane-complete"),
+                ("lane-complete.txt", "rc=0\nrc=1\n", "rc=0"),
+                ("lane-complete.txt", "rc=1\n", "rc=0"),
+                ("lane.log", None, "lane.log"),
+                ("lane.log", " ", "empty log"),
+                ("lane.log", "SETJOIN-PG-DB-SKIP (reason=no-dsn)", "skip marker"),
+                ("lane-evidence.json", None, "lane-evidence"),
+                ("lane-evidence.json", "{}", "stale"),
+            ):
+                with self.subTest(directory=directory, file=file, why=why):
+                    path = directory / file
+                    previous = path.read_bytes()
+                    if bad is None:
+                        path.unlink()
+                    else:
+                        path.write_text(bad)
+                    self.merge(error=why)
+                    path.write_bytes(previous)
+        self.path.write_text(self.path.read_text() + "\n")
+        self.merge(error="stale")
+
+    def test_each_shard_proves_its_own_usable_llvm_line_mapping(self):
+        self.complete_artifacts()
+        path = self.shards[0] / "rust-coverage.json"
+        valid = path.read_bytes()
+        path.unlink()
+        self.merge(error="rust-coverage.json")
+        for invalid, why in (
+            ("", "rust-coverage.json"),
+            ("{", "rust-coverage.json"),
+            ("{}", "data"),
+            ('{"data":[]}', "data"),
+            ('{"data":[{"files":[]}]}', "files"),
+            ('{"data":[{"files":[{}]}]}', "filename"),
+        ):
+            with self.subTest(invalid=invalid):
+                path.write_text(invalid)
+                self.merge(error=why)
+        for segments in (
+            None,
+            [],
+            [[1]],
+            [[0, 0, 1, True, True, False]],
+            [[2, 1, -1, True, True, False]],
+            [[2, 1, 1, "true", True, False]],
+            [[2, 1, 0, False, False, False]],
+            [[2, 1, 0, True, True, True]],
+        ):
+            with self.subTest(segments=segments):
+                doc = json.loads(valid)
+                doc["data"][0]["files"][0]["segments"] = segments
+                path.write_text(json.dumps(doc))
+                self.merge(error="segment")
+        doc = json.loads(valid)
+        doc["data"][0]["files"][0]["filename"] = "/outside/lib.rs"
+        path.write_text(json.dumps(doc))
+        self.merge(error="segment")
+        path.write_bytes((self.shards[1] / "rust-coverage.json").read_bytes())
+        self.merge(error="stale")
+        doc = json.loads(valid)
+        doc["data"][0]["files"].append(
+            {"filename": "/repo/server/bins/demo/src/lib.rs", "segments": []}
+        )
+        path.write_text(json.dumps(doc))
+        self.record(self.shards[0], "1/2")
+        self.merge()
+
+    def test_even_an_early_lane_setup_failure_cannot_reuse_stale_artifacts(self):
+        artifacts = (
+            "lane-complete.txt",
+            "junit.xml",
+            "rust-coverage.json",
+            "lane.log",
+            "lane-evidence.json",
+        )
+        for file in artifacts:
+            (self.root / file).write_text("stale")
+        # No cluster or credentials. This must stop before any database work.
+        result = subprocess.run(
+            ["bash", CI / "server-rust-parallel-lane.sh"],
+            env={"PATH": os.environ["PATH"], "LANE_ARTIFACT_DIR": str(self.root)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("LANE_PG_PORT", result.stderr)
+        self.assertFalse(any((self.root / file).exists() for file in artifacts))
 
 
-if __name__ == "__main__":    unittest.main()
+if __name__ == "__main__":
+    unittest.main()

@@ -15,14 +15,14 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/server/crates/boot/src" \
   "$tmp/server/crates/pg/src" \
   "$tmp/server/bins/auth/src" \
-  "$tmp/server/bins/gateway/src" \
-  "$tmp/server/bins/mailctl/src/direct" \
-  "$tmp/server/bins/updater/src"
+  "$tmp/server/bins/setjoind/src" \
+  "$tmp/server/bins/mailctl/src/direct"
 cp "$ROOT/server/crates/boot/src/lib.rs" "$tmp/server/crates/boot/src/lib.rs"
 cp "$ROOT/server/crates/pg/src/rls_preflight.rs" "$tmp/server/crates/pg/src/rls_preflight.rs"
-cp "$ROOT/server/bins/auth/src/main.rs" "$tmp/server/bins/auth/src/main.rs"
+cp "$ROOT/server/bins/auth/src/lib.rs" "$tmp/server/bins/auth/src/lib.rs"
+cp "$ROOT/server/bins/setjoind/src/"{main,lib}.rs "$tmp/server/bins/setjoind/src/"
 cp "$ROOT/server/bins/mailctl/src/direct/rls.rs" "$tmp/server/bins/mailctl/src/direct/rls.rs"
-cp "$ROOT/server/bins/updater/src/run.rs" "$tmp/server/bins/updater/src/run.rs"
+cp "$ROOT/server/bins/mailctl/src/direct/migration.rs" "$tmp/server/bins/mailctl/src/direct/migration.rs"
 cp "$ROOT/deploy/scripts/install.sh" "$tmp/install.sh"
 cp "$ROOT/deploy/scripts/upgrade.sh" "$tmp/upgrade.sh"
 cp "$ROOT/scripts/ci/server-rust-parallel-lane.sh" "$tmp/parallel-lane.sh"
@@ -51,11 +51,10 @@ expect_fire() {
 # Baseline on clean copy must pass.
 run_guard >/dev/null
 
-# Mutant 1: WarnReleaseN planted in a production bin (including future setjoind).
-mkdir -p "$tmp/server/bins/setjoind/src"
-printf 'let _ = EnforcementMode::WarnReleaseN;\n' >"$tmp/server/bins/setjoind/src/main.rs"
+# Mutant 1: a production entry point opts out of enforcement.
+printf 'let _ = EnforcementMode::WarnReleaseN;\n' >>"$tmp/server/bins/setjoind/src/main.rs"
 expect_fire "WarnReleaseN in bins/setjoind/src" "production entrypoint references WarnReleaseN"
-rm -rf "$tmp/server/bins/setjoind"
+cp "$ROOT/server/bins/setjoind/src/main.rs" "$tmp/server/bins/setjoind/src/main.rs"
 
 # Mutant 2: BootPosture::bare() reverted to WarnReleaseN.
 cp "$ROOT/server/crates/pg/src/rls_preflight.rs" "$tmp/rls_preflight.orig"
@@ -63,6 +62,13 @@ awk '/pub fn bare\(\) -> Self/,/^[[:space:]]*\}/ { gsub(/FailClosedReleaseNPlus1
   "$tmp/rls_preflight.orig" >"$tmp/server/crates/pg/src/rls_preflight.rs"
 expect_fire "BootPosture::bare() WarnReleaseN" "BootPosture::bare() in rls_preflight.rs uses WarnReleaseN"
 mv "$tmp/rls_preflight.orig" "$tmp/server/crates/pg/src/rls_preflight.rs"
+
+# Package apply and owner provisioning are both production entrypoints.
+for module in rls migration; do
+  printf 'let _ = EnforcementMode::WarnReleaseN;\n' >>"$tmp/server/bins/mailctl/src/direct/$module.rs"
+  expect_fire "mailctl $module" "production entrypoint references WarnReleaseN"
+  cp "$ROOT/server/bins/mailctl/src/direct/$module.rs" "$tmp/server/bins/mailctl/src/direct/$module.rs"
+done
 
 # Mutant 3: install.sh exit-2 advisory branch planted.
 cp "$tmp/install.sh" "$tmp/install.orig"
@@ -76,18 +82,15 @@ printf 'if [ "$_preflight_rc" -eq 2 ]; then echo warn; fi\n' >>"$tmp/upgrade.sh"
 expect_fire "upgrade.sh exit-2 advisory" "upgrade.sh still treats mailctl schema preflight exit 2 as advisory"
 mv "$tmp/upgrade.orig" "$tmp/upgrade.sh"
 
-# Mutant 5: upgrade.sh drops Step 0 pre-stop run_rls_preflight_gate call
-# (docstring comment remains, proving comment lines cannot satisfy the guard).
+# A comment, a late check, or a function without the CLI call cannot satisfy the gate.
 cp "$tmp/upgrade.sh" "$tmp/upgrade.orig"
-awk '
-  /1\. Stopping services/ { seen_stop=1 }
-  !seen_stop && /run_rls_preflight_gate / && !/^[[:space:]]*#/ { next }
-  { print }
-' "$tmp/upgrade.orig" >"$tmp/upgrade.sh"
-expect_fire "missing pre-stop run_rls_preflight_gate in upgrade.sh" "upgrade.sh lacks a pre-stop run_rls_preflight_gate call before Step 1"
+for edit in 's/^preflight$/# preflight/' '/^preflight$/d; /^close_listeners$/a preflight' 's|/mailctl" schema preflight|/mailctl" schema status|'; do
+  sed "$edit" "$tmp/upgrade.orig" >"$tmp/upgrade.sh"
+  expect_fire "invalid refresh preflight" "upgrade.sh must run schema preflight before closing listeners on refresh"
+done
 mv "$tmp/upgrade.orig" "$tmp/upgrade.sh"
 
-# Mutant 6: parallel lane drops DB_WORKER_DSN export.
+# Mutant 8: parallel lane drops DB_WORKER_DSN export.
 cp "$tmp/parallel-lane.sh" "$tmp/parallel-lane.orig"
 grep -v '^export DB_WORKER_DSN=' "$tmp/parallel-lane.orig" >"$tmp/parallel-lane.sh"
 expect_fire "missing DB_WORKER_DSN in parallel lane" "server-rust-parallel-lane.sh does not export DB_WORKER_DSN"
@@ -95,4 +98,4 @@ mv "$tmp/parallel-lane.orig" "$tmp/parallel-lane.sh"
 
 # Real repository HEAD must pass.
 bash "$GUARD" >/dev/null
-printf 'check-rls-fail-closed selftest: PASS (all 6 planted mutants caught + HEAD clean).\n'
+printf 'check-rls-fail-closed selftest: PASS (all 10 planted mutants caught + HEAD clean).\n'
