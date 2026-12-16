@@ -7,6 +7,7 @@ Only this task's unit, temporary directory and peer-domain fixture are changed.
 import argparse
 import json
 import os
+import secrets
 import shutil
 import socket
 import ssl
@@ -15,7 +16,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from systemd_fixture import health, registered, render, show
+from systemd_fixture import health, registered, render, show, write_private
 
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE = ROOT / "server/crates/protocols/federation/oracle"
@@ -136,8 +137,12 @@ def verify(binary):
                 0o644
             )  # Public oracle keys, never production identities.
         credentials = directory / "db-credentials.env"
-        credentials.write_text(f"DB_WORKER_DSN={worker_dsn}\n")
-        credentials.chmod(0o600)
+        # Worker startup validates the connector codec on both generations.
+        db_key = secrets.token_hex(32)
+        write_private(
+            credentials,
+            f"DB_WORKER_DSN={worker_dsn}\nDB_ENCRYPTION_KEY={db_key}\n",
+        )
         (directory / "config.env").write_text(
             f"DB_DSN={app_dsn}\nDB_DIRECT_DSN={app_dsn}\n"
             "WORM_MODE=\nFEDERATION_LOCAL_DOMAIN=zulu.test\n"
@@ -153,6 +158,14 @@ def verify(binary):
                 http.getsockname()[1],
                 federation=address[1],
             )
+        private = directory / "setjoind-auth.env"
+        projection = private.read_text().splitlines()
+        assert len(projection) == 2
+        assert projection.count(f"DB_ENCRYPTION_KEY={db_key}") == 1
+        assert all(db_key not in unit for unit in units.values())
+        for env_file in directory.glob("*.env"):
+            if env_file not in (private, credentials):
+                assert db_key not in env_file.read_text()
         context = ssl.create_default_context(cafile=str(directory / "ca-zulu.crt"))
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(directory / "alpha.crt", directory / "alpha.key")

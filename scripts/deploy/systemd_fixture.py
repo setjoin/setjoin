@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,20 @@ def run(*args, **kwargs):
 
 def show(unit, field):
     return run("systemctl", "show", unit, "--property", field, "--value")
+
+
+def write_private(path, text):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o600), "w", encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.geteuid()
+            and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600
+        ):
+            raise ValueError("invalid private fixture file")
+        stream.write(text)
 
 
 def stage_website(directory):
@@ -80,6 +95,22 @@ def render(
         env["GATEWAY_HTTPS_LISTEN"] = f"127.0.0.1:{https}"
     if federation:
         env["FEDERATION_LISTEN_ADDR"] = f"127.0.0.1:{federation}"
+    if credentials.is_symlink():
+        raise ValueError("unexpected fixture credential link")
+    if credentials.is_file() and subsystems != "all":
+        # A protocol worker can need the connector codec, but has no auth signer.
+        settings = run(
+            "python3",
+            str(ROOT / "deploy/scripts/yaml-config.py"),
+            "env-copy",
+            str(credentials),
+            "DB_WORKER_DSN",
+            "DB_ENCRYPTION_KEY",
+            env=env,
+        )
+        if not settings.startswith("DB_WORKER_DSN="):
+            raise ValueError("missing fixture worker setting")
+        write_private(private, settings + "\n")
     run(
         "bash",
         "-euo",
@@ -97,10 +128,6 @@ def render(
         if [ -f "$2" ]; then
             if [ "$3" = all ]; then
                 render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$2"
-            else
-                # No auth signer on a protocol-only node.
-                umask 077
-                python3 "$1/scripts/yaml-config.py" env-copy "$2" DB_WORKER_DSN > "$SETJOIND_AUTH_ENV"
             fi
         else
             printf '# DB-free fixture\\n' > "$SETJOIND_AUTH_ENV"
