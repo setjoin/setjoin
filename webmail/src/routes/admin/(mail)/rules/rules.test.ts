@@ -500,7 +500,7 @@ describe('admin mail rules and DLP workflows', () => {
 		await waitFor(() => expect(fwdBtn).toBeEnabled());
 	});
 
-	it.each([400, 422])('keeps DLP patterns loaded and allows in-place retry after a rejected HTTP %i error (P2-07)', async (status) => {
+	it.each([400, 413, 422])('keeps DLP patterns loaded and allows in-place retry after a rejected HTTP %i error (P2-07)', async (status) => {
 		await renderPage();
 		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
 		await fireEvent.click(await screen.findByRole('button', { name: 'Add pattern' }));
