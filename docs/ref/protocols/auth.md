@@ -1,4 +1,9 @@
 ## Authentication Protocol Requirements
+
+The following implementation notes refer to the former Go server. Use the
+[current authentication contract](../../../server/bins/auth/DOX.md) and
+[current verification steps](#verification) for this revision.
+
 > **OIDC Core 1.0**, **SAML 2.0** (OASIS), **RFC 6238** (TOTP), **RFC 4226** (HOTP), **RFC 4120** (Kerberos), **FIDO2/WebAuthn**, **RFC 7519** (JWT)
 
 ### OIDC — Core 1.0
@@ -21,7 +26,7 @@
 - `RequireHostAddr(true)` MUST be set on service settings
 
 ### SAML — SAML Core 2.0
-- SP-initiated SSO MUST have route registered: `/auth/saml/login` 
+- SP-initiated SSO MUST have route registered: `/auth/saml/login`
 - Signing method MUST be RSA-SHA256, NOT RSA-SHA1:
   `middleware.ServiceProvider.SignatureMethod = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"`
 - `SignRequest: true` MUST be set in `samlsp.Options`
@@ -42,6 +47,8 @@
 - Do NOT issue `TypeAccess` from Kerberos when user has TOTP enabled
 
 ### Verification
-```bash
-go test ./internal/auth/... -v
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Run the `setjoin-auth` and `setjoin-identity` library tests for request
+validation, signing, provider claims and token handling. A live identity
+provider, MFA login and directory integration require separate fixtures.

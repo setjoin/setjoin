@@ -8,7 +8,7 @@
 - Line folding MUST NOT split multi-byte UTF-8 characters — use rune-safe boundary detection
 - DTSTART/DTEND parsing MUST handle: fractional seconds (`.5Z`), numeric offsets (`+05:30`), date-only
 - ✅ BYDAY, BYMONTHDAY, BYYEARDAY in expand_recurrence() PL/pgSQL
-- ✅ VTIMEZONE component support — parsing, storage (vt_timezone table), generation from Go tzdata, CalDAV calendar-timezone property
+- ✅ VTIMEZONE component support — parsing, storage (vt_timezone table), generation with time-zone transitions, CalDAV calendar-timezone property
 
 ### CalDAV — RFC 4791
 - MKCALENDAR MUST create a calendar — it was a no-op returning 201 without action
@@ -33,6 +33,10 @@
 - Do NOT hardcode `userID=0` for attendee resolution
 
 ### Verification
-```bash
-go test ./internal/caldav/... -v
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Use `setjoin-calendar` for iCalendar, time zones and iMIP. Run the
+`setjoind` CalDAV target on an exclusive test database for mounted GET,
+PROPFIND, multiget, free/busy and sync reports. The
+[full CalDAV suite](../../../server/tests/conformance/caldav/README.md)
+adds client sessions and writes.

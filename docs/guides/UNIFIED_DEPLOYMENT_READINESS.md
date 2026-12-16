@@ -6,7 +6,13 @@ disposable production-shaped Ubuntu stacks. It is a release rehearsal, not a
 production installer and not authorization to enable gated features in
 production.
 
-The completed execution record is
+The July 2026 execution record is historical. Its results apply only to
+the earlier build. For this revision, use [single-node setup](SINGLE_NODE_SETUP.md)
+and the [upgrade runbook](UPGRADE.md) with the selected media. Record
+[package activation](#package-activation) and [application recovery](#application-recovery)
+separately for [#803](https://github.com/setjoin/setjoin/issues/803).
+
+The original execution record is
 `retired-docs:superpowers/plans/archive/2026-07-29-unified-deployment-readiness.md`;
 terminal evidence is
 `retired-docs:verification/2026-07-29-unified-deployment-readiness.md`.
@@ -45,11 +51,15 @@ Run the local contracts first:
 ```bash
 bash scripts/guards/check-unified-deployment-contracts-selftest.sh
 bash scripts/guards/check-unified-deployment-contracts.sh
-cd mailserver
-go test ./cmd/mailserverd ./internal/federation ./internal/admin ./internal/ad ./internal/ldapsync
-cd ../mailctl
-go test ./...
+python3 scripts/deploy/test-systemd-render.py
 ```
+
+Follow the [development build](VERIFICATION_COMMANDS.md#development-build)
+and [focused protocol checks](VERIFICATION_COMMANDS.md#focused-protocol-checks).
+Use the [full server lane](VERIFICATION_COMMANDS.md#build-and-verification)
+with its disposable database for `setjoind`, `mailctl`, federation, admin and
+directory sync. The focused checks alone do not exercise the three-stack
+journeys or the elapsed-time gates below.
 
 The structural guard prevents recurrent rehearsal failures from regressing:
 
@@ -200,30 +210,21 @@ committed evidence. A fixture clock or compressed timer is not accepted.
 
 ## Candidate binary upgrade order
 
-Never replace the gateway binary and restart it against an older schema:
+1. Record the source revision and authenticate the whole delivery, including
+   the matching `setjoind`, `mailctl`, Webmail assets and migration inventory.
+2. Verify the recovery point, schema impact and package identity using the
+   [upgrade runbook](UPGRADE.md). For deferred activation, stage the
+   authenticated package with automatic restart disabled.
+3. Exercise the package hook or `setjoinctl upgrade` on one stack at a time.
+   The candidate CLI applies the schema before activation. Keep the package
+   receipt and previous generation available for [recovery](UPGRADE_RECOVERY.md).
+4. Confirm the service PID, systemd sockets, `/health`, `/ready`, key discovery
+   and client synchronization before continuing. A timeout or schema
+   mismatch blocks the rehearsal. Use [the handoff probe](../../deploy/DOX.md#disposable-guest-verification)
+   for the listener and drain evidence.
 
-1. sync the exact candidate source or release artifact;
-2. build and retain the new `mailctl` and `mailserverd`;
-3. apply every pending migration with the owner/operator DSN;
-4. verify the recorded schema version;
-5. install the candidate binaries;
-6. restart one stack;
-7. require `/ready` before continuing to the next stack;
-8. keep the previous binary until the rolling restart completes.
-
-The gateway intentionally refuses startup on schema drift. That refusal is a
-safety control, not permission to bypass the version check.
-
-In a rehearsal container the candidate source may be mounted read-only at
-`/mnt/repo-src`. Build web assets from a writable temporary copy, and run the
-upgrade helper from the retained release tree at
-`/mnt/repo-src/deploy/scripts/upgrade.sh`. For an extracted archive, use
-`./deploy/scripts/upgrade.sh` from the matching archive root. Apply the schema
-before activating a new binary.
-
-The gateway must also log `gateway stopped cleanly` during a normal restart.
-A restart that waits for `TimeoutStopSec` indicates an overseer/listener
-teardown regression and blocks the rehearsal.
+`upgrade.sh refresh-setjoind-env` refreshes installed configuration for
+the same binary version. Do not use it to replace a release.
 
 ## Evidence rules
 
@@ -304,8 +305,7 @@ state so an old build cannot turn a small source sync into a multi-gigabyte copy
 ```text
 .git node_modules target test-results .claude .svelte-kit coverage
 /build/ /clients/desktop/electron/release/
-/webmail/build/ /gateway /authserver/authserverd /asrbot/asrbotd
-/mailctl/mailctl
+/webmail/build/ /server/setjoind /server/mailctl /server/asrbotd
 ```
 
 The installer now creates the `setjoin` group and user before the first

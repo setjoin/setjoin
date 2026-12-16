@@ -1,6 +1,12 @@
 # SM2/SM3/SM4 National Cryptographic Standards (国密)
 
-Reference for the Chinese national cryptography suite in Prism. Covers standards, test vectors, configuration, and Xinchuang (信创) compliance.
+This is a historical reference for the former Go implementation. For the
+current Rust signing-profile tests, follow the `setjoin-auth` and
+`setjoin-identity` [verification commands](../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks).
+They include SM2 profile selection and signing. The old general-purpose
+cryptography suite has no single replacement here. Record separate results
+for SM3, SM4, TLS and the exact [platform](../zh/xinchuang-overview.md)
+before making compatibility claims.
 
 ## Overview
 
@@ -75,14 +81,14 @@ Key loading: `cryptokey.LoadSM2PrivateKey(path)` accepts both SEC 1 and PKCS#8 P
   - GM/T 0004-2012: SM3 cryptographic hash algorithm
   - GM/T 0009-2012: SM2 key management
 
-## Deploy Checklist
+## Historical deployment checklist
 
 - [ ] `CRYPTO_ALGORITHM_PROFILE=smx` set in environment
 - [ ] `SM2_PRIVATE_KEY_FILE` points to valid SM2 PEM key
 - [ ] `JWT_SECRET` ≥ 16 characters (relaxed for smx profile)
 - [ ] `DB_ENCRYPTION_KEY` ≥ 16 characters (SM4-128)
 - [ ] SM2 TLS certificates (optional, behind `smx` build tag)
-- [ ] Verify: `go test ./shared/cryptokey/...`
+- [ ] Verify the former Go cryptography library
 - [ ] Verify: SM2 JWT issuance + validation
 - [ ] Verify: SM3 password hash + verify
 

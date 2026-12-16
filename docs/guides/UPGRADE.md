@@ -1,5 +1,18 @@
 # Setjoin upgrade runbook
 
+For a new host, start with [single-node setup](SINGLE_NODE_SETUP.md).
+These steps apply to the `setjoind` package layout described by
+[the delivery contract](../ref/TRANSACTIONAL_RELEASE.md). Earlier Release-N
+split launchers require the matching legacy procedure and a verified
+adoption path. Stop if the authenticated package, signing roots, active
+source identity or recovery prerequisites are missing.
+
+The [package work](https://github.com/setjoin/setjoin/issues/778) and
+[operator checks](https://github.com/setjoin/setjoin/issues/801) feed
+[release qualification](https://github.com/setjoin/setjoin/issues/803).
+Keep the signed package digest, predecessor version, schema and observed
+results with the [handoff evidence](UNIFIED_DEPLOYMENT_READINESS.md#package-activation).
+
 Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Plan for
 `mailctl backup`, a tested restore and coordinated PostgreSQL WAL/PITR.
 Read [the V333 retirement checklist](UPGRADE_RECOVERY.md#before-crossing-v333)
@@ -60,9 +73,10 @@ before upgrading an installation with legacy client staging data.
    PostgreSQL cluster and blob namespace. A proof older than 90 days warns by
    default; it does not rewrite a successful backup as failed.
 6. **Notify users:** send the maintenance-window notice.
-7. **Check current version:** `curl -s http://127.0.0.1:8090/api/admin/system/version`
-   (requires admin auth) or check the build hash.
-8. **Check stored TOTP secrets before the first deployment of the #455 fix:** the Rust auth server
+7. **Record the current version** from the authenticated Admin Portal
+   or an authorized `GET /api/admin/system/version` request at the configured
+   origin. Match the version to the active release and its delivery digest.
+8. **Check stored TOTP secrets before the first deployment of the #455 fix:** the Rust authentication subsystem
    no longer verifies a TOTP secret that decrypts to empty or blank (frozen Go did). With
    `app.encryption_key` set, `SELECT id FROM users WHERE totp_enabled AND totp_secret_enc IS NOT NULL AND regexp_replace(pgp_sym_decrypt(totp_secret_enc::bytea, current_setting('app.encryption_key')), '[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000=]', '', 'g') = '';`
    must return no rows; a listed user cannot pass TOTP after the upgrade. The class is Rust's

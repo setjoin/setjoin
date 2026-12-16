@@ -1,5 +1,7 @@
 # Mailserver Project — To-Do List
 
+> **Historical Mailserver checklist · May 2026 and later annotations.** The original phases, commands and checkboxes below describe that program. For current work, use the [First Core GA directory](agents/PROGRAM_STATUS.md#first-core-ga) and [verification commands](guides/VERIFICATION_COMMANDS.md).
+
 > SpaceTimeDB-inspired PostgreSQL email server for SMBs.
 > All business logic in PL/pgSQL. JMAP as primary client protocol.
 > Target: 300–10,000 users (on-premise, self-hosted).

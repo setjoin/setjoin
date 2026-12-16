@@ -1,7 +1,10 @@
 # Security — Implementation Status
 
-This document describes the email security stack implemented in Phase 7.
-All features are live in the Go gateway and PL/pgSQL reducers.
+This page records the Phase 7 implementation and May 2026 audit. The Go
+paths, configuration defaults and audit percentages are historical.
+[ARCH-031](../adr/ARCH-031-go-is-deleted.md) records the removal of Go.
+For the current revision, see the [Rust server](../architecture.md),
+[outbound DLP](#dlp-79) and [protocol checks](#testing).
 
 > **Protocol Audit (May 2026):** 587 findings across 24 protocols remediated.  
 > **Database Query Audit (May 2026):** Full codebase audit completed — 33 findings across 4 rules. See `docs/standards/DATABASE_SECURITY.md` for enforced query standards.
@@ -21,7 +24,7 @@ All features are live in the Go gateway and PL/pgSQL reducers.
 | Greylisting | ✅ SQL + SMTP RCPT TO | `sql/schema/021_greylist.sql` |
 | ClamAV | ✅ clamd integration (fixed May 2026) | `gateway/internal/smtp/clamav.go` |
 | TLS | ✅ Implicit TLS + STARTTLS on 25/587/465/993 | `gateway/internal/smtp/*.go`, `gateway/internal/imap/imap.go` |
-| DLP | ✅ Outbound content policy | `sql/schema/024_dlp.sql`, `sql/reducers/send.sql` |
+| DLP | Outbound content policy | [Current DLP contract](../../sql/DOX.md#dlp) |
 | Rate limiting | ✅ Sliding window | `sql/schema/022_rate_limit.sql` |
 | WORM immutability | ✅ S3 Object Lock compliance mode (SEC 17a-4(f), FINRA, CFTC) | `gateway/internal/storage/worm.go`, `docs/specs/WORM_COMPLIANCE.md` |
 | S/MIME + PGP | ✅ Detection only | `gateway/internal/smtp/crypto.go` |
@@ -31,11 +34,11 @@ All features are live in the Go gateway and PL/pgSQL reducers.
 
 ## Architecture
 
-**Go gateway** handles all network I/O: DNS lookups, TLS termination, ClamAV socket communication, regex parsing.
+The Phase 7 Go gateway handled DNS lookups, TLS termination, ClamAV communication and regex parsing.
 
-**PL/pgSQL reducers** handle policy decisions: scoring thresholds, counter updates, queue management, state tokens.
+PL/pgSQL reducers handled scoring thresholds, counter updates, queue management and state tokens.
 
-This division keeps `deliver()` deterministic and testable without network access.
+This division kept `deliver()` deterministic and testable without network access.
 
 ---
 
@@ -276,13 +279,19 @@ Implemented in SMTP and IMAP servers.
 
 ## DLP (7.9)
 
-Implemented in `sql/schema/024_dlp.sql` and `sql/reducers/send.sql`.
+The current [DLP contract](../../sql/DOX.md#dlp) covers the checks in
+[`dlp_check_outbound`](../../sql/reducers/dlp_check_outbound.sql) and
+[`send`](../../sql/reducers/send.sql). Under
+[ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md),
+First Core GA has no DLP override. Neither ordinary approval nor an
+administrator preview can authorize blocked mail. [#852](https://github.com/setjoin/setjoin/issues/852)
+only evaluates whether to propose an exception process after GA.
 
 - `dlp_policies` table with regex patterns, keywords, file type blocks, and attachment size caps
 - `dlp_check()` function evaluates outbound messages and compose-time drafts under a cooperative 500ms `clock_timestamp()` budget checked between and after operations (`57014` on overrun, preserving caller `statement_timeout`)
-- Actions: `block` (RAISE EXCEPTION `BZ005`, rolling back before approval hold), `warn`, `quarantine` (Sent copy to `Spam`), `notify_admin` (`spam_headers.dlp_flag`)
-- Nonblocking violations log to `dlp_violations` upon committed dispatch or approval release
-- Blocking checks run in `send()` before external-send approval hold (rejecting via `BZ005` without creating holds, notifications, quota deductions, or Sent rows), and current policy is re-evaluated after Sent insert before outbound dispatch (with approved holds rechecked at release time against snapshotted `dlp_attachments`)
+- Only `block` rejects the message. A block before external-send review raises `BZ005` without creating a request, notifying reviewers, deducting quota or writing a Sent copy.
+- The other actions are `warn`, `quarantine` (move the Sent copy to `Spam`) and `notify_admin` (set `spam_headers.dlp_flag`). These matches are recorded in `dlp_violations` when dispatch or approval release commits.
+- Before dispatch, `send()` rechecks the final content against current policy after the Sent insert. Release of a held message uses the saved `dlp_attachments`. A new block rolls back the approval decision, leaves the original request pending and sends nothing.
 
 ## Rate Limiting (7.10)
 
@@ -319,18 +328,11 @@ Partially implemented in `gateway/internal/smtp/crypto.go`.
 
 ## Testing
 
-Run all tests (short mode skips DNS lookups):
-
-```bash
-cd mailserver/gateway
-go test ./... -short
-```
-
-Run with DNS tests:
-
-```bash
-go test ./...   # includes SPF and DMARC DNS lookups
-```
+Use the [focused protocol checks](../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the Rust SMTP, IMAP, authentication and TLS tests. The SMTP integration
+selection checks SPF, DKIM and DMARC using fixture DNS. It cannot verify
+the published records of a real domain. See [the full server lane](../guides/VERIFICATION_COMMANDS.md#build-and-verification)
+for broader coverage.
 
 ---
 

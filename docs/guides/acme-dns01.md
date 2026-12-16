@@ -10,7 +10,15 @@
 > automatically by all Setjoin listeners with zero restarts). See
 > `docs/guides/EDGE_TLS_ACME_MIGRATION.md`.
 
-SetJoin supports three ACME challenge types for automatic TLS certificate issuance.
+There is no built-in DNS-01 staging test on this revision. Use the
+[PEM deployment guide](EDGE_TLS_ACME_MIGRATION.md) and
+[listener tests](VERIFICATION_COMMANDS.md#focused-protocol-checks).
+Validate issuance separately with the selected external provider.
+
+## Historical Release-N configuration
+
+The retired implementation supported three challenge types. The remaining
+settings and examples below are historical.
 
 | Challenge | Config Value | Requirements |
 |-----------|-------------|--------------|

@@ -1,8 +1,14 @@
 # ADR: ARCH-039 — Agent Access Door (MCP, CLI, `AgentGrant`, `PendingAgentAction`, and Dual-Layer Audit)
 
-- **Status:** Accepted (Design / ADR-first gate for `#148`; implementation pending; governed by default-ON Admin Protocol Switch `feature.agent_access` per `ARCH-041`)
+- **Status:** Accepted. [PR #688](https://github.com/setjoin/setjoin/pull/688) recorded this decision for [#148](https://github.com/setjoin/setjoin/issues/148). [PR #743](https://github.com/setjoin/setjoin/pull/743) delivered [implementation spec #718](https://github.com/setjoin/setjoin/issues/718).
 - **Date:** 2026-12-01
 - **Authority:** [setjoin/setjoin#148](https://github.com/setjoin/setjoin/issues/148); builds on [ARCH-005](ARCH-005-asymmetric-jwt-jwks.md), [ARCH-011](ARCH-011-repository-layout.md), [ARCH-035](ARCH-035-edge-tls-delegation-and-openapi-contract-strategy.md), [ARCH-037](ARCH-037-setjoind-modular-monolith-topology.md), [ARCH-038](ARCH-038-unconditional-force-rls-capability-tx-two-layer-authz.md), and [DES-009](DES-009-chat-bound-drive-space-governance.md).
+
+> **Delivery note · 2026-12-16.** The original implementation seeded `feature.agent_access` [off in V307](https://github.com/setjoin/setjoin/blob/c6a838d23b32d9b8c319c0a4e13e7068eba3c3b1/sql/dbschema/V307__agent_access_foundation.sql#L177-L183). [First Core GA W1 #805](https://github.com/setjoin/setjoin/pull/805) adopted the [V311 fresh-install default](https://github.com/setjoin/setjoin/blob/c6a838d23b32d9b8c319c0a4e13e7068eba3c3b1/sql/dbschema/V311__admin_switches_registry_cutover.sql#L196) of **on** under [#762](https://github.com/setjoin/setjoin/issues/762) and [ARCH-041](ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md). V311 also [updates existing switch values](https://github.com/setjoin/setjoin/blob/c6a838d23b32d9b8c319c0a4e13e7068eba3c3b1/sql/dbschema/V311__admin_switches_registry_cutover.sql#L284-L285).
+>
+> When an administrator disables the protocol, Setjoin blocks agent requests and [cancels pending actions](https://github.com/setjoin/setjoin/blob/c6a838d23b32d9b8c319c0a4e13e7068eba3c3b1/sql/dbschema/V311__admin_switches_registry_cutover.sql#L308-L315). Enabling the protocol grants no access by itself. Grant issuance, high-impact action approval and rollout qualification remain separate decisions.
+>
+> [W5 #802](https://github.com/setjoin/setjoin/issues/802) covers rule execution, limited attribution and previews for users and administrators. The agent rule tools and grant advisor in the design below remain [post-GA work under #770](https://github.com/setjoin/setjoin/issues/770). See the [program directory](../agents/PROGRAM_STATUS.md#agent-access-door-and-rules) for current ownership.
 
 ## Context
 
@@ -74,7 +80,7 @@ With the Go-free rewrite (`ARCH-031`), `setjoind` modular monolith (`ARCH-037`),
 ## Consequences
 
 - Agents never hold raw passwords or cookies, never bypass PL/pgSQL reducers or `FORCE RLS`, and cannot autonomously trigger outbound egress or destructive mutations without out-of-band human confirmation.
-- Implementation proceeds in three incremental slices under `#148`, governed by the default-ON `agent_access` Admin Protocol Switch (`ARCH-041`) once `#148` slices complete:
+- The design grouped the work into three areas. The [closure record](https://github.com/setjoin/setjoin/issues/148#issuecomment-7438830155) identifies the implementation and follow-up work.
   - **S1:** SQL schema + RLS + `AgentGrant` + `PolicyGate` (`ProtocolSurface::Agent`) + read-only `/mcp` & `/api/v1/agent/*`.
   - **S2:** `PendingAgentAction` + `/agent/confirm/:actionId` + Connected Agents UI + `write_local` / `act` tools + dual-layer audit + `ScheduleRunner` expiry.
   - **S3:** Cross-platform `setjoin-agent` CLI + `SKILL.md` in `clients/rust/` + Admin Portal → Agent Access.

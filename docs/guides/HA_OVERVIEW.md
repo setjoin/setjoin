@@ -1,4 +1,19 @@
-# High Availability Deployment Guide
+# High availability planning
+
+For a fresh host, use [single-node setup](SINGLE_NODE_SETUP.md). The
+[first Core GA target](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)
+covers one Ubuntu x86_64 host. A three-node deployment needs its own
+failover, availability and recovery evidence.
+
+## Historical May 2026 topology
+
+The original proposal below predates the unified Rust server. Its commands,
+capacity figures, recovery times and shared database credentials are
+historical. Do not apply those examples to current installations. Use
+[the current role and connection split](SINGLE_NODE_SETUP.md#2-provision-postgresql-and-pgbouncer)
+and [the current service catalog](../../deploy/generated/unit-catalog.sh).
+`DB_DSN` reaches PgBouncer as `setjoin_app`, direct LISTEN bypasses the
+transaction pool and workers have separate credentials.
 
 > **Pick your deployment size:**
 > - **< 100 users → single-node.** One host, no failover overhead. Use

@@ -10,10 +10,9 @@
 |---|---|---|---|---|
 | Rust runtime | Rust | MSRV 1.97.1 (`server/`), CI 1.99+ | 1.99+ | `rustup` stable; canonical server (`setjoind`, `mailctl`, `asrbotd`) and client native crates. Go runtime and server modules were deleted in `#142` ([ARCH-031](../adr/ARCH-031-go-is-deleted.md)). |
 | Node runtime | Node.js | 26.6.0 local; CI uses major 26 | 26.6.0 | Development and release CI stay on the current project baseline. |
-| PostgreSQL | server compatibility target | 18.x (18.4 current) | 18.4 | Stay on latest 18.x patch. Major PG upgrades require extension audit. The 信创 CI lane intentionally also exercises PostgreSQL 17. |
+| PostgreSQL | server compatibility target | 18.x (minimum 18.6) | See the [installer](../../deploy/scripts/install.sh) | Use an approved 18.x patch. Development and CI also exercise 17.x from 17.11. Major upgrades require an extension audit. |
 | Connection pool | PgBouncer | 1.25.2 compatibility target | 1.25.2 | Host/package deployment; patch-level updates are accepted after release-note review. |
 | Object storage | `chrislusf/seaweedfs` | `sha256:52194fba4fecd0083c842158b3a902ba6e04a63619b2b0efcd08007bdb6a4602` (image reports SeaweedFS 4.40) | digest verified 2026-07-21 | Deploy by immutable digest; change it only through an explicit compatibility review and live storage smoke. |
-| pg_cron extension | `citusdata/pg_cron` | v1.6.6+ (required for PG 18) | v1.6.7 | Must be ≥ 1.6.6 for PostgreSQL 18. |
 | Virus scanner | `clamav/clamav` | `unstable` (dev) | unstable | Tracks ClamAV main branch. For production, pin to a specific ClamAV version tag if available. Default port 3310. |
 | Test base image | Alpine Linux | 3.24 (current patch 3.24.1) | 3.24.1 | Test protocol images and LDAP rehearsal use the current stable branch. |
 | Meet SFU | LiveKit server | 1.13.5 | 1.13.5 | Release tarballs are SHA-256 pinned for amd64 and arm64. |
@@ -23,15 +22,13 @@
 
 ## PostgreSQL Extension Compatibility
 
-The schema requires three extensions created in `sql/dbschema/V001__baseline.sql`:
-
-| Extension | Type | PG 18 Compatible | Minimum Version | Notes |
-|---|---|---|---|---|
-| `pg_trgm` | Built-in (contrib) | ✅ Yes | Ships with PG | Trigram matching for text search. Always matches PG major version. |
-| `pgcrypto` | Built-in (contrib) | ✅ Yes | Ships with PG | Cryptographic functions. Always matches PG major version. |
-| `pg_cron` | Third-party | ✅ Yes | **≥ 1.6.6** | Background job scheduler. PG 18 support added in [v1.6.6](https://github.com/citusdata/pg_cron/releases/tag/v1.6.6) (Dec 2025). |
-
-**Action:** Ensure the PostgreSQL image or host installation bundles pg_cron 1.6.6 or later before deploying PG 18.
+The [baseline](../../sql/dbschema/V001__baseline.sql) creates
+`pg_stat_statements`, `pg_trgm`, `pgcrypto` and `pgtap`. On a fresh server
+make the matching extension packages available before setup. Let the installer
+create the extensions in the pristine database. On Ubuntu, install the
+PostgreSQL contrib modules and the matching pgTAP package
+(`postgresql-18-pgtap` for the [single-node profile](../guides/SINGLE_NODE_SETUP.md)).
+[Supervised Rust workers](../../server/AGENTS.md) handle scheduling.
 
 ---
 

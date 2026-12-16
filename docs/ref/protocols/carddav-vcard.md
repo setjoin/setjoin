@@ -2,6 +2,11 @@
 > **RFC 6352** (CardDAV), **RFC 2426** (vCard 3.0 — current target)
 
 ### vCard Version
+
+This checklist describes the earlier vCard 3.0 target. See the
+[current CardDAV contract](../../../server/crates/domains/calendar/carddav.DOX.md)
+for supported operations and formats.
+
 - Currently targets vCard 3.0 (RFC 2426, 1998) — do NOT advertise vCard 4.0 until fully migrated
 - `supported-address-data` MUST only include `Version: "3.0"`
 
@@ -37,6 +42,9 @@
 - Do NOT use `time.RFC3339` for vCard 3.0 REV — use `20060102T150405Z`
 
 ### Verification
-```bash
-go test ./internal/carddav/... -v
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Use `setjoin-calendar` for vCard parsing, rendering and CardDAV hrefs.
+Run the `setjoind` CardDAV target on an exclusive test database for mounted
+GET, PROPFIND and REPORT. The [full CardDAV suite](../../../server/tests/conformance/carddav/README.md)
+adds client sessions and writes.

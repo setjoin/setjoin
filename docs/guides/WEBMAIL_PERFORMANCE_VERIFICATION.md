@@ -1,9 +1,8 @@
 # Webmail performance verification
 
 This guide is the operator/contributor front door for Setjoin webmail loading
-performance. It verifies the production Svelte build through the same Go static
-responder used by `mailserverd`; it does not use `vite preview` as release
-evidence.
+performance. It verifies the production Svelte build through the Rust static
+responder in `setjoind`. Use that responder for release evidence.
 
 ## Start here
 
@@ -18,7 +17,7 @@ bash scripts/ci/verify-webmail-performance.sh
 artifact, validates Brotli/gzip sidecars and the asset ledger, runs every
 committed byte budget, checks physical CJK shards and active-locale loading,
 tests the deny-by-default service worker and generation reducer, and calls the
-production Go responder tests. It requires no browser or database.
+production Rust responder tests. It requires no browser or database.
 
 Focused deterministic reruns are `ledger`, `fonts`, `locale`, `responder`, and
 `worker`. Append `--self-test` to run the matching planted-failure/unit contract.
@@ -52,7 +51,7 @@ browser lanes route through: macOS/Windows/Ubuntu 22.04/24.04 (or the loopback
 remote-browser endpoint) are eligible; other Linux hosts fail closed.
 
 All browser modes provision a disposable database with a run-unique name, a
-fixed seeded mailbox corpus, SeaweedFS, authserver, and the real Go gateway on
+fixed seeded mailbox corpus, SeaweedFS and the Rust server on
 automatically selected loopback ports. Browser execution always routes through
 `scripts/ci/playwright-supported.sh`; an unsupported Linux browser host fails
 closed unless the repository's explicit supported remote-browser seam is

@@ -38,7 +38,7 @@
 - Domain signing keys loaded from `domain_signing_keys` table with selector "arc"
 - Instance number auto-incremented from max existing ARC= instance
 - RSA-SHA256 signing with relaxed/relaxed canonicalization
-- File: `gateway/internal/smtp/arc.go`
+- See the [Rust SMTP authentication contract](../../../server/crates/protocols/smtp/DOX.md).
 - Do NOT use case-sensitive `==` for SPF mechanism matching — always lowercase first
 - Do NOT hash raw body bytes for DKIM bh= — use canonicalized body
 - Do NOT accept DKIM `rsa-sha1` — return `DKIMPermErr`
@@ -46,6 +46,9 @@
 - Do NOT use strict-only DMARC alignment — parse adkim/aspf and implement relaxed
 
 ### Verification
-```bash
-go test ./internal/smtp/... -run "TestSPF|TestDKIM|TestDMARC" -v
-```
+
+Follow the [focused protocol checks](../../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)
+for the exact commands and test prerequisites. Use the `setjoin-smtp` integration command. Its `secfix_inbound` cases
+exercise SPF errors, DKIM signing and expiry, DMARC alignment and ARC with
+fixture DNS and a disposable database. Public DNS and a deployed domain's
+keys require separate checks.

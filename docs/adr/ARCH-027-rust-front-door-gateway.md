@@ -4,6 +4,8 @@
 **Date:** 2026-10-29
 **Authority:** spec setjoin/setjoin#209, ticket #220; owner decision 2026-10-29 ("Rust in front", strangler direction); builds on [ARCH-026](ARCH-026-per-command-rust-authority-transfer.md)
 
+> **Tracker note · 2026-12-16.** The original `#209` and `#220` identify private-tracker work. [ARCH-031](ARCH-031-go-is-deleted.md) records the end of the Go transition. See [historical issue numbers](../README.md#historical-issue-numbers) for the evidence and unresolved mappings.
+
 ## Context
 
 The owner's end state is no Go server. ARCH-026 fixes how business authority moves from a

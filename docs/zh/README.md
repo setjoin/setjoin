@@ -2,6 +2,13 @@
 
 本目录包含面向中国系统管理员的 SetJoin 邮件系统管理文档。
 
+[项目目录](../agents/PROGRAM_STATUS.md#first-core-ga)列出首个 Core GA 各阶段的负责工单和交付证据。[GitHub 工单](https://github.com/setjoin/setjoin/issues)记录规格与验收条件。[术语表](../../CONTEXT.md)解释项目用语。[架构决策索引](../README.md#decisions)说明两份 ARCH-012 的区别及历史工单编号的对应关系。[客户 Exchange 替代资格](https://github.com/setjoin/setjoin/issues/1)单独验收。
+
+## 从这里开始
+
+- 新主机先看[中文部署指南](deployment-guide.md)，再按[单机安装手册](../guides/SINGLE_NODE_SETUP.md)部署。已有主机请查阅[升级手册](../guides/UPGRADE.md)和[隔离还原演练](../guides/RESTORE_REHEARSAL.md)。
+- 要了解服务器组成或验证源码，请查阅[架构](../architecture.md)、[开发构建](../guides/VERIFICATION_COMMANDS.md#development-build)和[协议检查](../guides/VERIFICATION_COMMANDS.md#focused-protocol-checks)。[部署就绪演练](../guides/UNIFIED_DEPLOYMENT_READINESS.md)另需专用环境。
+
 ## 文档索引
 
 | 文档 | 说明 |
@@ -47,12 +54,7 @@
 
 ## 信创（Xinchuang）兼容性
 
-SetJoin 已完成以下信创适配：
-
-- **操作系统**：麒麟 Kylin V10、统信 UOS V20
-- **数据库**：PolarDB for PostgreSQL
-- **密码算法**：SM2/SM3/SM4 国密算法支持（Stage 3.2）
-- **浏览器**：360 安全浏览器、奇安信可信浏览器
+参阅[信创平台评估](xinchuang-overview.md)，分别核对构建目标、实际测试记录和客户验收范围。首个 Core GA 目标为 Ubuntu 24.04 LTS x86_64、PostgreSQL 18、PgBouncer 和本机 SeaweedFS。其他操作系统、CPU 或数据库组合需要独立验证。
 
 ---
 
