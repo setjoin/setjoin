@@ -6,7 +6,8 @@ use setjoin_boot::Subsystems;
 use setjoin_conformance::harness::Db;
 use setjoin_http_adapters::configuration::{Runtime as ConfigRuntime, Settings};
 use setjoind::activation::{capture_from_env, SdNotify};
-use tokio::net::UnixDatagram;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream, UnixDatagram};
 use tokio_util::sync::CancellationToken;
 
 async fn cancel_on_sd_ready(sock: UnixDatagram, stop: CancellationToken, label: &str) {
@@ -458,4 +459,226 @@ async fn workers_and_listeners_drain_together_and_release_a_stalled_listener() {
             .await
             .unwrap_or_else(|e| panic!("listener {addr} leaked: {e}"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_reports_aborted_task_panic_and_exhausted_hard_deadline() {
+    use setjoind::activation::Activated;
+    use setjoind::runtime::{run_with_options, spawn_listen_hub, RuntimeOptions};
+
+    if run_in_child("in_process_boot::drain_reports_aborted_task_panic_and_exhausted_hard_deadline")
+        .await
+    {
+        return;
+    }
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("forced cleanup panic during abort reap");
+            }
+        }
+    }
+
+    let subsystems = Subsystems::parse("http").unwrap();
+    let env = std::env::vars().collect::<Vec<_>>();
+    let settings = Settings::load_ordered(&env).unwrap();
+    let cfg = Arc::new(ConfigRuntime::new_ordered(env, settings).unwrap());
+    let posture = Arc::new(
+        setjoin_boot::run_for_subsystems(subsystems, true)
+            .await
+            .unwrap(),
+    );
+
+    // Case 1: task panics during post-timeout abort reaping; cooperative drain
+    // timeout + abort must not swallow the reap JoinError.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let socket1 = UnixDatagram::bind(tmp1.path().join("drain1.sock")).unwrap();
+    let notify1 = SdNotify::from_socket(Some(
+        tmp1.path()
+            .join("drain1.sock")
+            .to_string_lossy()
+            .into_owned(),
+    ));
+    let http1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stop1 = CancellationToken::new();
+    let mut opts1 = RuntimeOptions::new(
+        subsystems,
+        Activated {
+            http: Some(http1),
+            ..Activated::default()
+        },
+        notify1,
+        stop1.clone(),
+        posture.clone(),
+    );
+    opts1.drain_timeout = Duration::from_secs(3);
+    opts1.extra_tasks.push(Box::pin(async move {
+        let _guard = PanicOnDrop;
+        std::future::pending::<()>().await;
+    }));
+    let mut host1 = Box::pin(run_with_options(cfg.clone(), opts1));
+    let mut msg = [0; 128];
+    tokio::select! {
+        res = &mut host1 => panic!("host1 exited early: {res:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(20), socket1.recv(&mut msg)) => {
+            assert_eq!(&msg[..ready.unwrap().unwrap()], b"READY=1");
+        }
+    }
+    stop1.cancel();
+    let err1 = tokio::time::timeout(Duration::from_secs(10), host1)
+        .await
+        .expect("host1 settled")
+        .expect_err("task panic during post-timeout reap must fail shutdown");
+    assert!(
+        err1.contains("background task join error"),
+        "unexpected error for task reap panic: {err1}"
+    );
+
+    // Case 2: hard deadline already exhausted after cooperative drain (50ms > 40ms)
+    // leaves no budget for ListenHub shutdown, so shutdown must fail deterministically
+    // without background-task races rather than silently returning Ok(()).
+    use setjoin_authz::auth_authority::{
+        AgentTokenMintRequest, AgentTokenMintResponse, AuthAuthority, AuthAuthorityError, AuthBody,
+        AuthFuture, AuthRequestMeta, DisableOutcome, DisableTarget, DriveTokenRequest,
+        DriveTokenResponse,
+    };
+    use setjoin_authz::es256::VerifyingKey;
+
+    struct HoldingAuthAuthority {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+    impl HoldingAuthAuthority {
+        fn new(entered: tokio::sync::oneshot::Sender<()>) -> Self {
+            Self {
+                entered: std::sync::Mutex::new(Some(entered)),
+            }
+        }
+    }
+    impl AuthAuthority for HoldingAuthAuthority {
+        fn handle_http<'a>(
+            &'a self,
+            _req: hyper::Request<AuthBody>,
+            _meta: AuthRequestMeta,
+        ) -> AuthFuture<'a, Result<hyper::Response<AuthBody>, AuthAuthorityError>> {
+            if let Some(tx) = self
+                .entered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+            }
+            Box::pin(std::future::pending())
+        }
+        fn verifying_key<'a>(&'a self, _kid: &'a str) -> AuthFuture<'a, Option<VerifyingKey>> {
+            Box::pin(async { None })
+        }
+        fn jwks_json<'a>(&'a self) -> AuthFuture<'a, Result<String, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unconfigured("test stub".into())) })
+        }
+        fn disable_user_sessions<'a>(
+            &'a self,
+            _target: DisableTarget,
+        ) -> AuthFuture<'a, Result<DisableOutcome, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unconfigured("test stub".into())) })
+        }
+        fn introspect_token<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> AuthFuture<'a, Result<serde_json::Value, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unconfigured("test stub".into())) })
+        }
+        fn revoke_token<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> AuthFuture<'a, Result<(), AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unconfigured("test stub".into())) })
+        }
+        fn mint_drive_token<'a>(
+            &'a self,
+            _req: DriveTokenRequest,
+        ) -> AuthFuture<'a, Result<DriveTokenResponse, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unconfigured("test stub".into())) })
+        }
+        fn mint_agent_token<'a>(
+            &'a self,
+            _req: AgentTokenMintRequest,
+        ) -> AuthFuture<'a, Result<AgentTokenMintResponse, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unconfigured("test stub".into())) })
+        }
+        fn reload<'a>(&'a self) -> AuthFuture<'a, Result<(), AuthAuthorityError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn is_in_process(&self) -> bool {
+            true
+        }
+    }
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let socket2 = UnixDatagram::bind(tmp2.path().join("drain2.sock")).unwrap();
+    let notify2 = SdNotify::from_socket(Some(
+        tmp2.path()
+            .join("drain2.sock")
+            .to_string_lossy()
+            .into_owned(),
+    ));
+    let http2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = http2.local_addr().unwrap();
+    let stop2 = CancellationToken::new();
+    let (hub, _hub_guard) = spawn_listen_hub(std::env::var("DB_DIRECT_DSN").unwrap()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), hub.wait_connected())
+        .await
+        .expect("LISTEN connection")
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let mut opts2 = RuntimeOptions::new(
+        subsystems,
+        Activated {
+            http: Some(http2),
+            ..Activated::default()
+        },
+        notify2,
+        stop2.clone(),
+        posture,
+    );
+    opts2.drain_timeout = Duration::from_millis(40);
+    opts2.listen_hub = Some(hub);
+    opts2.auth_authority = Some(Arc::new(HoldingAuthAuthority::new(entered_tx)));
+    let mut host2 = Box::pin(run_with_options(cfg, opts2));
+    tokio::select! {
+        res = &mut host2 => panic!("host2 exited early: {res:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(20), socket2.recv(&mut msg)) => {
+            assert_eq!(&msg[..ready.unwrap().unwrap()], b"READY=1");
+        }
+    }
+    let stall_fut = async {
+        let mut stalled_http = TcpStream::connect(addr2).await.unwrap();
+        stalled_http
+            .write_all(
+                b"GET /auth/password-policy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("HTTP request entered HoldingAuthAuthority")
+            .unwrap();
+        stalled_http
+    };
+    let stalled_http = tokio::select! {
+        res = &mut host2 => panic!("host2 exited during stall setup: {res:?}"),
+        stream = stall_fut => stream,
+    };
+    stop2.cancel();
+    let err2 = tokio::time::timeout(Duration::from_secs(10), host2)
+        .await
+        .expect("host2 settled")
+        .expect_err("exhausted hard deadline skipping ListenHub shutdown must fail");
+    drop(stalled_http);
+    assert_eq!(
+        err2,
+        "listen hub shutdown skipped: hard drain deadline exceeded"
+    );
 }

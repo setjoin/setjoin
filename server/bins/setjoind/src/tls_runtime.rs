@@ -24,6 +24,9 @@ pub struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.cancel();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -43,11 +46,19 @@ impl Running {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_tasks_for_test(
+        stop: CancellationToken,
+        tasks: Vec<tokio::task::JoinHandle<Result<(), String>>>,
+    ) -> Self {
+        Self { stop, tasks }
+    }
+
     pub async fn shutdown(mut self) -> Result<(), String> {
         self.stop.cancel();
         let mut failure = None;
-        for mut task in self.tasks.drain(..) {
-            let result = tokio::time::timeout(Duration::from_secs(15), &mut task).await;
+        while let Some(task) = self.tasks.first_mut() {
+            let result = tokio::time::timeout(Duration::from_secs(15), &mut *task).await;
             let error = match result {
                 Ok(Ok(Ok(()))) => None,
                 Ok(Ok(Err(error))) => Some(error),
@@ -58,6 +69,7 @@ impl Running {
                     Some("TLS worker shutdown timeout".into())
                 }
             };
+            let _ = self.tasks.remove(0);
             if failure.is_none() {
                 failure = error;
             }

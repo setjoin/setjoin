@@ -231,3 +231,10 @@ pub fn status(code: StatusCode, msg: &'static str) -> Response<Body> {
     );
     resp
 }
+
+pub fn method_not_allowed(allow: &'static str) -> Response<Body> {
+    let mut resp = status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+    resp.headers_mut()
+        .insert("allow", HeaderValue::from_static(allow));
+    resp
+}

@@ -387,14 +387,17 @@ async fn handle(
     if req.uri().path() == HEALTH_PATH || req.uri().path() == PUBLIC_HEALTHZ_PATH {
         return match *req.method() {
             Method::GET | Method::HEAD => proxy::status(StatusCode::OK, "ok\n"),
-            _ => proxy::status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
+            _ => proxy::method_not_allowed("GET, HEAD"),
         };
     }
     if req.uri().path() == metrics::PATH {
         return match *req.method() {
             Method::GET | Method::HEAD => metrics::response(req.method() == Method::HEAD),
-            _ => proxy::status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
+            _ => proxy::method_not_allowed("GET, HEAD"),
         };
+    }
+    if req.uri().path() == "/metrics" && !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return proxy::method_not_allowed("GET, HEAD");
     }
     if matches!(
         req.uri().path(),

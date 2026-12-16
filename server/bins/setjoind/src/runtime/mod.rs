@@ -1521,47 +1521,101 @@ pub async fn run_with_options(
 
     let _ = options.sd_notify.notify_stopping();
     let _ = watch_stop_tx.send(true);
-    let listen_hub_shutdown = options.listen_hub;
-
-    let mut first_error: Option<String> = None;
     let sup_shutdown_handle =
         supervisor.map(|sup| tokio::spawn(async move { sup.shutdown().await }));
+    let tls_shutdown = async move {
+        if let Some(workers) = tls_workers {
+            workers.shutdown().await
+        } else {
+            Ok(())
+        }
+    };
+    let hub_shutdown = options.listen_hub.map(|hub| {
+        Box::pin(async move { hub.shutdown().await })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    });
 
-    let coop_result = tokio::time::timeout(coop_budget, async {
-        let http_drain = async {
+    if let Some(err) = settle_drain(
+        async {
             if !serving_done {
                 serving.await;
             }
-        };
-        let bg_drain = async {
-            while let Some(joined) = bg_tasks.join_next().await {
-                match joined {
-                    Ok((_, Ok(()))) => {}
-                    Ok((name, Err(err))) => {
-                        first_error.get_or_insert_with(|| format!("{name}: {err}"));
-                    }
-                    Err(err) => {
-                        first_error
-                            .get_or_insert_with(|| format!("background task join error: {err}"));
-                    }
-                }
-            }
-        };
-        let storage_drain = async {
+        },
+        &mut bg_tasks,
+        async {
             if let Some(storage) = platform_storage {
                 storage.shutdown().await;
             }
-        };
-        let tls_drain = async {
-            if let Some(workers) = tls_workers {
-                if let Err(err) = workers.shutdown().await {
-                    eprintln!("setjoind: tls worker shutdown error: {err}");
-                }
-            }
-        };
-        let webhook_drain = async {
+        },
+        tls_shutdown,
+        async {
             if let Some(dispatcher) = &webhook {
                 dispatcher.shutdown().await;
+            }
+        },
+        sup_shutdown_handle,
+        hub_shutdown,
+        options.drain_timeout,
+        coop_budget,
+        hard_deadline,
+        hub_reserve,
+    )
+    .await
+    {
+        eprintln!("setjoind: shutting down (with error: {err})");
+        return Err(err);
+    }
+
+    eprintln!("setjoind: shutting down");
+    tls_failure.map_or(Ok(()), Err)
+}
+
+const MAX_TLS_ABORT_REAP_WAIT: Duration = Duration::from_millis(50);
+
+fn tls_abort_reap_budget(now: std::time::Instant, hard_deadline: std::time::Instant) -> Duration {
+    hard_deadline
+        .saturating_duration_since(now)
+        .min(MAX_TLS_ABORT_REAP_WAIT)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_drain(
+    http_drain: impl std::future::Future<Output = ()>,
+    bg_tasks: &mut tokio::task::JoinSet<(&'static str, Result<(), String>)>,
+    storage_drain: impl std::future::Future<Output = ()>,
+    tls_shutdown: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+    webhook_drain: impl std::future::Future<Output = ()>,
+    sup_shutdown_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    listen_hub_shutdown: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    drain_timeout: Duration,
+    coop_budget: Duration,
+    hard_deadline: std::time::Instant,
+    hub_reserve: Duration,
+) -> Option<String> {
+    let mut first_error: Option<String> = None;
+    let tls_error = Arc::new(std::sync::Mutex::new(None::<String>));
+    let mut tls_handle = Some(tokio::spawn(tls_shutdown));
+
+    let coop_result = tokio::time::timeout(coop_budget, async {
+        let bg_drain = async {
+            while let Some(joined) = bg_tasks.join_next().await {
+                record_bg_join(&mut first_error, joined, false);
+            }
+        };
+        let tls_slot = Arc::clone(&tls_error);
+        let tls_handle_ref = &mut tls_handle;
+        let tls_drain = async move {
+            if let Some(handle) = tls_handle_ref.as_mut() {
+                let msg = match handle.await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some(format!("tls worker shutdown error: {err}")),
+                    Err(err) => Some(format!("tls worker join error: {err}")),
+                };
+                *tls_handle_ref = None;
+                if let Some(err) = msg {
+                    eprintln!("setjoind: {err}");
+                    *tls_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                }
             }
         };
         tokio::join!(
@@ -1574,19 +1628,79 @@ pub async fn run_with_options(
     })
     .await;
 
+    if let Some(err) = tls_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        first_error.get_or_insert(err);
+    }
+
     if coop_result.is_err() {
         eprintln!(
-                "setjoind: cooperative drain expired after {:?}; aborting remaining tasks within {:?} ceiling",
-                coop_budget, options.drain_timeout
-            );
+            "setjoind: cooperative drain expired after {:?}; aborting remaining tasks within {:?} ceiling",
+            coop_budget, drain_timeout
+        );
         bg_tasks.abort_all();
         let reap_budget = hard_deadline
             .saturating_duration_since(std::time::Instant::now())
             .min(Duration::from_secs(2));
-        let _ = tokio::time::timeout(reap_budget, async {
-            while bg_tasks.join_next().await.is_some() {}
-        })
-        .await;
+        if reap_budget.is_zero() {
+            while let Some(joined) = bg_tasks.try_join_next() {
+                record_bg_join(&mut first_error, joined, true);
+            }
+            if !bg_tasks.is_empty() {
+                first_error.get_or_insert_with(|| {
+                    "background task reap timed out before hard drain deadline".into()
+                });
+            }
+        } else {
+            let reaped = tokio::time::timeout(reap_budget, async {
+                while let Some(joined) = bg_tasks.join_next().await {
+                    record_bg_join(&mut first_error, joined, true);
+                }
+            })
+            .await;
+            if reaped.is_err() && !bg_tasks.is_empty() {
+                first_error.get_or_insert_with(|| {
+                    "background task reap timed out before hard drain deadline".into()
+                });
+            }
+        }
+    }
+
+    // Never drop a still-pending TLS shutdown without bounded settlement and explicit reporting.
+    if let Some(mut handle) = tls_handle.take() {
+        let tls_budget = hard_deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .saturating_sub(hub_reserve)
+            .min(Duration::from_secs(2));
+        if tls_budget.is_zero() {
+            handle.abort();
+            let reap = tls_abort_reap_budget(std::time::Instant::now(), hard_deadline);
+            if !reap.is_zero() {
+                let _ = tokio::time::timeout(reap, handle).await;
+            }
+            first_error.get_or_insert_with(|| {
+                "tls worker shutdown skipped: hard drain deadline exceeded".into()
+            });
+        } else {
+            match tokio::time::timeout(tls_budget, &mut handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => {
+                    first_error.get_or_insert_with(|| format!("tls worker shutdown error: {err}"));
+                }
+                Ok(Err(err)) => {
+                    first_error.get_or_insert_with(|| format!("tls worker join error: {err}"));
+                }
+                Err(_) => {
+                    handle.abort();
+                    let reap = tls_abort_reap_budget(std::time::Instant::now(), hard_deadline);
+                    if !reap.is_zero() {
+                        let _ = tokio::time::timeout(reap, handle).await;
+                    }
+                    first_error.get_or_insert_with(|| {
+                        "tls worker shutdown timed out before hard drain deadline".into()
+                    });
+                }
+            }
+        }
     }
 
     // Await WorkerSupervisor shutdown (which handles its own abort + safe-lease release)
@@ -1605,18 +1719,35 @@ pub async fn run_with_options(
         let hub_budget = hard_deadline
             .saturating_duration_since(std::time::Instant::now())
             .min(Duration::from_secs(2));
-        if !hub_budget.is_zero() {
-            let _ = tokio::time::timeout(hub_budget, hub.shutdown()).await;
+        if hub_budget.is_zero() {
+            first_error.get_or_insert_with(|| {
+                "listen hub shutdown skipped: hard drain deadline exceeded".into()
+            });
+        } else if tokio::time::timeout(hub_budget, hub).await.is_err() {
+            first_error.get_or_insert_with(|| {
+                "listen hub shutdown timed out before hard drain deadline".into()
+            });
         }
     }
 
-    if let Some(err) = first_error {
-        eprintln!("setjoind: shutting down (with error: {err})");
-        return Err(err);
-    }
+    first_error
+}
 
-    eprintln!("setjoind: shutting down");
-    tls_failure.map_or(Ok(()), Err)
+fn record_bg_join(
+    first_error: &mut Option<String>,
+    joined: Result<(&'static str, Result<(), String>), tokio::task::JoinError>,
+    ignore_cancelled: bool,
+) {
+    match joined {
+        Ok((_, Ok(()))) => {}
+        Ok((name, Err(err))) => {
+            first_error.get_or_insert_with(|| format!("{name}: {err}"));
+        }
+        Err(err) if ignore_cancelled && err.is_cancelled() => {}
+        Err(err) => {
+            first_error.get_or_insert_with(|| format!("background task join error: {err}"));
+        }
+    }
 }
 
 async fn finish_supervisor_shutdown(
@@ -1745,5 +1876,387 @@ mod tests {
             "{err}"
         );
         assert!(stopped.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn drain_preserves_tls_shutdown_error_when_cooperative_drain_times_out() {
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        bg_tasks.spawn(async {
+            std::future::pending::<()>().await;
+            ("stalled-peer", Ok(()))
+        });
+        let t0 = std::time::Instant::now();
+        let err = settle_drain(
+            std::future::ready(()),
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Err("injected tls worker failure".into())),
+            std::future::ready(()),
+            None,
+            None,
+            Duration::from_millis(200),
+            Duration::from_millis(25),
+            t0 + Duration::from_millis(200),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("completed TLS shutdown error must survive cooperative timeout");
+        assert_eq!(
+            err,
+            "tls worker shutdown error: injected tls worker failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_isolates_listen_hub_hard_deadline_skip() {
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        let t0 = std::time::Instant::now();
+        let err = settle_drain(
+            std::future::pending::<()>(),
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Ok(())),
+            std::future::ready(()),
+            None,
+            Some(Box::pin(std::future::ready(()))),
+            Duration::from_millis(15),
+            Duration::from_millis(30),
+            t0 + Duration::from_millis(15),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("exhausted hard deadline before ListenHub shutdown must fail");
+        assert_eq!(
+            err,
+            "listen hub shutdown skipped: hard drain deadline exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_isolates_bg_reap_timeout_without_listen_hub() {
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        bg_tasks.spawn(async {
+            std::future::pending::<()>().await;
+            ("stalled-task", Ok(()))
+        });
+        let t0 = std::time::Instant::now();
+        let err = settle_drain(
+            std::future::ready(()),
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Ok(())),
+            std::future::ready(()),
+            None,
+            None,
+            Duration::from_millis(15),
+            Duration::from_millis(30),
+            t0 + Duration::from_millis(15),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("zero reap budget with non-empty JoinSet must fail");
+        assert_eq!(
+            err,
+            "background task reap timed out before hard drain deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_reports_pending_tls_shutdown_timeout_when_peers_settle() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let _drop_signal = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        started_rx.await.expect("TLS test worker must start");
+        let running = crate::tls_runtime::Running::from_tasks_for_test(stop, vec![worker]);
+
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        let t0 = std::time::Instant::now();
+        let err = settle_drain(
+            std::future::ready(()),
+            &mut bg_tasks,
+            std::future::ready(()),
+            running.shutdown(),
+            std::future::ready(()),
+            None,
+            None,
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            t0 + Duration::from_millis(60),
+            Duration::ZERO,
+        )
+        .await
+        .expect("pending TLS shutdown timing out before hard deadline must fail");
+        assert_eq!(
+            err,
+            "tls worker shutdown timed out before hard drain deadline"
+        );
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("aborted Running::shutdown must abort and drop its child worker")
+            .expect("child worker drop signal must fire");
+    }
+
+    #[test]
+    fn tls_abort_reap_budget_clamps_to_remaining_deadline_and_cap() {
+        let t0 = std::time::Instant::now();
+        assert_eq!(tls_abort_reap_budget(t0, t0), Duration::ZERO);
+        assert_eq!(
+            tls_abort_reap_budget(t0 + Duration::from_millis(10), t0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            tls_abort_reap_budget(t0, t0 + Duration::from_millis(20)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            tls_abort_reap_budget(t0, t0 + MAX_TLS_ABORT_REAP_WAIT),
+            MAX_TLS_ABORT_REAP_WAIT
+        );
+        assert_eq!(
+            tls_abort_reap_budget(t0, t0 + Duration::from_millis(200)),
+            MAX_TLS_ABORT_REAP_WAIT
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drain_skips_tls_reap_wait_when_hard_deadline_already_expired() {
+        const STALL_LIMIT: Duration = Duration::from_secs(2);
+        struct Gate {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            allow_exit: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                tokio::task::block_in_place(|| {
+                    let _ = self.allow_exit.recv_timeout(STALL_LIMIT);
+                });
+            }
+        }
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel();
+
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        let t0 = std::time::Instant::now();
+        let err = settle_drain(
+            std::future::ready(()),
+            &mut bg_tasks,
+            std::future::ready(()),
+            async move {
+                let _gate = Gate {
+                    entered_tx: Some(entered_tx),
+                    allow_exit: allow_exit_rx,
+                };
+                let _ = ready_tx.send(());
+                std::future::pending::<()>().await;
+                Ok(())
+            },
+            async move {
+                let _ = ready_rx.await;
+            },
+            None,
+            None,
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            t0,
+            Duration::ZERO,
+        )
+        .await
+        .expect("already-expired hard deadline must fail without waiting on stalled drop");
+        let elapsed = t0.elapsed();
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "aborted TLS worker must enter Gate::drop"
+        );
+        let _ = allow_exit_tx.send(());
+        assert_eq!(
+            err,
+            "tls worker shutdown skipped: hard drain deadline exceeded"
+        );
+        assert!(
+            elapsed < STALL_LIMIT,
+            "expired hard deadline must return before stall limit {:?} (elapsed {elapsed:?})",
+            STALL_LIMIT
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drain_clamps_tls_reap_wait_to_positive_budget_under_50ms() {
+        const STALL_LIMIT: Duration = Duration::from_secs(2);
+        struct Gate {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            allow_exit: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                tokio::task::block_in_place(|| {
+                    let _ = self.allow_exit.recv_timeout(STALL_LIMIT);
+                });
+            }
+        }
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel();
+
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        let t0 = std::time::Instant::now();
+        let hard_budget = Duration::from_millis(80);
+        let err = settle_drain(
+            std::future::ready(()),
+            &mut bg_tasks,
+            std::future::ready(()),
+            async move {
+                let _gate = Gate {
+                    entered_tx: Some(entered_tx),
+                    allow_exit: allow_exit_rx,
+                };
+                let _ = ready_tx.send(());
+                std::future::pending::<()>().await;
+                Ok(())
+            },
+            async move {
+                let _ = ready_rx.await;
+            },
+            None,
+            None,
+            hard_budget,
+            Duration::from_millis(15),
+            t0 + hard_budget,
+            Duration::from_millis(45),
+        )
+        .await
+        .expect("positive remaining hard deadline under 50ms must time out cleanly");
+        let elapsed = t0.elapsed();
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "aborted TLS shutdown must have entered Gate::drop during reap"
+        );
+        let _ = allow_exit_tx.send(());
+        assert_eq!(
+            err,
+            "tls worker shutdown timed out before hard drain deadline"
+        );
+        assert!(
+            elapsed < STALL_LIMIT,
+            "clamped reap wait must finish before stall limit {:?} (elapsed {elapsed:?})",
+            STALL_LIMIT
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drain_reports_positive_budget_bg_reap_timeout() {
+        const STALL_LIMIT: Duration = Duration::from_secs(2);
+        struct SlowDrop {
+            entered_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            allow_exit: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                tokio::task::block_in_place(|| {
+                    let _ = self.allow_exit.recv_timeout(STALL_LIMIT);
+                });
+            }
+        }
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel();
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        bg_tasks.spawn(async move {
+            let _guard = SlowDrop {
+                entered_tx: Some(entered_tx),
+                allow_exit: allow_exit_rx,
+            };
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+            ("slow-drop", Ok(()))
+        });
+        ready_rx
+            .await
+            .expect("SlowDrop worker must hold guard before drain");
+        let mut drain = tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            settle_drain(
+                std::future::ready(()),
+                &mut bg_tasks,
+                std::future::ready(()),
+                std::future::ready(Ok(())),
+                std::future::ready(()),
+                None,
+                None,
+                Duration::from_millis(200),
+                Duration::from_millis(10),
+                t0 + Duration::from_millis(200),
+                Duration::ZERO,
+            )
+            .await
+        });
+        entered_rx
+            .await
+            .expect("SlowDrop::drop must be entered when cooperative drain expires");
+        let still_waiting = tokio::time::timeout(Duration::from_millis(25), &mut drain).await;
+        assert!(
+            still_waiting.is_err(),
+            "settle_drain must actively wait inside positive reap_budget while SlowDrop is blocked"
+        );
+        let err = drain
+            .await
+            .expect("drain task must join")
+            .expect("positive reap budget expiring before slow abort cleanup must fail");
+        let _ = allow_exit_tx.send(());
+        assert_eq!(
+            err,
+            "background task reap timed out before hard drain deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_reports_positive_budget_listen_hub_timeout() {
+        let mut bg_tasks = tokio::task::JoinSet::new();
+        let t0 = std::time::Instant::now();
+        let err = settle_drain(
+            std::future::pending::<()>(),
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Ok(())),
+            std::future::ready(()),
+            None,
+            Some(Box::pin(std::future::pending::<()>())),
+            Duration::from_millis(70),
+            Duration::from_millis(20),
+            t0 + Duration::from_millis(70),
+            Duration::ZERO,
+        )
+        .await
+        .expect("positive ListenHub budget expiring must fail");
+        assert_eq!(
+            err,
+            "listen hub shutdown timed out before hard drain deadline"
+        );
     }
 }

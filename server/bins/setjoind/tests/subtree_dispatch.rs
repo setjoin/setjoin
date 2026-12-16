@@ -171,8 +171,24 @@ async fn native_owners_keep_methods_and_special_paths_in_order() {
             "404 page not found\n",
         ),
         ("GET", "/healthz", 200, "", "ok\n"),
+        ("HEAD", "/healthz", 200, "", ""),
+        ("POST", "/healthz", 405, "", "method not allowed\n"),
+        ("GET", "/_gateway/healthz", 200, "", "ok\n"),
+        ("HEAD", "/_gateway/healthz", 200, "", ""),
         ("POST", "/_gateway/healthz", 405, "", "method not allowed\n"),
+        ("GET", "/_gateway/metrics", 200, "", ""),
         ("HEAD", "/_gateway/metrics", 200, "", ""),
+        (
+            "DELETE",
+            "/_gateway/metrics",
+            405,
+            "",
+            "method not allowed\n",
+        ),
+        ("GET", "/metrics", 200, "", "rust"),
+        ("HEAD", "/metrics", 200, "", ""),
+        ("POST", "/metrics", 405, "", "method not allowed\n"),
+        ("DELETE", "/metrics", 405, "", "method not allowed\n"),
         (
             "PUT",
             "/_internal/search/candidates",
@@ -209,7 +225,24 @@ async fn native_owners_keep_methods_and_special_paths_in_order() {
             location,
             "{method} {path}"
         );
-        assert_eq!(common::body_bytes(response).await, body, "{method} {path}");
+        if status == 405
+            && (path == "/healthz"
+                || path == "/_gateway/healthz"
+                || path == "/_gateway/metrics"
+                || path == "/metrics")
+        {
+            assert_eq!(
+                response
+                    .headers()
+                    .get("allow")
+                    .and_then(|v| v.to_str().ok()),
+                Some("GET, HEAD"),
+                "{method} {path} allow header"
+            );
+        }
+        if !(path == "/_gateway/metrics" && method == "GET" && status == 200) {
+            assert_eq!(common::body_bytes(response).await, body, "{method} {path}");
+        }
     }
 }
 
