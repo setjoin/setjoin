@@ -1971,3 +1971,163 @@ async fn gateway_ignores_schedule_leases_off_and_uses_schedule_runner(
     );
     Ok(())
 }
+
+// The fixture advisory lock covers other processes. Within this test binary,
+// serialize live hosts that can poll blob.worm_arm with the existing WORM tests.
+pub(super) fn lock_worker_fixture() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.blocking_lock();
+    drop(crate::host_fixture::test_db_dsn());
+    guard
+}
+
+fn arm_fixture_pool() -> WorkerPool {
+    WorkerPool::from_dsn(&crate::host_fixture::worker_db_dsn(), 2).expect("fixture worker pool")
+}
+
+pub(super) async fn require_empty_arm_queue() {
+    let rows = arm_fixture_pool()
+        .run_autocommit_query(
+            "SELECT count(*) FROM public.work_items WHERE kind = 'blob.worm_arm'",
+            &[],
+        )
+        .await
+        .expect("inspect WORM queue");
+    assert_eq!(rows[0].get::<_, i64>(0), 0, "unexpected live WORM work");
+}
+
+#[test]
+fn worm_arm_settles_disabled_incomplete_and_permanently_invalid_jobs() {
+    use crate::workers_standalone::{in_fixture_child, run_fixture_child};
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use tokio_postgres::types::Type;
+
+    const CASE: &str =
+        "worker_supervisor::worm_arm_settles_disabled_incomplete_and_permanently_invalid_jobs";
+    const WORKER: &str = "worm-settlement";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if in_fixture_child(CASE) {
+        runtime.block_on(async {
+            let enabled = std::env::var_os("WORM_MODE").is_some();
+            let store = Arc::new(MockWormStore::with_results(vec![Err(
+                RetentionError::Invalid("unsupported date".into()),
+            )]));
+            let consumer = WormArmConsumer::new(store.clone());
+            let queue = WorkQueue::new(arm_fixture_pool());
+            for _ in 0..if enabled { 1 } else { 2 } {
+                assert_eq!(consumer.drain_once(&queue, WORKER, None).await.unwrap(), 1);
+            }
+            assert_eq!(consumer.drain_once(&queue, WORKER, None).await.unwrap(), 0);
+            assert_eq!(store.calls(), usize::from(enabled));
+            assert!(store.removed.lock().unwrap().is_empty());
+        });
+        return;
+    }
+
+    let _serial = lock_worker_fixture();
+    let tmp = tempfile::tempdir().unwrap();
+    let scope = tmp.path().file_name().unwrap().to_str().unwrap();
+    let keys: Vec<_> = ["disabled", "incomplete", "invalid"]
+        .map(|name| format!("worm-test:{scope}:{name}"))
+        .into();
+    let pool = runtime.block_on(async {
+        require_empty_arm_queue().await;
+        let pool = arm_fixture_pool();
+        let prior = pool.run_autocommit_query(
+            "SELECT count(*) FROM public.work_dead_letters WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1)",
+            &[(&keys, Type::TEXT_ARRAY)],
+        ).await.expect("check fixture keys");
+        assert_eq!(prior[0].get::<_, i64>(0), 0);
+        pool
+    });
+
+    let exercise = catch_unwind(AssertUnwindSafe(|| {
+        let queue = WorkQueue::new(pool.clone());
+        let payload = serde_json::to_value(WormArmPayload {
+            sha256: "a".repeat(64),
+            object_key: format!("test/{scope}"),
+            mode: "governance".into(),
+            retain_days: 30,
+            retain_until: blob_retention::retain_until(Timestamp::now(), 30),
+            version_id: None,
+        })
+        .unwrap();
+        let enqueue = |index: usize, body| {
+            let request = WorkRequest::new(WORK_KIND_WORM_ARM, body)
+                .with_idempotency_key(keys[index].clone());
+            let receipt = runtime.block_on(queue.enqueue(&request)).unwrap();
+            assert!(!receipt.coalesced);
+            receipt.id
+        };
+        let run = |enabled: bool| {
+            run_fixture_child(CASE, |cmd| {
+                cmd.env("DB_WORKER_DSN", crate::host_fixture::worker_db_dsn());
+                if enabled {
+                    cmd.env("WORM_MODE", "governance")
+                        .env("WORM_RETENTION_DAYS", "30");
+                }
+            });
+            runtime.block_on(require_empty_arm_queue());
+            runtime
+                .block_on(pool.run_autocommit_query(
+                    "SELECT work_item_id, idempotency_key, attempts, failed_by, last_error
+                   FROM public.work_dead_letters
+                  WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1)
+                  ORDER BY work_item_id",
+                    &[(&keys, Type::TEXT_ARRAY)],
+                ))
+                .expect("read settlement receipts")
+        };
+        enqueue(0, payload.clone());
+        let incomplete = enqueue(1, serde_json::json!({}));
+        let first = run(false);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].get::<_, i64>(0), incomplete);
+        assert_eq!(first[0].get::<_, String>(1), keys[1]);
+        assert_eq!(first[0].get::<_, i32>(2), 1);
+        assert_eq!(first[0].get::<_, String>(3), WORKER);
+        assert!(first[0]
+            .get::<_, String>(4)
+            .starts_with("invalid blob.worm_arm payload: "));
+
+        let invalid = enqueue(2, payload);
+        let second = run(true);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].get::<_, i64>(0), incomplete);
+        assert_eq!(second[1].get::<_, i64>(0), invalid);
+        assert_eq!(second[1].get::<_, String>(1), keys[2]);
+        assert_eq!(second[1].get::<_, i32>(2), 1);
+        assert_eq!(second[1].get::<_, String>(3), WORKER);
+        assert_eq!(
+            second[1].get::<_, String>(4),
+            "S3 PutObjectRetention invalid: unsupported date"
+        );
+    }));
+
+    // Keys are allocated before any enqueue, so partial failures are covered too.
+    runtime.block_on(async {
+        let params = [(&keys as &(dyn tokio_postgres::types::ToSql + Sync), Type::TEXT_ARRAY)];
+        let (live, dead) = tokio::join!(
+            pool.run_autocommit_statement(
+                "DELETE FROM public.work_items WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1)",
+                &params,
+            ),
+            pool.run_autocommit_statement(
+                "DELETE FROM public.work_dead_letters WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1)",
+                &params,
+            )
+        );
+        assert!(live.is_ok() && dead.is_ok(), "WORM fixture cleanup failed");
+        let rows = pool.run_autocommit_query(
+            "SELECT (SELECT count(*) FROM public.work_items WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1))
+                  + (SELECT count(*) FROM public.work_dead_letters WHERE kind = 'blob.worm_arm' AND idempotency_key = ANY($1))",
+            &params,
+        ).await.expect("verify WORM fixture cleanup");
+        assert_eq!(rows[0].get::<_, i64>(0), 0);
+    });
+    if let Err(panic) = exercise {
+        resume_unwind(panic);
+    }
+}

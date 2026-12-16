@@ -682,3 +682,85 @@ async fn drain_reports_aborted_task_panic_and_exhausted_hard_deadline() {
         "listen hub shutdown skipped: hard drain deadline exceeded"
     );
 }
+
+#[test]
+fn http_follower_with_unbuilt_search_index_serves_health_and_releases_listener() {
+    use crate::workers_standalone::{
+        configure_runtime, in_fixture_child, reserved_address, run_fixture_child,
+    };
+    use setjoind::activation::Activated;
+    use setjoind::runtime::{run_with_options, RuntimeOptions};
+    use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
+
+    const CASE: &str = "in_process_boot::http_follower_with_unbuilt_search_index_serves_health_and_releases_listener";
+    if !in_fixture_child(CASE) {
+        let _serial = crate::worker_supervisor::lock_worker_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("search");
+        std::fs::create_dir(&index).unwrap();
+        let storage = reserved_address();
+        let stderr = run_fixture_child(CASE, |cmd| {
+            configure_runtime(cmd, &storage);
+            cmd.env("TMPDIR", tmp.path())
+                .env("NETWORK_MODE", "airgap")
+                .env("GEOIP_DB_PATH", tmp.path().join("absent.mmdb"))
+                .env("SETJOIN_SEARCH_TIER2_ENABLED", "true")
+                .env("SETJOIN_SEARCH_INDEX_DIR", &index);
+        });
+        let fallbacks = stderr
+            .lines()
+            .filter(|line| {
+                line.starts_with("setjoind: Tier-2 search enabled but degraded (")
+                    && line.ends_with("falling back to Tier-1 PostgreSQL baseline")
+            })
+            .count();
+        assert_eq!(fallbacks, 1);
+        assert!(!stderr.contains("HTTP-only search worker pool failed"));
+        assert!(!stderr.contains("Tier-2 search facade AppPool"));
+        assert!(!index.join("CURRENT").try_exists().unwrap());
+        return;
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let subsystems = Subsystems::parse("http").unwrap();
+        let env = std::env::vars().collect::<Vec<_>>();
+        let settings = Settings::load_ordered(&env).unwrap();
+        assert_eq!(settings.string("network.mode"), "airgap");
+        let cfg = Arc::new(ConfigRuntime::new_ordered(env, settings).unwrap());
+        let posture = Arc::new(setjoin_boot::run_for_subsystems(subsystems, true).await.unwrap());
+        let path = std::env::temp_dir().join("follower.sock");
+        let socket = UnixDatagram::bind(&path).unwrap();
+        let notify = SdNotify::from_socket(Some(path.to_str().unwrap().to_owned()));
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = http.local_addr().unwrap();
+        let activated = Activated { http: Some(http), ..Activated::default() };
+        let stop = CancellationToken::new();
+        let options = RuntimeOptions::new(subsystems, activated, notify, stop.clone(), posture);
+        let mut host = Box::pin(run_with_options(cfg, options));
+        let mut message = [0;128];
+        tokio::select! {
+            _ = &mut host => panic!("HTTP follower exited before the health check"),
+            () = crate::common::within(async {
+                let n = timeout(Duration::from_secs(20), socket.recv(&mut message)).await.unwrap().unwrap();
+                assert_eq!(&message[..n], b"READY=1");
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+                let mut response = Vec::new();
+                stream.take(4096).read_to_end(&mut response).await.unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert!(response.ends_with(b"\r\n\r\nok\n"));
+            }) => {}
+        }
+        stop.cancel();
+        host.await.expect("HTTP follower shutdown");
+        let n = timeout(Duration::from_secs(1), socket.recv(&mut message)).await.unwrap().unwrap();
+        assert_eq!(&message[..n], b"STOPPING=1");
+        assert_eq!(socket.try_recv(&mut message).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let _released = TcpListener::bind(addr).await.expect("HTTP listener released");
+    });
+}

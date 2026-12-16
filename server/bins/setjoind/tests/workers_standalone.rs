@@ -217,3 +217,138 @@ fn maintenance_checks_injected_worker_without_request_pool() {
         .success());
     assert!(proc.read_stderr().contains("lacks BYPASSRLS"));
 }
+
+// Drain both pipes concurrently, even beyond the assertion buffer. A child
+// must never block shutdown on a full pipe or expose its logs on failure.
+fn read_child_pipe(mut pipe: impl std::io::Read) -> Vec<u8> {
+    use std::io::Read;
+
+    let mut prefix = Vec::new();
+    pipe.by_ref()
+        .take(64 * 1024)
+        .read_to_end(&mut prefix)
+        .unwrap();
+    let excess = std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
+    assert_eq!(excess, 0, "child output exceeded the assertion buffer");
+    prefix
+}
+
+fn observe_child(
+    cmd: &mut Command,
+    exercise: impl FnOnce(common::OwnedChild),
+) -> (Vec<u8>, String) {
+    std::thread::scope(|scope| {
+        // OwnedChild drops before scope exit, so unwind reaps it before joining readers.
+        let mut child = common::OwnedChild::spawn(cmd);
+        let stdout = child.child.stdout.take().unwrap();
+        let stderr = child.child.stderr.take().unwrap();
+        let output = scope.spawn(move || read_child_pipe(stdout));
+        let errors = scope.spawn(move || read_child_pipe(stderr));
+        exercise(child);
+        let stdout = output.join().unwrap();
+        let stderr = errors.join().unwrap();
+        (stdout, String::from_utf8_lossy(&stderr).into_owned())
+    })
+}
+
+pub(super) fn in_fixture_child(case: &str) -> bool {
+    std::env::var("SETJOIN_RUNTIME_FIXTURE_CHILD").as_deref() == Ok(case)
+}
+
+pub(super) fn run_fixture_child(case: &str, configure: impl FnOnce(&mut Command)) -> String {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.env_clear()
+        .args(["--exact", case, "--nocapture", "--test-threads=1"])
+        .env("SETJOIN_RUNTIME_FIXTURE_CHILD", case);
+    configure(&mut cmd);
+    let (stdout, stderr) = observe_child(&mut cmd, |mut child| {
+        let status = child
+            .wait_exit(Duration::from_secs(60))
+            .expect("fixture child did not exit");
+        assert!(status.success(), "{case} failed with {status}");
+    });
+    let stdout = String::from_utf8_lossy(&stdout);
+    assert!(stdout.contains(&format!("test {case} ... ok")));
+    assert!(stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"));
+    assert!(!stdout.contains("-SKIP") && !stderr.contains("-SKIP"));
+    stderr
+}
+
+// Keep the local address unavailable to other services for the entire test.
+pub(super) fn reserved_address() -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
+pub(super) fn configure_runtime(cmd: &mut Command, storage: &tokio::net::TcpSocket) {
+    let app = common::app_db_dsn();
+    cmd.env("DB_DSN", &app)
+        .env("DB_APP_DSN", app)
+        .env("DB_WORKER_DSN", common::worker_db_dsn())
+        .env(
+            "DB_DIRECT_DSN",
+            std::env::var("DB_DIRECT_DSN").expect("fixture direct DSN"),
+        )
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("S3_ENDPOINT", storage.local_addr().unwrap().to_string());
+}
+
+#[test]
+fn selected_work_queue_starts_without_application_listeners_and_drains() {
+    let _serial = crate::worker_supervisor::lock_worker_fixture();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(crate::worker_supervisor::require_empty_arm_queue());
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let storage = reserved_address();
+    let http = reserved_address();
+    let auth = reserved_address();
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=workers")
+        .env("RUST_WORKERS_ON", "work-queue")
+        .env("NOTIFY_SOCKET", path)
+        .env("GATEWAY_LISTEN", http.local_addr().unwrap().to_string())
+        .env("LISTEN_ADDR", auth.local_addr().unwrap().to_string());
+    configure_runtime(&mut cmd, &storage);
+    observe_child(&mut cmd, |mut child| {
+        let messages = common::wait_notify(&notify, &mut child, "READY=1", Duration::from_secs(20));
+        assert_eq!(messages, ["READY=1"]);
+        for socket in [&http, &auth] {
+            assert!(TcpStream::connect_timeout(
+                &socket.local_addr().unwrap(),
+                Duration::from_millis(300)
+            )
+            .is_err());
+        }
+        runtime
+            .block_on(child.finish_checked(&notify))
+            .expect("work queue shutdown");
+    });
+    runtime.block_on(crate::worker_supervisor::require_empty_arm_queue());
+}
+
+#[test]
+fn selected_work_queue_requires_database_before_readiness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=workers")
+        .env("RUST_WORKERS_ON", "work-queue")
+        .env("NOTIFY_SOCKET", path);
+    let (_, stderr) = observe_child(&mut cmd, |mut child| {
+        let status = child
+            .wait_exit(Duration::from_secs(5))
+            .expect("work queue refusal");
+        assert_eq!(status.code(), Some(1));
+    });
+    assert!(stderr
+        .lines()
+        .any(|line| line == "setjoind: DB_DSN is required for work-queue"));
+    assert!(common::drain_notify(&notify).is_empty());
+}
