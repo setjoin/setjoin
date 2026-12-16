@@ -284,3 +284,231 @@ async fn missing_or_partial_credentials_send_anonymous_requests() {
     }
     server.abort();
 }
+
+mod reads {
+    use super::{Arc, Mutex, ObjectStore, Response, S3Store};
+    use crate::common;
+    use http_body_util::BodyExt;
+    use hyper::{Method, Uri};
+    use setjoin_worker_adapters::blob_store::{
+        ObjectRetentionInfo, ObjectVersionEntry, RetentionError, VersionListing,
+    };
+    use std::{future::Future, time::Duration};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    const UNAVAILABLE: &str =
+        "<Error><Code>ServiceUnavailable</Code><Message>try later</Message></Error>";
+
+    type WireRequest = (Method, Uri, usize);
+    struct Requests(Arc<Mutex<Vec<WireRequest>>>);
+
+    // Check the entire transcript in the test task, outside the detached HTTP handler.
+    impl Requests {
+        fn assert_gets(&self, path: &str, queries: &[&[(&str, &str)]]) {
+            let requests = self.0.lock().unwrap();
+            assert_eq!(requests.len(), queries.len(), "{requests:?}");
+            for ((method, uri, bytes), expected) in requests.iter().zip(queries) {
+                assert_eq!(*method, Method::GET);
+                assert_eq!(uri.path(), path);
+                assert_eq!(*bytes, 0);
+                let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .collect::<Vec<_>>();
+                let mut pairs: Vec<(&str, &str)> = query
+                    .iter()
+                    .map(|(k, v)| (k.as_ref(), v.as_ref()))
+                    .collect();
+                pairs.sort_unstable();
+                assert_eq!(pairs, *expected, "{uri}");
+            }
+        }
+    }
+
+    async fn peer(replies: &'static [(u16, &str)]) -> (S3Store, Requests) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let addr = common::fake_upstream(move |request| {
+            let log = log.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = body.collect().await.unwrap().to_bytes().len();
+                let mut log = log.lock().unwrap();
+                let (status, xml) = replies.get(log.len()).copied().unwrap_or((500, ""));
+                log.push((parts.method, parts.uri, bytes));
+                Response::builder()
+                    .status(status)
+                    .body(common::full(xml))
+                    .unwrap()
+            }
+        })
+        .await;
+        let store = S3Store::new(&format!("http://{addr}"), "mailblobs", "", "").unwrap();
+        (store, Requests(seen))
+    }
+
+    async fn within<T>(read: impl Future<Output = T>) -> T {
+        tokio::time::timeout(LIMIT, read)
+            .await
+            .expect("local S3 read timed out")
+    }
+
+    // S3 ListObjectVersions resumes from the returned key and version ID together.
+    // An exact key is also a prefix, so the peer can legitimately return a sibling.
+    const KEY: &str = "reports/A&B";
+    const FIRST: &str = "<ListVersionsResult>
+        <IsTruncated><![CDATA[true]]></IsTruncated>
+        <NextKeyMarker>reports/A&amp;B</NextKeyMarker>
+        <NextVersionIdMarker>v&#43;1</NextVersionIdMarker>
+        <Version><Key>reports/A&amp;B</Key><VersionId>v&#43;1</VersionId>
+        <LastModified>1970-01-01T00:00:09Z</LastModified></Version>
+    </ListVersionsResult>";
+    const LAST: &str = "<ListVersionsResult>
+        <IsTruncated>false</IsTruncated>
+        <Version><Key><![CDATA[reports/A&B]]></Key><VersionId><![CDATA[v/0]]></VersionId>
+        <LastModified>1970-01-01T00:00:01Z</LastModified></Version>
+        <Version><Key>reports/A&amp;B-copy</Key><VersionId>sibling</VersionId>
+        <LastModified>1970-01-01T00:00:03Z</LastModified></Version>
+    </ListVersionsResult>";
+
+    fn version(key: &str, id: &str, seconds: i64) -> ObjectVersionEntry {
+        ObjectVersionEntry {
+            key: key.into(),
+            version_id: id.into(),
+            is_delete_marker: false,
+            last_modified_unix: seconds,
+        }
+    }
+
+    fn assert_pages(requests: &Requests, prefix: &str) {
+        requests.assert_gets(
+            "/mailblobs/",
+            &[
+                &[("prefix", prefix), ("versions", "")],
+                &[
+                    ("key-marker", KEY),
+                    ("prefix", prefix),
+                    ("version-id-marker", "v+1"),
+                    ("versions", ""),
+                ],
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_listing_joins_pages_and_excludes_a_sibling_key() {
+        let (store, requests) = peer(&[(200, FIRST), (200, LAST)]).await;
+        let store = store.with_region("us-east-1".into());
+        let listing = within(store.list_object_versions_exact(KEY, LIMIT))
+            .await
+            .unwrap();
+        assert_eq!(
+            listing,
+            VersionListing::Versioned(vec![version(KEY, "v+1", 9), version(KEY, "v/0", 1)])
+        );
+        assert_pages(&requests, KEY);
+    }
+
+    #[tokio::test]
+    async fn prefix_listing_keeps_siblings_in_page_order() {
+        let (store, requests) = peer(&[(200, FIRST), (200, LAST)]).await;
+        let store = store.with_region("us-east-1".into());
+        let listing = within(store.list_object_versions_prefix("reports/", LIMIT))
+            .await
+            .unwrap();
+        assert_eq!(
+            listing,
+            VersionListing::Versioned(vec![
+                version(KEY, "v+1", 9),
+                version(KEY, "v/0", 1),
+                version("reports/A&B-copy", "sibling", 3),
+            ])
+        );
+        assert_pages(&requests, "reports/");
+    }
+
+    #[tokio::test]
+    async fn empty_version_listing_is_still_versioned() {
+        let (store, requests) = peer(&[(200, "<ListVersionsResult/>")]).await;
+        let store = store.with_region("us-east-1".into());
+        let listing = within(store.list_object_versions_exact(KEY, LIMIT))
+            .await
+            .unwrap();
+        assert_eq!(listing, VersionListing::Versioned(vec![]));
+        requests.assert_gets("/mailblobs/", &[&[("prefix", KEY), ("versions", "")]]);
+    }
+
+    #[tokio::test]
+    async fn failed_second_page_returns_the_storage_error_without_partial_results() {
+        let (store, requests) = peer(&[(200, FIRST), (503, UNAVAILABLE)]).await;
+        let store = store.with_region("us-east-1".into());
+        let error = within(store.list_object_versions_prefix("reports/", LIMIT))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "S3 ListObjectVersions returned HTTP 503 (ServiceUnavailable try later)"
+        );
+        assert_pages(&requests, "reports/");
+    }
+
+    const RETENTION: &[(&str, &str)] = &[("retention", "")];
+
+    #[tokio::test]
+    async fn current_retention_normalizes_mode_and_preserves_timestamp_precision() {
+        let (store, requests) = peer(&[(
+            200,
+            "<Retention><Mode>GOVERNANCE</Mode>\
+            <RetainUntilDate>2035-01-02T03:04:05.125Z</RetainUntilDate></Retention>",
+        )])
+        .await;
+        let store = store.with_region("us-east-1".into());
+        let retention = within(store.object_retention("reports/item")).await;
+        assert_eq!(
+            retention,
+            Ok(Some(ObjectRetentionInfo {
+                mode: "governance".into(),
+                retain_until: "2035-01-02T03:04:05.125Z".into(),
+            }))
+        );
+        requests.assert_gets("/mailblobs/reports/item", &[RETENTION]);
+    }
+
+    #[tokio::test]
+    async fn retention_distinguishes_unconfigured_missing_and_unavailable() {
+        let (store, requests) = peer(&[
+            (
+                404,
+                "<Error><Code>NoSuchObjectLockConfiguration</Code></Error>",
+            ),
+            (404, "<Error><Code>NoSuchKey</Code></Error>"),
+            (503, UNAVAILABLE),
+        ])
+        .await;
+        let store = store.with_region("us-east-1".into());
+        let read = || within(store.object_retention("reports/item"));
+        assert_eq!(read().await, Ok(None));
+        assert_eq!(read().await, Err(RetentionError::NotFound));
+        let failure = read().await;
+        assert!(
+            matches!(failure, Err(RetentionError::Transient(503, _))),
+            "{failure:?}"
+        );
+        requests.assert_gets("/mailblobs/reports/item", &[RETENTION; 3]);
+    }
+
+    #[tokio::test]
+    async fn location_retries_after_failure_and_caches_the_resolved_region() {
+        // S3 GetBucketLocation's legacy EU value denotes eu-west-1.
+        const LOCATED: &str = "<LocationConstraint>EU</LocationConstraint>";
+        let (store, requests) = peer(&[(503, UNAVAILABLE), (200, LOCATED)]).await;
+        let failure = within(store.bucket()).await.err();
+        assert_eq!(
+            failure.as_deref(),
+            Some("S3 bucket location failed: ServiceUnavailable")
+        );
+        for _ in 0..2 {
+            let bucket = within(store.bucket()).await.unwrap();
+            assert_eq!(bucket.region.to_string(), "eu-west-1");
+        }
+        requests.assert_gets("/mailblobs/", &[&[("location", "")], &[("location", "")]]);
+    }
+}
