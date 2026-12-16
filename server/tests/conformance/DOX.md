@@ -9,6 +9,20 @@ unique match and `same` to compare the full result. Subscribe before sending,
 check the audit window and notifications after each call, and release the
 fixture on failure. See the [admin user cases](../../bins/setjoind/tests/admin_identity.rs).
 
+## Notification boundaries
+
+Call [Db::listen](src/harness.rs) before the action under test. After PostgreSQL
+acknowledges `LISTEN` on `DB_DIRECT_DSN`, a separate `DB_WORKER_DSN` connection
+reads the last committed intent ID for that channel and closes. Standalone
+fixtures without a worker use the fixture DSN for this read. Both credentials
+must address the same disposable database. A denied or RLS-filtered read fails
+setup. Only an unrestricted read of an empty channel starts at zero.
+
+Use `drain` with the fixture writer for in-process tests. It publishes later
+intents in order and leaves earlier rows alone. Use `drain_raw` to check
+notifications delivered by a running worker. Neither mode removes events
+already delivered to the listener before checking them.
+
 ## Live DAV clients
 
 Both [CalDAV](caldav/README.md) and [CardDAV](carddav/README.md) run against the
