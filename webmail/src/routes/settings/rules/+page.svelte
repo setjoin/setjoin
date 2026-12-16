@@ -26,6 +26,8 @@
 	// ── Rule-engine vocab (mirrors eval_condition + apply_action in rule_engine.sql) ──
 	const FIELDS = ['from_addr', 'subject', 'body', 'spam_score', 'size_bytes', 'has_attachments', 'sender_domain', 'list_id', 'to_or_cc'] as const;
 	const OPS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'gt', 'lt', 'gt_bytes', 'lt_bytes', 'is_true', 'matches_regex', 'in_list'] as const;
+	const HEADER_FIELDS = new Set<string>(['list_id', 'to_or_cc']);
+	const HEADER_OPS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'matches_regex', 'in_list'] as const;
 	const ACTIONS = ['move_to', 'flag', 'mark_read', 'categorize', 'archive', 'mute_thread', 'delete', 'discard'] as const;
 	const RUN_ON: RunOn[] = ['server', 'client', 'both'];
 
@@ -45,8 +47,26 @@
 
 	let fieldOptions = $derived(FIELDS.map((f) => ({ value: f, label: t(`rules.field.${f}`) })));
 	let opOptions = $derived(OPS.map((o) => ({ value: o, label: t(`rules.op.${o}`) })));
+	let headerOpOptions = $derived(HEADER_OPS.map((o) => ({ value: o, label: t(`rules.op.${o}`) })));
 	let actionOptions = $derived(ACTIONS.map((a) => ({ value: a, label: t(`rules.action.${a}`) })));
 	let runOnOptions = $derived(RUN_ON.map((r) => ({ value: r, label: t(`rules.runOn.${r}`) })));
+
+	function opOptionsFor(field: string) {
+		return HEADER_FIELDS.has(field) ? headerOpOptions : opOptions;
+	}
+
+	function normalizeFieldOp(cond: CondRow, nextField = cond.field) {
+		if (HEADER_FIELDS.has(nextField) && !(HEADER_OPS as readonly string[]).includes(cond.op)) {
+			cond.op = 'contains';
+		}
+	}
+
+	function validConditionRow(cond: CondRow): boolean {
+		if (HEADER_FIELDS.has(cond.field)) {
+			return (HEADER_OPS as readonly string[]).includes(cond.op) && cond.value.trim().length > 0;
+		}
+		return (OPS as readonly string[]).includes(cond.op);
+	}
 
 	// ── Form model (a single param string per action row; mapped to params on save) ──
 	type CondRow = { field: string; op: string; value: string };
@@ -176,6 +196,7 @@
 		for (const c of exceptionOf(r.conditions) ? r.conditions.slice(0, -1) : r.conditions) {
 			if (!c || typeof c !== 'object' || !('field' in c) || !(FIELDS as readonly string[]).includes(c.field)
 				|| !(OPS as readonly string[]).includes(c.op)
+				|| (HEADER_FIELDS.has(c.field) && !(HEADER_OPS as readonly string[]).includes(c.op))
 				|| !Object.keys(c).every(k => ['field', 'op', 'value'].includes(k))
 				|| (c.op === 'is_true' ? c.value !== undefined : typeof c.value !== 'string')) return null;
 			rows.push({ field: c.field, op: c.op, value: String(c.value ?? '') });
@@ -269,6 +290,7 @@
 
 	function previewInput(f: FormModel): RuleReplayInput | null {
 		if (!f.actions.length || f.actions.some(a => paramKeyFor(a.type) && !a.param.trim())) return null;
+		if (f.conditions.some(c => !validConditionRow(c))) return null;
 		return program(f);
 	}
 
@@ -333,6 +355,7 @@
 		if (!form || saving || uncertain || !previewReady) return;
 		if (!form.name.trim()) { error = t('rules.needName'); return; }
 		if (form.actions.length === 0) { error = t('rules.needAction'); return; }
+		if (form.conditions.some(c => !validConditionRow(c))) { error = t('policyReplay.invalid'); return; }
 		const input = toInput(form);
 		const { id } = form;
 		await persist(
@@ -509,8 +532,8 @@
 					<span class="sj-rules-label">{t('rules.conditions')}</span>
 					{#each form.conditions as cond, i (i)}
 						<div class="sj-rules-row">
-							<Select aria-label={t('rules.preview.field')} options={fieldOptions} bind:value={cond.field} />
-							<Select aria-label={t('rules.preview.op')} options={opOptions} bind:value={cond.op} />
+							<Select aria-label={t('rules.preview.field')} options={fieldOptions} bind:value={cond.field} onchange={(e) => normalizeFieldOp(cond, e.currentTarget.value)} />
+							<Select aria-label={t('rules.preview.op')} options={opOptionsFor(cond.field)} bind:value={cond.op} />
 							{#if cond.op !== 'is_true'}
 								<Input aria-label={t('rules.value')} placeholder={t('rules.value')} bind:value={cond.value} />
 							{/if}

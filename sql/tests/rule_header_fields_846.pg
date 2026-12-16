@@ -1,0 +1,292 @@
+-- #846: All 7 header operators on list_id and to_or_cc across replay and live rules,
+-- plus invalid-operator rejection for personal rules.
+BEGIN;
+SELECT plan(36);
+
+SELECT mk_account('hdr846') AS mb \gset
+SELECT user_id AS actor, email AS self_addr FROM public.mailboxes WHERE id = :mb \gset
+
+-- Seed messages covering RFC 2919 list_id normalization, case-insensitive to/cc,
+-- non-matching list_id/recipient rows (for negative ops), and missing-header rows.
+SELECT public.deliver(
+  'raw-list-match', '<m1@hdr846.test>', 'sender@hdr846.test', 'Sender',
+  :'self_addr',
+  '[{"email":"Alice@Target.Test"}]'::jsonb,
+  '[{"email":"Team-CC@Target.Test"}]'::jsonb,
+  '[]'::jsonb,
+  'M1 List Match', NULL, NULL, 'body1', NULL, 100, FALSE,
+  now() - interval '4 hours', 'pass', 'pass', 'pass', 0.0, NULL,
+  p_list_id => 'Engineering Updates <Dev-List.Example.COM>'
+) AS msg_list \gset
+
+SELECT public.deliver(
+  'raw-list-other', '<m2@hdr846.test>', 'sender@hdr846.test', 'Sender',
+  :'self_addr',
+  '[{"email":"Bob@Other.Test"}]'::jsonb,
+  '[]'::jsonb,
+  '[]'::jsonb,
+  'M2 Other Header', NULL, NULL, 'body2', NULL, 100, FALSE,
+  now() - interval '3 hours', 'pass', 'pass', 'pass', 0.0, NULL,
+  p_list_id => '<Announcements.Other.Net>'
+) AS msg_other \gset
+
+SELECT public.deliver(
+  'raw-no-headers', '<m3@hdr846.test>', 'sender@hdr846.test', 'Sender',
+  :'self_addr',
+  '[]'::jsonb,
+  '[]'::jsonb,
+  '[]'::jsonb,
+  'M3 Empty Headers', NULL, NULL, 'body3', NULL, 100, FALSE,
+  now() - interval '2 hours', 'pass', 'pass', 'pass', 0.0, NULL,
+  p_list_id => NULL
+) AS msg_empty \gset
+
+SELECT is(
+  (SELECT list_id FROM public.messages WHERE mailbox_id = :mb AND id = :msg_list),
+  'dev-list.example.com',
+  'deliver() normalizes RFC 2919 display-label list_id to lowercase address token'
+);
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL statement_timeout = '3s';
+
+-- Invalid numeric / boolean operators rejected for both fields (#846 contract).
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_create(%s, %s, 'bad-list-gt', true, 0, 'server',
+    '[{"field":"list_id","op":"gt","value":"1"}]', '[{"type":"archive"}]', false)$q$, :mb, :actor),
+  '22P02', NULL, 'rejects list_id gt'
+);
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_create(%s, %s, 'bad-list-bytes', true, 0, 'server',
+    '[{"field":"list_id","op":"gt_bytes","value":"1"}]', '[{"type":"archive"}]', false)$q$, :mb, :actor),
+  '22P02', NULL, 'rejects list_id gt_bytes'
+);
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_create(%s, %s, 'bad-list-bool', true, 0, 'server',
+    '[{"field":"list_id","op":"is_true","value":"true"}]', '[{"type":"archive"}]', false)$q$, :mb, :actor),
+  '22P02', NULL, 'rejects list_id is_true'
+);
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_create(%s, %s, 'bad-rcpt-lt', true, 0, 'server',
+    '[{"field":"to_or_cc","op":"lt","value":"1"}]', '[{"type":"archive"}]', false)$q$, :mb, :actor),
+  '22P02', NULL, 'rejects to_or_cc lt'
+);
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_create(%s, %s, 'bad-rcpt-bytes', true, 0, 'server',
+    '[{"field":"to_or_cc","op":"lt_bytes","value":"1"}]', '[{"type":"archive"}]', false)$q$, :mb, :actor),
+  '22P02', NULL, 'rejects to_or_cc lt_bytes'
+);
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_create(%s, %s, 'bad-rcpt-bool', true, 0, 'server',
+    '[{"field":"to_or_cc","op":"is_true","value":"true"}]', '[{"type":"archive"}]', false)$q$, :mb, :actor),
+  '22P02', NULL, 'rejects to_or_cc is_true'
+);
+SELECT throws_ok(
+  format($q$SELECT public.rule_personal_replay(%s,
+    '{"field":"to_or_cc","op":"gt_bytes","value":"5"}', '[{"type":"archive"}]')$q$, :mb),
+  '22P02', NULL, 'replay rejects invalid header op'
+);
+
+-- list_id: all 7 valid operators via rule_personal_replay
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"list_id","op":"contains","value":"LIST.EXAMPLE"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay list_id contains matches normalized case-insensitively'
+);
+SELECT is(
+  (SELECT jsonb_agg(m->>'subject' ORDER BY m->>'subject') FROM jsonb_array_elements(
+    public.rule_personal_replay(:mb, '{"field":"list_id","op":"not_contains","value":"dev-list"}', '[{"type":"flag"}]')->'sampleMatches'
+  ) m),
+  '["M2 Other Header"]'::jsonb,
+  'replay list_id not_contains matches present non-matching list_id and excludes NULL list_id'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"list_id","op":"equals","value":"<Dev-List.Example.Com>"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay list_id equals strips brackets case-insensitively'
+);
+SELECT is(
+  (SELECT jsonb_agg(m->>'subject' ORDER BY m->>'subject') FROM jsonb_array_elements(
+    public.rule_personal_replay(:mb, '{"field":"list_id","op":"not_equals","value":"<dev-list.example.com>"}', '[{"type":"flag"}]')->'sampleMatches'
+  ) m),
+  '["M2 Other Header"]'::jsonb,
+  'replay list_id not_equals excludes NULL list_id and exact match'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"list_id","op":"starts_with","value":"DEV-LIST."}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay list_id starts_with matches prefix case-insensitively'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"list_id","op":"matches_regex","value":"^dev-[a-z]+\\.example"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay list_id matches_regex matches normalized token'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"list_id","op":"in_list","value":"other@test, <DEV-LIST.EXAMPLE.COM>"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay list_id in_list normalizes comma-separated list tokens'
+);
+
+-- to_or_cc: all 7 valid operators via rule_personal_replay (To and Cc)
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"contains","value":"team-cc@"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay to_or_cc contains matches Cc address'
+);
+SELECT is(
+  (SELECT jsonb_agg(m->>'subject' ORDER BY m->>'subject') FROM jsonb_array_elements(
+    public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"not_contains","value":"alice@target.test"}', '[{"type":"flag"}]')->'sampleMatches'
+  ) m),
+  '["M2 Other Header"]'::jsonb,
+  'replay to_or_cc not_contains matches non-empty recipients only'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"equals","value":"TEAM-CC@TARGET.TEST"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay to_or_cc equals matches exact Cc address case-insensitively'
+);
+SELECT is(
+  (SELECT jsonb_agg(m->>'subject' ORDER BY m->>'subject') FROM jsonb_array_elements(
+    public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"not_equals","value":"alice@target.test"}', '[{"type":"flag"}]')->'sampleMatches'
+  ) m),
+  '["M2 Other Header"]'::jsonb,
+  'replay to_or_cc not_equals checks every recipient and excludes empty-recipient rows'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"starts_with","value":"alice@"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay to_or_cc starts_with matches To prefix'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"matches_regex","value":"^team-cc@target\\.test$"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay to_or_cc matches_regex matches Cc'
+);
+SELECT is(
+  (public.rule_personal_replay(:mb, '{"field":"to_or_cc","op":"in_list","value":"nobody@x.test, TEAM-CC@TARGET.TEST"}', '[{"type":"flag"}]')->>'matchCount')::int,
+  1, 'replay to_or_cc in_list matches comma-separated addresses'
+);
+
+-- Create persisted rules across all 7 ops (split into two rules: list_id + to_or_cc) and verify live deliver().
+SELECT ok(
+  public.rule_personal_create(:mb, :actor, 'all-7-list-ops', true, 0, 'server',
+    '[
+      {"field":"list_id","op":"contains","value":"example"},
+      {"field":"list_id","op":"not_contains","value":"blocked"},
+      {"field":"list_id","op":"equals","value":"<Dev-List.Example.Com>"},
+      {"field":"list_id","op":"not_equals","value":"<other.list>"},
+      {"field":"list_id","op":"starts_with","value":"dev-list"},
+      {"field":"list_id","op":"matches_regex","value":"^dev-list\\."},
+      {"field":"list_id","op":"in_list","value":"x@y.z, <dev-list.example.com>"}
+    ]'::jsonb,
+    '[{"type":"flag"}]'::jsonb, false
+  ) > 0,
+  'rule_personal_create accepts all 7 valid operators on list_id'
+);
+
+SELECT ok(
+  public.rule_personal_create(:mb, :actor, 'all-7-rcpt-ops', true, 1, 'server',
+    '[
+      {"field":"to_or_cc","op":"contains","value":"target.test"},
+      {"field":"to_or_cc","op":"not_contains","value":"blocked.test"},
+      {"field":"to_or_cc","op":"equals","value":"TEAM-CC@TARGET.TEST"},
+      {"field":"to_or_cc","op":"not_equals","value":"other@target.test"},
+      {"field":"to_or_cc","op":"starts_with","value":"team-cc@"},
+      {"field":"to_or_cc","op":"matches_regex","value":"^team-cc@target"},
+      {"field":"to_or_cc","op":"in_list","value":"other@x.y, team-cc@target.test"}
+    ]'::jsonb,
+    '[{"type":"archive"}]'::jsonb, false
+  ) > 0,
+  'rule_personal_create accepts all 7 valid operators on to_or_cc'
+);
+
+RESET ROLE;
+
+SELECT public.deliver(
+  'raw-live-hit', '<m4@hdr846.test>', 'sender@hdr846.test', 'Sender',
+  :'self_addr',
+  '[{"email":"Primary@Target.Test"}]'::jsonb,
+  '[{"email":"team-cc@target.test"}]'::jsonb,
+  '[]'::jsonb,
+  'M4 Live Hit', NULL, NULL, 'body4', NULL, 100, FALSE,
+  now(), 'pass', 'pass', 'pass', 0.0, NULL,
+  p_list_id => 'List Label <DEV-LIST.EXAMPLE.COM>'
+) AS msg_live_hit \gset
+
+SELECT public.deliver(
+  'raw-live-miss', '<m5@hdr846.test>', 'sender@hdr846.test', 'Sender',
+  :'self_addr',
+  '[{"email":"Primary@Target.Test"}]'::jsonb,
+  '[]'::jsonb,
+  '[]'::jsonb,
+  'M5 Live Miss', NULL, NULL, 'body5', NULL, 100, FALSE,
+  now(), 'pass', 'pass', 'pass', 0.0, NULL,
+  p_list_id => '<other.example.com>'
+) AS msg_live_miss \gset
+
+SELECT is(
+  (SELECT is_flagged FROM public.messages WHERE mailbox_id = :mb AND id = :msg_live_hit),
+  TRUE,
+  'live deliver() flags message matching all 7 list_id operators'
+);
+SELECT is(
+  EXISTS (
+    SELECT 1 FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+     WHERE t.mailbox_id = :mb AND mt.message_id = :msg_live_hit AND t.exclusive_group = 'location'
+  ),
+  FALSE,
+  'live deliver() archives (removes location tag on) message matching all 7 to_or_cc operators'
+);
+SELECT is(
+  (SELECT is_flagged FROM public.messages WHERE mailbox_id = :mb AND id = :msg_live_miss),
+  FALSE,
+  'live deliver() does not flag non-matching message'
+);
+
+-- Verify direct eval_condition parity for empty-candidate negative checks.
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"list_id","op":"not_equals","value":"anything"}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_empty),
+  FALSE, 'eval_condition list_id not_equals returns FALSE when list_id is NULL'
+);
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"list_id","op":"not_contains","value":"anything"}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_empty),
+  FALSE, 'eval_condition list_id not_contains returns FALSE when list_id is NULL'
+);
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"to_or_cc","op":"not_equals","value":"anything@x.test"}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_empty),
+  FALSE, 'eval_condition to_or_cc not_equals returns FALSE when to_addrs and cc_addrs are empty'
+);
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"to_or_cc","op":"not_contains","value":"anything"}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_empty),
+  FALSE, 'eval_condition to_or_cc not_contains returns FALSE when to_addrs and cc_addrs are empty'
+);
+
+-- Cleanup/isolation & counts
+SELECT is(
+  (SELECT count(*)::int FROM public.rules WHERE mailbox_id = :mb),
+  2,
+  'two persisted 7-operator rules exist for mailbox'
+);
+
+-- Re-check blank value returns FALSE in eval_condition
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"list_id","op":"contains","value":"   "}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_live_hit),
+  FALSE, 'eval_condition returns FALSE for blank list_id comparison operand'
+);
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"to_or_cc","op":"contains","value":"   "}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_live_hit),
+  FALSE, 'eval_condition returns FALSE for blank to_or_cc comparison operand'
+);
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"list_id","op":"in_list","value":" , "}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_live_hit),
+  FALSE, 'eval_condition returns FALSE for comma-only list_id in_list operand'
+);
+SELECT is(
+  (SELECT public.eval_condition(m, '{"field":"to_or_cc","op":"in_list","value":"alpha@x, Primary@Target.Test"}'::jsonb)
+     FROM public.messages m WHERE mailbox_id = :mb AND id = :msg_live_hit),
+  TRUE, 'eval_condition to_or_cc in_list matches To address too'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

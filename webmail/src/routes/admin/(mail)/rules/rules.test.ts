@@ -23,6 +23,7 @@ async function renderPage() {
 describe('admin mail rules and DLP workflows', () => {
 	beforeEach(() => {
 		resetStores(); vi.clearAllMocks();
+		api.list.mockReset();
 		api.fetch.mockReset();
 		api.list.mockResolvedValue(listResponse([{ id: 2, name: 'Quarantine secrets', isTransportRule: true, runOn: 'server', priority: 10, enabled: true, conditions: { subject: 'secret' } }]));
 		api.update.mockResolvedValue({}); api.remove.mockResolvedValue({});
@@ -386,5 +387,162 @@ describe('admin mail rules and DLP workflows', () => {
 		api.list.mockResolvedValueOnce(listResponse([]));
 		await renderPage();
 		expect(screen.getByText('No rules configured.')).toBeInTheDocument();
+	});
+
+	it('locks TransportEditor, competing rule controls, forwarding forms, and tabs through PUT and confirming refresh (P1-03)', async () => {
+		let finishUpdate!: () => void;
+		let finishRefresh!: () => void;
+		const ruleRow = {
+			id: 9, name: 'Mail handling', isTransportRule: true, runOn: 'server', priority: 17, enabled: true,
+			conditions: [{ field: 'subject', op: 'contains', value: 'SecretNotice' }], actions: [{ type: 'flag' }]
+		};
+		api.list
+			.mockResolvedValueOnce(listResponse([ruleRow]))
+			.mockImplementationOnce(() => new Promise(resolve => {
+				finishRefresh = () => resolve(listResponse([{ ...ruleRow, name: 'Hold notices' }]));
+			}));
+		api.update.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishUpdate = () => resolve({}); }));
+		await renderPage();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'Owner' } } }) as never);
+
+		// Closed forwarding entry point locks while transport save/refresh is pending, and an already-open
+		// forwarding form also locks across both PUT and confirming refresh phases.
+		const newForwardBtn = await screen.findByRole('button', { name: 'Forward incoming mail' });
+		expect(newForwardBtn).toBeEnabled();
+		await fireEvent.click(newForwardBtn);
+		const forwardAddr = screen.getByLabelText('Forward to') as HTMLInputElement;
+		await fireEvent.input(forwardAddr, { target: { value: 'ops@internal' } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit transport rule' }));
+		const nameInput = screen.getByLabelText('Rule name') as HTMLInputElement;
+		const matchInput = screen.getByLabelText('Match text') as HTMLInputElement;
+		await fireEvent.input(nameInput, { target: { value: 'Hold notices' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+		await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
+
+		const assertAllLocked = async (tableMounted: boolean) => {
+			expect(nameInput).toBeDisabled();
+			expect(matchInput).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Edit as JSON' })).toBeDisabled();
+			expect(forwardAddr).toBeDisabled();
+			expect(screen.getByRole('checkbox', { name: 'Keep the original message' })).toBeDisabled();
+			const forwardSave = screen.getByRole('button', { name: 'Save' });
+			expect(forwardSave).toBeDisabled();
+			const cancelBtns = screen.getAllByRole('button', { name: 'Cancel' });
+			expect(cancelBtns).toHaveLength(2);
+			for (const btn of cancelBtns) expect(btn).toBeDisabled();
+			const dlpTab = screen.getByRole('tab', { name: 'DLP patterns' });
+			expect(dlpTab).toBeDisabled();
+			if (tableMounted) {
+				const ruleSwitch = screen.getByRole('switch');
+				const deleteBtn = screen.getByRole('button', { name: 'Delete rule' });
+				expect(ruleSwitch).toBeDisabled();
+				expect(deleteBtn).toBeDisabled();
+				await fireEvent.click(ruleSwitch);
+				await fireEvent.click(deleteBtn);
+			} else {
+				expect(screen.getByText('Loading rules…')).toBeInTheDocument();
+				expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+				expect(screen.queryByRole('button', { name: 'Delete rule' })).not.toBeInTheDocument();
+			}
+
+			await fireEvent.click(forwardSave);
+			await fireEvent.click(dlpTab);
+			await fireEvent.keyDown(dlpTab, { key: 'ArrowRight' });
+			await fireEvent.keyDown(dlpTab, { key: 'Enter' });
+			expect(api.update).toHaveBeenCalledTimes(1);
+			expect(api.remove).not.toHaveBeenCalled();
+			expect(api.createForward).not.toHaveBeenCalled();
+			expect(screen.getByLabelText('Rule name')).toBeInTheDocument();
+		};
+
+		// Phase 1: PUT pending (table mounted and locked)
+		await assertAllLocked(true);
+
+		// Phase 2: PUT resolved, confirming refresh still pending (skeleton shown; editor, forwarding form, and tabs remain locked)
+		finishUpdate();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		await assertAllLocked(false);
+
+		// Only after confirming refresh settles does the editor close and unlock competing controls.
+		finishRefresh();
+		await waitFor(() => expect(screen.queryByLabelText('Rule name')).not.toBeInTheDocument());
+		expect(screen.getByRole('tab', { name: 'DLP patterns' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Delete rule' })).toBeEnabled();
+		expect(screen.getByLabelText('Forward to')).toBeEnabled();
+	});
+
+	it('disables the Forward incoming mail trigger while transport save and refresh are pending (P1-03)', async () => {
+		let finishSave!: () => void;
+		let finishRefresh!: () => void;
+		api.list
+			.mockResolvedValueOnce(listResponse([{
+				id: 9, name: 'Mail handling', isTransportRule: true, runOn: 'server', priority: 17, enabled: true,
+				conditions: [{ field: 'subject', op: 'contains', value: 'SecretNotice' }], actions: [{ type: 'flag' }]
+			}]))
+			.mockImplementationOnce(() => new Promise(resolve => {
+				finishRefresh = () => resolve(listResponse([]));
+			}));
+		api.update.mockImplementationOnce(() => new Promise<unknown>(resolve => { finishSave = () => resolve({}); }));
+		await renderPage();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'Owner' } } }) as never);
+		const fwdBtn = await screen.findByRole('button', { name: 'Forward incoming mail' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit transport rule' }));
+		await fireEvent.input(screen.getByLabelText('Rule name'), { target: { value: 'Hold notices' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+		await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
+		expect(fwdBtn).toBeDisabled();
+		finishSave();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(fwdBtn).toBeDisabled();
+		finishRefresh();
+		await waitFor(() => expect(fwdBtn).toBeEnabled());
+	});
+
+	it.each([400, 422])('keeps DLP patterns loaded and allows in-place retry after a rejected HTTP %i error (P2-07)', async (status) => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Add pattern' }));
+		const nameInput = screen.getByLabelText('Pattern name');
+		const regexInput = screen.getByLabelText('Regex pattern');
+		await fireEvent.input(nameInput, { target: { value: 'Bad pattern' } });
+		await fireEvent.input(regexInput, { target: { value: '[' } });
+		api.fetch.mockRejectedValueOnce(Object.assign(new Error('invalid regex'), { status }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('The pattern could not be saved.');
+		// Existing list remains visible and editor Save remains enabled for in-place fix & retry.
+		expect(screen.getByText('Credit card')).toBeInTheDocument();
+		const saveBtn = screen.getByRole('button', { name: 'Save' });
+		expect(saveBtn).toBeEnabled();
+		await fireEvent.input(regexInput, { target: { value: 'fixed-regex' } });
+		api.fetch
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(Response.json([
+				{ name: 'Credit card', regex: '\\d{4}', severity: 'critical', enabled: true },
+				{ name: 'Bad pattern', regex: 'fixed-regex', severity: 'medium', enabled: true }
+			]));
+		await fireEvent.click(saveBtn);
+		await waitFor(() => expect(screen.getByText('Bad pattern')).toBeInTheDocument());
+	});
+
+	it('invalidates DLP loaded state on 5xx and network interruptions (P2-07)', async () => {
+		for (const err of [Object.assign(new Error('Server error'), { status: 500 }), new Error('Network failed')]) {
+			api.fetch.mockReset();
+			api.fetch.mockResolvedValueOnce(Response.json([{ name: 'Credit card', regex: '\\d{4}', severity: 'critical', enabled: true }]));
+			const { unmount } = await renderPage();
+			await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Add pattern' }));
+			await fireEvent.input(screen.getByLabelText('Pattern name'), { target: { value: 'Server drop' } });
+			await fireEvent.input(screen.getByLabelText('Regex pattern'), { target: { value: 'abc' } });
+			api.fetch.mockRejectedValueOnce(err);
+			await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+			expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t confirm the saved patterns');
+			expect(screen.queryByText('Credit card')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+			unmount();
+		}
 	});
 });

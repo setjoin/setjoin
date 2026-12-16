@@ -38,6 +38,7 @@
 		&& hasPermission($adminPermissions, 'mail.pipeline'));
 	let forwarding = $state(false);
 	let transport = $state<AdminRule | null>();
+	let transportSaving = $state(false);
 	const canEditTransport = $derived(hasPermission($adminPermissions, 'mail.pipeline'));
 	let editingRule = $state<AdminRule | null>(null);
 	let forwardAddress = $state('');
@@ -47,7 +48,7 @@
 	let forwardErrorNode = $state<HTMLElement>();
 
 	function openForward(row: AdminRule | null) {
-		if (!canForward) return;
+		if (!canForward || transportSaving) return;
 		const action = Array.isArray(row?.actions) ? row.actions.find(a => a?.type === 'forward_to') : null;
 		editingRule = row;
 		forwardAddress = action?.params?.address ?? '';
@@ -58,7 +59,7 @@
 
 	async function saveForward(event: SubmitEvent) {
 		event.preventDefault();
-		if (!canForward || !forwarding || forwardSaving) return;
+		if (!canForward || !forwarding || forwardSaving || transportSaving) return;
 		const row = editingRule;
 		forwardSaving = true;
 		forwardError = '';
@@ -165,6 +166,14 @@
 		}
 	}
 
+	function httpStatus(err: unknown): number | undefined {
+		if (typeof err === 'object' && err !== null && 'status' in err) {
+			const s = (err as { status?: unknown }).status;
+			if (typeof s === 'number' && Number.isFinite(s)) return s;
+		}
+		return undefined;
+	}
+
 	async function replacePatterns(rows: DlpPattern[]): Promise<boolean> {
 		if (!canWriteDlp) return false;
 		dlpSaving = true;
@@ -173,11 +182,19 @@
 				method: 'PUT',
 				body: JSON.stringify(rows)
 			});
-			if (!res.ok) throw new Error();
+			if (!res.ok) {
+				throw Object.assign(new Error(), { status: res.status });
+			}
 			await loadDLP();
 			return true;
-		} catch {
-			// A lost response leaves the replacement outcome unknown.
+		} catch (err) {
+			const status = httpStatus(err);
+			if (status !== undefined && status >= 400 && status < 500) {
+				// Deterministic 4xx validation/conflict leaves existing list & editor loaded for retry.
+				if (editingPattern === undefined) dlpError = t('policyReplay.dlpFailed');
+				return false;
+			}
+			// A lost or 5xx response leaves the replacement outcome unknown.
 			dlpLoaded = false;
 			dlpError = t('policyReplay.dlpLoadFailed');
 			return false;
@@ -228,14 +245,14 @@
 	}
 
 	function selectTab(id: string) {
-		if (id === tab || (id !== 'rules' && id !== 'dlp')) return;
+		if (id === tab || transportSaving || dlpSaving || (id !== 'rules' && id !== 'dlp')) return;
 		editingPattern = undefined;
 		tab = id;
 		if (tab === 'dlp' && !dlpSaving) void loadDLP();
 	}
 
 	async function toggleRule(r: AdminRule) {
-		if (toggling.has(r.id)) return;
+		if (transportSaving || toggling.has(r.id)) return;
 		toggling = new Set([...toggling, r.id]);
 		try {
 			await adminRuleUpdate(r.id, { enabled: !r.enabled });
@@ -250,6 +267,7 @@
 	}
 
 	async function removeRule(id: number) {
+		if (transportSaving) return;
 		try {
 			await adminRuleDelete(id);
 			await refreshRules();
@@ -280,7 +298,7 @@
 </header>
 
 <h2 class="sr-only">{tab === 'rules' ? 'Mailbox and transport rules' : 'Data-loss-prevention patterns'}</h2>
-<Tabs items={TAB_ITEMS} active={tab} onChange={selectTab} />
+<Tabs items={TAB_ITEMS} active={tab} disabled={transportSaving || dlpSaving} onChange={selectTab} />
 
 {#if error}
 	<p class="rules-error" role="alert">{error}</p>
@@ -289,13 +307,13 @@
 {#if tab === 'rules'}
 	{#if canEditTransport}
 		{#if transport !== undefined}
-			<TransportEditor rule={transport} close={() => transport = undefined} saved={refreshRules} />
+			<TransportEditor rule={transport} close={() => transport = undefined} saved={refreshRules} onBusyChange={busy => (transportSaving = busy)} />
 		{:else}
 			<Button size="sm" onclick={() => transport = null}>{t('policyReplay.newRule')}</Button>
 		{/if}
 	{/if}
 	{#if canForward && !forwarding}
-		<Button size="sm" onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
+		<Button size="sm" disabled={transportSaving} onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
 	{/if}
 	{#if canForward && forwarding}
 		<Card title={editingRule ? t('rules.forwardEdit') : t('rules.forwardIncoming')}>
@@ -303,13 +321,13 @@
 				<form class="forward-form" onsubmit={saveForward}>
 					<p>{t('rules.forwardMailbox', { mailbox: primaryAccount?.name || $jmapSession?.username || primary })}</p>
 					{#if !editingRule}<p>{t('rules.forwardNewMail')}</p>{/if}
-					<Input label={t('rules.forwardTo')} type="text" inputmode="email" required bind:value={forwardAddress} disabled={forwardSaving}/>
-					<Checkbox label={t('rules.forwardKeep')} checked={keepOriginal} onchange={e => keepOriginal = e.currentTarget.checked} disabled={forwardSaving}/>
+					<Input label={t('rules.forwardTo')} type="text" inputmode="email" required bind:value={forwardAddress} disabled={forwardSaving || transportSaving}/>
+					<Checkbox label={t('rules.forwardKeep')} checked={keepOriginal} onchange={e => keepOriginal = e.currentTarget.checked} disabled={forwardSaving || transportSaving}/>
 					<p>{t('rules.forwardRemoval')}</p>
 					{#if forwardError}<p role="alert" tabindex="-1" bind:this={forwardErrorNode}>{forwardError}</p>{/if}
 					<div>
-						<Button type="submit" size="sm" disabled={forwardSaving}>{t('common.save')}</Button>
-						<Button type="button" variant="ghost" size="sm" onclick={() => forwarding = false} disabled={forwardSaving}>{t('common.cancel')}</Button>
+						<Button type="submit" size="sm" disabled={forwardSaving || transportSaving}>{t('common.save')}</Button>
+						<Button type="button" variant="ghost" size="sm" onclick={() => { if (!forwardSaving && !transportSaving) forwarding = false; }} disabled={forwardSaving || transportSaving}>{t('common.cancel')}</Button>
 					</div>
 				</form>
 			{/snippet}
@@ -341,17 +359,17 @@
 						{:else if col.key === 'priority'}
 							{r.priority}
 						{:else if col.key === 'enabled'}
-							<Switch checked={r.enabled} onchange={() => toggleRule(r)} disabled={toggling.has(r.id) || !hasPermission($adminPermissions, 'mail.pipeline')} />
+							<Switch checked={r.enabled} onchange={() => toggleRule(r)} disabled={transportSaving || toggling.has(r.id) || !hasPermission($adminPermissions, 'mail.pipeline')} />
 						{:else if col.key === 'conditions'}
 							<code class="cond-code">{formatConditions(r.conditions)}</code>
 						{:else if col.key === 'actions'}
 							{#if r.isTransportRule && canEditTransport}
-								<Button size="sm" variant="ghost" disabled={transport !== undefined} onclick={() => transport = r}>{t('policyReplay.editRule')}</Button>
+								<Button size="sm" variant="ghost" disabled={transport !== undefined || transportSaving} onclick={() => transport = r}>{t('policyReplay.editRule')}</Button>
 							{/if}
 							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
-								<Button size="sm" variant="ghost" onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
+								<Button size="sm" variant="ghost" disabled={transportSaving} onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
 							{/if}
-							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={!hasPermission($adminPermissions, 'mail.pipeline')} onclick={() => removeRule(r.id)}>
+							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={transportSaving || !hasPermission($adminPermissions, 'mail.pipeline')} onclick={() => removeRule(r.id)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}

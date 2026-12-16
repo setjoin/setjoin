@@ -60,6 +60,22 @@ describe('Tabs', () => {
 		expect(screen.getByRole('tablist')).toBeInTheDocument();
 	});
 
+	it('disables inactive tabs while keeping active tab visually selected and blocking click/keyboard switching when disabled', async () => {
+		const onChange = vi.fn();
+		render(Tabs, { items, active: 'rules', disabled: true, onChange });
+		const activeTab = screen.getByRole('tab', { name: /Rules/ });
+		const historyTab = screen.getByRole('tab', { name: /History/ });
+		const settingsTab = screen.getByRole('tab', { name: 'Settings' });
+		expect(activeTab).toHaveAttribute('aria-selected', 'true');
+		expect(activeTab).not.toBeDisabled();
+		expect(historyTab).toBeDisabled();
+		expect(settingsTab).toBeDisabled();
+		await fireEvent.click(activeTab);
+		await fireEvent.click(historyTab);
+		await fireEvent.keyDown(historyTab, { key: 'Enter' });
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
 	it('wires semantic active/pressed tokens with zero base-palette reads or press-scale', () => {
 		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'Tabs.svelte'), 'utf-8');
 		expect(src).toMatch(/\.tab:active/);

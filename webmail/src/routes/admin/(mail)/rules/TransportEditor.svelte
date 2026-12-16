@@ -10,14 +10,19 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { createTransportRule, type TransportDraft } from '$lib/admin/policy-replay';
 
-	let { rule, close, saved }: {
+	let { rule, close, saved, onBusyChange }: {
 		rule: AdminRule | null;
 		close: () => void;
 		saved: () => Promise<void>;
+		onBusyChange?: (busy: boolean) => void;
 	} = $props();
 	const initial = untrack(() => rule);
 	let name = $state(initial?.name ?? '');
 	let saving = $state(false);
+	$effect(() => {
+		onBusyChange?.(saving);
+		return () => onBusyChange?.(false);
+	});
 	let failed = $state(false);
 	let dirty = $state(false);
 	const guard = useUnsavedGuard(() => dirty);
@@ -62,8 +67,8 @@
 			else await createTransportRule(name.trim(), draft);
 			dirty = false;
 			showToast(t(initial ? 'rules.updated' : 'rules.created'));
-			close();
 			await saved();
+			close();
 		} catch {
 			failed = true;
 		} finally {
@@ -74,32 +79,34 @@
 
 <Card title={t(initial ? 'policyReplay.editRule' : 'policyReplay.newRule')}>
 	{#snippet children()}
-		<form class="editor" onsubmit={save} oninput={() => { dirty = true; failed = false; }}>
-			<Input label={t('policyReplay.name')} required maxlength={200} bind:value={name} />
-			{#if custom}
-				<p>{t('policyReplay.jsonHint')}</p>
-				<Textarea label={t('policyReplay.jsonConditions')} required rows={6} maxlength={65536} bind:value={conditions} />
-				<Textarea label={t('policyReplay.jsonActions')} required rows={4} maxlength={65536} bind:value={program} />
-				{#if !draft}<p role="alert">{t('policyReplay.invalid')}</p>{/if}
-			{:else}
-				<div class="fields">
-					<Select label={t('policyReplay.field')} bind:value={field}
-						options={fields.map(key => ({ value: key, label: t((['list_id', 'to_or_cc'].includes(key) ? 'policyReplay.' : 'rules.field.') + key) }))} />
-					<Select label={t('policyReplay.operator')} bind:value={op}
-						options={operators.map(key => ({ value: key, label: t('rules.op.' + key) }))} />
-					<Input label={t('policyReplay.text')} required maxlength={1000} bind:value />
-					<Select label={t('policyReplay.action')} bind:value={action}
-						options={actions.map(key => ({ value: key, label: t((['archive', 'mute_thread', 'discard'].includes(key) ? 'policyReplay.' : 'rules.action.') + key) }))} />
+		<form class="editor" onsubmit={save} oninput={() => { if (!saving) { dirty = true; failed = false; } }}>
+			<fieldset class="editor" disabled={saving}>
+				<Input label={t('policyReplay.name')} required maxlength={200} bind:value={name} />
+				{#if custom}
+					<p>{t('policyReplay.jsonHint')}</p>
+					<Textarea label={t('policyReplay.jsonConditions')} required rows={6} maxlength={65536} bind:value={conditions} />
+					<Textarea label={t('policyReplay.jsonActions')} required rows={4} maxlength={65536} bind:value={program} />
+					{#if !draft}<p role="alert">{t('policyReplay.invalid')}</p>{/if}
+				{:else}
+					<div class="fields">
+						<Select label={t('policyReplay.field')} bind:value={field}
+							options={fields.map(key => ({ value: key, label: t((['list_id', 'to_or_cc'].includes(key) ? 'policyReplay.' : 'rules.field.') + key) }))} />
+						<Select label={t('policyReplay.operator')} bind:value={op}
+							options={operators.map(key => ({ value: key, label: t('rules.op.' + key) }))} />
+						<Input label={t('policyReplay.text')} required maxlength={1000} bind:value />
+						<Select label={t('policyReplay.action')} bind:value={action}
+							options={actions.map(key => ({ value: key, label: t((['archive', 'mute_thread', 'discard'].includes(key) ? 'policyReplay.' : 'rules.action.') + key) }))} />
+					</div>
+					<div><Button type="button" variant="ghost" size="sm" onclick={editProgram}>{t('policyReplay.editProgram')}</Button></div>
+				{/if}
+				<PolicyPreview {draft} />
+				{#if !initial}<p>{t('policyReplay.newDisabled')}</p>{/if}
+				{#if failed}<p role="alert">{t('policyReplay.saveFailed')}</p>{/if}
+				<div>
+					<Button type="submit" size="sm" disabled={!draft || !name.trim() || saving}>{t('rules.save')}</Button>
+					<Button type="button" variant="ghost" size="sm" onclick={close} disabled={saving}>{t('common.cancel')}</Button>
 				</div>
-				<div><Button type="button" variant="ghost" size="sm" onclick={editProgram}>{t('policyReplay.editProgram')}</Button></div>
-			{/if}
-			<PolicyPreview {draft} />
-			{#if !initial}<p>{t('policyReplay.newDisabled')}</p>{/if}
-			{#if failed}<p role="alert">{t('policyReplay.saveFailed')}</p>{/if}
-			<div>
-				<Button type="submit" size="sm" disabled={!draft || !name.trim() || saving}>{t('rules.save')}</Button>
-				<Button type="button" variant="ghost" size="sm" onclick={close} disabled={saving}>{t('common.cancel')}</Button>
-			</div>
+			</fieldset>
 		</form>
 	{/snippet}
 </Card>

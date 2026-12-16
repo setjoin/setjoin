@@ -15,10 +15,11 @@
 		items: TabItem[];
 		/** id of the active tab. */
 		active: string;
+		disabled?: boolean;
 		onChange?: (id: string) => void;
 	}
 
-	let { items, active, onChange }: Props = $props();
+	let { items, active, disabled = false, onChange }: Props = $props();
 </script>
 
 <div class="tabs" role="tablist">
@@ -27,9 +28,10 @@
 			type="button"
 			role="tab"
 			aria-selected={active === item.id}
+			disabled={disabled && active !== item.id}
 			class="tab"
 			class:tab--active={active === item.id}
-			onclick={() => onChange?.(item.id)}
+			onclick={() => { if (!disabled) onChange?.(item.id); }}
 		>
 			{item.label}
 			{#if item.count != null}
@@ -76,6 +78,10 @@
 	.tab:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
+	}
+	.tab:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
 	}
 	.tab--active {
 		color: var(--text-accent);
