@@ -152,7 +152,9 @@ restart.
   [Backup tests](bins/mailctl/tests/backup.rs) share a host-wide lock.
 - [HTTP lifecycle tests](bins/setjoind/tests/http_lifecycle.rs) verify that
   shutdown closes the listener, lets active responses finish and limits
-  the drain to 30 seconds. Packaging owns socket activation.
+  the drain to 30 seconds. [First-request tests](bins/setjoind/tests/tls_front/handoff.rs)
+  check the shared 500 ms allowance for accepted sockets across TLS, HTTP/1
+  and HTTP/2. Packaging owns socket activation.
 
 ## Session GUC requirements
 

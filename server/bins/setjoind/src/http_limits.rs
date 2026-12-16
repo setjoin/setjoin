@@ -57,6 +57,7 @@ struct Deadlines {
 #[derive(Clone)]
 struct State {
     next_id: u64,
+    first_http1_bytes: bool,
     requests: std::collections::BTreeMap<u64, Deadlines>,
     idle_since: Instant,
     header: Option<Instant>,
@@ -76,6 +77,7 @@ impl Activity {
             limits,
             state: watch::channel(State {
                 next_id: 0,
+                first_http1_bytes: false,
                 requests: Default::default(),
                 idle_since: Instant::now(),
                 header: Some(Instant::now() + limits.read),
@@ -117,6 +119,15 @@ impl Activity {
         )
     }
 
+    /// Already-used connections need no grace, even after their last
+    /// response finished. A partial HTTP/1 header keeps its read deadline.
+    pub(crate) async fn ready_to_drain(&self, deadline: Instant) -> bool {
+        let mut state = self.state.subscribe();
+        let _ = tokio::time::timeout_at(deadline, state.wait_for(|s| s.next_id != 0)).await;
+        let current = state.borrow();
+        current.next_id != 0 || current.first_http1_bytes
+    }
+
     fn input(&self, http2: bool) {
         self.state.send_if_modified(|state| {
             if http2 {
@@ -126,6 +137,10 @@ impl Activity {
                 } else {
                     false
                 }
+            } else if state.next_id == 0 && !state.first_http1_bytes {
+                // The first header's timer already runs from connection setup.
+                state.first_http1_bytes = true;
+                true
             } else if state.header.is_none()
                 && state
                     .requests
@@ -211,6 +226,10 @@ pub(crate) struct ActiveRequest {
     id: u64,
 }
 impl ActiveRequest {
+    pub(crate) fn is_first(&self) -> bool {
+        self.id == 0
+    }
+
     /// Extend this request's write deadline by `limits.write` from now.
     /// Used by long-lived `text/event-stream` responses whenever a frame
     /// (including `: keepalive\n\n`) is delivered so healthy idle SSE streams
@@ -324,14 +343,20 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for HttpIo<S> {
                     let remaining = PREFACE.len() - self.prefix.len();
                     self.prefix
                         .extend_from_slice(&input[..input.len().min(remaining)]);
-                    if !PREFACE.starts_with(&self.prefix) {
-                        self.http2 = Some(false);
-                    } else if self.prefix.len() == PREFACE.len() {
-                        self.http2 = Some(true);
+                    if self.http2.is_none() {
+                        if !PREFACE.starts_with(&self.prefix) {
+                            self.http2 = Some(false);
+                        } else if self.prefix.len() == PREFACE.len() {
+                            self.http2 = Some(true);
+                        }
                     }
                 }
-                self.activity
-                    .input(self.http2 == Some(true) && self.prefix.len() == PREFACE.len());
+                // A partial H2 preface is still subject to the read timer.
+                if let Some(h2) = self.http2 {
+                    if !h2 || self.prefix.len() == PREFACE.len() {
+                        self.activity.input(h2);
+                    }
+                }
             }
         }
         result

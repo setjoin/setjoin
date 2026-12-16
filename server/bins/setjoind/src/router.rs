@@ -19,6 +19,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use setjoin_edge_contract::routes::{is_auth_path, match_mux, Scope, Target};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::time::{timeout_at, Instant};
 
 /// Gateway-local liveness path; outside the registered route prefixes.
 pub const HEALTH_PATH: &str = "/_gateway/healthz";
@@ -27,6 +29,20 @@ pub const PUBLIC_HEALTHZ_PATH: &str = "/healthz";
 
 /// Allow active HTTP requests 30 seconds to finish on shutdown.
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// The old host can accept a socket just before the parent takes over.
+const FIRST_REQUEST_GRACE: Duration = Duration::from_millis(500);
+
+type Drain = watch::Receiver<Option<Instant>>;
+type Listeners = watch::Sender<Option<Instant>>;
+
+async fn first_request_deadline(drain: &mut Drain) -> Instant {
+    // TLS and HTTP share the same deadline. A handshake can already have
+    // observed the notification before the HTTP connection subscribes to it.
+    let Ok(start) = drain.wait_for(Option::is_some).await else {
+        return Instant::now();
+    };
+    start.map_or_else(Instant::now, |at| at + FIRST_REQUEST_GRACE)
+}
 
 pub struct Config {
     /// How long the auth upstream may take to send response headers before the client
@@ -48,6 +64,9 @@ struct Shared {
     edge_limit: Option<jmap::limit::EdgeLimit>,
     http_limits: http_limits::HttpLimits,
     connections: Arc<tokio::sync::Semaphore>,
+    // Both listeners use the same routes. Keep them live until every listener
+    // stopped accepting and every admitted transport began its first request.
+    listeners: tokio::sync::Mutex<std::sync::Weak<Listeners>>,
     search_runtime: Option<Arc<setjoin_search::SearchRuntime>>,
     search_facade: Option<Arc<search_facade::GatewaySearchFacade>>,
 }
@@ -91,6 +110,7 @@ impl Gateway {
                 connections: Arc::new(tokio::sync::Semaphore::new(
                     http_limits::HttpLimits::default().max_connections,
                 )),
+                listeners: Default::default(),
                 search_runtime: None,
                 search_facade: None,
             }),
@@ -162,7 +182,7 @@ impl Gateway {
         self.serve_until(listener, std::future::pending()).await
     }
 
-    /// Stops accepting on shutdown and drains active HTTP connections for 30 seconds.
+    /// Shutdown stops all listeners on this gateway and drains active requests for up to 30 seconds.
     pub async fn serve_until(self, listener: TcpListener, shutdown: impl Future<Output = ()>) {
         self.serve_connections(listener, None, shutdown).await
     }
@@ -184,14 +204,26 @@ impl Gateway {
         shutdown: impl Future<Output = ()>,
     ) {
         tokio::pin!(shutdown);
+        // Only overlapping listeners share a stop signal. A retained Gateway
+        // can serve a new listener after the previous generation has exited.
+        let draining = {
+            let mut listeners = self.shared.listeners.lock().await;
+            listeners.upgrade().unwrap_or_else(|| {
+                let next = Arc::new(watch::channel(None).0);
+                *listeners = Arc::downgrade(&next);
+                next
+            })
+        };
+        let mut accepting = draining.subscribe();
         if let Some(gate) = &self.shared.routes.policy_gate {
             gate.initialize().await;
         }
-        let (draining, _) = tokio::sync::watch::channel(false);
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let accepted = tokio::select! {
+                biased;
                 () = &mut shutdown => break,
+                _ = accepting.wait_for(Option::is_some) => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 accepted = listener.accept() => accepted,
             };
@@ -218,10 +250,15 @@ impl Gateway {
                 let _active = served_stats::Connection::open();
                 match tls {
                     Some(frontend) => {
+                        let handshake = frontend.accept(stream);
+                        tokio::pin!(handshake);
                         let accepted = tokio::select! {
                             biased;
-                            _ = drain.changed() => return,
-                            accepted = frontend.accept(stream) => accepted,
+                            until = first_request_deadline(&mut drain) => {
+                                let Ok(result) = timeout_at(until, &mut handshake).await else { return };
+                                result
+                            }
+                            accepted = &mut handshake => accepted,
                         };
                         let Ok(stream) = accepted else { return };
                         let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
@@ -242,12 +279,26 @@ impl Gateway {
             });
         }
         drop(listener);
-        self.shared.routes.shutdown();
-        let _ = draining.send(true);
-        if let Some(gate) = &self.shared.routes.policy_gate {
-            gate.shutdown().await;
-        }
-        if tokio::time::timeout(HTTP_DRAIN_TIMEOUT, async {
+        let mut start = Instant::now();
+        let first = draining.send_if_modified(|signal| {
+            if let Some(at) = signal {
+                start = *at;
+                return false;
+            }
+            *signal = Some(start);
+            true
+        });
+        drop(accepting);
+        if timeout_at(start + HTTP_DRAIN_TIMEOUT, async {
+            if first {
+                // One receiver per accept loop and admitted socket. They
+                // leave on graceful shutdown, early error or cancellation.
+                let _ = timeout_at(start + FIRST_REQUEST_GRACE, draining.closed()).await;
+                self.shared.routes.shutdown();
+                if let Some(gate) = &self.shared.routes.policy_gate {
+                    gate.shutdown().await;
+                }
+            }
             while connections.join_next().await.is_some() {}
         })
         .await
@@ -263,7 +314,7 @@ async fn serve_http_connection<S>(
     shared: Arc<Shared>,
     peer: SocketAddr,
     stream: S,
-    mut drain: tokio::sync::watch::Receiver<bool>,
+    mut drain: Drain,
     tls_http2: Option<bool>,
     peer_certificate: Option<setjoin_tls::PeerCertificate>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -275,10 +326,20 @@ async fn serve_http_connection<S>(
     let cancel = tokio_util::sync::CancellationToken::new();
     let _cancel = cancel.clone().drop_guard();
     let service_activity = activity.clone();
+    // Hyper can queue a stream before polling its service future. Carry the
+    // first dispatch through response headers so route teardown cannot pass
+    // it. The listener's original deadline still caps this wait.
+    let dispatch = Arc::new(drain.clone());
+    let first_service = Arc::downgrade(&dispatch);
     let svc = service_fn(move |req: Request<Incoming>| {
         let shared = shared.clone();
         use hyper::body::Body as _;
         let (active, reading) = service_activity.start(req.body().is_end_stream());
+        let until_response = if active.is_first() {
+            first_service.upgrade()
+        } else {
+            None
+        };
         let mut req = req.map(|body| {
             http_limits::RequestBody::new(body.map_err(Into::into).boxed(), reading).boxed()
         });
@@ -292,6 +353,7 @@ async fn serve_http_connection<S>(
                 response = handle(&shared, peer, req, tls_http2.is_some()) => response,
                 _ = cancel.cancelled() => return Err::<Response<Body>, std::io::Error>(std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP connection deadline")),
             };
+            drop(until_response);
             if tls_http2.is_some() {
                 response
                     .headers_mut()
@@ -345,13 +407,28 @@ async fn serve_http_connection<S>(
         svc,
     );
     tokio::pin!(connection);
+    let expired = activity.expired();
+    tokio::pin!(expired);
+    let graceful = tokio::select! {
+        biased;
+        _ = &mut expired => return,
+        graceful = async {
+            let deadline = first_request_deadline(&mut drain).await;
+            activity.ready_to_drain(deadline).await
+        } => graceful,
+        _ = &mut connection => return,
+    };
+    drop(drain);
+    drop(dispatch);
+    if !graceful {
+        // No HTTP/1 header or dispatched request. Hyper's H2 GOAWAY
+        // handshake can otherwise wait on a peer that never sends data.
+        return;
+    }
+    connection.as_mut().graceful_shutdown();
     tokio::select! {
+        _ = &mut expired => {}
         _ = &mut connection => {}
-        _ = activity.expired() => {}
-        _ = drain.changed() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
-        }
     }
 }
 

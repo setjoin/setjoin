@@ -162,8 +162,14 @@ positive revocations. The separate protocol registry retains revocations until
 expiry. The composed `PolicyRuntime` obtains its snapshot reader from its
 existing `WorkerPool` and owns that reader's refresh lifecycle.
 The HTTP listener accepts HTTP/1.1 (including upgrades) and HTTP/2 prior knowledge
-(h2c, #413) through the same dispatch and client identity seam. HTTP shutdown
-stops acceptance and drains active requests for up to 30 s.
+(h2c, #413) through the same dispatch and client identity seam. Shutdown
+stops both accept loops. An already admitted connection has up to 500 ms
+from the first stop signal to finish TLS and start its first request.
+HTTP/1 headers in progress retain their read deadline. Used connections
+enter graceful shutdown immediately. Both listeners share the route
+shutdown notification and the original 30 s limit. The host still ends
+cooperative settlement after 25 s. The [handoff tests](tests/tls_front/handoff.rs)
+cover first requests, silent peers and the parent listener queue.
 Native TLS and the live certificate/ticket consumers are wired in #413;
 see [HTTPS runtime](#https-runtime-413) and the [transport contract](../../crates/tls/DOX.md).
 `--version` prints the Cargo package version without starting the server.
