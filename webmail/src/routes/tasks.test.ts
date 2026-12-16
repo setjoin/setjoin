@@ -1,8 +1,11 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
+import { settled } from 'svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { tasks, viewMode, searchText, statusFilter } from '$lib/stores/tasks';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
+import { TasksActionCoordinator } from '$lib/tasks/actionCoordinator.svelte';
 import TasksPage from './tasks/+page.svelte';
 
 function createControlledPromise() {
@@ -24,7 +27,7 @@ describe('Tasks Page - Loading States', () => {
 		deleteCalls = 0;
 	}
 
-	function setupFetch(tasksList: any[] = [], interceptSave = true, interceptDelete = true) {
+	function setupFetch(tasksList: any[] = [], interceptSave = true, interceptDelete = true, queryIds?: () => Promise<string[]>) {
 		vi.stubGlobal('fetch', vi.fn(async (_input: any, _init?: any) => {
 			const url = typeof _input === 'string' ? _input : _input.toString();
 
@@ -63,7 +66,8 @@ describe('Tasks Page - Loading States', () => {
 			for (const mc of methodCalls) {
 				const [name, _args, callId] = mc;
 				if (name === 'Task/query') {
-					responses.push([name, { ids: tasksList.map((t: any) => t.id), total: tasksList.length, position: tasksList.length }, callId]);
+					const ids = queryIds ? await queryIds() : tasksList.map((t: any) => t.id);
+					responses.push([name, { ids, total: ids.length, position: ids.length }, callId]);
 				} else if (name === 'Task/get') {
 					responses.push([name, { list: tasksList, state: 's1' }, callId]);
 				} else if (name === 'Session') {
@@ -98,6 +102,63 @@ describe('Tasks Page - Loading States', () => {
 		setupFetch([]);
 		const { container } = await renderAsUser(TasksPage);
 		expect(container).toBeTruthy();
+	});
+
+	it.each(['empty result', 'error'])('closes a confirmed create and preserves a synced card and newer draft after a stale %s', async (outcome) => {
+		// Observe the real post-save refresh so the final assertions run after its error handling.
+		const create = vi.spyOn(TasksActionCoordinator.prototype, 'create');
+		onTestFinished(() => { create.mockRestore(); });
+		const created = { id: 't42', title: 'Slow lock', status: 'needs-action', priority: 0 };
+		const rows: typeof created[] = [];
+		const held = Promise.withResolvers<void>();
+		let reads = 0;
+		setupFetch(rows, true, true, async () => {
+			if (++reads !== 2) return rows.map((row) => row.id);
+			await held.promise;
+			if (outcome === 'error') throw new Error('Superseded Task/query failed');
+			return [];
+		});
+		viewMode.set('kanban');
+		const { container } = await renderAsUser(TasksPage);
+		await waitFor(() => expect(reads).toBe(1));
+		await screen.findByText('No tasks. Create your first task.');
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const title = screen.getByLabelText('Title');
+		await fireEvent.input(title, { target: { value: created.title } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(saveCalls).toBe(1));
+		expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+		await fireEvent.submit(title.closest('form')!);
+		rows.push(created);
+		saveCtrl.resolve(Response.json({ methodResponses: [['Task/set', { created: { k1: { id: created.id } } }, '0']] }));
+		try {
+			await waitFor(() => expect(reads).toBe(2));
+			const sync = getWebmailSyncCoordinator('member');
+			sync.handleReconnect();
+			await sync.flush();
+			const cardTitle = await screen.findByRole('heading', { name: created.title });
+			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New task' })).toBeNull());
+			expect(container.querySelectorAll('.task-card')).toHaveLength(1);
+			expect(saveCalls).toBe(1);
+			expect(reads).toBe(3);
+			// A new editor can already own this card while the older read is pending.
+			await fireEvent.click(cardTitle);
+			await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Newer draft' } });
+		} finally {
+			held.resolve();
+		}
+		expect(create).toHaveBeenCalledTimes(1);
+		const saved = await create.mock.results[0].value;
+		await expect(saved.refresh).resolves.toBeUndefined();
+		await settled();
+		expect(container.querySelectorAll('.task-card')).toHaveLength(1);
+		expect(screen.getByRole('heading', { name: created.title })).toBeInTheDocument();
+		expect(screen.getByRole('dialog', { name: 'Edit task' })).toBeInTheDocument();
+		expect(screen.getByLabelText('Title')).toHaveValue('Newer draft');
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(reads).toBe(3);
+		expect(saveCalls).toBe(1);
 	});
 
 	it('disables Save button and shows loading text during task save', async () => {

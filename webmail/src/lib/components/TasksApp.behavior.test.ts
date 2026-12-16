@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
+import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 import TasksApp from './TasksApp.svelte';
 
 const h = vi.hoisted(() => {
@@ -181,6 +182,183 @@ describe('TasksApp behavior', () => {
 		expect(screen.queryByText('Newer team refresh failed')).toBeNull();
 	});
 
+	async function openDraft(title: string) {
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const dialog = screen.getByRole('dialog', { name: 'New task' });
+		await fireEvent.input(within(dialog).getByLabelText('Title'), { target: { value: title } });
+		return within(dialog);
+	}
+
+	it('closes a confirmed create before the read returns and keeps board and new draft errors separate', async () => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const commit = Promise.withResolvers<string>();
+		const refresh = Promise.withResolvers<void>();
+		h.createTask.mockReturnValueOnce(commit.promise);
+		h.loadTasks.mockReturnValueOnce(refresh.promise);
+		const draft = await openDraft('First task');
+		await fireEvent.click(draft.getByRole('button', { name: 'Save' }));
+		expect(draft.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+		await fireEvent.submit(draft.getByLabelText('Title').closest('form')!);
+		expect(h.createTask).toHaveBeenCalledTimes(1);
+		commit.resolve('13');
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		try {
+			await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'New task' })).toBeNull());
+			const next = await openDraft('Second task');
+			expect(next.getByRole('button', { name: 'Save' })).toBeEnabled();
+			h.createTask.mockRejectedValueOnce(new Error('quota reached'));
+			await fireEvent.click(next.getByRole('button', { name: 'Save' }));
+			await next.findByText('quota reached');
+		} finally {
+			refresh.reject(new Error('board refresh failed'));
+		}
+		const boardAlert = await screen.findByText('board refresh failed');
+		expect(boardAlert.closest('[role="dialog"]')).toBeNull();
+		const next = within(screen.getByRole('dialog', { name: 'New task' }));
+		expect(next.getByLabelText('Title')).toHaveValue('Second task');
+		expect(next.getByRole('alert')).toHaveTextContent('quota reached');
+		expect(next.getByRole('alert')).toHaveFocus();
+		expect(h.createTask).toHaveBeenCalledTimes(2);
+		expect(h.loadTasks).toHaveBeenCalledTimes(2);
+	});
+
+	it('retains a current shared-list refresh error after another dialog opens and closes', async () => {
+		h.activeView.set({ kind: 'list', listId: 'team' });
+		h.taskLists.set([{ id: 'team', name: 'Team', role: 'owner', members: [
+			{ email: 'alice@example.test', displayName: 'Alice' }, { email: 'bob@example.test' },
+		] }]);
+		h.createListTask.mockResolvedValueOnce('14');
+		const refresh = Promise.withResolvers<boolean>();
+		h.refreshListTaskTarget.mockReturnValueOnce(refresh.promise);
+		render(TasksApp);
+		const first = await openDraft('Team task');
+		await fireEvent.click(first.getByRole('button', { name: 'Save' }));
+		try {
+			await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'New task' })).toBeNull());
+			const later = await openDraft('Later');
+			await fireEvent.click(later.getByRole('button', { name: 'Cancel' }));
+		} finally {
+			refresh.reject(new Error('team board unavailable'));
+		}
+		expect(await screen.findByRole('alert')).toHaveTextContent('team board unavailable');
+		expect(h.createListTask).toHaveBeenCalledTimes(1);
+		expect(h.refreshListTaskTarget).toHaveBeenCalledTimes(1);
+		// A later successful read of that board clears its previous error.
+		h.createListTask.mockResolvedValueOnce('15');
+		h.refreshListTaskTarget.mockResolvedValueOnce(true);
+		const next = await openDraft('Assigned task');
+		await fireEvent.change(next.getByLabelText('Assignee'), { target: { value: 'bob@example.test' } });
+		await fireEvent.click(next.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+		expect(h.createListTask).toHaveBeenLastCalledWith('team', expect.objectContaining({
+			title: 'Assigned task', assigneeEmail: 'bob@example.test',
+		}), false);
+		expect(h.refreshListTaskTarget).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps an unconfirmed create busy until its one refresh settles, then preserves the draft', async () => {
+		h.createTask.mockResolvedValueOnce(undefined);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const refresh = Promise.withResolvers<void>();
+		h.loadTasks.mockReturnValueOnce(refresh.promise);
+		const draft = await openDraft('Unconfirmed');
+		await fireEvent.change(draft.getByLabelText('Parent task'), { target: { value: parent.id } });
+		const item = draft.getByPlaceholderText('Add an item');
+		await fireEvent.input(item, { target: { value: 'Keep my checklist' } });
+		await fireEvent.keyDown(item, { key: 'Enter' });
+		expect(h.createTask).not.toHaveBeenCalled();
+		await fireEvent.click(draft.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		try {
+			expect(draft.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+			await fireEvent.submit(draft.getByLabelText('Title').closest('form')!);
+			expect(h.createTask).toHaveBeenCalledTimes(1);
+		} finally {
+			refresh.resolve();
+		}
+		expect(await draft.findByRole('alert')).toHaveTextContent('Task creation was not confirmed');
+		expect(draft.getByLabelText('Title')).toHaveValue('Unconfirmed');
+		expect(draft.getByLabelText('Parent task')).toHaveValue(parent.id);
+		expect(draft.getByDisplayValue('Keep my checklist')).toBeInTheDocument();
+		expect(draft.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(h.loadTasks).toHaveBeenCalledTimes(2);
+	});
+
+	it('does not refresh a list from a component unmounted before the create was acknowledged', async () => {
+		h.activeView.set({ kind: 'list', listId: 'team' });
+		const commit = Promise.withResolvers<string>();
+		h.createListTask.mockReturnValueOnce(commit.promise);
+		const view = render(TasksApp);
+		const first = await openDraft('Team task');
+		await fireEvent.click(first.getByRole('button', { name: 'Save' }));
+		expect(h.createListTask).toHaveBeenCalledTimes(1);
+		view.unmount();
+		commit.resolve('14');
+		await commit.promise;
+		await settled();
+		expect(h.refreshListTaskTarget).not.toHaveBeenCalled();
+	});
+
+	it.each(['confirmed', 'rejected'])('ignores a %s create after session teardown', async (outcome) => {
+		const commit = Promise.withResolvers<string>();
+		h.createTask.mockReturnValueOnce(commit.promise);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const draft = await openDraft('First session');
+		await fireEvent.click(draft.getByRole('button', { name: 'Save' }));
+		expect(draft.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+		resetWebmailSyncRuntimeForTests();
+		if (outcome === 'confirmed') commit.resolve('13');
+		else commit.reject(new Error('previous session'));
+		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull());
+		expect(h.loadTasks).toHaveBeenCalledTimes(1);
+		expect(screen.queryByText('previous session')).toBeNull();
+		expect(screen.getByLabelText('Title')).toHaveValue('First session');
+	});
+
+	it('does not close a later draft when the dismissed creation is confirmed', async () => {
+		const commit = Promise.withResolvers<string>();
+		h.createTask.mockReturnValueOnce(commit.promise);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const first = await openDraft('Dismissed');
+		await fireEvent.click(first.getByRole('button', { name: 'Save' }));
+		await fireEvent.click(first.getByRole('button', { name: 'Cancel' }));
+		await openDraft('Current');
+		commit.resolve('13');
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+		expect(screen.getByLabelText('Title')).toHaveValue('Current');
+		expect(h.createTask).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['session reset', 'session disposed'])('invalidates in-progress create reads after %s', async (event) => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const refresh = Promise.withResolvers<void>();
+		let mayPublish!: () => boolean;
+		h.loadTasks.mockImplementationOnce((_filter, opts: { isCurrent: () => boolean }) => {
+			mayPublish = opts.isCurrent;
+			return refresh.promise;
+		});
+		const draft = await openDraft('Old read');
+		await fireEvent.click(draft.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		try {
+			expect(mayPublish()).toBe(true);
+			const session = getWebmailSyncCoordinator('member');
+			if (event === 'session reset') session.resetSession();
+			else session.dispose();
+			expect(mayPublish()).toBe(false);
+		} finally {
+			refresh.reject(new Error('obsolete board error'));
+		}
+		await settled();
+		expect(screen.queryByText('obsolete board error')).toBeNull();
+	});
+
 	it('keeps a stale shared-list completion scoped to its captured target', async () => {
 		let resolveCreate!: (value: string) => void;
 		h.activeView.set({ kind: 'list', listId: 'list-a' });
@@ -194,7 +372,8 @@ describe('TasksApp behavior', () => {
 		resolveCreate('new-list-task');
 
 		await vi.waitFor(() => expect(h.refreshListTaskTarget).toHaveBeenCalledTimes(1));
-		expect(h.refreshListTaskTarget).toHaveBeenCalledWith('list-a');
+		expect(h.refreshListTaskTarget).toHaveBeenCalledWith('list-a', expect.any(Function));
+		expect(h.refreshListTaskTarget.mock.calls[0][1]()).toBe(true);
 		expect(h.createListTask).toHaveBeenCalledWith('list-a', expect.objectContaining({ title: 'List work' }), false);
 		expect(screen.getByRole('dialog', { name: 'New task' })).toBeTruthy();
 	});

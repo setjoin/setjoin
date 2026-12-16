@@ -148,6 +148,32 @@ describe('TasksActionCoordinator', () => {
 		expect(coordinator.isTaskBusy(personal, 'task-a')).toBe(false);
 	});
 
+	it('coalesces only until the create ID is known and keeps the old read independent', async () => {
+		const adapter = makeAdapter();
+		const write = deferred<string>();
+		const read = deferred();
+		adapter.create.mockReturnValueOnce(write.promise).mockResolvedValueOnce('second');
+		adapter.refresh.mockReturnValueOnce(read.promise);
+		const coordinator = new TasksActionCoordinator(adapter);
+		const first = coordinator.create(personal, { title: 'First' });
+		expect(coordinator.create(personal, { title: 'First' })).toBe(first);
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+		expect(coordinator.isTaskBusy(personal, 'new')).toBe(true);
+		expect(adapter.refresh).not.toHaveBeenCalled();
+		write.resolve('first');
+		try {
+			await vi.waitFor(() => expect(coordinator.isTaskBusy(personal, 'new')).toBe(false));
+			expect(adapter.refresh).toHaveBeenCalledTimes(1);
+			expect((await first).value).toBe('first');
+			const second = await coordinator.create(personal, { title: 'Second' });
+			expect(second.value).toBe('second');
+			expect(adapter.create).toHaveBeenCalledTimes(2);
+			expect(adapter.refresh).toHaveBeenCalledTimes(2);
+		} finally {
+			read.resolve();
+		}
+	});
+
 	it('does not claim create success when the adapter returns no new identity', async () => {
 		const adapter = makeAdapter();
 		adapter.create.mockResolvedValue(undefined);
@@ -164,7 +190,7 @@ describe('TasksActionCoordinator', () => {
 		const coordinator = new TasksActionCoordinator(adapter);
 		const completion = await coordinator.create(personal, { title: 'A' });
 		expect(completion.value).toBe('new-task-id');
-		expect(completion.refreshError).toEqual(new Error('refresh offline'));
+		await expect(completion.refresh).resolves.toEqual(new Error('refresh offline'));
 		expect(adapter.create).toHaveBeenCalledTimes(1);
 		expect(adapter.refresh).toHaveBeenCalledTimes(1);
 	});
