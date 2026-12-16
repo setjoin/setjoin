@@ -17,6 +17,8 @@ mod plan;
 pub(crate) use files::ancestry;
 pub(crate) use files::{active_path, managed, receipt};
 pub(crate) use plan::{legacy_source, Active, PackagePlan};
+#[cfg(test)]
+pub(crate) use plan::{test_legacy_source_read_only, test_signed_legacy_candidate};
 type Result<T> = std::result::Result<T, String>;
 const MAX: u64 = 8 << 20;
 
@@ -277,14 +279,17 @@ fn host_trust() -> Result<Trust> {
     )
 }
 
-fn read_signed(dir: &Path, name: &str, trust: &Trust) -> Result<Vec<u8>> {
-    let raw = files::read(&dir.join(name), MAX)?;
+fn read_signed_mode(dir: &Path, name: &str, trust: &Trust, require_root: bool) -> Result<Vec<u8>> {
+    let raw = files::read_checked(&dir.join(name), MAX, require_root)?;
     authenticate(
         trust,
         &raw,
-        &files::read(&dir.join(format!("{name}.sig")), 64 << 10)?,
+        &files::read_checked(&dir.join(format!("{name}.sig")), 64 << 10, require_root)?,
     )?;
     Ok(raw)
+}
+fn read_signed(dir: &Path, name: &str, trust: &Trust) -> Result<Vec<u8>> {
+    read_signed_mode(dir, name, trust, true)
 }
 fn read_advisory(root: &Path, trust: &Trust, release: &Release) -> Result<Option<Advisory>> {
     if !files::exists(&root.join("advisory.json"))?
@@ -318,12 +323,16 @@ impl Package {
             false,
         )
     }
-    pub(super) fn read(root: PathBuf, candidate: bool) -> Result<Self> {
-        let trust = host_trust()?;
-        let bytes = read_signed(&root, "release.json", &trust)?;
+    pub(super) fn read_mode(
+        root: PathBuf,
+        candidate: bool,
+        trust: &Trust,
+        require_root: bool,
+    ) -> Result<Self> {
+        let bytes = read_signed_mode(&root, "release.json", trust, require_root)?;
         let release: Release = strict(&bytes)?;
         release.validate(candidate)?;
-        files::verify(&root, &release, candidate)?;
+        files::verify_mode(&root, &release, candidate, require_root)?;
         lifetime(
             &release.published_at,
             &release.expires_at,
@@ -331,7 +340,7 @@ impl Package {
             !candidate,
         )?;
         let advisory = if candidate {
-            read_advisory(&root, &trust, &release).unwrap_or_else(|_| {
+            read_advisory(&root, trust, &release).unwrap_or_else(|_| {
                 eprintln!("Ignoring invalid release advisory");
                 None
             })
@@ -344,6 +353,9 @@ impl Package {
             digest: digest(&bytes),
             advisory,
         })
+    }
+    pub(super) fn read(root: PathBuf, candidate: bool) -> Result<Self> {
+        Self::read_mode(root, candidate, &host_trust()?, true)
     }
     pub fn admit(root: PathBuf) -> Result<Self> {
         let result = Self::read(root.clone(), true).and_then(|mut p| {

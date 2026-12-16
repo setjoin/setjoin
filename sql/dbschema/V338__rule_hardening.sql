@@ -1567,7 +1567,7 @@ BEGIN
             IF v_cand_target IS NOT NULL
                AND NOT COALESCE(p_is_transport, v_cand_transport)
                AND NOT (v_cand_target = ANY(v_locked_mailboxes)) THEN
-                IF EXISTS (SELECT 1 FROM public.mailboxes WHERE id = v_cand_target) THEN
+                IF NOT v_has_pipeline THEN
                     RAISE insufficient_privilege USING MESSAGE = 'not authorized for target mailbox';
                 END IF;
                 RAISE EXCEPTION 'mailbox not found'

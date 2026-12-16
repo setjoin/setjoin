@@ -356,11 +356,11 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
         "no policy, filename, error detail or message text in audits"
     );
     db.execute(
-        "DELETE FROM messages WHERE mailbox_id=$1 AND message_id=$2",
-        &[&mb, &subject],
+        "DELETE FROM messages WHERE mailbox_id=$1 AND message_id IN ($2, $3)",
+        &[&mb, &subject, &format!("num-{mb}")],
     )
     .await
-    .map(|n| assert_eq!(n, 1, "replay must not discard"))
+    .map(|n| assert_eq!(n, 2, "replay must not discard"))
     .unwrap();
 }
 

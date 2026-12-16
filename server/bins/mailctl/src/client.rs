@@ -114,6 +114,12 @@ impl Api {
             http: Client::builder().build().map_err(|e| e.to_string())?,
         })
     }
+    #[cfg(test)]
+    pub(super) fn at_server_with_token(server: &str, token: &str) -> Result<Self, String> {
+        let mut api = Self::at_server(server)?;
+        api.token = token.into();
+        Ok(api)
+    }
     pub fn load() -> Result<Self, String> {
         let path = account_home().join(".mailctl/config.yaml");
         let cfg: Config = match std::fs::read(&path) {

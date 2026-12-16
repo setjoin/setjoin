@@ -1131,19 +1131,19 @@ async fn cross_owner_transfer_vs_personal_create_respects_99_rule_cap_and_no_dea
     .catch_unwind()
     .await;
 
-    let _ = owner
+    let role_assign_res = owner
         .execute(
             "DELETE FROM public.admin_role_assignments WHERE user_id = $1",
             &[&a.user],
         )
         .await;
-    let _ = owner
+    let role_group_res = owner
         .execute(
             "DELETE FROM public.admin_role_groups WHERE name = $1",
             &[&role_name],
         )
         .await;
-    let _ = owner
+    let notify_res = owner
         .execute(
             "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2)",
             &[
@@ -1152,12 +1152,115 @@ async fn cross_owner_transfer_vs_personal_create_respects_99_rule_cap_and_no_dea
             ],
         )
         .await;
-    let _ = fixture::remove(&owner, &b).await;
-    let _ = fixture::remove(&owner, &a).await;
+    let rm_b = fixture::remove(&owner, &b).await;
+    let rm_a = fixture::remove(&owner, &a).await;
     match result {
-        Ok(res) => res,
+        Ok(res) => {
+            res?;
+            role_assign_res?;
+            role_group_res?;
+            notify_res?;
+            rm_b?;
+            rm_a?;
+            Ok(())
+        }
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn assert_retry_releases_high_lock_and_holds_low_lock(
+    owner: &Client,
+    locker: &mut Client,
+    contender: &mut Client,
+    probe: &Client,
+    contender_pid: i32,
+    mb_high: i64,
+    mb_low: i64,
+    rule_id: i64,
+    sql: &str,
+    uid: i64,
+) -> Result<(), BoxError> {
+    let lock_tx = locker.transaction().await?;
+    lock_tx
+        .query_one(
+            "SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE",
+            &[&mb_high],
+        )
+        .await?;
+
+    let contender_tx = contender.transaction().await?;
+    {
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&uid, &rule_id];
+        let fut = contender_tx.query_one(sql, &params);
+        tokio::pin!(fut);
+        let mut blocked = false;
+        let mut early_res = None;
+        for _ in 0..40 {
+            tokio::select! {
+                res = &mut fut => {
+                    early_res = Some(res);
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    let wait_type: Option<String> = owner
+                        .query_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1", &[&contender_pid])
+                        .await?
+                        .get(0);
+                    if wait_type.as_deref() == Some("Lock") {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            early_res.is_none() && blocked,
+            "expected contender ({sql}) to block on mb_high"
+        );
+        lock_tx
+            .execute(
+                "UPDATE public.rules SET mailbox_id = $1 WHERE id = $2",
+                &[&mb_low, &rule_id],
+            )
+            .await?;
+        lock_tx.commit().await?;
+        let converged = fut.await?.get::<_, bool>(0);
+        assert!(
+            converged,
+            "expected subtransaction retry convergence for {sql}"
+        );
+    }
+
+    // While contender_tx stays OPEN after retry, mb_high must ALREADY be lockable
+    // (stale lock rolled back by savepoint) and mb_low must STILL be locked (55P03).
+    let high_unlocked: i64 = probe
+        .query_one(
+            "SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE NOWAIT",
+            &[&mb_high],
+        )
+        .await
+        .map_err(|e| format!("mb_high stale lock was retained across retry: {e}"))?
+        .get(0);
+    assert_eq!(high_unlocked, mb_high);
+
+    let low_err = probe
+        .query_one(
+            "SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE NOWAIT",
+            &[&mb_low],
+        )
+        .await
+        .unwrap_err();
+    let low_db_err = low_err
+        .as_db_error()
+        .ok_or("expected db lock_not_available error on mb_low")?;
+    assert_eq!(
+        low_db_err.code().code(),
+        "55P03",
+        "expected mb_low to remain locked while contender_tx is open: {low_db_err:?}"
+    );
+
+    contender_tx.commit().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1185,11 +1288,10 @@ async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
 
     let result = std::panic::AssertUnwindSafe(async {
         let mut locker = db.connect().await?;
-        let contender = db.connect().await?;
+        let mut contender = db.connect().await?;
+        let probe = db.connect().await?;
         let contender_pid: i32 = contender.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
 
-        // 1. Force rule_config_update through the subtransaction retry branch after a concurrent
-        // high->low mailbox move while contender is blocked waiting on mb_high.
         let upd_rule: i64 = owner
             .query_one(
                 "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
@@ -1199,52 +1301,25 @@ async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
             )
             .await?
             .get(0);
-        {
-            let tx = locker.transaction().await?;
-            tx.query_one("SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE", &[&mb_high])
-                .await?;
-            let (uid, mb_dst) = (a.user, mb_high);
-            let upd_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&uid, &upd_rule];
-            let upd_fut = contender.query_one(
-                "SELECT public.rule_config_update($1, $2, NULL, 'Retried Rename', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-                &upd_params,
-            );
-            tokio::pin!(upd_fut);
-            let mut blocked = false;
-            let mut early_res = None;
-            for _ in 0..40 {
-                tokio::select! {
-                    res = &mut upd_fut => {
-                        early_res = Some(res);
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
-                        let wait_type: Option<String> = owner
-                            .query_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1", &[&contender_pid])
-                            .await?
-                            .get(0);
-                        if wait_type.as_deref() == Some("Lock") {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            assert!(early_res.is_none() && blocked, "expected rule_config_update to block on mb_high");
-            tx.execute("UPDATE public.rules SET mailbox_id = $1 WHERE id = $2", &[&mb_low, &upd_rule])
-                .await?;
-            tx.commit().await?;
-            assert!(mb_dst == mb_high);
-            let ok = upd_fut.await?.get::<_, bool>(0);
-            assert!(ok, "rule_config_update should converge via subtransaction retry after scope move");
-            let updated_row = owner
-                .query_one("SELECT mailbox_id, name FROM public.rules WHERE id = $1", &[&upd_rule])
-                .await?;
-            assert_eq!(updated_row.get::<_, i64>(0), mb_low);
-            assert_eq!(updated_row.get::<_, String>(1), "Retried Rename");
-        }
+        assert_retry_releases_high_lock_and_holds_low_lock(
+            &owner,
+            &mut locker,
+            &mut contender,
+            &probe,
+            contender_pid,
+            mb_high,
+            mb_low,
+            upd_rule,
+            "SELECT public.rule_config_update($1, $2, NULL, 'Retried Rename', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            a.user,
+        )
+        .await?;
+        let updated_row = owner
+            .query_one("SELECT mailbox_id, name FROM public.rules WHERE id = $1", &[&upd_rule])
+            .await?;
+        assert_eq!(updated_row.get::<_, i64>(0), mb_low);
+        assert_eq!(updated_row.get::<_, String>(1), "Retried Rename");
 
-        // 2. Force rule_config_delete through the subtransaction retry branch after a concurrent high->low move.
         let del_rule: i64 = owner
             .query_one(
                 "INSERT INTO public.rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
@@ -1254,56 +1329,31 @@ async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
             )
             .await?
             .get(0);
-        {
-            let tx = locker.transaction().await?;
-            tx.query_one("SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE", &[&mb_high])
-                .await?;
-            let uid = a.user;
-            let del_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&uid, &del_rule];
-            let del_fut = contender.query_one(
-                "SELECT public.rule_config_delete($1, $2)",
-                &del_params,
-            );
-            tokio::pin!(del_fut);
-            let mut blocked = false;
-            let mut early_res = None;
-            for _ in 0..40 {
-                tokio::select! {
-                    res = &mut del_fut => {
-                        early_res = Some(res);
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
-                        let wait_type: Option<String> = owner
-                            .query_one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1", &[&contender_pid])
-                            .await?
-                            .get(0);
-                        if wait_type.as_deref() == Some("Lock") {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            assert!(early_res.is_none() && blocked, "expected rule_config_delete to block on mb_high");
-            tx.execute("UPDATE public.rules SET mailbox_id = $1 WHERE id = $2", &[&mb_low, &del_rule])
-                .await?;
-            tx.commit().await?;
-            let deleted = del_fut.await?.get::<_, bool>(0);
-            assert!(deleted, "rule_config_delete should converge via subtransaction retry after scope move");
-            let remaining: i64 = owner
-                .query_one("SELECT count(*) FROM public.rules WHERE id = $1", &[&del_rule])
-                .await?
-                .get(0);
-            assert_eq!(remaining, 0);
-        }
+        assert_retry_releases_high_lock_and_holds_low_lock(
+            &owner,
+            &mut locker,
+            &mut contender,
+            &probe,
+            contender_pid,
+            mb_high,
+            mb_low,
+            del_rule,
+            "SELECT public.rule_config_delete($1, $2)",
+            a.user,
+        )
+        .await?;
+        let remaining: i64 = owner
+            .query_one("SELECT count(*) FROM public.rules WHERE id = $1", &[&del_rule])
+            .await?
+            .get(0);
+        assert_eq!(remaining, 0);
 
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
     .await;
 
-    let _ = owner
+    let notify_res = owner
         .execute(
             "DELETE FROM public.notify_intents WHERE channel = 'sync' AND payload IN ($1, $2)",
             &[
@@ -1312,18 +1362,25 @@ async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
             ],
         )
         .await;
-    let _ = owner
+    let audit_res = owner
         .batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; \
              DELETE FROM public.mailbox_audit_log WHERE mailbox_id = {mb_high}; COMMIT;"
         ))
         .await;
-    let _ = owner
+    let mb_res = owner
         .execute("DELETE FROM public.mailboxes WHERE id = $1", &[&mb_high])
         .await;
-    let _ = fixture::remove(&owner, &a).await;
+    let rm_a = fixture::remove(&owner, &a).await;
     match result {
-        Ok(res) => res,
+        Ok(res) => {
+            res?;
+            notify_res?;
+            audit_res?;
+            mb_res?;
+            rm_a?;
+            Ok(())
+        }
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }

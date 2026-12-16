@@ -81,6 +81,184 @@ pub(crate) fn legacy_source() -> Result<Option<Active>> {
     legacy_source_in(&path, true, || Package::read(directory("")?, true))
 }
 
+#[cfg(test)]
+pub(crate) fn test_signed_legacy_candidate(
+    base_dir: &Path,
+    version_id: &str,
+) -> Result<(PathBuf, PathBuf, Trust, String)> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::os::unix::fs::PermissionsExt;
+
+    let legacy_dir = base_dir.join("legacy-v335");
+    let cand_dir = base_dir.join("candidate-signed");
+    std::fs::create_dir_all(&legacy_dir).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&legacy_dir, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+    let legacy_bin = legacy_dir.join("setjoind");
+    std::fs::write(&legacy_bin, b"leg-bin\n").map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&legacy_bin, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+    let legacy_tree_hash = files::legacy_hash_mode(&legacy_dir, false)?;
+
+    std::fs::create_dir_all(cand_dir.join("webmail/_app")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(cand_dir.join("sql/dbschema")).map_err(|e| e.to_string())?;
+    for dir in [
+        cand_dir.as_path(),
+        cand_dir.join("webmail").as_path(),
+        cand_dir.join("webmail/_app").as_path(),
+        cand_dir.join("sql").as_path(),
+        cand_dir.join("sql/dbschema").as_path(),
+    ] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let machine: u16 = match std::env::consts::ARCH {
+        "x86_64" => 62,
+        "aarch64" => 183,
+        "loongarch64" => 258,
+        other => return Err(format!("unsupported test arch {other}")),
+    };
+    let mut elf = vec![0u8; 64];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[18..20].copy_from_slice(&machine.to_le_bytes());
+    let ver_json = format!(r#"{{"version":"{version_id}"}}"#).into_bytes();
+    let idx_html = b"<!doctype html><html>setjoin</html>".to_vec();
+    let rep_json = serde_json::to_vec(&json!({
+        "schemaVersion": 1,
+        "buildId": version_id,
+        "parameters": {"gzip": {"level": 9, "mtime": 0}, "brotli": {"quality": 5}},
+        "assets": [
+            {
+                "path": "/_app/version.json",
+                "identityBytes": ver_json.len(),
+                "identitySha256": digest(&ver_json),
+                "representations": {}
+            },
+            {
+                "path": "/index.html",
+                "identityBytes": idx_html.len(),
+                "identitySha256": digest(&idx_html),
+                "representations": {}
+            }
+        ]
+    }))
+    .map_err(|e| e.to_string())?;
+
+    let mut pkg_files: Vec<(String, Vec<u8>, u32)> = vec![
+        ("mailctl".into(), elf.clone(), 0o755),
+        ("setjoind".into(), elf, 0o755),
+        ("webmail/_app/version.json".into(), ver_json, 0o644),
+        ("webmail/index.html".into(), idx_html, 0o644),
+        (
+            "webmail/static-representations.v1.json".into(),
+            rep_json,
+            0o644,
+        ),
+    ];
+    let head = MIGRATIONS.last().ok_or("empty migrations")?.0;
+    let mut mig_records = Vec::new();
+    for &(ver, file, sql) in MIGRATIONS.iter().filter(|m| m.0 > 335 && m.0 <= head) {
+        let sha = digest(sql.as_bytes());
+        mig_records.push(json!({
+            "version": ver,
+            "file": file,
+            "sha256": sha,
+            "impact": "additive"
+        }));
+        pkg_files.push((
+            format!("sql/dbschema/{file}"),
+            sql.as_bytes().to_vec(),
+            0o644,
+        ));
+    }
+
+    let mut file_records = Vec::new();
+    for (rel, body, mode) in &pkg_files {
+        let p = cand_dir.join(rel);
+        std::fs::write(&p, body).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(*mode))
+            .map_err(|e| e.to_string())?;
+        file_records.push(json!({
+            "path": rel,
+            "size": body.len(),
+            "sha256": digest(body),
+            "mode": format!("{mode:04o}"),
+        }));
+    }
+
+    let release_doc = json!({
+        "format": "setjoin.package.v1",
+        "version": version_id,
+        "sourceCommit": "a".repeat(40),
+        "channels": ["community"],
+        "os": "linux",
+        "arch": match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            "loongarch64" => "loong64",
+            other => other,
+        },
+        "publishedAt": "2020-01-01T00:00:00Z",
+        "expiresAt": "2099-01-01T00:00:00Z",
+        "minimumFreeBytes": 0,
+        "schemaFloor": 335,
+        "schemaVersion": head,
+        "registrySha256": COMPILED_REGISTRY_DIGEST,
+        "migrations": mig_records,
+        "majorBoundaries": [],
+        "webmailBuildId": version_id,
+        "files": file_records,
+        "legacySources": [{
+            "sourceReleaseId": "2027.7.0",
+            "schemaVersion": 335,
+            "treeSha256": legacy_tree_hash,
+        }],
+    });
+    let rel_bytes = serde_json::to_vec(&release_doc).map_err(|e| e.to_string())?;
+    let mut keys_json = Vec::new();
+    let mut sigs_json = Vec::new();
+    for i in [1u8, 2u8] {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[i; 32]).map_err(|e| e.to_string())?;
+        keys_json.push(json!({
+            "id": i.to_string(),
+            "algorithm": "ed25519",
+            "public_key": STANDARD_NO_PAD.encode(kp.public_key().as_ref()),
+            "test_only": true,
+        }));
+        sigs_json.push(json!({
+            "keyId": i.to_string(),
+            "signature": STANDARD_NO_PAD.encode(kp.sign(&rel_bytes).as_ref()),
+        }));
+    }
+    let trust_raw = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "purpose": "release",
+        "keys": keys_json,
+    }))
+    .map_err(|e| e.to_string())?;
+    let trust = roots(&trust_raw, true)?;
+    let sig_bytes = serde_json::to_vec(&sigs_json).map_err(|e| e.to_string())?;
+    for (name, bytes) in [("release.json", rel_bytes), ("release.json.sig", sig_bytes)] {
+        let p = cand_dir.join(name);
+        std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok((legacy_dir, cand_dir, trust, legacy_tree_hash))
+}
+
+#[cfg(test)]
+pub(crate) fn test_legacy_source_read_only(
+    legacy_dir: &Path,
+    cand_dir: &Path,
+    trust: &Trust,
+) -> Result<Option<Active>> {
+    legacy_source_in(legacy_dir, false, || {
+        Package::read_mode(cand_dir.to_owned(), false, trust, false)
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PackagePlan {
     pub current: i32,
@@ -780,30 +958,16 @@ mod tests {
         assert!(!admitted);
         assert!(legacy_source_in(&legacy_dir, false, || Err("admit invoked".into())).is_err());
 
-        // R2-P1-01 / R3-P2-03: Qualifying pre-V336 source invokes read-only candidate
-        // lookup without writing any package state into an empty/unwritable state dir.
+        // R2-P1-01 / R3-P2-03 / R4-P2-02: Real signed candidate (schemaFloor 335 + 2-of-2 Ed25519
+        // signatures + full file/ELF/webmail verification) verifies read-only via Package::read_mode
+        // without touching the unwritable state directory (whereas advance_in requires writable state).
         use std::os::unix::fs::PermissionsExt;
         let ro_state = base_dir.join("ro-state");
         std::fs::create_dir_all(&ro_state).unwrap();
         std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o555)).unwrap();
-        std::fs::set_permissions(&legacy_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let legacy_bin = legacy_dir.join("setjoind");
-        std::fs::write(&legacy_bin, b"leg-bin\n").unwrap();
-        std::fs::set_permissions(&legacy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let legacy_tree_hash = files::legacy_hash_mode(&legacy_dir, false).unwrap();
-
-        let mut ro_rel = pkg_r2.release.clone();
-        ro_rel.legacy_sources = vec![Legacy {
-            source_release_id: "2027.7.0".into(),
-            schema_version: 335,
-            tree_sha256: legacy_tree_hash.clone(),
-        }];
-        let mut pkg_ro = Package {
-            root: pkg_r2.root.clone(),
-            release: ro_rel,
-            digest: pkg_r2.digest.clone(),
-            advisory: None,
-        };
+        let (signed_legacy_dir, signed_cand_dir, trust, legacy_tree_hash) =
+            test_signed_legacy_candidate(&base_dir.join("signed-case"), "2027.12.4").unwrap();
+        let mut pkg_ro = Package::read_mode(signed_cand_dir.clone(), false, &trust, false).unwrap();
         if std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -821,18 +985,8 @@ mod tests {
         } else {
             let _ = std::fs::remove_file(ro_state.join(".write-probe"));
         }
-        let mut verified = false;
-        let found = legacy_source_in(&legacy_dir, false, || {
-            verified = true;
-            Ok(Package {
-                root: pkg_ro.root.clone(),
-                release: pkg_ro.release.clone(),
-                digest: pkg_ro.digest.clone(),
-                advisory: None,
-            })
-        })
-        .unwrap();
-        assert!(verified);
+        let found =
+            test_legacy_source_read_only(&signed_legacy_dir, &signed_cand_dir, &trust).unwrap();
         assert_eq!(
             found,
             Some(Active {

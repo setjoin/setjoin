@@ -871,8 +871,7 @@ if mailctl_bin:
     assert "direct DB_BACKUP_DSN is required" not in with_dsn.stderr, with_dsn.stderr
     assert "authenticated operator token required" not in with_dsn.stderr, with_dsn.stderr
     assert (
-        "/operator/backup/context" in with_dsn.stderr
-        or "error sending request" in with_dsn.stderr
+        "http://localhost/operator/backup/context" in with_dsn.stderr
     ), (with_dsn.returncode, with_dsn.stderr)
 
 # Pre-V336 legacy adoption in Compose requires candidate CLI recovery creation,

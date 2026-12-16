@@ -28,8 +28,15 @@ pub(super) enum Operator<'a> {
 }
 impl<'a> Operator<'a> {
     pub fn new(api: &'a Api, socket: &str) -> Result<Self, Failure> {
+        Self::new_with(api, socket, package::legacy_source)
+    }
+    fn new_with(
+        api: &'a Api,
+        socket: &str,
+        lookup: impl FnOnce() -> Result<Option<package::Active>, String>,
+    ) -> Result<Self, Failure> {
         api.require_operator_token()?;
-        if let Some(source) = package::legacy_source()? {
+        if let Some(source) = lookup()? {
             Ok(Self::Legacy(api, source))
         } else {
             Ok(Self::Socket(api.operator(socket)?))
@@ -251,5 +258,82 @@ mod tests {
         assert!(!same_time(&stored, "2027-01-02T00:00:00.123457Z"));
         assert!(!same_time(&stored, "2027-01-02T00:00:00.123456501Z"));
         assert!(!same_time(&Value::Null, "2027-01-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn legacy_operator_queries_admin_recovery_context_without_package_writes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_dir =
+            std::env::temp_dir().join(format!("sj-leg-op-{}", crate::part_b::new_uuid().unwrap()));
+        let ro_state = base_dir.join("ro-state");
+        std::fs::create_dir_all(&ro_state).unwrap();
+        std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (legacy_dir, cand_dir, trust, _) =
+            package::test_signed_legacy_candidate(&base_dir.join("pkg"), "2027.12.4").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                seen_paths.push(first_line.clone());
+                let body =
+                    if first_line.starts_with("GET /api/admin/system/upgrades/recovery-context ") {
+                        json!({
+                            "installationId": "11111111-1111-4111-8111-111111111111",
+                            "timelineId": "22222222-2222-4222-8222-222222222222",
+                            "schemaVersion": 335,
+                            "sourceReleaseId": "2027.7.0",
+                            "counts": {
+                                "blobs": 0,
+                                "blobBytes": 0,
+                                "users": 1,
+                                "mailboxes": 1
+                            },
+                            "representativeIds": ["user:1"]
+                        })
+                    } else if first_line.starts_with("GET /api/admin/system/version ") {
+                        json!({"version": "v2027.7.0"})
+                    } else {
+                        panic!("unexpected HTTP request in legacy operator path: {first_line}");
+                    };
+                let payload = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            seen_paths
+        });
+
+        let api =
+            Api::at_server_with_token(&format!("http://{addr}"), "test-operator-token").unwrap();
+        let missing_sock = base_dir.join("missing-control.sock");
+        let op = Operator::new_with(&api, missing_sock.to_str().unwrap(), || {
+            package::test_legacy_source_read_only(&legacy_dir, &cand_dir, &trust)
+        })
+        .unwrap();
+        assert!(op.legacy());
+        let ctx = op.context().unwrap();
+        assert_eq!(ctx.schema_version, 335);
+        assert_eq!(ctx.source_release_id, "2027.7.0");
+        let paths = server.join().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].starts_with("GET /api/admin/system/upgrades/recovery-context "));
+        assert!(paths[1].starts_with("GET /api/admin/system/version "));
+        assert_eq!(std::fs::read_dir(&ro_state).unwrap().count(), 0);
+
+        let _ = std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

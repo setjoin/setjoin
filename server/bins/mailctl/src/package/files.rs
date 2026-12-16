@@ -50,7 +50,7 @@ pub(crate) fn ancestry(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn read_checked(path: &Path, limit: u64, require_root: bool) -> Result<Vec<u8>> {
+pub(super) fn read_checked(path: &Path, limit: u64, require_root: bool) -> Result<Vec<u8>> {
     if require_root {
         ancestry(path.parent().ok_or("missing parent")?)?;
     }
@@ -128,12 +128,14 @@ pub(super) fn legacy_hash_mode(root: &Path, require_root: bool) -> Result<String
     }
     Ok(setjoin_backup::hex(&h.finalize()))
 }
-pub(super) fn legacy_hash(root: &Path) -> Result<String> {
-    legacy_hash_mode(root, true)
-}
 
-pub(super) fn verify(root: &Path, r: &Release, candidate: bool) -> Result<()> {
-    let mut actual = inventory(root)?;
+pub(super) fn verify_mode(
+    root: &Path,
+    r: &Release,
+    candidate: bool,
+    require_root: bool,
+) -> Result<()> {
+    let mut actual = inventory_mode(root, require_root)?;
     for name in META {
         actual.remove(name);
     }
@@ -214,8 +216,12 @@ pub(super) fn verify(root: &Path, r: &Release, candidate: bool) -> Result<()> {
     }
     let manifest = web.ok_or("missing static webmail manifest")?;
     let dir = manifest.parent().ok_or("invalid webmail location")?;
-    let version: WebVersion = strict(&read(&dir.join("_app/version.json"), 4096)?)?;
-    let index: Static = strict(&read(&manifest, MAX)?)?;
+    let version: WebVersion = strict(&read_checked(
+        &dir.join("_app/version.json"),
+        4096,
+        require_root,
+    )?)?;
+    let index: Static = strict(&read_checked(&manifest, MAX, require_root)?)?;
     if index.parameters.gzip.level != 9
         || index.parameters.gzip.mtime != 0
         || index.parameters.brotli.quality != 5

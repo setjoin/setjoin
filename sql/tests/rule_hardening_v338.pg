@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(46);
+SELECT plan(47);
 
 SELECT mk_account('v337-a') AS mb, mk_account('v337-b') AS mb_b \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
@@ -169,8 +169,12 @@ SELECT throws_ok(
 SELECT throws_ok(
     format($$SELECT public.rule_config_update(%s, %s, 99999999, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)$$,
         :actor_b_check, :b_xfer_rule),
-    'BZ162', 'mailbox not found', 'rule_config_update raises BZ162 for nonexistent target mailbox');
+    '42501', 'not authorized for target mailbox', 'non-pipeline actor receives authorization refusal rather than probing nonexistent target mailbox');
 SELECT public.rule_config_create(:actor, NULL, 'v338-pipe-to-b', false, 0, 'server', true, '[]', '[]', false) AS tr_to_b \gset
+SELECT throws_ok(
+    format($$SELECT public.rule_config_update(%s, %s, 99999999, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL)$$,
+        :actor, :tr_to_b),
+    'BZ162', 'mailbox not found', 'authorized global pipeline admin receives BZ162 for nonexistent target mailbox');
 SELECT ok(public.rule_config_update(:actor, :tr_to_b, :mb_b, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL),
     'pipeline admin can transfer transport rule into another owner mailbox');
 SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id = :mb_b AND action = 'rule.update' AND (details->>'rule_id')::bigint = :tr_to_b),
