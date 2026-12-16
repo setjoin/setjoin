@@ -457,7 +457,7 @@ mod reads {
         let (store, requests) = peer(&[(
             200,
             "<Retention><Mode>GOVERNANCE</Mode>\
-            <RetainUntilDate>2035-01-02T03:04:05.125Z</RetainUntilDate></Retention>",
+            <RetainUntilDate>2025-01-02T03:04:05.125Z</RetainUntilDate></Retention>",
         )])
         .await;
         let store = store.with_region("us-east-1".into());
@@ -466,7 +466,7 @@ mod reads {
             retention,
             Ok(Some(ObjectRetentionInfo {
                 mode: "governance".into(),
-                retain_until: "2035-01-02T03:04:05.125Z".into(),
+                retain_until: "2025-01-02T03:04:05.125Z".into(),
             }))
         );
         requests.assert_gets("/mailblobs/reports/item", &[RETENTION]);
