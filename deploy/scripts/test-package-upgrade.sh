@@ -519,6 +519,16 @@ with tempfile.TemporaryDirectory(prefix="sj-778-stale-") as directory:
         with patch.dict(h, unlink=lambda path: (_ for _ in ()).throw(OSError("interrupted unlink"))):
             refuses(h["run"])
         assert hook.exists() and h["receipt"]()["phase"] == "applying"
+        # A staged receipt and an in-progress shutdown cannot coexist.
+        valid = h["PENDING"].read_bytes()
+        h["atomic"](h["PENDING"], {**h["receipt"](), "phase": "staged"})
+        markers = [h["PENDING"], h["ROOT"] / ".package-shutdown", hook]
+        before = [item.read_bytes() for item in markers]
+        prior_actions = list(actions)
+        refuses(h["run"])
+        assert actions == prior_actions, "contradictory staged proof triggered a manager or owner operation"
+        assert before == [item.read_bytes() for item in markers], "contradictory staged proof was rewritten"
+        h["atomic"](h["PENDING"], valid)
         def registration(**kwargs):
             assert not hook.exists(), "stale hook still present during registration"
         h["registration"] = registration

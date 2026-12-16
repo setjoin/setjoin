@@ -298,6 +298,9 @@ class Shutdown:
         # Run under the activation lock before registration, including on a retry.
         if not pending or pending["recoverySetId"] is not None:
             raise ValueError("orphaned shutdown evidence")
+        # The candidate must already be reserved before any shutdown record exists.
+        if pending["phase"] not in ("applying", "activating", "confirming"):
+            raise ValueError("shutdown evidence conflicts with package phase")
         self.ancestry(self.root)
         data = self.parse(_checked_file(self.path))
         if (
@@ -344,11 +347,6 @@ class Shutdown:
             _clean_exit(data["before"], data["stopped"])
         elif data["stopped"] is not None:
             raise ValueError("ambiguous source shutdown")
-        if pending["phase"] == "staged":
-            # Never let verification of another candidate advance the admission
-            # watermark when reconciling an already-bound staged receipt.
-            pending["phase"] = "applying"
-            self.atomic(self.root / ".package-pending", pending)
 
     def bind(self, pending, active, dest, pid, sockets, executable):
         if not self.data:

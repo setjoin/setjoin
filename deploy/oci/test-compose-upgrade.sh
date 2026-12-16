@@ -534,6 +534,15 @@ env_9["SETJOIN_OCI_TEST_WATERMARK"] = "1"
 _, other_9 = register_candidate("2027.9.1", 337)
 run_upgrade(cand_9, expect_ok=False, extra_env={**env_9, "SETJOIN_OCI_TEST_FAIL_BIND": "1"})
 original_proof = (root / ".package-shutdown").read_bytes()
+bound_pending = root / ".package-pending"
+original_pending = bound_pending.read_bytes()
+conflict = json.dumps({**json.loads(original_pending), "phase": "staged"}).encode()
+bound_pending.write_bytes(conflict)
+run_upgrade(cand_9, expect_ok=False, extra_env=env_9)
+assert bound_pending.read_bytes() == conflict, "staged receipt was promoted despite existing shutdown evidence"
+assert (root / ".package-shutdown").read_bytes() == original_proof
+assert "activated" not in failed_log.read_text()
+bound_pending.write_bytes(original_pending)
 run_upgrade(other_9, expect_ok=False, extra_env=env_9)
 assert json.loads(failed_state.read_text())["admitted"] == "2027.9.0", "C displaced B after failed bind"
 assert json.loads((root / ".package-pending").read_text())["phase"] == "applying"
