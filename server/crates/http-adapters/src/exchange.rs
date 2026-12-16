@@ -1050,10 +1050,19 @@ mod response_projection {
             ),
         ] {
             let response = render(Rejection::Body(failure(code)));
-            assert_problem(response,status,detail,path,Some("en"),json!({
-                "type":format!("https://setjoin.com/problems/reducer/{}", code.to_ascii_lowercase()),
-                "retryable":false,"code":code,"remediation":advice
-            })).await;
+            assert_problem(
+                response,
+                status,
+                detail,
+                path,
+                Some("en"),
+                json!({
+                    "type": format!("https://setjoin.com/problems/reducer/{}", code.to_ascii_lowercase()),
+                    "retryable": false,
+                    "code": code,
+                    "remediation": advice
+                })
+            ).await;
         }
         for error in [
             Rejection::Unavailable,

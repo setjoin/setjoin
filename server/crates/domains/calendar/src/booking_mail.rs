@@ -721,7 +721,9 @@ mod tests {
             "DESCRIPTION:Lunch\\, then demo\r\nLOCATION:Desk\\; 1\r\n",
             "STATUS:CONFIRMED\r\nORGANIZER;CN=Lee:mailto:host@example.test\r\n",
             "ATTENDEE;ROLE=NON-PARTICIPANT;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:desk@example.test\r\n",
-        ] {assert!(unfolded.contains(expected), "missing {expected:?}");}
+        ] {
+            assert!(unfolded.contains(expected), "missing {expected:?}");
+        }
         event["attendees"] = serde_json::json!([{"email":"host@example.test"}]);
         let alone = invite(&event.to_string()).unwrap().unwrap();
         assert!(alone.recipients.is_empty());
@@ -759,6 +761,8 @@ mod tests {
             )));
         }
         event["end"] = serde_json::json!("not a time");
-        assert!(matches!(invite(&event.to_string()),Err(e) if e=="parse time: invalid RFC 3339"));
+        assert!(
+            matches!(invite(&event.to_string()), Err(e) if e == "parse time: invalid RFC 3339")
+        );
     }
 }

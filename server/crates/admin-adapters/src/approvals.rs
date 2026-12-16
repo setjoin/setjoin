@@ -986,11 +986,19 @@ mod response_projection {
     async fn only_retryable_delivery_failures_offer_a_retry() {
         let ctx = context();
         let render = |err| rejection(&err, PATH, &ctx, REQUEST_ID.into());
-        assert_problem(render(Rejection::Body(failure("BZ333"))),503,"group delivery failed",PATH,Some("en"),json!({
-            "type":"https://setjoin.com/problems/reducer/bz333", "code":"BZ333",
-            "remediation":"Check group membership and member delivery limits, then retry the pending approval.",
-            "retryable":true
-        })).await;
+        assert_problem(
+            render(Rejection::Body(failure("BZ333"))),
+            503,
+            "group delivery failed",
+            PATH,
+            Some("en"),
+            json!({
+                "type": "https://setjoin.com/problems/reducer/bz333",
+                "code": "BZ333",
+                "remediation": "Check group membership and member delivery limits, then retry the pending approval.",
+                "retryable": true
+            })
+        ).await;
         assert_problem(
             render(Rejection::Body(failure("BZ008"))),
             500,

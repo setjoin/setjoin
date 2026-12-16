@@ -1104,7 +1104,7 @@ mod tests {
             .strip_suffix('"')
             .unwrap();
         assert!(!boundary.is_empty());
-        assert_eq!(entity,format!(
+        assert_eq!(entity, format!(
             "--{boundary}\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\na=3Db\r\n\r\n--{boundary}\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline; filename=\"Q1 \\\"readme\\\".txt\"\r\nContent-ID: <part-1>\r\n\r\nYWJj\r\n--{boundary}--\r\n"
         ));
         assert_eq!(
@@ -1162,11 +1162,14 @@ mod tests {
             })
         );
         for (kind, detail) in [
-            (smime::REASON_NO_MATCHING_CERT,"S/MIME signing was requested but none of your certificates matches the From address."),
-            (smime::REASON_ENCRYPT_NO_JOURNAL_CERT,"Encryption was requested but no journal certificate is configured, and this domain requires journaling."),
+            (smime::REASON_NO_MATCHING_CERT, "S/MIME signing was requested but none of your certificates matches the From address."),
+            (smime::REASON_ENCRYPT_NO_JOURNAL_CERT, "Encryption was requested but no journal certificate is configured, and this domain requires journaling."),
             ("unknown","S/MIME signing failed.")
         ] {
-            assert_eq!(smime_not_created(kind,&[]),json!({"type":kind,"description":detail}));
+            assert_eq!(
+                smime_not_created(kind, &[]),
+                json!({"type": kind, "description": detail})
+            );
         }
     }
 
