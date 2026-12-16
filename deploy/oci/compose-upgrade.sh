@@ -638,6 +638,7 @@ def confirm(dest, old_pid, names, retained):
     )
     keys = parse(get("/.well-known/jwks.json")).get("keys")
     require(isinstance(keys, list) and keys and running() == pid, "unstable PID or empty JWKS")
+    return pid
 
 
 def maintenance(names, enable):
@@ -773,16 +774,16 @@ def activation_lock():
     return activation_lib().activation_lock(STATE, OWNER_UID, ancestry, present, controlled, require)
 
 
-def activate(data, pending, active, dest, legacy):
+def activate(data, pending, active, dest, legacy, shutdown):
     if legacy and pending["fromSchema"] < 336 and (
         pending["phase"] in ("staged", "draining") or present(LEGACY_BACKUP_ENV)
     ):
         verify_legacy_backup_env()
     with activation_lock():
-        _activate_locked(data, pending, active, dest, legacy)
+        _activate_locked(data, pending, active, dest, legacy, shutdown)
 
 
-def _activate_locked(data, pending, active, dest, legacy):
+def _activate_locked(data, pending, active, dest, legacy, shutdown):
     remedy = LEGACY_REMEDY if (legacy and pending["fromSchema"] < 336) else REMEDY
     activation_lib().activate_locked(
         data,
@@ -803,6 +804,7 @@ def _activate_locked(data, pending, active, dest, legacy):
             "drain": lambda names, prepared, cur_pending: drain(names, prepared, cur_pending, remedy=remedy),
             "restore_listeners": restore_listeners,
             "ctl": ctl,
+            "shutdown": shutdown,
             "confirm": confirm,
             "publish": publish,
             "running": running,
@@ -830,7 +832,10 @@ def prepare_state():
 
 
 def show():
+    markers = (present(ROOT / ".package-shutdown") or present(ROOT / ".package-shutdown-gate")
+               or present(UNITS / (SERVICE + ".d") / "90-setjoin-shutdown.conf"))
     if not present(PENDING) and not present(FENCE):
+        require(not markers, "orphaned shutdown evidence")
         print("package: idle")
         return 0
     require(present(PENDING), "orphaned maintenance interlock")
@@ -843,7 +848,7 @@ def show():
         and time.time() < instant(data["expiresAt"]),
         "invalid or expired staged release",
     )
-    blocked = present(BLOCKED)
+    blocked = present(BLOCKED) or (phase == "staged" and markers)
     print("package:", "blocked" if blocked else "pending", phase, pending["toReleaseId"])
     return int(blocked or phase != "staged" or present(FENCE))
 
@@ -864,6 +869,14 @@ def run():
     require(pending or not present(FENCE), "orphaned maintenance interlock")
     active = active_path()
     prepare_state()
+    shutdown = activation_lib().Shutdown(ROOT, UNITS, ctl, ancestry, atomic, unlink, parse)
+    if shutdown.present():
+        with activation_lock():
+            try:
+                shutdown.recover(pending)
+            except Exception:
+                atomic(BLOCKED, b"activation\n")
+                raise
     if present(LEGACY_BACKUP_ENV):
         verify_legacy_backup_env()
 
@@ -871,13 +884,13 @@ def run():
         result = verify_candidate()
         version, sha = result["version"], result["manifestSha256"]
         dest = RELEASES / (version + "-" + sha)
-        if pending and pending["phase"] != "staged":
+        if pending and (pending["phase"] != "staged" or shutdown.data):
             require(dest == target(pending), "resume requires the pending candidate digest")
         data = stage_candidate(result, dest)
         old, schema, legacy = source_info(active, data)
         registration()
         if pending and dest != target(pending):
-            require(pending["phase"] == "staged" and not present(FENCE), "conflicting package receipt")
+            require(not shutdown.data and pending["phase"] == "staged" and not present(FENCE), "conflicting package receipt")
             pending = None
         if active == dest and not pending:
             confirm(dest, 0, listeners(), {})
@@ -917,11 +930,11 @@ def run():
     if active != dest:
         publish(old, data, data["advisory"])
     try:
-        activate(data, pending, active, dest, legacy)
+        activate(data, pending, active, dest, legacy, shutdown)
     except Exception:
         atomic(BLOCKED, b"activation\n")
         if time.time() >= instant(data["expiresAt"]):
-            publish(old)
+            publish(pending["fromReleaseId"])
         raise
     return 0
 

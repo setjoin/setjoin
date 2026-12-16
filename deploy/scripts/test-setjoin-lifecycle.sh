@@ -208,6 +208,27 @@ grep -Fxq 'package: blocked draining' "$tmp/status"
 if run_lifecycle uninstall --confirm-preserve-data >/dev/null 2>&1; then exit 1; fi
 rm "$root/.package-pending"
 
+# Even a crash after the pending receipt is retired must leave an orphan
+# visible to status and block all normal mutations, including stop.
+dropins="$tmp/systemd/setjoind.service.d"
+mkdir "$dropins"
+for marker in "$root/.package-shutdown" "$root/.package-shutdown-gate" "$dropins/90-setjoin-shutdown.conf"; do
+  for kind in regular dangling; do
+    if [ "$kind" = regular ]; then touch "$marker"; else ln -s missing "$marker"; fi
+    if run_lifecycle status >"$tmp/status"; then echo "accepted orphan $marker" >&2; exit 1; fi
+    grep -Fxq 'package: blocked draining' "$tmp/status"
+    reject_start "$kind $marker"
+    if run_lifecycle stop >/dev/null 2>&1; then exit 1; fi
+    if run_lifecycle uninstall --confirm-preserve-data >/dev/null 2>&1; then exit 1; fi
+    test ! -s "$log"
+    rm "$marker"
+  done
+done
+touch "$dropins/90-operator.conf"
+run_lifecycle status >/dev/null
+run_lifecycle restart
+test -f "$dropins/90-operator.conf"
+
 # A stopped front door must not be reactivated by its still-listening socket.
 : > "$log"
 run_lifecycle stop >/dev/null

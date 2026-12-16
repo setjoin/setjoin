@@ -263,12 +263,21 @@ lock_installation() {
   flock -n 8 || { echo 'another Setjoin lifecycle operation is in progress' >&2; exit 1; }
 }
 
-refuse_pending_package() {
-  local path
-  for path in "$1/.package-pending" "$1/.package-maintenance"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-      echo 'package transition pending. Run setjoinctl status and setjoinctl upgrade.' >&2
-      exit 1
-    fi
+# The host must reconcile even an orphan left by interrupted terminal cleanup.
+package_transition_pending() {
+  local path units=/etc/systemd/system
+  if [ "$1" != /opt/setjoin ]; then units="${SYSTEMD_DIR:-$units}"; fi
+  for path in "$1/.package-pending" "$1/.package-maintenance" \
+    "$1/.package-shutdown" "$1/.package-shutdown-gate" \
+    "$units/setjoind.service.d/90-setjoin-shutdown.conf"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
   done
+  return 1
+}
+
+refuse_pending_package() {
+  if package_transition_pending "$1"; then
+    echo 'package transition pending. Run setjoinctl status and setjoinctl upgrade.' >&2
+    exit 1
+  fi
 }

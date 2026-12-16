@@ -204,6 +204,45 @@ A first legacy adoption also checks and archives predecessor reconciliation
 evidence before retirement. Follow the [operator runbook](../docs/guides/UPGRADE.md)
 and [phase recovery guide](../docs/guides/UPGRADE_RECOVERY.md).
 
+### Additive shutdown evidence (#778)
+
+Install the reviewed native hook and shared activation library before the
+first upgrade. Debian and RPM invoke the already installed hook. Compose
+uses the host controller and its adjacent library to query the resident
+runtime manager. A staged release cannot update the controller that admits it.
+
+Under both locks, first persist the applying phase so another candidate
+cannot advance package admission. Bind the original release, invocation, execution PID,
+start time and socket invocation IDs to the pending target before allowing
+additive DDL. Keep this record in root-only mode 0600 at
+`/opt/setjoin/.package-shutdown`, separate from the v1 pending receipt.
+The host temporarily installs `90-setjoin-shutdown.conf` only in
+`setjoind.service.d`, validates the effective command and keeps all sockets
+open. Its unprivileged stop-post hook waits up to twenty 200 ms intervals
+for the host to remove `/opt/setjoin/.package-shutdown-gate`. Runtime only
+checks existence. Installation, proof writes and cleanup remain host operations.
+
+Read the old manager fields together during stop-post. Require the same
+invocation, PID and positive start time, ordered monotonic timestamps, a
+normal zero exit within 30 seconds of leaving active state and service success.
+Record the observation before releasing the gate. Require command success,
+verified hook removal, a new invocation serving the target, unchanged original
+listener identities and the usual health checks before acknowledging activation.
+
+Preserve the pending, blocked and shutdown records on failure. A retry
+cleans only matching owned temporary files before checking registration.
+Before restart it must find the same live source. After restart it requires
+durable clean shutdown and command evidence. Starting an inactive target on
+retry also requires prior health confirmation. A missing or failed observation,
+an inconsistent record, a changed socket or orphaned evidence requires
+operator reconciliation even if the target is healthy. Status and normal
+lifecycle operations also reject orphaned gate, proof or managed drop-in
+paths, including dangling links. An unrelated operator drop-in alone does
+not mark an interrupted upgrade. Retain both release
+directories, manager logs and recovery evidence. Follow the recovery guide
+for verified forward repair or coordinated restore. Never delete evidence,
+replace links or restart listeners to clear a blocked transition.
+
 ### Configuration recovery
 
 After changing configuration, run `./deploy/scripts/upgrade.sh refresh-setjoind-env`

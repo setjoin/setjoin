@@ -79,6 +79,7 @@ check_restore_guide() {
 check_activation_lib() {
   contains_all "$1" 'LIMIT = 16 * 1024' 'def receive(' 'def send(' 'def activation_lock(' \
     'fcntl.flock(' 'O_NOFOLLOW' 'def activate_locked(' \
+    'ExecStopPost=' 'ExecMainExitTimestampMonotonic' 'ExecMainStatus' 'restart_checked(' \
     'recv(child, "prepared"' 'snd(child, "continue"' \
     'recv(child, "schemaReady"' 'snd(child, "activated"' 'check_proof(' || return 1
   python3 - "$1" <<'PY' || return 1
@@ -101,11 +102,19 @@ if not re.search(
     re.S,
 ):
     sys.exit("[upgrade-contract] activate_locked missing final check_proof(plan) before continue")
+if not re.search(
+    r'shutdown\.bind\(.*?snd\(child, "continue".*?shutdown\.restart\(.*?'
+    r'shutdown\.confirm\(.*?snd\(child, "activated"',
+    body,
+    re.S,
+):
+    sys.exit("[upgrade-contract] activation must prove source shutdown before acknowledging the target")
 PY
 }
 
 check_hook() {
   contains_all "$1" 'lock_installation' 'AUTO_RESTART_ON_UPGRADE=false' \
+    'shutdown.recover(pending)' '"shutdown": shutdown' \
     'os.fsync(' 'os.replace(' 'release-status.json' '.package-pending' \
     'lib-activation.py' 'enable_legacy_control' 'pin_legacy' \
     '"package", "verify", "--package"' '"schema", "apply", "--yes", "--handoff", "--package"' \
@@ -125,6 +134,7 @@ check_oci_compose() {
     return 1
   }
   contains_all "$script" 'lock_installation' '.package-pending' '.package-maintenance' \
+    'shutdown.recover(pending)' '"shutdown": shutdown' \
     'os.fsync(' 'os.replace(' 'release-status.json' '"--profile"' '"upgrade"' \
     'lib-activation.py' 'legacy-backup.env' 'ConditionPathExists=!' \
     'socket_ids(names)' 'check_proof' '"/.well-known/jwks.json"' \
@@ -226,7 +236,8 @@ if [ "${1:-}" = "--self-test" ]; then
     sed "$edit" "$HOOK" >"$tmp/hook"
     if check_hook "$tmp/hook" 2>/dev/null; then echo "accepted $edit in hook" >&2; exit 1; fi
   done
-  for edit in 's/O_NOFOLLOW/O_RDONLY/g' 's/activated/swapped/g' 's/16 \* 1024/32 * 1024/'; do
+  for edit in 's/O_NOFOLLOW/O_RDONLY/g' 's/activated/swapped/g' 's/16 \* 1024/32 * 1024/' \
+    's/shutdown\.confirm(.*/pass/' 's/shutdown\.restart(.*/pass/'; do
     sed "$edit" "$ACT_LIB" >"$tmp/lib-activation.py"
     if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted $edit in activation lib" >&2; exit 1; fi
   done
@@ -313,9 +324,10 @@ contains_all "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" '/api
 contains_all "$ROOT/deploy/scripts/install.sh" 'lock_installation' 'refuse_pending_package' \
   'source /usr/local/sbin/setjoinctl' 'start_or_restart_unlocked restart' \
   'install -d -o root -g root -m 0755 "$INSTALL_DIR"' 'chmod 0755 "$INSTALL_DIR/releases"'
-contains_all "$ROOT/deploy/generated/unit-catalog.sh" 'flock -n 8' '/run/lock/setjoin-install.lock'
+contains_all "$ROOT/deploy/generated/unit-catalog.sh" 'flock -n 8' '/run/lock/setjoin-install.lock' \
+  'package_transition_pending' '.package-shutdown-gate' '90-setjoin-shutdown.conf'
 contains_all "$ROOT/deploy/scripts/setjoin-lifecycle.sh" 'lock_installation' 'package_operation manual' \
-  'package_operation status' '--confirm-preserve-data'
+  'package_operation status' 'package_transition_pending' '--confirm-preserve-data'
 contains_all "$ROOT/server/bins/mailctl/src/direct/migration.rs" 'lock_owner()' \
   'db.provision_and_verify()' 'db.verify_target()' 'handoff::exchange('
 contains_all "$ROOT/server/crates/pg/src/rls_preflight.rs" 'FailClosedReleaseNPlus1'

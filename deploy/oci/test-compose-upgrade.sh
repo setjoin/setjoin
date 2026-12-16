@@ -124,6 +124,7 @@ import os
 from pathlib import Path
 import sys
 import tarfile
+import time
 
 args = sys.argv[1:]
 assert args[:2] == ["compose", "-f"], f"unexpected docker args: {args}"
@@ -137,13 +138,19 @@ with log_file.open("a") as log:
     log.write(" ".join(rest) + "\n")
 
 def save():
-    state_file.write_text(json.dumps(state))
+    replace = state_file.with_suffix(".tmp")
+    replace.write_text(json.dumps(state))
+    replace.replace(state_file)
 
 if rest[:3] == ["exec", "-T", "runtime"]:
     sub = rest[3:]
     if sub[0] == "test" and sub[2] == "-ef":
         pid = sub[1].split("/")[2]
         expected_rel = sub[3].split("/")[4]
+        if os.environ.get("SETJOIN_OCI_TEST_TRANSIENT_EXECUTABLE") and not state.get("failed_probe"):
+            state["failed_probe"] = True
+            save()
+            sys.exit(1)
         ok = str(state["pid"]) == pid and state["running_release"] == expected_rel
         sys.exit(0 if ok else 1)
     assert sub[0] == "systemctl", f"unexpected runtime command: {sub}"
@@ -154,14 +161,37 @@ if rest[:3] == ["exec", "-T", "runtime"]:
     if cmd[0] == "show":
         unit, _, key = cmd[1], cmd[2], cmd[3]
         if unit == "setjoind.service":
+            hook = Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]).parents[1] / "etc/setjoin/oci/units/setjoind.service.d/90-setjoin-shutdown.conf"
+            if key == "DropInPaths":
+                print("/etc/systemd/system/setjoind.service.d/" + hook.name if hook.exists() else "")
+                sys.exit(0)
+            if key == "ExecStopPost":
+                if hook.is_file():
+                    command, = [x for x in hook.read_text().splitlines() if x.startswith("ExecStopPost=/bin/sh -c '")]
+                    print("path=/bin/sh ; argv[]=/bin/sh -c " + command.split("'")[1] + " ; ignore_errors=no ;")
+                sys.exit(0)
             vals = {
                 "ActiveState": "active" if state["pid"] else "inactive",
                 "MainPID": str(state["pid"]),
                 "Type": "notify",
                 "SubState": "running" if state["pid"] else "dead",
                 "Result": "success",
+                "InvocationID": f"{state['pid']:032x}",
+                "ExecMainPID": str(state["pid"]),
+                "ControlPID": "0",
+                "ExecMainCode": "0",
+                "ExecMainStatus": "0",
+                "ExecMainStartTimestampMonotonic": "50",
+                "ActiveExitTimestampMonotonic": "0",
+                "ExecMainExitTimestampMonotonic": "0",
             }
-            print(vals[key])
+            if state.get("stopping"):
+                vals.update(ActiveState="deactivating", SubState="stop-post", MainPID="0", ControlPID="999",
+                            ExecMainCode="1", ExecMainStatus=str(state["source_status"]),
+                            Result="exit-code" if state["source_status"] else "success",
+                            ActiveExitTimestampMonotonic="100", ExecMainExitTimestampMonotonic="30000100")
+                vals.update(state.get("stop_fields", {}))
+            print(vals[key] if "--value" in cmd else "\n".join(f"{k}={vals[k]}" for k in key.split(",")))
             sys.exit(0)
         sock_active = state["sockets"].get(unit, False)
         vals = {
@@ -172,6 +202,10 @@ if rest[:3] == ["exec", "-T", "runtime"]:
         print(vals[key])
         sys.exit(0)
     if cmd[0] == "daemon-reload":
+        if (os.environ.get("SETJOIN_OCI_TEST_FAIL_BIND") and
+                (Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]).parents[1] /
+                 "etc/setjoin/oci/units/setjoind.service.d/90-setjoin-shutdown.conf").exists()):
+            sys.exit(1)
         sys.exit(0)
     if cmd[0] == "stop":
         unit = cmd[1]
@@ -200,6 +234,15 @@ if rest[:3] == ["exec", "-T", "runtime"]:
     if cmd[0] == "restart":
         unit = cmd[1]
         assert unit == "setjoind.service"
+        state["source_status"] = state.get("stop_status", 0)
+        gate = Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]) / ".package-shutdown-gate"
+        assert gate.is_file()
+        state["stopping"] = True
+        save()
+        end = time.monotonic() + 4
+        while gate.exists() and time.monotonic() < end:
+            time.sleep(.04)
+        state["stopping"] = False
         current = os.readlink(Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]) / "current").split("/", 1)[1]
         state["next_pid"] += 1
         state["pid"] = state["next_pid"]
@@ -240,6 +283,18 @@ release_doc = json.loads(release_raw)
 manifest_sha = hashlib.sha256(release_raw).hexdigest()
 
 if cmd == ["package", "verify", "--package", "/candidate", "--json"]:
+    # As in mailctl package admission, only an unlocked staged receipt
+    # allows a different digest to advance the monotonic release watermark.
+    if os.environ.get("SETJOIN_OCI_TEST_WATERMARK"):
+        pending = Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]) / ".package-pending"
+        if pending.exists():
+            prior = json.loads(pending.read_text())
+            if prior["phase"] != "staged" and prior["manifestSha256"] != manifest_sha:
+                sys.exit(1)
+        if state.get("admitted", "") > release_doc["version"]:
+            sys.exit(1)
+        state["admitted"] = release_doc["version"]
+        save()
     advisory = json.loads((cand_dir / "advisory.json").read_bytes())
     out = {
         "version": release_doc["version"],
@@ -294,6 +349,10 @@ if not line2:
     sys.exit(1)
 ack2 = json.loads(line2)
 assert ack2 == {"event": "activated", "manifestSha256": manifest_sha}, ack2
+with log_file.open("a") as log:
+    log.write("activated\n")
+if os.environ.get("SETJOIN_OCI_TEST_INTERRUPT_ACK"):
+    sys.exit(1)
 sys.exit(0)
 PY
 chmod 0755 "$TMP/bin/docker"
@@ -449,6 +508,58 @@ def run_upgrade(cand_digest: str, *args: str, expect_ok: bool = True, extra_env=
 
 # 1. Additive transition 2027.8.1 -> 2027.9.0 (schema 337): preserves socket invocation IDs.
 sha_9, cand_9 = register_candidate("2027.9.0", 337)
+
+def trial(name, status, fields):
+    failed = tmp / name
+    for folder in ("opt", "var", "etc"):
+        shutil.copytree(tmp / folder, failed / folder, symlinks=True)
+    root = failed / "opt/setjoin"
+    units = failed / "etc/setjoin/oci/units"
+    failed_state = failed / "runtime.json"
+    failed_state.write_text(json.dumps({**state, "stop_status": status, "stop_fields": fields}))
+    failed_log = failed / "docker.log"
+    failed_env = {
+        "INSTALL_DIR": str(root),
+        "STATE_DIR": str(failed / "var/lib/setjoin"),
+        "OCI_UNITS_DIR": str(units),
+        "SETJOIN_OCI_TEST_STATE": str(failed_state),
+        "SETJOIN_OCI_TEST_LOG": str(failed_log),
+        "SETJOIN_OCI_TEST_INSTALL_DIR": str(root),
+    }
+    return failed, root, units, failed_state, failed_log, failed_env
+
+
+failed, root, units, failed_state, failed_log, env_9 = trial("admission", 0, {})
+env_9["SETJOIN_OCI_TEST_WATERMARK"] = "1"
+_, other_9 = register_candidate("2027.9.1", 337)
+run_upgrade(cand_9, expect_ok=False, extra_env={**env_9, "SETJOIN_OCI_TEST_FAIL_BIND": "1"})
+original_proof = (root / ".package-shutdown").read_bytes()
+run_upgrade(other_9, expect_ok=False, extra_env=env_9)
+assert json.loads(failed_state.read_text())["admitted"] == "2027.9.0", "C displaced B after failed bind"
+assert json.loads((root / ".package-pending").read_text())["phase"] == "applying"
+assert (root / ".package-shutdown").read_bytes() == original_proof
+run_upgrade(cand_9, extra_env=env_9)
+assert failed_log.read_text().count("activated\n") == 1
+assert not (root / ".package-shutdown").exists()
+
+# A healthy replacement cannot erase a failed or unproven source exit.
+for name, status, fields in [
+    ("exit-1", 1, {}),
+    ("late", 0, {"ExecMainExitTimestampMonotonic": "30000101"}),
+    ("negative", 0, {"ExecMainExitTimestampMonotonic": "99"}),
+    ("stale", 0, {"InvocationID": "f"*32}),
+]:
+    failed, root, units, failed_state, failed_log, failed_env = trial(name, status, fields)
+    for _ in range(2):
+        run_upgrade(cand_9, expect_ok=False, extra_env=failed_env)
+        assert json.loads(failed_state.read_text())["source_status"] == status
+        assert (root / ".package-blocked").is_file()
+        assert not (root / ".package-shutdown-gate").exists()
+        assert not (units / "setjoind.service.d/90-setjoin-shutdown.conf").exists()
+        assert json.loads((root / ".package-pending").read_text())["phase"] == "confirming"
+        assert json.loads((failed / "var/lib/setjoin/release-status.json").read_text())["runningVersion"] == "2027.8.1"
+        assert "activated" not in failed_log.read_text()
+    assert failed_log.read_text().count("systemctl restart setjoind.service") == 1
 idle_before = run_upgrade(cand_9, "status")
 assert idle_before.stdout.strip() == "package: idle"
 run_upgrade(cand_9)
@@ -585,19 +696,12 @@ assert json.loads(state_file.read_text())["pid"] == 103
 # 3b. Interrupted in 'confirming' after symlink swap and restart: finishes without extra restart.
 sha_12, cand_12 = register_candidate("2027.12.0", 340)
 dest_12 = tmp / "opt/setjoin/releases" / f"2027.12.0-{sha_12}"
-for p in (tmp / "candidates/2027.12.0").rglob("*"):
-    rel = p.relative_to(tmp / "candidates/2027.12.0")
-    out = dest_12 / rel
-    if p.is_dir():
-        out.mkdir(parents=True, exist_ok=True)
-    else:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(p.read_bytes())
-        out.chmod(p.stat().st_mode & 0o777)
-(tmp / "opt/setjoin/previous").unlink()
-(tmp / "opt/setjoin/previous").symlink_to(f"releases/2027.11.0-{sha_11}")
-(tmp / "opt/setjoin/current").unlink()
-(tmp / "opt/setjoin/current").symlink_to(f"releases/2027.12.0-{sha_12}")
+s = json.loads(state_file.read_text())
+s["handoff_mode"] = "additive"
+state_file.write_text(json.dumps(s))
+run_upgrade(cand_12, expect_ok=False, extra_env={"SETJOIN_OCI_TEST_INTERRUPT_ACK": "1"})
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/{dest_12.name}"
+assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.11.0-{sha_11}"
 pending_12 = {
     "format": "setjoin.package-pending.v1",
     "phase": "confirming",
@@ -607,20 +711,29 @@ pending_12 = {
     "manifestSha256": sha_12,
     "recoverySetId": None,
 }
-(tmp / "opt/setjoin/.package-pending").write_text(json.dumps(pending_12) + "\n")
-(tmp / "opt/setjoin/.package-pending").chmod(0o600)
-s = json.loads(state_file.read_text())
-s.update(
-    pid=104,
-    next_pid=104,
-    running_release=dest_12.name,
-    db_schema=340,
-    handoff_mode="additive",
-)
-state_file.write_text(json.dumps(s))
+assert json.loads((tmp / "opt/setjoin/.package-pending").read_text()) == pending_12
+evidence = tmp / "opt/setjoin/.package-shutdown"
+assert evidence.stat().st_mode & 0o777 == 0o600
+saved = evidence.rename(tmp / "interrupted-ack-proof")
+log_file.write_text("")
+missing = run_upgrade(cand_12, expect_ok=False)
+assert "missing original shutdown evidence" in missing.stderr and "activated" not in log_file.read_text()
+assert "restart setjoind.service" not in log_file.read_text()
+assert json.loads((tmp / "var/lib/setjoin/release-status.json").read_text())["runningVersion"] == "2027.11.0"
+saved.rename(evidence)
+transient = run_upgrade(cand_12, expect_ok=False, extra_env={"SETJOIN_OCI_TEST_TRANSIENT_EXECUTABLE": "1"})
+assert "inconsistent running target identity" in transient.stderr
+assert "restart setjoind.service" not in log_file.read_text() and "activated" not in log_file.read_text()
+resumed = json.loads(state_file.read_text())
+replaced = {**resumed, "invocations": {**resumed["invocations"], "setjoind.socket": "different"}}
+state_file.write_text(json.dumps(replaced))
+changed = run_upgrade(cand_12, expect_ok=False)
+assert "listeners changed" in changed.stderr and "activated" not in log_file.read_text()
+state_file.write_text(json.dumps(resumed))
 log_file.write_text("")
 run_upgrade(cand_12)
 assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert not evidence.exists() and "activated" in log_file.read_text()
 assert json.loads(state_file.read_text())["pid"] == 104
 assert not any("restart setjoind.service" in l for l in log_file.read_text().splitlines())
 

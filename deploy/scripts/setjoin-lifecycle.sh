@@ -96,8 +96,7 @@ stop_all() {
 
 status_all() {
   local unit failed=0
-  if [ -e "$INSTALL_DIR/.package-pending" ] || [ -L "$INSTALL_DIR/.package-pending" ] ||
-     [ -e "$INSTALL_DIR/.package-maintenance" ] || [ -L "$INSTALL_DIR/.package-maintenance" ]; then
+  if package_transition_pending "$INSTALL_DIR"; then
     package_operation status || failed=1
   fi
   require_base_units ""

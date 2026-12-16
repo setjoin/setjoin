@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 source = Path(sys.argv[1]).read_text().split("<<'PY'\n")[1].split("\nPY\n")[0]
@@ -33,6 +34,63 @@ def refuses(fn):
     except (ValueError, OSError, subprocess.SubprocessError):
         return
     raise AssertionError("unexpected success")
+
+
+def manager(h, host, ctl):
+    def command(*args, **kwargs):
+        drop = h["UNITS"] / "setjoind.service.d/90-setjoin-shutdown.conf"
+        gate = h["ROOT"] / ".package-shutdown-gate"
+        if args[0] == "show":
+            field = args[3]
+            if field == "DropInPaths":
+                return f"/etc/systemd/system/setjoind.service.d/{drop.name}" if drop.is_file() else ""
+            if field == "ExecStopPost":
+                if host["bad"] == "foreign-hook" and not host.get("injected"):
+                    host["injected"] = True
+                    drop.parent.mkdir(exist_ok=True)
+                    drop.write_bytes(h["activation_lib"]().SERVICE_DROPIN)
+                    drop.chmod(0o644)
+                    return ""
+                if not drop.is_file():
+                    return ""
+                command, = [x for x in drop.read_text().splitlines() if x.startswith("ExecStopPost=/bin/sh -c '")]
+                return "path=/bin/sh ; argv[]=/bin/sh -c " + command.split("'")[1] + " ; ignore_errors=no ;"
+            pid = host["pid"]
+            stopping = host.get("stopping")
+            values = dict(InvocationID=f"{pid:032x}", MainPID=str(pid), ExecMainPID=str(pid),
+                          ExecMainStartTimestampMonotonic="123", ActiveState="active", SubState="running",
+                          ControlPID="0", Result="success", ExecMainCode="0", ExecMainStatus="0",
+                          ActiveExitTimestampMonotonic="0", ExecMainExitTimestampMonotonic="0")
+            if stopping:
+                values.update(ActiveState="deactivating", SubState="stop-post", MainPID="0", ControlPID="42",
+                              ExecMainCode="1", ActiveExitTimestampMonotonic="200",
+                              ExecMainExitTimestampMonotonic="30000200")
+                if host["bad"] == "old-exit":
+                    values.update(Result="exit-code", ExecMainStatus="1")
+                values.update(host.get("stop_values", {}))
+                if host["bad"] == "show-timeout":
+                    raise subprocess.TimeoutExpired("systemctl show", kwargs["timeout"])
+                if host["bad"] == "missing":
+                    field = field.replace("ExecMainCode,", "")
+                if host["bad"] == "duplicate-stop":
+                    field += ",Result"
+                if host["bad"] == "slow-read":
+                    host["offset"] = 5
+            return "\n".join(f"{key}={values[key]}" for key in field.split(","))
+        if args[0] == "restart":
+            assert gate.is_file() and drop.is_file() and "/opt/setjoin/.package-shutdown-gate" in drop.read_text()
+            host["stopping"] = True
+            end = time.monotonic() + 4
+            while gate.exists() and time.monotonic() < end:
+                time.sleep(.01)
+            host["stopping"] = False
+        result = ctl(*args, **kwargs)
+        if args[0] == "restart" and host["bad"] == "command-failure":
+            raise subprocess.CalledProcessError(1, "systemctl restart")
+        if args[0] == "restart" and host["bad"] == "expire-restart":
+            host["now"] = 4070908800
+        return result
+    return command
 
 
 def fixture(tmp, maintenance=False):
@@ -108,6 +166,7 @@ def fixture(tmp, maintenance=False):
         if cmd in ("restart", "start") and name == h["SERVICE"]:
             assert h["active_path"]() == dest and not h["FENCE"].exists()
             assert host["current"] == 337
+            host["source_status"] = 1 if host["bad"] == "old-exit" else 0
             host.update(pid=23, release=dest)
         return ""
 
@@ -165,7 +224,9 @@ def fixture(tmp, maintenance=False):
                 assert json.loads(raw) == {"event": event, "manifestSha256": digest}
                 actions.append(event)
                 if event == "continue":
-                    assert bool(host["pid"]) != host["required"]
+                    assert bool(host["pid"]) != host["required"] or (
+                        h["receipt"]()["phase"] == "confirming" and host["current"] == 337
+                    )
                     assert h["receipt"]()["phase"] == "applying" or host["current"] == 337
                     host["current"] = 337
                     ready = dict(event="schemaReady", manifestSha256=digest, expected=337)
@@ -185,7 +246,7 @@ def fixture(tmp, maintenance=False):
         if bad == "ack":
             raise ValueError("ack interrupted")
 
-    h.update(ctl=ctl, owner=owner, running=lambda: host["pid"],
+    h.update(ctl=manager(h, host, ctl), owner=owner, running=lambda: host["pid"],
              executable=lambda pid, path: pid and host["release"] == path,
              prop=lambda unit, key: {"SubState":"listening", "InvocationID": unit,
                                      "ActiveState":"inactive", "Result":"success"}[key])
@@ -197,6 +258,13 @@ def fixture(tmp, maintenance=False):
         assert h["run"]() == 0 and not actions
         assert h["active_path"]() == active and h["receipt"]()["phase"] == "staged"
         assert h["show"]() == 0
+        drop = units / "setjoind.service.d/90-setjoin-shutdown.conf"
+        drop.parent.mkdir()
+        for marker in (root / ".package-shutdown", root / ".package-shutdown-gate", drop):
+            marker.symlink_to("missing")
+            assert h["show"]() != 0 and marker.is_symlink()
+            marker.unlink()
+        drop.parent.rmdir()
         assert status.stat().st_mode & 0o777 == 0o644 and h["PENDING"].stat().st_mode & 0o777 == 0o600
         assert json.loads(status.read_text())["stagedVersion"] == "2027.9.0" and "private" not in status.read_text()
         assert not os.path.samefile(dest / "mailctl", candidate / "mailctl")
@@ -222,7 +290,7 @@ def fixture(tmp, maintenance=False):
             assert h["active_path"]() == active and h["show"]() != 0
         host.update(bad="wrong-schema", required=False)
         refuses(h["run"])
-        assert actions == ["prepared", "continue"] and h["active_path"]() == active
+        assert actions == ["prepared", "daemon-reload", "continue", "daemon-reload"] and h["active_path"]() == active
         return h, host, actions, active, dest, external, status
 
 
@@ -264,8 +332,47 @@ def exercise(tmp):
          patch.object(h["time"], "time", return_value=1798761600):
         host.update(bad="jwks")
         refuses(h["run"])
-        assert actions[-1] == "restart setjoind.service"
+        assert actions[-2:] == ["restart setjoind.service", "daemon-reload"]
         assert h["receipt"]()["phase"] == "confirming"
+        # A verified shutdown alone does not authorize a fresh start after a
+        # failed health check, or a retry with changed socket generations.
+        exit_path = h["ROOT"] / ".package-shutdown"
+        original = exit_path.read_bytes()
+        host.update(bad="", pid=0)
+        refuses(h["run"])
+        assert "start setjoind.service" not in actions
+        host.update(pid=23)
+        # A transient failed executable probe cannot authorize a second restart of B.
+        probes = []
+        def unreliable(pid, release):
+            probes.append((pid, release))
+            return len(probes) > 1 and release == dest
+        with patch.dict(h, executable=unreliable):
+            refuses(h["run"])
+        assert probes[0] == (23, dest) and actions.count("restart setjoind.service") == 1
+        with patch.dict(h, socket_ids=lambda units: {u: "replaced" for u in units}):
+            refuses(h["run"])
+        for malformed in (b"{}", b'{"state":1,"state":2}', b" " * 16385,
+                          original.replace(b'"schema": 336', b'"schema": true'),
+                          original.replace(b'"2027.9.0-', b'"2027.9.1-')):
+            assert malformed != original
+            exit_path.write_bytes(malformed)
+            refuses(h["run"])
+        exit_path.write_bytes(original)
+        exit_path.chmod(0o644)
+        refuses(h["run"])
+        exit_path.chmod(0o600)
+        duplicate = h["ROOT"] / "duplicate"
+        duplicate.hardlink_to(exit_path)
+        refuses(h["run"])
+        duplicate.unlink()
+        exit_path.rename(duplicate)
+        exit_path.symlink_to(duplicate)
+        refuses(h["run"])
+        assert exit_path.is_symlink() and duplicate.read_bytes() == original
+        exit_path.unlink()
+        duplicate.rename(exit_path)
+        assert "activated" not in actions and h["BLOCKED"].is_file()
         import fcntl
         lock_fd = os.open(h["STATE"] / ".activation-lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -276,8 +383,10 @@ def exercise(tmp):
             os.close(lock_fd)
         host.update(bad="ack")
         refuses(h["run"])
+        assert json.loads(exit_path.read_text())["state"] == "confirmed"
         host.update(bad="")
         assert h["run"]() == 0 and not h["PENDING"].exists()
+        assert not exit_path.exists()
         assert [x for x in actions if x.startswith(("start", "stop", "restart"))] == ["restart setjoind.service"]
         assert h["active_path"]() == dest and (h["ROOT"] / "previous").resolve() == active
         assert h["POLICY"].read_text() == "AUTO_RESTART_ON_UPGRADE=false\n"
@@ -304,6 +413,112 @@ with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     source = source.replace("s.st_uid == 0", "s.st_uid == os.getuid()")
     code = compile(source, "package-postinstall.sh", "exec")
     exercise(tmp)
+with tempfile.TemporaryDirectory(prefix="sj-778-stop-") as directory:
+    h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
+    h.update(OP="manual")
+    host.update(bad="old-exit")
+    # Release during the last 200 ms sleep is still on time. Replace only
+    # the gate path and sleep primitive to exercise the exact shell body.
+    hook = h["activation_lib"]().SERVICE_DROPIN.decode().split("'")[1]
+    assert hook.count("/opt/setjoin/.package-shutdown-gate") == 2 and hook.count("/bin/sleep 0.2") == 1
+    script = hook.replace("/opt/setjoin/.package-shutdown-gate", "gate").replace("/bin/sleep", "tick_sleep")
+    fake = 'n=0; tick_sleep() { n=$((n + 1)); echo "$n"; if [ "$n" = "$at" ]; then rm gate; fi; }; '
+    for at, returncode in (("20", 0), ("21", 1)):
+        gate = Path(directory) / "gate"
+        gate.touch()
+        result = subprocess.run(["/bin/sh", "-c", fake + script], cwd=directory,
+                                capture_output=True, env={"PATH": "/usr/bin:/bin", "at": at}, timeout=2)
+        assert result.stdout.splitlines() == [str(i).encode() for i in range(1, 21)]
+        assert result.returncode == returncode, ("last sleep", at, result.returncode)
+    with patch.object(subprocess, "check_output", side_effect=external):
+        refuses(h["run"])
+        assert host["source_status"] == 1 and host["release"] == dest
+        assert h["receipt"]()["phase"] == "confirming" and h["BLOCKED"].is_file()
+        assert "activated" not in actions
+        assert json.loads(status.read_text())["runningVersion"] == "2027.8.1"
+        refuses(h["run"])
+        assert actions.count("restart setjoind.service") == 1 and "activated" not in actions
+
+
+def denied_shutdown(directory, bad, fields):
+    h, host, actions, active, dest, external, status = fixture(directory, maintenance=True)
+    h.update(OP="manual")
+    host.update(bad=bad, stop_values=fields, now=1798761600)
+    hook = h["UNITS"] / "setjoind.service.d/90-setjoin-shutdown.conf"
+    monotonic = time.monotonic
+    with patch.object(subprocess, "check_output", side_effect=external), \
+         patch.object(time, "monotonic", side_effect=lambda: monotonic() + host.get("offset", 0)), \
+         patch.object(h["time"], "time", side_effect=lambda: host["now"]):
+        refuses(h["run"])
+        assert h["BLOCKED"].exists() and "activated" not in actions, bad
+        assert not (h["ROOT"] / ".package-shutdown-gate").exists()
+        if bad == "foreign-hook":
+            assert hook.read_bytes() == h["activation_lib"]().SERVICE_DROPIN
+            assert h["receipt"]()["phase"] == "applying"
+            assert "continue" not in actions and h["active_path"]() == active
+        else:
+            assert not hook.exists() and host["release"] == dest
+        host.update(bad="", stop_values={}, pid=0)
+        refuses(h["run"])
+        assert "activated" not in actions and "start setjoind.service" not in actions
+        assert json.loads(status.read_text())["runningVersion"] == "2027.8.1"
+
+
+for bad, values in [
+    ("foreign-hook", {}), ("expire-restart", {}), ("command-failure", {}),
+    ("show-timeout", {}), ("missing", {}), ("duplicate-stop", {}), ("slow-read", {}),
+    ("signal", {"ExecMainCode": "2"}), ("timeout", {"Result": "timeout"}),
+    ("wrong-pid", {"ExecMainPID": "41"}), ("stale-id", {"InvocationID": "f" * 32}),
+    ("wrong-start", {"ExecMainStartTimestampMonotonic": "124"}),
+    ("start-after-stop", {"ActiveExitTimestampMonotonic": "122"}),
+    ("negative", {"ExecMainExitTimestampMonotonic": "199"}),
+    ("late", {"ExecMainExitTimestampMonotonic": "30000201"}),
+    ("invalid", {"ActiveExitTimestampMonotonic": "1.0"}),
+    ("zero", {"ExecMainExitTimestampMonotonic": "0"}),
+]:
+    with tempfile.TemporaryDirectory(prefix="sj-778-denial-") as directory:
+        denied_shutdown(Path(directory).resolve(), bad, values)
+
+
+with tempfile.TemporaryDirectory(prefix="sj-778-storage-") as directory:
+    h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
+    h.update(OP="manual")
+    original_atomic = h["atomic"]
+    proof_path = h["ROOT"] / ".package-shutdown"
+    def out_of_space(path, data, *args):
+        if path == proof_path and json.loads(data)["state"] == "observed":
+            raise OSError("no space for source result")
+        original_atomic(path, data, *args)
+    with patch.object(subprocess, "check_output", side_effect=external):
+        with patch.dict(h, atomic=out_of_space):
+            refuses(h["run"])
+        assert not (h["ROOT"] / ".package-shutdown-gate").exists()
+        assert not (h["UNITS"] / "setjoind.service.d/90-setjoin-shutdown.conf").exists()
+        assert h["PENDING"].exists() and h["BLOCKED"].exists() and proof_path.exists()
+        refuses(h["run"])
+        assert "activated" not in actions and actions.count("restart setjoind.service") == 1
+        h["PENDING"].unlink()
+        refuses(h["run"])
+        assert proof_path.exists() and json.loads(status.read_text())["runningVersion"] == "2027.8.1"
+
+
+with tempfile.TemporaryDirectory(prefix="sj-778-stale-") as directory:
+    # A failed cleanup after schemaReady must be reconciled under lock before registration.
+    h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
+    hook = h["UNITS"] / "setjoind.service.d/90-setjoin-shutdown.conf"
+    h.update(OP="manual")
+    host.update(bad="wrong-schema")
+    with patch.object(subprocess, "check_output", side_effect=external):
+        with patch.dict(h, unlink=lambda path: (_ for _ in ()).throw(OSError("interrupted unlink"))):
+            refuses(h["run"])
+        assert hook.exists() and h["receipt"]()["phase"] == "applying"
+        def registration(**kwargs):
+            assert not hook.exists(), "stale hook still present during registration"
+        h["registration"] = registration
+        host.update(bad="", stop_values={"ActiveExitTimestampMonotonic": "123",
+                                         "ExecMainExitTimestampMonotonic": "123"})
+        assert h["run"]() == 0 and not hook.exists() and not h["PENDING"].exists()
+        assert actions.count("restart setjoind.service") == 1 and actions.count("activated") == 1
 with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
     # Independent maintenance transition with the same registered listener set.
@@ -468,7 +683,7 @@ def bootstrap_adoption(tmp):
              patch.object(os, "read", side_effect=lambda fd, n: peer.line[:n]):
             yield peer
 
-    h.update(ctl=ctl, owner=owner, running=lambda: host["pid"],
+    h.update(ctl=manager(h, host, ctl), owner=owner, running=lambda: host["pid"],
              executable=lambda pid, path: pid and host["release"] == path,
              prop=lambda unit, key: {"SubState": "listening", "InvocationID": unit,
                                      "ActiveState": "inactive", "Result": "success"}[key])

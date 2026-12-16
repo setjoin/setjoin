@@ -367,6 +367,7 @@ def confirm(dest, old_pid, names, retained):
             "health or readiness failed")
     keys = parse(get("/.well-known/jwks.json")).get("keys")
     require(isinstance(keys, list) and keys and running() == pid, "unstable PID or empty JWKS")
+    return pid
 
 
 def maintenance(names, enable):
@@ -601,9 +602,9 @@ def activation_lock():
     return activation_lib().activation_lock(STATE, owner_uid, ancestry, present, controlled, require)
 
 
-def activate(data, pending, active, dest, legacy):
+def activate(data, pending, active, dest, legacy, shutdown):
     with activation_lock():
-        _activate_locked(data, pending, active, dest, legacy)
+        _activate_locked(data, pending, active, dest, legacy, shutdown)
 
 
 def _after_schema_ready_legacy(pending, names):
@@ -613,14 +614,14 @@ def _after_schema_ready_legacy(pending, names):
     retire_legacy()
 
 
-def _activate_locked(data, pending, active, dest, legacy):
+def _activate_locked(data, pending, active, dest, legacy, shutdown):
     activation_lib().activate_locked(
         data, pending, active, dest, legacy,
         {
             "require": require, "present": present, "read": read, "parse": parse,
             "atomic": atomic, "unlink": unlink, "point": point, "instant": instant,
             "check_proof": check_proof, "drain": drain, "restore_listeners": restore_listeners,
-            "ctl": ctl, "confirm": confirm, "publish": publish, "running": running,
+            "ctl": ctl, "confirm": confirm, "publish": publish, "running": running, "shutdown": shutdown,
             "executable": executable, "socket_ids": socket_ids, "active_path": active_path,
             "listeners": listeners, "root": ROOT, "pending_path": PENDING,
             "blocked_path": BLOCKED, "fence_path": FENCE, "service_name": SERVICE,
@@ -658,6 +659,11 @@ def prepare_state():
         require(shutil.disk_usage(path).free >= 1 << 20, "insufficient receipt space")
 
 
+def shutdown_markers():
+    return (present(ROOT / ".package-shutdown") or present(ROOT / ".package-shutdown-gate")
+            or present(UNITS / (SERVICE + ".d") / "90-setjoin-shutdown.conf"))
+
+
 def show():
     require(present(PENDING), "maintenance interlock without a package receipt")
     pending = receipt()
@@ -666,7 +672,7 @@ def show():
     data = manifest(dest)
     require(data["manifestSha256"] == pending["manifestSha256"]
             and time.time() < instant(data["expiresAt"]), "invalid or expired staged release")
-    blocked = present(BLOCKED)
+    blocked = present(BLOCKED) or (phase == "staged" and shutdown_markers())
     print("package:", "blocked" if blocked else "pending", phase, pending["toReleaseId"])
     return int(blocked or phase != "staged" or present(FENCE))
 
@@ -678,6 +684,8 @@ def run():
     require(not present(ROOT / ".refresh-pending"), "finish upgrade.sh recover first")
     ancestry(CONFIG)
     if OP in ("bootstrap", "installed"):
+        require(not present(PENDING) and not present(FENCE) and not shutdown_markers(),
+                "finish the interrupted upgrade before installation")
         prepare_state()
         path = Path(INPUT)
         if OP == "installed":
@@ -697,6 +705,14 @@ def run():
     require(pending or not present(FENCE), "orphaned maintenance interlock")
     active = active_path()
     prepare_state()
+    shutdown = activation_lib().Shutdown(ROOT, UNITS, ctl, ancestry, atomic, unlink, parse)
+    if shutdown.present():
+        with activation_lock():
+            try:
+                shutdown.recover(pending)
+            except Exception:
+                atomic(BLOCKED, b"activation\n")
+                raise
     if OP == "manual":
         require(pending, "no staged package")
         path = target(pending)
@@ -704,7 +720,7 @@ def run():
         path = Path(INPUT)
         require(path.parent == PACKAGES and re.fullmatch(VERSION + "-(amd64|arm64|loong64)", path.name),
                 "invalid package location")
-        if pending and pending["phase"] != "staged":
+        if pending and (pending["phase"] != "staged" or shutdown.data):
             ancestry(path)
             controlled(path / "release.json")
             require(path.name == pending["toReleaseId"] + "-" + ARCH[os.uname().machine]
@@ -727,7 +743,7 @@ def run():
             path_env = CONFIG / (name + ".env")
             require(path_env.is_file() and not path_env.is_symlink(), "missing runtime projection")
         if pending and dest != target(pending):
-            require(pending["phase"] == "staged" and not present(FENCE), "conflicting package receipt")
+            require(not shutdown.data and pending["phase"] == "staged" and not present(FENCE), "conflicting package receipt")
             pending = None
         if active == dest and not pending:
             confirm(dest, 0, listeners(), {})
@@ -755,16 +771,16 @@ def run():
     if active != dest:
         publish(old, data, data["advisory"])
     if OP == "automatic" and not auto:
-        require(pending["phase"] == "staged", "interrupted activation requires setjoinctl upgrade")
+        require(not shutdown.data and pending["phase"] == "staged", "interrupted activation requires setjoinctl upgrade")
         unlink(BLOCKED)
         print("Verified package staged. Run setjoinctl upgrade.")
         return 0
     try:
-        activate(data, pending, active, dest, legacy)
+        activate(data, pending, active, dest, legacy, shutdown)
     except Exception:
         atomic(BLOCKED, b"activation\n")
         if time.time() >= instant(data["expiresAt"]):
-            publish(old)
+            publish(pending["fromReleaseId"])
         raise
     return 0
 
