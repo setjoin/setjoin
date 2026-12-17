@@ -3,11 +3,20 @@
 **HOLD #801.** The [2026.12.0 proposal](releases/2026.12.0.json) supplies
 build inputs for an unsigned Community candidate. It does not authorize
 a tag, signing, installation or rollout. The stock `trust.py` has no approved
-vendor digest and rejects every production keyring. Provision the trusted
-bootstrap tool and its reviewed pin independently of the incoming artifacts.
+vendor digest and rejects every production keyring. Provision the bootstrap
+tool, keyring and reviewed pin independently. Never install any of these
+from an incoming package.
 GitHub Actions builds unsigned inputs only.
 
 ## Candidate review
+
+Keep this proposal on a release preparation branch. Development uses
+`0.0.0`. A named CLI refuses direct application of pending migrations,
+including on a machine without an installed generation. For a fresh
+installation, the [installer](../scripts/install.sh) loads the pristine
+catalog before the CLI checks the ledger and provisions roles. For an
+upgrade, use the [authenticated handoff](../../docs/guides/UPGRADE.md).
+Do not promote the version change to a development baseline.
 
 The proposal covers the V335 to V340 transition. V336 retires the updater
 and is destructive. V337 and V338 change enforcement and rule execution.
@@ -15,7 +24,8 @@ V339 and V340 change trigger privileges. The draft treats all four as
 maintenance changes. The major boundary at 2026.12.0 requires a verified
 recovery point when crossing from an earlier release. A schema floor alone
 cannot admit an existing installation. The empty `legacySources` list
-refuses every unsigned predecessor.
+refuses every pre-package tree, including a V335 source in Compose.
+A positive adoption rehearsal needs a separate, reviewed tree identity.
 
 Before tagging, the release owner must confirm the Community channel, the
 proposed validity window and the extra 1 GiB reserve. Review each migration
