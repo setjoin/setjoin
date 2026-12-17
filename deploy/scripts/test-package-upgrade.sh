@@ -761,7 +761,55 @@ def bootstrap_adoption(tmp):
         assert [x for x in actions if x.startswith(("start", "stop", "restart"))] == ["restart setjoind.service"]
 
 
-def pre_v336_legacy_control(tmp):
+def render_legacy_units(h):
+    # #778, V335 at 08f4cd366a9f732bf61ed997407ceebe7fbbcd20. The old renderer
+    # already appended a second [Service] for TLS and optional Unit/Install blocks.
+    # Only the per-listener Service blocks with modern pins were absent.
+    deploy = Path(sys.argv[1]).resolve().parents[1]
+    root, units, config = h["ROOT"], h["UNITS"], h["CONFIG"]
+    workers = "federation-residue-reap,cert-monitor,http-tls,http-h2c"
+    (config / "config.env").write_text(
+        f"RUST_WORKERS_ON={workers}\nTLS_CERT=/fixture/leaf\nTLS_KEY=/fixture/key\n"
+        "TLS_AUTOCERT_CACHE_DIR=/var/cache/mailserver/autocert\n"
+    )
+    (config / "setjoind.env").write_text(f'# existing\nRUST_WORKERS_ON="{workers}"\n')
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", r'''
+        source "$1/scripts/lib-livekit.sh"
+        source "$1/generated/unit-catalog.sh"
+        INSTALL_DIR=$2 CONFIG_ENV=$3/config.env SETJOIND_ENV=$3/setjoind.env
+        SETJOIND_AUTH_ENV=$3/setjoind-auth.env
+        GATEWAY_LISTEN=127.0.0.1:8090 GATEWAY_HTTPS_LISTEN=127.0.0.1:18443
+        IMAP_ADDR=127.0.0.1:1143 IMAP_TLS_ADDR=127.0.0.1:1993
+        SMTP_INBOUND_ADDR=127.0.0.1:1025 SMTP_INBOUND_TLS_ADDR=127.0.0.1:1465
+        SMTP_SUBMISSION_ADDR=127.0.0.1:1587
+        FEDERATION_ENABLED=true FEDERATION_LISTEN_ADDR=127.0.0.1:17443
+        render_setjoind_unit "$1/setjoind.service.template" "$4/setjoind.service"
+        printf '%s\n' "${SETJOIN_SOCKETS[@]}"
+    ''', "render", deploy, root, config, units], env=h["ENV"], check=True,
+        text=True, stdout=subprocess.PIPE)
+    h["SOCKETS"] = result.stdout.splitlines()
+    assert len(h["SOCKETS"]) == 8 and set(h["SOCKETS"]) == {p.name for p in units.glob("*.socket")}
+    shutil.copyfile(deploy / "generated/unit-catalog.sh", h["CATALOG"])
+    service = units / h["SERVICE"]
+    h["registration"]()
+    raw = service.read_bytes()
+    pins = []
+    for name, port in zip(("http", "https", "imap", "imaps", "smtp", "smtps", "submission", "federation"),
+                          (8090, 18443, 1143, 1993, 1025, 1465, 1587, 17443)):
+        pin = f"Environment=SETJOIND_SOCKET_{name.upper()}=127.0.0.1:{port}\n".encode()
+        block = b"\n[Service]\n" + pin
+        assert raw.count(block) == 1
+        raw = raw.replace(block, b"")
+        pins.append(pin)
+    assert raw.count(b"[Service]\n") == 2 and b"SETJOIND_SOCKET_" not in raw
+    assert b"[Service]\nReadWritePaths=-/var/cache/mailserver/autocert\n" in raw
+    service.write_bytes(raw)
+    service.chmod(0o640)
+    h["registration"](legacy=True)
+    return raw, b"".join(pins), workers
+
+
+def pre_v336_legacy_control(tmp, rendered=False, interrupted=False):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
@@ -788,39 +836,57 @@ def pre_v336_legacy_control(tmp):
     (config / "setjoind.env").chmod(0o644)
     for name in ("setjoind-auth", "federation", "storage", "smtp", "tls"):
         (config / (name + ".env")).write_text("KEEP_ME=1\n")
-    for unit in names:
-        socket_body = f"FileDescriptorName={unit.split('.')[0].replace('setjoin-', '').replace('setjoind', 'http')}\nListenStream=127.0.0.1:8090\n"
-        (units / unit).write_text(socket_body)
-    (units / h["SERVICE"]).write_text("[Unit]\nConditionPathExists=/opt/setjoin/current/setjoind\n[Service]\nExecStart=/opt/setjoin/current/setjoind\n")
-    h["registration"] = lambda **kwargs: None
     h["prepare_state"] = lambda: None
     arch = "amd64"
     h["ARCH"] = {os.uname().machine: arch}
 
     legacy_active = h["RELEASES"] / "legacy-335"
     legacy_active.mkdir()
-    for rel, body in (("mailctl", b"leg"), ("setjoind", b"leg"), ("webmail/index.html", b"leg")):
+    web = Path("webmail")
+    metadata = ((web / "static-representations.v1.json", b'{"schemaVersion":1,"buildId":"web","assets":[]}'),
+                (web / "_app" / "version.json", b'{"version":"web"}'))
+    for rel, body in (("mailctl", b"leg"), ("setjoind", b"leg"), (web / "index.html", b"leg"), *metadata):
         p = legacy_active / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(body)
         p.chmod(0o755 if rel in ("mailctl", "setjoind") else 0o644)
     h["point"]("current", legacy_active)
     leg_tree = h["tree_hash"](h["inventory"](legacy_active))
+    service = units / h["SERVICE"]
+    env = config / "setjoind.env"
+    if rendered:
+        original, pins, workers = render_legacy_units(h)
+        if interrupted:
+            # A comment is not an assignment. The final directive has no line ending.
+            original = (b"; SETJOIND_SOCKET_HTTP is not set\n" + original.rstrip(b"\n")).replace(b"\n", b"\r\n")
+            service.write_bytes(original)
+            env.write_bytes(env.read_bytes().rstrip(b"\n").replace(b"\n", b"\r\n"))
+            env.chmod(0o640)
+        newline = b"\r\n" if interrupted else b"\n"
+        expected_service = original + (b"" if original.endswith(b"\n") else newline)
+        expected_service += newline + (b"[Service]\n" + pins).replace(b"\n", newline)
+    else:
+        workers = "federation-residue-reap"
+        for unit, fd, address in zip(names, ("http", "imap", "federation"), ("127.0.0.1:8090", "143", "[::1]:17443")):
+            (units / unit).write_text(f"[Socket]\nFileDescriptorName={fd}\nListenStream={address}\n")
+        service.write_text("[Unit]\nConditionPathExists=/opt/setjoin/current/setjoind\n[Service]\nExecStart=/opt/setjoin/current/setjoind\n")
+        h["registration"] = lambda **kwargs: None
 
     pkg = h["PACKAGES"] / f"2027.8.1-{arch}"
     pkg.mkdir()
     pkg_files = []
-    for rel, body in (("mailctl", b"2027.8.1"), ("setjoind", b"2027.8.1"), ("webmail/index.html", b"new")):
+    for rel, body in (("mailctl", b"2027.8.1"), ("setjoind", b"2027.8.1"), (web / "index.html", b"new"), *metadata):
         p = pkg / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(body)
         mode = 0o755 if rel in ("mailctl", "setjoind") else 0o644
         p.chmod(mode)
-        pkg_files.append({"path": rel, "size": len(body), "mode": f"{mode:04o}", "sha256": sha(body)})
+        pkg_files.append({"path": p.relative_to(pkg).as_posix(), "size": len(body),
+                          "mode": f"{mode:04o}", "sha256": sha(body)})
     manifest_doc = dict(format="setjoin.release.v1", version="2027.8.1", arch=arch, channel="community",
                         sourceCommit="1" * 40, webmailBuildId="web",
                         publishedAt="2026-01-01T00:00:00Z", expiresAt="2099-01-01T00:00:00Z",
-                        minimumFreeBytes=0, schemaFloor=335, schemaVersion=336,
+                        minimumFreeBytes=0, schemaFloor=335, schemaVersion=340 if rendered else 336,
                         treeSha256=sha(b"r1"), files=pkg_files, migrations={},
                         legacySources=[{"sourceReleaseId": "2027.7.0-legacy", "schemaVersion": 335, "treeSha256": leg_tree}],
                         advisory={"channel": "community", "latestVersion": "2027.8.1",
@@ -830,7 +896,8 @@ def pre_v336_legacy_control(tmp):
     manifest_doc["manifestSha256"] = sha(raw)
     dest = h["RELEASES"] / ("2027.8.1-" + manifest_doc["manifestSha256"])
 
-    host = dict(pid=12, release=legacy_active, required=True, bad="", current=335, expected=336,
+    actions = []
+    host = dict(pid=12, release=legacy_active, required=True, bad="", current=335, expected=manifest_doc["schemaVersion"],
                 now=1798761600, digest=manifest_doc["manifestSha256"], dest=dest)
 
     def external(cmd, **kwargs):
@@ -840,6 +907,9 @@ def pre_v336_legacy_control(tmp):
         if Path(cmd[0]).name == "mailctl" and cmd[1:3] == ["package", "verify"]:
             return json.dumps(manifest_doc).encode()
         if cmd[0] == "curl":
+            assert host["pid"] == 22 and host["release"] == dest
+            if host["bad"] == "health":
+                return b"not ready"
             if "/_gateway/healthz" in cmd[-1]:
                 return b"ok"
             if "/ready" in cmd[-1]:
@@ -851,6 +921,7 @@ def pre_v336_legacy_control(tmp):
 
     @contextlib.contextmanager
     def owner(_dest):
+        actions.append("owner")
         host["stdin"] = b""
         class Child:
             def __init__(self):
@@ -870,7 +941,13 @@ def pre_v336_legacy_control(tmp):
                 class In:
                     def write(_, b):
                         host["stdin"] += b
+                        actions.append(json.loads(b)["event"])
                         if b'"continue"' in b:
+                            if host["required"]:
+                                assert host["pid"] == 0 and h["FENCE"].is_file()
+                            host.update(current=host["expected"], required=False)
+                            if host["bad"] == "changed":
+                                env.write_bytes(env.read_bytes() + b"\n# changed during migration\n")
                             os.write(self._w, json.dumps({
                                 "event": "schemaReady", "manifestSha256": host["digest"],
                                 "expected": host["expected"]
@@ -881,16 +958,29 @@ def pre_v336_legacy_control(tmp):
             def poll(_): return None
             def wait(_, timeout=0): return 0
             def kill(_): pass
-        yield Child()
+        child = Child()
+        try:
+            yield child
+        finally:
+            child.stdout.close()
+            child.stdin.close()
 
     def ctl(*args, timeout=0):
         if args[0] == "is-enabled":
             return "enabled"
-        if args[0] == "stop":
+        actions.append(" ".join(args))
+        if args[0] == "daemon-reload" and h["active_path"]() == dest:
+            if host["bad"] == "reload":
+                raise subprocess.CalledProcessError(1, "daemon-reload")
+            assert not rendered or service.read_bytes() == expected_service
+            host["reloaded"] = True
+        if args[0] == "stop" and args[1] == h["SERVICE"]:
             host["pid"] = 0
         elif args[0] in ("start", "restart"):
-            host["pid"] = 22
-            host["release"] = dest
+            assert host["reloaded"] and h["active_path"]() == dest
+            if args[1] == h["SERVICE"]:
+                assert not h["FENCE"].exists()
+                host.update(pid=22, release=dest)
         return ""
 
     h.update(ctl=ctl, owner=owner, running=lambda: host["pid"],
@@ -900,12 +990,122 @@ def pre_v336_legacy_control(tmp):
              OP="automatic", INPUT=str(pkg))
     with patch.object(subprocess, "check_output", side_effect=external), \
          patch.object(h["time"], "time", return_value=1798761600):
+        if interrupted:
+            initial_env = env.read_bytes()
+            h["POLICY"].write_text("AUTO_RESTART_ON_UPGRADE=false\n")
+            assert h["run"]() == 0 and not actions and h["receipt"]()["phase"] == "staged"
+            assert env.read_bytes() == initial_env and service.read_bytes() == original
+            h["OP"] = "manual"
+            http = units / "setjoind.socket"
+            optional = units / "setjoin-imap.socket"
+            pinned = expected_service + b"\r\n[Unit]\r\n"
+            prefix = initial_env + b"\r\n"
+            for path, bad in (
+                (service, original.replace(b"[Service]", b"[Unit]")),
+                (service, original + b"\n[Service"),
+                (service, original + b"\n[Service]\nEnvironment=SETJOIND_SOCKET_HTTP=127.0.0.1:8090"),
+                (service, expected_service + b"Environment=SETJOIND_SOCKET_IMAP=143"),
+                (service, pinned + b"Environment=SETJOIND_SOCKET_IMAP=143"),
+                (service, expected_service.replace(b"127.0.0.1:18443", b"127.0.0.1:18444")),
+                (service, original + b"\n[Service]\nEnvironmentFile=/etc/setjoin/config.env"),
+                (service, original + b"\n#" + b"x" * (16382 - len(original))),
+                (http, http.read_bytes() + b"\n[Socket]\nFileDescriptorName=http\n"),
+                (optional, optional.read_bytes().replace(b"127.0.0.1:1143", b"127.0.0.1:65536")),
+                (env, prefix + b"RUST_WORKERS_ON=setup-control\n"),
+                (env, prefix + b" RUST_WORKERS_ON=setup-control\n"),
+                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/a\nSETJOIN_CONTROL_SOCKET=/b\n"),
+                (env, b'RUST_WORKERS_ON="http-tls,\nsetup-control"\n'),
+                (env, b'RUST_WORKERS_ON=setup-control,setup-control\n'),
+                (env, b'OTHER="unterminated\n' + prefix),
+                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/run/control\\\n.sock\n"),
+                (env, prefix + b"SETJOIN_CONTROL_SOCKET=../bad\n"),
+                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/run/../bad\n"),
+                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/" + b"a" * 107),
+                (env, prefix + b"#" + b"x" * (65535 - len(prefix))),
+            ):
+                before = path.read_bytes()
+                path.write_bytes(bad)
+                refuses(h["run"])
+                assert not actions and host["pid"] == 12 and not h["FENCE"].exists()
+                assert h["receipt"]()["phase"] == "staged" and path.read_bytes() == bad
+                path.write_bytes(before)
+
+            # Recheck before either publication even if the changed file is valid.
+            host["bad"] = "changed"
+            refuses(h["run"])
+            assert actions[-1] == "continue" and h["receipt"]()["phase"] == "activating"
+            assert service.read_bytes() == original and env.read_bytes().endswith(b"# changed during migration\n")
+            env.write_bytes(initial_env)
+            host["bad"] = ""
+
+            # Recover the original V340 incident checkpoint, then interrupt between
+            # the two atomic writes. No SQL replay or premature listener start.
+            replace = os.replace
+            def fail_write(src, dst):
+                if dst == failed:
+                    assert h["receipt"]()["phase"] == "activating" and host["current"] == 340
+                    raise OSError(28, "fixture out of space")
+                replace(src, dst)
+
+            for failed in (service, env):
+                actions.clear()
+                with patch.object(os, "replace", side_effect=fail_write):
+                    refuses(h["run"])
+                assert h["receipt"]()["phase"] == "activating" and h["FENCE"].is_file()
+                assert h["BLOCKED"].is_file() and h["active_path"]() == legacy_active and host["pid"] == 0
+                assert actions == ["owner", "continue"]
+                assert service.read_bytes() == (original if failed == service else expected_service)
+                assert env.read_bytes() == initial_env
+
+            # Already pinned source, then switched but still fenced after a failed reload.
+            service_inode = service.stat().st_ino
+            actions.clear()
+            host["bad"] = "reload"
+            refuses(h["run"])
+            assert actions == ["owner", "continue", "daemon-reload"]
+            assert h["receipt"]()["phase"] == "activating" and h["active_path"]() == dest
+            assert h["FENCE"].is_file() and host["pid"] == 0
+            assert service.stat().st_ino == service_inode and "setup-control" in env.read_text()
+            env_inode = env.stat().st_ino
+            # A switched target cannot use legacy registration to recover missing
+            # pins, even when its receipt identifies an authentic V335 source.
+            actions.clear()
+            for malformed in (original, pinned + b"Environment=SETJOIND_SOCKET_IMAP=143"):
+                service.write_bytes(malformed)
+                refuses(h["run"])
+                assert not actions and h["FENCE"].is_file() and service.read_bytes() == malformed
+            service.write_bytes(expected_service)
+            host["bad"] = "health"
+            actions.clear()
+            refuses(h["run"])
+            assert actions == ["owner", "continue", "daemon-reload",
+                               *["start " + n for n in h["SOCKETS"]], "start setjoind.service"]
+            assert h["receipt"]()["phase"] == "confirming" and host["pid"] == 22
+            assert not h["FENCE"].exists() and h["BLOCKED"].is_file()
+            host["bad"] = ""
+            actions.clear()
         assert h["run"]() == 0
-    env_text = (config / "setjoind.env").read_text()
-    assert 'RUST_WORKERS_ON="federation-residue-reap,setup-control"' in env_text, env_text
+        assert "activated" in actions and not h["PENDING"].exists() and not h["BLOCKED"].exists()
+        assert h["active_path"]() == dest and (root / "previous").resolve() == legacy_active
+        if interrupted:
+            assert actions == ["owner", "continue", "activated"]
+            h["OP"] = "automatic"
+            actions.clear()
+            assert h["run"]() == 0 and not actions
+            assert service.stat().st_ino == service_inode and env.stat().st_ino == env_inode
+    if rendered:
+        assert service.read_bytes() == expected_service
+        assert service.stat().st_mode & 0o777 == 0o640
+        h["registration"]()
+    env_text = env.read_text()
+    assert f'RUST_WORKERS_ON="{workers},setup-control"' in env_text, env_text
     assert 'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"' in env_text, env_text
-    assert (config / "setjoind.env").stat().st_mode & 0o777 == 0o644
-    h["enable_legacy_control"]()
+    assert env_text.count("setup-control") == env_text.count("SETJOIN_CONTROL_SOCKET=") == 1
+    assert env.stat().st_mode & 0o777 == (0o640 if interrupted else 0o644)
+    if interrupted:
+        assert env.read_bytes() == (initial_env[:-1] + b',setup-control"\r\n'
+                                    b'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"\r\n')
+    assert h["enable_legacy_control"](env.read_bytes()) == env.read_bytes()
     assert (config / "setjoind.env").read_text() == env_text
     for other in ("setjoind-auth", "federation", "storage", "smtp", "tls"):
         assert (config / (other + ".env")).read_text() == "KEEP_ME=1\n"
@@ -931,6 +1131,12 @@ def pre_v336_legacy_control(tmp):
     assert 'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"' in refreshed_text, refreshed_text
     assert "setup-control" not in legacy_cfg.read_text()
 
+    custom = b"RUST_WORKERS_ON='http-tls,cert-monitor'\nSETJOIN_CONTROL_SOCKET=/run/custom/control.sock"
+    assert h["enable_legacy_control"](custom) == custom.replace(b"cert-monitor'", b"cert-monitor,setup-control'")
+    assert h["enable_legacy_control"](b'SETJOIN_CONTROL_SOCKET=""') == (
+        b'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"\nRUST_WORKERS_ON="setup-control"\n'
+    )
+
 
 with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     source = source.replace("s.st_uid == 0", "s.st_uid == os.getuid()")
@@ -938,5 +1144,9 @@ with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     bootstrap_adoption(Path(directory).resolve())
 with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     pre_v336_legacy_control(Path(directory).resolve())
+with tempfile.TemporaryDirectory(prefix="sj-778-legacy-") as directory:
+    pre_v336_legacy_control(Path(directory).resolve(), rendered=True)
+with tempfile.TemporaryDirectory(prefix="sj-778-resume-") as directory:
+    pre_v336_legacy_control(Path(directory).resolve(), rendered=True, interrupted=True)
 print("Package staging, policy, bounded handoff, interruptions, listener preservation and retirement passed")
 PY

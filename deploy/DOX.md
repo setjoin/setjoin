@@ -204,6 +204,23 @@ A first legacy adoption also checks and archives predecessor reconciliation
 evidence before retirement. Follow the [operator runbook](../docs/guides/UPGRADE.md)
 and [phase recovery guide](../docs/guides/UPGRADE_RECOVERY.md).
 
+For native adoption from an authenticated source below V336, the hook
+checks the service, registered endpoints and worker projection before
+opening the schema session. Deferred staging leaves the conversion to
+manual activation. The V335 renderer adds a second `[Service]` section for
+TLS cache access. Preserve all existing sections. After `schemaReady`,
+recheck the inputs and append one block with one pin per listener in
+catalog order. A service with any pins must already pass the complete
+pinned check. Keep the selected workers and add `setup-control` once in
+`setjoind.env`. Keep the configured control socket or supply
+`/run/setjoin/control.sock` when absent or empty.
+
+Publish each changed file atomically with its original mode before the
+release switch. An interrupted adoption can resume with either or both
+files already written. Listener restoration reloads systemd before start,
+even when the retry changes neither file. After the switch, confirm the
+target without repeating adoption or restarting a healthy target.
+
 ### Additive shutdown evidence (#778)
 
 Install the reviewed native hook and shared activation library before the
