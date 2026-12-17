@@ -3,19 +3,25 @@
 **Status: enforced.** This is the single source of truth for the ECIES scheme that
 protects native push-MFA challenges (and security-alert payloads) in transit
 between the auth server and a registered device. Two **independent**
-implementations encrypt and decrypt it; they MUST agree byte-for-byte. A committed
-cross-end golden vector pins them (see "Golden vector" below) so a drift fails a
-test, not a user's push login.
+implementations encrypt and decrypt it, and they MUST agree byte-for-byte.
+A committed golden vector pins the decoders against the archived Go ciphertext,
+and the authentication tests exercise the Rust sender in process.
 
 | End | Role | Code |
 |-----|------|------|
-| Server (Go) | **encrypt** | `authserver/internal/authn/push_native.go` — `EncryptECIES` → `encryptECIESDeterministic` |
-| Device (Rust) | **decrypt** | `clients/rust/guard-core/src/ecdh/mod.rs` — `decrypt_ecies` |
+| Server (Rust) | **encrypt** | [`server/crates/domains/identity/src/push_delivery.rs`](../../server/crates/domains/identity/src/push_delivery.rs) (`encrypt_native`, using `ring`) |
+| Device (Rust) | **decrypt** | [`clients/rust/guard-core/src/ecdh/mod.rs`](../../clients/rust/guard-core/src/ecdh/mod.rs) (`decrypt_ecies`) |
 
-The server reaches `EncryptECIES` from `dispatchNativePush` / `dispatchSecurityNative`
-(`authserver/internal/authn/push.go`); the device reaches `decrypt_ecies` via
-`GuardCore::decrypt_push_challenge` (`clients/rust/guard-core/src/lib.rs`), wired to
-APNs/FCM/HMS payloads by the platform push managers.
+Authentication is served by `setjoind` using the Rust `setjoin-auth` library.
+The server validates registered device keys with `native_key` in
+[`server/crates/domains/identity/src/push.rs`](../../server/crates/domains/identity/src/push.rs)
+and encrypts native payloads with `encrypt_native` in
+[`server/crates/domains/identity/src/push_delivery.rs`](../../server/crates/domains/identity/src/push_delivery.rs).
+`GuardCore` in
+[`clients/rust/guard-core/src/lib.rs`](../../clients/rust/guard-core/src/lib.rs)
+exposes `GuardCore::decrypt_push_challenge` over `decrypt_ecies`. Current client
+shells do not call `decrypt_push_challenge` and do not ship APNs, FCM, or HMS
+push registration.
 
 ## Algorithm
 
@@ -25,13 +31,14 @@ ECIES over NIST **P-256** (secp256r1), single-pass:
    message**. The scheme is therefore non-deterministic: the same plaintext encrypts
    to different bytes each time. Never reuse an ephemeral key.
 2. **ECDH** — `Z = ECDH(ephemeral_private, recipient_public)`. The shared secret is
-   the **32-byte big-endian X-coordinate** of the shared point (Go
-   `(*ecdh.PrivateKey).ECDH` and Rust `p256::ecdh::diffie_hellman(...).raw_secret_bytes()`
-   both yield exactly this — the raw X, no cofactor/KDF baked in).
+   the **32-byte big-endian X-coordinate** of the shared point (server
+   `ring::agreement::agree_ephemeral` and device
+   `p256::ecdh::diffie_hellman(...).raw_secret_bytes()` both yield the raw X
+   coordinate with no cofactor or KDF baked in).
 3. **KDF** — `key = HKDF-SHA256(ikm = Z, salt = <empty>, info = "push-challenge", L = 32)`.
-   - `salt` is **empty/absent** (Go: `hkdf.New(sha256.New, Z, nil, info)`; Rust:
-     `Hkdf::<Sha256>::new(None, Z)`). HKDF treats an empty salt as a zero-filled
-     block of the hash length — both ends do this identically.
+   - `salt` is **empty/absent** (server `ring::hkdf::Salt::new(hkdf::HKDF_SHA256, &[])`
+     and device `Hkdf::<Sha256>::new(None, Z)`). HKDF treats an empty salt as a
+     zero-filled block of the hash length so both ends derive the same key.
    - `info` is the **exact ASCII bytes** `push-challenge` (no NUL terminator).
    - Output length `L = 32` bytes → the AES-256 key.
 4. **AEAD** — `AES-256-GCM`, 12-byte nonce, 16-byte tag, **no associated data**.
@@ -64,18 +71,22 @@ though they agree on everything on the wire:
 
 | Value | Encoding | Where |
 |-------|----------|-------|
-| Recipient **public** key (input to encrypt **and** the registration wire form) | **raw 65-byte uncompressed SEC1** | `EncryptECIES(recipientPubBytes, …)`; matches Go `ecdh.PublicKey.Bytes()` and Rust `p256::PublicKey::to_encoded_point(false)`. The device registers **this exact raw-65 form** hex-encoded — the server stores it verbatim and passes it straight to `EncryptECIES` with **no** DER→raw65 conversion. |
+| Recipient **public** key (input to encrypt **and** the registration wire form) | **raw 65-byte uncompressed SEC1** | `encrypt_native(recipient, …)` in [`server/crates/domains/identity/src/push_delivery.rs`](../../server/crates/domains/identity/src/push_delivery.rs), matching `p256::PublicKey::to_encoded_point(false)`. Registration accepts **this raw-65 form** hex-encoded, validated by `native_key` in [`server/crates/domains/identity/src/push.rs`](../../server/crates/domains/identity/src/push.rs), stored verbatim and passed straight to `encrypt_native` with **no** DER→raw65 conversion. |
 | Recipient **private** key (input to decrypt) | **PKCS#8 DER** | `decrypt_ecies(private_key_der, …)`; matches Rust `SecretKey::to_pkcs8_der()` / `generate_keypair()`'s `sk_der`. |
 | **Ephemeral** public key (on the wire) | **raw 65-byte uncompressed SEC1** | both ends — see wire format above. |
 | ECDH shared secret | raw 32-byte X-coordinate | both ends |
 
-> Note: guard-core's `get_or_create_ecdh_public_key` returns the device public key
-> as **SPKI/DER** (`to_public_key_der()`, ~91 bytes) — that form is **not** what the
-> device registers, because `dispatchToNativeDevices` passes the stored bytes
-> straight to `EncryptECIES` (raw-65 only) with no conversion. Registration uses
-> `GuardCore::push_registration_public_key_hex()` (raw-65 SEC1 hex), exported to the
-> shells as the `pushDevicePublicKey()` bridge method. The golden vector locks the
-> raw-65 form.
+> Note on key format. `guard-core`'s `get_or_create_ecdh_public_key` returns the
+> device public key as **SPKI/DER** (`to_public_key_der()`, ~91 bytes). The
+> server rejects DER at registration because
+> [`native_key`](../../server/crates/domains/identity/src/push.rs) validates raw
+> 65-byte uncompressed SEC1 hex and
+> [`encrypt_native`](../../server/crates/domains/identity/src/push_delivery.rs)
+> expects raw-65 bytes with no conversion. `GuardCore` exposes
+> `GuardCore::push_registration_public_key_hex()` to return raw-65 uncompressed
+> SEC1 hex. In [`clients/desktop/electron/src/bridge.ts`](../../clients/desktop/electron/src/bridge.ts),
+> `pushDevicePublicKey()` currently returns `null`. The archived golden vector
+> locks the raw-65 form.
 
 ## Parameters at a glance
 
@@ -94,24 +105,32 @@ though they agree on everything on the wire:
 
 ## Golden vector (the enforcement)
 
-Because the scheme is non-deterministic, a naïve `encrypt` is not byte-reproducible.
-The cross-end pin uses approach **(a)** from the design brief — a committed fixed
-vector that BOTH ends are anchored to:
+Only the server test decoder and the native client consume the archived Go
+golden vector below. The current sender uses fresh randomness for each message.
+
+- **Server tests** ([`server/bins/auth/tests/push_delivery.rs`](../../server/bins/auth/tests/push_delivery.rs))
+  run `device_decoder_accepts_existing_go_ecies_golden` using a test-only
+  independent decoder against the archived Go vector, and
+  `native_device_completes_login_only_after_signed_approval`, which invokes
+  `AuthServer::load` and `server.handle` in process with a fixture
+  `NativeDelivery` device and a disposable database to exercise real
+  `encrypt_native`, signed approval, and login polling without a `setjoind`
+  deployment or push-provider traffic.
+- **Native client tests** ([`clients/rust/guard-core/tests/ecdh_golden.rs`](../../clients/rust/guard-core/tests/ecdh_golden.rs))
+  run `ecies_cross_end_golden_vector` to decrypt the archived vector
+  (`decrypt_ecies(recipPrivDer, GOLDEN_PAYLOAD) == "42"`) and
+  `ecies_golden_vector_rejects_tamper` to verify GCM tag rejection.
+
+The retired Go test used a reproducible fixture.
 
 - A fixed recipient P-256 keypair (private as PKCS#8 DER, public as raw-65) and a
   fixed plaintext (`"42"`).
-- A **server-produced** ciphertext for that input, made reproducible by injecting a
-  **fixed ephemeral private scalar + fixed nonce** via the test-only seam
-  `encryptECIESDeterministic` (the shared implementation that the production
-  `EncryptECIES` wraps with fresh randomness).
-- **Go test** (`authserver/internal/authn/push_ecies_golden_test.go`,
-  `TestECIESGoldenVector`): `encryptECIESDeterministic(recipPub, "42", fixedEph,
-  fixedNonce)` == the committed `goldenPayload`.
-- **Rust test** (`clients/rust/guard-core/tests/ecdh_golden.rs`,
-  `ecies_cross_end_golden_vector`): `decrypt_ecies(recipPrivDer, GOLDEN_PAYLOAD)`
-  == `"42"`, where `GOLDEN_PAYLOAD` is the **same hex string** the Go test produces.
+- The archived ciphertext below was originally produced by the removed Go server
+  (`authserver/internal/authn/push_ecies_golden_test.go`, `TestECIESGoldenVector`)
+  using a fixed ephemeral private scalar and fixed nonce via its retired test-only
+  helper `encryptECIESDeterministic(recipPub, "42", fixedEph, fixedNonce)`.
 
-The committed payload (identical hex on both ends), for reference:
+Both decoder tests use this committed payload.
 
 ```
 0484d4083d3cce31d97122787043abdff18a900a421e471747e0aa0cad7ba4c00b
@@ -128,21 +147,28 @@ This mirrors the RFC-6238 discipline of guard-core's `tests/totp_vectors.rs`.
 
 If you intend to change the curve, point encoding, KDF, `info` string, AEAD, or
 wire layout, you MUST change BOTH ends in the same change and **deliberately
-re-derive** the golden vector:
+re-derive** the golden vector.
 
-1. Update `encryptECIESDeterministic` / `decrypt_ecies` together.
-2. Re-run the generator (a small Go program that calls the deterministic encrypt
-   with a fixed recipient keypair + fixed ephemeral scalar + fixed nonce and prints
-   the hex — see the brief in `push_ecies_golden_test.go`).
-3. Paste the new hex into BOTH `push_ecies_golden_test.go` and `ecdh_golden.rs`.
-4. Confirm `go test ./internal/authn/...` and `cargo test -p guard-core` are green.
+1. Update [`encrypt_native`](../../server/crates/domains/identity/src/push_delivery.rs)
+   and [`decrypt_ecies`](../../clients/rust/guard-core/src/ecdh/mod.rs) together,
+   keeping [`native_key`](../../server/crates/domains/identity/src/push.rs) aligned
+   if the recipient key encoding changes.
+2. Derive the new vector hex from a fixed recipient keypair, fixed ephemeral scalar
+   and fixed nonce using the updated algorithm. Because `encrypt_native` always
+   samples fresh randomness and has no deterministic test entry point, any
+   re-derivation requires an explicit fixture generator.
+3. Update the vector in BOTH
+   [`server/bins/auth/tests/push_delivery.rs`](../../server/bins/auth/tests/push_delivery.rs)
+   and [`clients/rust/guard-core/tests/ecdh_golden.rs`](../../clients/rust/guard-core/tests/ecdh_golden.rs),
+   along with the test-only independent decoder in `push_delivery.rs`.
+4. Confirm both the `setjoin-auth` push delivery tests and the `guard-core` golden
+   vector tests linked under Verify below pass.
 
-Do **not** edit the constants on one end to "make the test pass" — that defeats the
-entire purpose (silent interop break shipped to users).
+Do **not** edit the constants on one end to make a test pass, because that would
+ship a silent interoperability break to users.
 
 ## Verify
 
-```bash
-cd authserver && go test ./internal/authn/...
-cd clients   && cargo test -p guard-core
-```
+Run the `guard-core` golden vector tests and the `setjoin-auth` in-process push
+delivery tests using the commands and disposable database prerequisites in the
+[verification catalog](../guides/VERIFICATION_COMMANDS.md#push-ecies-and-worm-retention-checks).

@@ -172,6 +172,72 @@ and [CardDAV](../../server/tests/conformance/carddav/README.md). These need
 the pinned Python clients. Use the [full server lane](#build-and-verification)
 for the broader workspace and live database coverage.
 
+### Push ECIES and WORM retention checks
+
+For [push challenge ECIES](../standards/PUSH_ECIES_CONTRACT.md) and
+[WORM retention](../compliance/WORM_COMPLIANCE.md), run the commands below from
+the **repository root**.
+
+The [native push tests](../../clients/rust/guard-core/tests/ecdh_golden.rs)
+decrypt the archived vector and reject a modified tag. The
+[retention unit tests](../../server/crates/domains/blobs/src/retention.rs)
+cover disabled mode, invalid input, default retention days and timestamp bounds.
+Neither command needs a database.
+
+```bash
+(cd clients && cargo test --locked -p guard-core --test ecdh_golden)
+(cd server && cargo test --locked -p setjoin-blobs --lib -- retention::tests::)
+```
+
+For each server integration command, use a **different**
+[disposable PostgreSQL 17 clone](TASK_EXECUTION_AND_CLEANUP.md) with the four
+test connections configured as above. Never use an operator database.
+
+The [push delivery tests](../../server/bins/auth/tests/push_delivery.rs)
+check the archived vector with an independent decoder. The login test runs the
+Rust authentication handler in process with a test device and covers encryption,
+signed approval and polling. It does not contact a push provider.
+
+```bash
+export REQUIRE_DB=1
+(cd server && cargo test --locked -p setjoin-auth --test suite_misc -- --test-threads=1 push_delivery::)
+```
+
+Switch to the second clone before running the
+[upload retention tests](../../server/bins/setjoind/tests/blob_upload.rs).
+They check governance and compliance retention on the canonical key and a
+pending retry after a refusal. The worker and real storage provider are
+outside this check.
+
+```bash
+export REQUIRE_DB=1
+(cd server && cargo test --locked -p setjoind --test suite_blobs -- --test-threads=1 blob_upload::worm_)
+```
+
+### Development run on 2026-12-17
+
+[Main at 3ae8ca5b](https://github.com/setjoin/setjoin/tree/3ae8ca5bdececc6b849022c4b845a61415af1fe1)
+built on WSL2 Ubuntu 26.04.1 x86_64 with Rust 1.99.0 and Node 26.8.1.
+The three debug binaries were x86-64 ELF files. The Webmail artifact check,
+socket renderer and loopback installer check passed. Each database command
+used its own PostgreSQL 17.12 clone.
+
+| Selection | Passed |
+|---|---:|
+| Auth and identity libraries | 37 + 33 |
+| Calendar, IMAP and SMTP libraries | 41 + 17 + 31 |
+| TLS and local EWS fixtures | 9 + 5 |
+| SMTP, IMAP and LDAP integration tests | 9 + 7 + 19 |
+| CalDAV and CardDAV | 18 combined |
+| Native push vectors and in-process delivery | 2 + 2 |
+| Retention configuration and upload | 2 + 3 |
+| IMAP membership UID pgTAP assertions | 20 |
+
+All 235 selected Rust tests and 20 SQL assertions passed without skips or
+retries. This development run leaves signed media and target-platform
+qualification to [#778](https://github.com/setjoin/setjoin/issues/778) and
+[#803](https://github.com/setjoin/setjoin/issues/803).
+
 ### Development run on 2026-12-16
 
 A clean archive of [6bb40717](https://github.com/setjoin/setjoin/commit/6bb40717b15395775d6cbcfddb97b080d40c919c)
