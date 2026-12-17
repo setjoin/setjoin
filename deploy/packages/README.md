@@ -1,12 +1,28 @@
 # Linux release delivery
 
-**HOLD #801**. The workspace is unpublished. No GA version, approved vendor
-root digest, repository signing keys, GitHub signing secrets, production image
-digests or release-owner installation evidence are provided. The empty pin
-set in `trust.py` rejects every production keyring. Provision the trusted
-bootstrap tool and a reviewed SHA-256 pin independently of the delivery.
-Never install a verifier, keyring or pin obtained from an incoming package.
+**HOLD #801.** The [2026.12.0 proposal](releases/2026.12.0.json) supplies
+build inputs for an unsigned Community candidate. It does not authorize
+a tag, signing, installation or rollout. The stock `trust.py` has no approved
+vendor digest and rejects every production keyring. Provision the trusted
+bootstrap tool and its reviewed pin independently of the incoming artifacts.
 GitHub Actions builds unsigned inputs only.
+
+## Candidate review
+
+The proposal covers the V335 to V340 transition. V336 retires the updater
+and is destructive. V337 and V338 change enforcement and rule execution.
+V339 and V340 change trigger privileges. The draft treats all four as
+maintenance changes. The major boundary at 2026.12.0 requires a verified
+recovery point when crossing from an earlier release. A schema floor alone
+cannot admit an existing installation. The empty `legacySources` list
+refuses every unsigned predecessor.
+
+Before tagging, the release owner must confirm the Community channel, the
+proposed validity window and the extra 1 GiB reserve. Review each migration
+against the target commit and recheck the signed delivery requirements in
+[#778](https://github.com/setjoin/setjoin/issues/778). Replace this review
+if the catalog changes, including the [V001 baseline cut](https://github.com/setjoin/setjoin/issues/771).
+Rehearsal keys and locally tagged fixtures do not establish provenance.
 
 ## Tagged build
 

@@ -171,6 +171,11 @@ rehearsals each need their own environment and evidence. See the
 
 ## Runtime dependency constraints
 
+The workspace version supplies the server and CLI build identity. A named
+build requires a verified package for pending schema changes, even on a host
+without an installed release. Check the [candidate review](../deploy/packages/README.md#candidate-review)
+before using a named build in an upgrade rehearsal.
+
 - New dependencies land with a committed `Cargo.lock`; every guard run uses
   `--locked`. Do not commit `target/`. Keep `contracts` and `db` driver-free.
   Use the [PostgreSQL foundation](crates/pg/DOX.md) and the
