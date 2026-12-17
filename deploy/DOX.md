@@ -325,6 +325,16 @@ third-party proxy is shipped or recommended by default. Verification: `deploy/sc
 
 ## OCI Compose deployment and recovery (#778)
 
+Follow the [resident startup checks](oci/README.md#start-and-verify-the-resident-service)
+on a dedicated guest. The [runtime preflight](oci/runtime_preflight.py) binds
+the definition and [AppArmor profile](oci/setjoin-runtime.apparmor) to one
+release. It rejects concurrent native listeners, unsafe projections and a
+mismatched or non-delegated runtime before shutdown recovery. Control
+operations use the admitted container ID and recheck PID and start time
+before mutations and acknowledgement. Only the
+resident systemd manager gets a writable private cgroup. Image, policy
+and operator qualification remain separate release gates.
+
 `deploy/oci/compose.yml` separates the long-lived systemd `runtime` container from the
 one-shot `migrate` (`upgrade` profile) and `backup` (`backup` profile, user
 `setjoin:setjoin`) services. Under `/etc/setjoin/oci/projections`, keep the

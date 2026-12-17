@@ -6,6 +6,9 @@ services:
     entrypoint: ["/sbin/init"]
     network_mode: host
     cgroup: private
+    security_opt:
+      - writable-cgroups=true
+      - apparmor=setjoin-runtime-v1-18d492ac58ac
     cap_add: [SYS_ADMIN]
     stop_signal: SIGRTMIN+3
     stop_grace_period: 60s
