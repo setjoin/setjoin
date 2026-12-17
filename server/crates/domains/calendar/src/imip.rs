@@ -3,8 +3,7 @@
 //! filtered envelope is submitted on the request credential after upload succeeds.
 use crate::booking_mail::{self, BookingMailObjectStore, BoxFuture};
 use crate::ical_wire::{
-    cal_address_value, param_value, strip_header_ctrl, strip_param_ctrl,
-    valid_tzid_syntax as valid_tzid,
+    clean_rrule, param_value, strip_header_ctrl, valid_tzid_syntax as valid_tzid, MailAttendee,
 };
 use jiff::{civil::DateTime as CivilDateTime, Timestamp};
 use setjoin_calendar_format as ics;
@@ -594,21 +593,6 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> 
     cal
 }
 
-fn param_value_quoted(s: &str) -> String {
-    let cleaned = strip_param_ctrl(s);
-    let mut quoted = String::with_capacity(cleaned.len() + 2);
-    quoted.push('"');
-    for c in cleaned.chars() {
-        match c {
-            '"' => {}
-            '\\' => quoted.push_str("\\\\"),
-            _ => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
 fn escape_ical_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -642,80 +626,16 @@ fn push_folded(out: &mut String, prefix: &str, value: &str) {
     out.push_str("\r\n");
 }
 
-fn clean_rrule(rule: &str) -> Option<&str> {
-    if rule.is_empty() {
-        return None;
-    }
-    let mut saw_freq = false;
-    for (idx, part) in rule.split(';').enumerate() {
-        let (name, value) = part.split_once('=')?;
-        if name.is_empty()
-            || value.is_empty()
-            || !name.chars().all(|c| c.is_ascii_alphabetic())
-            || !value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '.' | '+' | '-'))
-        {
-            return None;
-        }
-        if idx == 0 && name.eq_ignore_ascii_case("FREQ") {
-            saw_freq = true;
-        }
-    }
-    saw_freq.then_some(rule)
-}
-
 fn build_attendee_line(prop: &str, att: &PayloadAttendee) -> Option<String> {
-    let addr = cal_address_value(&att.email)?;
-    let mut params = Vec::new();
-    if !att.name.is_empty() && !att.name.contains('"') {
-        let mut p = String::from("CN=");
-        p.push_str(&param_value(&att.name));
-        params.push(p);
+    MailAttendee {
+        email: &att.email,
+        name: &att.name,
+        role: &att.role,
+        status: &att.participation_status,
+        rsvp: att.expect_reply,
+        delegated_from: &att.delegated_from,
     }
-    if prop == "ORGANIZER" && !att.delegated_from.is_empty() {
-        if let Some(sent_by) = cal_address_value(&att.delegated_from) {
-            let mut p = String::from("SENT-BY=");
-            let mut mailto = String::from("mailto:");
-            mailto.push_str(sent_by);
-            p.push_str(&param_value_quoted(&mailto));
-            params.push(p);
-        }
-    }
-    let role_param = match att.role.as_str() {
-        "required" | "req-participant" => Some("REQ-PARTICIPANT"),
-        "optional" | "opt-participant" => Some("OPT-PARTICIPANT"),
-        "resource" | "non-participant" => Some("NON-PARTICIPANT"),
-        "chair" => Some("CHAIR"),
-        _ => None,
-    };
-    if let Some(r) = role_param {
-        let mut p = String::from("ROLE=");
-        p.push_str(r);
-        params.push(p);
-    }
-    if !att.participation_status.is_empty() {
-        let ps = match att.participation_status.as_str() {
-            "accepted" => "ACCEPTED",
-            "declined" => "DECLINED",
-            "tentative" => "TENTATIVE",
-            _ => "NEEDS-ACTION",
-        };
-        let mut p = String::from("PARTSTAT=");
-        p.push_str(ps);
-        params.push(p);
-    }
-    if att.expect_reply {
-        params.push("RSVP=TRUE".to_owned());
-    }
-    let mut out = String::from(prop);
-    if !params.is_empty() {
-        out.push(';');
-        out.push_str(&params.join(";"));
-    }
-    out.push_str(":mailto:");
-    out.push_str(addr);
-    Some(out)
+    .line(prop)
 }
 
 fn push_rfc1123z(out: &mut String, ts: Timestamp) {
@@ -824,6 +744,7 @@ pub(crate) fn head(from_name: &str, from: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ical_wire::param_value_quoted;
 
     fn mail(from: &str, mime: String) -> Imip {
         Imip {
@@ -959,6 +880,87 @@ mod tests {
         assert!(built
             .mime
             .contains("ATTENDEE;CN=Att:mailto:att@setjoin.test\r\n"));
+    }
+
+    #[test]
+    fn calendar_parameters_quote_delimiters_and_always_quote_sent_by() {
+        // RFC 5545 sections 3.1.1 and 3.2.18, with the established mail
+        // behavior of dropping embedded quotes and doubling quoted backslashes.
+        for (input, conditional, forced) in [
+            ("", "\"\"", "\"\""),
+            ("\r\n\t\0\u{1f}\u{7f}", "\"\"", "\"\""),
+            ("周\r\n会", "周会", "\"周会\""),
+            (r"A\B", r"A\B", r#""A\\B""#),
+            ("a\"b", "\"ab\"", "\"ab\""),
+            ("A,B", "\"A,B\"", "\"A,B\""),
+            ("A;B", "\"A;B\"", "\"A;B\""),
+            ("A:B", "\"A:B\"", "\"A:B\""),
+            (
+                "mailto:desk@example.test",
+                "\"mailto:desk@example.test\"",
+                "\"mailto:desk@example.test\"",
+            ),
+        ] {
+            assert_eq!(param_value(input), conditional, "{input:?}");
+            assert_eq!(param_value_quoted(input), forced, "{input:?}");
+        }
+        let invalid_delegate = PayloadAttendee {
+            email: "desk@example.test".into(),
+            delegated_from: "invalid;CN=evil@example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_attendee_line("ORGANIZER", &invalid_delegate).as_deref(),
+            Some("ORGANIZER:mailto:desk@example.test")
+        );
+    }
+
+    #[test]
+    fn booking_and_imip_keep_distinct_text_folds_and_identical_mail_parameters() {
+        // The first 74 octets leave no room for a three-byte character.
+        // Booking fits another 75 content bytes, iMIP counts the leading space.
+        let first = "a".repeat(66);
+        let second = "b".repeat(72);
+        let payload = serde_json::json!({
+            "uid": "meeting",
+            "title": format!("{first}周{second}\r\n"),
+            "allDay": true,
+            "start": "2025-03-04T00:00:00Z",
+            "end": "2025-03-05T00:00:00Z",
+            "organizerEmail": "host@example.test",
+            "organizerName": "Lee",
+            "attendees": [
+                {"email": "guest@example.test", "name": "周\\会;\r\nCN=other",
+                 "role": "required", "participationStatus": "accepted", "expectReply": true},
+                {"email": "no-cn@example.test", "name": "bad\"name"},
+                {"email": "invalid;CN=bad@example.test"}
+            ]
+        })
+        .to_string();
+        let booking = booking_mail::invite(&payload).unwrap().unwrap();
+        let imip = build_invite_mime(&payload).unwrap().unwrap();
+        for (mime, folded) in [
+            (&booking.mime, format!("周{second}\r\n \\r\\n")),
+            (&imip.mime, format!("周{}\r\n b\\n", "b".repeat(71))),
+        ] {
+            let (_, calendar) = mime
+                .split_once(concat!(
+                    "Content-Type: text/calendar; method=REQUEST; component=VEVENT; charset=utf-8\r\n",
+                    "Content-Transfer-Encoding: 8bit\r\n\r\n"
+                ))
+                .unwrap();
+            let (_, tail) = calendar.split_once("\r\nSEQUENCE:0\r\n").unwrap();
+            let (tail, _) = tail.split_once("\r\n--mailserver-imip-").unwrap();
+            let expected = format!("UID:meeting\r\nSUMMARY:{first}\r\n {folded}\r\n")
+                + concat!(
+                    "DTSTART;VALUE=DATE:20250304\r\nDTEND;VALUE=DATE:20250305\r\n",
+                    "ORGANIZER;CN=Lee:mailto:host@example.test\r\n",
+                    "ATTENDEE;CN=\"周\\\\会;CN=other\";ROLE=REQ-PARTICIPANT;",
+                    "PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:guest@example.test\r\n",
+                    "ATTENDEE:mailto:no-cn@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                );
+            assert_eq!(tail, expected);
+        }
     }
 
     #[test]

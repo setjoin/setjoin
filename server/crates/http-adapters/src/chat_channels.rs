@@ -1330,28 +1330,6 @@ pub(crate) fn problem(
 }
 pub(crate) use setjoin_http_wire::response::accept_language as problem_language;
 
-pub(crate) enum ReadError {
-    Transport,
-    TooLarge,
-}
-pub(crate) async fn read_body(r: &mut Request<Body>) -> Result<Vec<u8>, ReadError> {
-    use http_body_util::BodyExt;
-    let mut out = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ReadError::Transport)?;
-        if let Some(bytes) = frame.data_ref() {
-            if out.len() + bytes.len() > 1 << 20 {
-                return Err(ReadError::TooLarge);
-            }
-            out.extend_from_slice(bytes);
-        }
-    }
-    Ok(out)
-}
-pub(crate) fn decode_fields(bytes: &[u8]) -> Result<setjoin_http_wire::input::Fields, ()> {
-    setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())
-}
-pub(crate) use setjoin_http_wire::input::text_field;
 fn rejected(
     error: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>,
     path: &str,

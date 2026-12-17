@@ -1,6 +1,7 @@
 //! HTTP representation framing matching frozen Go's static responder/ServeContent.
 use super::*;
 use http_body_util::{BodyExt, StreamBody};
+use setjoin_http_wire::range::parse_ranges;
 use setjoin_static::website::{self, Website};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -300,53 +301,4 @@ fn error(mut reply: Response<Body>, status: u16, text: &str) -> Response<Body> {
     );
     crate::problem::set_body(&mut reply, text.into());
     reply
-}
-/// Go ignores a non-overlapping member if another range is satisfiable.
-fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, bool> {
-    if header.is_empty() {
-        return Ok(vec![]);
-    }
-    let Some(raw) = header.strip_prefix("bytes=") else {
-        return Err(false);
-    };
-    let mut ranges = vec![];
-    let mut no_overlap = false;
-    for raw in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let Some((start, end)) = raw.split_once('-') else {
-            return Err(false);
-        };
-        let integer = |v: &str| {
-            v.trim()
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n >= 0)
-                .map(|n| n as u64)
-                .ok_or(false)
-        };
-        if start.is_empty() {
-            let len = integer(end)?.min(size);
-            ranges.push((size - len, len));
-            continue;
-        }
-        let start = integer(start)?;
-        if start >= size {
-            no_overlap = true;
-            continue;
-        }
-        let end = if end.trim().is_empty() {
-            size - 1
-        } else {
-            let end = integer(end)?;
-            if end < start {
-                return Err(false);
-            }
-            end.min(size - 1)
-        };
-        ranges.push((start, end - start + 1));
-    }
-    if no_overlap && ranges.is_empty() {
-        Err(true)
-    } else {
-        Ok(ranges)
-    }
 }

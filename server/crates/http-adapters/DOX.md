@@ -32,3 +32,10 @@ variants for errors with a public resource path or a business error code.
 Do not expose raw database messages. Preserve the method list, authentication
 challenge and operation ID where required. Validate complete JSON and request
 text before mutation and propagate all row, decode and transaction failures.
+
+Use the [bounded body reader](../http-wire/DOX.md#input) for complete
+request bodies. Keep the route's own error response. For example, a
+broken Drive chunk returns 500 and an oversized chunk returns 413.
+The [static file responder](src/catchall/static_file.rs) selects the
+representation and evaluates its validators before using the
+[shared range parser](../http-wire/DOX.md#responses).

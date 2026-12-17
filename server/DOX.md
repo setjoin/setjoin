@@ -1443,7 +1443,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     credentials.
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
-  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
+  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and supervised cleanup. See [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
@@ -1508,7 +1508,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Mailbox-less user transaction scope (#188): [PG contract](crates/pg/DOX.md#mailbox-less-user-transactions-188).
 - `bins/mailctl` (`setjoin-mailctl`, #355/#778) — operator CLI for signed package verification, schema handoff, backup/restore, and database maintenance; [contract](bins/mailctl/DOX.md) and [release packaging](../deploy/packages/README.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
-- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Edge Problem Details, ordinary JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML escaping. [Contract](crates/http-wire/DOX.md).
+- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Edge Problem Details, ordinary JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML/XML escaping. [Contract](crates/http-wire/DOX.md).
   - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).

@@ -6,31 +6,20 @@
 //! `messages` and `message_tags` are forced-RLS tables: the admin timeline reads via
 //! `AdminReadTx` (cross-tenant admin pool) and the user route reads via `MailboxTx`
 //! (`ReadCapability`) with explicit ownership filters in the WHERE.
-use super::{done, invalid, s, sql};
+use super::{done, invalid, s, signed_decimal, sql};
 use setjoin_authz::principals::{AdminPermissionProof, ReadCapability, TxFactory};
+use setjoin_http_wire::input::compact_jsonb as compact;
 use setjoin_pg::{Row, StatementFailure};
 use std::collections::HashMap;
 
-/// Trace pages default to 50 rows and are capped at 200.
+/// Trace limits outside 1 through 200 fall back to 50 rows.
 pub fn page(limit: &str, offset: &str) -> (i64, i64) {
-    let limit = match atoi(limit) {
+    let limit = match signed_decimal(limit) {
         Some(n) if (1..=200).contains(&n) => n,
         _ => 50,
     };
-    let offset = atoi(offset).unwrap_or(0).clamp(0, 1_000_000);
+    let offset = signed_decimal(offset).unwrap_or(0).clamp(0, 1_000_000);
     (limit, offset)
-}
-
-/// Reject malformed or out-of-range decimal integers.
-fn atoi(text: &str) -> Option<i64> {
-    let digits = text
-        .strip_prefix('-')
-        .or_else(|| text.strip_prefix('+'))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.strip_prefix('+').unwrap_or(text).parse().ok()
 }
 
 /// List and export share these filters. The HTTP adapter supplies validated
@@ -74,30 +63,6 @@ fn bind_filters(f: &Filters) -> BoundFilters {
             format!("%{}%", f.subject)
         },
     }
-}
-
-/// Compact the details JSON without changing whitespace inside strings.
-fn compact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let (mut in_string, mut escaped) = (false, false);
-    for c in text.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            out.push(c);
-        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// GET /admin/trace returns a page of records. A query failure returns 500.

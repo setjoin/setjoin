@@ -1,7 +1,7 @@
 //! Booking mail, iMIP and the common retry policy for content-addressed EML uploads.
 use crate::ical_wire::{
-    cal_address_value, escape_text, fold, param_value, strip_header_ctrl as strip_header,
-    valid_tzid_syntax,
+    escape_text, fold, param_value, strip_header_ctrl as strip_header, valid_tzid_syntax,
+    MailAttendee,
 };
 use setjoin_contracts::go_time;
 use sha2::{Digest, Sha256};
@@ -381,42 +381,15 @@ pub struct Invite {
 }
 
 fn attendee_line(kind: &str, a: &Attendee) -> Option<String> {
-    let email = a.email.clone().unwrap_or_default();
-    let address = format!("mailto:{}", cal_address_value(&email)?);
-    let mut params = Vec::new();
-    let name = a.name.clone().unwrap_or_default();
-    if !name.is_empty() && !name.contains('"') {
-        params.push(format!("CN={}", param_value(&name)));
+    MailAttendee {
+        email: a.email.as_deref().unwrap_or_default(),
+        name: a.name.as_deref().unwrap_or_default(),
+        role: a.role.as_deref().unwrap_or_default(),
+        status: a.status.as_deref().unwrap_or_default(),
+        rsvp: a.rsvp.unwrap_or(false),
+        delegated_from: "",
     }
-    if let Some(role) = match a.role.as_deref().unwrap_or("") {
-        "required" | "req-participant" => Some("REQ-PARTICIPANT"),
-        "optional" | "opt-participant" => Some("OPT-PARTICIPANT"),
-        "resource" | "non-participant" => Some("NON-PARTICIPANT"),
-        "chair" => Some("CHAIR"),
-        _ => None,
-    } {
-        params.push(format!("ROLE={role}"));
-    }
-    let status = a.status.clone().unwrap_or_default();
-    if !status.is_empty() {
-        params.push(format!(
-            "PARTSTAT={}",
-            match status.as_str() {
-                "accepted" => "ACCEPTED",
-                "declined" => "DECLINED",
-                "tentative" => "TENTATIVE",
-                _ => "NEEDS-ACTION",
-            }
-        ));
-    }
-    if a.rsvp.unwrap_or(false) {
-        params.push("RSVP=TRUE".into());
-    }
-    Some(if params.is_empty() {
-        format!("{kind}:{address}")
-    } else {
-        format!("{kind};{}:{address}", params.join(";"))
-    })
+    .line(kind)
 }
 
 fn zone_known(tzid: &str) -> bool {

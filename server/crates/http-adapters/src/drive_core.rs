@@ -1019,17 +1019,9 @@ fn upload_binding(r: &Request<Body>) -> Result<(Option<i64>, Option<i64>), ()> {
 }
 
 async fn chunk_body(r: &mut Request<Body>) -> Result<Vec<u8>, u16> {
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| 500u16)?;
-        if let Some(data) = frame.data_ref() {
-            if bytes.len() + data.len() > 4 * 1024 * 1024 {
-                return Err(413);
-            }
-            bytes.extend_from_slice(data);
-        }
-    }
-    Ok(bytes)
+    setjoin_http_wire::input::read_body(r, 4 << 20)
+        .await
+        .map_err(|status| if status == 413 { 413 } else { 500 })
 }
 
 fn preview_response(
@@ -1240,6 +1232,32 @@ fn segment(r: &Request<Body>, index: usize) -> Option<String> {
 mod drive_page_tests {
     use super::bounded_drive_body;
     use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn chunk_upload_distinguishes_overflow_from_a_broken_stream() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, StreamBody};
+        use hyper::{body::Frame, Request};
+
+        let read = |last: Result<Frame<Bytes>, crate::BoxError>| async move {
+            let frames = [
+                Ok(Frame::data(Bytes::from(vec![0; 4 << 20]))),
+                Ok(Frame::trailers(hyper::HeaderMap::new())),
+                last,
+            ];
+            let body = StreamBody::new(futures_util::stream::iter(frames)).boxed();
+            super::chunk_body(&mut Request::new(body)).await
+        };
+        assert_eq!(
+            read(Ok(Frame::data(Bytes::new()))).await.unwrap().len(),
+            4 << 20
+        );
+        assert_eq!(
+            read(Ok(Frame::data(Bytes::from_static(b"x")))).await,
+            Err(413)
+        );
+        assert_eq!(read(Err("broken chunk".into())).await, Err(500));
+    }
 
     #[test]
     fn clipped_drive_change_page_resumes_at_the_last_emitted_sequence() {

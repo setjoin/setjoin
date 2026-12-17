@@ -254,6 +254,11 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
  "spoofed-owner"=>body=r#"{"device_id":985011,"user_id":9999999,"mailbox_id":9999999,"domain_scope":0}"#.into(),
  _=>{}
  }
+    if matches!(label, "at-limit" | "over-limit") {
+        // Keep the wipe acknowledgement valid on both sides of the 1 MiB limit.
+        let len = (1 << 20) + usize::from(label == "over-limit");
+        body.extend(std::iter::repeat_n(' ', len - body.len()));
+    }
     Plan {
         method,
         path: pattern.replace("{id}", &target),

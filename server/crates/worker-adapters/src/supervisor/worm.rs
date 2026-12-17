@@ -8,16 +8,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use setjoin_blobs::promotion::{self, PromotionFailure, PromotionStore};
 use setjoin_pg::{ListenEvent, Type};
 use setjoin_workqueue::{
     BackoffPolicy, ClaimSpec, WorkHeartbeatGuard, WorkItem, WorkQueue, WorkQueueError,
     WORK_WAKEUP_CHANNEL,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::blob_gc::{is_bare_sha256, DEFAULT_S3_HTTP_TIMEOUT};
 use crate::blob_retention::{
-    self, BlobPromotePayload, WormArmPayload, BLOB_STAGING_PREFIX, WORK_KIND_PROMOTE_RECOVER,
-    WORK_KIND_PROMOTE_VERIFY, WORK_KIND_REAP_RETRY, WORK_KIND_WORM_ARM, WORM_MAX_CONCURRENCY,
+    self, WormArmPayload, WORK_KIND_PROMOTE_RECOVER, WORK_KIND_PROMOTE_VERIFY,
+    WORK_KIND_REAP_RETRY, WORK_KIND_WORM_ARM, WORM_MAX_CONCURRENCY,
 };
 use crate::blob_store::{BlobDeleteOutcome, ObjectStore, RetentionError};
 use crate::supervisor::TaskCtx;
@@ -605,6 +607,25 @@ impl<S: ObjectStore + 'static> BlobPromoteConsumer<S> {
         worker_id: &str,
         override_retry_delay: Option<Duration>,
     ) -> Result<usize, WorkQueueError> {
+        self.drain(
+            queue,
+            worker_id,
+            override_retry_delay,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn drain(
+        &self,
+        queue: &WorkQueue,
+        worker_id: &str,
+        override_retry_delay: Option<Duration>,
+        shutdown: &CancellationToken,
+    ) -> Result<usize, WorkQueueError> {
+        if shutdown.is_cancelled() {
+            return Ok(0);
+        }
         let spec = ClaimSpec::new(
             worker_id.to_owned(),
             vec![
@@ -615,126 +636,43 @@ impl<S: ObjectStore + 'static> BlobPromoteConsumer<S> {
         .with_batch(self.batch)
         .with_lease_secs(self.lease_secs);
         let items = queue.claim(&spec).await?;
-        let count = items.len();
-        for item in items {
-            self.handle_item(queue, worker_id, &item, override_retry_delay)
-                .await?;
-        }
-        Ok(count)
-    }
 
-    async fn handle_item(
-        &self,
-        queue: &WorkQueue,
-        worker_id: &str,
-        item: &WorkItem,
-        override_retry_delay: Option<Duration>,
-    ) -> Result<(), WorkQueueError> {
-        let retry_delay =
-            override_retry_delay.unwrap_or_else(|| self.backoff.jittered_delay(item.attempts));
-        let payload: BlobPromotePayload = match serde_json::from_value(item.payload.clone()) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = queue
-                    .dead_letter(
-                        item.id,
-                        item.claim_generation,
-                        worker_id,
-                        &format!("invalid {} payload: {err}", item.kind),
-                    )
-                    .await?;
-                return Ok(());
-            }
-        };
-        if !is_bare_sha256(&payload.sha256) || !payload.staging_key.starts_with(BLOB_STAGING_PREFIX)
-        {
-            let _ = queue
-                .dead_letter(
+        // Keep the serial S3 drain, but renew every claim while earlier items
+        // are running. A slow copy must not leave the tail of the batch stale.
+        let claims: Vec<_> = items
+            .iter()
+            .map(|item| PromotionClaim {
+                queue,
+                worker_id,
+                item,
+                retry_delay: override_retry_delay
+                    .unwrap_or_else(|| self.backoff.jittered_delay(item.attempts)),
+                shutdown,
+                heartbeat: Some(WorkHeartbeatGuard::spawn(
+                    queue.clone(),
                     item.id,
                     item.claim_generation,
-                    worker_id,
-                    "invalid sha256 or staging_key prefix in blob.promote payload",
-                )
-                .await?;
-            return Ok(());
-        }
+                    worker_id.to_owned(),
+                    self.lease_secs,
+                )),
+            })
+            .collect();
 
-        let _hb_guard = WorkHeartbeatGuard::spawn(
-            queue.clone(),
-            item.id,
-            item.claim_generation,
-            worker_id.to_owned(),
-            self.lease_secs,
-        );
-
-        // Verify the blobs row still exists and is NOT currently 'purging'.
-        let active_blob = blob_is_active_not_purging(queue, &payload.sha256).await?;
-        if !active_blob {
-            let _ = self
-                .store
-                .delete_blob_checked(&payload.staging_key, DEFAULT_S3_HTTP_TIMEOUT)
-                .await;
-            let _ = queue
-                .complete(item.id, item.claim_generation, worker_id)
-                .await?;
-            return Ok(());
-        }
-
-        // Check canonical key first (for both recover & verify): if canonical object
-        // is missing (crash before promote OR delayed unversioned S3 DELETE wiped it),
-        // promote from staging_key -> sha256 outside PG tx.
-        match self.store.object_exists(&payload.sha256).await {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(err) = self
-                    .store
-                    .promote_object(&payload.staging_key, &payload.sha256)
-                    .await
-                {
-                    let _ = queue
-                        .fail_transient(
-                            item.id,
-                            item.claim_generation,
-                            worker_id,
-                            &format!(
-                                "{} promote {} -> {} failed: {err}",
-                                item.kind, payload.staging_key, payload.sha256
-                            ),
-                            retry_delay,
-                        )
-                        .await?;
-                    return Ok(());
-                }
+        for mut claim in claims {
+            if shutdown.is_cancelled() {
+                break;
             }
-            Err(err) => {
-                let _ = queue
-                    .fail_transient(
-                        item.id,
-                        item.claim_generation,
-                        worker_id,
-                        &format!("{} HEAD {} failed: {err}", item.kind, payload.sha256),
-                        retry_delay,
-                    )
-                    .await?;
-                return Ok(());
-            }
-        }
-
-        // Complete work item, then permanently delete all versions of staging_key.
-        // Only delete staging_key when no sibling pending/leased promote item still
-        // references the exact same staging_key (e.g. blob.promote_verify waiting 60s).
-        let _ = queue
-            .complete(item.id, item.claim_generation, worker_id)
+            let item = claim.item;
+            promotion::recover(
+                &mut claim,
+                self.store.as_ref(),
+                &item.kind,
+                &item.payload,
+                DEFAULT_S3_HTTP_TIMEOUT,
+            )
             .await?;
-        let still_referenced_by_sibling =
-            staging_key_still_needed(queue, &payload.staging_key).await?;
-        if !still_referenced_by_sibling {
-            let _ = self
-                .store
-                .delete_blob_checked(&payload.staging_key, DEFAULT_S3_HTTP_TIMEOUT)
-                .await;
         }
-        Ok(())
+        Ok(items.len())
     }
 
     pub async fn run(self, ctx: TaskCtx) -> Result<(), String> {
@@ -755,18 +693,96 @@ impl<S: ObjectStore + 'static> BlobPromoteConsumer<S> {
                         None => std::future::pending().await,
                     }
                 } => {
-                    match ev {
-                        Some(ListenEvent::Notification(_)) | Some(ListenEvent::ResyncRequired { .. }) => {
-                            let _ = self.drain_once(&ctx.work_queue, &ctx.node_id, None).await;
-                        }
-                        None => { sub = None; }
+                    if ev.is_none() {
+                        sub = None;
+                        continue;
                     }
                 }
-                _ = poll.tick() => {
-                    let _ = self.drain_once(&ctx.work_queue, &ctx.node_id, None).await;
-                }
+                _ = poll.tick() => {}
+            }
+            if let Err(err) = self
+                .drain(&ctx.work_queue, &ctx.node_id, None, &ctx.cancel)
+                .await
+            {
+                eprintln!("blob-promote-consumer: drain error: {err}");
             }
         }
+    }
+}
+
+struct PromotionClaim<'a> {
+    queue: &'a WorkQueue,
+    worker_id: &'a str,
+    item: &'a WorkItem,
+    retry_delay: Duration,
+    shutdown: &'a CancellationToken,
+    heartbeat: Option<WorkHeartbeatGuard>,
+}
+
+impl PromotionStore for PromotionClaim<'_> {
+    type Error = WorkQueueError;
+
+    fn stopped(&self) -> bool {
+        self.shutdown.is_cancelled()
+            || self
+                .heartbeat
+                .as_ref()
+                .is_some_and(WorkHeartbeatGuard::is_lease_lost)
+    }
+
+    async fn cancelled(&self) {
+        if let Some(heartbeat) = &self.heartbeat {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => {}
+                _ = heartbeat.cancel_token().cancelled() => {}
+            }
+        } else {
+            self.shutdown.cancelled().await;
+        }
+    }
+
+    async fn active_blob(&self, sha256: &str) -> Result<bool, Self::Error> {
+        blob_is_active_not_purging(self.queue, sha256).await
+    }
+
+    async fn fail(&mut self, failure: PromotionFailure) -> Result<(), Self::Error> {
+        let item = self.item;
+        match failure {
+            PromotionFailure::Invalid(reason) => {
+                self.queue
+                    .dead_letter(item.id, item.claim_generation, self.worker_id, &reason)
+                    .await?;
+            }
+            PromotionFailure::Transient(reason) => {
+                self.queue
+                    .fail_transient(
+                        item.id,
+                        item.claim_generation,
+                        self.worker_id,
+                        &reason,
+                        self.retry_delay,
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn complete(&mut self) -> Result<bool, Self::Error> {
+        let acknowledged = self
+            .queue
+            .complete(self.item.id, self.item.claim_generation, self.worker_id)
+            .await?;
+        if acknowledged {
+            // The queue row is gone. A late tick would now report lease loss
+            // even for the generation that completed it.
+            self.heartbeat = None;
+        }
+        Ok(acknowledged)
+    }
+
+    async fn staging_needed(&self, key: &str) -> Result<bool, Self::Error> {
+        staging_key_still_needed(self.queue, key).await
     }
 }
 
@@ -827,10 +843,9 @@ async fn blob_is_active_not_purging(
         }
     };
     tx.commit().await?;
-    Ok(rows
-        .first()
+    rows.first()
         .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false))
+        .ok_or(WorkQueueError::Protocol("invalid active blob result"))
 }
 
 async fn staging_key_still_needed(
@@ -861,10 +876,9 @@ async fn staging_key_still_needed(
         }
     };
     tx.commit().await?;
-    Ok(rows
-        .first()
+    rows.first()
         .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(true))
+        .ok_or(WorkQueueError::Protocol("invalid staging sibling result"))
 }
 
 /// Count of un-replayed `blob.worm_arm` items in `work_dead_letters` (Wave 2.2, #549).

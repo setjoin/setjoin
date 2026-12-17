@@ -31,26 +31,7 @@ struct Form {
 }
 
 async fn parse_form(r: &mut Request<Body>, cap: usize) -> Result<Form, ()> {
-    use http_body_util::BodyExt;
-    let boundary = r
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| multer::parse_boundary(v).ok())
-        .ok_or(())?;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        if let Ok(data) = frame.map_err(|_| ())?.into_data() {
-            if data.len() > cap - bytes.len() {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let stream = futures_util::stream::once(async move {
-        Ok::<_, std::convert::Infallible>(bytes::Bytes::from(bytes))
-    });
-    let mut multipart = multer::Multipart::new(stream, boundary);
+    let mut multipart = setjoin_http_wire::input::read_multipart(r, cap).await?;
     let (mut cert, mut key, mut label) = (None, None, None);
     while let Some(field) = multipart.next_field().await.map_err(|_| ())? {
         let name = field.name().map(str::to_owned);

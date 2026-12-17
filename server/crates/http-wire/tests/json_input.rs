@@ -2,7 +2,23 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use serde_json::Value;
-use setjoin_http_wire::input::{compact_json, read_json_body};
+use setjoin_http_wire::input::{compact_json, read_body, read_json_body};
+
+#[test]
+fn compacting_jsonb_preserves_string_contents_and_number_spelling() {
+    use setjoin_http_wire::input::compact_jsonb;
+
+    let raw = concat!(
+        " \t{\r\n",
+        r#"  "n": 9007199254740993.000, "a": [ "a b", "\" c", "\\", "\u0020" ] "#,
+        "\n}\t"
+    );
+    let expected = r#"{"n":9007199254740993.000,"a":["a b","\" c","\\","\u0020"]}"#;
+    assert_eq!(compact_jsonb(raw), expected);
+    assert_eq!(compact_json(raw).as_deref(), Some(expected));
+    assert_eq!(compact_json("{} {}"), None);
+    assert_eq!(compact_json(r#"{"incomplete": "#), None);
+}
 
 #[tokio::test]
 async fn decodes_utf8_and_valid_unicode_escapes_without_repairing_malformed_input() {
@@ -58,19 +74,27 @@ async fn enforces_the_limit_across_data_frames_and_reports_body_errors() {
         ]
     };
     let request = || Request::new(StreamBody::new(futures_util::stream::iter(chunks())));
+    assert_eq!(read_body(&mut request(), 5).await, Ok(b"[1,2]".to_vec()));
+    assert_eq!(read_body(&mut request(), 4).await, Err(413));
     assert_eq!(
         read_json_body::<Vec<u8>>(&mut request(), 5).await,
         Ok(vec![1, 2])
     );
     assert_eq!(read_json_body::<Vec<u8>>(&mut request(), 4).await, Err(()));
     let mut empty = Request::new(Full::new(Bytes::new()));
+    assert_eq!(read_body(&mut empty, 0).await, Ok(vec![]));
+    let mut empty = Request::new(Full::new(Bytes::new()));
     assert_eq!(read_json_body::<Value>(&mut empty, 0).await, Err(()));
-    let broken = [
-        Ok(Frame::data(Bytes::from_static(b"42"))),
-        Err(io::Error::other("test transport failure")),
-    ];
-    let mut interrupted = Request::new(StreamBody::new(futures_util::stream::iter(broken)));
-    assert_eq!(read_json_body::<u8>(&mut interrupted, 2).await, Err(()));
+    let interrupted = || {
+        let broken = [
+            Ok(Frame::data(Bytes::from_static(b"42"))),
+            Err(io::Error::other("test transport failure")),
+        ];
+        Request::new(StreamBody::new(futures_util::stream::iter(broken)))
+    };
+    assert_eq!(read_body(&mut interrupted(), 2).await, Err(400));
+    assert_eq!(read_body(&mut interrupted(), 1).await, Err(413));
+    assert_eq!(read_json_body::<u8>(&mut interrupted(), 2).await, Err(()));
 }
 
 #[tokio::test]
@@ -149,6 +173,34 @@ async fn multipart_checks_boundary_and_transport_limit_before_returning_fields()
     let field = form.next_field().await.unwrap().unwrap();
     assert_eq!(field.name(), Some("label"));
     assert_eq!(field.bytes().await.unwrap(), "hello");
+}
+
+#[cfg(feature = "multipart")]
+#[tokio::test]
+async fn multipart_requires_a_complete_transport_even_after_the_last_boundary() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use setjoin_http_wire::input::read_multipart;
+    use std::io;
+
+    let data = b"--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nabc\r\n--x--\r\n";
+    let request = |last: Result<Frame<Bytes>, io::Error>| {
+        let frames = [Ok(Frame::data(Bytes::from_static(data))), last];
+        Request::builder()
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(StreamBody::new(futures_util::stream::iter(frames)))
+            .unwrap()
+    };
+    let mut broken = request(Err(io::Error::other("transport failed")));
+    assert!(read_multipart(&mut broken, data.len()).await.is_err());
+    let mut extra = request(Ok(Frame::data(Bytes::from_static(b" "))));
+    assert!(read_multipart(&mut extra, data.len()).await.is_err());
+    let mut trailers = request(Ok(Frame::trailers(hyper::HeaderMap::new())));
+    let mut form = read_multipart(&mut trailers, data.len()).await.unwrap();
+    let file = form.next_field().await.unwrap().unwrap();
+    assert_eq!(file.file_name(), Some("a"));
+    assert_eq!(file.bytes().await.unwrap(), "abc");
+    assert!(form.next_field().await.unwrap().is_none());
 }
 
 #[tokio::test]

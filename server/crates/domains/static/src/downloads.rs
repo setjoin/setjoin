@@ -1,5 +1,6 @@
 //! `mailserver/internal/downloads` and the `/downloads/asset/{asset}` closure
 //! in `registerPublicRoutes`.
+use setjoin_http_wire::json_string;
 
 /// `downloads.DesktopPlatforms`: (name, slug, ext). `store_url` is always empty.
 pub const PLATFORMS: [(&str, &str, &str); 7] = [
@@ -20,9 +21,9 @@ pub fn page() -> String {
         .map(|(name, slug, ext)| {
             format!(
                 "{{\"name\":{},\"slug\":{},\"ext\":{},\"store_url\":\"\"}}",
-                crate::wellknown::json_string(name),
-                crate::wellknown::json_string(slug),
-                crate::wellknown::json_string(ext)
+                json_string(name),
+                json_string(slug),
+                json_string(ext)
             )
         })
         .collect();

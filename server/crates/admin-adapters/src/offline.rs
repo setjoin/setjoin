@@ -4,6 +4,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_devices::offline;
+use setjoin_http_wire::input::read_body;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
 use std::sync::Arc;
 pub struct OfflineRoute<K: KeySource + 'static> {
@@ -92,19 +93,6 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         .filter(|(ok, p, _)| *ok && crate::routes::path_score(p, path).is_some())
         .max_by_key(|(_, p, _)| crate::routes::path_score(p, path))
         .map(|(_, _, a)| *a)
-}
-async fn read_body(r: &mut Request<Body>, cap: usize) -> Option<Vec<u8>> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(f) = r.body_mut().frame().await {
-        if let Ok(data) = f.ok()?.into_data() {
-            if data.len() > cap.saturating_sub(bytes.len()) {
-                return None;
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    Some(bytes)
 }
 pub(crate) fn classified(
     e: &Rejection<StatementFailure>,
@@ -353,7 +341,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     }
                 }
                 Action::Ack => {
-                    let Some(bytes) = read_body(&mut r, 1 << 20).await else {
+                    let Ok(bytes) = read_body(&mut r, 1 << 20).await else {
                         return c.problem(400, "device_id required", &id);
                     };
                     let payload = match offline::ack_input(&bytes) {
@@ -388,7 +376,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     }
                 }
                 Action::Preview => {
-                    let Some(bytes) = read_body(&mut r, 16 << 10).await else {
+                    let Ok(bytes) = read_body(&mut r, 16 << 10).await else {
                         return c.problem(400, "invalid JSON", &id);
                     };
                     let (target, device) = match offline::preview_input(&bytes) {
@@ -444,7 +432,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     let mut payload = if matches!(what, Action::Delete) {
                         serde_json::json!({})
                     } else {
-                        let Some(bytes) = read_body(&mut r, 16 << 10).await else {
+                        let Ok(bytes) = read_body(&mut r, 16 << 10).await else {
                             return c.problem(400, "invalid JSON", &id);
                         };
                         match offline::policy_input(&bytes) {

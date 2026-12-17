@@ -6,7 +6,7 @@ use crate::assist::{feature_on, typed_problem};
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::Authorized;
-use setjoin_http_wire::json_string;
+use setjoin_http_wire::{input, json_string};
 use setjoin_pg::AppPool;
 use setjoin_static::assist as logic;
 
@@ -33,11 +33,9 @@ pub(crate) async fn serve(
         return crate::chat::problem(400, "invalid id", path, c, id);
     };
     let locale = async {
-        let bytes = crate::chat_channels::read_body(&mut r)
-            .await
-            .map_err(|_| ())?;
-        let fields = crate::chat_channels::decode_fields(&bytes)?;
-        crate::chat_channels::text_field(&fields, "targetLocale")
+        let bytes = input::read_body(&mut r, 1 << 20).await.map_err(|_| ())?;
+        let fields = input::parse_json(&bytes).map_err(|_| ())?;
+        input::text_field(&fields, "targetLocale")
     }
     .await;
     let Ok(locale) = locale else {

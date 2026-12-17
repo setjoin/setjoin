@@ -112,27 +112,7 @@ pub(crate) fn matches(r: &Request<Body>) -> bool {
 }
 
 async fn upload_form(r: &mut Request<Body>) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), ()> {
-    use http_body_util::BodyExt;
-    let boundary = r
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| multer::parse_boundary(v).ok())
-        .ok_or(())?;
-    let cap = 64 << 20;
-    let mut data = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        if let Ok(bytes) = frame.map_err(|_| ())?.into_data() {
-            if bytes.len() > cap - data.len() {
-                return Err(());
-            }
-            data.extend_from_slice(&bytes);
-        }
-    }
-    let stream = futures_util::stream::once(async move {
-        Ok::<_, std::convert::Infallible>(bytes::Bytes::from(data))
-    });
-    let mut form = multer::Multipart::new(stream, boundary);
+    let mut form = setjoin_http_wire::input::read_multipart(r, 64 << 20).await?;
     let (mut ics, mut vcf) = (None, None);
     while let Some(field) = form.next_field().await.map_err(|_| ())? {
         let name = field.name().map(str::to_owned);

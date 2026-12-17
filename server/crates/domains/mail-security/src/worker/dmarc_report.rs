@@ -5,6 +5,7 @@
 //! email, and deletes that domain's rows via an injected [`DmarcReportStore`].
 
 use flate2::{Compression, GzBuilder};
+use setjoin_http_wire::xml_escape as escape;
 use std::{future::Future, io::Write, net::IpAddr, pin::Pin, time::Duration};
 
 pub const NAME: &str = "dmarc-report";
@@ -67,27 +68,6 @@ pub fn parse_rua(rua: &str) -> String {
         }
     }
     String::new()
-}
-
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("&#34;"),
-            '\'' => out.push_str("&#39;"),
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\t' => out.push_str("&#x9;"),
-            '\n' => out.push_str("&#xA;"),
-            '\r' => out.push_str("&#xD;"),
-            c if matches!(c, '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}') => {
-                out.push(c)
-            }
-            _ => out.push('\u{FFFD}'),
-        }
-    }
-    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

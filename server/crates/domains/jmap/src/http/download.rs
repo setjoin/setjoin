@@ -3,6 +3,7 @@ use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response};
+use setjoin_http_wire::range::parse_ranges;
 
 impl JmapCommands {
     pub(super) async fn download(
@@ -275,56 +276,6 @@ fn range_error(mut r: Response<Body>, text: &str) -> Response<Body> {
     );
     *r.body_mut() = full(text.into());
     r
-}
-
-// Go net/http range grammar, shared behavior with the static responder.
-fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, bool> {
-    if header.is_empty() {
-        return Ok(vec![]);
-    }
-    let Some(raw) = header.strip_prefix("bytes=") else {
-        return Err(false);
-    };
-    let mut ranges = vec![];
-    let mut no_overlap = false;
-    for raw in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let Some((start, end)) = raw.split_once('-') else {
-            return Err(false);
-        };
-        let integer = |v: &str| {
-            v.trim()
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n >= 0)
-                .map(|n| n as u64)
-                .ok_or(false)
-        };
-        if start.is_empty() {
-            let len = integer(end)?.min(size);
-            ranges.push((size - len, len));
-            continue;
-        }
-        let start = integer(start)?;
-        if start >= size {
-            no_overlap = true;
-            continue;
-        }
-        let end = if end.trim().is_empty() {
-            size - 1
-        } else {
-            let end = integer(end)?;
-            if end < start {
-                return Err(false);
-            }
-            end.min(size - 1)
-        };
-        ranges.push((start, end - start + 1));
-    }
-    if no_overlap && ranges.is_empty() {
-        Err(true)
-    } else {
-        Ok(ranges)
-    }
 }
 
 fn etag_matches(mut raw: &str, expected: &str, weak: bool) -> bool {

@@ -1,7 +1,7 @@
 //! Database-row iCalendar projection (RFC 5545), including organizer/attendees,
 //! VTODO task fields, timezone local-time conversion, full DST VTIMEZONE blocks,
 //! and VFREEBUSY serialization (#302).
-use crate::ical_wire::{escape_text as escape, fold, valid_tzid_syntax};
+use crate::ical_wire::{clean_rrule, escape_text as escape, fold, valid_tzid_syntax};
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -261,29 +261,6 @@ pub(super) fn timezone(name: &str) -> Option<String> {
     }
 }
 
-fn rule(raw: &str) -> bool {
-    let mut parts = raw.split(';');
-    let mut saw_freq = false;
-    for (index, part) in parts.by_ref().enumerate() {
-        let Some((name, value)) = part.split_once('=') else {
-            return false;
-        };
-        if name.is_empty()
-            || !name.bytes().all(|c| c.is_ascii_alphabetic())
-            || value.is_empty()
-            || !value
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b",.+-".contains(&c))
-        {
-            return false;
-        }
-        if index == 0 && name.eq_ignore_ascii_case("FREQ") {
-            saw_freq = true;
-        }
-    }
-    saw_freq
-}
-
 fn safe_param_value(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'"') {
         return None;
@@ -454,8 +431,10 @@ fn component(
             text(event, "transp").to_uppercase()
         ));
     }
-    if kind != "VJOURNAL" && rule(text(event, "rrule")) {
-        out.push_str(&format!("RRULE:{}\r\n", text(event, "rrule")));
+    if kind != "VJOURNAL" {
+        if let Some(rule) = clean_rrule(text(event, "rrule")) {
+            out.push_str(&format!("RRULE:{rule}\r\n"));
+        }
     }
     if kind == "VEVENT" {
         for (property, key) in [("RDATE", "rdate"), ("EXDATE", "exdate")] {
@@ -648,6 +627,25 @@ mod tests {
         assert!(tz.contains("TZOFFSETFROM:-0500\r\n"), "{tz}");
         assert!(tz.contains("TZOFFSETTO:-0400\r\n"), "{tz}");
         assert!(tz.contains("RRULE:FREQ=YEARLY;"), "{tz}");
+    }
+
+    #[test]
+    fn event_recurrence_is_a_single_ascii_content_line_starting_with_freq() {
+        for raw in [
+            "",
+            "COUNT=2;FREQ=DAILY",
+            "FREQ=",
+            "FREQ=DAILY;",
+            "FREQ=DAILY;BY1=2",
+            "FREQ=DAILY;COUNT=２",
+            "FREQ=DAILY\r\nSUMMARY:injected",
+        ] {
+            let rendered = render(&json!({"uid": "one", "rrule": raw}), &[], &[]);
+            assert!(!rendered.contains("RRULE:"), "{raw:?}");
+        }
+        let rule = "freq=MONTHLY;BYDAY=+1MO,-2WE";
+        let event = json!({"uid": "one", "rrule": rule});
+        assert!(render(&event, &[], &[]).contains(&format!("\r\nRRULE:{rule}\r\n")));
     }
 
     #[test]

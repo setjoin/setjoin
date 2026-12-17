@@ -84,6 +84,38 @@ fn metrics_auth_matches_the_three_go_postures() {
 }
 
 #[test]
+fn discovery_quotes_json_without_html_escaping_or_reordering() {
+    let config = wellknown::SetJoinConfig {
+        crypto_profile: "自定义\"\\\n".into(),
+        login_field: "<&>\t".into(),
+        login_domain_hint: "mail\u{0}.test".into(),
+    };
+    assert_eq!(
+        wellknown::setjoin_document(&config),
+        concat!(
+            r#"{"version":"1.0","crypto_profile":"自定义\"\\\n","crypto_algorithm":"AES-256-GCM","#,
+            r#""mam_enabled":true,"mam_min_version":1,"features":["jmap","mam","push","自定义\"\\\n"],"#,
+            r#""login_field":"<&>\t","login_domain_hint":"mail\u0000.test"}"#,
+            "\n"
+        )
+    );
+    let config = wellknown::SetJoinConfig {
+        crypto_profile: "smx".into(),
+        login_field: String::new(),
+        login_domain_hint: String::new(),
+    };
+    assert_eq!(
+        wellknown::setjoin_document(&config),
+        concat!(
+            r#"{"version":"1.0","crypto_profile":"smx","crypto_algorithm":"SM4-GCM","#,
+            r#""mam_enabled":true,"mam_min_version":1,"features":["jmap","mam","push","smx"],"#,
+            r#""login_field":"email"}"#,
+            "\n"
+        )
+    );
+}
+
+#[test]
 fn autoconfig_domain_is_the_lowercase_host_without_port() {
     for (host, want) in [
         ("Mail.Test", "mail.test"),

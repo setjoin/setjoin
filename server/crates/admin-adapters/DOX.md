@@ -10,6 +10,12 @@ offline bundles, the deployment wizard and upgrade evidence. The
 [dispatch tests](../../bins/setjoind/tests/f16_dispatch.rs) ensure that
 retired mail ingestion paths stay unregistered on the admin adapter.
 
+Use [HTTP wire](../http-wire/DOX.md#input) for bounded requests. The
+multipart reader verifies the boundary and reads the whole body before
+field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
+for mailbox import, 64 MiB for migration, 2 MiB for recipient certificates
+and 5 MiB for personal certificates. Keep field selection in each adapter.
+
 ## Approval routes
 
 [Approval governance](../domains/approvals/DOX.md) owns the personal queue,
@@ -27,6 +33,13 @@ between missing devices and missing policy keys. A rejected notification
 returns 500 with `policy-change notification failed`. Other database errors
 return 500 with `database error`. On uncertain COMMIT return 503 with
 `X-Request-ID`, omit `X-Operation-ID` and never retry the write.
+
+[MAM requests](../../bins/setjoind/tests/mam.rs) and MDM policies and
+wipes accept up to 16 MiB. Device transitions accept 64 KiB.
+[Offline](src/offline.rs) policy writes and previews accept 16 KiB,
+and [wipe acknowledgements](../../bins/setjoind/tests/offline.rs) accept
+1 MiB. Unreadable or oversized bodies return 400 with `invalid JSON`,
+or `device_id required` for wipe acknowledgements.
 
 ## Agent requests
 
