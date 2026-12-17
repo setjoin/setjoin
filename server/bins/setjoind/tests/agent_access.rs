@@ -11,7 +11,11 @@
 
 use crate::host_fixture as common;
 use serde_json::{json, Value};
-use std::process::Command;
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio_postgres::NoTls;
 
@@ -21,6 +25,63 @@ mod execution;
 mod invitations;
 
 const JWT_SECRET: &str = common::TEST_JWT_SECRET;
+
+fn spawn_agent_host(
+    dir: &Path,
+    app_dsn: &str,
+    worker_dsn: &str,
+    s3_addr: Option<SocketAddr>,
+    trusted_proxy: Option<&str>,
+) -> (UnixDatagram, common::OwnedChild, SocketAddr) {
+    let cfg_path = common::temp_config_file(dir);
+    let (notify_path, notify_sock) = common::bind_notify_socket(dir);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind agent HTTP listener");
+    let http_addr = listener.local_addr().expect("agent HTTP address");
+    let endpoint = http_addr.to_string();
+
+    // Keep the port bound across exec. Move stdin to the activation slot before
+    // restoring null stdin, and strip shell defaults without changing the PID.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear()
+        .arg("-c")
+        .arg(r#"export LISTEN_PID=$$
+exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _ -u CDPATH -u PATH -u HOSTNAME "$@" 3<&0 </dev/null"#)
+        .arg("setjoind-agent-access")
+        .arg(common::setjoind_bin())
+        .arg("--subsystems=all")
+        .env("DB_DSN", app_dsn)
+        .env("DB_WORKER_DSN", worker_dsn)
+        .env("DB_DIRECT_DSN", app_dsn)
+        .env("CONFIG_PATH", cfg_path)
+        .env("NOTIFY_SOCKET", notify_path)
+        .env("GATEWAY_LISTEN", &endpoint)
+        .env("SETJOIND_SOCKET_HTTP", endpoint)
+        .env("LISTEN_FDS", "1")
+        .env("LISTEN_FDNAMES", "http")
+        .env("WORM_MODE", "")
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
+    if let Some(addr) = s3_addr {
+        cmd.env("S3_ENDPOINT", format!("http://{addr}"))
+            .env("S3_BUCKET", "mailblobs")
+            .env("S3_ACCESS_KEY", "test-access")
+            .env("S3_SECRET_KEY", "test-secret");
+    }
+    if let Some(proxy) = trusted_proxy {
+        cmd.env("GATEWAY_TRUSTED_PROXIES", proxy).env(
+            "GEOIP_DB_PATH",
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/conformance/authzgates/us.mmdb"),
+        );
+    }
+
+    let mut proc = common::OwnedChild::spawn_with_stdin(cmd, Stdio::from(OwnedFd::from(listener)));
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    (notify_sock, proc, http_addr)
+}
 
 async fn db_connect(dsn: &str) -> tokio_postgres::Client {
     let (client, conn) = tokio_postgres::connect(dsn, NoTls)
@@ -87,27 +148,8 @@ async fn agent_access_foundation_end_to_end() {
         .expect("disable feature.agent_access");
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) =
+        spawn_agent_host(tmp.path(), &app_dsn, &worker_dsn, None, None);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -1172,27 +1214,8 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         .unwrap();
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) =
+        spawn_agent_host(tmp.path(), &app_dsn, &worker_dsn, None, None);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -2258,31 +2281,8 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
         .unwrap();
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
-        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
-        .env("S3_BUCKET", "mailblobs")
-        .env("S3_ACCESS_KEY", "test-access")
-        .env("S3_SECRET_KEY", "test-secret");
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) =
+        spawn_agent_host(tmp.path(), &app_dsn, &worker_dsn, Some(s3_addr), None);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -2973,31 +2973,8 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
     let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
-        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
-        .env("S3_BUCKET", "mailblobs")
-        .env("S3_ACCESS_KEY", "test-access")
-        .env("S3_SECRET_KEY", "test-secret");
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) =
+        spawn_agent_host(tmp.path(), &app_dsn, &worker_dsn, Some(s3_addr), None);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -3757,37 +3734,13 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await.unwrap().iter().map(|row| row.get(0)).collect();
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/32")
-        .env(
-            "GEOIP_DB_PATH",
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/conformance/authzgates/us.mmdb"),
-        )
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
-        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
-        .env("S3_BUCKET", "mailblobs")
-        .env("S3_ACCESS_KEY", "test-access")
-        .env("S3_SECRET_KEY", "test-secret");
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) = spawn_agent_host(
+        tmp.path(),
+        &app_dsn,
+        &worker_dsn,
+        Some(s3_addr),
+        Some("127.0.0.1/32"),
+    );
 
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
@@ -4686,31 +4639,8 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
     let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
-        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
-        .env("S3_BUCKET", "mailblobs")
-        .env("S3_ACCESS_KEY", "test-access")
-        .env("S3_SECRET_KEY", "test-secret");
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) =
+        spawn_agent_host(tmp.path(), &app_dsn, &worker_dsn, Some(s3_addr), None);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -5308,27 +5238,8 @@ async fn agent_pending_actions_list_and_session_capability_726() {
         .unwrap();
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg_path = common::temp_config_file(tmp.path());
-    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
-    let http_addr = common::free_addr();
-
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=all")
-        .env("DB_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("CONFIG_PATH", &cfg_path)
-        .env("NOTIFY_SOCKET", &notify_path)
-        .env("GATEWAY_LISTEN", http_addr.to_string())
-        .env("LISTEN_ADDR", "0.0.0.0:1")
-        .env("JWT_SECRET", JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
-
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+    let (notify_sock, proc, http_addr) =
+        spawn_agent_host(tmp.path(), &app_dsn, &worker_dsn, None, None);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
