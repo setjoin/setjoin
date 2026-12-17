@@ -10,6 +10,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -483,73 +484,140 @@ def retire_legacy():
     unlink(archive / "idle")
 
 
-def pin_legacy(names):
-    unit = UNITS / SERVICE
-    raw = read(unit)
-    if b"SETJOIND_SOCKET_" not in raw:
-        pins = []
-        for name in names:
-            socket = read(UNITS / name).decode()
-            fd, = re.findall(r"^FileDescriptorName=(.+)$", socket, re.M)
-            address, = re.findall(r"^ListenStream=(.+)$", socket, re.M)
-            require(re.fullmatch(r"[a-z]+", fd) and re.fullmatch(r"[][0-9a-fA-F.:]+", address),
-                    "invalid legacy socket")
-            pins.append(f"Environment=SETJOIND_SOCKET_{fd.upper()}={address}\n")
-        require(raw.count(b"[Service]\n") == 1, "invalid legacy service")
-        atomic(unit, raw.replace(b"[Service]\n", b"[Service]\n" + "".join(pins).encode()), 0o644)
-    registration()
+def legacy_lines(raw):
+    text = raw.decode()
+    # splitlines also treats lone CR and several control characters as line
+    # breaks. Do not let them hide a setting inside another physical line.
+    require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\r(?!\n)", text),
+            "invalid legacy line ending")
+    return text.splitlines(keepends=True)
+
+
+def legacy_directives(raw):
+    # The catalog checks directive identities. Keep the same simple, single-line
+    # grammar when distinguishing actual pin assignments from comments.
+    section = None
+    for line in legacy_lines(raw):
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        require(not line.endswith("\\"), "invalid legacy continuation")
+        if line.startswith("["):
+            require(re.fullmatch(r"\[[A-Za-z][A-Za-z0-9-]*\]", line), "invalid legacy section")
+            section = line
+            continue
+        key, sep, value = line.partition("=")
+        require(section and sep and key.strip(), "invalid legacy directive")
+        yield section, key.strip(), value.strip()
+
+
+def legacy_registration(*, allow_unpinned=True):
+    raw = read(UNITS / SERVICE)
+    sockets = {name: read(UNITS / name) for name in SOCKETS if present(UNITS / name)}
+    service = pinned = False
+    for section, key, value in legacy_directives(raw):
+        if section == "[Service]":
+            service = True
+        if "SETJOIND_SOCKET_" in key or "SETJOIND_SOCKET_" in value:
+            require(section == "[Service]" and key == "Environment"
+                    and value.startswith("SETJOIND_SOCKET_"), "misplaced legacy pin")
+            pinned = True
+    require(service, "invalid legacy service")
+    # A partial set is never a candidate for repair. Require the entire strict
+    # registration on a retry which already published the unit.
+    registration(legacy=allow_unpinned and not pinned)
+    return raw, sockets, pinned
+
+
+def pin_legacy(raw, sockets, pinned):
+    pins = []
+    for name, socket in sockets.items():
+        fields = [(k, v) for section, k, v in legacy_directives(socket) if section == "[Socket]"]
+        fd, = [v for k, v in fields if k == "FileDescriptorName"]
+        address, = [v for k, v in fields if k == "ListenStream"]
+        expected = "http" if name == "setjoind.socket" else name.removeprefix("setjoin-").removesuffix(".socket")
+        host, sep, port = address.rpartition(":")
+        require(fd == expected and re.fullmatch(r"[0-9]+", port) and 1 <= int(port) <= 65535,
+                "invalid legacy socket")
+        if sep:
+            if host.startswith("[") and host.endswith("]"):
+                ip = ipaddress.IPv6Address(host[1:-1])
+                require(ip.scope_id is None, "invalid legacy IPv6 scope")
+            else:
+                ip = ipaddress.IPv4Address(host)
+            require(fd != "http" or ip.is_loopback, "invalid legacy HTTP endpoint")
+        else:
+            require(fd != "http", "missing legacy HTTP host")
+        pins.append(f"Environment=SETJOIND_SOCKET_{fd.upper()}={address}")
+    if pinned:
+        return raw
+    # V335 appends a separate [Service] for TLS ReadWritePaths. Preserve every
+    # section and add one block, including when the final directive lacks LF.
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    prefix = raw if raw.endswith(b"\n") else raw + nl
+    return prefix + nl + b"[Service]" + nl + nl.join(p.encode() for p in pins) + nl
 
 
 def _unquote_env(raw):
+    quote = '"'
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
-        return raw[1:-1], raw[0]
-    return raw, '"'
+        raw, quote = raw[1:-1], raw[0]
+    require(not any(c in raw for c in ("'", '"', "\\")), "ambiguous legacy control setting")
+    return raw, quote
 
 
-def enable_legacy_control():
-    path = CONFIG / "setjoind.env"
-    s = controlled(path)
-    mode = stat.S_IMODE(s.st_mode)
-    lines = read(path, limit=64 * 1024).decode("utf-8").splitlines()
-    out = []
-    saw_workers = False
-    saw_socket = False
-    changed = False
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            out.append(line)
+def enable_legacy_control(raw):
+    lines = legacy_lines(raw)
+    defaults = {"RUST_WORKERS_ON": '"setup-control"', "SETJOIN_CONTROL_SOCKET": '"/run/setjoin/control.sock"'}
+    seen = set()
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("#", ";")):
             continue
-        if line.startswith("RUST_WORKERS_ON="):
-            require(not saw_workers, "duplicate RUST_WORKERS_ON in setjoind.env")
-            saw_workers = True
-            val, quote = _unquote_env(line.split("=", 1)[1].strip())
+        require(not line.rstrip().endswith("\\"), "ambiguous legacy environment continuation")
+        key, sep, value = line.partition("=")
+        value = value.strip()
+        # An open quote in another assignment can swallow the worker setting.
+        if value.startswith(('"', "'")):
+            pattern = r'"(?:[^"\\]|\\.)*"' if value.startswith('"') else r"'[^']*'"
+            require(re.fullmatch(pattern, value), "ambiguous legacy environment quoting")
+        if key.strip() not in defaults:
+            continue
+        require(sep and key in defaults and key not in seen, "duplicate or ambiguous legacy control setting")
+        seen.add(key)
+        val, quote = _unquote_env(value)
+        end = line[len(line.rstrip("\r\n")):]
+        if key == "RUST_WORKERS_ON":
             workers = [w.strip() for w in val.split(",") if w.strip()]
+            require(workers.count("setup-control") <= 1, "duplicate setup-control worker")
             if "setup-control" not in workers:
                 workers.append("setup-control")
-                out.append(f"RUST_WORKERS_ON={quote}{','.join(workers)}{quote}")
-                changed = True
-            else:
-                out.append(line)
-        elif line.startswith("SETJOIN_CONTROL_SOCKET="):
-            require(not saw_socket, "duplicate SETJOIN_CONTROL_SOCKET in setjoind.env")
-            saw_socket = True
-            val, _ = _unquote_env(line.split("=", 1)[1].strip())
-            if not val:
-                out.append('SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"')
-                changed = True
-            else:
-                out.append(line)
+                lines[i] = f"{key}={quote}{','.join(workers)}{quote}{end}"
+        elif val:
+            require(val.startswith("/") and not val.endswith("/") and val.isprintable()
+                    and not {".", ".."}.intersection(val.split("/")) and len(val.encode()) <= 107,
+                    "invalid legacy control socket")
         else:
-            out.append(line)
-    if not saw_workers:
-        out.append('RUST_WORKERS_ON="setup-control"')
-        changed = True
-    if not saw_socket:
-        out.append('SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"')
-        changed = True
-    if changed:
-        atomic(path, ("\n".join(out) + "\n").encode("utf-8"), mode)
+            lines[i] = f"{key}={defaults[key]}{end}"
+    nl = "\r\n" if b"\r\n" in raw else "\n"
+    for key, default in defaults.items():
+        if key not in seen:
+            if lines and not lines[-1].endswith("\n"):
+                lines.append(nl)
+            lines.append(f"{key}={default}{nl}")
+    return "".join(lines).encode()
+
+
+def legacy_changes(names):
+    raw, sockets, pinned = legacy_registration()
+    require(list(sockets) == names, "legacy listeners changed")
+    unit = UNITS / SERVICE
+    path = CONFIG / "setjoind.env"
+    env = read(path, limit=64 * 1024)
+    service = pin_legacy(raw, sockets, pinned)
+    control = enable_legacy_control(env)
+    require(len(service) <= LIMIT and len(control) <= 64 * 1024, "oversized legacy projection")
+    return sockets, ((unit, raw, service, stat.S_IMODE(controlled(unit).st_mode)),
+                     (path, env, control, stat.S_IMODE(controlled(path).st_mode)))
 
 
 def activation_lib():
@@ -607,14 +675,24 @@ def activate(data, pending, active, dest, legacy, shutdown):
         _activate_locked(data, pending, active, dest, legacy, shutdown)
 
 
-def _after_schema_ready_legacy(pending, names):
-    if pending["fromSchema"] < 336:
-        pin_legacy(names)
-        enable_legacy_control()
-    retire_legacy()
-
-
 def _activate_locked(data, pending, active, dest, legacy, shutdown):
+    # Validate both conversions before the owner session or drain. A deferred
+    # package never reaches this point. Nothing is published until schemaReady.
+    plan = legacy_changes(listeners()) if legacy and pending["fromSchema"] < 336 else None
+
+    def after_schema_ready(_pending, names):
+        if plan is not None:
+            require(legacy_changes(names) == plan, "legacy activation inputs changed")
+            _, files = plan
+            for path, old, new, mode in files:
+                if old != new:
+                    atomic(path, new, mode)
+                if path == UNITS / SERVICE:
+                    registration()
+            # Fenced listener restoration always reloads systemd before start,
+            # including a retry where both files were already published.
+        retire_legacy()
+
     activation_lib().activate_locked(
         data, pending, active, dest, legacy,
         {
@@ -627,7 +705,7 @@ def _activate_locked(data, pending, active, dest, legacy, shutdown):
             "blocked_path": BLOCKED, "fence_path": FENCE, "service_name": SERVICE,
             "remedy": REMEDY, "receive": receive, "send": send, "owner_ctx": owner,
             "before_drain": reconcile_legacy if legacy else None,
-            "after_schema_ready": _after_schema_ready_legacy if legacy else None,
+            "after_schema_ready": after_schema_ready if legacy else None,
         },
     )
 
@@ -738,8 +816,10 @@ def run():
         else:
             require(path.name == version + "-" + data["arch"], "package directory mismatch")
         old, schema, legacy = source_info(active, data)
-        if legacy and b"SETJOIND_SOCKET_" not in read(UNITS / SERVICE):
-            registration(legacy=True)
+        if legacy and schema < 336:
+            legacy_registration()
+        elif pending and active == dest and pending["fromSchema"] < 336:
+            legacy_registration(allow_unpinned=False)
         else:
             registration()
         for name in ("setjoind", "setjoind-auth", "federation", "storage", "smtp", "tls"):
