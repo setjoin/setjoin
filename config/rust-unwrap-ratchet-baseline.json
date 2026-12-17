@@ -118,7 +118,7 @@
     },
     "server/crates/admin-adapters/src/admin_identity_v2.rs": {
       "unwrap": 0,
-      "expect": 9,
+      "expect": 6,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity_v2/transitions.rs": {
@@ -153,7 +153,7 @@
     },
     "server/crates/admin-adapters/src/devices.rs": {
       "unwrap": 0,
-      "expect": 3,
+      "expect": 2,
       "panic": 0
     },
     "server/crates/admin-adapters/src/directory_sync.rs": {
@@ -163,7 +163,7 @@
     },
     "server/crates/admin-adapters/src/mailbox_io.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/migration.rs": {

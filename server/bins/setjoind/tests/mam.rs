@@ -20,6 +20,8 @@ case!(policies_wrong_perm, "policies", "wrong-perm");
 case!(policies_read_error, "policies", "read-error");
 case!(policies_group_read_error, "policies", "group-read-error");
 case!(global_success, "global", "success");
+case!(global_body_at_limit, "global", "at-limit");
+case!(global_body_over_limit, "global", "over-limit");
 case!(global_denied, "global", "denied");
 case!(global_foreign, "global", "foreign");
 case!(global_invalid, "global", "invalid");

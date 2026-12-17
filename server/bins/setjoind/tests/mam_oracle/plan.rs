@@ -161,6 +161,11 @@ pub fn plan(action: &str, label: &str) -> Plan {
         "invalid" if action == "global" || action == "group" => body = "{".into(),
         _ => {},
     }
+    if matches!(label, "at-limit" | "over-limit") {
+        // Keep the command valid so only the 16 MiB transport limit can refuse it.
+        let len = (16 << 20) + usize::from(label == "over-limit");
+        body.extend(std::iter::repeat_n(' ', len - body.len()));
+    }
     let device = match label {
         "foreign" => "983002",
         "registry-only" => "983003",

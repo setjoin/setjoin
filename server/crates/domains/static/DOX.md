@@ -25,6 +25,11 @@ and HTTP headers through [surface](../../http-adapters/src/surface.rs),
 The [gateway catch-all](../../../bins/setjoind/DOX.md#catch-all-mux-and-spa-416)
 owns the SPA fallback and API mount.
 
+The download index and Setjoin discovery document use
+[HTTP wire JSON quoting](../../http-wire/DOX.md#errors-and-json-output).
+Keep field order, omitted fields and the final LF. Autoconfig uses its
+own HTML template escaping, including numeric escapes for plus signs.
+
 ## Admission and output
 
 The gateway resolves the configuration file and environment before serving
@@ -79,7 +84,9 @@ mux boundary, SPA fallback, asset misses, 307 clean/slash redirects and
 bare mutation 308 aliases. The file responder streams at most 64 KiB per
 read, selects identity/gzip/Brotli by encoding quality, forces identity for
 Range, and preserves representation-specific SHA-256 ETags, Last-Modified,
-HEAD, conditional requests, single and multipart ranges. Cache policy uses
+HEAD, conditional requests, single and multipart ranges. Use the
+[shared range parser](../../http-wire/DOX.md#responses) after evaluating
+the selected representation's validators. Cache policy uses
 the original decoded request path before the resolved representation, including
 the long-lived SPA-shell cache quirk under `/chat/unfurl/image/`.
 

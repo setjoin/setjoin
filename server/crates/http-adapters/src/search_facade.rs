@@ -103,15 +103,15 @@ pub async fn handle_internal_search_rpc(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let body = match read_bounded_body(req.body_mut(), MAX_RPC_BODY_BYTES).await {
+    let body = match setjoin_http_wire::input::read_body(&mut req, MAX_RPC_BODY_BYTES).await {
         Ok(b) => b,
-        Err(BodyReadError::TooLarge) => {
+        Err(413) => {
             return json_reply(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 r#"{"error":"payload too large"}"#.to_owned(),
             );
         }
-        Err(BodyReadError::ReadFailed) => {
+        Err(_) => {
             return json_reply(
                 StatusCode::BAD_REQUEST,
                 r#"{"error":"failed to read body"}"#.to_owned(),
@@ -198,25 +198,6 @@ pub async fn handle_internal_search_rpc(
             r#"{"error":"search index unavailable or unfresh"}"#.to_owned(),
         ),
     }
-}
-
-enum BodyReadError {
-    TooLarge,
-    ReadFailed,
-}
-
-async fn read_bounded_body(body: &mut Body, max_bytes: usize) -> Result<Vec<u8>, BodyReadError> {
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| BodyReadError::ReadFailed)?;
-        if let Some(data) = frame.data_ref() {
-            if out.len().saturating_add(data.len()) > max_bytes {
-                return Err(BodyReadError::TooLarge);
-            }
-            out.extend_from_slice(data);
-        }
-    }
-    Ok(out)
 }
 
 fn json_reply(status: StatusCode, body: String) -> Response<Body> {
@@ -747,5 +728,45 @@ impl GatewaySearchFacade {
             })
             .collect();
         Some(Value::Array(items))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    #[tokio::test]
+    async fn rpc_rejects_incomplete_and_oversize_bodies_before_signature_checks() {
+        let config = setjoin_search::SearchConfig {
+            tier2_enabled: true,
+            // A file cannot contain an index. Never open a configured search directory.
+            index_dir: std::env::current_exe().unwrap(),
+            ..Default::default()
+        };
+        let runtime = SearchRuntime::from_config(config, Default::default());
+        for (last, status, message) in [
+            (
+                Err("broken stream".into()),
+                400,
+                r#"{"error":"failed to read body"}"#,
+            ),
+            (
+                Ok(Frame::data(Bytes::from_static(b"x"))),
+                413,
+                r#"{"error":"payload too large"}"#,
+            ),
+        ] {
+            let frames: [Result<_, crate::BoxError>; 2] =
+                [Ok(Frame::data(Bytes::from(vec![0; 64 << 10]))), last];
+            let req = Request::post(INTERNAL_SEARCH_CANDIDATES_PATH)
+                .body(StreamBody::new(futures_util::stream::iter(frames)).boxed())
+                .unwrap();
+            let res = handle_internal_search_rpc(Some(&runtime), req).await;
+            assert_eq!(res.status().as_u16(), status);
+            assert_eq!(res.headers()["content-type"], "application/json");
+            assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), message);
+        }
     }
 }

@@ -1,10 +1,7 @@
 //! `mailserver/internal/wellknown`: `/.well-known/setjoin` and the
 //! Thunderbird autoconfig document.
 use setjoin_authz::principals::TxFactory;
-
-pub(crate) fn json_string(s: &str) -> String {
-    serde_json::Value::from(s).to_string()
-}
+use setjoin_http_wire::json_string;
 
 /// Process configuration the `/.well-known/setjoin` document reports.
 #[derive(Clone, Debug)]

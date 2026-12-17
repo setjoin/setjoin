@@ -14,6 +14,7 @@ use bytes::Bytes;
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_authz::token::KeySource;
+use setjoin_http_wire::json_string;
 use setjoin_mailboxes::import_export as db;
 use setjoin_mailboxes::mimeutil::{self, ImportFields};
 use setjoin_mailboxes::ziparchive::{self, Archive, ZipStream};
@@ -93,27 +94,7 @@ struct Upload {
 }
 
 async fn upload(r: &mut Request<Body>) -> Result<Upload, ()> {
-    use http_body_util::BodyExt;
-    let boundary = r
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| multer::parse_boundary(v).ok())
-        .ok_or(())?;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > CAP - bytes.len() {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let stream = futures_util::stream::once(async move {
-        Ok::<_, std::convert::Infallible>(bytes::Bytes::from(bytes))
-    });
-    let mut form = multer::Multipart::new(stream, boundary);
+    let mut form = setjoin_http_wire::input::read_multipart(r, CAP).await?;
     let mut out = Upload {
         values: Vec::new(),
         file: None,
@@ -172,10 +153,9 @@ struct Failure {
 
 impl Failure {
     fn json(&self) -> String {
-        let q = |text: &str| serde_json::to_string(text).expect("string");
-        let mut out = format!("{{\"error\":{}", q(self.error));
+        let mut out = format!("{{\"error\":{}", json_string(self.error));
         if let Some(file) = &self.file {
-            out.push_str(&format!(",\"file\":{}", q(file)));
+            out.push_str(&format!(",\"file\":{}", json_string(file)));
         }
         if let Some(i) = self.index {
             out.push_str(&format!(",\"index\":{i}"));
@@ -861,5 +841,23 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Failure;
+
+    #[test]
+    fn import_failure_quotes_filenames_in_the_existing_field_order() {
+        let failure = Failure {
+            index: Some(7),
+            file: Some("m\"\\\t<&>.eml".into()),
+            error: "invalid\nmessage",
+        };
+        assert_eq!(
+            failure.json(),
+            r#"{"error":"invalid\nmessage","file":"m\"\\\t<&>.eml","index":7}"#
+        );
     }
 }

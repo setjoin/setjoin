@@ -156,8 +156,10 @@ authenticated actor and quota policy, and promotes the canonical object
 after commit. Upload writes no mailbox audit.
 For download the worker checks attachment ownership or delegated scope
 before reading immutable metadata. An invalid account selector retains
-the owner's blob path. Preserve range framing, ETags and untrusted-content
-headers.
+the owner's blob path. Apply download ETag conditions before the
+[shared byte-range parser](../../http-wire/DOX.md#responses). Preserve
+range framing and untrusted-content headers. The [download tests](../../../bins/setjoind/tests/jmap_other.rs)
+check full, partial, disjoint, conditional and foreign reads.
 
 The server does not issue or accept client ingestion receipts. Removed
 methods yield `unknownMethod` per call. The other calls in a valid HTTP or

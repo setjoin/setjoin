@@ -49,6 +49,7 @@ pub fn status(action: &str, label: &str) -> u16 {
             | "no-type"
             | "bad-type"
             | "bad-json"
+            | "over-limit"
             | "null"
             | "null-map"
             | "null-value"

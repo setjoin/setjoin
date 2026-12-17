@@ -21,12 +21,21 @@ adds impact counts and users to the promotion conflict for Webmail.
 JMAP request errors carry their registered URN, status and optional detail.
 Method errors, OAuth, DAV and other protocols retain their own formats.
 Challenge, Allow and retry headers survive body replacement. Replacing a
-body always uses fixed-length framing. JSON uses UTF-8 with standard string
-escapes. Only HTML rendering uses the HTML and template escapers.
+body always uses fixed-length framing.
+
+Use `json_string` for UTF-8 JSON strings and `json_line` for a JSON value.
+`json_text_line` appends one LF to rendered JSON, preserving existing bytes,
+field order and numeric spelling. Reserve the HTML and template escapers
+for HTML. `xml_escape` preserves tabs and line breaks with numeric references
+and replaces characters excluded by XML 1.0 with U+FFFD. See the
+[escaping tests](tests/escaping.rs).
 
 ## Input
 
-`input::read_body` checks the cumulative frame length before copying bytes.
+`input::read_body` counts only data frames, checks the cumulative length
+before copying and skips trailers. It returns 400 on transport failure
+and 413 on overflow. Adapters map these to each route's public error
+contract, including [device requests](../admin-adapters/DOX.md#mam-routes).
 `read_bounded_json` distinguishes invalid, trailing and oversized input.
 `read_json_body` combines those errors for handlers with one refusal.
 `read_json_object` and `Object<T>` require named fields. Use `Vec<Object<T>>`
@@ -36,7 +45,9 @@ HTTP re-exports the [shared decoder](../contracts/DOX.md#json-documents-760). `p
 and `json_text` reject malformed UTF-8, unpaired surrogate escapes, repeated
 decoded keys and trailing values anywhere in the document. `Fields` keeps
 the order and raw values of an object. Match property names exactly. Optional
-extensions are endpoint-specific. `compact_json` preserves numeric spelling
+extensions are endpoint-specific. `compact_json` validates the document before
+stripping whitespace outside strings. `compact_jsonb` skips validation and
+requires already valid PostgreSQL JSONB text. Both preserve numeric spelling
 and strings. `input::time` uses the strict RFC 3339 parser in the contracts crate.
 It requires two-digit hours, a decimal point for fractional seconds and a
 valid offset. PostgreSQL binds truncate to whole microseconds after validation.
@@ -55,10 +66,13 @@ Gateway response builders apply the listener security headers, request ID and ca
 
 The `wire` feature exports `range::{preconditions, parse_ranges}`. Callers check
 authority and set representation validators before evaluating a request.
-The helpers distinguish malformed from disjoint ranges, apply validators before
-ranges and require strong entity tags for If-Range. Callers open the selected
-bytes only after those checks. The query-only build keeps HTTP and date
-dependencies optional.
+`parse_ranges` returns offset and length pairs. Malformed ranges yield
+`Err(false)` and a disjoint set yields `Err(true)`. A satisfiable member
+keeps the set usable. [JMAP downloads](../domains/jmap/DOX.md#discovery-and-http-peripherals-316)
+and [static files](../domains/static/DOX.md#webmail-representations-and-catch-all-416)
+apply their own validators before the [shared parser](tests/range.rs).
+`preconditions` requires strong entity tags for If-Range. The query-only
+build keeps HTTP and date dependencies optional.
 
 The optional `artifact` feature shares a bounded response producer between
 mail exports, ZIP downloads and compliance exports. A complete prefix through

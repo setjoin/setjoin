@@ -1,12 +1,15 @@
 //! Strict, single-value Go struct request decoding for Exchange handlers.
 use crate::Body;
-use http_body_util::BodyExt;
 use hyper::Request;
 use serde::{
     de::{MapAccess, Visitor},
     Deserialize,
 };
 use serde_json::{value::RawValue, Value};
+use setjoin_http_wire::{
+    input::{parse_json, read_body},
+    json_string,
+};
 use std::collections::BTreeMap;
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -41,13 +44,7 @@ impl Fields {
         let fields: Vec<_> = self
             .order
             .iter()
-            .map(|k| {
-                format!(
-                    "{}:{}",
-                    serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned()),
-                    self.values[*k]
-                )
-            })
+            .map(|k| format!("{}:{}", json_string(k), self.values[*k]))
             .collect();
         format!("{{{}}}", fields.join(","))
     }
@@ -79,18 +76,11 @@ pub async fn read(
     r: &mut Request<Body>,
     schema: &[(&'static str, Kind)],
 ) -> Result<Fields, String> {
-    let mut bytes = vec![];
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| "unexpected EOF")?;
-        if let Ok(b) = frame.into_data() {
-            if b.len() > (1usize << 20).saturating_sub(bytes.len()) {
-                return Err("http: request body too large".into());
-            }
-            bytes.extend_from_slice(&b);
-        }
-    }
-    let members: Members = setjoin_http_wire::input::parse_json(&bytes)
-        .map_err(|_| "invalid JSON object".to_owned())?;
+    let bytes = read_body(r, 1 << 20).await.map_err(|status| match status {
+        413 => "http: request body too large",
+        _ => "unexpected EOF",
+    })?;
+    let members: Members = parse_json(&bytes).map_err(|_| "invalid JSON object".to_owned())?;
     let mut values = BTreeMap::new();
     let mut order = vec![];
     let mut raw_values = BTreeMap::new();
@@ -107,10 +97,7 @@ pub async fn read(
     }
     for (key, raw) in members.0 {
         let Some((name, kind)) = schema.iter().find(|(name, _)| **name == key) else {
-            return Err(format!(
-                "json: unknown field {}",
-                serde_json::to_string(&key).unwrap_or_else(|_| format!("{key:?}"))
-            ));
+            return Err(format!("json: unknown field {}", json_string(&key)));
         };
         let v: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid JSON")?;
         if matches!(kind, Kind::Json) {
@@ -157,4 +144,42 @@ pub async fn read(
         order,
         raw: raw_values,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read, Kind};
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::{body::Frame, Request};
+
+    #[tokio::test]
+    async fn exchange_preserves_body_errors_and_quoted_fields() {
+        let request = |last: Result<Frame<Bytes>, crate::BoxError>| {
+            let frames = [
+                Ok(Frame::data(Bytes::from_static(br#"{"a\"b":"<&>"}"#))),
+                Ok(Frame::trailers(hyper::HeaderMap::new())),
+                last,
+            ];
+            Request::new(StreamBody::new(futures_util::stream::iter(frames)).boxed())
+        };
+        let schema = &[("a\"b", Kind::Text)];
+        let ok = || request(Ok(Frame::data(Bytes::new())));
+        let fields = read(&mut ok(), schema).await.unwrap();
+        assert_eq!(fields.canonical(), r#"{"a\"b":"<&>"}"#);
+        assert_eq!(
+            read(&mut ok(), &[]).await.err().as_deref(),
+            Some(r#"json: unknown field "a\"b""#)
+        );
+        let mut broken = request(Err("broken stream".into()));
+        assert_eq!(
+            read(&mut broken, schema).await.err().as_deref(),
+            Some("unexpected EOF")
+        );
+        let mut large = request(Ok(Frame::data(Bytes::from(vec![b' '; 1 << 20]))));
+        assert_eq!(
+            read(&mut large, schema).await.err().as_deref(),
+            Some("http: request body too large")
+        );
+    }
 }
