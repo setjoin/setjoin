@@ -326,35 +326,40 @@ third-party proxy is shipped or recommended by default. Verification: `deploy/sc
 ## OCI Compose deployment and recovery (#778)
 
 Follow the [resident startup checks](oci/README.md#start-and-verify-the-resident-service)
-on a dedicated guest. The [runtime preflight](oci/runtime_preflight.py) binds
-the definition and [AppArmor profile](oci/setjoin-runtime.apparmor) to one
-release. It rejects concurrent native listeners, unsafe projections and a
+on a dedicated guest. The [runtime preflight](oci/runtime_preflight.py) pins
+`deploy/oci/compose.yml` via `docker compose config --no-interpolate --no-env-resolution`
+(image templates, ordered `env_file` references and fixed environments), checks
+[env files](oci/README.md#prepare-the-unit-and-credential-projections) separately
+and binds the [AppArmor profile](oci/setjoin-runtime.apparmor) to one release without
+logging rendered config. It rejects concurrent native listeners, unsafe projections and a
 mismatched or non-delegated runtime before shutdown recovery. Control
 operations use the admitted container ID and recheck PID and start time
 before mutations and acknowledgement. Only the
 resident systemd manager gets a writable private cgroup. Image, policy
 and operator qualification remain separate release gates.
 
-`deploy/oci/compose.yml` separates the long-lived systemd `runtime` container from the
-one-shot `migrate` (`upgrade` profile) and `backup` (`backup` profile, user
+`deploy/oci/compose.yml` separates the long-lived systemd `runtime` container from
+the one-shot `migrate` (`upgrade` profile), `backup` and `legacy-backup` (both
 `setjoin:setjoin`) services. Under `/etc/setjoin/oci/projections`, keep the
 six credential-separated environment projections plus the `0600` `setjoin:setjoin`
 `backup-signing-key` (`BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key`);
 runtime `BACKUP_*` worker credentials and configuration belong exclusively in the
 private `0600` `setjoind-auth.env` projection, never in `setjoind.env`. Non-secret
-shared recovery-store metadata (`BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET`,
-and optional `RECOVERY_PROTECTED_KEY_ID`) lives in `/etc/setjoin/oci/recovery-store.env`
-and is loaded via `env_file` by both `migrate` and `backup` without competing
-Compose `environment` overrides; pre-V336 Compose adoptions supply temporary
-`0600` `root:root` `/etc/setjoin/oci/legacy-backup.env` (`DB_BACKUP_DSN`) for
-`migrate` only and remove it after crossing V336. The `backup` profile also
-loads `/etc/setjoin/oci/backup/backup.env` (`DB_BACKUP_DSN`, explicit
-`MAILCTL_SERVER` with fallback to `/var/lib/setjoin/.mailctl/config.yaml`, and
-optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY` bearer credential when not already
-supplied by `config.yaml`) and private `/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`.
+shared recovery-store metadata (only `BACKUP_ENDPOINT`, `BACKUP_REGION`,
+`BACKUP_BUCKET` and optional `RECOVERY_PROTECTED_KEY_ID`, no passwords) lives in
+`/etc/setjoin/oci/recovery-store.env` and is loaded via `env_file` by `migrate`,
+`backup` and `legacy-backup` without competing `environment` overrides. Pre-V336
+adoptions supply `0600` `root:root` `/etc/setjoin/oci/legacy-backup.env`
+(`DB_BACKUP_DSN` only) for `migrate` only, omit it on fresh installs and remove
+it after confirmed `package: idle`. Both `backup` and `legacy-backup` load
+`0600` `root:root` `/etc/setjoin/oci/backup/backup.env` (only `DB_BACKUP_DSN`,
+explicit `MAILCTL_SERVER` with fallback to `/var/lib/setjoin/.mailctl/config.yaml`
+and optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY` when not in `config.yaml`),
+`/etc/setjoin/oci/backup/mailctl/config.yaml` and
+`/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`.
 `deploy/oci/compose-upgrade.sh` passes explicit `-e KEY=VAL` overrides to `migrate`
-only when those backup variables are set non-empty in the controller environment,
-letting `recovery-store.env` supply unset values cleanly.
+only when those four non-secret backup variables are non-empty in the controller
+environment, letting `/etc/setjoin/oci/recovery-store.env` supply unset values.
 
 ## Disposable guest verification
 

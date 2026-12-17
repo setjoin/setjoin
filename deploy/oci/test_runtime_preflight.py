@@ -1,6 +1,7 @@
 """Regression tests for deploy/oci/runtime_preflight.py."""
 
 import copy
+import errno
 import functools
 import hashlib
 import importlib.util
@@ -12,6 +13,7 @@ import sys
 import unittest
 from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 _MOD_PATH = Path(__file__).resolve().with_name("runtime_preflight.py")
@@ -74,8 +76,6 @@ def _render_compose() -> dict:
     env = {
         "PATH": os.environ.get("PATH", mod._MIN_PATH),
         "COMPOSE_DISABLE_ENV_FILE": "1",
-        "RUNTIME_SHA256": RT_HEX,
-        "CANDIDATE_SHA256": CAND_HEX,
     }
     result = subprocess.run(
         [
@@ -87,6 +87,7 @@ def _render_compose() -> dict:
             "*",
             "config",
             "--no-env-resolution",
+            "--no-interpolate",
             "--format",
             "json",
         ],
@@ -110,6 +111,151 @@ def _compose_fixture(prof: str) -> dict:
             f"apparmor={prof}" if s.startswith("apparmor=") else s for s in sec
         ]
     return cfg
+
+
+class _FakePosixFS:
+    """Isolated in-memory POSIX filesystem for nofollow/dir_fd env-file tests."""
+
+    def __init__(self) -> None:
+        self.nodes: dict[str, dict] = {}
+        self.open_fds: dict[int, dict] = {}
+        self.next_fd = 100
+        self.next_ino = 1000
+        self.swap_on_open: dict[str, int] = {}
+        for d in (
+            "/",
+            "/etc",
+            "/etc/setjoin",
+            "/etc/setjoin/oci",
+            "/etc/setjoin/oci/backup",
+        ):
+            self.add_dir(d)
+
+    def add_dir(
+        self, path: str, *, mode: int = 0o040755, uid: int = 0, gid: int = 0
+    ) -> None:
+        self.next_ino += 1
+        self.nodes[path] = {
+            "kind": "dir",
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+            "nlink": 2,
+            "size": 0,
+            "ino": self.next_ino,
+        }
+
+    def add_file(
+        self,
+        path: str,
+        data: bytes,
+        *,
+        mode: int = 0o100600,
+        uid: int = 0,
+        gid: int = 0,
+        nlink: int = 1,
+        size: int | None = None,
+    ) -> None:
+        self.next_ino += 1
+        self.nodes[path] = {
+            "kind": "file",
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+            "nlink": nlink,
+            "data": data,
+            "size": len(data) if size is None else size,
+            "ino": self.next_ino,
+        }
+
+    def add_special(
+        self, path: str, *, kind: str, mode: int, uid: int = 0, gid: int = 0
+    ) -> None:
+        self.next_ino += 1
+        self.nodes[path] = {
+            "kind": kind,
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+            "nlink": 1,
+            "size": 0,
+            "ino": self.next_ino,
+        }
+
+    def _resolve(self, name: str, dir_fd: int | None) -> str:
+        if dir_fd is None:
+            return name
+        base = self.open_fds[dir_fd]["path"]
+        return f"/{name}" if base == "/" else f"{base}/{name}"
+
+    def _stat_obj(self, node: dict, *, ino: int | None = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            st_mode=node["mode"],
+            st_uid=node["uid"],
+            st_gid=node["gid"],
+            st_nlink=node["nlink"],
+            st_size=node["size"],
+            st_ino=node["ino"] if ino is None else ino,
+            st_dev=1,
+        )
+
+    def lstat(self, path: str, *, dir_fd: int | None = None) -> SimpleNamespace:
+        full = self._resolve(path, dir_fd)
+        node = self.nodes.get(full)
+        if node is None:
+            raise FileNotFoundError(errno.ENOENT, "missing", full)
+        return self._stat_obj(node)
+
+    def open(
+        self, path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        o_nofollow = getattr(mod.os, "O_NOFOLLOW", 0x20000)
+        o_directory = getattr(mod.os, "O_DIRECTORY", 0x10000)
+        if not (flags & o_nofollow):
+            raise AssertionError("O_NOFOLLOW flag required")
+        full = self._resolve(path, dir_fd)
+        node = self.nodes.get(full)
+        if node is None:
+            raise FileNotFoundError(errno.ENOENT, "missing", full)
+        if node["kind"] == "link":
+            raise OSError(errno.ELOOP, "symlink refused", full)
+        if (flags & o_directory) and node["kind"] != "dir":
+            raise NotADirectoryError(errno.ENOTDIR, "not a directory", full)
+        self.next_fd += 1
+        fd = self.next_fd
+        ino = self.swap_on_open.get(full, node["ino"])
+        self.open_fds[fd] = {"path": full, "node": node, "offset": 0, "ino": ino}
+        return fd
+
+    def fstat(self, fd: int) -> SimpleNamespace:
+        entry = self.open_fds[fd]
+        return self._stat_obj(entry["node"], ino=entry["ino"])
+
+    def read(self, fd: int, size: int) -> bytes:
+        entry = self.open_fds[fd]
+        data = entry["node"]["data"]
+        start = entry["offset"]
+        chunk = data[start : start + size]
+        entry["offset"] = start + len(chunk)
+        return chunk
+
+    def close(self, fd: int) -> None:
+        self.open_fds.pop(fd)
+
+    def patch(self, stack: ExitStack) -> None:
+        if not hasattr(mod.os, "O_NOFOLLOW"):
+            stack.enter_context(
+                mock.patch.object(mod.os, "O_NOFOLLOW", 0x20000, create=True)
+            )
+        if not hasattr(mod.os, "O_DIRECTORY"):
+            stack.enter_context(
+                mock.patch.object(mod.os, "O_DIRECTORY", 0x10000, create=True)
+            )
+        stack.enter_context(mock.patch.object(mod.os, "lstat", side_effect=self.lstat))
+        stack.enter_context(mock.patch.object(mod.os, "open", side_effect=self.open))
+        stack.enter_context(mock.patch.object(mod.os, "fstat", side_effect=self.fstat))
+        stack.enter_context(mock.patch.object(mod.os, "read", side_effect=self.read))
+        stack.enter_context(mock.patch.object(mod.os, "close", side_effect=self.close))
 
 
 def _live_container_fixture(prof: str) -> tuple[dict, dict]:
@@ -277,13 +423,23 @@ class RuntimePreflightTest(unittest.TestCase):
             set(base["services"]),
             {"runtime", "migrate", "backup", "legacy-backup"},
         )
-        for svc_name, (repo, dkey) in mod._SERVICE_IMAGES.items():
-            hx = RT_HEX if dkey == "runtime" else CAND_HEX
+        for svc_name, expected_tmpl in mod._SERVICE_IMAGE_TEMPLATES.items():
+            self.assertEqual(base["services"][svc_name]["image"], expected_tmpl)
+        for svc_name, spec in mod._ONESHOT_SPECS.items():
             self.assertEqual(
-                base["services"][svc_name]["image"],
-                f"{repo}@sha256:{hx}",
+                base["services"][svc_name]["env_file"],
+                [{"path": p, "required": False} for p in spec["env_file"]],
             )
         mod.validate_compose_config(base, RT_HEX, CAND_HEX)
+        for bad_rt, bad_cand in (
+            ("", CAND_HEX),
+            (RT_HEX, ""),
+            ("A" * 64, CAND_HEX),
+            (RT_HEX, "b" * 63),
+            ("g" * 64, CAND_HEX),
+        ):
+            with self.assertRaises(RuntimeError):
+                mod.validate_compose_config(base, bad_rt, bad_cand)
         mutators = (
             (
                 "bad_runtime_img",
@@ -415,6 +571,88 @@ class RuntimePreflightTest(unittest.TestCase):
                 "injected_backup_cmd",
                 lambda c: c["services"]["backup"].update(command=["schema", "apply"]),
             ),
+            (
+                "expanded_runtime_img",
+                lambda c: c["services"]["runtime"].update(
+                    image=f"ghcr.io/setjoin/runtime@sha256:{RT_HEX}"
+                ),
+            ),
+            (
+                "swapped_runtime_tmpl",
+                lambda c: c["services"]["runtime"].update(
+                    image=mod._SERVICE_IMAGE_TEMPLATES["migrate"]
+                ),
+            ),
+            (
+                "swapped_migrate_tmpl",
+                lambda c: c["services"]["migrate"].update(
+                    image=mod._SERVICE_IMAGE_TEMPLATES["runtime"]
+                ),
+            ),
+            (
+                "swapped_backup_tmpl",
+                lambda c: c["services"]["backup"].update(
+                    image=mod._SERVICE_IMAGE_TEMPLATES["legacy-backup"]
+                ),
+            ),
+            (
+                "swapped_legacy_backup_tmpl",
+                lambda c: c["services"]["legacy-backup"].update(
+                    image=mod._SERVICE_IMAGE_TEMPLATES["backup"]
+                ),
+            ),
+            (
+                "missing_runtime_img",
+                lambda c: c["services"]["runtime"].pop("image"),
+            ),
+            (
+                "empty_migrate_img",
+                lambda c: c["services"]["migrate"].update(image=""),
+            ),
+            (
+                "partial_runtime_img",
+                lambda c: c["services"]["runtime"].update(
+                    image="ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256}"
+                ),
+            ),
+            (
+                "default_fallback_img",
+                lambda c: c["services"]["backup"].update(
+                    image=f"ghcr.io/setjoin/runtime@sha256:${{RUNTIME_SHA256:-{RT_HEX}}}"
+                ),
+            ),
+            (
+                "tag_not_digest_img",
+                lambda c: c["services"]["runtime"].update(
+                    image="ghcr.io/setjoin/runtime:${RUNTIME_SHA256:?verified runtime digest required}"
+                ),
+            ),
+            (
+                "missing_env_file",
+                lambda c: c["services"]["migrate"].pop("env_file"),
+            ),
+            (
+                "reordered_env_file",
+                lambda c: c["services"]["migrate"]["env_file"].reverse(),
+            ),
+            (
+                "required_env_file",
+                lambda c: c["services"]["backup"]["env_file"][0].update(required=True),
+            ),
+            (
+                "int_required_env_file",
+                lambda c: c["services"]["backup"]["env_file"][0].update(required=0),
+            ),
+            (
+                "extra_env_file_field",
+                lambda c: c["services"]["backup"]["env_file"][0].update(format="raw"),
+            ),
+            (
+                "projected_recovery_env",
+                lambda c: c["services"]["migrate"]["environment"].update(
+                    BACKUP_BUCKET="prod-backups"
+                ),
+            ),
         )
         for name, mutate in mutators:
             with self.subTest(name=name), self.assertRaises(RuntimeError):
@@ -459,6 +697,311 @@ class RuntimePreflightTest(unittest.TestCase):
                 self.assertRaises(RuntimeError),
             ):
                 check(rows)
+
+    def test_optional_env_files_provenance_and_grammar(self) -> None:
+        def run_fs(fs: _FakePosixFS) -> None:
+            try:
+                with ExitStack() as st:
+                    fs.patch(st)
+                    mod.validate_optional_env_files()
+            finally:
+                self.assertEqual(fs.open_fds, {})
+
+        # Absent files and absent backup dir during fresh install are allowed.
+        run_fs(_FakePosixFS())
+        fresh = _FakePosixFS()
+        fresh.nodes.pop("/etc/setjoin/oci/backup")
+        run_fs(fresh)
+        minimal = _FakePosixFS()
+        minimal.nodes.pop("/etc/setjoin/oci/backup")
+        minimal.nodes.pop("/etc/setjoin/oci")
+        run_fs(minimal)
+
+        # Valid recovery metadata and private secret fixtures.
+        valid = _FakePosixFS()
+        valid.add_file(
+            mod._RECOVERY_STORE_ENV,
+            (
+                b"# Recovery store metadata\n"
+                b"\n"
+                b"BACKUP_ENDPOINT=https://s3.example.com:443/path\n"
+                b"BACKUP_REGION='us-east-1'\n"
+                b'BACKUP_BUCKET="setjoin-prod-backups"\n'
+                b"RECOVERY_PROTECTED_KEY_ID=arn:aws:kms:us-east-1:123:key/a=b\n"
+            ),
+            mode=0o100644,
+            uid=0,
+            gid=0,
+        )
+        valid.add_file(
+            mod._LEGACY_BACKUP_ENV,
+            (
+                b"# Legacy DB backup DSN\n"
+                b"DB_BACKUP_DSN=postgres://backup:p%40ss@127.0.0.1:5432/setjoin?sslmode=require&connect_timeout=5\n"
+            ),
+            mode=0o100600,
+            uid=0,
+            gid=0,
+        )
+        valid.add_file(
+            mod._BACKUP_SECRET_ENV,
+            (
+                b'DB_BACKUP_DSN="host=127.0.0.1 port=5432 dbname=setjoin user=backup sslmode=require"\n'
+                b"MAILCTL_SERVER=https://[::1]:8443/v1\n"
+                b"MAILCTL_TOKEN=tok_abc123+xyz/789==\n"
+                b"MAILCTL_API_KEY='key_with=equals=='\n"
+            ),
+            mode=0o100600,
+            uid=0,
+            gid=0,
+        )
+        run_fs(valid)
+
+        # Allowed narrower modes and service-group 0640 on recovery-store.env.
+        for mode, gid in ((0o100640, 997), (0o100600, 0), (0o100400, 0)):
+            fs = _FakePosixFS()
+            fs.add_file(
+                mod._RECOVERY_STORE_ENV,
+                b"BACKUP_BUCKET=setjoin-backups\n",
+                mode=mode,
+                uid=0,
+                gid=gid,
+            )
+            run_fs(fs)
+
+        # Empty/comment-only optional files are valid.
+        empty_fs = _FakePosixFS()
+        empty_fs.add_file(mod._LEGACY_BACKUP_ENV, b"# empty\n\n", mode=0o100600)
+        run_fs(empty_fs)
+
+        # Key-source mixups, unknown keys, collisions, duplicates, bare imports, and ambiguity.
+        secret_sentinel = "SUPER_SECRET_SENTINEL_VALUE"
+        bad_contents = (
+            (
+                "mixup_dsn_in_recovery",
+                mod._RECOVERY_STORE_ENV,
+                f"DB_BACKUP_DSN={secret_sentinel}\n".encode(),
+            ),
+            (
+                "mixup_token_in_legacy",
+                mod._LEGACY_BACKUP_ENV,
+                f"MAILCTL_TOKEN={secret_sentinel}\n".encode(),
+            ),
+            (
+                "mixup_bucket_in_backup",
+                mod._BACKUP_SECRET_ENV,
+                f"BACKUP_BUCKET={secret_sentinel}\n".encode(),
+            ),
+            (
+                "unknown_key",
+                mod._BACKUP_SECRET_ENV,
+                f"UNKNOWN_SECRET_NAME={secret_sentinel}\n".encode(),
+            ),
+            (
+                "fixed_collision_access",
+                mod._RECOVERY_STORE_ENV,
+                f"BACKUP_ACCESS_KEY_FILE={secret_sentinel}\n".encode(),
+            ),
+            (
+                "fixed_collision_socket",
+                mod._BACKUP_SECRET_ENV,
+                f"SETJOIN_CONTROL_SOCKET={secret_sentinel}\n".encode(),
+            ),
+            (
+                "duplicate_key",
+                mod._LEGACY_BACKUP_ENV,
+                f"DB_BACKUP_DSN={secret_sentinel}\nDB_BACKUP_DSN={secret_sentinel}\n".encode(),
+            ),
+            ("bare_env_import", mod._LEGACY_BACKUP_ENV, b"DB_BACKUP_DSN\n"),
+            (
+                "shell_export",
+                mod._LEGACY_BACKUP_ENV,
+                f"export DB_BACKUP_DSN={secret_sentinel}\n".encode(),
+            ),
+            ("space_before_eq", mod._RECOVERY_STORE_ENV, b"BACKUP_REGION =us-east-1\n"),
+            ("space_after_eq", mod._RECOVERY_STORE_ENV, b"BACKUP_REGION= us-east-1\n"),
+            ("trailing_space", mod._RECOVERY_STORE_ENV, b"BACKUP_REGION=us-east-1 \n"),
+            (
+                "interior_unquoted_space",
+                mod._LEGACY_BACKUP_ENV,
+                f"DB_BACKUP_DSN=a {secret_sentinel}\n".encode(),
+            ),
+            (
+                "inline_comment",
+                mod._RECOVERY_STORE_ENV,
+                b"BACKUP_REGION=us-east-1 # prod\n",
+            ),
+            (
+                "unclosed_dquote",
+                mod._BACKUP_SECRET_ENV,
+                f'MAILCTL_TOKEN="{secret_sentinel}\n'.encode(),
+            ),
+            (
+                "unclosed_squote",
+                mod._BACKUP_SECRET_ENV,
+                f"MAILCTL_TOKEN='{secret_sentinel}\n".encode(),
+            ),
+            (
+                "mismatched_quote",
+                mod._BACKUP_SECRET_ENV,
+                f"MAILCTL_TOKEN=\"{secret_sentinel}'\n".encode(),
+            ),
+            (
+                "trailing_after_quote",
+                mod._BACKUP_SECRET_ENV,
+                f'MAILCTL_TOKEN="{secret_sentinel}" extra\n'.encode(),
+            ),
+            (
+                "embedded_quote",
+                mod._BACKUP_SECRET_ENV,
+                f'MAILCTL_TOKEN="{secret_sentinel}\'x"\n'.encode(),
+            ),
+            (
+                "unquoted_interp",
+                mod._BACKUP_SECRET_ENV,
+                b"MAILCTL_TOKEN=${SECRET_VAR}\n",
+            ),
+            (
+                "dquoted_interp",
+                mod._BACKUP_SECRET_ENV,
+                b'MAILCTL_TOKEN="$SECRET_VAR"\n',
+            ),
+            (
+                "squoted_interp",
+                mod._BACKUP_SECRET_ENV,
+                b"MAILCTL_TOKEN='${SECRET_VAR}'\n",
+            ),
+            ("backtick", mod._BACKUP_SECRET_ENV, b"MAILCTL_TOKEN=`id`\n"),
+            (
+                "backslash_nl_escape",
+                mod._BACKUP_SECRET_ENV,
+                f'MAILCTL_TOKEN="{secret_sentinel}\\nX=1"\n'.encode(),
+            ),
+            (
+                "crlf_injection",
+                mod._RECOVERY_STORE_ENV,
+                f"BACKUP_REGION={secret_sentinel}\r\n".encode(),
+            ),
+            (
+                "nul_byte",
+                mod._BACKUP_SECRET_ENV,
+                f"MAILCTL_TOKEN={secret_sentinel}\x00\n".encode(),
+            ),
+            (
+                "ctrl_char",
+                mod._BACKUP_SECRET_ENV,
+                f"MAILCTL_TOKEN={secret_sentinel}\x1b\n".encode(),
+            ),
+            (
+                "tab_in_assignment",
+                mod._BACKUP_SECRET_ENV,
+                f"MAILCTL_TOKEN={secret_sentinel}\t1\n".encode(),
+            ),
+            (
+                "unicode_line_sep",
+                mod._BACKUP_SECRET_ENV,
+                f"MAILCTL_TOKEN={secret_sentinel}\u2028X=1\n".encode(),
+            ),
+            ("invalid_utf8", mod._BACKUP_SECRET_ENV, b"MAILCTL_TOKEN=\xff\xfe\n"),
+        )
+        for case, target, payload in bad_contents:
+            fs = _FakePosixFS()
+            fs.add_file(target, payload, mode=0o100600)
+            with self.subTest(case=case), self.assertRaises(RuntimeError) as ctx:
+                run_fs(fs)
+            msg = str(ctx.exception)
+            self.assertNotIn(secret_sentinel, msg)
+            self.assertNotIn("UNKNOWN_SECRET_NAME", msg)
+            self.assertNotIn("SECRET_VAR", msg)
+
+        # Provenance failures: symlinks, unsafe modes/owners, hardlinks, FIFOs, oversize, TOCTOU.
+        def bad_provenance_cases():
+            fs = _FakePosixFS()
+            fs.add_special("/etc/setjoin/oci", kind="link", mode=0o120777)
+            yield "ancestor_symlink", fs
+
+            fs = _FakePosixFS()
+            fs.add_special("/etc/setjoin/oci/backup", kind="link", mode=0o120777)
+            yield "parent_symlink", fs
+
+            fs = _FakePosixFS()
+            fs.add_special(mod._LEGACY_BACKUP_ENV, kind="link", mode=0o120777)
+            yield "file_symlink", fs
+
+            fs = _FakePosixFS()
+            fs.add_special(mod._LEGACY_BACKUP_ENV, kind="fifo", mode=0o010600)
+            yield "file_fifo", fs
+
+            fs = _FakePosixFS()
+            fs.add_file("/etc/setjoin/oci/backup", b"not-a-dir", mode=0o100600)
+            yield "parent_not_dir", fs
+
+            for dir_mode in (0o040775, 0o040777, 0o041777):
+                fs = _FakePosixFS()
+                fs.add_dir("/etc/setjoin/oci/backup", mode=dir_mode)
+                yield f"writable_dir_{oct(dir_mode)}", fs
+
+            fs = _FakePosixFS()
+            fs.add_dir("/etc/setjoin/oci", mode=0o040755, uid=1000)
+            yield "non_root_dir", fs
+
+            for target, bad_mode in (
+                (mod._RECOVERY_STORE_ENV, 0o100664),
+                (mod._RECOVERY_STORE_ENV, 0o100660),
+                (mod._RECOVERY_STORE_ENV, 0o100604),
+                (mod._RECOVERY_STORE_ENV, 0o100755),
+                (mod._RECOVERY_STORE_ENV, 0o104644),
+                (mod._LEGACY_BACKUP_ENV, 0o100640),
+                (mod._LEGACY_BACKUP_ENV, 0o100644),
+                (mod._LEGACY_BACKUP_ENV, 0o100700),
+                (mod._BACKUP_SECRET_ENV, 0o100640),
+                (mod._BACKUP_SECRET_ENV, 0o100644),
+                (mod._BACKUP_SECRET_ENV, 0o100660),
+            ):
+                fs = _FakePosixFS()
+                fs.add_file(target, b"", mode=bad_mode)
+                yield f"bad_mode_{Path(target).name}_{oct(bad_mode)}", fs
+
+            for target, uid, gid in (
+                (mod._RECOVERY_STORE_ENV, 997, 0),
+                (mod._LEGACY_BACKUP_ENV, 997, 0),
+                (mod._LEGACY_BACKUP_ENV, 0, 997),
+                (mod._BACKUP_SECRET_ENV, 997, 0),
+                (mod._BACKUP_SECRET_ENV, 0, 997),
+            ):
+                fs = _FakePosixFS()
+                fs.add_file(target, b"", mode=0o100600, uid=uid, gid=gid)
+                yield f"bad_owner_{Path(target).name}_{uid}_{gid}", fs
+
+            fs = _FakePosixFS()
+            fs.add_file(mod._LEGACY_BACKUP_ENV, b"", mode=0o100600, nlink=2)
+            yield "hardlink", fs
+
+            fs = _FakePosixFS()
+            fs.add_file(
+                mod._RECOVERY_STORE_ENV,
+                b"#" * (mod._MAX_ENV_FILE_BYTES + 1),
+                mode=0o100600,
+            )
+            yield "oversize_stat", fs
+
+            fs = _FakePosixFS()
+            fs.add_file(
+                mod._RECOVERY_STORE_ENV,
+                b"#" * (mod._MAX_ENV_FILE_BYTES + 1),
+                mode=0o100600,
+                size=16,
+            )
+            yield "oversize_stream", fs
+
+            fs = _FakePosixFS()
+            fs.add_file(mod._LEGACY_BACKUP_ENV, b"", mode=0o100600)
+            fs.swap_on_open[mod._LEGACY_BACKUP_ENV] = 999999
+            yield "toctou_inode_swap", fs
+
+        for case, fs in bad_provenance_cases():
+            with self.subTest(case=case), self.assertRaises(RuntimeError):
+                run_fs(fs)
 
     def test_live_container_positive_and_mutations(self) -> None:
         base_ctr, base_img = _live_container_fixture(mod.PINNED_PROFILE)
@@ -560,6 +1103,7 @@ class RuntimePreflightTest(unittest.TestCase):
         delegate: str = "yes",
         proj_ids: tuple[int, int] = (997, 997),
         probe_ids: tuple[str, str] = ("997\n", "997\n"),
+        env_files_err: RuntimeError | None = None,
     ) -> list[str]:
         prof = mod.PINNED_PROFILE
         policy = f"profile {prof} {{}}\n".encode()
@@ -652,6 +1196,15 @@ class RuntimePreflightTest(unittest.TestCase):
                 mock.patch.object(mod, "_read_file", side_effect=fake_read)
             )
             st.enter_context(mock.patch.object(mod, "_run", side_effect=fake_run))
+            st.enter_context(
+                mock.patch.object(
+                    mod,
+                    "validate_optional_env_files",
+                    side_effect=env_files_err,
+                )
+            )
+            self._last_calls = calls
+            self._last_argvs = argvs
             self._last_admitted = mod.verify(
                 "/usr/bin/docker",
                 "/etc/setjoin/oci/compose.yml",
@@ -659,7 +1212,6 @@ class RuntimePreflightTest(unittest.TestCase):
                 CAND_HEX,
                 live=live,
             )
-        self._last_argvs = argvs
         return calls
 
     def test_verify_before_start_live_and_stale_pid(self) -> None:
@@ -672,6 +1224,22 @@ class RuntimePreflightTest(unittest.TestCase):
                 "docker compose config",
                 "docker run runtime uid",
                 "docker run runtime gid",
+            ],
+        )
+        self.assertEqual(
+            self._last_argvs["docker compose config"],
+            [
+                "/usr/bin/docker",
+                "compose",
+                "-f",
+                "/etc/setjoin/oci/compose.yml",
+                "--profile",
+                "*",
+                "config",
+                "--no-env-resolution",
+                "--no-interpolate",
+                "--format",
+                "json",
             ],
         )
         self.assertEqual(
@@ -743,6 +1311,19 @@ class RuntimePreflightTest(unittest.TestCase):
                     live=False,
                 )
             run_mock.assert_not_called()
+        for live_mode in (False, True):
+            with self.assertRaisesRegex(
+                RuntimeError, "unsupported key in optional env file backup/backup.env"
+            ):
+                self._run_verify(
+                    live=live_mode,
+                    env_files_err=RuntimeError(
+                        "unsupported key in optional env file backup/backup.env"
+                    ),
+                )
+            self.assertEqual(
+                self._last_calls, ["systemctl show", "docker compose config"]
+            )
 
     def test_recheck_binding(self) -> None:
         def call_recheck(

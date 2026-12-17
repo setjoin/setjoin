@@ -61,17 +61,17 @@ require their own checks.
   `BACKUP_SECRET_KEY`, `BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key`,
   and `RUST_BACKUP_ENGINE_ENABLED=true`) alongside `storage.env` and the
   runtime DB credentials (`BACKUP_*` credentials belong in `setjoind-auth.env`,
-  never in `setjoind.env`). Place non-secret shared recovery-store metadata
-  (`BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET`, and optional
-  `RECOVERY_PROTECTED_KEY_ID` in operator/recovery configuration) in
-  `/etc/setjoin/oci/recovery-store.env` (`0644` or `0640 root:setjoin`),
-  loaded by both `migrate` and `backup`. The separate private
-  `owner/db-credentials.env` contains the direct `DB_OWNER_DSN` and is
-  mounted read-only during migration. When adopting a pre-V336
-  installation in Compose, place the read-only `setjoin_worker` `DB_BACKUP_DSN`
-  in a private `0600` `root:root` `/etc/setjoin/oci/legacy-backup.env` file loaded
-  only by `migrate`, and remove that file only after `compose-upgrade.sh` completes
-  confirmed activation (`package: idle`). For a pre-V336 source without a modern
+  never in `setjoind.env`). Place only the four non-secret recovery-store names
+  (`BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET` and optional
+  `RECOVERY_PROTECTED_KEY_ID`, no passwords) in
+  `/etc/setjoin/oci/recovery-store.env` (`0644` or `0640 root:setjoin`), loaded
+  by `migrate`, `backup` and `legacy-backup`. Private `owner/db-credentials.env`
+  holds direct `DB_OWNER_DSN` mounted read-only during migration. Omit
+  `/etc/setjoin/oci/legacy-backup.env` on fresh installs. For pre-V336 Compose
+  adoptions, place only read-only `setjoin_worker` `DB_BACKUP_DSN` in `0600`
+  `root:root` `/etc/setjoin/oci/legacy-backup.env` loaded only by `migrate` and
+  remove it after `compose-upgrade.sh` confirms `package: idle`. For a pre-V336
+  source without a modern
   package CLI, take the pre-upgrade recovery point with the authenticated
   candidate profile (`--profile legacy-backup` invoking `/candidate/mailctl`
   with its adjacent package manifest and `/etc/setjoin/release-roots.json`)
@@ -79,11 +79,12 @@ require their own checks.
   adoption in `staged`/`draining` lacks a `0600` `legacy-backup.env`). Provide root-only recovery files
   named `access`, `secret`, `hmac` and `encryption` under
   `/etc/setjoin/oci/recovery` for `migrate`. Keep `/etc/setjoin/oci/backup`
-  separate for the `backup` profile service (which runs as `setjoin:setjoin` to
-  match the `0600` `/run/setjoin/control.sock` owned by `setjoin` inside
-  `runtime`):
-  - `/etc/setjoin/oci/backup/backup.env`: host-private env file containing the
-    direct read-only `setjoin_worker` `DB_BACKUP_DSN`, explicit `MAILCTL_SERVER`
+  separate for `backup` and `legacy-backup` (both run as `setjoin:setjoin` to
+  match `0600` `/run/setjoin/control.sock` owned by `setjoin` in `runtime` and
+  mount the same private recovery files and `mailctl` config):
+  - `/etc/setjoin/oci/backup/backup.env`: host-private `0600` `root:root` env
+    file containing only the direct read-only `setjoin_worker` `DB_BACKUP_DSN`,
+    explicit `MAILCTL_SERVER`
     (for example `http://127.0.0.1:8090` or the deployment's non-default
     gateway URL; Compose defines no `MAILCTL_SERVER` override or fallback, and
     when omitted `mailctl` falls back to the active account's `server` entry in
@@ -97,6 +98,10 @@ require their own checks.
     `/run/proofs` for `record-restore-proof`.
   Mount `/run/setjoin` between `runtime` and `backup` for the operator control
   socket.
+* Optional env files may be absent on fresh installs. Existing files must be
+  small regular `root`-owned files with no links or writable ancestors except
+  `root`, using one literal `KEY=value` per line with no duplicates, imports,
+  interpolation, ambiguous quoting, escapes, extra overrides or unlisted names.
 
 ## Start and verify the resident service
 
@@ -105,8 +110,12 @@ through the approved maintenance procedure. From `deploy/oci` on the guest
 as the operator with root access, export `RUNTIME_SHA256` and `CANDIDATE_SHA256`
 after verifying each image. The pre-start check uses two disposable,
 network-isolated, read-only containers to compare the image's service UID
-and GID with the projected owner and group. It requires the image to be
-available locally. Run the following in order. Stop on any error.
+and GID with the projected owner and group. It requires the image locally.
+Admission uses `docker compose config --no-interpolate --no-env-resolution` to
+pin exact image templates, ordered `env_file` entries and fixed environments,
+then validates env files separately. Use preflight diagnostics and never print
+or log rendered config because `--no-env-resolution` alone can expose values.
+Run the following in order. Stop on any error.
 
 ```sh
 set -eu

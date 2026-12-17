@@ -52,6 +52,12 @@ _SERVICE_IMAGES = {
     "backup": ("ghcr.io/setjoin/runtime", "runtime"),
     "legacy-backup": ("ghcr.io/setjoin/candidate", "candidate"),
 }
+_SERVICE_IMAGE_TEMPLATES = {
+    "runtime": "ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}",
+    "migrate": "ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}",
+    "backup": "ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}",
+    "legacy-backup": "ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}",
+}
 _MASKED_PATHS = frozenset(
     {
         "/proc/acpi",
@@ -369,7 +375,48 @@ _RECOVERY_ENV = {
 }
 _BACKUP_ENV = {**_RECOVERY_ENV, "SETJOIN_CONTROL_SOCKET": "/run/setjoin/control.sock"}
 _RECOVERY_STORE_ENV = "/etc/setjoin/oci/recovery-store.env"
-_BACKUP_ENV_FILES = (_RECOVERY_STORE_ENV, "/etc/setjoin/oci/backup/backup.env")
+_LEGACY_BACKUP_ENV = "/etc/setjoin/oci/legacy-backup.env"
+_BACKUP_SECRET_ENV = "/etc/setjoin/oci/backup/backup.env"
+_BACKUP_ENV_FILES = (_RECOVERY_STORE_ENV, _BACKUP_SECRET_ENV)
+_MAX_ENV_FILE_BYTES = 64 * 1024
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_UNSAFE_VAL_CHARS = frozenset({'"', "'", "$", "`", "\\"})
+_RECOVERY_STORE_MODES = frozenset({0o644, 0o640, 0o600, 0o444, 0o440, 0o400})
+_PRIVATE_ENV_MODES = frozenset({0o600})
+_OPTIONAL_ENV_SPECS: dict[str, dict[str, Any]] = {
+    _RECOVERY_STORE_ENV: {
+        "label": "recovery-store.env",
+        "allowed_keys": frozenset(
+            {
+                "BACKUP_ENDPOINT",
+                "BACKUP_REGION",
+                "BACKUP_BUCKET",
+                "RECOVERY_PROTECTED_KEY_ID",
+            }
+        ),
+        "allowed_modes": _RECOVERY_STORE_MODES,
+        "require_root_gid": False,
+    },
+    _LEGACY_BACKUP_ENV: {
+        "label": "legacy-backup.env",
+        "allowed_keys": frozenset({"DB_BACKUP_DSN"}),
+        "allowed_modes": _PRIVATE_ENV_MODES,
+        "require_root_gid": True,
+    },
+    _BACKUP_SECRET_ENV: {
+        "label": "backup/backup.env",
+        "allowed_keys": frozenset(
+            {
+                "DB_BACKUP_DSN",
+                "MAILCTL_SERVER",
+                "MAILCTL_TOKEN",
+                "MAILCTL_API_KEY",
+            }
+        ),
+        "allowed_modes": _PRIVATE_ENV_MODES,
+        "require_root_gid": True,
+    },
+}
 _OPT_MOUNT = ("/opt/setjoin", "/opt/setjoin", True)
 _ROOTS_MOUNT = (
     "/etc/setjoin/release-roots.json",
@@ -427,7 +474,7 @@ _ONESHOT_SPECS: dict[str, dict[str, Any]] = {
         "entrypoint": ["/candidate/mailctl"],
         "command": ["schema", "apply", "--yes", "--handoff", "--package", "/candidate"],
         "stdin_open": True,
-        "env_file": (_RECOVERY_STORE_ENV, "/etc/setjoin/oci/legacy-backup.env"),
+        "env_file": (_RECOVERY_STORE_ENV, _LEGACY_BACKUP_ENV),
         "environment": _RECOVERY_ENV,
         "mounts": frozenset(
             {
@@ -462,6 +509,16 @@ _ONESHOT_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+def _bind_service_image(name: str, raw_image: Any, digests: dict[str, str]) -> str:
+    """Bind an exact literal Compose image template to its verified digest."""
+    repo, dkey = _SERVICE_IMAGES[name]
+    _require(
+        raw_image == _SERVICE_IMAGE_TEMPLATES[name],
+        f"image digest template mismatch on {name}",
+    )
+    return f"{repo}@sha256:{_hex64(digests[dkey], dkey)}"
+
+
 def validate_compose_config(
     config: Any, runtime_digest: str, candidate_digest: str
 ) -> None:
@@ -494,8 +551,9 @@ def validate_compose_config(
     for name, (repo, dkey) in _SERVICE_IMAGES.items():
         svc = services[name]
         _require(isinstance(svc, dict), f"invalid service object on {name}")
+        bound_image = _bind_service_image(name, svc.get("image"), digests)
         _require(
-            svc.get("image") == f"{repo}@sha256:{digests[dkey]}",
+            bound_image == f"{repo}@sha256:{digests[dkey]}",
             f"image digest mismatch on {name}",
         )
         _require(
@@ -596,16 +654,21 @@ def validate_compose_config(
                 user_ok and cmd_ok and svc.get("entrypoint") == spec["entrypoint"],
                 f"unsafe one-shot identity or command on {name}",
             )
-            # Compose 2.40 omits optional env_file entries with --no-env-resolution.
-            # verify() pins the full file bytes before rendering. Check any entries
-            # preserved by the renderer, without reading projected credentials.
-            if "env_file" in svc:
-                expected = [
-                    {"path": path, "required": False} for path in spec["env_file"]
-                ]
-                _require(
-                    svc["env_file"] == expected, f"unsafe one-shot env_file on {name}"
-                )
+            # --no-env-resolution --no-interpolate emits ordered optional env_file
+            # entries without ingesting host credentials into static environment.
+            env_files = svc.get("env_file")
+            _require(
+                isinstance(env_files, list)
+                and len(env_files) == len(spec["env_file"])
+                and all(
+                    isinstance(entry, dict)
+                    and set(entry) == {"path", "required"}
+                    and entry["path"] == exp_path
+                    and entry["required"] is False
+                    for entry, exp_path in zip(env_files, spec["env_file"], strict=True)
+                ),
+                f"unsafe one-shot env_file on {name}",
+            )
             env_map = svc.get("environment")
             _require(
                 isinstance(env_map, dict) and env_map == spec["environment"],
@@ -615,6 +678,241 @@ def validate_compose_config(
                 mounts == spec["mounts"] and tmpfs == ["/tmp"],
                 f"unsafe one-shot mounts or tmpfs on {name}",
             )
+
+
+def _has_forbidden_ctrl(
+    text: str, *, allow_nl: bool = False, allow_tab: bool = False
+) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if ch == "\n" and allow_nl:
+            continue
+        if ch == "\t" and allow_tab:
+            continue
+        if code < 32 or 0x7F <= code <= 0x9F or ch in ("\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _parse_optional_env_bytes(
+    data: bytes,
+    *,
+    label: str,
+    allowed_keys: frozenset[str],
+    fixed_keys: frozenset[str],
+) -> frozenset[str]:
+    """Validate narrow KEY=VALUE env grammar without leaking keys or values."""
+    _require(len(data) <= _MAX_ENV_FILE_BYTES, f"optional env file too large: {label}")
+    text = _decode_utf8(data, f"optional env file {label}")
+    _require(
+        not _has_forbidden_ctrl(text, allow_nl=True, allow_tab=True),
+        f"forbidden control character in optional env file {label}",
+    )
+    seen: set[str] = set()
+    for line in text.split("\n"):
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        _require(
+            "\t" not in line,
+            f"forbidden control character in optional env file {label}",
+        )
+        key, sep, raw_val = line.partition("=")
+        _require(
+            sep == "=" and bool(_ENV_KEY_RE.fullmatch(key)),
+            f"invalid entry in optional env file {label}",
+        )
+        _require(key not in seen, f"duplicate key in optional env file {label}")
+        _require(
+            key not in fixed_keys,
+            f"fixed environment collision in optional env file {label}",
+        )
+        _require(
+            key in allowed_keys,
+            f"unsupported key in optional env file {label}",
+        )
+        if raw_val and raw_val[0] in ('"', "'"):
+            quote = raw_val[0]
+            _require(
+                len(raw_val) >= 2 and raw_val[-1] == quote,
+                f"ambiguous quoting in optional env file {label}",
+            )
+            inner = raw_val[1:-1]
+            _require(
+                not any(ch in _UNSAFE_VAL_CHARS for ch in inner),
+                f"ambiguous quoting or interpolation in optional env file {label}",
+            )
+        else:
+            _require(
+                not any(
+                    ch in _UNSAFE_VAL_CHARS or ch == "#" or ch.isspace()
+                    for ch in raw_val
+                ),
+                f"ambiguous value in optional env file {label}",
+            )
+        seen.add(key)
+    return frozenset(seen)
+
+
+def _read_optional_env_file(
+    path: Path,
+    *,
+    label: str,
+    allowed_modes: frozenset[int],
+    require_root_gid: bool,
+) -> bytes | None:
+    """Read an optional env file with nofollow dir_fd traversal; None if absent."""
+    raw_path = _abs_path(
+        path.as_posix() if isinstance(path, Path) else path,
+        f"optional env file {label}",
+    )
+    parts = [part for part in raw_path.split("/") if part]
+    _require(
+        bool(parts) and "//" not in raw_path and "." not in parts,
+        f"invalid optional env file path {label}",
+    )
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    _require(
+        o_nofollow is not None and o_directory is not None,
+        "safe nofollow open unavailable",
+    )
+    dir_flags = os.O_RDONLY | o_nofollow | o_directory | getattr(os, "O_CLOEXEC", 0)
+    file_flags = (
+        os.O_RDONLY
+        | o_nofollow
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    cur_fd: int | None = None
+    file_fd: int | None = None
+    try:
+        try:
+            cur_fd = os.open("/", dir_flags)
+            st = os.fstat(cur_fd)
+        except OSError:
+            raise RuntimeError(
+                f"cannot inspect root directory for optional env file {label}"
+            ) from None
+        _require(
+            stat.S_ISDIR(st.st_mode)
+            and st.st_uid == 0
+            and (stat.S_IMODE(st.st_mode) & 0o022) == 0,
+            f"unsafe ancestor directory for optional env file {label}",
+        )
+        for part in parts[:-1]:
+            try:
+                lst = os.lstat(part, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise RuntimeError(
+                    f"unsafe ancestor directory for optional env file {label}"
+                ) from None
+            _require(
+                stat.S_ISDIR(lst.st_mode),
+                f"unsafe ancestor directory for optional env file {label}",
+            )
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise RuntimeError(
+                    f"unsafe ancestor directory for optional env file {label}"
+                ) from None
+            old_fd, cur_fd = cur_fd, next_fd
+            os.close(old_fd)
+            try:
+                st = os.fstat(cur_fd)
+            except OSError:
+                raise RuntimeError(
+                    f"unsafe ancestor directory for optional env file {label}"
+                ) from None
+            _require(
+                stat.S_ISDIR(st.st_mode)
+                and st.st_ino == lst.st_ino
+                and st.st_dev == lst.st_dev
+                and st.st_uid == 0
+                and (stat.S_IMODE(st.st_mode) & 0o022) == 0,
+                f"unsafe ancestor directory for optional env file {label}",
+            )
+        leaf = parts[-1]
+        try:
+            lst = os.lstat(leaf, dir_fd=cur_fd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise RuntimeError(f"unsafe optional env file {label}") from None
+        _require(
+            stat.S_ISREG(lst.st_mode),
+            f"optional env file must be a regular file: {label}",
+        )
+        try:
+            file_fd = os.open(leaf, file_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise RuntimeError(f"unsafe optional env file {label}") from None
+        try:
+            st = os.fstat(file_fd)
+        except OSError:
+            raise RuntimeError(f"unsafe optional env file {label}") from None
+        _require(
+            stat.S_ISREG(st.st_mode)
+            and st.st_ino == lst.st_ino
+            and st.st_dev == lst.st_dev
+            and st.st_nlink == 1
+            and st.st_uid == 0
+            and (not require_root_gid or st.st_gid == 0)
+            and stat.S_IMODE(st.st_mode) in allowed_modes,
+            f"unsafe ownership or permissions on optional env file {label}",
+        )
+        _require(
+            0 <= st.st_size <= _MAX_ENV_FILE_BYTES,
+            f"optional env file too large: {label}",
+        )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(file_fd, min(8192, _MAX_ENV_FILE_BYTES + 1 - total))
+            except OSError:
+                raise RuntimeError(f"cannot read optional env file {label}") from None
+            if not chunk:
+                break
+            total += len(chunk)
+            _require(
+                total <= _MAX_ENV_FILE_BYTES,
+                f"optional env file too large: {label}",
+            )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if cur_fd is not None:
+            os.close(cur_fd)
+
+
+def validate_optional_env_files() -> None:
+    """Validate provenance and keys of each existing optional Compose env file."""
+    fixed_keys = frozenset(_BACKUP_ENV)
+    for raw_path, spec in _OPTIONAL_ENV_SPECS.items():
+        data = _read_optional_env_file(
+            Path(raw_path),
+            label=spec["label"],
+            allowed_modes=spec["allowed_modes"],
+            require_root_gid=spec["require_root_gid"],
+        )
+        if data is None:
+            continue
+        _parse_optional_env_bytes(
+            data,
+            label=spec["label"],
+            allowed_keys=spec["allowed_keys"],
+            fixed_keys=fixed_keys,
+        )
 
 
 def _started_at(value: Any) -> str:
@@ -1119,14 +1417,16 @@ def verify(
             "*",
             "config",
             "--no-env-resolution",
+            "--no-interpolate",
             "--format",
             "json",
         ],
-        compose_env,
+        base_env,
         "docker compose config",
         as_json=True,
     )
     validate_compose_config(cfg, rt_hex, cand_hex)
+    validate_optional_env_files()
     rt_ref = f"ghcr.io/setjoin/runtime@sha256:{rt_hex}"
     if not live:
         _require(
