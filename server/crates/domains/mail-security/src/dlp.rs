@@ -6,7 +6,7 @@
 //! scoping is the domain scope of a domain-scoped admin on the pattern list. The pattern
 //! replace calls `rust_mailsec_dlp_patterns_replace`; the anti-phish write calls the
 //! owning `rust_system_config_upsert_batch` reducer.
-use super::{deadline, done, envelope, invalid, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -69,10 +69,6 @@ pub async fn patterns_get(
         ));
     }
     Ok(done(format!("[{}]", items.join(","))))
-}
-
-fn s(text: &str) -> String {
-    crate::s(text)
 }
 
 /// Why the replace did not commit.

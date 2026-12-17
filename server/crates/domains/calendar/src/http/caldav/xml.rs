@@ -1,5 +1,7 @@
 //! Go encoding/xml wire order, whitespace, escaping and empty-element form.
 //! CalDAV's response catalog deliberately retains Go's omitted empty markers.
+pub use setjoin_http_wire::xml_escape as escape;
+
 pub const CAL: &str = "urn:ietf:params:xml:ns:caldav";
 pub const HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 #[derive(Clone)]
@@ -66,24 +68,6 @@ impl Element {
         self.write(0, &mut s);
         s
     }
-}
-pub fn escape(value: &str) -> String {
-    let mut s = String::new();
-    for c in value.chars() {
-        match c {
-            '&' => s.push_str("&amp;"),
-            '<' => s.push_str("&lt;"),
-            '>' => s.push_str("&gt;"),
-            '"' => s.push_str("&#34;"),
-            '\'' => s.push_str("&#39;"),
-            '\t' => s.push_str("&#x9;"),
-            '\n' => s.push_str("&#xA;"),
-            '\r' => s.push_str("&#xD;"),
-            c if c < ' ' || matches!(c, '\u{fffe}' | '\u{ffff}') => s.push('\u{fffd}'),
-            c => s.push(c),
-        }
-    }
-    s
 }
 pub fn response(href: &str, present: Vec<Element>, missing: Vec<Element>, all: bool) -> Element {
     let mut children = vec![text("href", href)];

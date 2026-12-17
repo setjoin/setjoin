@@ -3,6 +3,7 @@
 use super::{deadline, done, envelope, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+pub use setjoin_http_wire::input::compact_jsonb as compact;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
 /// Go's `redactedConfigValue`.
@@ -151,30 +152,6 @@ pub async fn set(
         .await
 }
 
-/// Whitespace outside strings removed: `json.Marshal` of a `RawMessage` compacts it.
-pub fn compact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let (mut in_string, mut escaped) = (false, false);
-    for c in text.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-            out.push(c);
-        } else if !c.is_ascii_whitespace() {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// `GET /admin/system/config/export`: every row, secrets redacted, values verbatim.
 pub async fn export(
     factory: &TxFactory,
@@ -244,6 +221,16 @@ pub async fn import_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_uses_jsonb_number_spelling_and_preserves_escaped_text() {
+        let raw = r#"{ "a" : [ 1e400, 1.2300 ], "b" : "x \" y \\ 周" }"#;
+        assert_eq!(
+            done(shown("normal", raw, false)),
+            "{\"a\":[1e400,1.2300],\"b\":\"x \\\" y \\\\ 周\"}\n"
+        );
+        assert_eq!(shown("assist.api_key", raw, false), "\"[ENCRYPTED]\"");
+    }
 
     #[test]
     fn shown_preserves_unrepresentable_jsonb_numbers_226() {

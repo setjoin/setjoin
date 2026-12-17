@@ -461,11 +461,6 @@
       "expect": 0,
       "panic": 0
     },
-    "server/crates/domains/mail-security/src/lib.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/domains/mail-security/src/received.rs": {
       "unwrap": 0,
       "expect": 5,
@@ -494,11 +489,6 @@
     "server/crates/domains/platform/src/airgap.rs": {
       "unwrap": 0,
       "expect": 8,
-      "panic": 0
-    },
-    "server/crates/domains/platform/src/branding.rs": {
-      "unwrap": 0,
-      "expect": 1,
       "panic": 0
     },
     "server/crates/domains/platform/src/deploy.rs": {

@@ -2,6 +2,7 @@
 //! (reader and its error texts), the default writer, the column auto-mapping and the
 //! row to vCard projection (`internal/migration/csv_*.go`).
 use super::contacts_vcard::{VCard, Value};
+pub use setjoin_contracts::csv::escape_formula as escape_cell;
 
 /// Go's `*csv.ParseError` text.
 #[derive(Debug, PartialEq, Eq)]
@@ -201,48 +202,14 @@ impl<'a> Reader<'a> {
 }
 
 pub fn record_text(record: &Record) -> Result<Vec<String>, std::str::Utf8Error> {
-    record.iter().map(|f| std::str::from_utf8(f).map(str::to_owned)).collect()
-}
-
-/// Go's `csv.Writer.fieldNeedsQuotes` with comma `,`.
-fn needs_quotes(field: &str) -> bool {
-    if field.is_empty() {
-        return false;
-    }
-    if field == "\\." {
-        return true;
-    }
-    if field
-        .bytes()
-        .any(|c| matches!(c, b'\n' | b'\r' | b'"' | b','))
-    {
-        return true;
-    }
-    field.chars().next().is_some_and(char::is_whitespace)
+    record
+        .iter()
+        .map(|f| std::str::from_utf8(f).map(str::to_owned))
+        .collect()
 }
 
 pub fn write_record(out: &mut String, fields: &[String]) {
-    for (n, field) in fields.iter().enumerate() {
-        if n > 0 {
-            out.push(',');
-        }
-        if !needs_quotes(field) {
-            out.push_str(field);
-            continue;
-        }
-        out.push('"');
-        out.push_str(&field.replace('"', "\"\""));
-        out.push('"');
-    }
-    out.push('\n');
-}
-
-/// Go's `EscapeCSVCell` (CWE-1236 neutralization).
-pub fn escape_cell(s: &str) -> String {
-    match s.as_bytes().first() {
-        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r' | b'\'') => format!("'{s}"),
-        _ => s.to_owned(),
-    }
+    out.push_str(&setjoin_contracts::csv::record(fields));
 }
 
 /// Go's `UnescapeCSVCell`.
@@ -491,6 +458,20 @@ mod tests {
                 vec!["q,1", "he said \"hi\"", "z"]
             ]
         );
+    }
+
+    #[test]
+    fn export_escapes_formula_cells_before_csv_quoting() {
+        for prefix in ['=', '+', '-', '@', '\t', '\r', '\''] {
+            let field = format!("{prefix}sum,1");
+            assert_eq!(escape_cell(&field), format!("'{field}"));
+        }
+        assert_eq!(escape_cell(" a"), " a");
+        assert_eq!(escape_cell(""), "");
+        let mut output = String::from("head\n");
+        let fields = ["=1,2", "a\r\nb", "\u{2003}周", "\n"].map(escape_cell);
+        write_record(&mut output, &fields);
+        assert_eq!(output, "head\n\"'=1,2\",\"a\r\nb\",\"\u{2003}周\",\"\n\"\n");
     }
 
     #[test]

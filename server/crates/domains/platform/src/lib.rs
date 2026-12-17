@@ -41,6 +41,8 @@ pub mod webhook_secret;
 pub mod webhooks;
 pub mod welcome;
 
+pub(crate) use setjoin_http_wire::json_string as s;
+pub use setjoin_http_wire::json_text_line as done;
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::json;
@@ -208,15 +210,6 @@ pub async fn console_denied(
             },
         )
         .await
-}
-
-/// Encode a single JSON string without changing valid Unicode text.
-pub(crate) fn s(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
-}
-
-pub fn done(text: String) -> String {
-    text + "\n"
 }
 
 #[allow(dead_code)]

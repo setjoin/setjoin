@@ -7,6 +7,9 @@ principal, startup settings and narrow stores. Path IDs and bodies name
 targets and never grant authority. Business authority stays in reducers.
 Each configuration key keeps its own receipted transaction. An unknown
 commit returns the operation ID for lookup. Reads redact stored secrets.
+[HTTP wire](../../http-wire/DOX.md) handles JSON string quoting for replies
+and branding values, the final response newline and whitespace removal from
+stored JSON. Configuration reads keep the original numeric spelling.
 
 `src/http/office_response.rs` projects reducer errors for curated apps and
 the gateway's [Office routes](../office/DOX.md). The callers keep their
