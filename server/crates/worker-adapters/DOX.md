@@ -32,10 +32,21 @@ under the original live lease with no receipt. Inconclusive evidence fails
 closed. [Dispatch tests](../../bins/setjoind/tests/webhook_dispatch.rs) cover
 both commit cuts, concurrent publication and legacy admission, replay and malformed selections.
 
+## Deferred blob promotion
+
+[BlobPromoteConsumer](src/supervisor/worm.rs) claims `blob.promote_recover` and
+`blob.promote_verify` for [Blobs](../domains/blobs/DOX.md#deferred-promotion).
+Renew each lease while the batch drains serially. Bind retry, dead-letter and
+completion calls to the claimed item, worker and generation. Forward heartbeat
+loss and shutdown to the domain. Stop renewal on acknowledged completion so a
+later tick on the removed row cannot suppress staging cleanup. Both blob state
+and sibling checks require committed boolean results. Keep database transactions
+separate from promotion and staging I/O.
+
 ## Maintenance and verification
 
 The `blob_store` module re-exports [shared S3 storage](../domains/blobs/DOX.md).
-Keep object deletion under the active GC worker and its schedule lease.
+Keep canonical GC deletion under the active GC worker and its schedule lease.
 
 Scheduled maintenance uses the [cron catalog](src/cron_catalog.rs) and
 [task specifications](src/workers.rs). Only monthly partition creation needs

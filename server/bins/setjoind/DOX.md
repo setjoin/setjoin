@@ -407,7 +407,9 @@ items, never aborting mid-Tx 2B):
   work item.
 - **WorkQueue consumers (`../../crates/worker-adapters/src/supervisor/worm.rs`):** `WormArmConsumer` drains
   `blob.worm_arm` and atomically records `worm_locked_until` in `blob_gc_state`;
-  `BlobPromoteConsumer` drains `blob.promote_recover` and `blob.promote_verify`;
+  `BlobPromoteConsumer` renews each queue claim and delegates `blob.promote_recover`
+  and `blob.promote_verify` to [Blobs](../../crates/domains/blobs/DOX.md#deferred-promotion).
+  Staging cleanup requires acknowledged completion and a committed check that no sibling still needs the object.
   `BlobReapRetryConsumer` safely drains residual pre-cutover `blob.s3_reap_retry`.
 - Tests: `tests/blob_mark_and_sweep_gc.rs` (concurrency races, 6 Wave 2.4 stress
   & regression suites, `WorkerSupervisor` schedule claim), `tests/blob_cleanup_recorded.rs`,

@@ -2,7 +2,8 @@
 
 The Blobs crate owns F16 HTTP in `src/http/`, conditional streaming in
 `src/content.rs`, S3 in `src/store.rs`, retention in `src/retention.rs` and
-cleanup policy in `src/gc.rs`. The gateway binds verified principals and
+cleanup policy in `src/gc.rs`. [Deferred promotion](#deferred-promotion) runs in
+`src/promotion.rs`. The gateway binds verified principals and
 credentials to the database interfaces. PL/pgSQL remains authoritative.
 
 ## Selection and admission
@@ -34,8 +35,9 @@ promotion work and any state changes in one transaction. An unknown commit
 returns 503 without a lookup ID and retains staging for reconciliation.
 
 PUT uses a 100 MiB bounded exclusive 0600 spool, then streams the temporary
-object. Hash mismatch, reducer rollback or promote failure removes only that
-temporary key. Canonical content is shared and is never compensated. The reducer
+object. Hash mismatch and reducer rollback remove only that temporary key.
+After commit the request keeps staging if verification is pending or recovery
+cancellation is uncertain. Canonical content is shared and is never compensated. The reducer
 owns quota, charge and reclamation arming. `BLOB_RECLAIM_GRACE_MINUTES` defaults
 to 1440 for nonpositive or invalid input. `BLOB_USER_QUOTA_BYTES` defaults to zero.
 Cross-user dedup preserves the first uploader's charge.
@@ -46,6 +48,29 @@ arms Object Lock retention on the canonical key. The handler enqueues
 promotion. A successful lock records the expiry and a core audit. A refusal
 expedites the same work item for `WormArmConsumer` and keeps the successful 201
 response. Invalid mode or days returns `500 upload failed` before storage.
+
+## Deferred promotion
+
+The [promotion policy](src/promotion.rs) handles `blob.promote_recover` after a
+crash and `blob.promote_verify` after a delayed delete. Validate the bare
+lowercase SHA-256 and the [V293 staging key](../../../../sql/reducers/blob_gc.sql)
+(`tmp/blob-upload/` followed by 16 to 64 lowercase hex digits) before reading
+blob state or accessing storage. Invalid payloads go to the dead-letter queue.
+
+For an active blob, check the canonical key first and use a server-side copy
+only if it is missing. HEAD and copy failures use the durable retry path.
+An absent or purging blob skips both operations. Both paths require the
+current claim to complete and a fresh committed read to confirm that neither
+job kind has pending or leased work for the exact staging key. Only then may
+the worker delete staging with `delete_blob_checked`. A refused or failed
+delete leaves the key for the [abandoned staging sweep](#mark-and-sweep-s3-blob-gc-550-v292-551-v293).
+
+The [worker adapter](../../worker-adapters/DOX.md#deferred-blob-promotion)
+binds `PromotionStore` to one claim. Lease loss stops further work and wakes
+pending reads and object operations. A queue settlement already in progress
+returns its fenced result. Acknowledged completion ends renewal, while
+supervisor cancellation still stops cleanup. Database errors propagate.
+No promotion transaction spans an S3 call.
 
 ## Read paths
 
@@ -108,6 +133,9 @@ system trust store. Object operations use bucket-region discovery and SigV4.
 ## Verification
 
 Run `cargo test --locked -p setjoin-blobs` from `server/` for domain behavior.
+The [promotion tests](tests/promotion.rs) inject queue, lease and storage
+failures. Run the `blob_mark_and_sweep_gc::stress_e_` and `stress_f_` recovery
+cases in `suite_misc` for delayed verification and post-commit restart.
 Run `suite_blobs` through the server test lane with
 `REQUIRE_DB=1` and disposable PG17 clones. The tests use loopback HTTP, the
 real adapters and reducers, distinct request and worker credentials and
