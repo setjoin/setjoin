@@ -53,6 +53,34 @@ async function seedMirrorFile(index: SqlMirrorIndex, root: string, nodeId: numbe
 	});
 }
 
+// Both tests need a pair of real watcher observations inside a deliberately
+// short window. Keep native callback latency outside that window by letting
+// the two real index reads finish together. A missing event still fails.
+function synchronizeMoveLookups(index: SqlMirrorIndex, source: string, destination: string) {
+	const missing = new Set([source, destination]);
+	let release!: () => void;
+	const ready = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const find = index.findByPathCI;
+	index.findByPathCI = async (spaceId, relPath) => {
+		const row = await find.call(index, spaceId, relPath);
+		if (spaceId === SPACE && (relPath === source || relPath === destination)) {
+			missing.delete(relPath);
+			if (missing.size === 0) release();
+			await ready;
+		}
+		return row;
+	};
+	return {
+		observed: () => missing.size === 0,
+		dispose() {
+			index.findByPathCI = find;
+			release();
+		},
+	};
+}
+
 describe('FolderMirror', () => {
 	let dir: string;
 	let index: SqlMirrorIndex;
@@ -249,23 +277,26 @@ describe('FolderMirror', () => {
 
 		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 500 });
 		await mirror.start();
+		const pair = synchronizeMoveLookups(index, 'a/x.bin', 'b/x.bin');
 		try {
 			await rm(path.join(dir, 'a', 'x.bin'));
 			await writeFile(path.join(dir, 'b', 'x.bin'), data); // same content, different dir -- a move
 			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map(row => row.kind),
 				{ timeout: 4500 }).toContain('move');
 		} finally {
+			pair.dispose();
 			await mirror.stop();
 		}
 
+		expect(pair.observed()).toBe(true);
 		const due = await index.due(Date.now() + 1, 100);
-		const kinds = due.map((r) => r.kind);
-		expect(kinds).toContain('move');
-		expect(kinds).not.toContain('delete');
-		const moveRow = due.find((r) => r.kind === 'move');
-		if (!moveRow) throw new Error('expected paired rename to enqueue a move');
-		expect((moveRow.payload as { nodeId: number; newParentId: number }).newParentId).toBe(100);
-		expect(mirror.drainLocalChanges()).toHaveLength(0); // consumed by the pairing path, not a plain upsert/delete
+		expect(due.map((row) => row.kind)).toEqual(['move']);
+		expect(due[0].payload).toMatchObject({ nodeId: 1, newParentId: 100 });
+		expect(await index.findByPathCI(SPACE, 'a/x.bin')).toBeNull();
+		expect(await index.getMirror(1)).toMatchObject({
+			relPath: 'b/x.bin', diskSha256: manifest.contentSha256, baseVersionId: 5,
+		});
+		expect(mirror.drainLocalChanges()).toEqual([]);
 	});
 
 	it('move/rename detection waits for in-flight watch hashing before settling a window', async () => {
@@ -298,21 +329,6 @@ describe('FolderMirror', () => {
 			contentType: null,
 		});
 
-		let markSourceDelete!: () => void;
-		const sourceDeleteObserved = new Promise<void>((r) => {
-			markSourceDelete = r;
-		});
-		const origFindByPathCI = index.findByPathCI.bind(index);
-		index.findByPathCI = async (spaceId, relPath) => {
-			const res = await origFindByPathCI(spaceId, relPath);
-			if (relPath === 'a/x.bin') markSourceDelete();
-			return res;
-		};
-
-		let markDestLookupStarted!: () => void;
-		const destLookupStarted = new Promise<void>((r) => {
-			markDestLookupStarted = r;
-		});
 		let releaseLookup!: () => void;
 		const lookupGate = new Promise<void>((r) => {
 			releaseLookup = r;
@@ -322,7 +338,6 @@ describe('FolderMirror', () => {
 		index.findByContent = async (spaceId, sha256, size) => {
 			if (!blockedOnce) {
 				blockedOnce = true;
-				markDestLookupStarted();
 				await lookupGate;
 			}
 			return origFindByContent(spaceId, sha256, size);
@@ -330,19 +345,23 @@ describe('FolderMirror', () => {
 
 		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 120 });
 		await mirror.start();
+		const pair = synchronizeMoveLookups(index, 'a/x.bin', 'b/x.bin');
 		try {
 			await rm(path.join(dir, 'a', 'x.bin'));
 			await writeFile(path.join(dir, 'b', 'x.bin'), data);
-			// Ensure both the source delete window and in-flight destination lookup are active.
-			await Promise.all([sourceDeleteObserved, destLookupStarted]);
+			// Bound the entire observation so a lost callback still reaches teardown.
+			const deadline = performance.now() + 4500;
+			await expect.poll(() => pair.observed() && blockedOnce, { timeout: 3000 }).toBe(true);
 			// Wait past movePairMs (120ms) while destination lookup is still held: window must not settle prematurely.
 			await new Promise((r) => setTimeout(r, 180));
 			expect(await index.due(Date.now() + 1, 100)).toEqual([]);
+			expect(mirror.drainLocalChanges()).toEqual([]);
 			releaseLookup();
 			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map((row) => row.kind),
-				{ timeout: 4500 }).toContain('move');
+				{ timeout: Math.max(1, deadline - performance.now()) }).toContain('move');
 		} finally {
 			releaseLookup();
+			pair.dispose();
 			await mirror.stop();
 		}
 
