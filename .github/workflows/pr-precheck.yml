@@ -124,7 +124,7 @@ jobs:
             echo "## PR pre-check (integration): changed packages' tests/*.rs on the lane Postgres"
             cat lane-artifacts/integration-plan.md 2>/dev/null || echo "- FAIL: no selection produced (setup or selection failed)"
             if [ -f lane-artifacts/lane.log ]; then
-              { grep -E '^(✓|✗)|DB-SKIP|CONFORMANCE-SKIP|Summary \[|LANE-DB-LEAK' lane-artifacts/lane.log | tail -30 | sed 's/^/- `/; s/$/`/'; } || true
+              { grep -E '^(✓|✗)|DB-SKIP|CONFORMANCE-SKIP|Summary \[|LANE-DB-LEAK' lane-artifacts/lane.log | tail -30 | sed "s/^/- \`/; s/\$/\`/"; } || true
               [ -f lane-artifacts/lane-complete.txt ] || echo "- FAIL: the run did not finish (30-minute cap or an aborted lane): red, never a pass"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
