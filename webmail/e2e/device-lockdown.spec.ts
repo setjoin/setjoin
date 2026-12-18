@@ -94,7 +94,7 @@ async function setLockdown(enabled: boolean) {
 	const ctx = await apiRequest.newContext();
 	try {
 		const admin = await apiToken(ctx, 'admin@test.local', 'AdminPass123!');
-		// conditional_access is ON in the seed; flipping device_lockdown arms/disarms
+		// the live fixture enabled conditional_access; flipping device_lockdown arms/disarms
 		// the hard CA-2 gate (it requires BOTH toggles).
 		await setFeature(ctx, admin, 'feature.device_lockdown', enabled);
 	} finally {

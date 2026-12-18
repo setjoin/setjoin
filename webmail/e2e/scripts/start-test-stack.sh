@@ -258,7 +258,16 @@ if [ "${E2E_SKIP_SEED:-0}" = "1" ]; then
     echo "[e2e] Seed: SKIPPED (explicit first-boot/onboarding mode)"
 else
     echo "[e2e] Seeding test data..."
+    switch_snapshot() {
+        psql -XqAt -d "$DB_NAME" -v ON_ERROR_STOP=1 -c 'SELECT jsonb_object_agg(key, enabled) FROM feature_toggles'
+    }
+    installed_switches="$(switch_snapshot)"
     psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -f "$E2E_DIR/fixtures/seed.sql" >/dev/null
+    seeded_switches="$(switch_snapshot)"
+    if [ -z "$installed_switches" ] || [ "$seeded_switches" != "$installed_switches" ]; then
+        echo "[e2e] Seed changed the installed switch defaults or the registry is empty" >&2
+        exit 1
+    fi
     echo "[e2e] Seed: OK"
 fi
 if [ "${E2E_MEET_LIVE:-0}" = "1" ]; then
