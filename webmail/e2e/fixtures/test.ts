@@ -19,7 +19,8 @@ import {
 	type ErrorGuard,
 	type ExpectedErrorRule,
 } from './error-guard';
-import { WORKER_USERS, workerAuthFile } from './test-data';
+import { AUTH_FILE_ADMIN, WORKER_USERS, workerAuthFile } from './test-data';
+import { requireDisposableStack, withLivePolicies } from './live-policies';
 
 // Derive webmail root from Playwright's project testDir (<webmail>/e2e) to stay CJS/ESM neutral.
 
@@ -84,7 +85,28 @@ function attachErrorGuardToPage(targetPage: Page, guard: ErrorGuard): void {
 	});
 }
 
-export const test = base.extend<FailClosedFixtures>({
+export const test = base.extend<FailClosedFixtures, { _livePolicies: void }>({
+	_livePolicies: [
+		async ({}, use, workerInfo) => {
+			const access = process.env.E2E_CA_LIVE === '1';
+			const device = process.env.E2E_DEVICE_LOCKDOWN === '1';
+			if ((!access && !device) || workerInfo.project.name !== 'chromium') return use();
+
+			const baseURL = workerInfo.project.use.baseURL;
+			if (!baseURL) throw new Error('Missing live policy gateway');
+			requireDisposableStack(baseURL, workerInfo.config.workers);
+			const api = await request.newContext({
+				baseURL,
+				storageState: join(dirname(workerInfo.project.testDir), AUTH_FILE_ADMIN),
+			});
+			try {
+				await withLivePolicies(api, access, use);
+			} finally {
+				await api.dispose();
+			}
+		},
+		{ scope: 'worker', auto: true },
+	],
 	_errorGuard: [
 		async ({}, use, testInfo) => {
 			const guard = createErrorGuard();

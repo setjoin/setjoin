@@ -481,3 +481,33 @@ async fn adopt(
         assert_eq!(checkpoint(locked, db, head).await, adopted);
     }
 }
+
+/// Observe admits unknown rows for inventory and cleanup, never for package activation.
+pub(super) async fn check_registry_admission(locked: &LockedSchema, db: &Client) {
+    let head = MIGRATIONS.last().unwrap().0;
+    let initial = checkpoint(locked, db, head).await;
+    let digest = locked.registry_digest().await.unwrap();
+    db.batch_execute(
+        "SELECT feature_toggle_set('legacy.unknown755', true, 1, '127.0.0.1', 'test observed drift')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        locked.registry_digest().await.unwrap_err(),
+        "missing or invalid feature registry"
+    );
+    assert_eq!(
+        locked.verify_target().await.unwrap_err(),
+        "missing or invalid feature registry"
+    );
+    assert_eq!(checkpoint(locked, db, head).await, initial);
+
+    db.batch_execute(
+        "SELECT feature_toggle_delete_unknown('legacy.unknown755', 1, '127.0.0.1', 'clean test drift')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(locked.registry_digest().await.unwrap(), digest);
+    locked.verify_target().await.unwrap();
+    assert_eq!(checkpoint(locked, db, head).await, initial);
+}

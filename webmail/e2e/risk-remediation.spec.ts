@@ -8,7 +8,7 @@
  *   (2) the SPA, hitting that same 403 on a real route, mounts RiskRemediation
  *       (http.ts interceptor → riskRemediation store → layout interstitial).
  *
- * Seed: risky@test.local + user_risk(level=high) + an 'on'
+ * Live policy fixture: risky@test.local + user_risk(level=high) + an 'on'
  * require_risk_remediation policy scoped to that user; feature.conditional_access +
  * feature.user_risk ON (CAE runtime is always enabled).
  *

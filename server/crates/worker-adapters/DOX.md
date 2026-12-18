@@ -6,6 +6,26 @@ Use only the verified worker pool for cross-tenant work. The schedule runner ren
 
 Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
 
+## WORM lease loss
+
+The [arming consumer](src/supervisor/worm.rs) cancels a pending retention
+request or lock read-back when the queue confirms another owner. A remote
+write may already have succeeded. Preserve the next owner's lease so it can
+reconcile the lock. Commit local lock metadata only when the same transaction
+completes the claimed generation. A transient heartbeat error alone does
+not establish lease loss.
+
+## Chat delivery
+
+The [push worker](src/push_drain.rs) checks the Chat switch, each recipient's
+current entitlement, channel membership and notification policy before
+looking up devices and again before each provider call. A failed lookup
+suppresses dispatch. A switch change cannot recall a request already sent.
+The [preview worker](../domains/chat/DOX.md#url-send-enrichment-418) checks
+the sender when it starts work.
+
+## Notification and admin jobs
+
 The push worker sends compact UTF-8 JSON for mail and chat. A chat payload contains routing metadata and omits the private message body. Guest digests use quoted excerpts in plain text, with controls escaped as JSON strings before MIME encoding. Signatures and content-addressed object keys cover the actual transmitted bytes. The [worker integration tests](../../bins/setjoind/tests/push_drain_recorded.rs) use local providers, the shared mailctl checks and a local object store.
 
 New mail-work webhooks preserve integer mailbox IDs and generations through durable enqueue, including values above the exact binary64 range. The worker copies only the five approved fields. The delivery worker signs and sends the stored bytes, including existing deliveries already queued under prior formatting. [Mail worker tests](../../bins/setjoind/tests/mail_workers_recorded.rs) verify exact large integers, fractional generations, timestamps, audience and signatures.

@@ -34,6 +34,9 @@ use setjoin_worker_adapters::supervisor::worm::WormArmConsumer;
 use setjoin_worker_adapters::supervisor::{SupervisorConfig, WorkerSupervisor};
 use setjoin_workqueue::{ClaimSpec, ScheduleCredential, ScheduleSpec, WorkQueue, WorkRequest};
 
+#[path = "worker_supervisor/worm_lease.rs"]
+mod worm_lease;
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);

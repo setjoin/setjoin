@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { APIRequestContext, Page } from '@playwright/test';
+import type { DlpPattern } from '../src/lib/admin/policy-replay';
 import { test, expect } from './fixtures/test';
 import { apiToken, loginAsAdmin, psql } from './helpers';
 
@@ -337,6 +338,82 @@ test.describe('Unsaved mail policy previews @admin', () => {
 				],
 				'DLP preview'
 			);
+		}
+	});
+
+	test('a saved DLP pattern reopens with only the persisted criteria', async ({ page }) => {
+		const path = '/api/admin/dlp/patterns';
+		const name = `Saved-${randomUUID()}`;
+		const pattern = { name, regex: `^${name}$`, severity: 'high', enabled: false };
+		type Stored = DlpPattern & { id: number };
+		const readPatterns = async (): Promise<Stored[]> => {
+			const response = await page.request.get(path);
+			expect(response.status()).toBe(200);
+			const rows: unknown = await response.json();
+			if (!Array.isArray(rows) || !rows.every(row =>
+				Number.isSafeInteger(row?.id) && row.id > 0 && typeof row.name === 'string'
+				&& typeof row.regex === 'string' && typeof row.severity === 'string'
+				&& typeof row.enabled === 'boolean'
+			)) throw new Error('Expected a complete list of DLP patterns');
+			expect(new Set(rows.map(row => row.id)).size).toBe(rows.length);
+			return rows;
+		};
+		// PUT replaces all rows in priority order. Only the database-assigned IDs change.
+		const expectReplacement = async (previous: Stored[], expected: DlpPattern[]) => {
+			const saved = await readPatterns();
+			expect(saved).toEqual(expected.map(row => ({ ...row, id: expect.any(Number) })));
+			const oldIds = new Set(previous.map(row => row.id));
+			expect(saved.filter(row => oldIds.has(row.id))).toEqual([]);
+		};
+
+		await loginAsAdmin(page);
+		await page.goto('/admin/rules');
+		const tab = page.getByRole('tab', { name: 'DLP patterns' });
+		await tab.click();
+		const before = await readPatterns();
+		expect(before.some(row => row.name === name)).toBe(false);
+		await page.getByRole('button', { name: 'Add pattern' }).click();
+		const editor = page.locator('form').filter({ has: page.getByLabel('Pattern name') });
+		await editor.getByLabel('Pattern name').fill(name);
+		await editor.getByLabel('Regex pattern').fill(pattern.regex);
+		await editor.getByLabel('Severity and action').selectOption(pattern.severity);
+		await editor.getByRole('switch').click();
+		await expect(editor.getByRole('switch')).not.toBeChecked();
+		await editor.getByLabel('Keywords').fill('preview-only');
+		await editor.getByLabel('Minimum confidence (%)').fill('50');
+		await editor.getByLabel('Blocked file extensions').fill('.example769');
+		await editor.getByLabel('Maximum attachment size (bytes)').fill('100000000');
+
+		try {
+			const written = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'PUT');
+			await editor.getByRole('button', { name: 'Save', exact: true }).click();
+			const ack = await written;
+			expect(ack.status()).toBe(200);
+			expect(ack.request().postDataJSON()).toEqual([...before, pattern]);
+			await expect(editor).toHaveCount(0);
+			await expectReplacement(before, [...before, pattern]);
+
+			await page.reload();
+			await tab.click();
+			const row = page.getByRole('row').filter({ hasText: name });
+			await row.getByRole('button', { name: 'Edit pattern' }).click();
+			await expect(editor.getByLabel('Pattern name')).toHaveValue(name);
+			await expect(editor.getByLabel('Regex pattern')).toHaveValue(pattern.regex);
+			await expect(editor.getByLabel('Severity and action')).toHaveValue(pattern.severity);
+			await expect(editor.getByRole('switch')).not.toBeChecked();
+			await expect(editor.getByLabel('Keywords')).toHaveValue('');
+			await expect(editor.getByLabel('Minimum confidence (%)')).toHaveValue('100');
+			await expect(editor.getByLabel('Blocked file extensions')).toHaveValue('');
+			await expect(editor.getByLabel('Maximum attachment size (bytes)')).toHaveValue('0');
+		} finally {
+			// The API replaces the entire list. Preserve any unrelated rows.
+			const current = await readPatterns();
+			const others = current.filter(item => item.name !== name);
+			if (others.length !== current.length) {
+				const removed = await page.request.put(path, { data: others });
+				expect(removed.status()).toBe(200);
+				await expectReplacement(current, others);
+			}
 		}
 	});
 });

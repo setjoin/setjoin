@@ -10,6 +10,9 @@ use setjoin_worker_adapters::push_drain::{GuestDigest, PushIntentDrain};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::Client;
 
+#[path = "drain/chat_dispatch.rs"]
+mod chat_dispatch;
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const KEY: &str = "gofree-drain-encryption-key";
 const HMAC: &str = "gofree-drain-audit-hmac-key";

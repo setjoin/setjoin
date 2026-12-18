@@ -9,6 +9,7 @@ the local test process.
 import base64
 import json
 import signal
+import socket
 import sys
 import threading
 import urllib.parse
@@ -101,6 +102,15 @@ class Peer(Service):
                 row["status"] = status
             with open(self.log, "a") as out:
                 out.write(json.dumps(row, default=str) + "\n")
+            # A single-use loopback barrier lets the test change a switch
+            # after a verified delivery but before its response is acknowledged.
+            barrier = self.log.with_name("pause-next")
+            if send and barrier.exists():
+                port = int(barrier.read_text())
+                barrier.unlink()
+                with socket.create_connection(("127.0.0.1", port), timeout=8) as conn:
+                    if conn.recv(1) != b"1":
+                        raise RuntimeError("dispatch barrier did not complete")
             return status, data
 
 

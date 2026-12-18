@@ -185,18 +185,9 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 -- ════════════════════════════════════════════════════════════════════════════
 -- Conditional-Access / offline E2E fixtures  (gated specs; E2E_CA_LIVE=1).
 --
--- Toggle posture baked here is the SAFE base:
---   CAE runtime              → Always active; re-evaluates per request.
---   conditional_access ON    → PolicyEngine.Evaluate actually runs (it short-circuits
---                              to ALLOW when this is OFF).
---   user_risk ON             → login embeds the JWT Risk claim from user_risk.
---   device_lockdown OFF      → the DEVICE-lockdown hard gate needs BOTH
---                              conditional_access AND device_lockdown, so it stays
---                              inert; otherwise every non-break-glass user without an
---                              approved device would be 403'd on /jmap, breaking the
---                              default suite. The device-lockdown + banner specs flip
---                              device_lockdown ON themselves (admin API →
---                              trg_feature_notify → live hot-reload) and restore.
+-- The ordinary seed keeps the installed switch values. The live policy
+-- fixture enables risk and conditional access with audited admin calls on
+-- the isolated stack. The device tests own the nested lockdown switch.
 --
 -- The terms/risk policies are USER-SCOPED to dedicated users (terms@/risky@) so
 -- alice/admin are never blocked with CAE active.
@@ -218,11 +209,6 @@ FROM users u WHERE u.email LIKE '%@test.local';
 INSERT INTO login_events (user_id, success, fail_reason, client, protocol, auth_method, source_ip, location, occurred_at)
 SELECT u.id, FALSE, 'bad_password', 'web', 'http', 'password', '198.51.100.5'::inet, 'Other City, OC', now() - interval '2 hour'
 FROM users u WHERE u.email LIKE '%@test.local';
-
--- Base toggle posture (rows pre-exist from the baseline; flip the safe ones ON,
--- keep device_lockdown OFF — see the block comment above).
-UPDATE feature_toggles SET enabled = TRUE  WHERE key IN ('feature.user_risk', 'feature.conditional_access');
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.device_lockdown';
 
 -- Super Admin (admin_role_groups id 1) in the collapsed baseline predates the CA
 -- permission pair (access.policy_read/write) — code's AllPermissions includes them,
