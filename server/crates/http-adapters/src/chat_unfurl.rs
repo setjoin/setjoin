@@ -79,6 +79,11 @@ impl Unfurl {
     pub async fn process(&self, user: &UserPrincipal, message: i64, url: &str) {
         use sha2::{Digest, Sha256};
         let factory = &self.tx_factory;
+        // The send was authorized before this task was spawned. Recheck the
+        // current Chat switch and sender entitlement before a cache hit or a fetch.
+        if !matches!(members::app_entitled(factory, user).await, Ok(true)) {
+            return;
+        }
         let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
         let Ok(cache) = members::unfurl_lookup(factory, user, &hash).await else {
             return;
