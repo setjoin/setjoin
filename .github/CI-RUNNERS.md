@@ -7,18 +7,30 @@ Every workflow runs on GitHub-hosted runners. `scripts/guards/check-workflow-log
 
 | Label | Used by |
 |---|---|
-| `ubuntu-24.04` | webmail, clients, rust-floor (x86_64, loongarch64), meet-renderer-qualification |
-| `ubuntu-24.04-arm` | rust-floor (aarch64) |
+| `ubuntu-24.04` | webmail, clients, rust-floor (x86_64 on push, LoongArch by request), meet-renderer-qualification |
+| `ubuntu-24.04-arm` | rust-floor (ARM64 by request) |
 
 `webmail.yml` runs svelte-check and the Vitest coverage ratchet on `webmail/**` changes
 (pull_request, push to main, manual). `clients.yml` runs path-filtered host-runnable `clients/`
 Rust workspace tests/clippy, Electron typecheck/build/Vitest/patch-cadence, and native/MAM/supply-chain
-conformance guards on `clients/**` and shared contract changes (pull_request, push to main, manual). The legacy Go `xinchuang-ci.yml`
-was removed (#142); the structural guards run in the server-rust lane's `guards` job (below) and locally
-(`scripts/run-guards.sh`).
+conformance guards on `clients/**` and shared contract changes (pull_request, push to main, manual). The server-rust lane's
+`guards` job runs the structural guards previously covered by the retired Xinchuang
+workflow (#142). Run individual guards locally.
 
-rust-floor runs on push to main and manual dispatch only (no pull_request trigger) and runs `scripts/ci/cross-build.sh --rust` in glibc 2.28 (x86_64/arm64) and a glibc 2.36 loong64
-sysroot, checks ELF version needs and smokes the gateway in a scratch loong64 runtime.
+## First Core GA server builds
+
+[Server qualification](../docs/design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)
+starts with Ubuntu 24.04 LTS x86_64. For matching pushes to main and default manual
+runs, [Rust floor builds](workflows/rust-floor.yml) checks all workspace binaries
+against glibc 2.28 on x86_64. The shared build, ELF and smoke harness tests run
+on that host. A floor build checks binary compatibility. Installation, upgrade
+and recovery with signed artifacts are separate [#803](https://github.com/setjoin/setjoin/issues/803) obligations.
+
+For a later platform review, select `include_beta` when dispatching the workflow
+manually. This adds ARM64 with glibc 2.28 and LoongArch with a glibc 2.36 sysroot
+and QEMU smoke test. Changes confined to the LoongArch image definitions or its
+smoke adapter use this manual path. The workflow runs outside PR and merge queue
+checks. It does not grant a platform support claim.
 
 ## Rules
 

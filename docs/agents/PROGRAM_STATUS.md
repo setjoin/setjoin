@@ -4,25 +4,25 @@ Use [GitHub issues](https://github.com/setjoin/setjoin/issues) for scope, owners
 
 ## First Core GA
 
-[Program #796](https://github.com/setjoin/setjoin/issues/796) tracks the first supported single-node release. [Exchange qualification #1](https://github.com/setjoin/setjoin/issues/1) covers a specific customer's Outlook, AD and migration evidence. A Core GA result alone cannot establish customer compatibility.
+[First Core GA](https://github.com/setjoin/setjoin/issues/796) targets the [Ubuntu 24.04 LTS x86_64 profile](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles) with PostgreSQL 18, PgBouncer and local SeaweedFS. [Other CPU builds](../../.github/CI-RUNNERS.md#first-core-ga-server-builds) are optional. The customer's classic Outlook, AD and migration checks belong to [Exchange qualification](https://github.com/setjoin/setjoin/issues/1). They do not gate First Core GA. Core GA does not certify Exchange replacement.
+
+### Delivery check · 2026-12-18
+
+[PR #860](https://github.com/setjoin/setjoin/pull/860) landed at [821a5e6f](https://github.com/setjoin/setjoin/commit/821a5e6fd89386a0fa7cb67a8f9d914a46a4160e). The [merge queue](https://github.com/setjoin/setjoin/actions/runs/50223863513) verified 14,721 Rust tests and 13,740 pgTAP assertions. [Draft #855](https://github.com/setjoin/setjoin/pull/855) includes this change. Signing and rollout require separate approval.
+
+| Wave and owner | State | Evidence and remaining work |
+| --- | --- | --- |
+| [W0 · Verification](https://github.com/setjoin/setjoin/issues/797) | Open | [#707](https://github.com/setjoin/setjoin/issues/707) tracks scheduled runs and the administrator decision. The [manual six-phase run](https://github.com/setjoin/setjoin/actions/runs/50220517794) passed 369 cases without retries, with 45 declared skips. It does not count toward the seven scheduled runs. |
+| [W1 · Admin switches](https://github.com/setjoin/setjoin/issues/798) | Closed | [#805](https://github.com/setjoin/setjoin/pull/805) introduced admin switches. [#755](https://github.com/setjoin/setjoin/issues/755) records the final checks. |
+| [W2 · Client and server access](https://github.com/setjoin/setjoin/issues/799) | Closed | Client entry points, scoped transactions and PolicyGate landed in [#808](https://github.com/setjoin/setjoin/pull/808). |
+| [W3 · Server cutover](https://github.com/setjoin/setjoin/issues/800) | Closed | The unified host, domain modules and comparison evidence are accepted. [#670](https://github.com/setjoin/setjoin/issues/670) records the lease and rollback checks. |
+| [W4 · Operations and governance](https://github.com/setjoin/setjoin/issues/801) | Open | [#777](https://github.com/setjoin/setjoin/issues/777), [#779](https://github.com/setjoin/setjoin/issues/779) and [#780](https://github.com/setjoin/setjoin/issues/780) are closed. Native and protected Compose rehearsals used test signatures. [#778](https://github.com/setjoin/setjoin/issues/778) needs official signed media and trust verification. Keep the install and recovery evidence tied to those artifacts. |
+| [W5 · Rules](https://github.com/setjoin/setjoin/issues/802) | Closed | [#766](https://github.com/setjoin/setjoin/issues/766), [#769](https://github.com/setjoin/setjoin/issues/769) and [#846](https://github.com/setjoin/setjoin/issues/846) verify rule replay and editing. [#843](https://github.com/setjoin/setjoin/issues/843) and [#840](https://github.com/setjoin/setjoin/issues/840) verify blocking DLP before external approval and rechecking on dispatch. Overrides stay deferred under [#852](https://github.com/setjoin/setjoin/issues/852). |
+| [W6 · Baseline and release media](https://github.com/setjoin/setjoin/issues/803) | Open | [#771](https://github.com/setjoin/setjoin/issues/771) still depends on [#778](https://github.com/setjoin/setjoin/issues/778). Recheck schema inputs before the V001 cut and qualify the signed release on the first server profile. |
 
 ### Delivery check · 2026-12-17
 
-Checked on 2026-12-17 UTC against [main at 3ae8ca5b](https://github.com/setjoin/setjoin/tree/3ae8ca5bdececc6b849022c4b845a61415af1fe1). [#839](https://github.com/setjoin/setjoin/pull/839) merged at [b66593b7](https://github.com/setjoin/setjoin/commit/b66593b7a36365068252efabbfd6e80b9184a9bc), and the [combined merge queue run](https://github.com/setjoin/setjoin/actions/runs/50071566907) covered [#854](https://github.com/setjoin/setjoin/pull/854) and [#856](https://github.com/setjoin/setjoin/pull/856). [#855](https://github.com/setjoin/setjoin/pull/855) is a version draft with no official release. Rollout requires separate approval.
-
-| Wave and owner | State (2026-12-17) | Current evidence and remaining work |
-| --- | --- | --- |
-| [W0 · Verification](https://github.com/setjoin/setjoin/issues/797) | Open | The [December 17 scheduled run](https://github.com/setjoin/setjoin/actions/runs/50034408461) passed all six phases with no retries. [#707](https://github.com/setjoin/setjoin/issues/707) has one of seven consecutive runs and still needs an administrator decision. |
-| [W1 · Admin switches](https://github.com/setjoin/setjoin/issues/798) | Closed | Admin switches landed in [#805](https://github.com/setjoin/setjoin/pull/805). |
-| [W2 · Client and server access](https://github.com/setjoin/setjoin/issues/799) | Closed | Client entry points, scoped transactions and PolicyGate landed in [#808](https://github.com/setjoin/setjoin/pull/808). |
-| [W3 · Server cutover](https://github.com/setjoin/setjoin/issues/800) | Open | All W3 checks are recorded after [#854](https://github.com/setjoin/setjoin/pull/854) on [main at 3ae8ca5b](https://github.com/setjoin/setjoin/tree/3ae8ca5bdececc6b849022c4b845a61415af1fe1). [#681](https://github.com/setjoin/setjoin/issues/681) through [#685](https://github.com/setjoin/setjoin/issues/685), [#759](https://github.com/setjoin/setjoin/issues/759) and [#760](https://github.com/setjoin/setjoin/issues/760) are closed. |
-| [W4 · Operations and governance](https://github.com/setjoin/setjoin/issues/801) | Open | [#839](https://github.com/setjoin/setjoin/pull/839) unified the runtime and SQL and retired the updater in V336. [#777](https://github.com/setjoin/setjoin/issues/777), [#779](https://github.com/setjoin/setjoin/issues/779) and [#780](https://github.com/setjoin/setjoin/issues/780) are closed. After [#856](https://github.com/setjoin/setjoin/pull/856), [#778](https://github.com/setjoin/setjoin/issues/778) verified live Webmail reconnects through APT and DNF upgrades with test packages. The protected Compose service and official signed media still need qualification. First Core GA excludes DLP overrides. [#852](https://github.com/setjoin/setjoin/issues/852) tracks the post-GA evaluation. |
-| [W5 · Rules](https://github.com/setjoin/setjoin/issues/802) | Open | [#767](https://github.com/setjoin/setjoin/issues/767) is closed. [#766](https://github.com/setjoin/setjoin/issues/766), [#769](https://github.com/setjoin/setjoin/issues/769) and [#846](https://github.com/setjoin/setjoin/issues/846) stay open, with code in [#839](https://github.com/setjoin/setjoin/pull/839). See [Browser Complete](https://github.com/setjoin/setjoin/actions/runs/49910006156) for policy replay and [Webmail](https://github.com/setjoin/setjoin/actions/runs/49910022779) for editor checks. [#768](https://github.com/setjoin/setjoin/issues/768), [#770](https://github.com/setjoin/setjoin/issues/770) and [#804](https://github.com/setjoin/setjoin/issues/804) remain deferred. |
-| [W6 · Baseline and release media](https://github.com/setjoin/setjoin/issues/803) | Open | [#771](https://github.com/setjoin/setjoin/issues/771) has one open dependency, [#778](https://github.com/setjoin/setjoin/issues/778). The `V001` cut remains on hold. The DLP change for [#843](https://github.com/setjoin/setjoin/issues/843) landed in `V337` on `main`. |
-
----
-
-> **Historical snapshot (2026-12-16 UTC).** The delivery table, runtime notes and DLP issue states below describe the period before #839 merged. See the [December 17 check](#delivery-check--2026-12-17) for the merged code and remaining work.
+The [December 17 record](https://github.com/setjoin/setjoin/blob/821a5e6fd89386a0fa7cb67a8f9d914a46a4160e/docs/agents/PROGRAM_STATUS.md#delivery-check--2026-12-17) covers the earlier integration. The tables and runtime notes below are historical. See the [December 18 check](#delivery-check--2026-12-18) for current states.
 
 ### Delivery check · 2026-12-16
 
@@ -40,7 +40,7 @@ Checked against [main at c6a838d2](https://github.com/setjoin/setjoin/tree/c6a83
 
 ### Runtime and release evidence
 
-[Delivery as of 2026-12-17](#delivery-check--2026-12-17) supersedes the December 16 runtime snapshot below.
+[Delivery as of 2026-12-18](#delivery-check--2026-12-18) supersedes the December 16 runtime snapshot below.
 
 [ARCH-037](../adr/ARCH-037-setjoind-modular-monolith-topology.md) defines the server topology. [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) calls for a single `setjoind` server, one SQL tree and named packages or OCI images in place of the updater.
 
@@ -51,7 +51,7 @@ Checked against [main at c6a838d2](https://github.com/setjoin/setjoin/tree/c6a83
 
 ### Agent Access Door and rules
 
-See [W4 and W5 on 2026-12-17](#delivery-check--2026-12-17) for the latest issue states. The December 16 decision still applies.
+See [W4 and W5 on 2026-12-18](#delivery-check--2026-12-18) for the latest issue states. The December 16 decision still applies.
 
 [The original request #148](https://github.com/setjoin/setjoin/issues/148#issuecomment-7438830155) closed after [#688](https://github.com/setjoin/setjoin/pull/688) recorded [ARCH-039](../adr/ARCH-039-agent-access-door.md) and [#743](https://github.com/setjoin/setjoin/pull/743) delivered [#718](https://github.com/setjoin/setjoin/issues/718). [W1 #805](https://github.com/setjoin/setjoin/pull/805) changed the fresh-install default from off to on under [#762](https://github.com/setjoin/setjoin/issues/762). Disabling the protocol blocks agent requests and cancels pending actions. Rollout still requires approval.
 

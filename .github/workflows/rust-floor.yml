@@ -2,8 +2,17 @@ name: Rust floor builds
 on:
   push:
     branches: [main]
-    paths: ['server/**', 'scripts/**', '.github/ci/rust-loong-*.Dockerfile', '.github/workflows/rust-floor.yml']
+    paths:
+      - 'server/**'
+      - 'scripts/**'
+      - '!scripts/ci/smoke-rust-loong-container.sh'
+      - '.github/workflows/rust-floor.yml'
   workflow_dispatch:
+    inputs:
+      include_beta:
+        description: Also build ARM64 and LoongArch and run the LoongArch smoke test
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -19,22 +28,21 @@ jobs:
             floor: '2.28'
             runner: ubuntu-24.04
             image: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
-          - arch: aarch64
-            target: aarch64-unknown-linux-gnu
-            floor: '2.28'
-            runner: ubuntu-24.04-arm
-            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:a3e02308c822fb6ce0d12248b0c941817ba5e1a1bc9e7bb5929f29c50eaa40a9
-          - arch: loongarch64
-            target: loongarch64-unknown-linux-gnu
-            floor: '2.36'
-            runner: ubuntu-24.04
-            image: setjoin-rust-loong-toolchain:ci
-    steps:
+    steps: &floor_steps
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           toolchain: 1.99.0
           targets: ${{ matrix.target }}
+      - name: Test the shared build, glibc and smoke checks
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/test-build-rust-floor.py
+          python3 scripts/guards/test-check-glibc-floor.py
+          python3 scripts/ci/test-cross-build-rust.py
+          bash scripts/ci/smoke-rust-floor.test.sh
       - name: Prepare LoongArch toolchain with the build-guard interpreter
         if: matrix.arch == 'loongarch64'
         shell: bash
@@ -71,12 +79,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/ci/test-build-rust-floor.py
-          python3 scripts/guards/test-check-glibc-floor.py
-          python3 scripts/ci/test-cross-build-rust.py
-          bash scripts/ci/smoke-rust-floor.test.sh
           docker build -t setjoin-rust-loong-floor:ci - < .github/ci/rust-loong-runtime.Dockerfile
           # The copied libc must be the actual floor, and QEMU must execute it.
           docker run --rm setjoin-rust-loong-floor:ci /lib64/libc.so.6 | head -1 | grep -F 'version 2.36'
           expected=$(cargo metadata --manifest-path server/Cargo.toml --locked --no-deps --format-version=1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "setjoind"))')
           SMOKE_EXPECTED_VERSION="$expected" bash scripts/ci/smoke-rust-floor.sh "$GITHUB_WORKSPACE/scripts/ci/smoke-rust-loong-container.sh"
+
+  beta:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_beta
+    name: Rust ${{ matrix.arch }} glibc ${{ matrix.floor }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            floor: '2.28'
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:a3e02308c822fb6ce0d12248b0c941817ba5e1a1bc9e7bb5929f29c50eaa40a9
+          - arch: loongarch64
+            target: loongarch64-unknown-linux-gnu
+            floor: '2.36'
+            runner: ubuntu-24.04
+            image: setjoin-rust-loong-toolchain:ci
+    steps: *floor_steps

@@ -88,10 +88,14 @@ Total: ~12 weeks from self-assessment to certificate issuance.
 
 ## 6. CI Pipeline
 
-The legacy Go Xinchuang CI workflow (`xinchuang-ci.yml`) was removed; Go is being deleted (#142).
-Cross-arch evidence now comes from `.github/workflows/rust-floor.yml` (push to main and manual
-dispatch only: x86_64, aarch64 and loongarch64 glibc-floor builds), and the webmail merge gate
-runs in `.github/workflows/webmail.yml`. The structural guards run locally via `scripts/run-guards.sh`.
+For a cross-architecture record, run [Rust floor builds](../../.github/workflows/rust-floor.yml)
+manually with `include_beta` enabled. It checks x86_64, ARM64 and LoongArch and
+runs the LoongArch smoke test. Keep the commit and results for each architecture.
+[Default runs](../../.github/CI-RUNNERS.md#first-core-ga-server-builds) cover only
+x86_64. They provide no evidence for other platforms. Machine-specific
+[qualification](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)
+remains separate. Webmail uses its [own workflow](../../.github/workflows/webmail.yml).
+The merge queue runs the structural guards.
 
 ## 7. Post-Certification
 

@@ -157,7 +157,7 @@ jobs:
             n="$(gh api "repos/$REPO/commits?sha=main&since=$since&per_page=1" --jq 'length')" # an API error fails the job (red), never skips
             echo "nightly: $n commit(s) on main since $since"
           fi
-          mode="$(python3 scripts/ci/lane-job-gate.py mode "$EVENT" $n)"
+          mode="$(python3 scripts/ci/lane-job-gate.py mode "$EVENT" ${n:+"$n"})"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "event=$EVENT mode=$mode"
       - id: plan
@@ -199,7 +199,7 @@ jobs:
           {
             echo "### server-rust lane (debug)"
             echo "- **DEBUG run, not a lane result**: filter \`${LANE_NEXTEST_FILTER:0:300}\`"
-            { grep -E '^(✓|✗)|Summary \[' lane-artifacts/lane.log | tail -30 | sed 's/^/- `/; s/$/`/'; } || true
+            { grep -E '^(✓|✗)|Summary \[' lane-artifacts/lane.log | tail -30 | sed "s/^/- \`/; s/\$/\`/"; } || true
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
