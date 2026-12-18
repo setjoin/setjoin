@@ -172,9 +172,9 @@ impl LockedSchema {
             .client
             .query_typed_one(
                 "SELECT s.registry_digest FROM public.feature_toggle_registry_state s
-             WHERE s.singleton AND (s.mode = 'observe' OR (s.mode = 'enforce'
-                AND NOT EXISTS (SELECT FROM public.feature_toggles ft
-                     WHERE public.feature_registry_classify(ft.key) = 'unknown')))",
+                 WHERE s.singleton AND s.mode IN ('observe', 'enforce')
+                   AND NOT EXISTS (SELECT FROM public.feature_toggles ft
+                                    WHERE public.feature_registry_classify(ft.key) = 'unknown')",
                 &[],
             )
             .await

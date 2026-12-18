@@ -233,6 +233,10 @@ payloads from `/usr/lib/setjoin/packages/<generation>` without execute bits.
 The host owns staging, the pending receipt and switching `/opt/setjoin/current`
 to a relative `releases/<generation>` target.
 
+The [locked registry check](../../crates/pg/DOX.md#package-registry-checks)
+refuses unknown switch rows before package handoff and at target verification,
+including in observe mode. Use the audited cleanup path before retrying.
+
 `schema preflight` retains the RLS report. With `--package DIR --json` it
 prints the locked migration plan. Exit 0 means ready, 1 means a validation
 or operational failure and 2 means missing or unusable recovery evidence.

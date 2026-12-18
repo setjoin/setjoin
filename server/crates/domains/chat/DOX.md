@@ -70,7 +70,7 @@ Bind, invite, remove and roster use the existing user-authorized federation redu
 
 ## URL send enrichment (#418)
 
-`ChannelRoute` starts enrichment only after a confirmed send, using the verified actor and returned message ID (#418). Each successful send consumes the sender's 30-per-minute budget. Disabled unfurl, an unsafe first URL or an exhausted window leaves the initial response unchanged. Only the first URL token is considered, with trailing punctuation trimmed. URL validation checks percent escapes in paths and fragments while preserving lenient query parsing (#295).
+`ChannelRoute` starts enrichment only after a confirmed send, using the verified actor and returned message ID (#418). Each successful send consumes the sender's 30-per-minute budget. The background task rechecks the sender's current Chat entitlement before consulting the cache or starting a fetch. [Push dispatch](../../worker-adapters/DOX.md#chat-delivery) checks each recipient separately. Disabled unfurl, an unsafe first URL or an exhausted window leaves the initial response unchanged. Only the first URL token is considered, with trailing punctuation trimmed. URL validation checks percent escapes in paths and fragments while preserving lenient query parsing (#295).
 
 The shared HTTP client checks DNS answers and each redirect. It allows up to three redirects, 10 seconds per request and 15 seconds per page plus image. Decompressed page and image limits are 2 MiB and 5 MiB. Gzip streams through those limits. Image failure preserves text. Reducers enforce metadata bounds.
 

@@ -42,6 +42,12 @@ pub struct PushIntentDrain {
     digest: Option<GuestDigest>,
 }
 
+struct ChatRecipient {
+    user: i64,
+    channel: i64,
+    message: i64,
+}
+
 struct Device {
     id: i64,
     provider: String,
@@ -303,12 +309,51 @@ impl PushIntentDrain {
         Ok(out)
     }
 
+    /// The worker takes the recipient from the current channel roster. Use one
+    /// snapshot for the workload, account entitlement and notification rules.
+    async fn chat_allowed(&self, recipient: &ChatRecipient) -> bool {
+        let rows = self
+            .query_ro(
+                "SELECT COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.chat'), false)
+                    AND public.check_user_app_entitlement($1, 'chat')
+                    AND public.chat_push_should_notify($1, $2, $3)",
+                &[
+                    (&recipient.user, Type::INT8),
+                    (&recipient.channel, Type::INT8),
+                    (&recipient.message, Type::INT8),
+                ],
+            )
+            .await;
+        match rows {
+            Ok(rows) => rows
+                .first()
+                .and_then(|row| row.try_get::<_, bool>(0).ok())
+                .unwrap_or(false),
+            Err(_) => {
+                warn("pushjobs(chat): gate failed");
+                false
+            }
+        }
+    }
+
     /// Dispatch to every device; a device whose provider is not configured is
     /// skipped without an error.
-    async fn eval_sends(&self, devices: &[Device], payload: &[u8]) -> Outcome {
+    async fn eval_sends(
+        &self,
+        devices: &[Device],
+        payload: &[u8],
+        chat: Option<&ChatRecipient>,
+    ) -> Outcome {
         let mut outcome = Outcome::default();
         let mut providers = self.providers.lock().await;
         for device in devices {
+            // Another send or a slow provider can outlive a permission change.
+            // Recheck after waiting, without holding a transaction over I/O.
+            if let Some(recipient) = chat {
+                if !self.chat_allowed(recipient).await {
+                    break;
+                }
+            }
             match providers
                 .send(&device.provider, &device.token, payload)
                 .await
@@ -393,7 +438,7 @@ impl PushIntentDrain {
             return Ok(true);
         }
 
-        let outcome = self.eval_sends(&devices, payload.as_bytes()).await;
+        let outcome = self.eval_sends(&devices, payload.as_bytes(), None).await;
         for device in &outcome.prune {
             match self
                 .exec_rw(
@@ -533,28 +578,14 @@ impl PushIntentDrain {
         }
 
         // Fan-out starts here: from now on the intent is always terminal-done.
-        let mut sends = Vec::new();
         for (user, _) in &roster {
-            if *user == sender {
+            let recipient = ChatRecipient {
+                user: *user,
+                channel,
+                message,
+            };
+            if *user == sender || !self.chat_allowed(&recipient).await {
                 continue;
-            }
-            let gate = self
-                .query_ro(
-                    "SELECT chat_push_should_notify($1,$2,$3)",
-                    &[
-                        (user, Type::INT8),
-                        (&channel, Type::INT8),
-                        (&message, Type::INT8),
-                    ],
-                )
-                .await;
-            match gate {
-                Err(_) => {
-                    warn("pushjobs(chat): gate failed");
-                    continue;
-                }
-                Ok(rows) if !rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false) => continue,
-                Ok(_) => {}
             }
             let devices = match self.resolve_devices(*user).await {
                 Ok(devices) => devices,
@@ -568,10 +599,10 @@ impl PushIntentDrain {
             }
             let mention = meta.broadcast || meta.mentioned.contains(user);
             let name = chat_channel_name(&meta, &roster, *user);
-            sends.push((devices, chat_payload(&meta, &name, mention)));
-        }
-        for (devices, payload) in sends {
-            let outcome = self.eval_sends(&devices, payload.as_bytes()).await;
+            let payload = chat_payload(&meta, &name, mention);
+            let outcome = self
+                .eval_sends(&devices, payload.as_bytes(), Some(&recipient))
+                .await;
             if !outcome.prune.is_empty() {
                 // One batched revoke per fanout.
                 if self

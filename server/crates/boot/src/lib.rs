@@ -316,18 +316,13 @@ fn verify_registry_state(
             "toggle registry state missing or invalid",
         ));
     }
-    if mode == "enforce" && (live_digest != compiled_digest || unknown_rows > 0) {
+    // Observe permits inventory and repair. A production boot still needs a clean registry.
+    if (strict_schema || mode == "enforce") && (live_digest != compiled_digest || unknown_rows != 0)
+    {
         return Err(refuse_detail(
             1,
             "toggle init failed",
-            "toggle registry digest mismatch or unknown rows in enforce mode",
-        ));
-    }
-    if strict_schema && live_digest != compiled_digest {
-        return Err(refuse_detail(
-            1,
-            "toggle init failed",
-            "toggle registry digest mismatch in strict_schema mode",
+            "toggle registry digest mismatch or unknown rows",
         ));
     }
     Ok(())
@@ -649,6 +644,7 @@ mod tests {
         assert!(verify_registry_state("enforce", &d, 0, &d, true).is_ok());
         assert!(verify_registry_state("observe", "other", 1, &d, false).is_ok());
         assert!(verify_registry_state("observe", "other", 0, &d, true).is_err());
+        assert!(verify_registry_state("observe", &d, 1, &d, true).is_err());
         assert!(verify_registry_state("enforce", "other", 0, &d, false).is_err());
         assert!(verify_registry_state("enforce", &d, 1, &d, false).is_err());
         assert!(verify_registry_state("bad", &d, 0, &d, false).is_err());

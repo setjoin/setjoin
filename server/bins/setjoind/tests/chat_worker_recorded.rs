@@ -345,6 +345,36 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
     } else {
         setjoin_http_adapters::chat_unfurl::Unfurl::new(factory, store, client)
     };
+    if matches!(case, "fetch" | "cached") {
+        // The original send was admitted, but the actor lost Chat before enrichment.
+        owner
+            .execute(
+                "INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES ($1, 'chat', false)",
+                &[&account.user],
+            )
+            .await?;
+        unfurl.process(&user, message, &url).await;
+        owner
+            .execute(
+                "DELETE FROM user_app_entitlements WHERE user_id=$1 AND app='chat'",
+                &[&account.user],
+            )
+            .await?;
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "revoked preview reached the provider"
+        );
+        assert!(
+            owner
+                .query_one(
+                    "SELECT payload IS NULL FROM chat_messages WHERE id=$1 AND channel_id=$2",
+                    &[&message, &channel],
+                )
+                .await?
+                .get::<_, bool>(0),
+            "revoked preview changed the message"
+        );
+    }
     unfurl.process(&user, message, &url).await;
     let preview = checks::Preview {
         case,

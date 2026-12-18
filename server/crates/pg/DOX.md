@@ -53,6 +53,15 @@ autocommit writes (a later default failure does not roll back the upsert).
 No session GUC persists beyond
 an operator command. Driver tasks are aborted when a connection is dropped.
 
+## Package registry checks
+
+The schema owner reads the installed registry under the existing database lock.
+Both observe and enforce require a single valid state and no unknown switch rows.
+[Package inspection](../../bins/mailctl/DOX.md#package-verification-and-schema-handoff-778)
+compares the installed digest to the authenticated source or a reconciled newer
+ledger. Target verification requires the compiled digest. A failed read or
+comparison stops admission. Correct registry drift before retrying.
+
 ## Existing executor and worker contract
 
   - `crates/pg` (`setjoin-pg`, #213, updated `#758`) — scoped PostgreSQL executor

@@ -22,6 +22,16 @@ No SET ROLE. Recovery and report call existing reducers. Config upgrades lock
 candidate rows, authenticate all existing envelopes before writes, seal through
 `setjoin-config-secret`, and apply the batch through a reducer. A failed batch rolls back.
 
+## Switch registry admission
+
+The unified server uses strict schema checks. Startup requires the compiled
+registry digest and zero unknown keys in either database mode. Only a
+non-strict diagnostic reader can tolerate drift in observe mode. SQL observe
+remains available for audited inventory and cleanup. Check the
+[locked package path](../pg/DOX.md#package-registry-checks) before an upgrade.
+
+## Startup failures
+
 Fatal boot refusals (#297) (DB pools, S3 init, partition ensure, startup
 recovery, WORM init, toggle init, security seed tripwire, schema/RLS/config.env/EK01 errors)
 all exit **1** (never 0). Stale multipart cleanup aborts only each stale upload's specific

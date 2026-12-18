@@ -71,6 +71,14 @@ Every spec MUST import `test`, `expect`, and Playwright types from `./fixtures/t
 
 ## Seeded fixtures (fixtures/seed.sql)
 
+The ordinary stack compares the switch map before and after seeding.
+[Live policy tests](fixtures/live-policies.ts) require a marked disposable
+database, loopback gateway and one Chromium worker. `E2E_CA_LIVE=1` enables
+risk and conditional access through the admin API. `E2E_DEVICE_LOCKDOWN=1`
+alone enables conditional access for device checks. Restore the earlier
+defaults even on a failed setup response. The separate opt-in Meet stack
+keeps its own LiveKit fixture.
+
 alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `user-parallel` workers), passwords and `WORKER_USERS` / `workerAuthFile` in `fixtures/test-data.ts`. The seed also carries the active, enabled, mailbox-less `e2e-drive-guest@external.test` identity used only to prove that employee directory search does not disclose guest principals. alice has 3 numbered inbound messages (`E2E seeded message 1..3` — 1 belongs to email-to-task, 2 to labels-apply, 3 to inbox-read's exact count), one HTML message, and `E2E pile probe` (focused-other's pile-move fixture). Do not repurpose another spec's message; seed your own (via the `deliver()` reducer in seed.sql) or create data through the UI/API with `Date.now()`-unique names.
 
 ### Approval workflows
@@ -92,13 +100,17 @@ reports all inspected messages and archives only the ordinary match. Restore
 the sender list, delete the acknowledged rule and remove the test messages
 through the JMAP Trash and destroy steps.
 
-`admin-policy-replay.spec.ts` uses six worker messages for each `@admin`
+`admin-policy-replay.spec.ts` uses six worker messages for each preview
 journey. Transport and blocking DLP previews find six matches and five
 protected messages. Narrowing the DLP regex to the ordinary and flagged
 subjects must report two matches and one collision in both the total and
 the regex breakdown. Check limited-admin denials, cancellation of preview-only
-criteria and persisted values after editing. Only the captured, disabled
-transport rule is saved and removed through the product API.
+criteria and persisted values after editing. A separate save test reloads
+the same disabled DLP pattern and verifies that preview-only fields reset.
+The list replacement assigns fresh IDs. Check their uniqueness separately
+from the ordering, names, regexes, severities and enabled states.
+Remove only the captured transport rule and uniquely named pattern through
+the product APIs.
 
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.
