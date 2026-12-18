@@ -71,6 +71,23 @@ if [[ "$#" == 1 ]]; then
   grep -Fxq baseline "$schema/V001__baseline.sql"
   cmp "$fixtures/V002__fixture_patch.sql" "$schema/V002__fixture_patch.sql"
   cmp "$fixtures/V003__fixture_patch.sql" "$schema/V003__fixture_patch.sql"
+  # Neither a cwd-relative include nor a hidden or linked dependency may
+  # reach the destructive loader. Use a synthetic tree without a database.
+  mkdir -p "$scratch/scripts" "$scratch/sql/reducers" "$scratch/sql/tests"
+  cp "$ROOT"/scripts/{load-test-schema.sh,reload-reducers.sh,provision-roles.sql} "$scratch/scripts/"
+  : >"$scratch/sql/tests/_fixtures.sql"
+  : >"$scratch/sql/reducers/probe.sql"
+  printf '%s\n' '\ir ../reducers/probe.sql' >"$schema/V001__baseline.sql"
+  DB_NAME=mailserver_test bash "$scratch/scripts/load-test-schema.sh" --preflight-only
+  ln -s probe.sql "$scratch/sql/reducers/.linked.sql"
+  for directive in '\i probe.sql' '  \ir ../shadow.sql' '\ir ../reducers/.linked.sql' '\ir ../reducers/missing.sql'; do
+    printf '%s\n' "$directive" >"$schema/V001__baseline.sql"
+    if DB_NAME=mailserver_test bash "$scratch/scripts/load-test-schema.sh" --preflight-only >"$scratch/diagnostic" 2>&1; then
+      echo "schema fixture: accepted unsafe include $directive" >&2
+      exit 1
+    fi
+    grep -Eq '(Unexpected V001 metacommand|Missing or linked V001 dependency)' "$scratch/diagnostic"
+  done
   echo 'schema fixture staging self-test: PASS'
   exit 0
 fi

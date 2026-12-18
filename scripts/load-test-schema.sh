@@ -73,11 +73,19 @@ schema_preflight() {
     MIGRATIONS+=("${catalog[idx]}")
   done
   # Check every literal script-relative include before recreating a database.
-  local line
-  while IFS= read -r line; do
-    if [[ "$line" == \\i* ]]; then
-      if [[ ! "$line" =~ ^\\ir[[:space:]]\.\./reducers/([a-zA-Z0-9_.-]+\.sql)$ || ! -f "$sql/reducers/${BASH_REMATCH[1]}" ]]; then
-        echo "Missing or unsafe V001 dependency: $line" >&2
+  local line dependency
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*\\ ]]; then
+      if [[ "$line" == '\.' || "$line" =~ ^\\(un)?restrict[[:space:]][A-Za-z0-9]+$ ]]; then
+        continue
+      fi
+      if [[ ! "$line" =~ ^\\ir[[:space:]]\.\./reducers/([a-zA-Z0-9_]+\.sql)$ ]]; then
+        echo "Unexpected V001 metacommand: $line" >&2
+        return 1
+      fi
+      dependency="$sql/reducers/${BASH_REMATCH[1]}"
+      if [[ ! -f "$dependency" || -L "$dependency" ]]; then
+        echo "Missing or linked V001 dependency: $dependency" >&2
         return 1
       fi
     fi
@@ -101,11 +109,8 @@ PG="psql -X $PG_OPTS -d $DB_NAME -v ON_ERROR_STOP=1 -q"
 
 fail=0
 
-# provision-roles.sql is idempotent and safe on an empty DB (GRANT ON ALL TABLES
-# with zero tables is a no-op). It runs TWICE: once before the baseline so the
-# the baseline can set ownership and grants for those roles (on
-# a fresh cluster these roles are initially absent), and once at 4/4
-# so the GRANTs cover every table the load created. Retries: see the 4/4 comment.
+# Provision cluster roles before V001, test the installer's immediate grants
+# before reducer replay, then grant access to the complete set after fixtures.
 provision_roles() {
   local prov_log prov_ok attempt
   prov_log="$(mktemp)"
@@ -165,6 +170,12 @@ for mig in "${MIGRATIONS[@]}"; do
   fi
   echo "    OK $base"
 done
+
+# The real installer grants privileges before transferring ownership. A
+# full reload here would mask missing functions referenced by those grants.
+echo "    Verifying installer grants before reducer replay"
+provision_roles
+if ((fail)); then exit 1; fi
 
 echo "==> 2/4 reducers (fixed-point load — resolves forward refs internally)"
 # reload-reducers.sh loads every reducer to a FIXED POINT in one call: a file

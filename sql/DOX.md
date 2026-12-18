@@ -299,7 +299,7 @@ bash scripts/load-test-schema.sh
 pg_prove -d mailserver_test sql/tests/*.pg
 ```
 
-`scripts/load-test-schema.sh` first provisions the roles referenced by the migrations. It loads the baseline, applies the forward migrations, runs one fixed-point reload of all `sql/reducers/*.sql`, then loads `tests/_fixtures.sql`. A final role pass grants access to the loaded objects. Before recreating a database the loader checks the version sequence, regular files, the canonical reducer dependencies and a nonempty reducer directory.
+`scripts/load-test-schema.sh` first provisions the roles referenced by the migrations. It loads the baseline, applies the forward migrations, checks the installer grants before replay, runs one fixed-point reload of all `sql/reducers/*.sql`, then loads `tests/_fixtures.sql`. A final role pass grants access to the loaded objects. Before recreating a database the loader checks the version sequence, regular files, the canonical reducer dependencies and a nonempty reducer directory.
 
 [Role provisioning](../scripts/provision-roles.sql) separates cluster-wide role creation from database grants. Keep runtime connections on the constrained `setjoin_app` role, worker tasks on a separate `setjoin_worker` pool, and migrations on the owner connection. Never use `SET ROLE` on a shared pool. [Role checks](tests/rls_role_model.pg) cover grants, role attributes and partition ownership. [Partition tests](tests/rls_partition_via_parent.pg) exercise the parent policy.
 

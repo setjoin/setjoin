@@ -41137,10 +41137,13 @@ SELECT pg_catalog.setval('public.rule_templates_id_seq', 10, true);
 -- Use the canonical routine sources needed by these objects and grants.
 \unrestrict Setjoin771dd5d662e3a07658f660545c1f754f1cfd1050a6a458b90b127de
 SET search_path = public, pg_temp;
+\ir ../reducers/approval_expire_due.sql
 \ir ../reducers/backup_recovery_context_read.sql
 \ir ../reducers/backup_recovery_set_read.sql
 \ir ../reducers/backup_recovery_set_record.sql
+\ir ../reducers/backup_require_authority.sql
 \ir ../reducers/backup_restore_proof_record.sql
+\ir ../reducers/backup_upgrade_input.sql
 \ir ../reducers/ca_lockout_guard.sql
 \ir ../reducers/chat_scope_helper.sql
 \ir ../reducers/create_monthly_partitions.sql
@@ -61513,6 +61516,13 @@ GRANT ALL ON FUNCTION public.apply_worker_ownership(p_func regprocedure) TO setj
 GRANT ALL ON FUNCTION public.apply_worker_ownership(p_func regprocedure) TO setjoin_worker;
 
 --
+-- Name: FUNCTION approval_expire_due(); Type: ACL; Schema: public; Owner: postgres
+--
+
+REVOKE ALL ON FUNCTION public.approval_expire_due() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.approval_expire_due() TO setjoin_worker;
+
+--
 -- Name: FUNCTION armor(bytea); Type: ACL; Schema: public; Owner: postgres
 --
 
@@ -61600,6 +61610,13 @@ GRANT ALL ON FUNCTION public.backup_recovery_set_record(p_actor bigint, p_recove
 GRANT ALL ON FUNCTION public.backup_recovery_set_record(p_actor bigint, p_recovery_set_id uuid, p_timeline_id uuid, p_source_release_id text, p_schema_version integer, p_manifest_digest text, p_checks jsonb, p_created_at timestamp with time zone, p_expires_at timestamp with time zone) TO setjoin_app;
 
 --
+-- Name: FUNCTION backup_require_authority(p_actor bigint); Type: ACL; Schema: public; Owner: setjoin_worker
+--
+
+REVOKE ALL ON FUNCTION public.backup_require_authority(p_actor bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.backup_require_authority(p_actor bigint) TO setjoin_owner;
+
+--
 -- Name: FUNCTION backup_restore_proof_record(p_actor bigint, p_proof_id uuid, p_recovery_set_id uuid, p_target_id text, p_checks jsonb, p_proved_at timestamp with time zone); Type: ACL; Schema: public; Owner: setjoin_worker
 --
 
@@ -61607,6 +61624,12 @@ REVOKE ALL ON FUNCTION public.backup_restore_proof_record(p_actor bigint, p_proo
 REVOKE ALL ON FUNCTION public.backup_restore_proof_record(p_actor bigint, p_proof_id uuid, p_recovery_set_id uuid, p_target_id text, p_checks jsonb, p_proved_at timestamp with time zone) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.backup_restore_proof_record(p_actor bigint, p_proof_id uuid, p_recovery_set_id uuid, p_target_id text, p_checks jsonb, p_proved_at timestamp with time zone) TO setjoin_owner;
 GRANT ALL ON FUNCTION public.backup_restore_proof_record(p_actor bigint, p_proof_id uuid, p_recovery_set_id uuid, p_target_id text, p_checks jsonb, p_proved_at timestamp with time zone) TO setjoin_app;
+
+--
+-- Name: FUNCTION backup_upgrade_input(); Type: ACL; Schema: public; Owner: setjoin_owner
+--
+
+REVOKE ALL ON FUNCTION public.backup_upgrade_input() FROM PUBLIC;
 
 --
 -- Name: FUNCTION bag_eq(text, anyarray); Type: ACL; Schema: public; Owner: postgres

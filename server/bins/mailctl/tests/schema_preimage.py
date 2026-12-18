@@ -150,6 +150,8 @@ def load_owned_catalog(dsn, catalog):
     load(stdin=local)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
+    # Reproduce the fresh install grant phase before the full reducer replay.
+    load(stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
     subprocess.run(
         ["bash", str(ROOT / "scripts/reload-reducers.sh")],
