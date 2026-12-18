@@ -28,6 +28,15 @@ const CANDIDATE_CACHE = shellCacheName(version);
 const CANDIDATE_ACK_TIMEOUT_MS = 15_000;
 let pushLocale: PushLocale = 'en';
 let candidateTimer: ReturnType<typeof setTimeout> | null = null;
+let generationQueue: Promise<void> = Promise.resolve();
+
+/** Serialize CacheStorage state decisions without keeping network or client work in the queue. */
+function withGeneration<T>(decide: () => Promise<T>): Promise<T> {
+	const result = generationQueue.then(decide);
+	generationQueue = result.then(() => {}, () => {});
+	return result;
+}
+
 
 async function readGenerationState(): Promise<ShellGenerationState> {
 	const cache = await caches.open(SHELL_STATE_CACHE);
@@ -78,12 +87,14 @@ async function installCandidate(): Promise<void> {
 			}
 			await cache.put(member.path, response);
 		}
-		const state = reduceShellGenerationState(await readGenerationState(), {
-			type: 'installed',
-			buildId: version,
-			members: manifest.members.map((member) => member.path),
+		await withGeneration(async () => {
+			const state = reduceShellGenerationState(await readGenerationState(), {
+				type: 'installed',
+				buildId: version,
+				members: manifest.members.map((member) => member.path),
+			});
+			await writeGenerationState(state);
 		});
-		await writeGenerationState(state);
 	} catch (error) {
 		await caches.delete(CANDIDATE_CACHE);
 		throw error;
@@ -98,59 +109,87 @@ async function cleanupShellCaches(state: ShellGenerationState): Promise<void> {
 		.map((name) => caches.delete(name)));
 }
 
-async function notifyWindows(message: unknown): Promise<void> {
-	const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
-	for (const client of clients) client.postMessage(message);
+type GenerationDecision = { state: ShellGenerationState; failed: boolean };
+
+function isInstalledCandidate(state: ShellGenerationState): boolean {
+	return state.candidateBuildId === version && state.generations[version]?.buildId === version;
 }
 
-async function failCandidate(state: ShellGenerationState): Promise<ShellGenerationState> {
-	const failed = reduceShellGenerationState(state, { type: 'failed', buildId: version });
-	await writeGenerationState(failed);
-	await caches.delete(CANDIDATE_CACHE);
-	await cleanupShellCaches(failed);
-	await notifyWindows({
-		type: 'SETJOIN_CANDIDATE_FAILED',
-		protocolVersion: SHELL_PROTOCOL_VERSION,
-		buildId: version,
-		previousBuildId: failed.currentBuildId,
-	});
-	if (failed.currentBuildId) {
-		const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
-		for (const client of clients) {
-			if ('navigate' in client) await (client as WindowClient).navigate(client.url);
-		}
-	}
-	return failed;
-}
-
-async function expireCandidateIfNeeded(state: ShellGenerationState): Promise<ShellGenerationState> {
-	if (state.candidateBuildId !== version || !candidateExpired(state, Date.now(), CANDIDATE_ACK_TIMEOUT_MS)) {
-		return state;
-	}
-	if (candidateTimer) clearTimeout(candidateTimer);
+function clearCandidateTimeout(): void {
+	if (candidateTimer !== null) clearTimeout(candidateTimer);
 	candidateTimer = null;
-	return failCandidate(state);
 }
 
 function scheduleCandidateTimeout(state: ShellGenerationState): void {
-	if (candidateTimer) clearTimeout(candidateTimer);
-	candidateTimer = null;
-	if (state.candidateBuildId !== version) return;
-	const activatedAt = state.candidateActivatedAtMs;
-	const remaining = typeof activatedAt === 'number' && Number.isFinite(activatedAt)
-		? Math.max(0, activatedAt + CANDIDATE_ACK_TIMEOUT_MS - Date.now())
-		: 0;
-	candidateTimer = setTimeout(() => { void failUnacknowledgedCandidate(); }, remaining);
+	if (!isInstalledCandidate(state) || state.candidateActivatedAtMs === null || candidateTimer !== null) return;
+	const remaining = Math.max(0, state.candidateActivatedAtMs + CANDIDATE_ACK_TIMEOUT_MS - Date.now());
+	const timer = setTimeout(() => {
+		void withGeneration(async () => {
+			if (candidateTimer !== timer) return null;
+			candidateTimer = null;
+			// An early timer rechecks the persisted deadline and schedules the remainder.
+			return updateGeneration();
+		}).then((decision) => recoverFailedCandidate(decision)).catch(() => {});
+	}, remaining);
+	candidateTimer = timer;
 }
 
-async function failUnacknowledgedCandidate(): Promise<void> {
-	const before = await readGenerationState();
-	const state = await expireCandidateIfNeeded(before);
-	if (state.candidateBuildId === version) {
-		// setTimeout may fire a few milliseconds early. Persisted wall-clock
-		// evidence remains authoritative and the next check is rescheduled.
-		scheduleCandidateTimeout(state);
+// Call only in the generation queue. Cache cleanup follows each committed transition.
+async function updateGeneration(phase: 'check' | 'activate' | 'claimed' | 'mounted' = 'check'): Promise<GenerationDecision> {
+	let state = await readGenerationState();
+	if (phase === 'activate' && isInstalledCandidate(state) && state.candidateActivatedAtMs === null) {
+		const activatedAtMs = Date.now();
+		if (Number.isFinite(activatedAtMs)) {
+			state = reduceShellGenerationState(state, { type: 'activated', buildId: version, activatedAtMs });
+			await writeGenerationState(state);
+		}
 	}
+
+	if (state.candidateBuildId === version &&
+		(!isInstalledCandidate(state) || state.failedBuildId === version ||
+			candidateExpired(state, Date.now(), CANDIDATE_ACK_TIMEOUT_MS))) {
+		state = reduceShellGenerationState(state, { type: 'failed', buildId: version });
+		await writeGenerationState(state);
+		clearCandidateTimeout();
+		// Retained state is authoritative if a cache is already missing or cannot be removed.
+		await cleanupShellCaches(state).catch(() => {});
+		return { state, failed: true };
+	}
+	if (phase === 'mounted' && isInstalledCandidate(state)) {
+		state = reduceShellGenerationState(state, { type: 'mounted', buildId: version });
+		await writeGenerationState(state);
+		clearCandidateTimeout();
+		await cleanupShellCaches(state).catch(() => {});
+	} else if (phase === 'claimed') {
+		await cleanupShellCaches(state).catch(() => {});
+	}
+	scheduleCandidateTimeout(state);
+	return { state, failed: false };
+}
+
+async function recoverFailedCandidate(decision: GenerationDecision | null, navigate = true): Promise<void> {
+	if (!decision?.failed) return;
+	const { state } = decision;
+	const previousBuildId = [state.currentBuildId, state.previousBuildId].find((id) =>
+		id && id !== version && state.generations[id]?.acknowledged) ?? null;
+	const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: false }).catch(() => []);
+	await Promise.allSettled(clients.map(async (client) => {
+		try {
+			client.postMessage({
+				type: 'SETJOIN_CANDIDATE_FAILED',
+				protocolVersion: SHELL_PROTOCOL_VERSION,
+				buildId: version,
+				previousBuildId,
+			});
+		} catch { /* The document may already have closed. */ }
+		if (navigate && previousBuildId && 'navigate' in client) {
+			await (client as WindowClient).navigate(client.url);
+		}
+	}));
+}
+
+function keepRecovery(event: ExtendableEvent, decision: Promise<GenerationDecision | null>, navigate = true): void {
+	event.waitUntil(decision.then((committed) => recoverFailedCandidate(committed, navigate), () => {}));
 }
 
 sw.addEventListener('message', (event) => {
@@ -172,16 +211,9 @@ sw.addEventListener('message', (event) => {
 		data.protocolVersion === SHELL_PROTOCOL_VERSION &&
 		data.buildId === version
 	) {
-		event.waitUntil((async () => {
-			const current = await readGenerationState();
-			const checked = await expireCandidateIfNeeded(current);
-			if (checked.candidateBuildId !== version) return;
-			const state = reduceShellGenerationState(checked, { type: 'mounted', buildId: version });
-			await writeGenerationState(state);
-			await cleanupShellCaches(state);
-			if (candidateTimer) clearTimeout(candidateTimer);
-			candidateTimer = null;
-		})());
+		const decision = withGeneration(() => updateGeneration('mounted'));
+		event.waitUntil(decision);
+		keepRecovery(event, decision);
 	}
 });
 
@@ -192,23 +224,20 @@ sw.addEventListener('install', (e) => {
 	e.waitUntil(installCandidate());
 });
 
-sw.addEventListener('activate', (e) => {
-	e.waitUntil((async () => {
-		await sw.clients.claim();
-		let state = await readGenerationState();
-		// The acknowledgement clock starts only after activation. A candidate may
-		// wait safely behind an active compose/upload/meeting for an unbounded
-		// period without being mistaken for a failed mounted shell.
-		if (state.candidateBuildId === version && !Number.isFinite(state.candidateActivatedAtMs)) {
-			state = reduceShellGenerationState(state, {
-				type: 'activated', buildId: version, activatedAtMs: Date.now(),
-			});
-			await writeGenerationState(state);
+sw.addEventListener('activate', (event) => {
+	const activation = withGeneration(() => updateGeneration('activate')).then(async (decision) => {
+		const { state } = decision;
+		if (state.failedBuildId === version || (!isInstalledCandidate(state) && state.currentBuildId !== version)) {
+			return decision;
 		}
-		state = await expireCandidateIfNeeded(state);
-		await cleanupShellCaches(state);
-		scheduleCandidateTimeout(state);
-	})());
+		// The installed candidate's activation time is durable before a client can send a GET or mounted ACK.
+		await sw.clients.claim();
+		return withGeneration(() => updateGeneration('claimed'));
+	});
+	event.waitUntil(activation);
+	// The activation lifetime can block navigation dispatch. Announce any committed failure here;
+	// navigations after activation can use the retained shell.
+	keepRecovery(event, activation, false);
 });
 
 /**
@@ -226,49 +255,79 @@ export function shouldServeShell(request: Request): boolean {
 	return true;
 }
 
-sw.addEventListener('fetch', (e) => {
-	const url = new URL(e.request.url);
+async function matchShell(request: Request, state: ShellGenerationState, shellFallback = false): Promise<Response | undefined> {
+	const builds = shellFallback
+		? [state.candidateBuildId, state.currentBuildId, state.previousBuildId]
+		: retainedMemberBuilds(state, new URL(request.url).pathname);
+	for (const buildId of builds) {
+		if (!buildId || buildId === state.failedBuildId) continue;
+		const options = { cacheName: shellCacheName(buildId) };
+		const hit = await caches.match(request, options) ??
+			(shellFallback ? await caches.match('/index.html', options) : undefined);
+		if (hit) return hit;
+	}
+}
+
+sw.addEventListener('fetch', (event) => {
+	const { request } = event;
+	const url = new URL(request.url);
 	if (url.origin !== location.origin) return; // let cross-origin pass through untouched
 
-	// Navigation fallback is generation-specific. Never search all CacheStorage:
-	// that could mix an old HTML shell with a new executable graph.
-	if (shouldServeShell(e.request)) {
-		e.respondWith((async () => {
-			const state = await expireCandidateIfNeeded(await readGenerationState());
+	if (shouldServeShell(request)) {
+		const checked = withGeneration(() => updateGeneration());
+		keepRecovery(event, checked);
+		const result = checked.then(async ({ state }) => {
 			if (state.failedBuildId !== version) {
-				try { return await fetch(e.request); } catch { /* exact retained fallback below */ }
+				try { return { response: await fetch(request), decision: null }; } catch { /* exact retained fallback below */ }
 			}
-			for (const buildId of [state.candidateBuildId, state.currentBuildId, state.previousBuildId]) {
-				if (!buildId) continue;
-				const cache = await caches.open(shellCacheName(buildId));
-				const hit = await cache.match(e.request) ?? await cache.match('/index.html');
-				if (hit) return hit;
-			}
-			throw new Error('validated shell generation is unavailable');
-		})());
+			return withGeneration(async () => {
+				const decision = await updateGeneration();
+				return { response: await matchShell(request, decision.state, true), decision };
+			});
+		});
+		keepRecovery(event, result.then(({ decision }) => decision));
+		event.respondWith(result.then(({ response }) => {
+			if (!response) throw new Error('validated shell generation is unavailable');
+			return response;
+		}));
 		return;
 	}
-	if (e.request.method !== 'GET') return;
-	e.respondWith((async () => {
-		const state = await expireCandidateIfNeeded(await readGenerationState());
-		const retainedPaths = Object.values(state.generations).flatMap((generation) => generation.members);
-		const allowlist = new Set([...PUBLIC_ASSETS, ...retainedPaths]);
-		const strategy = chooseStrategy(url, e.request.method, allowlist);
-		if (strategy !== 'cache-first') return fetch(e.request);
+	if (request.method !== 'GET') return;
 
-		for (const buildId of retainedMemberBuilds(state, url.pathname)) {
-			const hit = await (await caches.open(shellCacheName(buildId))).match(e.request);
-			if (hit) return hit;
-		}
-
-		const response = await fetch(e.request);
-		const writeBuildId = state.candidateBuildId === version || state.currentBuildId === version ? version : null;
-		if (writeBuildId && PUBLIC_ASSETS.has(url.pathname) && response.ok && response.type !== 'opaque') {
-			await (await caches.open(shellCacheName(writeBuildId))).put(e.request, response.clone());
-		}
-		return response;
-	})());
+	const checked = withGeneration(async () => {
+		const decision = await updateGeneration();
+		const allowlist = new Set([
+			...PUBLIC_ASSETS,
+			...Object.values(decision.state.generations).flatMap((generation) => generation.members),
+		]);
+		const cacheable = chooseStrategy(url, request.method, allowlist) === 'cache-first';
+		return { decision, cacheable, hit: cacheable ? await matchShell(request, decision.state) : undefined };
+	});
+	keepRecovery(event, checked.then(({ decision }) => decision));
+	const result = checked.then(async ({ cacheable, hit }) => {
+		if (hit) return { response: hit, copy: null };
+		const response = await fetch(request);
+		const copy = cacheable && PUBLIC_ASSETS.has(url.pathname) && response.ok && response.type !== 'opaque'
+			? response.clone()
+			: null;
+		return { response, copy };
+	});
+	event.respondWith(result.then(({ response }) => response));
+	event.waitUntil(result.then(async ({ copy }) => {
+		if (!copy) return;
+		const { decision, cache } = await withGeneration(async () => {
+			const decision = await updateGeneration();
+			const { state } = decision;
+			const eligible = state.failedBuildId !== version &&
+				(isInstalledCandidate(state) || state.currentBuildId === version);
+			const cache = eligible && await caches.has(CANDIDATE_CACHE) ? await caches.open(CANDIDATE_CACHE) : null;
+			return { decision, cache };
+		});
+		// The open handle cannot recreate a named cache if expiry deletes it while this body streams.
+		await Promise.allSettled([recoverFailedCandidate(decision), cache?.put(request, copy)]);
+	}).catch(() => {}));
 });
+
 
 // ── Web Push (QoL #9) ──────────────────────────────────────────────────────
 // Server payload shape for a new-mail push. Other push `type`s (e.g. the

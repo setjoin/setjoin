@@ -190,7 +190,16 @@ rejects the key so the separation-of-duty invariant cannot be bypassed.
   mount-acknowledgement clock starts only when the worker activates, survives
   worker termination, and fails closed on absent/rolled-back time evidence.
   Candidate plus current/previous acknowledged generations are explicit, and
-  one bounded recovery attempt prevents reload loops. Offline user data remains
+  one bounded recovery attempt prevents reload loops. The worker persists the activation timestamp before claiming clients.
+  Fetch, mount and timeout handlers serialize their state checks and writes.
+  They release the queue before network requests or window navigation. The
+  page acknowledges its painted build once per controller, even if control
+  arrives after paint. A requested upgrade leaves the acknowledgement to the
+  reloaded document. Expiry commits once and keeps a previously acknowledged
+  shell available while the worker notifies controlled windows. A late public
+  response cannot reopen a failed generation. [Lifecycle tests](src/service-worker.lifecycle.test.ts)
+  exercise interrupted activation, stalled timers, storage failure and recovery.
+  Offline user data remains
   owned by the encrypted/native or IndexedDB JMAP offline paths, never the shell
   cache.
 - **Connectivity-aware attachment transfer (E3 foundation):**
@@ -1192,7 +1201,7 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 ## 7. Child DOX Index
 
 - `DESIGN.md` — the **design contract** for this area: ratifies the M0–M9 decisions (flat-over-glass, indigo-only accent `#4A50D0`, the 4px grid, IBM Plex Sans plus system-first CJK and physically sharded self-hosted Noto fallback, the dot+colour+icon status convention, the AA `--text-caption` rule, the documented inline-style exceptions, and the token-only contract extended to spacing). The "why" behind `src/lib/theme/`.
-- [Browser checks](e2e/DOX.md) cover isolated user sessions, the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases and gated evidence.
+- [Browser checks](e2e/DOX.md) cover isolated user sessions, the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery](e2e/DOX.md#stack), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
 - [UI primitives](src/lib/components/ui/DOX.md) define keyboard regions, focus behavior and dialog contrast during entry. Mail rows keep their independent controls inside the gridcell.
 - `src/lib/components/ui/AGENTS.md` — the setjoin UI primitive library (`src/lib/components/ui/`): Button, IconButton, Input, Select, Checkbox, Switch, Radio, Textarea, Tag, Badge, Avatar, Card, Tabs, SidebarItem, Menu, Tooltip, Resizer, SplitPane, Dialog, ConfirmDestructive, Toast/toast service, Spinner, ListSkeleton, Progress, EmptyState, Pagination, DateTimePicker, Table, Slider, plus helper modules (avatarHash, tag colors, table sort, pagination math, splitMath, datetime utils, tooltipPosition, toasts service). Token-only styling, scoped styles, Vitest tests.
 - `src/lib/components/mail/` — M3 mail-kit presentational components: `MailRow` (3-line row + hover action cluster), `MailSidebar` (7 fixed views + tag tree), `MessageList` (threaded/flat list shell), `ReadingPane` (toolbar + body + inline reply), `MessageCard` (one collapsible conversation card; owns body render + attachment preview dialog), `SenderCard` (sender people-pane popover). Built on M1 primitives; emit intent via callbacks; receive all data via props.

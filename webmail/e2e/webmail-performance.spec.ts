@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from './fixtures/test';
-
+import { reloadAfterServiceWorkerControl } from './helpers';
 import { AUTH_FILE_USER } from './fixtures/test-data';
 
 const PRODUCT_MARKS = [
@@ -74,7 +74,7 @@ test.describe('@user @performance real Go-gateway readiness', () => {
 		const observedHeaders: Array<Record<string, string>> = [];
 		const results: PageSample[] = [];
 		for (let ordinal = -warmups; ordinal < samples; ordinal += 1) {
-			const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 } });
+			const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 }, serviceWorkers: 'allow' });
 			const page = await newPublicContext(context, 'en');
 			page.on('response', async (response) => {
 				if (response.url().includes('/_app/immutable/') && /\.(?:js|css)(?:\?|$)/.test(response.url())) {
@@ -87,7 +87,7 @@ test.describe('@user @performance real Go-gateway readiness', () => {
 			await waitForMark(page, 'public-interactive');
 			if (ordinal >= 0) results.push(await collectSample(page, 'public-login-cold-en', ordinal));
 
-			await page.reload({ waitUntil: 'load' });
+			await reloadForWarmSample(page);
 			await waitForMark(page, 'public-interactive');
 			if (ordinal >= 0) results.push(await collectSample(page, 'public-login-warm-en', ordinal));
 			if (ordinal === 0) {
@@ -134,7 +134,7 @@ test.describe('@user @performance real Go-gateway readiness', () => {
 			await expect(page.locator('.sj-inbox')).toBeVisible();
 			if (ordinal >= 0) results.push(await collectSample(page, 'inbox-cold', ordinal));
 
-			await page.reload({ waitUntil: 'load' });
+			await reloadForWarmSample(page);
 			await waitForMark(page, 'shell-visible');
 			await waitForMark(page, 'inbox-list-visible');
 			await waitForMark(page, 'inbox-interactive');
@@ -162,3 +162,12 @@ test.describe('@user @performance real Go-gateway readiness', () => {
 		await testInfo.attach('cache-audit.json', { body: JSON.stringify(cacheAudit, null, 2), contentType: 'application/json' });
 	});
 });
+
+async function reloadForWarmSample(page: Page): Promise<void> {
+	await page.waitForFunction(async () => {
+		const registration = await navigator.serviceWorker?.getRegistration();
+		return registration?.active?.state === 'activated';
+	});
+	await reloadAfterServiceWorkerControl(page);
+	expect(await page.evaluate(() => navigator.serviceWorker.controller?.state)).toBe('activated');
+}

@@ -39,23 +39,29 @@ export function installServiceWorkerGenerationCoordinator(
 	initiallySafe = true,
 ): ServiceWorkerGenerationCoordinator {
 	if (!('serviceWorker' in navigator)) return { setSafeToActivate() {}, dispose() {} };
+	const serviceWorker = navigator.serviceWorker;
 	let safe = initiallySafe;
 	let disposed = false;
+	let painted = false;
+	const acknowledgedControllers = new WeakSet<ServiceWorker>();
 	let activatingBuildId: string | null = null;
 	let registration: ServiceWorkerRegistration | null = null;
 
 	const acknowledgeMounted = () => {
-		if (disposed || !('serviceWorker' in navigator)) return;
-		navigator.serviceWorker.controller?.postMessage({
+		if (disposed || !painted || activatingBuildId) return;
+		const controller = serviceWorker.controller;
+		if (!controller || acknowledgedControllers.has(controller)) return;
+		controller.postMessage({
 			type: 'SETJOIN_SHELL_MOUNTED',
 			protocolVersion: SHELL_PROTOCOL_VERSION,
 			buildId: currentBuildId,
 		});
+		acknowledgedControllers.add(controller);
 	};
 
 	const maybeActivate = async () => {
 		if (disposed || !safe || document.visibilityState !== 'visible' || focusedWorkIsUnsafe()) return;
-		registration ??= (await navigator.serviceWorker.getRegistration()) ?? null;
+		registration ??= (await serviceWorker.getRegistration()) ?? null;
 		const waiting = registration?.waiting;
 		if (!waiting) return;
 		const buildId = await candidateBuildId();
@@ -71,7 +77,11 @@ export function installServiceWorkerGenerationCoordinator(
 	const onStateChange = () => { void maybeActivate(); };
 	const onUpdateFound = () => registration?.installing?.addEventListener('statechange', onStateChange);
 	const onControllerChange = () => {
-		if (!activatingBuildId) return;
+		if (disposed || !serviceWorker.controller) return;
+		if (!activatingBuildId) {
+			acknowledgeMounted();
+			return;
+		}
 		const key = `setjoin-sw-reload-v1:${activatingBuildId}`;
 		if (sessionStorage.getItem(key) === '1') return;
 		sessionStorage.setItem(key, '1');
@@ -79,16 +89,21 @@ export function installServiceWorkerGenerationCoordinator(
 	};
 	const onPotentialSafeBoundary = () => { void maybeActivate(); };
 
-	void navigator.serviceWorker.ready.then((ready) => {
+	void serviceWorker.ready.then((ready) => {
 		if (disposed) return;
 		registration = ready;
 		registration.addEventListener('updatefound', onUpdateFound);
 		// Two frames mean the Svelte tree has committed, painted, and reached the
 		// useful-shell acknowledgement point for this exact executable build.
-		requestAnimationFrame(() => requestAnimationFrame(acknowledgeMounted));
+		requestAnimationFrame(() => {
+			requestAnimationFrame(() => {
+				painted = true;
+				acknowledgeMounted();
+			});
+		});
 		void maybeActivate();
 	});
-	navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+	serviceWorker.addEventListener('controllerchange', onControllerChange);
 	document.addEventListener('visibilitychange', onPotentialSafeBoundary);
 	document.addEventListener('focusout', onPotentialSafeBoundary);
 
@@ -101,7 +116,7 @@ export function installServiceWorkerGenerationCoordinator(
 			disposed = true;
 			registration?.removeEventListener('updatefound', onUpdateFound);
 			registration?.installing?.removeEventListener('statechange', onStateChange);
-			navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+			serviceWorker.removeEventListener('controllerchange', onControllerChange);
 			document.removeEventListener('visibilitychange', onPotentialSafeBoundary);
 			document.removeEventListener('focusout', onPotentialSafeBoundary);
 		},

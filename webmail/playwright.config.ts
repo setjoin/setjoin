@@ -12,6 +12,12 @@ const JSON_REPORTER: ['json', { outputFile: string }] = process.env.PLAYWRIGHT_J
 
 export default defineConfig({
   testDir: './e2e',
+  // Keep separately run Node unit tests out of Playwright discovery.
+  testIgnore: [
+    '**/e2e/scripts/check-complete-browser-evidence.test.mjs',
+    '**/e2e/scripts/static-spa-server.test.mjs',
+    '**/e2e/scripts/summarize-browser-complete.test.mjs',
+  ],
   outputDir: './test-results/playwright-artifacts',
   // Visual baselines intentionally omit the host OS. The release browser lane
   // may execute on macOS, a supported Ubuntu host, or through the version-
