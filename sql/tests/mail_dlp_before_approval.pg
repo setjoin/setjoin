@@ -9,7 +9,7 @@
 -- Seed IDs: 95600 (domain), 95601..95603 (users), 95611..95612 (mailboxes) — isolated from other fixtures.
 
 BEGIN;
-SELECT plan(82);
+SELECT plan(92);
 
 INSERT INTO public.domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES
   (95600, 'dlp843.test', TRUE);
@@ -52,7 +52,7 @@ SELECT sending_sent_today AS base_quota, jmap_email_state AS base_state FROM mai
 SELECT count(*)::int AS base_intents FROM notify_intents WHERE channel = 'approval_created' \gset
 SELECT count(*)::int AS base_webhooks FROM webhook_publications WHERE event_type = 'mail.sent' \gset
 
--- 1-3: Clean external control produces 1 pending approval_request and 1 approval_created notify_intent.
+-- Clean external control produces 1 pending approval_request and 1 approval_created notify_intent.
 SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
 SELECT set_config('app.webhook_envelope_rcpts', '["clean@outside.example"]', TRUE);
 SELECT is(
@@ -72,7 +72,7 @@ SELECT is((SELECT count(*)::int FROM notify_intents WHERE channel = 'approval_cr
 DELETE FROM notify_intents WHERE channel = 'approval_created' AND (payload::jsonb->>'request_id')::bigint = :ctrl_req;
 DELETE FROM approval_requests WHERE id = :ctrl_req;
 
--- 4-11: Blocked SMTP external send (body + Bcc-only) raises BZ005 and leaves ZERO side effects.
+-- Blocked SMTP external send (body + Bcc-only) raises BZ005 and leaves ZERO side effects.
 SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
 SELECT set_config('app.webhook_envelope_rcpts', '["bcconly@outside.example"]', TRUE);
 SELECT throws_ok(
@@ -88,7 +88,7 @@ SELECT is((SELECT count(*)::int FROM outbound_queue_hot WHERE mailbox_id = 95611
 SELECT is((SELECT count(*)::int FROM webhook_publications WHERE event_type = 'mail.sent') - :base_webhooks::int, 0, 'DLP block creates zero webhook publications');
 SELECT is((SELECT count(*)::int FROM dlp_violations WHERE mailbox_id = 95611), 0, 'DLP block rolls back dlp_violations cleanly');
 
--- 12-14: Blocked JMAP immediate submission appears in notCreated, zero heldForApproval, and leaves draft intact.
+-- Blocked JMAP immediate submission appears in notCreated, zero heldForApproval, and leaves draft intact.
 INSERT INTO public.messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
     to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at, is_draft)
 VALUES (95620, 95611, (SELECT id FROM tags WHERE mailbox_id=95611 AND name='Drafts'),
@@ -114,7 +114,7 @@ SELECT ok(
 SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id = 95611 AND id = 95620 AND is_draft), 1, 'JMAP blocked submission preserves draft');
 SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601), 0, 'JMAP blocked submission creates zero approval requests');
 
--- 15-17: Source-bound attachment-only block + cross-mailbox / wrong-received_at source rejection.
+-- Source-bound attachment-only block + cross-mailbox / wrong-received_at source rejection.
 INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type)
 VALUES (repeat('b1', 32), 'att-exe-blob', 50, 'application/octet-stream'),
        (repeat('b2', 32), 'att-other-blob', 50, 'application/octet-stream');
@@ -163,7 +163,7 @@ DELETE FROM notify_intents
    );
 DELETE FROM approval_requests WHERE requester_user_id = 95601;
 
--- 18-20: Precedence: BZ002 (mailbox auth), BZ003 (from auth), BZ004 (quota) fire BEFORE BZ005 (DLP).
+-- Precedence: BZ002 (mailbox auth), BZ003 (from auth), BZ004 (quota) fire BEFORE BZ005 (DLP).
 SELECT throws_ok(
   $$SELECT send(95603, 95611, 'ref-p1', '<p1@dlp843.test>', 'sender@dlp843.test',
       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
@@ -182,7 +182,7 @@ SELECT throws_ok(
   'BZ004', NULL, 'daily quota (BZ004) takes precedence over DLP (BZ005)');
 UPDATE public.mailboxes SET sending_sent_today = :base_quota::int WHERE id = 95611;
 
--- 21-25: Independent controls (disabled DLP, skip_dlp GUC, disabled approval, local-only, nonmatching approval domain).
+-- Independent controls (disabled DLP, skip_dlp GUC, disabled approval, local-only, nonmatching approval domain).
 UPDATE public.feature_toggles SET enabled = FALSE WHERE key = 'feature.dlp';
 SELECT is(
   send(95601, 95611, 'ref-dlpoff', '<dlpoff@dlp843.test>', 'sender@dlp843.test',
@@ -224,7 +224,20 @@ SELECT throws_ok(
       'TOPSECRET843', NULL, NULL, 'body', NULL, 100, FALSE, NULL)$$,
   'BZ005', NULL, 'nonmatching external domain policy still blocks via DLP');
 
--- 26-29: Encrypted content: pre-review block, then warning hold (no hold violation row) -> approve -> 1 warn + NULL Sent body!
+-- A clean Cc-only external submission reaches the approval matcher.
+SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
+SELECT set_config('app.webhook_envelope_rcpts', '["user@unmatched.example"]', TRUE);
+SELECT isnt(
+  send(95601, 95611, 'ref-unmatched', '<unmatched@dlp843.test>', 'sender@dlp843.test',
+       '[]'::jsonb, '[{"email":"user@unmatched.example"}]'::jsonb, '[]'::jsonb,
+       'Clean Cc', NULL, NULL, 'ordinary text', NULL, 100, FALSE, NULL),
+  NULL::bigint, 'eligible Cc outside the approval domain sends immediately');
+SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601),
+  0, 'no hold for a nonmatching approval policy');
+SELECT is((SELECT count(*)::int FROM outbound_queue_hot WHERE mailbox_id = 95611
+            AND message_id = '<unmatched@dlp843.test>'), 1, 'unmatched Cc queues once');
+
+-- Encrypted content: pre-review block, then warning hold (no hold violation row) -> approve -> 1 warn + NULL Sent body!
 SELECT throws_ok(
   $$SELECT send(95601, 95611, 'ref-enc-blk', '<encblk@dlp843.test>', 'sender@dlp843.test',
       '[{"email":"ext@outside.example"}]'::jsonb, '[]'::jsonb, '[]'::jsonb,
@@ -254,7 +267,7 @@ SELECT ok((SELECT body_text IS NULL AND body_html IS NULL AND crypto_type = 'smi
            FROM messages WHERE mailbox_id = 95611 AND message_id = '<encwarn@dlp843.test>'),
   'approved encrypted send preserves NULL Sent body_text/body_html');
 
--- 30-38: Encrypted approved replay checks cleartext if policy upgraded to block before release, AND append_footer block rolls back + retries cleanly.
+-- Encrypted approved replay checks cleartext if policy upgraded to block before release, AND append_footer block rolls back + retries cleanly.
 SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
 SELECT set_config('app.webhook_envelope_rcpts', '["footer@outside.example"]', TRUE);
 SELECT is(
@@ -272,7 +285,9 @@ VALUES (NULL, 'Add secret footer', TRUE, 1, 'server', TRUE,
         '[{"type":"append_footer","params":{"text":"TOPSECRET843"}}]'::jsonb)
 RETURNING id AS footer_rule \gset
 
-SELECT sending_sent_today AS pre_retry_quota FROM mailboxes WHERE id = 95611 \gset
+SELECT sending_sent_today AS pre_retry_quota, jmap_email_state AS pre_retry_state
+  FROM mailboxes WHERE id = 95611 \gset
+SELECT count(*)::int AS pre_retry_reqs FROM approval_requests WHERE requester_user_id = 95601 \gset
 SELECT count(*)::int AS pre_retry_pubs FROM webhook_publications WHERE event_type = 'mail.sent' \gset
 
 SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''try'')', :footer_req),
@@ -280,6 +295,17 @@ SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''appro
 SELECT is((SELECT status FROM approval_requests WHERE id = :footer_req), 'pending', 'blocked footer release keeps request pending');
 SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601 AND status = 'pending'), 1, 'blocked release creates no second request');
 SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id = 95611), :pre_retry_quota::int, 'blocked footer release charges zero quota');
+
+SELECT is((SELECT count(*)::int FROM approval_requests WHERE requester_user_id = 95601),
+  :pre_retry_reqs::int, 'a blocked footer cannot create a replacement request in any state');
+SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id = 95611 AND message_id = '<footer@dlp843.test>'),
+  0, 'blocked footer leaves no Sent copy');
+SELECT is((SELECT count(*)::int FROM outbound_queue_hot WHERE mailbox_id = 95611 AND message_id = '<footer@dlp843.test>'),
+  0, 'blocked footer leaves no queued delivery');
+SELECT is((SELECT count(*)::int FROM webhook_publications WHERE event_type = 'mail.sent'),
+  :pre_retry_pubs::int, 'blocked footer publishes no mail.sent event');
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id = 95611),
+  :pre_retry_state::bigint, 'blocked footer preserves Email state');
 
 -- Also confirm encrypted held send cannot hide WARNME843 when a new block policy targets WARNME843!
 SELECT set_config('app.webhook_origin', 'smtp_submission', TRUE);
@@ -301,7 +327,12 @@ SELECT is((SELECT count(*)::int FROM webhook_publications WHERE event_type = 'ma
 SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''repeat'')', :footer_req),
   'BZ108', NULL, 'repeated approval on applied request rejects without duplicate send');
 
--- 44-64: Deferred block (zero outbound_queue), statement_timeout preservation (1234ms),
+SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id = 95611 AND message_id = '<footer@dlp843.test>'),
+  1, 'eligible retry and repeated decision leave exactly one Sent copy');
+SELECT is((SELECT count(*)::int FROM outbound_queue_hot WHERE mailbox_id = 95611 AND message_id = '<footer@dlp843.test>'),
+  1, 'eligible retry and repeated decision leave exactly one queued delivery');
+
+-- Deferred block (zero outbound_queue), statement_timeout preservation (1234ms),
 -- post-hold quarantine & notify_admin firing once on approval, snapshotted JMAP attachment replay
 -- after draft deletion, SMTP attachment GUC enforcement, and setjoin_app spoof rejection.
 UPDATE public.mailboxes SET sending_quota_day = 50 WHERE id = 95611;
