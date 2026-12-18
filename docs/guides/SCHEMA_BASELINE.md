@@ -45,7 +45,8 @@ to the previous V340 catalog. A post-cut release needs its own identity.
    partitions needed for the installation month and the next month.
 4. For a signed install the owner records V001 and its source digest in
    `schema_migration_evidence` in the same transaction. The fresh
-   installer applies later steps in order, grants privileges on the\n   bootstrap objects and reruns all canonical SQL
+   installer applies later steps in order, grants privileges on the
+   bootstrap objects and reruns all canonical SQL
    through the [fixed-point loader](../../scripts/reload-reducers.sh).
    The final [role pass](../../scripts/provision-roles.sql) restores grants.
    Test fixtures are loaded only in the disposable test path.
@@ -96,7 +97,9 @@ The cut used a pristine PG17.12 dump. A separate scratch database traced
 the full PostgreSQL signatures actually defined by reducer replay. All
 1,363 such definitions were removed from the dump. Canonical dependencies
 for checks, indexes, triggers, policies and grants load from the SQL
-tree. The loader checks grants for recovery and approval routines before\nreplay so an incomplete bootstrap cannot be hidden by later loading.\nThe historical boolean expressions were reconstructed from the
+tree. The loader checks grants for recovery and approval routines before
+replay so an incomplete bootstrap cannot be hidden by later loading.
+The historical boolean expressions were reconstructed from the
 original range and array checks to preserve the server's parse trees.
 Explicit partition constraint names preserve PG18 catalog identity.
 
