@@ -64,11 +64,14 @@ async fn record_worm_and_complete(
     }
     // A peer can reclaim the item while the storage response is in flight,
     // before the next heartbeat. Never commit the stale worker's metadata.
-    if !WorkQueue::complete_tx(&mut tx, item_id, claim_generation, worker_id).await? {
-        tx.rollback().await?;
-        return Ok(());
+    match WorkQueue::complete_tx(&mut tx, item_id, claim_generation, worker_id).await {
+        Ok(true) => tx.commit().await?,
+        Ok(false) => tx.rollback().await?,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err.into());
+        }
     }
-    tx.commit().await?;
     Ok(())
 }
 
