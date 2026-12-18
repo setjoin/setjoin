@@ -34,7 +34,7 @@ Read `docs/standards/DATABASE_SECURITY.md` before touching a user-data query.
 - Rust: `server/AGENTS.md`; PL/pgSQL: `sql/AGENTS.md`; Svelte: `webmail/AGENTS.md`; Deployment: `deploy/AGENTS.md`; static analysis and code quality: [CODE_QUALITY.md](docs/standards/CODE_QUALITY.md).
 - Git: branch from `main`; commit/push only your branch when asked or per [subagent workflow](docs/agents/subagent-workflow.md); never push `main`; deploy only when asked; preserve unrelated dirty files.
 - Verification: run affected lanes from [Verification commands](docs/guides/VERIFICATION_COMMANDS.md) or `bash scripts/verify-all.sh list`. Missing, skipped, or flaky-after-retry cases fail; keep tests strict and fix failures you caused.
-- CI: GitHub-hosted runners only (`.github/CI-RUNNERS.md`). Only merge-queue runs `scripts/run-guards.sh`, so run standalone guards for touched areas before opening a PR. A passing known-red guard blocks until removed from `scripts/guards-known-red.txt`.
+- CI: GitHub-hosted runners only. Only merge-queue runs `scripts/run-guards.sh`, so run standalone guards for touched areas before opening a PR. A passing known-red guard blocks until removed from `scripts/guards-known-red.txt`.
 
 ## Execution environment and task cleanup
 
@@ -51,6 +51,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 
 ## Child DOX Index
 
+- [CI runners](.github/CI-RUNNERS.md#first-core-ga-server-builds) — x86_64 server checks and optional Beta builds.
 - `server/AGENTS.md` — canonical Rust server workspace (`setjoind`, `mailctl`, `asrbotd`) covering shared boot configuration, [Edge routing](server/crates/edge-contract/DOX.md), [HTTP input, byte ranges and Problem Details](server/crates/http-wire/DOX.md), [transactional reads](server/crates/pg/DOX.md#complete-query-results-760), [CalDAV writes](server/crates/domains/calendar/DOX.md#caldav-http-slice-426), protocols, authz, [JMAP submission outcomes](server/crates/domains/jmap/DOX.md#identity-and-submission-317-328-356), [agent drafts](server/crates/domains/agent/DOX.md), [MAM writes](server/crates/domains/devices/DOX.md#slice-mam-311-default-on), domain HTTP handlers and adapters, [personal rule preview](server/crates/domains/rules/DOX.md#personal-rule-preview), [deferred blob promotion](server/crates/domains/blobs/DOX.md#deferred-promotion), supervised workers, rule attribution cleanup, licence policy and [live protocol checks](server/tests/conformance/DOX.md) and [approval races](server/bins/setjoind/DOX.md#verification).
 - `sql/AGENTS.md` — canonical PostgreSQL schema/migrations, PL/pgSQL reducers, [MAM transactions](sql/DOX.md#rust-mam-data-transactions-311), [Drive checkouts](sql/DOX.md#drive-version-checkouts), [rule attribution and rescue](sql/DOX.md#rule-attribution-and-rescue), [policy replay](sql/DOX.md#policy-replay-and-protection), [authentication and threat reducers](sql/DOX.md#authentication-and-threat-reducers), [live RLS coverage](sql/DOX.md#live-rls-coverage), [webhook and mail receipts](sql/DOX.md#rust-operation-receipts-v276) and pgTAP tests.
 - `webmail/AGENTS.md` — SvelteKit webmail SPA, [task creation and refresh](webmail/DOX.md#tasks-srcroutestaskspagesvelte), Settings rule previews and exclusions, Admin Portal policy previews, UI primitives and Playwright E2E suite.
