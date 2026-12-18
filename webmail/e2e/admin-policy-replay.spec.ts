@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { APIRequestContext, Page } from '@playwright/test';
+import type { DlpPattern } from '../src/lib/admin/policy-replay';
 import { test, expect } from './fixtures/test';
 import { apiToken, loginAsAdmin, psql } from './helpers';
 
@@ -344,14 +345,25 @@ test.describe('Unsaved mail policy previews @admin', () => {
 		const path = '/api/admin/dlp/patterns';
 		const name = `Saved-${randomUUID()}`;
 		const pattern = { name, regex: `^${name}$`, severity: 'high', enabled: false };
-		const readPatterns = async () => {
+		type Stored = DlpPattern & { id: number };
+		const readPatterns = async (): Promise<Stored[]> => {
 			const response = await page.request.get(path);
 			expect(response.status()).toBe(200);
 			const rows: unknown = await response.json();
-			if (!Array.isArray(rows) || !rows.every(row => typeof row?.name === 'string')) {
-				throw new Error('Expected a complete list of DLP patterns');
-			}
-			return rows as (typeof pattern)[];
+			if (!Array.isArray(rows) || !rows.every(row =>
+				Number.isSafeInteger(row?.id) && row.id > 0 && typeof row.name === 'string'
+				&& typeof row.regex === 'string' && typeof row.severity === 'string'
+				&& typeof row.enabled === 'boolean'
+			)) throw new Error('Expected a complete list of DLP patterns');
+			expect(new Set(rows.map(row => row.id)).size).toBe(rows.length);
+			return rows;
+		};
+		// PUT replaces all rows in priority order. Only the database-assigned IDs change.
+		const expectReplacement = async (previous: Stored[], expected: DlpPattern[]) => {
+			const saved = await readPatterns();
+			expect(saved).toEqual(expected.map(row => ({ ...row, id: expect.any(Number) })));
+			const oldIds = new Set(previous.map(row => row.id));
+			expect(saved.filter(row => oldIds.has(row.id))).toEqual([]);
 		};
 
 		await loginAsAdmin(page);
@@ -379,7 +391,7 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			expect(ack.status()).toBe(200);
 			expect(ack.request().postDataJSON()).toEqual([...before, pattern]);
 			await expect(editor).toHaveCount(0);
-			expect(await readPatterns()).toEqual([...before, pattern]);
+			await expectReplacement(before, [...before, pattern]);
 
 			await page.reload();
 			await tab.click();
@@ -400,7 +412,7 @@ test.describe('Unsaved mail policy previews @admin', () => {
 			if (others.length !== current.length) {
 				const removed = await page.request.put(path, { data: others });
 				expect(removed.status()).toBe(200);
-				expect(await readPatterns()).toEqual(others);
+				await expectReplacement(current, others);
 			}
 		}
 	});

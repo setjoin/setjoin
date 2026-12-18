@@ -107,6 +107,8 @@ subjects must report two matches and one collision in both the total and
 the regex breakdown. Check limited-admin denials, cancellation of preview-only
 criteria and persisted values after editing. A separate save test reloads
 the same disabled DLP pattern and verifies that preview-only fields reset.
+The list replacement assigns fresh IDs. Check their uniqueness separately
+from the ordering, names, regexes, severities and enabled states.
 Remove only the captured transport rule and uniquely named pattern through
 the product APIs.
 
