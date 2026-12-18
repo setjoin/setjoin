@@ -647,28 +647,7 @@ async fn create(
 
 /// Read the first file named `file` and validate the entire bounded multipart body.
 async fn csv_file(r: &mut Request<Body>) -> Result<Option<Vec<u8>>, ()> {
-    use http_body_util::BodyExt;
-    const CAP: usize = 10 << 20;
-    let boundary = r
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| multer::parse_boundary(v).ok())
-        .ok_or(())?;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > CAP - bytes.len() {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let stream = futures_util::stream::once(async move {
-        Ok::<_, std::convert::Infallible>(bytes::Bytes::from(bytes))
-    });
-    let mut form = multer::Multipart::new(stream, boundary);
+    let mut form = setjoin_http_wire::input::read_multipart(r, 10 << 20).await?;
     let mut file = None;
     while let Some(field) = form.next_field().await.map_err(|_| ())? {
         let named =

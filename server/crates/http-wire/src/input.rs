@@ -65,6 +65,12 @@ pub async fn read_json_object<T: serde::de::DeserializeOwned>(
 /// Compact JSON without rounding large PostgreSQL numbers or rewriting strings.
 pub fn compact_json(raw: &str) -> Option<String> {
     serde_json::from_str::<&serde_json::value::RawValue>(raw).ok()?;
+    Some(compact_jsonb(raw))
+}
+
+/// Strip whitespace outside strings in already valid PostgreSQL JSONB text.
+/// This does no validation. Use compact_json for unverified text.
+pub fn compact_jsonb(raw: &str) -> String {
     let (mut out, mut in_str, mut esc) = (String::with_capacity(raw.len()), false, false);
     for ch in raw.chars() {
         if !in_str {
@@ -93,7 +99,7 @@ pub fn compact_json(raw: &str) -> Option<String> {
             _ => out.push(ch),
         }
     }
-    Some(out)
+    out
 }
 
 pub mod time;

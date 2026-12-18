@@ -1859,6 +1859,160 @@ async fn stress_f_post_commit_crash_promote_recover_restores_canonical() -> Resu
     Ok(())
 }
 
+/// The real claim must settle before cleanup. Even an absent blob may have a
+/// pending verification job sharing the same staging key.
+#[tokio::test]
+async fn inactive_promotion_retains_staging_for_a_delayed_sibling() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("promotion-sibling") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    let queue = setjoin_workqueue::WorkQueue::new(pool);
+    let store = ControlledStore::new();
+    let consumer = BlobPromoteConsumer::new(store.clone());
+    let digest = sha("inactive-sibling");
+    let staging = "tmp/blob-upload/6816836840aabbcc";
+    store.seed(staging, b"inactive-sibling");
+    let payload = serde_json::json!({"sha256": digest, "staging_key": staging});
+    let first = queue
+        .enqueue(&setjoin_workqueue::WorkRequest::new(
+            blob_retention::WORK_KIND_PROMOTE_RECOVER,
+            payload.clone(),
+        ))
+        .await?;
+    let sibling = queue
+        .enqueue(
+            &setjoin_workqueue::WorkRequest::new(blob_retention::WORK_KIND_PROMOTE_VERIFY, payload)
+                .with_delay(Duration::from_secs(3600)),
+        )
+        .await?;
+
+    assert_eq!(consumer.drain_once(&queue, "promotion-a", None).await?, 1);
+    let remaining = owner
+        .query(
+            "SELECT id, status FROM public.work_items WHERE id IN ($1, $2)",
+            &[&first.id, &sibling.id],
+        )
+        .await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].get::<_, i64>(0), sibling.id);
+    assert_eq!(remaining[0].get::<_, String>(1), "pending");
+    assert!(store.contains(staging));
+    assert!(store.deletes.lock().unwrap().is_empty());
+
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE public.work_items SET run_at = now() WHERE id = $1 AND status = 'pending'",
+                &[&sibling.id],
+            )
+            .await?,
+        1
+    );
+    assert_eq!(consumer.drain_once(&queue, "promotion-b", None).await?, 1);
+    assert_eq!(store.deletes.lock().unwrap().as_slice(), &[staging]);
+    assert!(!store.contains(staging));
+    assert!(!store.contains(&digest));
+    Ok(())
+}
+
+/// A malformed job is terminal. Missing staging bytes on a live blob retain
+/// the work item for a later generation, which can complete the same copy.
+#[tokio::test]
+async fn promotion_settles_invalid_and_retryable_claims_separately() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("promotion-settle") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    let queue = setjoin_workqueue::WorkQueue::new(pool);
+    let store = ControlledStore::new();
+    let consumer = BlobPromoteConsumer::new(store.clone());
+    let digest = sha("promote-me");
+    let staging = "tmp/blob-upload/abcdef0123456789";
+    owner
+        .execute(
+            "INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type)
+         VALUES ($1, $2, 10, 'application/octet-stream')",
+            &[&digest, &format!("mailblobs/{digest}")],
+        )
+        .await?;
+    let job = |key: &str| {
+        setjoin_workqueue::WorkRequest::new(
+            blob_retention::WORK_KIND_PROMOTE_RECOVER,
+            serde_json::json!({"sha256": digest, "staging_key": key}),
+        )
+    };
+    let invalid = queue.enqueue(&job("tmp/blob-upload/short")).await?;
+    let retry = queue.enqueue(&job(staging)).await?;
+    assert_eq!(
+        consumer
+            .drain_once(&queue, "promotion-a", Some(Duration::from_secs(3600)))
+            .await?,
+        2
+    );
+    let dead = owner.query_one(
+        "SELECT kind, failed_by, last_error FROM public.work_dead_letters WHERE work_item_id = $1",
+        &[&invalid.id],
+    ).await?;
+    assert_eq!(
+        dead.get::<_, String>(0),
+        blob_retention::WORK_KIND_PROMOTE_RECOVER
+    );
+    assert_eq!(dead.get::<_, String>(1), "promotion-a");
+    assert!(dead.get::<_, String>(2).contains("invalid"));
+    let pending = owner
+        .query_one(
+            "SELECT status, claim_generation, run_at > now(), locked_by IS NULL, last_error
+         FROM public.work_items WHERE id = $1",
+            &[&retry.id],
+        )
+        .await?;
+    assert_eq!(pending.get::<_, String>(0), "pending");
+    assert_eq!(pending.get::<_, i32>(1), 1);
+    assert!(pending.get::<_, bool>(2) && pending.get::<_, bool>(3));
+    assert!(pending
+        .get::<_, String>(4)
+        .contains("missing staging object"));
+    assert!(store.deletes.lock().unwrap().is_empty());
+    assert!(!store.contains(&digest));
+
+    store.seed(staging, b"promote-me");
+    assert_eq!(
+        owner
+            .execute(
+                "UPDATE public.work_items SET run_at = now() WHERE id = $1 AND status = 'pending'",
+                &[&retry.id],
+            )
+            .await?,
+        1
+    );
+    assert_eq!(consumer.drain_once(&queue, "promotion-b", None).await?, 1);
+    assert!(store.contains(&digest));
+    assert_eq!(store.deletes.lock().unwrap().as_slice(), &[staging]);
+    assert!(owner
+        .query_opt(
+            "SELECT 1 FROM public.work_items WHERE id IN ($1, $2)",
+            &[&invalid.id, &retry.id],
+        )
+        .await?
+        .is_none());
+    assert_eq!(
+        owner
+            .execute(
+                "DELETE FROM public.work_dead_letters WHERE work_item_id = $1",
+                &[&invalid.id],
+            )
+            .await?,
+        1
+    );
+    cleanup_blob(&owner, &digest).await;
+    Ok(())
+}
+
 /// Wave 2.4 Supervisor & Drain integration:
 /// 1. `WorkerSupervisor` with empty cron list still registers and claims `"blob-cleanup"`
 ///    via `ScheduleRunner` (`safe_to_release = false`, `timeout_secs = 300`).

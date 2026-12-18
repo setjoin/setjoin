@@ -84,7 +84,7 @@ fi
 
 lock_installation
 
-python3 -I - "$op" "$CATALOG_SH" "$SCRIPT_DIR/../scripts/lib-activation.py" "${SETJOIN_SOCKETS[@]}" <<'PY'
+python3 -IB - "$op" "$CATALOG_SH" "$SCRIPT_DIR/../scripts/lib-activation.py" "$SCRIPT_DIR/runtime_preflight.py" "${SETJOIN_SOCKETS[@]}" <<'PY'
 import contextlib
 import datetime as dt
 import hashlib
@@ -102,7 +102,7 @@ import tempfile
 import time
 import uuid
 
-OP, CATALOG, ACTIVATION_LIB_ARG, *SOCKETS = sys.argv[1:]
+OP, CATALOG, ACTIVATION_LIB_ARG, PREFLIGHT_LIB_ARG, *SOCKETS = sys.argv[1:]
 ROOT = Path(os.environ["INSTALL_DIR"])
 CONTAINER_ROOT = Path(os.environ["CONTAINER_OPT_DIR"])
 RELEASES = ROOT / "releases"
@@ -144,6 +144,7 @@ LEGACY_BACKUP_ENV = Path(
     else "/etc/setjoin/oci/legacy-backup.env"
 )
 _ACTIVATION_MOD = None
+_PREFLIGHT_MOD = None
 OWNER_UID = os.geteuid() if NON_ROOT_TEST else 0
 DOCKER_BIN = (
     os.environ.get("DOCKER_BIN") or shutil.which("docker") or "/usr/bin/docker"
@@ -156,7 +157,13 @@ CURL_BIN = (
     else (shutil.which("curl", path="/usr/bin:/bin:/usr/sbin:/sbin") or "/usr/bin/curl")
 )
 
-ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+ENV = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "LC_ALL": "C",
+    "COMPOSE_DISABLE_ENV_FILE": "1",
+}
+if not NON_ROOT_TEST:
+    ENV["DOCKER_HOST"] = "unix:///var/run/docker.sock"
 for key in (
     "RUNTIME_SHA256",
     "CANDIDATE_SHA256",
@@ -250,6 +257,7 @@ def unlink(path):
 
 
 def point(name, release):
+    recheck_runtime()
     path = ROOT / name
     if present(path):
         require(path.is_symlink(), f"unexpected {name} entry")
@@ -367,13 +375,61 @@ def manifest(path):
     return data
 
 
+# One controller process owns one installation lock. The shutdown observer
+# also calls ctl from a worker thread, which must see the same binding.
+_ADMITTED = None
+
+
+def validate_admitted(admitted):
+    require(isinstance(admitted, tuple) and len(admitted) == 3, "invalid runtime preflight admission")
+    cid, pid, started_at = admitted
+    require(isinstance(cid, str) and bool(re.fullmatch(r"[0-9a-f]{64}", cid)), "invalid runtime container id")
+    require(type(pid) is int and pid > 1, "invalid runtime container pid")
+    require(isinstance(started_at, str) and bool(started_at.strip()), "invalid runtime container start time")
+    return admitted
+
+
+@contextlib.contextmanager
+def bind_runtime(admitted):
+    global _ADMITTED
+    require(_ADMITTED is None, "already bound to a runtime")
+    _ADMITTED = validate_admitted(admitted)
+    try:
+        yield
+    finally:
+        _ADMITTED = None
+
+
+def admitted_runtime():
+    admitted = _ADMITTED
+    require(admitted is not None, "runtime container identity is not bound")
+    return admitted
+
+
+def admitted_cid():
+    return admitted_runtime()[0]
+
+
+def recheck_runtime():
+    preflight_lib().recheck(
+        DOCKER_BIN,
+        COMPOSE_FILE,
+        ENV["RUNTIME_SHA256"],
+        ENV["CANDIDATE_SHA256"],
+        admitted_runtime(),
+    )
+
+
 def compose_cmd(*args):
     return [DOCKER_BIN, "compose", "-f", COMPOSE_FILE, *args]
 
 
 def ctl(*args, timeout=20):
+    cid = admitted_cid()
+    if not args or args[0] not in ("show", "is-enabled"):
+        recheck_runtime()
     return sp.check_output(
-        compose_cmd("exec", "-T", "runtime", "systemctl", *args),
+        [DOCKER_BIN, "exec", cid, "systemctl", *args],
         env=ENV,
         timeout=timeout,
         text=True,
@@ -402,16 +458,20 @@ def running():
 def executable(pid, release):
     if not pid:
         return False
+    cid = admitted_cid()
+    # The service owns /proc/<pid>/exe. Container root lacks CAP_SYS_PTRACE.
     res = sp.run(
-        compose_cmd(
+        [
+            DOCKER_BIN,
             "exec",
-            "-T",
-            "runtime",
+            "--user",
+            "setjoin",
+            cid,
             "test",
             f"/proc/{pid}/exe",
             "-ef",
             f"{CONTAINER_ROOT}/releases/{release.name}/setjoind",
-        ),
+        ],
         env=ENV,
         timeout=15,
     )
@@ -677,6 +737,7 @@ def check_proof(prepared, remedy=REMEDY):
 
 
 def drain(names, prepared, pending, remedy=REMEDY):
+    recheck_runtime()
     check_proof(prepared, remedy=remedy)
     pending.update(phase="draining", recoverySetId=prepared["recoverySetId"])
     atomic(PENDING, pending)
@@ -722,6 +783,30 @@ def activation_lib():
     return mod
 
 
+def preflight_lib():
+    global _PREFLIGHT_MOD
+    if _PREFLIGHT_MOD is not None:
+        return _PREFLIGHT_MOD
+    raw_path = Path(PREFLIGHT_LIB_ARG)
+    lib_path = raw_path.parent.resolve() / raw_path.name
+    ancestry(lib_path.parent)
+    s = controlled(lib_path, allow_root_parent=NON_ROOT_TEST)
+    require(s.st_mode & 0o400 and s.st_size <= 128 * 1024, f"unreadable or oversized {lib_path}")
+    spec = importlib.util.spec_from_file_location("setjoin_runtime_preflight", lib_path)
+    require(spec is not None and spec.loader is not None, f"cannot load {lib_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        raise
+    require(callable(getattr(mod, "verify", None)), f"missing verify() in {lib_path}")
+    require(callable(getattr(mod, "recheck", None)), f"missing recheck() in {lib_path}")
+    _PREFLIGHT_MOD = mod
+    return mod
+
+
 def receive(child, event, sha, timeout, remedy=REMEDY):
     return activation_lib().receive(
         child, event, sha, timeout, require=require, parse=parse, remedy=remedy, eof_label="migrate"
@@ -729,6 +814,7 @@ def receive(child, event, sha, timeout, remedy=REMEDY):
 
 
 def send(child, event, sha):
+    recheck_runtime()
     return activation_lib().send(child, event, sha, require=require, peer_label="migrate")
 
 
@@ -784,7 +870,14 @@ def activate(data, pending, active, dest, legacy, shutdown):
 
 
 def _activate_locked(data, pending, active, dest, legacy, shutdown):
+    recheck_runtime()
     remedy = LEGACY_REMEDY if (legacy and pending["fromSchema"] < 336) else REMEDY
+
+    def confirm_pinned(*args, **kwargs):
+        res = confirm(*args, **kwargs)
+        recheck_runtime()
+        return res
+
     activation_lib().activate_locked(
         data,
         pending,
@@ -805,7 +898,7 @@ def _activate_locked(data, pending, active, dest, legacy, shutdown):
             "restore_listeners": restore_listeners,
             "ctl": ctl,
             "shutdown": shutdown,
-            "confirm": confirm,
+            "confirm": confirm_pinned,
             "publish": publish,
             "running": running,
             "executable": executable,
@@ -869,16 +962,30 @@ def run():
     require(pending or not present(FENCE), "orphaned maintenance interlock")
     active = active_path()
     prepare_state()
+    if present(LEGACY_BACKUP_ENV):
+        verify_legacy_backup_env()
+    admitted = validate_admitted(
+        preflight_lib().verify(
+            DOCKER_BIN,
+            COMPOSE_FILE,
+            ENV["RUNTIME_SHA256"],
+            ENV["CANDIDATE_SHA256"],
+        )
+    )
+    with bind_runtime(admitted):
+        return _run_admitted(pending, active)
+
+
+def _run_admitted(pending, active):
     shutdown = activation_lib().Shutdown(ROOT, UNITS, ctl, ancestry, atomic, unlink, parse)
     if shutdown.present():
         with activation_lock():
             try:
+                recheck_runtime()
                 shutdown.recover(pending)
             except Exception:
                 atomic(BLOCKED, b"activation\n")
                 raise
-    if present(LEGACY_BACKUP_ENV):
-        verify_legacy_backup_env()
 
     try:
         result = verify_candidate()
@@ -894,6 +1001,7 @@ def run():
             pending = None
         if active == dest and not pending:
             confirm(dest, 0, listeners(), {})
+            recheck_runtime()
             publish(version, advisory=data["advisory"])
             return 0
         if active != dest:
@@ -942,7 +1050,7 @@ def run():
 if __name__ == "__main__":
     try:
         sys.exit(run())
-    except (OSError, ValueError, TypeError, KeyError, sp.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sp.SubprocessError) as error:
         print("package blocked:", error, file=sys.stderr)
         sys.exit(1)
 PY

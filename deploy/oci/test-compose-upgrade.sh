@@ -12,6 +12,8 @@ MAILCTL_BIN="${1:-${MAILCTL_BIN:-}}"
   exit 1
 }
 
+python3 -IB "$SCRIPT_DIR/test_runtime_preflight.py"
+
 TEST_BASE="${HOME:-}/.cache/setjoin-test"
 if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
   TEST_BASE="$REPO_ROOT/.cache/setjoin-test"
@@ -32,7 +34,58 @@ trap cleanup EXIT
 
 mkdir -p "$TMP/bin" "$TMP/opt/setjoin/releases" "$TMP/var/lib/setjoin" \
   "$TMP/etc/setjoin/oci/units" "$TMP/etc/setjoin/oci/projections" \
-  "$TMP/candidates" "$TMP/state"
+  "$TMP/candidates" "$TMP/state" "$TMP/deploy/oci" "$TMP/deploy/scripts"
+chmod 0700 "$TMP/deploy" "$TMP/deploy/oci" "$TMP/deploy/scripts"
+cp "$UPGRADE_SH" "$TMP/deploy/oci/compose-upgrade.sh"
+chmod 0755 "$TMP/deploy/oci/compose-upgrade.sh"
+cp "$REPO_ROOT/deploy/scripts/lib-activation.py" "$TMP/deploy/scripts/lib-activation.py"
+chmod 0644 "$TMP/deploy/scripts/lib-activation.py"
+cat >"$TMP/deploy/oci/runtime_preflight.py" <<'PY'
+import json
+import os
+from pathlib import Path
+
+ADMITTED = ("c" * 64, 4242, "2027-01-01T00:00:00Z")
+
+
+def verify(docker, compose_file, runtime_digest, candidate_digest, *, live=True):
+    assert isinstance(docker, str) and docker, f"bad docker arg: {docker!r}"
+    assert isinstance(compose_file, str) and compose_file, f"bad compose_file arg: {compose_file!r}"
+    assert isinstance(runtime_digest, str) and len(runtime_digest) == 64, f"bad runtime_digest: {runtime_digest!r}"
+    assert isinstance(candidate_digest, str) and len(candidate_digest) == 64, f"bad candidate_digest: {candidate_digest!r}"
+    assert live is True, f"expected live=True, got {live!r}"
+    log_path = os.environ.get("SETJOIN_OCI_TEST_PREFLIGHT_LOG")
+    if log_path:
+        with Path(log_path).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "docker": docker,
+                "compose_file": compose_file,
+                "runtime_digest": runtime_digest,
+                "candidate_digest": candidate_digest,
+                "live": live,
+            }) + "\n")
+    fail_msg = os.environ.get("SETJOIN_OCI_TEST_PREFLIGHT_FAIL")
+    if fail_msg:
+        raise RuntimeError(fail_msg)
+    return ADMITTED
+
+
+def recheck(docker, compose_file, runtime_digest, candidate_digest, admitted):
+    assert isinstance(docker, str) and docker, f"bad docker arg: {docker!r}"
+    assert isinstance(compose_file, str) and compose_file, f"bad compose_file arg: {compose_file!r}"
+    assert isinstance(runtime_digest, str) and len(runtime_digest) == 64, f"bad runtime_digest: {runtime_digest!r}"
+    assert isinstance(candidate_digest, str) and len(candidate_digest) == 64, f"bad candidate_digest: {candidate_digest!r}"
+    assert admitted == ADMITTED, f"bad admitted tuple: {admitted!r}"
+    log_path = os.environ.get("SETJOIN_OCI_TEST_RECHECK_LOG")
+    if log_path:
+        with Path(log_path).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"cid": admitted[0], "pid": admitted[1], "started_at": admitted[2]}) + "\n")
+    fail_msg = os.environ.get("SETJOIN_OCI_TEST_RECHECK_FAIL")
+    if fail_msg:
+        raise RuntimeError(fail_msg)
+PY
+chmod 0644 "$TMP/deploy/oci/runtime_preflight.py"
+TEST_UPGRADE_SH="$TMP/deploy/oci/compose-upgrade.sh"
 
 # Start a local loopback HTTP stub for /_gateway/healthz, /ready, /.well-known/jwks.json.
 python3 - "$TMP/http.port" <<'PY' &
@@ -126,10 +179,17 @@ import sys
 import tarfile
 import time
 
+PINNED_CID = "c" * 64
 args = sys.argv[1:]
-assert args[:2] == ["compose", "-f"], f"unexpected docker args: {args}"
-compose_file = args[2]
-rest = args[3:]
+if args[:2] == ["compose", "-f"]:
+    compose_file = args[2]
+    rest = args[3:]
+    assert not (rest and rest[0] == "exec"), f"compose exec is forbidden: {args}"
+elif args and args[0] == "exec":
+    compose_file = None
+    rest = args
+else:
+    raise AssertionError(f"unexpected docker args: {args}")
 
 state_file = Path(os.environ["SETJOIN_OCI_TEST_STATE"])
 state = json.loads(state_file.read_text())
@@ -142,18 +202,23 @@ def save():
     replace.write_text(json.dumps(state))
     replace.replace(state_file)
 
-if rest[:3] == ["exec", "-T", "runtime"]:
-    sub = rest[3:]
-    if sub[0] == "test" and sub[2] == "-ef":
-        pid = sub[1].split("/")[2]
-        expected_rel = sub[3].split("/")[4]
-        if os.environ.get("SETJOIN_OCI_TEST_TRANSIENT_EXECUTABLE") and not state.get("failed_probe"):
-            state["failed_probe"] = True
-            save()
-            sys.exit(1)
-        ok = str(state["pid"]) == pid and state["running_release"] == expected_rel
-        sys.exit(0 if ok else 1)
-    assert sub[0] == "systemctl", f"unexpected runtime command: {sub}"
+if rest[:4] == ["exec", "--user", "setjoin", PINNED_CID]:
+    sub = rest[4:]
+    assert len(sub) == 4 and sub[0] == "test" and sub[2] == "-ef", f"unexpected runtime command: {sub}"
+    pid = sub[1].split("/")[2]
+    expected_rel = sub[3].split("/")[4]
+    assert pid.isdigit() and sub[1] == f"/proc/{pid}/exe"
+    assert sub[3] == f"/opt/setjoin/releases/{expected_rel}/setjoind"
+    if os.environ.get("SETJOIN_OCI_TEST_TRANSIENT_EXECUTABLE") and not state.get("failed_probe"):
+        state["failed_probe"] = True
+        save()
+        sys.exit(1)
+    ok = str(state["pid"]) == pid and state["running_release"] == expected_rel
+    sys.exit(0 if ok else 1)
+if rest and rest[0] == "exec":
+    assert rest[:2] == ["exec", PINNED_CID], f"unpinned docker exec is forbidden: {args}"
+    sub = rest[2:]
+    assert sub and sub[0] == "systemctl", f"unexpected runtime command: {sub}"
     cmd = sub[1:]
     if cmd[0] == "is-enabled":
         print("enabled")
@@ -357,7 +422,7 @@ sys.exit(0)
 PY
 chmod 0755 "$TMP/bin/docker"
 
-MAILCTL_BIN="$MAILCTL_BIN" python3 - "$TMP" "$REPO_ROOT" "$UPGRADE_SH" <<'PY'
+MAILCTL_BIN="$MAILCTL_BIN" python3 - "$TMP" "$REPO_ROOT" "$TEST_UPGRADE_SH" <<'PY'
 import hashlib
 import json
 import os
@@ -551,6 +616,125 @@ run_upgrade(cand_9, extra_env=env_9)
 assert failed_log.read_text().count("activated\n") == 1
 assert not (root / ".package-shutdown").exists()
 
+# Preflight wiring: status skips preflight, refusal blocks mutations/recovery,
+# and malformed private projections or legacy credentials fail before preflight.
+pf_status_dir, _, _, _, pf_status_docker_log, pf_status_env = trial("preflight-status", 0, {})
+pf_status_log = pf_status_dir / "preflight.log"
+status_res = run_upgrade(
+    cand_9,
+    "status",
+    extra_env={
+        **pf_status_env,
+        "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(pf_status_log),
+        "SETJOIN_OCI_TEST_PREFLIGHT_FAIL": "status must not call preflight",
+    },
+)
+assert "package: idle" in status_res.stdout
+assert not pf_status_log.exists(), "status unexpectedly called runtime_preflight.verify"
+assert not pf_status_docker_log.exists(), "status unexpectedly called docker"
+
+pf_dir, pf_root, _, _, pf_docker_log, pf_env = trial("preflight-fail", 0, {})
+pf_env["SETJOIN_OCI_TEST_WATERMARK"] = "1"
+run_upgrade(cand_9, expect_ok=False, extra_env={**pf_env, "SETJOIN_OCI_TEST_FAIL_BIND": "1"})
+pf_shutdown_before = (pf_root / ".package-shutdown").read_bytes()
+pf_pending_before = (pf_root / ".package-pending").read_bytes()
+pf_blocked_before = (pf_root / ".package-blocked").exists()
+pf_docker_before = pf_docker_log.read_text()
+pf_log = pf_dir / "preflight.log"
+pf_res = run_upgrade(
+    cand_9,
+    expect_ok=False,
+    extra_env={
+        **pf_env,
+        "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(pf_log),
+        "SETJOIN_OCI_TEST_PREFLIGHT_FAIL": "sentinel preflight refusal",
+    },
+)
+assert "sentinel preflight refusal" in pf_res.stderr, pf_res.stderr
+pf_calls = [json.loads(line) for line in pf_log.read_text().splitlines() if line.strip()]
+assert pf_calls == [{
+    "docker": str(tmp / "bin/docker"),
+    "compose_file": str(repo_root / "deploy/oci/compose.yml"),
+    "runtime_digest": runtime_digest,
+    "candidate_digest": cand_9,
+    "live": True,
+}], pf_calls
+assert (pf_root / ".package-shutdown").read_bytes() == pf_shutdown_before
+assert (pf_root / ".package-pending").read_bytes() == pf_pending_before
+assert (pf_root / ".package-blocked").exists() == pf_blocked_before
+assert pf_docker_log.read_text() == pf_docker_before
+
+rc_dir, rc_root, _, _, rc_docker_log, rc_env = trial("recheck-change", 0, {})
+rc_env["SETJOIN_OCI_TEST_WATERMARK"] = "1"
+run_upgrade(cand_9, expect_ok=False, extra_env={**rc_env, "SETJOIN_OCI_TEST_FAIL_BIND": "1"})
+rc_shutdown_before = (rc_root / ".package-shutdown").read_bytes()
+rc_pending_before = (rc_root / ".package-pending").read_bytes()
+rc_docker_before = rc_docker_log.read_text()
+rc_log = rc_dir / "recheck.log"
+rc_res = run_upgrade(
+    cand_9,
+    expect_ok=False,
+    extra_env={
+        **rc_env,
+        "SETJOIN_OCI_TEST_RECHECK_LOG": str(rc_log),
+        "SETJOIN_OCI_TEST_RECHECK_FAIL": "runtime identity changed after preflight",
+    },
+)
+assert "runtime identity changed after preflight" in rc_res.stderr, rc_res.stderr
+rc_calls = [json.loads(line) for line in rc_log.read_text().splitlines() if line.strip()]
+assert rc_calls == [{"cid": "c" * 64, "pid": 4242, "started_at": "2027-01-01T00:00:00Z"}], rc_calls
+assert (rc_root / ".package-shutdown").read_bytes() == rc_shutdown_before
+assert (rc_root / ".package-pending").read_bytes() == rc_pending_before
+assert (rc_root / ".package-blocked").read_bytes() == b"activation\n"
+assert rc_docker_log.read_text() == rc_docker_before
+
+proj_dir, _, _, _, proj_docker_log, proj_env = trial("preflight-bad-proj", 0, {})
+proj_env["OCI_PROJECTIONS_DIR"] = str(proj_dir / "etc/setjoin/oci/projections")
+(proj_dir / "etc/setjoin/oci/projections/setjoind.env").chmod(0o666)
+proj_pf_log = proj_dir / "preflight.log"
+run_upgrade(
+    cand_9,
+    expect_ok=False,
+    extra_env={**proj_env, "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(proj_pf_log)},
+)
+assert not proj_pf_log.exists(), "malformed projection reached preflight"
+assert not proj_docker_log.exists()
+
+leg_dir, _, _, _, leg_docker_log, leg_env = trial("preflight-bad-legacy", 0, {})
+leg_dir.chmod(0o700)
+bad_legacy = leg_dir / "legacy-backup.env"
+bad_legacy.write_text("# missing dsn\n")
+bad_legacy.chmod(0o600)
+leg_pf_log = leg_dir / "preflight.log"
+leg_res = run_upgrade(
+    cand_9,
+    expect_ok=False,
+    extra_env={
+        **leg_env,
+        "SETJOIN_OCI_LEGACY_BACKUP_ENV": str(bad_legacy),
+        "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(leg_pf_log),
+    },
+)
+assert "missing DB_BACKUP_DSN" in leg_res.stderr, leg_res.stderr
+assert not leg_pf_log.exists(), "malformed legacy credentials reached preflight"
+assert not leg_docker_log.exists()
+bad_legacy.write_text("DB_BACKUP_DSN=postgres://u@127.0.0.1/db\n")
+bad_legacy.chmod(0o644)
+leg_res2 = run_upgrade(
+    cand_9,
+    expect_ok=False,
+    extra_env={
+        **leg_env,
+        "SETJOIN_OCI_LEGACY_BACKUP_ENV": str(bad_legacy),
+        "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(leg_pf_log),
+    },
+)
+assert "expected mode 0600" in leg_res2.stderr, leg_res2.stderr
+assert not leg_pf_log.exists(), "non-0600 legacy credentials reached preflight"
+assert not leg_docker_log.exists()
+assert not (tmp / "deploy/oci/__pycache__").exists()
+assert not (tmp / "deploy/scripts/__pycache__").exists()
+
 # A healthy replacement cannot erase a failed or unproven source exit.
 for name, status, fields in [
     ("exit-1", 1, {}),
@@ -584,7 +768,7 @@ s_after_9 = json.loads(state_file.read_text())
 assert s_after_9["pid"] == 101
 assert s_after_9["invocations"] == {"setjoind.socket": "inv-http-1", "setjoin-imap.socket": "inv-imap-1"}
 log_9 = log_file.read_text().splitlines()
-assert any("exec -T runtime systemctl restart setjoind.service" in line for line in log_9)
+assert any(f"exec {'c' * 64} systemctl restart setjoind.service" in line for line in log_9)
 assert not any("systemctl stop" in line for line in log_9)
 
 # 2. Recovery-gated transition: missing/expired proof fails safely, then fresh <24h proof succeeds.
@@ -875,7 +1059,7 @@ assert not (tmp / "opt/setjoin/.package-pending").exists()
 s_after_14 = json.loads(state_file.read_text())
 assert s_after_14["pid"] == 108
 assert s_after_14["invocations"] == inv_before_14
-assert any("exec -T runtime systemctl restart setjoind.service" in l for l in log_file.read_text().splitlines())
+assert any(f"exec {'c' * 64} systemctl restart setjoind.service" in l for l in log_file.read_text().splitlines())
 
 # Host-set BACKUP_BUCKET flows to migrate as explicit -e flag when non-empty.
 sha_15, cand_15 = register_candidate("2027.12.3", 336)

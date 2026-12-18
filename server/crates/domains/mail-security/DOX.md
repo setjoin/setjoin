@@ -17,6 +17,14 @@ Problem Details. The [S/MIME](slices/smime.md), [IP rule](slices/threat.md),
 [trace](slices/trace.md) and [link audit](slices/dlp.md) tests cover rejected
 inputs and the resulting database state.
 
+[HTTP wire](../../http-wire/DOX.md) quotes JSON strings, appends the response
+newline, compacts stored JSON and escapes XML for aggregate DMARC reports.
+Trace and threat parse signed decimal page values through `signed_decimal`
+in `src/lib.rs`. Whitespace and overflow select the defaults. Trace accepts
+limits 1 through 200, defaults to 50 and clamps offsets to 0 through 1,000,000.
+Threat caps positive limits at 500, defaults to 100 and accepts nonnegative
+64-bit offsets. Both default the offset to zero.
+
 `src/worker` owns the DMARC and TLS report runners, S/MIME trust
 invalidation and spam training. The gateway supplies listener and timer
 lifecycles, mail delivery, object storage and worker-credential SQL.

@@ -156,6 +156,8 @@ case!(q_size_deleted, "size", "deleted");
 case!(q_size_empty, "size", "empty");
 case!(q_size_head, "size", "head");
 case!(q_ack_success, "ack", "success");
+case!(ack_body_at_limit, "ack", "at-limit");
+case!(ack_body_over_limit, "ack", "over-limit");
 case!(q_ack_foreign, "ack", "foreign");
 case!(q_ack_invalid, "ack", "invalid");
 case!(q_ack_repeat, "ack", "repeat");

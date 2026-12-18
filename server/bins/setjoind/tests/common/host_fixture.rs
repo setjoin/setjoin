@@ -24,9 +24,17 @@ pub struct OwnedChild {
 
 impl OwnedChild {
     pub fn spawn(cmd: &mut Command) -> Self {
+        Self::spawn_configured(cmd.stdin(Stdio::null()))
+    }
+
+    /// Consume the command so its copy of the input descriptor closes after spawn.
+    pub fn spawn_with_stdin(mut cmd: Command, stdin: Stdio) -> Self {
+        Self::spawn_configured(cmd.stdin(stdin))
+    }
+
+    fn spawn_configured(cmd: &mut Command) -> Self {
         let child = cmd
             .envs(setjoin_conformance::coverage_env())
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

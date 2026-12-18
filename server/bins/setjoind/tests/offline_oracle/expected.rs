@@ -68,7 +68,7 @@ fn refusal(action: &str, label: &str, path: &str, repeated: bool) -> Option<Valu
             "null" | "duplicate-null" | "unknown-field" | "trailing" | "partial-qos" | "too-large"
             | "typed" | "fraction" | "invalid",
         ) => plain(400, "invalid JSON"),
-        ("ack", "spoofed-owner" | "typed" | "trailing" | "invalid" | "zero-id") => {
+        ("ack", "spoofed-owner" | "typed" | "trailing" | "invalid" | "zero-id" | "over-limit") => {
             plain(400, "device_id required")
         }
         ("approve" | "deny" | "revoke" | "wipe", "foreign") => {

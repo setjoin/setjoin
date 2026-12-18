@@ -3,6 +3,8 @@
 //! case-insensitively (#210), and JSONB export accepts both canonical
 //! (`address`/`number`/`url`/`code`) and legacy (`value`/`postcode`) keys (#210/#304).
 
+pub(crate) use crate::ical_wire::fold as escape_line;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Value {
     pub kind: String,
@@ -298,27 +300,6 @@ pub fn last_name(n: &str) -> String {
 
 // ---- export ----
 
-pub(crate) fn escape_line(s: &str) -> String {
-    if s.len() <= 75 {
-        return s.to_owned();
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    let mut rest = s;
-    while rest.len() > 75 {
-        let mut split = 75;
-        while split > 0 && split < rest.len() && !rest.is_char_boundary(split) {
-            split -= 1;
-        }
-        if split == 0 {
-            split = 75;
-        }
-        parts.push(&rest[..split]);
-        rest = &rest[split..];
-    }
-    parts.push(rest);
-    parts.join("\r\n ")
-}
-
 /// Go's JSON decoding of a jsonb array into `[]T` where `T` has the given string
 /// fields (matched case-insensitively, other keys ignored). `None` is Go's
 /// scan error.
@@ -494,6 +475,17 @@ pub fn filename(display_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcard_fold_keeps_utf8_whole_and_counts_only_content_bytes() {
+        let first = "a".repeat(74);
+        let second = format!("周{}", "b".repeat(72));
+        assert_eq!(escape_line(&second), second);
+        assert_eq!(
+            escape_line(&format!("{first}{second}c")),
+            format!("{first}\r\n {second}\r\n c")
+        );
+    }
 
     #[test]
     fn parses_case_insensitively() {

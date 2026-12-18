@@ -37,7 +37,7 @@ pub async fn set(
     } else {
         ("Brand logo URL", "brand_logo_url")
     };
-    let json_value = serde_json::to_string(value).expect("string serializes to json");
+    let json_value = s(value);
     let env = envelope(
         user.user(),
         user.generation(),

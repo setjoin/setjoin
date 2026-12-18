@@ -11,6 +11,44 @@ fn parse_ranges_distinguishes_overlap_and_syntax() {
 }
 
 #[test]
+fn byte_ranges_preserve_the_download_and_static_file_grammar() {
+    // Frozen Go net/http ServeContent behavior. Pairs are (offset, length).
+    // A disjoint set alone warrants Content-Range on a 416 response.
+    for (header, size, expected) in [
+        ("", 10, Ok(vec![])),
+        (" \t", 10, Err(false)),
+        (" bytes=0-1", 10, Err(false)),
+        ("bytes=", 10, Ok(vec![])),
+        ("bytes= ,\t, ", 10, Ok(vec![])),
+        ("bytes=0-0", 10, Ok(vec![(0, 1)])),
+        ("bytes= 2 \t- 5 ", 10, Ok(vec![(2, 4)])),
+        ("bytes= \t- 3", 10, Ok(vec![(7, 3)])),
+        ("bytes=7 - ", 10, Ok(vec![(7, 3)])),
+        ("bytes=-12", 10, Ok(vec![(0, 10)])),
+        ("bytes=-0", 10, Ok(vec![(10, 0)])),
+        ("bytes=+2-+12", 10, Ok(vec![(2, 8)])),
+        ("bytes=-+2", 10, Ok(vec![(8, 2)])),
+        ("bytes=--1", 10, Err(false)),
+        ("bytes=2--3", 10, Err(false)),
+        ("bytes=5-4", 10, Err(false)),
+        ("bytes=-", 10, Err(false)),
+        ("bytes=1", 10, Err(false)),
+        ("bytes=9223372036854775807-", 10, Err(true)),
+        ("bytes=9223372036854775808-", 10, Err(false)),
+        ("bytes=0-9223372036854775808", 10, Err(false)),
+        ("bytes=-9223372036854775808", 10, Err(false)),
+        ("bytes=0-", 0, Err(true)),
+        ("bytes=-1", 0, Ok(vec![(0, 0)])),
+        ("bytes=10-,11-12", 10, Err(true)),
+        ("bytes=10-,0-2,,7-", 10, Ok(vec![(0, 3), (7, 3)])),
+        ("bytes=1-3,2-4", 10, Ok(vec![(1, 3), (2, 3)])),
+        ("bytes=1-3,2-x", 10, Err(false)),
+    ] {
+        assert_eq!(parse_ranges(header, size), expected, "{header:?} on {size}");
+    }
+}
+
+#[test]
 fn validators_precede_ranges_and_require_a_strong_if_range_match() {
     let mut request = Request::builder()
         .header("range", "bytes=3-")

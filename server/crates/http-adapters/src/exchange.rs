@@ -699,7 +699,6 @@ async fn bundle(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    use http_body_util::BodyExt;
     use setjoin_mailboxes::{exchange as db, exchange_artifact as crypto};
     let path = setjoin_http_wire::query::path_text(
         r.uri()
@@ -752,18 +751,11 @@ async fn bundle(
         Ok(None) => {}
         Err(_) => return problem(500, "database error"),
     }
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let Ok(frame) = frame else {
-            return problem(400, "bundle could not be read");
-        };
-        if let Ok(data) = frame.into_data() {
-            if data.len() > (64usize << 20).saturating_sub(bytes.len()) {
-                return problem(413, "bundle exceeds 64 MiB");
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
+    let bytes = match setjoin_http_wire::input::read_body(&mut r, 64 << 20).await {
+        Ok(bytes) => bytes,
+        Err(413) => return problem(413, "bundle exceeds 64 MiB"),
+        Err(_) => return problem(400, "bundle could not be read"),
+    };
     if bytes.is_empty() {
         return problem(400, "bundle is empty");
     }

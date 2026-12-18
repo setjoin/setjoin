@@ -1,37 +1,32 @@
 # WORM Compliance — SEC 17a-4(f), FINRA 4511(c), CFTC 1.31(c)-(d)
 
-> **Status:** Implemented — S3 Object Lock compliance mode at the blob storage layer.
-> **Code:** `mailserver/gateway/internal/storage/worm.go`, `retention.go`, `s3_driver.go`
-> **Config:** `mailserver/gateway/internal/config/config.go` (`WORM_MODE`, `WORM_RETENTION_DAYS`, `WORM_LEGAL_HOLD_ENABLED`)
-> **References:** `docs/specs/SECURITY.md` (email security), `docs/specs/DATABASE_SECURITY.md` (query security)
+> Setjoin uses S3 Object Lock for blob retention. Confirm the effective policy and the protected version before relying on it.
+> **Code** — [Rust boot storage setup](../../server/crates/boot/src/storage.rs), [Rust HTTP blob upload](../../server/crates/domains/blobs/src/http/blobs.rs), and [Rust blob retention](../../server/crates/domains/blobs/src/retention.rs) record `blob.worm_arm` retries in PostgreSQL.
+> **Verification:** [Verification commands](../guides/VERIFICATION_COMMANDS.md#push-ecies-and-worm-retention-checks)
+> **References:** [SECURITY.md](../ref/SECURITY.md) (email security), [DATABASE_SECURITY.md](../standards/DATABASE_SECURITY.md) (query security)
 
 ---
 
 ## What Is WORM?
 
-**WORM** (Write Once, Read Many) is a data immutability guarantee: once written, data cannot be modified, overwritten, or deleted for a prescribed retention period. It is the foundational technical control required by the three principal electronic-records regulations:
-
-| Regulation | Jurisdiction | Retention Period | Scope |
-|---|---|---|---|
-| **SEC Rule 17a-4(f)** | United States | 6 years | Broker-dealers — electronic records must be preserved in "non-erasable, non-rewritable" format |
-| **FINRA Rule 4511(c)** | United States | 7 years | Securities firms — books and records preservation; stricter than 17a-4(f) |
-| **CFTC Rule 1.31(c)-(d)** | United States | 5 years | Commodities firms — regulatory records must be maintained in WORM-compliant storage |
-
-Additional regulations with WORM requirements include:
-- **MiFID II** (EU) — 5–7 years for investment firms
-- **HIPAA** (US) — 6 years for medical records (45 CFR 164.316)
-- **FDA 21 CFR Part 11** — Electronic signatures and records
+WORM stands for *write once, read many*. In this guide the protected unit is
+an object **version**. The applicable retention schedule depends on the
+organization, jurisdiction and record type. Review the [source rules](#references)
+before configuring storage. A software default or passing test does not
+establish compliance.
 
 ### Key WORM Properties
 
-1. **Non-erasable:** No principal — not even the root/administrator — can delete a locked object before its retention period expires.
-2. **Non-rewritable:** Once written, the object's content cannot be modified.
-3. **Time-bound:** The retention lock has a fixed duration. After expiry, the object is no longer protected and can be deleted normally.
-4. **Tamper-evident:** Any attempt to modify or delete a locked object returns a clear error response (`403 Forbidden` or equivalent).
+1. Check the retention mode and deadline on the specific version.
+2. New versions can coexist with a protected version.
+3. A delete marker can hide a protected version from ordinary reads.
+4. Evaluate legal holds separately from time-based protection.
 
 ### Legal Hold
 
-A **legal hold** (also called a litigation hold) suspends the normal retention expiry clock. When a legal hold is placed on an object, it cannot be deleted even after its retention period expires. Legal holds are used when an organization is subject to litigation, regulatory investigation, or audit.
+A legal hold can continue to protect a version after its retention date.
+A hold and a retention period operate independently. See
+[Amazon S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html).
 
 ---
 
@@ -39,57 +34,55 @@ A **legal hold** (also called a litigation hold) suspends the normal retention e
 
 ### Architecture
 
-WORM immutability is enforced at the **blob storage layer** through **S3 Object Lock in compliance mode**. Every email attachment, raw message blob, and backup artifact written to the storage backend is locked immediately on write.
+The [HTTP upload handler](../../server/crates/domains/blobs/src/http/blobs.rs)
+tracks a durable `blob.worm_arm` job when retention applies. It promotes the
+temporary object to its canonical key before applying retention.
 
+```text
+Promote object → apply retention on canonical key → record the lock
+                     │                                   │
+                     └── on either failure, expedite the pending retry
 ```
-Email arrives
-    │
-    ▼
-SMTP/JMAP gateway writes raw message + attachments to S3
-    │
-    ▼
-PutObject called with ObjectLockMode=COMPLIANCE + RetainUntilDate=<now + retention_days>
-    │
-    ▼
-S3-compatible backend (SeaweedFS / AWS S3 / MinIO) enforces the lock
-    │
-    ▼
-Any DeleteObject call on a locked blob → HTTP 403 AccessDenied
-```
+
+A successful upload can return HTTP 201 with a retry outstanding. Inspect
+the specific object version and the [retention work queue](../../server/crates/domains/blobs/src/retention.rs)
+to establish protection. A write response alone cannot prove a lock.
 
 ### Components
 
-| Component | File | Role |
-|---|---|---|
-| `Driver` interface | `driver.go:11` | Common storage interface with retention + legal hold methods |
-| `s3Driver` | `s3_driver.go:29` | S3-compatible implementation. Sets `ObjectLockMode` + `ObjectLockRetainUntilDate` on every `PutObject`. Exposes `PutObjectRetention`, `GetObjectRetention`, `PutObjectLegalHold`, `GetObjectLegalHold`. |
-| `ossDriver` | `oss_driver.go:20` | Aliyun OSS stub — returns `ErrRetentionNotSupported`. OSS WORM must be configured via Aliyun console. |
-| `WORMRetentionPolicy` | `retention.go:49` | Policy engine: `Apply` (lock new objects), `Verify` (check status), `Release` (governance only). |
-| `RetentionPolicyRegistry` | `retention.go:116` | Composes multiple policies, applies in registration order. |
-| `ValidateWORMConfig` | `worm.go:36` | Startup validation: mode must be "compliance" or "governance", retention days must match mode. |
-| `StartupWORMCheck` | `worm.go:68` | Fatal startup check: gateway refuses to start if bucket Object Lock config does not match `WORM_MODE`. |
-| `RetentionDaysBelowMinimum` | `worm.go:91` | Warns (does not block) if retention is below the 2557-day regulatory minimum. |
+| Current owner | Responsibility |
+| --- | --- |
+| [Rust boot](../../server/crates/boot/src/lib.rs) | Starts bucket checks when the storage subsystem and WORM are active. |
+| [Storage setup](../../server/crates/boot/src/storage.rs) | Creates a missing bucket and submits the Object Lock policy. |
+| [Blob retention](../../server/crates/domains/blobs/src/retention.rs) | Applies retention to a canonical key and defines the retry identity. |
+| [Compliance adapter](../../server/crates/http-adapters/src/compliance.rs) | Coordinates legal holds for message objects. |
+
+The [retired gateway design](https://github.com/setjoin/setjoin/blob/3ae8ca5bdececc6b849022c4b845a61415af1fe1/docs/compliance/WORM_COMPLIANCE.md#components)
+documents the old Go components and their startup checks.
 
 ### Compliance Mode vs Governance Mode
 
 | Property | Compliance | Governance |
 |---|---|---|
 | Delete locked object | **Never** — even root/administrator | Requires `BypassGovernanceRetention` permission |
-| Regulatory suitability | Required for SEC/FINRA/CFTC | Not sufficient for regulatory mandates |
+| Verification | Inspect the protected version and its retain-until date | Also check who has bypass privileges |
 | Administration | Irreversible within retention period | Reversible by authorized principals |
 | Bypass header | Not accepted | `x-amz-bypass-governance-retention: true` |
 
-**Compliance mode is the only mode that satisfies SEC 17a-4(f), FINRA 4511(c), and CFTC 1.31(c)-(d).** Governance mode is a softer alternative for internal retention policies that do not have regulatory immutability requirements.
+Choose the mode using the approved retention policy and the actual provider's
+capabilities. Verify both configuration and enforcement.
 
 ### Startup Safety Check
 
-When `WORM_MODE` is set, the gateway runs a fatal startup check:
+When object storage is active and WORM is configured, the
+[boot sequence](../../server/crates/boot/src/lib.rs) calls
+[`ensure_worm_bucket` and `init_worm`](../../server/crates/boot/src/storage.rs).
+A missing bucket triggers a creation request with Object Lock enabled. The
+server then submits the configured default retention policy. Bucket bootstrap
+errors, invalid settings and rejected policy writes prevent startup.
 
-1. **Config validation** (`ValidateWORMConfig`): mode must be "compliance" or "governance"; retention days must be >= 1.
-2. **Bucket Object Lock check** (`StartupWORMCheck`): the blob bucket must have Object Lock enabled in the configured mode. If not, the gateway exits with a fatal error and instructions to recreate the bucket.
-3. **Retention minimum warning** (`RetentionDaysBelowMinimum`): if retention is below 2557 days, a `WARN` is logged but startup proceeds — non-regulated deployments may use shorter periods.
-
-The gateway **never starts** with a WORM configuration mismatch. This prevents a misconfigured bucket from silently accepting writes without immutability protection.
+The retired Go gateway's `StartupWORMCheck` used a different mechanism.
+A successful start does not establish the retention state of older versions.
 
 ---
 
@@ -97,13 +90,14 @@ The gateway **never starts** with a WORM configuration mismatch. This prevents a
 
 WORM compliance is a **shared responsibility** between the software platform and the deploying organization.
 
-### Platform Responsibility (Prism Mailserver)
+<a id="platform-responsibility-prism-mailserver"></a>
 
-- **Mechanism**: Provides S3 Object Lock in compliance mode at the blob storage layer.
-- **Correctness**: Every `PutObject` call sets the retention lock. Startup safety checks prevent misconfiguration.
-- **Verifiability**: `GetObjectRetention` and `GetObjectLegalHold` APIs return the current lock state for audit.
-- **Configuration**: Environment variables (`WORM_MODE`, `WORM_RETENTION_DAYS`, `WORM_LEGAL_HOLD_ENABLED`) control the policy.
-- **Documentation**: This document describes the mechanism, configuration, and certification path.
+### Platform Responsibility (Setjoin)
+
+- Validate the configured mode and retention period on the storage startup path.
+- Request the bucket policy and apply object retention after upload promotion.
+- Track a durable retry when the per-object operation or lock recording fails.
+- Keep [legal holds](../../server/crates/domains/compliance/DOX.md) distinct from upload retention.
 
 ### Customer Responsibility
 
@@ -111,14 +105,14 @@ WORM compliance is a **shared responsibility** between the software platform and
 - **Credential management**: S3 access keys must be rotated, scoped to least privilege, and never hardcoded.
 - **Network security**: The S3 endpoint must be protected by firewall rules, TLS, and VPC boundaries where applicable.
 - **Audit logging**: S3 access logs must be enabled, shipped to a SIEM, and retained for the regulatory period.
-- **Third-party certification**: An independent auditor (e.g., Cohasset Associates) must review the deployment and certify compliance with the applicable regulation.
+- Obtain the independent assessment required for the deployment.
 - **Legal hold procedures**: The organization must define and follow procedures for placing, tracking, and releasing legal holds.
 - **Database records**: Message metadata (subject, from, to, timestamps) in PostgreSQL is not WORM-protected by this mechanism. The customer must implement PostgreSQL-level protections (audit logging, restricted access, replication) as part of their compliance posture.
 
 ### Not Included by This Mechanism
 
-- **PostgreSQL records**: The `messages`, `message_tags`, and related tables are not protected by S3 Object Lock. They reside in a separate database and are subject to normal database access controls. See `docs/specs/DATABASE_SECURITY.md` for database query security standards.
-- **Email headers**: While raw message blobs are WORM-protected at the storage layer, parsed headers stored in PostgreSQL are not.
+- **PostgreSQL records** — The `messages`, `message_tags`, and related tables are not protected by S3 Object Lock. They reside in a separate database and are subject to normal database access controls. See [DATABASE_SECURITY.md](../standards/DATABASE_SECURITY.md) for database query security standards.
+- Parsed email headers stored in PostgreSQL lie outside S3 Object Lock.
 - **User metadata**: Account records, login history, and configuration data are not WORM-protected.
 
 ---
@@ -129,34 +123,23 @@ WORM compliance is a **shared responsibility** between the software platform and
 
 | Variable | Default | Description |
 |---|---|---|
-| `WORM_MODE` | `""` (empty — WORM disabled) | Object Lock mode: `"compliance"` or `"governance"`. Compliance mode is required for SEC/FINRA/CFTC. |
-| `WORM_RETENTION_DAYS` | `2557` (7 years) | Retention period in days. Covers the strictest regulation (FINRA 4511(c) = 7 years). SEC 17a-4(f) requires 6 years (2192 days); CFTC 1.31(c)-(d) requires 5 years (1827 days). |
-| `WORM_LEGAL_HOLD_ENABLED` | `true` (when `WORM_MODE` is set) | Enable legal hold API. When `true`, administrators can place/release legal holds on individual objects via the S3 Object Lock legal hold mechanism. |
+| `WORM_MODE` | Empty | Enables `compliance` or `governance` mode when set. |
+| `WORM_RETENTION_DAYS` | `2557` | Default duration in days. Set a positive value for your retention policy. |
+| `WORM_LEGAL_HOLD_ENABLED` | Enabled with WORM | Controls object legal-hold handling in the compliance adapter. |
 
 ### Enabling WORM
 
 ```bash
-# Compliance mode — required for SEC/FINRA/CFTC
+# Example only. Verify the approved duration before applying it.
 export WORM_MODE=compliance
-export WORM_RETENTION_DAYS=2557   # 7 years
+export WORM_RETENTION_DAYS=2557   # example duration in days
 export WORM_LEGAL_HOLD_ENABLED=true
 ```
 
 ### Custom Retention Periods
 
-```bash
-# CFTC minimum (5 years)
-export WORM_MODE=compliance
-export WORM_RETENTION_DAYS=1827
-
-# SEC minimum (6 years)
-export WORM_MODE=compliance
-export WORM_RETENTION_DAYS=2192
-
-# Short retention for non-regulated deployments (triggers startup WARN)
-export WORM_MODE=compliance
-export WORM_RETENTION_DAYS=365
-```
+Set `WORM_RETENTION_DAYS` to the approved number of days. Check the effective
+policy on the provider, including any retention already in force.
 
 ### Non-Regulated Deployments
 
@@ -169,171 +152,82 @@ export WORM_RETENTION_DAYS=365
 
 ### Disabling WORM
 
-Leave `WORM_MODE` unset (the default). All retention and legal hold methods return `ErrRetentionNotSupported`.
+Leaving `WORM_MODE` unset disables Setjoin's WORM setup. Existing provider
+policies, version locks and holds can remain in force.
 
 ### Bucket Setup (One-Time)
 
-The blob bucket must be created with Object Lock enabled **before** the gateway starts with `WORM_MODE` set. Object Lock cannot be enabled on an existing bucket (S3 limitation).
-
-Using the AWS CLI (for SeaweedFS, use `weed s3` or the equivalent API call):
-
-```bash
-# Create bucket with Object Lock enabled
-aws s3api create-bucket \
-    --bucket mailblobs \
-    --endpoint-url http://127.0.0.1:9000 \
-    --object-lock-enabled-for-bucket
-
-# Apply default retention configuration
-aws s3api put-object-lock-configuration \
-    --bucket mailblobs \
-    --endpoint-url http://127.0.0.1:9000 \
-    --object-lock-configuration '{
-        "ObjectLockEnabled": "Enabled",
-        "Rule": {
-            "DefaultRetention": {
-                "Mode": "COMPLIANCE",
-                "Days": 2557
-            }
-        }
-    }'
-```
-
-If the bucket does not have Object Lock enabled, the gateway will refuse to start with a fatal error:
-```
-WORM startup check: bucket does not have Object Lock enabled.
-Create the blob bucket with Object Lock enabled in compliance mode, then restart the gateway.
-```
+Grant the deployment the permissions its storage provider requires for bucket
+creation and Object Lock configuration. Setjoin can create a missing bucket
+with locking enabled. For existing buckets verify versioning, provider support
+and policy permissions before enabling WORM. On AWS, follow the
+[Object Lock configuration procedure](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-configure.html).
+Verify existing versions independently of the default for new writes.
 
 ---
 
 ## Verification
 
+<a id="1-write-a-blob-and-attempt-deletion"></a>
+<a id="2-check-retention-status"></a>
+<a id="3-check-legal-hold-status"></a>
+<a id="4-attempt-legal-hold-placement"></a>
+<a id="5-verify-the-gateway-will-not-start-with-mismatched-config"></a>
+
 ### Testing Immutability
 
-#### 1. Write a blob and attempt deletion
+Use an isolated bucket with disposable, versioned objects. Record the
+provider, version ID, receipt, effective mode and retain-until date. Match
+them to the upload and the corresponding job. Check the provider's
+version-specific response under the approved test procedure. On Amazon S3,
+[a delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
+can conceal an object while its protected version remains intact.
 
-```bash
-# Write an object (through the gateway — any email attachment triggers this)
-# Then attempt deletion through the S3 API:
-aws s3api delete-object \
-    --bucket mailblobs \
-    --key <blob-key> \
-    --endpoint-url http://127.0.0.1:9000
-
-# Expected: HTTP 403 AccessDenied
-# Error: "The object was stored using a form of Object Lock."
-```
-
-#### 2. Check retention status
-
-```bash
-aws s3api get-object-retention \
-    --bucket mailblobs \
-    --key <blob-key> \
-    --endpoint-url http://127.0.0.1:9000
-
-# Expected output:
-# {
-#     "Retention": {
-#         "Mode": "COMPLIANCE",
-#         "RetainUntilDate": "2033-06-01T00:00:00Z"
-#     }
-# }
-```
-
-#### 3. Check legal hold status
-
-```bash
-aws s3api get-object-legal-hold \
-    --bucket mailblobs \
-    --key <blob-key> \
-    --endpoint-url http://127.0.0.1:9000
-
-# Expected: {"LegalHold": {"Status": "OFF"}}
-```
-
-#### 4. Attempt legal hold placement
-
-```bash
-aws s3api put-object-legal-hold \
-    --bucket mailblobs \
-    --key <blob-key> \
-    --legal-hold '{"Status": "ON"}' \
-    --endpoint-url http://127.0.0.1:9000
-
-# Should succeed. Then deletion is blocked even after retention expiry.
-```
-
-#### 5. Verify the gateway will not start with mismatched config
-
-```bash
-# Set WORM_MODE=compliance but use a bucket created without Object Lock
-export WORM_MODE=compliance
-./gateway
-
-# Expected: Fatal error
-# "WORM startup check: bucket does not have Object Lock enabled."
-```
+The [previous manual checklist](https://github.com/setjoin/setjoin/blob/3ae8ca5bdececc6b849022c4b845a61415af1fe1/docs/compliance/WORM_COMPLIANCE.md#testing-immutability)
+refers to the retired gateway. Keep live storage verification separate from
+the fixture tests below.
 
 ### Automated Verification (Unit Tests)
 
-The WORM subsystem is covered by unit tests in:
-- `mailserver/gateway/internal/storage/retention_test.go` — policy engine unit tests
-- `mailserver/gateway/internal/config/config_test.go` — `TestWORMConfigDefaults`, `TestWORMConfigFromEnv`, `TestWORMConfigLegalHoldDefaultsOn`
-- `mailserver/gateway/internal/storage/worm_test.go` — `ValidateWORMConfig` and `StartupWORMCheck` tests
-
-Run with:
-```bash
-cd mailserver/gateway && go test ./internal/storage/... ./internal/config/... -v -run WORM
-```
+Use the [verification catalog](../guides/VERIFICATION_COMMANDS.md#push-ecies-and-worm-retention-checks)
+to run the `setjoin-blobs` configuration and timestamp tests. They exercise
+the retention settings without contacting a bucket.
 
 ### Integration Test
 
-```bash
-# Requires a test S3 bucket with Object Lock enabled
-cd mailserver/gateway && go test -tags e2e -run TestWORMIntegration -v -count=1 ./internal/storage/...
-```
+Follow the [upload retention check](../guides/VERIFICATION_COMMANDS.md#push-ecies-and-worm-retention-checks)
+on a fresh test database. The [fixtures](../../server/bins/setjoind/tests/blob_upload.rs)
+cover both retention modes and the pending retry after a refusal. They cannot
+establish real bucket configuration, deletion protection, legal hold enforcement
+or regulatory certification.
 
 ---
 
 ## Certification Path
 
-WORM compliance for SEC 17a-4(f), FINRA 4511(c), and CFTC 1.31(c)-(d) requires a **third-party auditor certification**. The software platform cannot self-certify.
+The repository documents technical controls and test coverage. Determine
+the applicable assessment and evidence requirements for the deployment
+with a qualified reviewer.
 
-### Recommended Auditor
-
-**[Cohasset Associates](https://www.cohasset.com/)** is the industry-standard auditor for electronic records compliance under SEC and FINRA rules. Their assessments evaluate:
-
-1. **Storage medium**: Is the storage technology truly non-erasable and non-rewritable?
-2. **Retention enforcement**: Does the system prevent deletion during the retention period?
-3. **Audit trail**: Are all access and modification attempts logged?
-4. **Legal hold**: Can litigation holds be placed and tracked?
-5. **Disaster recovery**: Is WORM protection preserved across backup and restore operations?
+<a id="recommended-auditor"></a>
 
 ### What the Auditor Will Examine
 
-| Area | Our Implementation | Auditor Verifies |
-|---|---|---|
-| Immutability mechanism | S3 Object Lock compliance mode | Bucket configuration, API responses to delete attempts |
-| Retention configuration | `WORM_RETENTION_DAYS` | Retention period matches regulatory requirement |
-| Startup safety | `StartupWORMCheck` | Gateway will not start with misconfigured bucket |
-| Delete denial | `DeleteObject` → 403 on locked objects | Test: attempt deletion of in-retention object |
-| Legal hold | S3 Object Lock legal hold API | Test: place hold, verify deletion blocked after expiry |
-| Audit logging | S3 access logs (customer-configured) | Log completeness, retention, tamper evidence |
+| Area | Evidence to obtain |
+| --- | --- |
+| Startup | Mode, effective retention days and provider policy response |
+| Uploads | Version IDs, retention state and any outstanding retries |
+| Holds | Application records and corresponding storage-provider state |
+| Recovery | Protection of restored versions, with separate database controls |
 
 ### Certification Process
 
-1. **Engage** Cohasset Associates (or equivalent auditor) for an SEC 17a-4(f) / FINRA 4511(c) assessment.
-2. **Configure** WORM as described above (`WORM_MODE=compliance`, appropriate retention days).
-3. **Enable** S3 access logging on the blob bucket.
-4. **Demonstrate** the verification steps in the Verification section.
-5. **Document** the deployment architecture, access controls, and operational procedures.
-6. **Receive** the auditor's assessment report certifying compliance.
+Scope the deployment, inventory covered records, retain test results and
+obtain the required assessment. Include access controls and recovery tests.
 
 ### Important Note
 
-This platform provides the **technical mechanism** for WORM immutability. The certification report is issued by the auditor to the deploying organization, not to the platform vendor. Each deployment must be individually certified because the physical, network, and operational controls vary by installation.
+An automated fixture run cannot certify a storage provider or deployment.
 
 ---
 
@@ -345,8 +239,8 @@ WORM protection applies exclusively to objects stored in the S3-compatible blob 
 
 | Data | Location | Protected by WORM? | Mitigation |
 |---|---|---|---|
-| Email raw body blobs | S3 (mailblobs bucket) | Yes — S3 Object Lock | — |
-| Email attachments | S3 (mailblobs bucket) | Yes — S3 Object Lock | — |
+| Email raw body blobs | S3 | Depends on the stored version | Verify provider retention |
+| Email attachments | S3 | Depends on the stored version | Verify provider retention |
 | Message metadata | PostgreSQL `messages` table | No | RLS, audit logging, replication |
 | Parsed headers | PostgreSQL `message_headers` table | No | RLS, audit logging, replication |
 | Tags and folders | PostgreSQL `message_tags` table | No | RLS, audit logging, replication |
@@ -357,19 +251,20 @@ WORM protection applies exclusively to objects stored in the S3-compatible blob 
 
 ### Provider Compatibility
 
-| Provider | Object Lock Support | Notes |
-|---|---|---|
-| **AWS S3** | Full (compliance + governance) | Native support. Object Lock must be enabled at bucket creation. |
-| **SeaweedFS** | Compliance mode via `weed s3` | Requires SeaweedFS with Object Lock configuration. Verify with SeaweedFS documentation for your version. |
-| **MinIO** | Full (compliance + governance) | Requires MinIO with `MINIO_API_OBJECT_LOCK` and a backend filesystem that supports extended attributes (XFS, ZFS, etc.). |
-| **Backblaze B2** | Governance only | Compliance mode is not available. Cannot be used for SEC/FINRA/CFTC. |
-| **Cloudflare R2** | Governance only | Compliance mode is not available. Cannot be used for SEC/FINRA/CFTC. |
-| **Wasabi** | Compliance mode | Verify with Wasabi documentation. |
-| **Aliyun OSS** | Console-only | OSS WORM must be configured via the Aliyun console. The gateway's OSS driver returns `ErrRetentionNotSupported` for programmatic lock operations — the lock is enforced by OSS itself, not by the gateway. |
+Verify the actual provider and version with the checks above. An S3-compatible
+API alone gives no assurance of Object Lock support. In particular, verify
+retention and hold behavior on the installed SeaweedFS version.
 
-### Object Lock Must Be Enabled at Bucket Creation
+The [former provider matrix](https://github.com/setjoin/setjoin/blob/3ae8ca5bdececc6b849022c4b845a61415af1fe1/docs/compliance/WORM_COMPLIANCE.md#provider-compatibility)
+records historical assumptions. It does not qualify a provider or version.
 
-S3 Object Lock cannot be enabled on an existing bucket. If WORM is needed for an existing deployment, a new bucket must be created with Object Lock enabled, and data must be migrated.
+<a id="object-lock-must-be-enabled-at-bucket-creation"></a>
+
+### Bucket creation and existing buckets
+
+[Amazon S3 supports existing buckets](https://aws.amazon.com/about-aws/whats-new/2023/11/amazon-s3-enabling-object-lock-buckets/).
+Plan any irreversible change separately and review older versions before
+depending on a new default policy.
 
 ### Retention Period Cannot Be Shortened
 
@@ -385,62 +280,26 @@ This implementation does not include a Merkle tree or blockchain-based chain of 
 
 ### Placing a Legal Hold
 
-When litigation or investigation requires preserving specific objects beyond their normal retention period:
-
-```bash
-aws s3api put-object-legal-hold \
-    --bucket mailblobs \
-    --key <object-key> \
-    --legal-hold '{"Status": "ON"}' \
-    --endpoint-url $S3_ENDPOINT
-```
-
-A legal hold overrides the retention expiry clock: even after `RetainUntilDate` passes, a held object cannot be deleted.
+Use the authorized case workflow. Record the affected version IDs and verify
+their hold status at the provider. See the [compliance adapter](../../server/crates/domains/compliance/DOX.md).
 
 ### Releasing a Legal Hold
 
-```bash
-aws s3api put-object-legal-hold \
-    --bucket mailblobs \
-    --key <object-key> \
-    --legal-hold '{"Status": "OFF"}' \
-    --endpoint-url $S3_ENDPOINT
-```
+Require authorization for the specific case. Verify the affected versions
+and any remaining time-based retention after the release.
 
 ### Extending Retention
 
-In compliance mode, the retention period can be **extended** (but not shortened):
-
-```bash
-aws s3api put-object-retention \
-    --bucket mailblobs \
-    --key <object-key> \
-    --retention '{"Mode": "COMPLIANCE", "RetainUntilDate": "2035-01-01T00:00:00Z"}' \
-    --endpoint-url $S3_ENDPOINT
-```
-
-Attempting to shorten the retention period returns an error.
+Confirm the intended deadline on each affected version and preserve both
+the original and updated provider receipts.
 
 ### Monitoring WORM Status
 
-The gateway exposes retention policy metadata through the admin API:
-
-```
-GET /admin/storage/retention
-```
-
-Response:
-```json
-{
-  "policies": [
-    {
-      "type": "worm_s3_object_lock",
-      "mode": "compliance",
-      "description": "S3 Object Lock compliance mode — non-erasable, non-rewritable. No principal can delete locked objects. Required for SEC 17a-4(f)."
-    }
-  ]
-}
-```
+The retired Go gateway exposed `GET /admin/storage/retention`. The
+[historical response](https://github.com/setjoin/setjoin/blob/3ae8ca5bdececc6b849022c4b845a61415af1fe1/docs/compliance/WORM_COMPLIANCE.md#monitoring-worm-status)
+does not describe a current endpoint. Use the
+[version-specific checks](#testing-immutability) and review the durable
+retry state before relying on a retention receipt.
 
 ---
 
@@ -450,6 +309,6 @@ Response:
 - [FINRA Rule 4511(c)](https://www.finra.org/rules-guidance/rulebooks/finra-rules/4511) — Books and records preservation
 - [CFTC Rule 1.31(c)-(d)](https://www.ecfr.gov/current/title-17/chapter-I/part-1/section-1.31) — Regulatory records
 - [AWS S3 Object Lock Documentation](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
-- [Cohasset Associates](https://www.cohasset.com/) — Industry-standard SEC/FINRA electronic records auditor
-- `docs/specs/SECURITY.md` — Email security implementation status
-- `docs/specs/DATABASE_SECURITY.md` — Database query security standards
+- [Amazon S3 Object Lock configuration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-configure.html)
+- [SECURITY.md](../ref/SECURITY.md) — Email security implementation status
+- [DATABASE_SECURITY.md](../standards/DATABASE_SECURITY.md) — Database query security standards

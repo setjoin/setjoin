@@ -7,6 +7,8 @@ use setjoin_admin_identity::idv2_ops as ops;
 use setjoin_admin_identity::idv2_source as src;
 use setjoin_admin_identity::idv2_writes as wr;
 use setjoin_authz::token::KeySource;
+pub(crate) use setjoin_http_wire::input::header_text;
+use setjoin_http_wire::json_string;
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
@@ -886,7 +888,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     }
                     let body = format!(
                         "{{\"sourceKey\":{},\"create\":{},\"changed\":{changed}{current},\"desired\":{},\"operations\":{operations}}}",
-                        serde_json::to_string(&document.key).expect("string"),
+                        json_string(&document.key),
                         row.is_none(),
                         document.canonical
                     );
@@ -1259,12 +1261,12 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     if !blockers.is_empty() {
                         let list = blockers
                             .iter()
-                            .map(|b| serde_json::to_string(b).expect("string"))
+                            .map(|b| json_string(b))
                             .collect::<Vec<_>>()
                             .join(",");
                         let body = format!(
                             "{{\"blockers\":[{list}],\"personWrites\":0,\"secretConfigured\":{secret_json},\"sourceKey\":{},\"transport\":\"{transport}\",\"valid\":false}}",
-                            serde_json::to_string(&key).expect("string")
+                            json_string(&key)
                         );
                         return raw_json(
                             body,
@@ -1572,15 +1574,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
 /// `httputil.WriteJSON`: the encoder's trailing newline, no ETag; one write, so a body
 /// over net/http's 2 KiB buffer is chunked.
 pub(crate) fn json_reply(body: String, c: &RequestContext, id: &str) -> Response<Body> {
-    let chunked = body.len() > 2048;
-    let mut response = crate::jmap::reply::response(body, c.identity.proto, id.to_owned());
-    if chunked {
-        response.headers_mut().insert(
-            "transfer-encoding",
-            hyper::header::HeaderValue::from_static("chunked"),
-        );
-    }
-    response
+    setjoin_http_wire::response::chunked_json_response(body, 200, false, c.identity.proto, id)
 }
 
 /// Only classified reducer refusals include a public code and remediation.
@@ -1663,18 +1657,12 @@ enum SecretError {
 
 /// `io.ReadAll(http.MaxBytesReader(.., 64 KiB))`.
 async fn read_secret(r: &mut Request<Body>) -> Result<Vec<u8>, SecretError> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| SecretError::Unreadable)?;
-        if let Ok(data) = frame.into_data() {
-            if bytes.len() + data.len() > 64 << 10 {
-                return Err(SecretError::TooLarge);
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    Ok(bytes)
+    setjoin_http_wire::input::read_body(r, 64 << 10)
+        .await
+        .map_err(|status| match status {
+            413 => SecretError::TooLarge,
+            _ => SecretError::Unreadable,
+        })
 }
 
 pub(crate) const LIVE: &str =
@@ -1699,10 +1687,6 @@ pub(crate) async fn read_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
         setjoin_http_wire::input::json_text(&bytes).ok()?;
     }
     Some(bytes)
-}
-
-pub(crate) fn header_text(r: &Request<Body>, name: &str) -> String {
-    setjoin_http_wire::input::header_text(r, name)
 }
 
 pub(crate) fn body_refusal(
@@ -1847,4 +1831,35 @@ fn positive_generation(raw: &str, key: &str) -> Option<String> {
     let generation = value.as_object()?.get(key)?.as_str()?;
     let number = generation.parse::<i64>().ok()?;
     (number > 0 && generation == number.to_string()).then(|| generation.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_secret, SecretError};
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::{body::Frame, Request};
+
+    #[tokio::test]
+    async fn binary_secret_distinguishes_an_interrupted_stream_from_overflow() {
+        let read = |last: Result<Frame<Bytes>, crate::BoxError>| async move {
+            let frames = [
+                Ok(Frame::data(Bytes::from(vec![0xff; 64 << 10]))),
+                Ok(Frame::trailers(hyper::HeaderMap::new())),
+                last,
+            ];
+            let body = StreamBody::new(futures_util::stream::iter(frames)).boxed();
+            read_secret(&mut Request::new(body)).await
+        };
+        let exact = read(Ok(Frame::data(Bytes::new()))).await;
+        assert_eq!(exact.ok(), Some(vec![0xff; 64 << 10]));
+        assert!(matches!(
+            read(Ok(Frame::data(Bytes::from_static(b"x")))).await,
+            Err(SecretError::TooLarge)
+        ));
+        assert!(matches!(
+            read(Err("broken stream".into())).await,
+            Err(SecretError::Unreadable)
+        ));
+    }
 }

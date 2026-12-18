@@ -23,6 +23,7 @@ pub mod tls;
 pub mod trace;
 pub mod worker;
 
+pub use setjoin_http_wire::{json_string as s, json_text_line as done};
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::json;
@@ -139,16 +140,76 @@ pub async fn console_denied(
         .await
 }
 
-/// Quote a text value as one JSON string.
-pub fn s(text: &str) -> String {
-    serde_json::to_string(text).expect("string")
+/// A signed decimal with no surrounding whitespace. Trace and threat reject
+/// overflow, unlike the saturating query parser used for queue pagination.
+fn signed_decimal(text: &str) -> Option<i64> {
+    text.parse().ok()
 }
-/// End a rendered JSON response with one newline.
-pub fn done(text: String) -> String {
-    text + "\n"
-}
+
 pub(crate) fn first_i64(rows: &[Row]) -> Result<i64, StatementFailure> {
     rows.first()
         .and_then(|r| r.try_get::<_, i64>(0).ok())
         .ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Trace (#327) falls back outside 1..=200. Threat (#326) caps positive limits.
+    // Both reject overflow before applying the different offset bounds.
+    #[test]
+    fn trace_and_threat_page_bounds_are_applied_after_signed_decimal_parsing() {
+        for invalid in [
+            "",
+            " 2",
+            "2 ",
+            "2\n",
+            "+",
+            "-",
+            "++2",
+            "+-2",
+            "-+2",
+            "--2",
+            "1_2",
+            "1e3",
+            "２",
+            "9223372036854775808",
+            "+9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert_eq!(signed_decimal(invalid), None, "{invalid:?}");
+            assert_eq!(trace::page(invalid, invalid), (50, 0), "{invalid:?}");
+            assert_eq!(threat::page(invalid, invalid), (100, 0), "{invalid:?}");
+        }
+        assert_eq!(signed_decimal("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(signed_decimal("+9223372036854775807"), Some(i64::MAX));
+        for (limit, offset, trace_page, threat_page) in [
+            ("+001", "+07", (1, 7), (1, 7)),
+            ("-1", "-8", (50, 0), (100, 0)),
+            ("-0", "0", (50, 0), (100, 0)),
+            ("200", "1000000", (200, 1_000_000), (200, 1_000_000)),
+            ("201", "1000001", (50, 1_000_000), (201, 1_000_001)),
+            ("500", "-9223372036854775808", (50, 0), (500, 0)),
+            (
+                "501",
+                "9223372036854775807",
+                (50, 1_000_000),
+                (500, i64::MAX),
+            ),
+            ("+9223372036854775807", "1", (50, 1), (500, 1)),
+        ] {
+            assert_eq!(trace::page(limit, offset), trace_page, "{limit}/{offset}");
+            assert_eq!(threat::page(limit, offset), threat_page, "{limit}/{offset}");
+        }
+    }
+
+    #[test]
+    fn json_line_uses_json_escapes_and_leaves_html_characters_literal() {
+        assert_eq!(
+            done(s("周\\\"\0\t\n\r<>&")),
+            "\"周\\\\\\\"\\u0000\\t\\n\\r<>&\"\n"
+        );
+        assert_eq!(done("[]\n".to_owned()), "[]\n\n");
+    }
 }

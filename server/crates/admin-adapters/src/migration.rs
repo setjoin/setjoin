@@ -9,7 +9,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, PrincipalError, TxFactory, UserPrincipal};
 use setjoin_authz::token::KeySource;
-use setjoin_http_wire::input::Object;
+use setjoin_http_wire::{input::Object, json_text_line};
 use setjoin_mailboxes::migration as db;
 use setjoin_mailboxes::private_policy;
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
@@ -432,16 +432,16 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                             db::Unsealed::Undecryptable => {}
                             db::Unsealed::Plain(plain) => {
                                 if source == "imap" {
-                                    return reply(with_newline(plain.to_string()));
+                                    return reply(json_text_line(plain.to_string()));
                                 } else if source == "ews" {
                                     if let Ok(mut cfg) = db::Ews::from_value(&plain) {
                                         cfg.password.clear();
-                                        return reply(with_newline(cfg.json()));
+                                        return reply(json_text_line(cfg.json()));
                                     }
                                 } else if source == "m365" {
                                     if let Ok(mut cfg) = db::M365::from_value(&plain) {
                                         cfg.client_secret.clear();
-                                        return reply(with_newline(cfg.json()));
+                                        return reply(json_text_line(cfg.json()));
                                     }
                                 }
                             }
@@ -880,10 +880,6 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
             }
         })
     }
-}
-
-fn with_newline(text: String) -> String {
-    text + "\n"
 }
 
 fn seal(root: &str, plaintext: &str) -> Option<String> {

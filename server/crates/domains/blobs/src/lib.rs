@@ -4,6 +4,7 @@
 pub mod content;
 pub mod gc;
 pub mod http;
+pub mod promotion;
 pub mod retention;
 pub mod sql;
 pub mod store;

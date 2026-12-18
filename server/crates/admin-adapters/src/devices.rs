@@ -10,6 +10,7 @@ use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_devices::input::{self, Kind, V};
 use setjoin_devices::{lockdown, mam, mdm};
+use setjoin_http_wire::{input::read_body, json_string};
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
 
@@ -136,25 +137,6 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
         .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
         .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
-}
-
-/// The whole request body, up to `cap` bytes (`None` when it is larger or unreadable).
-async fn read_body(r: &mut Request<Body>, cap: usize) -> Option<Vec<u8>> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        if let Ok(data) = frame.ok()?.into_data() {
-            if data.len() > cap.saturating_sub(bytes.len()) {
-                return None;
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    Some(bytes)
-}
-
-fn json_string(text: &str) -> String {
-    serde_json::to_string(text).expect("string")
 }
 
 impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
@@ -297,7 +279,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     }
                 }
                 Action::MamGroup => {
-                    let Some(bytes) = read_body(&mut r, 16 << 20).await else {
+                    let Ok(bytes) = read_body(&mut r, 16 << 20).await else {
                         return problem(400, "invalid JSON");
                     };
                     let Ok((group, group_id, policies)) = mam::group(&bytes) else {
@@ -318,7 +300,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     }
                 }
                 Action::MamGlobal => {
-                    let Some(bytes) = read_body(&mut r, 16 << 20).await else {
+                    let Ok(bytes) = read_body(&mut r, 16 << 20).await else {
                         return problem(400, "invalid JSON");
                     };
                     let Ok(policies) = mam::policies(&bytes) else {
@@ -369,7 +351,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         Ok(_) => return problem(404, "device not found"),
                         Err(_) => return problem(500, "database error"),
                     };
-                    let Some(bytes) = read_body(&mut r, 16 << 20).await else {
+                    let Ok(bytes) = read_body(&mut r, 16 << 20).await else {
                         return problem(400, "invalid JSON");
                     };
                     let Ok(policies) = mam::policies(&bytes) else {
@@ -475,17 +457,16 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     let Some(device) = parse_uuid(&segment(&path, 5)) else {
                         return problem(400, "invalid device_id");
                     };
-                    let level = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => input::fields(&bytes, &[("level", Kind::Str)], &[])
-                            .ok()
-                            .map(|mut f| match f.remove(0) {
-                                Some(V::Str(s)) => s,
-                                _ => String::new(),
-                            }),
-                        None => None,
-                    };
-                    let Some(level) = level else {
+                    let Some(mut fields) = read_body(&mut r, 16 << 20)
+                        .await
+                        .ok()
+                        .and_then(|bytes| input::fields(&bytes, &[("level", Kind::Str)], &[]).ok())
+                    else {
                         return problem(400, "invalid JSON");
+                    };
+                    let level = match fields.remove(0) {
+                        Some(V::Str(s)) => s,
+                        _ => String::new(),
                     };
                     if level != "account" && level != "device" {
                         return problem(400, "level must be 'account' or 'device'");
@@ -525,13 +506,12 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                     } else {
                         0
                     };
-                    let decoded = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => mdm::PolicyFields::decode(&bytes),
-                        None => Err("http: request body too large".to_owned()),
-                    };
-                    let fields = match decoded {
-                        Ok(f) => f,
-                        Err(_) => return problem(400, "invalid JSON"),
+                    let Some(fields) = read_body(&mut r, 16 << 20)
+                        .await
+                        .ok()
+                        .and_then(|bytes| mdm::PolicyFields::decode(&bytes).ok())
+                    else {
+                        return problem(400, "invalid JSON");
                     };
                     if !update && fields.name.as_deref().is_none_or(str::is_empty) {
                         return problem(400, "name is required");
@@ -584,13 +564,12 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                     }
                 }
                 Action::PolicyReorder => {
-                    let decoded = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => input::ids(&bytes),
-                        None => Err("http: request body too large".to_owned()),
-                    };
-                    let ids = match decoded {
-                        Ok(ids) => ids,
-                        Err(_) => return problem(400, "invalid JSON"),
+                    let Some(ids) = read_body(&mut r, 16 << 20)
+                        .await
+                        .ok()
+                        .and_then(|bytes| input::ids(&bytes).ok())
+                    else {
+                        return problem(400, "invalid JSON");
                     };
                     if ids.is_empty() {
                         return problem(400, "ids array is required");
@@ -640,7 +619,7 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                     };
                     // A body may be omitted. Never perform a transition if a supplied
                     // reason cannot be read or decoded.
-                    let Some(bytes) = read_body(&mut r, 1 << 16).await else {
+                    let Ok(bytes) = read_body(&mut r, 1 << 16).await else {
                         return problem(400, "invalid JSON");
                     };
                     let reason = if bytes.is_empty() {

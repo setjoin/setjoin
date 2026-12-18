@@ -25,7 +25,35 @@ pub fn json_string(value: &str) -> String {
 /// Serialize one JSON value with a terminating newline.
 #[cfg(feature = "wire")]
 pub fn json_line(value: &serde_json::Value) -> String {
-    value.to_string() + "\n"
+    json_text_line(value.to_string())
+}
+
+/// Append a line feed to already-rendered JSON without parsing or reordering it.
+#[cfg(feature = "wire")]
+pub fn json_text_line(mut text: String) -> String {
+    text.push('\n');
+    text
+}
+
+/// Escape XML 1.0 text and quoted attribute values, preserving whitespace
+/// through XML normalization and replacing characters outside the Char production.
+pub fn xml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            c if c < ' ' || matches!(c, '\u{fffe}' | '\u{ffff}') => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Escape text in HTML.

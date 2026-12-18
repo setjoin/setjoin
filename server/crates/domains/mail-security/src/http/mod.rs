@@ -11,7 +11,8 @@ pub mod tls;
 pub mod trace;
 
 use crate::{
-    dmarc as dmarc_db, quarantine as quarantine_db, queue as queue_db, sql as mailsec_sql,
+    dmarc as dmarc_db, quarantine as quarantine_db, queue as queue_db, signed_decimal as parse_id,
+    sql as mailsec_sql,
 };
 use hyper::{Method, Request, Response};
 use setjoin_authz::{principals::TxFactory, Authorized};
@@ -359,10 +360,6 @@ pub fn gate(what: Action) -> Option<&'static [&'static str]> {
             Some(&crate::SECURITY_WRITE)
         }
     }
-}
-
-fn parse_id(text: &str) -> Option<i64> {
-    text.parse::<i64>().ok()
 }
 
 #[allow(clippy::too_many_arguments)]

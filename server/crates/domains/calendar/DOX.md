@@ -58,10 +58,13 @@ gateway target for both scheduled refresh and immediate refresh.
   seven headers and 10 MiB limit, discards invalid recipients, and refuses
   an empty recipient set. Only the content-addressed upload can retry.
   The queue receives one request after successful storage.
-- `src/ical_wire.rs` shares address and parameter encoding between the
-  mail renderers. Booking and CalDAV escape carriage returns and fold
-  after 75 bytes. iMIP drops carriage returns and counts the continuation
-  space toward each line's 75-byte limit.
+- `src/ical_wire.rs` renders organizer and attendee lines for booking and
+  iMIP. It strips ASCII controls from parameters and quotes empty values
+  and delimiters. A delegated organizer's `SENT-BY` always quotes the
+  `mailto:` address. CalDAV and iMIP share the check for a single RRULE
+  content line starting with `FREQ`. Booking and CalDAV escape carriage
+  returns and fold after 75 content bytes. iMIP drops carriage returns and
+  counts the continuation space toward each line's 75-byte limit.
 - `POST /calendar/subscriptions` (#298) is ON: the detached first fetch is the
   gateway's `SyncKick` (`crates/http-adapters/src/subscription_sync.rs`), which the
   gateway installs only when that worker runs in Rust; without it the route still
@@ -88,6 +91,9 @@ gateway target for both scheduled refresh and immediate refresh.
   `/api/contacts/export/*`. CSV mapping and projection live in
   `src/http/contacts_csv.rs`. The vCard parser and serializer live in
   `src/http/contacts_vcard.rs`. Statements live in `src/contacts.rs`.
+  Exports use [CSV record and formula escaping](../../contracts/DOX.md#csv-records)
+  on data rows and keep the header literal. vCard uses the same UTF-8
+  line folding as booking and CalDAV.
 - The contacts entitlement gate checks every operation. Denial or a failed
   lookup produces 403 and `audit_app_blocked`. Reads verify address-book
   ownership. Each write repeats the verified mailbox predicate.
@@ -116,7 +122,8 @@ feed. `booking_expiry_startup::` and `subscription_sync_startup::` run in
 ## CalDAV HTTP slice (#426)
 
 `src/http/dav_wire.rs` shares DAV mount matching, decoded paths, response
-headers, body errors and collection deltas. `/caldav/` and `/carddav/` live outside `/api`.
+headers, body errors and collection deltas. [HTTP wire](../../http-wire/DOX.md)
+escapes XML text. `/caldav/` and `/carddav/` live outside `/api`.
 `src/http/caldav/mod.rs` dispatches by HTTP method. DAV uses `DavBasicAuth`,
 `authorize_basic_member` and `DavBasicAuth::authenticate_negotiate` with
 terminal session admission. Each request uses verified user authority.
