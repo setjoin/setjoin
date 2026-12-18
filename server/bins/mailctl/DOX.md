@@ -110,8 +110,9 @@ authenticated HTTP request adapters. Run
 `REQUIRE_DB=1` and an explicit disposable `TEST_DB_DSN`. Use Python 3,
 PostgreSQL 17 client tools, OpenSSL, libcrypto and libnghttp2. Run all DB
 lanes serially on the assigned database. `tests/direct_db.py verify <mailctl>`
-runs all 121 inputs in `direct_cases.py`. The self-test rejects altered database
-effects, stdout, stderr and exit status.
+runs the applicable inputs in `direct_cases.py`. The baseline runs 116 inputs.
+The forward rehearsal runs the five transition inputs with the V002/V003 fixture.
+The self-test rejects altered database effects, stdout, stderr and exit status.
 
 SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
 The 32-byte token appears as lowercase hex only on stdout. Check both printed
@@ -198,10 +199,9 @@ publication. Check the registration acknowledgement and read back the tuple.
 
 Use an authenticated operator account with unconfined `system.upgrade` and
 the private `/operator/backup/` API on `/run/setjoin/control.sock`. Override
-the socket with `--unix-socket` or `SETJOIN_CONTROL_SOCKET`. Only an adjacent
-signed candidate matching the complete pre-V336 installation tree selects
-the legacy API. The predecessor command is
-`mailctl backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"`.
+the socket with `--unix-socket` or `SETJOIN_CONTROL_SOCKET`. A development
+installation can use this API with the `setjoin.bootstrap.v2` marker. The
+worker snapshot requires the current database generation and ordered ledger.
 Transport and authorization errors fail the command.
 `backup record-restore-proof --file FILE [--json]` submits an operator's
 isolated rehearsal evidence. Include proofId, recoverySetId, targetId,
@@ -222,13 +222,16 @@ use PGPASSFILE or the operator's default .pgpass. Keep passwords out of argv.
 The default inventory is adjacent to the CLI. The verifier needs no account
 or database. It verifies two independent Ed25519 signatures with
 `/etc/setjoin/release-roots.json`, the exact release inventory, webmail build,
-embedded SQL classifications and compiled registry. A separately signed
+the exact embedded V001 and forward SQL bytes, migration classifications and
+compiled registry. A separately signed
 advisory is optional. Discard invalid or rolled-back advisory metadata and
 retain authenticated expired dates for the stale status. The root-controlled
 `/var/lib/setjoin` holds the durable release-high-water.json and private
 quarantine directories. Keep signed release metadata in digest-keyed
-`release-<sha256>` directories there even after payload pruning. V336 and
-later migration rows are checked against their original manifests. Rejections retain safe metadata and copy regular
+`release-<sha256>` directories there even after payload pruning. Verify one
+evidence row per installed version, including V001, against its authenticated
+source manifest. A signed predecessor is required. Rejections retain safe
+metadata and copy regular
 payloads from `/usr/lib/setjoin/packages/<generation>` without execute bits.
 The host owns staging, the pending receipt and switching `/opt/setjoin/current`
 to a relative `releases/<generation>` target.
@@ -241,8 +244,7 @@ including in observe mode. Use the audited cleanup path before retrying.
 prints the locked migration plan. Exit 0 means ready, 1 means a validation
 or operational failure and 2 means missing or unusable recovery evidence.
 For exit 2 run `mailctl backup create && setjoinctl upgrade`. The migration
-job reads registered evidence directly without an admin token. Legacy
-selection additionally needs the isolated backup worker connection.
+job reads registered evidence directly without an admin token.
 
 Use direct `DB_OWNER_DSN` for DDL. A legacy split store must provide its
 direct `DB_DIRECT_OWNER_DSN` when the owner URL is pooled. The login must
@@ -251,72 +253,35 @@ Managed changes use `schema apply --yes --handoff --package DIR`. One session
 holds advisory lock (21322, 21840) through provisioning and activation.
 Each NDJSON line is limited to 16 KiB. Match manifestSha256 on prepared,
 continue, schemaReady and activated, in that order. Diagnostics go to stderr.
-The first legacy cutover, major or destructive SQL and crossed major releases
-require a verified recovery point. Recheck the registration and clocks after
+Major or destructive SQL and crossed major releases require a verified
+recovery point, including a release boundary without pending DDL. Recheck the registration and clocks after
 drain. Apply the protected range atomically. Independent additive steps can
 resume only with exact package evidence. Retry provisioning after a committed
 range without repeating its SQL.
 
 ## Schema and upgrade rehearsals
 
-The setjoin-schema crate embeds migrations from `sql/dbschema`. Direct schema
-tests derive the current and previous migrations from that catalog, check CLI
-output, preflight diagnostics and committed versions, and require rollback.
-Use `TEST_OWNER_DSN` for a provisioned login. A dormant owner with no password
-is enabled temporarily under the same advisory lock (21322, 545) used by
-the pg role tests. The fixture restores its prior database ownership and
-dormant login on cleanup. The direct suite rebuilds the actual predecessor from the numbered files in
-[an isolated fixture](tests/schema_preimage.py) on the assigned loopback
-`TEST_DB_DSN`. It checks the database name, test marker and complete versions,
-preserves and restores the fixture, and requires eight client tables at V332
-and zero at V333. Never simulate an older schema by deleting its latest stamp.
-For the historical V314 rehearsal, verify both worker-owned Office shims,
-their OIDs and the ledger across rollback and success.
+The [embedded catalog](../../crates/schema/DOX.md) starts at V001.
+Direct schema tests require the current generation, exact ledger, owner checks,
+and repeatable apply without new stamps. Use `TEST_OWNER_DSN` for a provisioned
+login. A dormant owner with no password is enabled temporarily under the same
+advisory lock (21322, 545) used by the pg role tests. The fixture restores the
+prior database ownership and dormant login on cleanup.
 
-Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use
-`mailctl backup`, [restore proof](../../../docs/guides/RESTORE_REHEARSAL.md)
-and coordinated PostgreSQL WAL/PITR. Check [V333 disposition](../../../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v333)
-before destructive migration. Operator backup, restore and platform attestation
-are separate evidence. No client MIME upload participates in recovery.
+For the forward rehearsal, copy the two
+[fixture migrations](../../crates/schema/tests/fixtures/) into `sql/dbschema`
+in an isolated source checkout. Build mailctl from that checkout and load its
+full test schema on a disposable loopback `TEST_DB_DSN`. Run
+`python3 server/bins/mailctl/tests/direct_db.py schema-fixture <mailctl>` from
+that checkout. The harness rebuilds the exact predecessor using the
+[numbered files and canonical reducers](tests/schema_preimage.py), checks refusal
+and rollback, then verifies one committed apply and a repeatable no-op.
+The PG owner test on the same fixture checks authenticated evidence, expiry and
+atomic rollback of a two-step batch.
 
-For the V313 upgrade rehearsal, run `python3 tests/direct_db.py v314-upgrade <mailctl>`
-from the mailctl crate with the V314 binary and an explicit `TEST_DB_DSN` for
-the provisioned `setjoin_owner` role on a disposable V313 database. The rehearsal
-checks that the connected database matches the decoded database name in the URL.
-A view dependency must cause `schema apply --yes` to return SQLSTATE 2BP01 and preserve
-the view, both functions and the V313 ledger row. After the fixture removes the
-view, the same command must retire both functions and record V314 exactly once.
-Another apply must report the database is current and preserve both ledger rows.
-
-Run `python3 tests/v321_upgrade.py <mailctl> --database <db>` from the mailctl
-crate against a disposable V318 test database provisioned with its original
-reducers and test fixtures. Set `TEST_DB_DSN` to its non-superuser, NOBYPASSRLS
-owner connection and supply the same database's `DB_APP_DSN` and `DB_WORKER_DSN`.
-The rehearsal verifies the V319 shadow and dependency rollbacks, V320 ownership
-rollbacks, and both replay consistency checks. It applies the embedded
-migrations and creates a personal rule, enqueues a sweep and executes its first
-chunk before replaying the migrations. It checks V322 match counters, a real
-app-role Inbox return and sender replay. A second mailbox receives a message
-whose missing move target must earn no match. The archive rule earns one
-match and one rescue across two app-role Quick Step calls. The V323 rehearsal
-seeds a completed reply with a second schedule and a retracted copy with
-a stale action. Both remain unchanged. Only the completed reply counts.
-Two real pending submissions lose their draft keyword on opposite sides
-of upgrade. Both remain pending and outside replay. Submitting an older
-draft with a success patch that retains the source counts just its new Sent
-copy. The app and both worker previews recheck these outcomes after migration
-replay. V324 also previews the flagged and rescued message as its owner in a
-read-only transaction and applies its returned exception before and after
-replay. A leased sweep must leave a pending draft untouched. A transport
-conversion that retains the personal exception must fail, even with a global
-pipeline grant. Check all six V324 reducer blocks. The final ledger must
-reach the highest contiguous migration and remain unchanged on replay.
-Digests pin V321 and V322 history. Each current reducer is compared
-byte-for-byte with its latest `-- Source:` block in the forward migrations,
-including each function in a partial-file delivery. A direct replay of V328
-must refuse to recreate the existing table and preserve its OID and the
-ledger. V333 must reject an unwrapped replay. Use one transaction so its
-opening lock protects all disposition checks.
+Use `mailctl backup`, [restore proof](../../../docs/guides/RESTORE_REHEARSAL.md)
+and coordinated PostgreSQL WAL/PITR for a destructive change. Operator backup,
+restore and platform attestation are separate evidence.
 
 Bootstrap teardown uses the bounded fixture reset from `tests/backup_support.py`.
 Each generated drop runs in its own psql autocommit to release locks before

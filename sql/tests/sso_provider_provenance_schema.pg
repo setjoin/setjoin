@@ -86,11 +86,10 @@ SELECT is(
     'unknown',
     'identity model v2 retired in V311'
 );
-SELECT is(
-    (SELECT count(*)::integer FROM public.schema_migrations WHERE version = 153),
-    1,
-    'V153 is recorded exactly once'
-);
+SELECT ok(EXISTS (SELECT FROM pg_constraint
+                  WHERE conrelid = 'public.sso_distribution_group_provenance'::regclass
+                    AND conname = 'sso_distribution_group_provenance_member_fk' AND convalidated),
+          'the sso_distribution_group_provenance_member_fk constraint is validated');
 SELECT ok(
     NOT EXISTS (
         SELECT 1

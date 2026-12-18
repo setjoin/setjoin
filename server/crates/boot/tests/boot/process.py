@@ -448,7 +448,7 @@ POOL_AND_SCHEMA_REFUSALS = {
     "worker-pool-invalid": "worker database pool failed",
     "owner-pool-invalid": "owner database pool failed",
     "schema-absent": "database has no schema — refusing to start",
-    "schema-behind": "database schema is behind this binary — refusing to start",
+    "schema-legacy-generation": "unsupported database schema generation — refusing to start",
     "schema-probe-fault": "schema-version probe failed — cannot verify the database schema",
 }
 RLS_REFUSALS = {

@@ -19,7 +19,7 @@ from pathlib import Path
 from backup_support import clean_dsn, pg_env, reset_public_fixture
 from db_snapshot import diff, snapshot
 from direct_cases import cases
-from direct_checks import SCHEMA_LATEST, verify
+from direct_checks import CATALOG, SCHEMA_LATEST, verify
 from push_service import Service
 from schema_preimage import exercise_upgrades
 
@@ -42,27 +42,6 @@ def sql(statement):
         env=pg_env(DSN),
         text=True,
     ).strip()
-
-
-OFFICE_SHIMS = (
-    "public.office_app_revision_record(uuid,bigint,text,uuid,text,text,jsonb,jsonb)",
-    "public.office_provider_policy_set(bigint,text,boolean,boolean,text,text,jsonb,text)",
-)
-
-
-def office_shims():
-    identities = ", ".join(
-        f"to_regprocedure('{signature}')" for signature in OFFICE_SHIMS
-    )
-    return sql(f"""SELECT oid, proowner::regrole FROM pg_proc
-        WHERE oid IN ({identities}) ORDER BY oid""").splitlines()
-
-
-def assert_worker_shims(rows):
-    assert [row.split("|")[1] for row in rows] == [
-        "setjoin_worker",
-        "setjoin_worker",
-    ], rows
 
 
 def prepare_schema(case):
@@ -355,24 +334,12 @@ def run(binary, case, owner=None):
         timeout=30,
         check=False,
     )
-    if SCHEMA_LATEST >= 318 and case["args"][:2] in (
-        ["schema", "check"],
-        ["schema", "apply"],
-    ):
-        expected_column = (
-            SCHEMA_LATEST == 318
-            and case.get("schema") == "behind"
-            and case["name"] not in ("schema-apply", "schema-yes")
-        )
-        column = sql("""SELECT EXISTS (
+    if case["args"][:2] in (["schema", "check"], ["schema", "apply"]):
+        assert sql("""SELECT NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_attribute
             WHERE attrelid = 'public.users'::regclass
               AND attname = 'webauthn_credentials' AND NOT attisdropped
-        )""")
-        assert column == ("t" if expected_column else "f"), (
-            f"{case['name']}: expected public.users.webauthn_credentials "
-            f"{'present' if expected_column else 'absent'}, got catalog result {column!r}"
-        )
+        )""") == "t", "the pre-cut WebAuthn column must stay retired"
     proc.stdout = proc.stdout.replace(case["root"], "{ROOT}")
     proc.stderr = proc.stderr.replace(case["root"], "{ROOT}")
     if case.get("service_object"):
@@ -530,99 +497,15 @@ def self_test(binary):
     print("PASS direct database effect, streams and exit checks", flush=True)
 
 
-def verify_v314_upgrade(binary, database_name):
-    """Run with the V314 mailctl and the owner URL for a disposable, provisioned V313 DB."""
-    if sql("SELECT current_database()") != database_name:
-        raise SystemExit(
-            "connected database differs from the assigned disposable database"
-        )
-    assert (
-        sql("""SELECT current_user, rolsuper, rolbypassrls,
-        pg_has_role(current_user, 'setjoin_worker', 'USAGE')
-        FROM pg_roles WHERE rolname = current_user""")
-        == "setjoin_owner|f|f|t"
-    )
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_"))}
-    env["DB_OWNER_DSN"] = DSN
-
-    def mailctl(*args):
-        return subprocess.run(
-            [str(Path(binary).resolve()), "schema", *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
-    check = mailctl("check", "--json")
-    # A valid schema check reports a pending migration with exit status 1.
-    assert check.returncode == 1, check.stderr
-    assert json.loads(check.stdout) == {
-        "current": 313,
-        "expected": 314,
-        "up_to_date": False,
-        "pending": ["V314__retire_office_compatibility_shims.sql"],
-    }, check.stdout
-
-    ledger = """SELECT version, applied_at FROM public.schema_migrations
-        WHERE version >= 313 ORDER BY version"""
-    before = sql(ledger).splitlines()
-    assert len(before) == 1 and before[0].startswith("313|"), before
-    old_shims = office_shims()
-    assert_worker_shims(old_shims)
-
-    view = "public.gofree_mctl3_v314_dependency"
-    sql(f"""CREATE VIEW {view} AS SELECT public.office_provider_policy_set(
-        NULL::bigint, NULL::text, false, false, NULL::text, NULL::text,
-        NULL::jsonb, NULL::text) AS retired""")
-    try:
-        dependency = f"""SELECT v.oid, d.refobjid FROM pg_class v
-            JOIN pg_rewrite r ON r.ev_class = v.oid
-            JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
-            WHERE v.oid = to_regclass('{view}') AND d.refclassid = 'pg_proc'::regclass
-              AND d.refobjid = to_regprocedure('{OFFICE_SHIMS[1]}')"""
-        old_dependency = sql(dependency)
-        assert old_dependency, "fixture view must depend on the V313 policy setter"
-        blocked = mailctl("apply", "--yes")
-        assert blocked.returncode != 0 and "(SQLSTATE 2BP01)" in blocked.stderr, (
-            blocked.stderr
-        )
-        assert sql(ledger).splitlines() == before
-        assert office_shims() == old_shims
-        assert sql(dependency) == old_dependency
-    finally:
-        sql(f"DROP VIEW {view}")
-
-    applied = mailctl("apply", "--yes")
-    assert applied.returncode == 0, applied.stderr
-    after = sql(ledger).splitlines()
-    assert len(after) == 2 and after[:1] == before and after[1].startswith("314|"), (
-        after
-    )
-    assert office_shims() == []
-    current = mailctl("apply", "--yes")
-    assert current.returncode == 0, current.stderr
-    assert current.stdout.strip() == "database schema is up to date (version 314)", (
-        current.stdout
-    )
-    assert sql(ledger).splitlines() == after
-    assert office_shims() == []
-    print("PASS V313 owner migration dependency rollback and V314 retry", flush=True)
-
-
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("process checks require Python assertions")
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["verify", "self-test", "v314-upgrade"])
+    ap.add_argument("mode", choices=["verify", "self-test", "schema-fixture"])
     ap.add_argument("binary")
     a = ap.parse_args()
-    fallback_dsn = "" if a.mode == "v314-upgrade" else os.environ.get("DB_DSN", "")
-    DSN = os.environ.get("TEST_DB_DSN", fallback_dsn)
+    DSN = os.environ.get("TEST_DB_DSN", os.environ.get("DB_DSN", ""))
     name = urllib.parse.urlparse(DSN).path.lstrip("/")
-    if a.mode == "v314-upgrade":
-        name = urllib.parse.unquote(name, errors="strict")
     if not DSN or not (name.startswith("gofree_") or name.endswith("_test")):
         raise SystemExit("explicit disposable TEST_DB_DSN required")
     # Serialize this disposable database across concurrent CLI tests.
@@ -631,9 +514,6 @@ if __name__ == "__main__":
     )
     with lockfile.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if a.mode == "v314-upgrade":
-            verify_v314_upgrade(a.binary, name)
-            raise SystemExit(0)
         if a.mode == "self-test":
             self_test(a.binary)
             raise SystemExit(0)
@@ -651,6 +531,23 @@ if __name__ == "__main__":
             print("PASS " + case["name"], flush=True)
 
         pending = []
+        if a.mode == "schema-fixture":
+            assert CATALOG == [
+                (1, "V001__baseline.sql"),
+                (2, "V002__fixture_patch.sql"),
+                (3, "V003__fixture_patch.sql"),
+            ], "schema-fixture requires the isolated V001–V003 catalog"
+            selected = [
+                case
+                for case in selected
+                if case.get("schema") or case["name"] == "schema-apply-current"
+            ]
+            assert len(selected) == 7
+        elif SCHEMA_LATEST == 1:
+            # The initial-release binary has no forward DDL. The separately
+            # built patch fixture exercises these exact transition cases.
+            selected = [case for case in selected if case.get("schema") != "behind"]
+            assert len(selected) == 116
         for case in selected:
             if case.get("schema") or case["name"] == "schema-apply-current":
                 pending.append(case)

@@ -1,5 +1,4 @@
 use super::*;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -121,14 +120,6 @@ fn inventory_mode(root: &Path, require_root: bool) -> Result<BTreeMap<String, Fi
 fn inventory(root: &Path) -> Result<BTreeMap<String, FileRecord>> {
     inventory_mode(root, true)
 }
-pub(super) fn legacy_hash_mode(root: &Path, require_root: bool) -> Result<String> {
-    let mut h = Sha256::new();
-    for (name, r) in inventory_mode(root, require_root)? {
-        h.update(format!("{name}\0{}\0{}\0{}\n", r.mode, r.size, r.sha256));
-    }
-    Ok(setjoin_backup::hex(&h.finalize()))
-}
-
 pub(super) fn verify_with(
     root: &Path,
     r: &Release,
@@ -628,10 +619,10 @@ struct BootstrapMarker {
     schema_version: i32,
 }
 
-pub(super) fn bootstrap_at(path: &Path, require_root: bool) -> Result<bool> {
+pub(super) fn bootstrap_at(path: &Path, require_root: bool) -> Result<Option<i32>> {
     let marker = path.join("bootstrap.json");
     if !exists(&marker)? {
-        return Ok(false);
+        return Ok(None);
     }
     if require_root {
         ancestry(path)?;
@@ -646,10 +637,35 @@ pub(super) fn bootstrap_at(path: &Path, require_root: bool) -> Result<bool> {
         return Err("unexpected source bootstrap directory".into());
     }
     let doc: BootstrapMarker = strict(&read_checked(&marker, 4096, require_root)?)?;
-    if doc.format != "setjoin.bootstrap.v1" || doc.schema_version < 336 {
+    if doc.format != "setjoin.bootstrap.v2" || !MIGRATIONS.iter().any(|m| m.0 == doc.schema_version)
+    {
         return Err("unsupported source bootstrap marker".into());
     }
-    Ok(true)
+    Ok(Some(doc.schema_version))
+}
+
+pub(crate) struct BackupSource {
+    pub schema: i32,
+    pub release_id: Option<String>,
+}
+
+pub(crate) fn backup_source() -> Result<Option<BackupSource>> {
+    let Some(path) = active_path()? else {
+        return Ok(None);
+    };
+    let source = if exists(&path.join("release.json"))? {
+        let active = Package::read(path, false)?;
+        BackupSource {
+            schema: active.release.schema_version,
+            release_id: Some(active.release.version),
+        }
+    } else {
+        BackupSource {
+            schema: bootstrap_at(&path, true)?.ok_or("unsupported backup source generation")?,
+            release_id: None,
+        }
+    };
+    Ok(Some(source))
 }
 
 #[derive(Deserialize)]
@@ -862,14 +878,12 @@ mod tests {
         let tree = Tree(root);
         let state = tree.0.join("state");
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-        let (legacy, candidate, trust, _, cli_sha) =
-            test_signed_legacy_candidate(&tree.0, FIXTURE_VERSION).unwrap();
+        let (candidate, trust, cli_sha) =
+            crate::package::plan::test_signed_candidate(&tree.0, FIXTURE_VERSION).unwrap();
         let access = SourceAccess {
-            active: Some(&legacy),
             candidate,
             state_dir: &state,
             receipt_path: &tree.0.join("pending"),
-            trust: Some(&trust),
             expected_version: FIXTURE_VERSION,
             current_exe_sha256: Some(&cli_sha),
             require_root: false,
@@ -1037,7 +1051,7 @@ mod tests {
             let marker = dir.join("bootstrap.json");
             private(
                 &marker,
-                br#"{"format":"setjoin.bootstrap.v1","schemaVersion":335}"#,
+                br#"{"format":"setjoin.bootstrap.v1","schemaVersion":1}"#,
             )
             .unwrap();
             assert_eq!(
@@ -1046,10 +1060,10 @@ mod tests {
             );
             fs::write(
                 &marker,
-                br#"{"format":"setjoin.bootstrap.v1","schemaVersion":336}"#,
+                br#"{"format":"setjoin.bootstrap.v2","schemaVersion":1}"#,
             )
             .unwrap();
-            assert!(bootstrap_at(&dir, false).unwrap());
+            assert_eq!(bootstrap_at(&dir, false).unwrap(), Some(1));
             let other = dir.with_file_name("candidate");
             fs::rename(dir, &other).unwrap();
             assert_eq!(

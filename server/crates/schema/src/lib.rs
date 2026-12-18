@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 pub mod feature_registry;
 mod ledger;
-pub use ledger::{compare_ledger, LedgerError, SchemaState};
+pub use ledger::{
+    compare_ledger, verify_generation, LedgerError, SchemaState, SCHEMA_GENERATION,
+    SCHEMA_LEDGER_SQL,
+};
 
 /// Product build shared by the server, CLI and package verifier.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");

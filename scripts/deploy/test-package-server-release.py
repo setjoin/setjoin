@@ -92,9 +92,9 @@ def fixture(root, version=LAST, arch="amd64", asr=True):
     write(root / "sql/reducers/example.sql", b"SELECT 1;\n")
     reviews = {}
     for i, impact in enumerate(("bootstrap", "additive", "destructive", "major", "additive"), 1):
-        if version == FIRST and i > 2:
+        if version == FIRST and i > 1:
             break
-        name = f"V{i:03d}__reviewed.sql"
+        name = inventory.BASELINE if i == 1 else f"V{i:03d}__reviewed.sql"
         body = f"SELECT {i};\n".encode()
         write(root / "sql/dbschema" / name, body)
         if i > 1:
@@ -375,74 +375,58 @@ class ServerRelease(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             inventory.webmail(self.root, files)
 
-    def test_legacy_sources_admission_and_validation(self):
-        review = fixture(self.root)
-        for number, impact in ((335, "additive"), (336, "additive"), (337, "additive")):
-            name = f"V{number}__legacy_cutover.sql"
-            body = f"SELECT {number};\n".encode()
-            write(self.root / "sql/dbschema" / name, body)
-            review["migrations"][name] = {
-                "sha256": hashlib.sha256(body).hexdigest(),
-                "impact": impact,
-            }
-        review["schemaFloor"] = 335
-        review["migrations"] = {
-            name: meta
-            for name, meta in review["migrations"].items()
-            if int(name[1:].split("__", 1)[0]) > 335
-        }
-        valid_entries = [
-            {
-                "sourceReleaseId": "2027.7.0-legacy_1.rc",
-                "schemaVersion": 335,
-                "treeSha256": "b" * 64,
-            },
-            {
-                "sourceReleaseId": "2027.8.0-bootstrap",
-                "schemaVersion": 336,
-                "treeSha256": "c" * 64,
-            },
-        ]
-        release, advisory = build.manifest(
-            self.root, "amd64", SHA, LAST, "a" * 64, review | {"legacySources": valid_entries}
-        )
-        self.assertEqual(release["legacySources"], valid_entries)
-        write(self.root / "release.json", release)
-        write(self.root / "advisory.json", advisory)
-        signed = self.tmp / "legacy-signed"
-        sign.sign_payload(self.root, signed, self.keys, self.private)
-        self.assertEqual(formats.verify(signed, self.keys)["legacySources"], valid_entries)
+    def test_initial_and_patch_catalogs(self):
+        initial_root = self.tmp / "initial"
+        initial = package(initial_root, FIRST)
+        self.assertEqual(initial["schemaVersion"], 1)
+        self.assertEqual(initial["migrations"], [])
+        self.assertEqual(initial["legacySources"], [])
+        self.assertEqual(formats.verify(initial_root), initial)
+        baseline_path = "sql/dbschema/" + inventory.BASELINE
+        baseline, = [row for row in initial["files"] if row["path"] == baseline_path]
+        self.assertEqual(baseline["sha256"], hashlib.sha256((initial_root / baseline_path).read_bytes()).hexdigest())
 
-        for bad_sources in (
-            {},
-            None,
-            [{"sourceReleaseId": "legacy-1", "schemaVersion": 335}],
-            [{**valid_entries[0], "extra": True}],
-            [{**valid_entries[0], "sourceReleaseId": ""}],
-            [{**valid_entries[0], "sourceReleaseId": "-bad"}],
-            [{**valid_entries[0], "sourceReleaseId": "2027.7.0-legacy_1:rc"}],
-            [{**valid_entries[0], "sourceReleaseId": "bad/path"}],
-            [{**valid_entries[0], "sourceReleaseId": "a" * 129}],
-            [{**valid_entries[0], "schemaVersion": True}],
-            [{**valid_entries[0], "schemaVersion": "335"}],
-            [{**valid_entries[0], "schemaVersion": 334}],
-            [{**valid_entries[0], "schemaVersion": 337}],
-            [{**valid_entries[0], "treeSha256": "B" * 64}],
-            [{**valid_entries[0], "treeSha256": "b" * 63}],
-            [valid_entries[0], {**valid_entries[0], "sourceReleaseId": "other"}],
-        ):
-            with self.subTest(bad=bad_sources):
-                with self.assertRaises(ValueError):
+        patch_root = self.tmp / "patch"
+        review = fixture(patch_root)
+        for i in (3, 4, 5):
+            name = f"V{i:03d}__reviewed.sql"
+            (patch_root / "sql/dbschema" / name).unlink()
+            del review["migrations"][name]
+        patch, _ = build.manifest(patch_root, "amd64", SHA, LAST, "a" * 64, review)
+        self.assertEqual(patch["schemaVersion"], 2)
+        self.assertEqual(
+            patch["migrations"],
+            [{"version": 2, "file": "V002__reviewed.sql", **review["migrations"]["V002__reviewed.sql"]}],
+        )
+        self.assertIn(baseline, patch["files"])
+
+    def test_rejects_retired_sources_and_stale_baselines(self):
+        review = fixture(self.root)
+        release, advisory = build.manifest(self.root, "amd64", SHA, LAST, "a" * 64, review)
+        write(self.root / "advisory.json", advisory)
+        for bad_sources in ({}, None, "[]", [{"sourceReleaseId": "old", "schemaVersion": 1, "treeSha256": "b" * 64}]):
+            with self.subTest(sources=bad_sources):
+                with self.assertRaisesRegex(ValueError, "legacy sources"):
                     build.manifest(
                         self.root, "amd64", SHA, LAST, "a" * 64, review | {"legacySources": bad_sources}
                     )
                 write(self.root / "release.json", release | {"legacySources": bad_sources})
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "legacy sources"):
                     formats.verify(self.root)
-        with self.assertRaises(ValueError):
-            inventory.validate_legacy_sources(
-                release | {"legacySources": [{**valid_entries[0], "sourceReleaseId": "2027.7.0-legacy_1:rc"}]}
-            )
+        for change, message in (
+            ({"schemaFloor": 335, "schemaVersion": 340}, "bad schema floor"),
+            ({"files": [r for r in release["files"] if r["path"] != "sql/dbschema/" + inventory.BASELINE]},
+             "missing canonical baseline"),
+            ({"files": [r for r in release["files"] if r["path"] != "sql/dbschema/V002__reviewed.sql"]},
+             "not contiguous"),
+        ):
+            write(self.root / "release.json", release | change)
+            with self.subTest(change=message), self.assertRaisesRegex(ValueError, message):
+                formats.verify(self.root)
+        write(self.root / "release.json", release)
+        write(self.root / "sql/dbschema" / inventory.BASELINE, b"old V001")
+        with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+            formats.verify(self.root)
 
     def test_pair_delivery_and_replay(self):
         state = self.tmp / "state"
@@ -535,7 +519,7 @@ class ServerRelease(unittest.TestCase):
             "format": "setjoin.package-pending.v1",
             "phase": "applying",
             "fromReleaseId": FIRST,
-            "fromSchema": 336,
+            "fromSchema": 1,
             "toReleaseId": "2027.9.0",
             "manifestSha256": "d" * 64,
             "recoverySetId": None,

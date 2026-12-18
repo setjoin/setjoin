@@ -70,7 +70,14 @@ must exercise this password-bearing DSN path; do not mask it with a temporary
 
 Fresh provisioning uses a temporary administrator on a dedicated cluster.
 Under the host and schema locks, check the pristine database before loading
-V001 and the complete initial catalog. Transfer only bootstrap-owned public
+the authenticated `V001__baseline.sql` by absolute file path. Its reviewed
+relative includes resolve to canonical reducer files in the same verified
+tree. The new catalog is marked `setjoin.schema.v1.771` on
+`public.schema_migrations`. Each subsequent migration starting at V002 runs
+in a caller-owned transaction. A signed install records the exact migration
+filename, raw SHA-256, release and manifest identity with each migration,
+including V001. A development install writes the `setjoin.bootstrap.v2`
+generation marker. Transfer only bootstrap-owned public
 objects, excluding extension members and worker definers. Refuse partial
 bootstrap or an existing Setjoin role inventory on that path. The direct
 `setjoin_owner` login performs `mailctl schema apply --yes` before fixed-point
@@ -133,8 +140,6 @@ Before an additive restart verify **every** configured socket is active.
 Keep PID 1's listeners open. Replace only the service and verify its new PID
 and readiness with the same sockets. A degraded initial start with an occupied
 optional port cannot qualify as a successful package handoff. Use
-`check_legacy_setjoind_registration` only for a separately authenticated
-pre-package installation without these settings. Use
 `check_setjoind_registration` for every staged and newly installed unit set.
 
 ## Rust operator CLI and backup transfer (#355)
@@ -197,29 +202,14 @@ write only its dedicated state subdirectories.
 
 During activation the matching CLI holds a single owner session. Require
 the exact bounded handoff and the [socket checks](#socket-identity-during-package-upgrades-778).
+The active source must be a signed release in the V001 lineage. Match its
+complete installed migration prefix and raw V001 bytes to the candidate.
+Historical catalogs and unsigned development generations are ineligible.
 Only a verified fresh recovery set permits maintenance. Persist a conditional
 systemd interlock, drain and stop before DDL, restore the same listeners
 after the switch and verify process identity, health, readiness and keys.
-A first legacy adoption also checks and archives predecessor reconciliation
-evidence before retirement. Follow the [operator runbook](../docs/guides/UPGRADE.md)
+Follow the [operator runbook](../docs/guides/UPGRADE.md)
 and [phase recovery guide](../docs/guides/UPGRADE_RECOVERY.md).
-
-For native adoption from an authenticated source below V336, the hook
-checks the service, registered endpoints and worker projection before
-opening the schema session. Deferred staging leaves the conversion to
-manual activation. The V335 renderer adds a second `[Service]` section for
-TLS cache access. Preserve all existing sections. After `schemaReady`,
-recheck the inputs and append one block with one pin per listener in
-catalog order. A service with any pins must already pass the complete
-pinned check. Keep the selected workers and add `setup-control` once in
-`setjoind.env`. Keep the configured control socket or supply
-`/run/setjoin/control.sock` when absent or empty.
-
-Publish each changed file atomically with its original mode before the
-release switch. An interrupted adoption can resume with either or both
-files already written. Listener restoration reloads systemd before start,
-even when the retry changes neither file. After the switch, confirm the
-target without repeating adoption or restarting a healthy target.
 
 ### Additive shutdown evidence (#778)
 
@@ -339,19 +329,16 @@ resident systemd manager gets a writable private cgroup. Image, policy
 and operator qualification remain separate release gates.
 
 `deploy/oci/compose.yml` separates the long-lived systemd `runtime` container from
-the one-shot `migrate` (`upgrade` profile), `backup` and `legacy-backup` (both
-`setjoin:setjoin`) services. Under `/etc/setjoin/oci/projections`, keep the
+the one-shot `migrate` (`upgrade` profile) and `backup` (`setjoin:setjoin`)
+services. Under `/etc/setjoin/oci/projections`, keep the
 six credential-separated environment projections plus the `0600` `setjoin:setjoin`
 `backup-signing-key` (`BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key`);
 runtime `BACKUP_*` worker credentials and configuration belong exclusively in the
 private `0600` `setjoind-auth.env` projection, never in `setjoind.env`. Non-secret
 shared recovery-store metadata (only `BACKUP_ENDPOINT`, `BACKUP_REGION`,
 `BACKUP_BUCKET` and optional `RECOVERY_PROTECTED_KEY_ID`, no passwords) lives in
-`/etc/setjoin/oci/recovery-store.env` and is loaded via `env_file` by `migrate`,
-`backup` and `legacy-backup` without competing `environment` overrides. Pre-V336
-adoptions supply `0600` `root:root` `/etc/setjoin/oci/legacy-backup.env`
-(`DB_BACKUP_DSN` only) for `migrate` only, omit it on fresh installs and remove
-it after confirmed `package: idle`. Both `backup` and `legacy-backup` load
+`/etc/setjoin/oci/recovery-store.env` and is loaded via `env_file` by `migrate` and
+`backup` without competing `environment` overrides. Only `backup` loads
 `0600` `root:root` `/etc/setjoin/oci/backup/backup.env` (only `DB_BACKUP_DSN`,
 explicit `MAILCTL_SERVER` with fallback to `/var/lib/setjoin/.mailctl/config.yaml`
 and optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY` when not in `config.yaml`),

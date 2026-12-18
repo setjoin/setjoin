@@ -3,8 +3,8 @@
 BEGIN;
 SELECT plan(17);
 
-SELECT is((SELECT count(*) FROM public.schema_migrations WHERE version=333), 1::bigint,
-          'the client intake retirement is recorded once');
+SELECT is((SELECT count(*) FROM public.schema_migrations WHERE version = 1), 1::bigint,
+          'the baseline that retired client intake is recorded exactly once');
 SELECT is((SELECT count(*) FROM pg_catalog.pg_class
             WHERE relnamespace='public'::regnamespace
               AND relname ~ '^(mail_recovery_|continuity_client_witness)'),

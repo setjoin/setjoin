@@ -205,7 +205,8 @@ impl State {
             "schema-version" => {
                 let all = setjoin_schema::MIGRATIONS;
                 let expected = all.last().ok_or("migration set")?.0;
-                let current = all[all.len() - 1 - usize::from(label == "pending")].0;
+                let installed = all.len() - usize::from(label == "pending");
+                let current = all[..installed].last().map_or(0, |m| m.0);
                 let pending: Vec<_> = all.iter().filter(|m| m.0 > current).map(|m| m.1).collect();
                 reply.expect(200,&json!({"current":current,"expected":expected,"pending":pending,"up_to_date":current==expected}))
             }

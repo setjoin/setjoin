@@ -49,6 +49,7 @@ mailctl backup verify --pre-upgrade \
   11111111-1111-4111-8111-111111111111
 ```
 
+Require the authenticated version 2 recovery manifest before modifying the target.
 Do not continue unless this returns exit 0, the expected recovery-set UUID, and
 `status: verified`. The verifier reads and hashes every referenced blob; a
 present or same-sized object is not sufficient.
@@ -63,7 +64,9 @@ present or same-sized object is not sufficient.
    separate target logins for `setjoin_owner`, `setjoin_worker` and
    `setjoin_app`. Assign the database to `setjoin_owner`.
 3. Restore the manifest-bound custom dump with `pg_restore --exit-on-error`,
-   retaining ownership and grants. Before starting services, run
+   retaining ownership, grants and database comments. The restored
+   ledger must retain its [schema generation](SCHEMA_BASELINE.md) and
+   the original installation and timeline. Before starting services, run
    `mailctl schema provision-roles --yes` with the target's direct owner
    connection to reapply restrictions after PostgreSQL assigns default grants.
    Run `mailctl schema preflight` and compare role memberships and privileges

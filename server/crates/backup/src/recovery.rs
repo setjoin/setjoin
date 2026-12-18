@@ -1,6 +1,9 @@
 //! Frozen application recovery-set envelopes and their object verification.
 use crate::{digest, hex, hmac, json, store::Store};
 use serde::{Deserialize, Serialize};
+/// Authenticated recovery envelope generation for the GA schema catalog.
+pub const MANIFEST_VERSION: i32 = 2;
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Artifact {
@@ -165,7 +168,7 @@ fn artifact_valid(a: &Artifact) -> bool {
             .all(|s| !matches!(s, "" | "." | ".."))
 }
 pub(crate) fn validate(m: &Manifest) -> Result<(), String> {
-    if m.version != 1 {
+    if m.version != MANIFEST_VERSION {
         return Err("unsupported recovery set manifest version".into());
     }
     for (id, msg) in [

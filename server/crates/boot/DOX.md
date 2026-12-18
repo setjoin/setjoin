@@ -8,7 +8,7 @@ status, storage operation, secret-file contents and mode, and database effects
 against the startup rules below. The gateway's `tests/boot.rs` checks wiring.
 
 Order: GeoIP ensure/validated open; request/worker/owner connection creation;
-schema version (compiled migration catalog, exact ledger for strict startup); S3 client
+schema generation and ledger (exact compiled head for strict startup); S3 client
 configuration validation; native-RLS catalogs; current/next monthly partitions;
 crash recovery and optional admin report; WORM-aware bucket creation; stale
 multipart cleanup; MinIO connectivity/health row; WORM policy; config.env;
@@ -120,6 +120,7 @@ set, S3/WORM checks run only when `subsystems.workers || subsystems.http`, and
 `strict_schema == true` refuses both behind and ahead schema versions
 and calls `setjoin_schema::compare_ledger` on every ordered row before binding.
 Missing, duplicate, unknown or undecodable versions fail even if the head matches.
+All database-backed boots require the current owner-stamped ledger generation.
 Startup reads the ledger without applying migrations or provisioning roles. `run()` delegates to
 `(Subsystems::ALL, false)` for backward compatibility.
 

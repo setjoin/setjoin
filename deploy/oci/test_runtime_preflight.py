@@ -421,7 +421,7 @@ class RuntimePreflightTest(unittest.TestCase):
         base = _compose_fixture(mod.PINNED_PROFILE)
         self.assertEqual(
             set(base["services"]),
-            {"runtime", "migrate", "backup", "legacy-backup"},
+            {"runtime", "migrate", "backup"},
         )
         for svc_name, expected_tmpl in mod._SERVICE_IMAGE_TEMPLATES.items():
             self.assertEqual(base["services"][svc_name]["image"], expected_tmpl)
@@ -498,7 +498,7 @@ class RuntimePreflightTest(unittest.TestCase):
             ("oneshot_nnp", lambda c: c["services"]["migrate"].update(security_opt=[])),
             (
                 "oneshot_restart",
-                lambda c: c["services"]["legacy-backup"].update(restart="always"),
+                lambda c: c["services"]["backup"].update(restart="always"),
             ),
             (
                 "wrong_backup_user",
@@ -592,13 +592,13 @@ class RuntimePreflightTest(unittest.TestCase):
             (
                 "swapped_backup_tmpl",
                 lambda c: c["services"]["backup"].update(
-                    image=mod._SERVICE_IMAGE_TEMPLATES["legacy-backup"]
+                    image=mod._SERVICE_IMAGE_TEMPLATES["migrate"]
                 ),
             ),
             (
-                "swapped_legacy_backup_tmpl",
-                lambda c: c["services"]["legacy-backup"].update(
-                    image=mod._SERVICE_IMAGE_TEMPLATES["backup"]
+                "restored_legacy_backup_service",
+                lambda c: c["services"].update(
+                    {"legacy-backup": c["services"]["backup"]}
                 ),
             ),
             (
@@ -633,7 +633,7 @@ class RuntimePreflightTest(unittest.TestCase):
             ),
             (
                 "reordered_env_file",
-                lambda c: c["services"]["migrate"]["env_file"].reverse(),
+                lambda c: c["services"]["backup"]["env_file"].reverse(),
             ),
             (
                 "required_env_file",
@@ -734,16 +734,6 @@ class RuntimePreflightTest(unittest.TestCase):
             gid=0,
         )
         valid.add_file(
-            mod._LEGACY_BACKUP_ENV,
-            (
-                b"# Legacy DB backup DSN\n"
-                b"DB_BACKUP_DSN=postgres://backup:p%40ss@127.0.0.1:5432/setjoin?sslmode=require&connect_timeout=5\n"
-            ),
-            mode=0o100600,
-            uid=0,
-            gid=0,
-        )
-        valid.add_file(
             mod._BACKUP_SECRET_ENV,
             (
                 b'DB_BACKUP_DSN="host=127.0.0.1 port=5432 dbname=setjoin user=backup sslmode=require"\n'
@@ -771,7 +761,7 @@ class RuntimePreflightTest(unittest.TestCase):
 
         # Empty/comment-only optional files are valid.
         empty_fs = _FakePosixFS()
-        empty_fs.add_file(mod._LEGACY_BACKUP_ENV, b"# empty\n\n", mode=0o100600)
+        empty_fs.add_file(mod._BACKUP_SECRET_ENV, b"# empty\n\n", mode=0o100600)
         run_fs(empty_fs)
 
         # Key-source mixups, unknown keys, collisions, duplicates, bare imports, and ambiguity.
@@ -783,8 +773,8 @@ class RuntimePreflightTest(unittest.TestCase):
                 f"DB_BACKUP_DSN={secret_sentinel}\n".encode(),
             ),
             (
-                "mixup_token_in_legacy",
-                mod._LEGACY_BACKUP_ENV,
+                "mixup_token_in_recovery",
+                mod._RECOVERY_STORE_ENV,
                 f"MAILCTL_TOKEN={secret_sentinel}\n".encode(),
             ),
             (
@@ -809,13 +799,13 @@ class RuntimePreflightTest(unittest.TestCase):
             ),
             (
                 "duplicate_key",
-                mod._LEGACY_BACKUP_ENV,
+                mod._BACKUP_SECRET_ENV,
                 f"DB_BACKUP_DSN={secret_sentinel}\nDB_BACKUP_DSN={secret_sentinel}\n".encode(),
             ),
-            ("bare_env_import", mod._LEGACY_BACKUP_ENV, b"DB_BACKUP_DSN\n"),
+            ("bare_env_import", mod._BACKUP_SECRET_ENV, b"DB_BACKUP_DSN\n"),
             (
                 "shell_export",
-                mod._LEGACY_BACKUP_ENV,
+                mod._BACKUP_SECRET_ENV,
                 f"export DB_BACKUP_DSN={secret_sentinel}\n".encode(),
             ),
             ("space_before_eq", mod._RECOVERY_STORE_ENV, b"BACKUP_REGION =us-east-1\n"),
@@ -823,7 +813,7 @@ class RuntimePreflightTest(unittest.TestCase):
             ("trailing_space", mod._RECOVERY_STORE_ENV, b"BACKUP_REGION=us-east-1 \n"),
             (
                 "interior_unquoted_space",
-                mod._LEGACY_BACKUP_ENV,
+                mod._BACKUP_SECRET_ENV,
                 f"DB_BACKUP_DSN=a {secret_sentinel}\n".encode(),
             ),
             (
@@ -925,11 +915,11 @@ class RuntimePreflightTest(unittest.TestCase):
             yield "parent_symlink", fs
 
             fs = _FakePosixFS()
-            fs.add_special(mod._LEGACY_BACKUP_ENV, kind="link", mode=0o120777)
+            fs.add_special(mod._BACKUP_SECRET_ENV, kind="link", mode=0o120777)
             yield "file_symlink", fs
 
             fs = _FakePosixFS()
-            fs.add_special(mod._LEGACY_BACKUP_ENV, kind="fifo", mode=0o010600)
+            fs.add_special(mod._BACKUP_SECRET_ENV, kind="fifo", mode=0o010600)
             yield "file_fifo", fs
 
             fs = _FakePosixFS()
@@ -951,11 +941,9 @@ class RuntimePreflightTest(unittest.TestCase):
                 (mod._RECOVERY_STORE_ENV, 0o100604),
                 (mod._RECOVERY_STORE_ENV, 0o100755),
                 (mod._RECOVERY_STORE_ENV, 0o104644),
-                (mod._LEGACY_BACKUP_ENV, 0o100640),
-                (mod._LEGACY_BACKUP_ENV, 0o100644),
-                (mod._LEGACY_BACKUP_ENV, 0o100700),
                 (mod._BACKUP_SECRET_ENV, 0o100640),
                 (mod._BACKUP_SECRET_ENV, 0o100644),
+                (mod._BACKUP_SECRET_ENV, 0o100700),
                 (mod._BACKUP_SECRET_ENV, 0o100660),
             ):
                 fs = _FakePosixFS()
@@ -964,9 +952,8 @@ class RuntimePreflightTest(unittest.TestCase):
 
             for target, uid, gid in (
                 (mod._RECOVERY_STORE_ENV, 997, 0),
-                (mod._LEGACY_BACKUP_ENV, 997, 0),
-                (mod._LEGACY_BACKUP_ENV, 0, 997),
                 (mod._BACKUP_SECRET_ENV, 997, 0),
+                (mod._BACKUP_SECRET_ENV, 0, 997),
                 (mod._BACKUP_SECRET_ENV, 0, 997),
             ):
                 fs = _FakePosixFS()
@@ -974,7 +961,7 @@ class RuntimePreflightTest(unittest.TestCase):
                 yield f"bad_owner_{Path(target).name}_{uid}_{gid}", fs
 
             fs = _FakePosixFS()
-            fs.add_file(mod._LEGACY_BACKUP_ENV, b"", mode=0o100600, nlink=2)
+            fs.add_file(mod._BACKUP_SECRET_ENV, b"", mode=0o100600, nlink=2)
             yield "hardlink", fs
 
             fs = _FakePosixFS()
@@ -995,8 +982,8 @@ class RuntimePreflightTest(unittest.TestCase):
             yield "oversize_stream", fs
 
             fs = _FakePosixFS()
-            fs.add_file(mod._LEGACY_BACKUP_ENV, b"", mode=0o100600)
-            fs.swap_on_open[mod._LEGACY_BACKUP_ENV] = 999999
+            fs.add_file(mod._BACKUP_SECRET_ENV, b"", mode=0o100600)
+            fs.swap_on_open[mod._BACKUP_SECRET_ENV] = 999999
             yield "toctou_inode_swap", fs
 
         for case, fs in bad_provenance_cases():

@@ -168,17 +168,22 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| swap_dsn_user(&owner_dsn, "setjoin_worker"));
 
-    // 1. Confirm V297 registered + probe capabilities without pg_bigm (Xinchuang simulation).
-    let v297: bool = owner
+    // 1. Confirm the baseline installs both search staging relations and
+    // probe capabilities without pg_bigm (Xinchuang simulation).
+    let staging_installed: bool = owner
         .query_one(
-            "SELECT EXISTS(SELECT 1 FROM public.schema_migrations WHERE version = 297)",
+            "SELECT to_regclass('public.search_dirty_keys') IS NOT NULL
+                AND to_regclass('public.search_index_watermarks') IS NOT NULL",
             &[],
         )
         .await
-        .expect("query schema_migrations")
+        .expect("query live search staging catalog")
         .try_get(0)
         .expect("bool");
-    assert!(v297, "V297 migration must be applied");
+    assert!(
+        staging_installed,
+        "the schema must install both search staging relations"
+    );
 
     let caps = probe_pg_capabilities_client(&owner)
         .await
@@ -597,7 +602,8 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
     }
     const ISSUER: &str = "https://auth.search556.test";
     let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("pkcs8");
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("pkcs8");
     let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
         .expect("kp");
     let vk = setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref()).expect("vk");

@@ -45,12 +45,14 @@ pub async fn preflight(args: &[String]) -> Result<i32, String> {
     );
     let report = if has_owner_dsn {
         let db = super::lock_owner().await?;
+        db.ledger().await?;
         db.verify_ownership().await?;
         db.posture(Some(dsn_roles)).await?
     } else {
         let dsn = env_nonempty("DB_DSN")
             .ok_or("read-only schema preflight requires DB_DSN or a direct DB_OWNER_DSN")?;
         let db = OperatorConnection::connect(&dsn).await?;
+        db.schema_status().await?;
         inspect_rls_posture_operator(&db, PostureContext::RuntimeApp, Some(dsn_roles)).await?
     };
     let code = report.exit_code(EnforcementMode::FailClosedReleaseNPlus1);

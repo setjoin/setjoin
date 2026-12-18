@@ -12,7 +12,7 @@ CATALOG = sorted(
     for p in (HERE.parents[3] / "sql/dbschema").glob("V*__*.sql")
 )
 SCHEMA_LATEST, MIGRATION = CATALOG[-1]
-PREVIOUS = CATALOG[-2][0]
+PREVIOUS = CATALOG[-2][0] if len(CATALOG) > 1 else None
 
 
 def schema(case, stderr):

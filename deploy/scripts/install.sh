@@ -446,7 +446,7 @@ refuse_pending_package "$INSTALL_DIR"
 [ ! -e "$INSTALL_DIR/.refresh-pending" ] && [ ! -L "$INSTALL_DIR/.refresh-pending" ] ||
   die "finish interrupted refresh with upgrade.sh recover"
 [ ! -e /etc/systemd/system/setjoin-updater.service ] && [ ! -L /etc/systemd/system/setjoin-updater.service ] ||
-  die "use the verified package hook to reconcile the legacy installation first"
+  die "the historical updater installation is outside the supported schema lineage"
 # shellcheck source=package-postinstall.sh
 source "$ROOT/deploy/scripts/package-postinstall.sh"
 WEB_BUILD="$ROOT/webmail/build"
@@ -1150,7 +1150,95 @@ if [ -n "$PG_VER_NUM" ]; then
   fi
 fi
 
+bootstrap_expected=()
 if [ ! -L "$INSTALL_DIR/current" ]; then
+  if [ -n "$PACKAGE_RELEASE" ]; then
+    package_locked verify-files "$PACKAGE_RELEASE"
+  fi
+  # The SQL is a matched tree because V001 includes canonical reducer files.
+  # Reject indirection before either script-relative bootstrap or full replay.
+  python3 -I - "$ROOT" <<'PYSQL'
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+root = Path(sys.argv[1])
+sql = root / "sql"
+baseline = sql / "dbschema/V001__baseline.sql"
+reducers = sql / "reducers"
+
+
+def fail(path):
+    raise SystemExit(f"unsafe schema or reducer input: {path}")
+
+
+def checked(path, directory=False):
+    try:
+        info = path.lstat()
+    except OSError:
+        fail(path)
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            fail(path)
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        fail(path)
+
+
+for tree in (sql, baseline.parent, reducers):
+    checked(tree, directory=True)
+if root.resolve() != root:
+    fail(root)
+for tree in (baseline.parent, reducers):
+    for directory, folders, files in os.walk(tree):
+        for folder in folders:
+            checked(Path(directory) / folder, directory=True)
+        for name in files:
+            checked(Path(directory) / name)
+checked(baseline)
+for line in baseline.read_text(encoding="utf-8").splitlines():
+    if not line.lstrip().startswith("\\"):
+        continue
+    if line == r"\." or re.fullmatch(r"\\(?:un)?restrict [A-Za-z0-9]+", line):
+        continue
+    match = re.fullmatch(r"\\ir \.\./reducers/([A-Za-z0-9_]+\.sql)", line)
+    if match is None:
+        fail(baseline)
+    checked(reducers / match[1])
+PYSQL
+  bootstrap_args=()
+  version=0
+  migration_files="$(find "$ROOT/sql/dbschema" -maxdepth 1 -name 'V*.sql' -printf '%f\n' | LC_ALL=C sort -V)"
+  [ -n "$migration_files" ] || die "missing canonical baseline"
+  while IFS= read -r sql; do
+    [[ "$sql" =~ ^V([0-9]{1,10})__[A-Za-z0-9_]+\.sql$ ]] || die "invalid migration filename"
+    number=$((10#${BASH_REMATCH[1]}))
+    ((number == ++version)) || die "migration catalog is not contiguous"
+    if ((number == 1)); then
+      [ "$sql" = V001__baseline.sql ] || die "missing canonical baseline"
+    else
+      bootstrap_args+=(-c 'BEGIN;')
+    fi
+    bootstrap_args+=(-f "$ROOT/sql/dbschema/$sql" -c 'RESET ALL;')
+    if ((number == 1)); then
+      bootstrap_args+=(-c "DO \$\$ BEGIN
+        IF obj_description('public.schema_migrations'::regclass) IS DISTINCT FROM 'setjoin.schema.v1.771'
+        THEN RAISE EXCEPTION 'unsupported bootstrap schema generation'; END IF;
+      END \$\$;")
+    fi
+    if [ -n "$PACKAGE_RELEASE" ]; then
+      release="${PACKAGE_RELEASE##*/}"
+      hash=$(sha256sum "$ROOT/sql/dbschema/$sql")
+      bootstrap_args+=(-c "INSERT INTO public.schema_migration_evidence
+        (schema_version, release_id, manifest_digest, migration_id, migration_sha256)
+        VALUES ($number, '${release%-*}', '${release##*-}', '$sql', '${hash%% *}');")
+      printf -v row '%s\t%s\t%s\t%s\t%s' "$number" "${release%-*}" "${release##*-}" "$sql" "${hash%% *}"
+      bootstrap_expected+=("$row")
+    fi
+    bootstrap_args+=(-c 'COMMIT;')
+  done <<<"$migration_files"
+
   admin=(psql -Xw -v ON_ERROR_STOP=1 -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER")
   exists="$("${admin[@]}" -d postgres -tAc "SELECT count(*) FROM pg_database WHERE datname='$DB_NAME'")"
   if [ "$exists" = 0 ]; then
@@ -1158,11 +1246,8 @@ if [ ! -L "$INSTALL_DIR/current" ]; then
   fi
   [ "$("${admin[@]}" -d "$DB_NAME" -tAc "SELECT count(*) FROM pg_roles WHERE rolname IN ('setjoin_owner','setjoin_app','setjoin_worker')")" = 0 ] ||
     die "fresh installation requires a dedicated cluster without existing Setjoin roles"
-  # pgtap preflight: V001__baseline.sql does CREATE EXTENSION pgtap (frozen
-  # baseline — guarded by check-schema-determinism.sh, so the fix lives HERE,
-  # not in the SQL). Fail loud and actionable BEFORE the baseline load, and
-  # auto-install the version-matched package where apt is available (the
-  # 2026-07-06 real deploy hit this as a mid-load psql error).
+  # The development and release baseline both need the pgtap extension.
+  # Install the version-matched package where apt is available.
   if ! psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -tAc \
        "SELECT 1 FROM pg_available_extensions WHERE name='pgtap'" | grep -q 1; then
     PG_MAJOR="$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -tAc 'SHOW server_version_num' | tr -d '[:space:]')"
@@ -1181,13 +1266,11 @@ if [ ! -L "$INSTALL_DIR/current" ]; then
   # Preserve the newly generated owner before the first role DDL. A failed
   # connection, role check or extension check leaves the preseed usable.
   persist_db_credentials
-  # Bootstrap is deliberately non-resumable. A failed or partial load needs
-  # operator reconciliation. A missing ledger never selects a migration path.
-  info "Loading V001__baseline.sql and the pristine installation catalog"
-  (
-    cd "$ROOT/sql/dbschema"
-    export LC_ALL=C
-    cat <<'SQL'
+  info "Loading the pristine database catalog from its verified SQL files"
+  # The session gate spans all files. The baseline, owner roles and V001
+  # evidence commit together. Forward migrations each use a caller transaction.
+  "${admin[@]}" -d "$DB_NAME" -q \
+    -f <(cat <<'SQL'
 DO $fresh$
 BEGIN
     IF NOT pg_try_advisory_lock(21322,21840)
@@ -1199,33 +1282,18 @@ BEGIN
     THEN RAISE EXCEPTION 'bootstrap requires a pristine, dedicated database'; END IF;
 END
 $fresh$;
-\i ../../scripts/provision-roles.sql
 SQL
-    cat <<SQL
+    ) \
+    -c 'BEGIN;' -f "$ROOT/scripts/provision-roles.sql" \
+    -f <(cat <<SQL
 ALTER ROLE setjoin_owner WITH LOGIN PASSWORD '$OWNER_PW';
 ALTER ROLE setjoin_app WITH LOGIN PASSWORD '$APP_PW';
 ALTER ROLE setjoin_worker WITH LOGIN PASSWORD '$WORKER_PW';
 ALTER DATABASE "$DB_NAME" OWNER TO setjoin_owner;
 SQL
-    # Historical migrations contain psql directives and their own framing.
-    # Only the pristine load uses this path. V333+ require caller framing.
-    for sql in V[0-9]*__*.sql; do
-      [[ "$sql" =~ ^V([0-9]+)__[A-Za-z0-9_]+\.sql$ ]] || exit 1
-      number=$((10#${BASH_REMATCH[1]}))
-      if ((number >= 333)); then echo 'BEGIN;'; fi
-      printf '\\i %s\nRESET ALL;\n' "$sql"
-      if [ -n "$PACKAGE_RELEASE" ] && ((number >= 178)); then
-        table=upgrade_schema_migration_evidence
-        if ((number >= 336)); then table=schema_migration_evidence; fi
-        release="${PACKAGE_RELEASE##*/}"
-        hash=$(sha256sum "$sql")
-        printf "INSERT INTO public.%s(schema_version,release_id,manifest_digest,migration_id,migration_sha256) VALUES (%d,'%s','%s','%s','%s');\n" \
-          "$table" "$number" "${release%-*}" "${release##*-}" "$sql" "${hash%% *}"
-      fi
-      if ((number >= 333)); then echo 'COMMIT;'; fi
-    done
-    cat <<'SQL'
-\i ../../scripts/provision-roles.sql
+    ) \
+    "${bootstrap_args[@]}" \
+    -f "$ROOT/scripts/provision-roles.sql" -f <(cat <<'SQL'
 DO $bootstrap$
 DECLARE
     object record;
@@ -1269,7 +1337,7 @@ BEGIN
 END
 $bootstrap$;
 SQL
-  ) | (cd "$ROOT/sql/dbschema" && "${admin[@]}" -d "$DB_NAME" -q >/dev/null)
+    ) >/dev/null
   DB_USER=setjoin_owner
   export PGPASSWORD="$OWNER_PW"
   unset OWNER_PW OWNER_DB_PASSWORD DEF_DBDSN DEF_DIRECT
@@ -1284,6 +1352,13 @@ else
   "$ROOT/server/mailctl" schema apply --yes
 fi
 unset DB_DIRECT_OWNER_DSN DB_OWNER_DSN
+if [[ -v 'bootstrap_expected[0]' ]]; then
+  bootstrap_observed="$(psql -Xw -v ON_ERROR_STOP=1 -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
+    -At -F $'\t' -c 'SELECT schema_version, release_id, manifest_digest, migration_id, migration_sha256
+      FROM public.schema_migration_evidence ORDER BY schema_version')"
+  [ "$bootstrap_observed" = "$(printf '%s\n' "${bootstrap_expected[@]}")" ] ||
+    die "fresh release migration evidence differs from the verified package"
+fi
 
 # One call: the loader iterates to a fixed point internally, so forward refs
 # resolve without a second invocation. (The old double-run also happened to
@@ -1369,8 +1444,7 @@ fi
 if [ ! -L "$INSTALL_DIR/current" ]; then
   if [ -z "$PACKAGE_RELEASE" ]; then
     # Development builds have no signed release metadata. Write bootstrap.json
-    # so mailctl distinguishes V336 source bootstrap installs from pre-V336
-    # legacy predecessors while still requiring a matching legacySources entry.
+    # for development recovery with this schema generation.
     (
       generation=$(mktemp -d "$INSTALL_DIR/releases/.bootstrap.XXXXXXXX")
       trap 'rm -rf -- "$generation"' EXIT
@@ -1379,7 +1453,7 @@ if [ ! -L "$INSTALL_DIR/current" ]; then
       cp -R "$WEB_BUILD" "$generation/webmail"
       bootstrap_schema=$(printf '%s\n' "$ROOT"/sql/dbschema/V*__*.sql | sed -n 's#.*/V0*\([0-9][0-9]*\)__.*#\1#p' | sort -n | tail -n 1)
       [[ "$bootstrap_schema" =~ ^[1-9][0-9]*$ ]] || die "cannot determine bootstrap schema version"
-      printf '{"format":"setjoin.bootstrap.v1","schemaVersion":%s}\n' "$bootstrap_schema" >"$generation/bootstrap.json"
+      printf '{"format":"setjoin.bootstrap.v2","schemaVersion":%s}\n' "$bootstrap_schema" >"$generation/bootstrap.json"
       ! find "$generation" -type l -print -quit | grep -q . || die "symlink in development build"
       chown -R root:root "$generation"
       chmod -R u=rwX,go=rX "$generation"

@@ -57,9 +57,9 @@
     }
   },
   {
-    "id": "schema-behind",
-    "before": "CREATE TABLE boot_schema AS TABLE schema_migrations; DELETE FROM schema_migrations WHERE version>1",
-    "after": "DELETE FROM schema_migrations; INSERT INTO schema_migrations SELECT * FROM boot_schema; DROP TABLE boot_schema"
+    "id": "schema-legacy-generation",
+    "before": "COMMENT ON TABLE public.schema_migrations IS NULL",
+    "after": "COMMENT ON TABLE public.schema_migrations IS 'setjoin.schema.v1.771'"
   },
   {
     "id": "schema-probe-fault",

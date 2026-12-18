@@ -90,13 +90,11 @@ expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\n
   echo "unexpected start order" >&2; cat "$log" >&2; exit 1;
 }
 
-# Only the old-layout adoption preflight recognizes the unpinned predecessor.
+# Every present listener must have its exact socket pin in the service.
 (
   source "$ROOT/deploy/generated/unit-catalog.sh"
   cp -r "$tmp/systemd" "$tmp/legacy"
-  if check_legacy_setjoind_registration "$tmp/legacy" "$root/current" 2>/dev/null; then exit 1; fi
   sed '/^Environment=SETJOIND_SOCKET_/d' "$tmp/systemd/setjoind.service" > "$tmp/legacy/setjoind.service"
-  check_legacy_setjoind_registration "$tmp/legacy" "$root/current"
   if check_setjoind_registration "$tmp/legacy" "$root/current" 2>/dev/null; then exit 1; fi
 )
 

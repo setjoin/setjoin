@@ -1,7 +1,8 @@
 -- Verify the live post-migration catalog after provisioning and reducer reload.
 BEGIN;
 SELECT plan(30);
-SELECT is((SELECT count(*) FROM schema_migrations WHERE version=336),1::bigint,'V336 applied once');
+SELECT is(pg_catalog.obj_description('public.schema_migrations'::regclass, 'pg_class'),
+          'setjoin.schema.v1.771', 'recovery uses the post-cut schema lineage');
 SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
            AND relname ~ '^upgrade_' AND relname !~ '^upgrade_history($|_)'),0::bigint,
           'no retired tables, indexes or sequences');

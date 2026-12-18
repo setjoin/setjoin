@@ -18,11 +18,11 @@ SELECT ok(NOT EXISTS (SELECT 1 FROM pg_constraint
 SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'public.rules'::regclass),
           'rules still enforce FORCE RLS');
 
-SAVEPOINT migration_replay;
-\ir ../dbschema/V320__repair_rule_templates_drop_rules_user_id.sql
-ROLLBACK TO SAVEPOINT migration_replay;
-SELECT is((SELECT count(*) FROM schema_migrations WHERE version = 320), 1::bigint,
-          'V320 is recorded and replays against the post-migration schema');
+SELECT is((SELECT array_agg(name::text ORDER BY id) FROM public.rule_templates WHERE is_system AND enabled),
+          ARRAY['Move to Trash from sender', 'Auto-label by sender', 'Auto-forward all mail',
+                'Mark newsletters as read', 'Forward only (skip inbox)', 'Forward & keep copy',
+                'Auto-delete spam', 'Forward non-spam only', 'Auto-archive from sender', 'Smart Mute'],
+          'the complete repaired system template seed is enabled');
 
 SELECT mk_account('v320-owner') AS owner_mailbox, mk_account('v320-other') AS other_mailbox \gset
 SELECT user_id AS actor, email AS owner_email,

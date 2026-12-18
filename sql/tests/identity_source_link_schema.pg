@@ -134,10 +134,10 @@ SELECT is(
     'unknown',
     'identity v2 retired in V311'
 );
-SELECT ok(
-    EXISTS (SELECT 1 FROM schema_migrations WHERE version = 172),
-    'identity modernization security remediation V172 remains applied'
-);
+SELECT ok(EXISTS (SELECT FROM pg_constraint
+                  WHERE conrelid = 'public.user_identity_links'::regclass
+                    AND conname = 'user_identity_links_purposes_check' AND convalidated),
+          'the user_identity_links_purposes_check constraint is validated');
 
 SELECT * FROM finish();
 ROLLBACK;

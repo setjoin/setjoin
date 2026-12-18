@@ -43,7 +43,7 @@ bash scripts/deploy/preflight.sh
 
 # 3. Load the test database (MANDATORY before any DB test).
 #    Recreates mailserver_test from the collapsed baseline:
-#    V001__baseline.sql → forward migrations → reducers ×2 → pgTAP fixtures.
+#    V001 with its SQL tree → V002+ → fixed-point reducer replay → pgTAP fixtures → grants.
 bash scripts/load-test-schema.sh
 #    → ends with: "==> Schema loaded clean."
 

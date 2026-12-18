@@ -81,10 +81,10 @@ SELECT is(
   (SELECT charged_bytes FROM blob_user_usage WHERE user_id = 4242),
   0::bigint, 'dec trigger never drives the aggregate negative');
 
--- ── Migration bookkeeping ────────────────────────────────────────────────────
-SELECT is(
-  (SELECT count(*)::int FROM schema_migrations WHERE version = 235),
-  1, 'schema_migrations records version 235');
+-- ── Live schema contract ────────────────────────────────────────────────────
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity
+           FROM pg_class WHERE oid = 'public.blob_user_charges'::regclass),
+          'blob_user_charges enforces row-level security even for its owner');
 
 SELECT * FROM finish();
 ROLLBACK;

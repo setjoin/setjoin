@@ -3,9 +3,8 @@
 # Every site with: admin_role_assignments + expires_at active-filter + NO admin_assignment_active()
 # must appear here with a CLASS and a reason, or the guard (check-jit-coverage.sh) fails.
 #
-# Format: <basename>  TAB  <CLASS>  TAB  <unique lowercase substring>  TAB  <reason>
+# Format: <basename>  TAB  <CLASS>  TAB  <routine name>  TAB  <reason>
 # CLASS ∈ WRAPPED | IS-ADMIN | POTENTIAL | INCLUDES-ELIGIBLE | SOD | HINT
-# Unique substring: appears in the lowercased file/literal body; no shell metacharacters ($).
 #
 # ── SQL Reducers — POTENTIAL ──────────────────────────────────────────────────────────────
 # These are TARGET-SIDE or structural: they read eligible assignments to protect dormant
@@ -29,26 +28,18 @@ access_review_start.sql	INCLUDES-ELIGIBLE	access_review_start	recertifies eligib
 # trigger (SoD bites on eligible-or-active — D1).
 admin_sod_precheck.sql	SOD	admin_sod_precheck	SoD OFF→ON precheck scans eligible-or-active (same semantics as sod_exclusion_guard trigger)
 
-# ── Schema Migrations — SOD ───────────────────────────────────────────────────────────────
-# The sod_exclusion_guard trigger fires on INSERT/UPDATE to admin_role_assignments and
-# checks whether the new assignment would create a SoD class conflict.  The trigger
-# deliberately bites on eligible-or-active assignments — D1 (a pending-eligible
-# assignment can be activated at any time and would then violate SoD immediately).
-V019__dengbao_sod.sql	SOD	dengbao.sod_mode	sod_exclusion_guard trigger: SoD bites on eligible-or-active — D1
-V024__sod_exclusion_perm_span.sql	SOD	v_new_role_class_span	sod_exclusion_guard perm-span extension: eligible-or-active — D1
-V035__admin_protection.sql	POTENTIAL	protect_last_super_admin	last-usable-SA lockout: counts eligible-or-active — a dormant-eligible SA still prevents lockout
+rust_admin_role_assign.sql	SOD	rust_admin_role_assign	assigning a role must reject dormant-eligible SoD conflicts
+rust_admin_role_update.sql	SOD	rust_admin_role_update	changing a role class must reject dormant-eligible SoD conflicts
+rust_identity_refresh.sql	HINT	rust_identity_refresh	mint context identifies dormant-eligible admins for authority resolution
+
+# Schema routines that deliberately count dormant assignments.
+V001__baseline.sql	SOD	sod_exclusion_guard	SoD trigger scans eligible or active assignments
+V001__baseline.sql	POTENTIAL	protect_last_super_admin	dormant-eligible administrator counts for lockout prevention
+V001__baseline.sql	POTENTIAL	protect_last_super_admin_suspend	dormant-eligible administrator counts for lockout prevention
 
 # ── SQL Reducers — INCLUDES-ELIGIBLE (CA lockout/impact; classified 2026-07-02, guard-manifest rollout) ──
 # Lockout-prevention + impact counts deliberately count dormant-eligible admins: an eligible
 # admin can sign in and self-activate, so they remain a recoverable administrator; excluding
 # them would over-trigger the lockout refusal / understate who a block would strand.
-ca_lockout_guard.sql	INCLUDES-ELIGIBLE	distinct ara.user_id	reachable-admin lockout count: dormant-eligible admin is recoverable (can self-activate); counting it is the safe direction
-ca_policy_impact.sql	INCLUDES-ELIGIBLE	would_block_admins	read-only impact count/display mirroring ca_lockout_guard; no privilege granted
-
-# ── Migration — gate carried INLINE (RLS policies cannot drift-check the fn twin) ──
-# V073 RLS policies embed the JIT gate inline (NOT rbac.jit OR eligible=false OR
-# activated_until>now()) — a planner-inlined twin of admin_assignment_active. Applied
-# migration: immutable, cannot be rewritten to call the function. If admin_assignment_active
-# semantics ever change, these inline twins must be migrated forward in the same change.
-V073__approvals_perms.sql	WRAPPED	approval_policies_admin_only	RLS policies carry the JIT gate inline (twin of admin_assignment_active); applied migration, immutable
-V089__sharing_defaults.sql	WRAPPED	sharing_defaults_admin_write	RLS policies carry the JIT gate inline (twin of admin_assignment_active), mirroring V073; applied migration, immutable
+ca_lockout_guard.sql	INCLUDES-ELIGIBLE	ca_lockout_guard	reachable-admin lockout count: dormant-eligible admin is recoverable (can self-activate); counting it is the safe direction
+ca_policy_impact.sql	INCLUDES-ELIGIBLE	ca_policy_impact	read-only impact count/display mirroring ca_lockout_guard; no privilege granted

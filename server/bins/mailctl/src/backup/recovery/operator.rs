@@ -22,62 +22,39 @@ pub(super) struct Context {
     pub representative_ids: Vec<String>,
 }
 
-pub(super) enum Operator<'a> {
-    Socket(Api),
-    Legacy(&'a Api, package::Active),
+pub(super) struct Operator {
+    api: Api,
+    source: Option<package::BackupSource>,
 }
-impl<'a> Operator<'a> {
-    pub fn new(api: &'a Api, socket: &str) -> Result<Self, Failure> {
-        Self::new_with(api, socket, package::legacy_source)
-    }
-    fn new_with(
-        api: &'a Api,
-        socket: &str,
-        lookup: impl FnOnce() -> Result<Option<package::Active>, String>,
-    ) -> Result<Self, Failure> {
+
+impl Operator {
+    pub fn new(api: &Api, socket: &str) -> Result<Self, Failure> {
         api.require_operator_token()?;
-        if let Some(source) = lookup()? {
-            Ok(Self::Legacy(api, source))
-        } else {
-            Ok(Self::Socket(api.operator(socket)?))
-        }
+        let source = package::backup_source()?;
+        Ok(Self {
+            api: api.operator(socket)?,
+            source,
+        })
     }
-    pub fn legacy(&self) -> bool {
-        matches!(self, Self::Legacy(..))
-    }
+
     pub fn context(&self) -> Result<Context, Failure> {
-        let v = match self {
-            Self::Socket(api) => {
-                api.with_headers("GET", "/operator/backup/context", None, true, &[], 64 << 10)?
-            }
-            Self::Legacy(api, active) => {
-                let mut v = api.with_headers(
-                    "GET",
-                    "/admin/system/upgrades/recovery-context",
-                    None,
-                    true,
-                    &[],
-                    64 << 10,
-                )?;
-                let version =
-                    api.with_headers("GET", "/admin/system/version", None, true, &[], 16 << 10)?;
-                let source = version["version"]
-                    .as_str()
-                    .ok_or("missing legacy release")?;
-                let id = source.strip_prefix('v').unwrap_or(source);
-                if v["schemaVersion"] != active.schema || id != active.version {
-                    return Err("legacy source mismatch".into());
-                }
-                v["sourceReleaseId"] = id.into();
-                v
-            }
-        };
+        let v =
+            self.api
+                .with_headers("GET", "/operator/backup/context", None, true, &[], 64 << 10)?;
         let ctx: Context = serde_json::from_value(v).map_err(|_| "invalid recovery context")?;
         if !format::uuid(&ctx.installation_id)
             || !format::uuid(&ctx.timeline_id)
             || !stable(&ctx.source_release_id)
-            || ctx.schema_version <= 0
-            || (ctx.schema_version < 336) != self.legacy()
+            || !setjoin_schema::MIGRATIONS
+                .iter()
+                .any(|m| m.0 == ctx.schema_version)
+            || self.source.as_ref().is_some_and(|source| {
+                source.schema != ctx.schema_version
+                    || source
+                        .release_id
+                        .as_ref()
+                        .is_some_and(|id| id != &ctx.source_release_id)
+            })
         {
             return Err("invalid recovery context".into());
         }
@@ -86,25 +63,20 @@ impl<'a> Operator<'a> {
     pub fn register(&self, e: &Envelope, reason: &str, verify: bool) -> Result<(), Failure> {
         let m = &e.manifest;
         let path = format!("/operator/backup/recovery-sets/{}", m.recovery_set_id);
-        let (api, post) = match self {
-            Self::Socket(api) => {
-                if verify {
-                    match api.with_headers("GET", &path, None, true, &[], 128 << 10) {
-                        Ok(row) => {
-                            return registered(&row, e).map_err(|s| Failure::from(s).exit(2))
-                        }
-                        Err(err) if err.status == 404 => (), // publication interrupted before registration
-                        Err(err) => return Err(err),
-                    }
-                }
-                (api, "/operator/backup/recovery-sets")
+        if verify {
+            match self
+                .api
+                .with_headers("GET", &path, None, true, &[], 128 << 10)
+            {
+                Ok(row) => return registered(&row, e).map_err(|s| Failure::from(s).exit(2)),
+                Err(err) if err.status == 404 => (), // publication interrupted before registration
+                Err(err) => return Err(err),
             }
-            Self::Legacy(api, _) => (*api, "/admin/system/upgrades/recovery-sets"),
-        };
+        }
         let body = json!({"recoverySetId":m.recovery_set_id,"timelineId":m.timeline_id,"sourceReleaseId":m.source_release_id,"schemaVersion":m.schema_version,"manifestDigest":e.manifest_sha256,"checks":checks(),"createdAt":m.created_at,"expiresAt":m.expires_at,"reason":reason});
-        let ack = api.with_headers(
+        let ack = self.api.with_headers(
             "POST",
-            post,
+            "/operator/backup/recovery-sets",
             Some(body),
             true,
             &[("X-Audit-Reason", reason.into())],
@@ -118,10 +90,10 @@ impl<'a> Operator<'a> {
         {
             return Err("recovery registration acknowledgement mismatch".into());
         }
-        if !self.legacy() {
-            let row = api.with_headers("GET", &path, None, true, &[], 128 << 10)?;
-            registered(&row, e).map_err(|s| Failure::from(s).exit(2))?;
-        }
+        let row = self
+            .api
+            .with_headers("GET", &path, None, true, &[], 128 << 10)?;
+        registered(&row, e).map_err(|s| Failure::from(s).exit(2))?;
         Ok(())
     }
 }
@@ -214,13 +186,9 @@ pub(crate) fn restore_proof(api: &Api, options: &Options, args: &[String]) -> Re
     {
         return Err("restore target must be isolated".into());
     }
-    let (client, path) = match &op {
-        Operator::Socket(client) => (client, "/operator/backup/restore-proofs"),
-        Operator::Legacy(client, _) => (*client, "/admin/system/upgrades/restore-proofs"),
-    };
-    let ack = client.with_headers(
+    let ack = op.api.with_headers(
         "POST",
-        path,
+        "/operator/backup/restore-proofs",
         Some(json!(proof)),
         true,
         &[("X-Audit-Reason", proof.reason.clone())],
@@ -261,94 +229,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_operator_queries_admin_recovery_context_without_package_writes() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
-
-        let base_dir =
-            std::env::temp_dir().join(format!("sj-leg-op-{}", crate::part_b::new_uuid().unwrap()));
-        let ro_state = base_dir.join("ro-state");
-        std::fs::create_dir_all(&ro_state).unwrap();
-        std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let (legacy_dir, cand_dir, trust, _, cli_sha) =
-            package::test_signed_legacy_candidate(&base_dir.join("pkg"), "2027.12.4").unwrap();
-        let receipt = base_dir.join(".package-pending");
-        let access = package::LegacySourceAccess {
-            active: Some(&legacy_dir),
-            candidate: cand_dir.clone(),
-            state_dir: &ro_state,
-            receipt_path: &receipt,
-            trust: Some(&trust),
-            expected_version: "2027.12.4",
-            current_exe_sha256: Some(&cli_sha),
-            require_root: false,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut seen_paths = Vec::new();
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or_default().to_owned();
-                seen_paths.push(first_line.clone());
-                let body =
-                    if first_line.starts_with("GET /api/admin/system/upgrades/recovery-context ") {
-                        json!({
-                            "installationId": "11111111-1111-4111-8111-111111111111",
-                            "timelineId": "22222222-2222-4222-8222-222222222222",
-                            "schemaVersion": 335,
-                            "sourceReleaseId": "2027.7.0",
-                            "counts": {
-                                "blobs": 0,
-                                "blobBytes": 0,
-                                "users": 1,
-                                "mailboxes": 1
-                            },
-                            "representativeIds": ["user:1"]
-                        })
-                    } else if first_line.starts_with("GET /api/admin/system/version ") {
-                        json!({"version": "v2027.7.0"})
-                    } else {
-                        panic!("unexpected HTTP request in legacy operator path: {first_line}");
-                    };
-                let payload = body.to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-            }
-            seen_paths
-        });
-
-        let api =
-            Api::at_server_with_token(&format!("http://{addr}"), "test-operator-token").unwrap();
-        let missing_sock = base_dir.join("missing-control.sock");
-        let op = Operator::new_with(&api, missing_sock.to_str().unwrap(), || {
-            package::legacy_source_with_access(&access)
-        })
-        .unwrap();
-        assert!(op.legacy());
-        let ctx = op.context().unwrap();
-        assert_eq!(ctx.schema_version, 335);
-        assert_eq!(ctx.source_release_id, "2027.7.0");
-        let paths = server.join().unwrap();
-        assert_eq!(paths.len(), 2);
-        assert!(paths[0].starts_with("GET /api/admin/system/upgrades/recovery-context "));
-        assert!(paths[1].starts_with("GET /api/admin/system/version "));
-        assert_eq!(std::fs::read_dir(&ro_state).unwrap().count(), 0);
-
-        let _ = std::fs::set_permissions(&ro_state, std::fs::Permissions::from_mode(0o755));
-        let _ = std::fs::remove_dir_all(&base_dir);
-    }
-
-    #[test]
     fn incomplete_recovery_registration_fails_before_store_selection() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -368,7 +248,7 @@ mod tests {
                 &row,
                 "11111111-1111-4111-8111-111111111111",
                 "33333333-3333-4333-8333-333333333333",
-                336,
+                1,
                 "2027.12.4",
                 Timestamp::now(),
             ));

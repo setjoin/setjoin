@@ -16,12 +16,9 @@ mod files;
 mod plan;
 pub(crate) use files::ancestry;
 pub(crate) use files::{active_path, managed, receipt};
+pub(crate) use files::{backup_source, BackupSource};
 use plan::SourceAccess;
-pub(crate) use plan::{legacy_source, Active, PackagePlan};
-#[cfg(test)]
-pub(crate) use plan::{
-    legacy_source_with_access, test_signed_legacy_candidate, SourceAccess as LegacySourceAccess,
-};
+pub(crate) use plan::{Active, PackagePlan};
 type Result<T> = std::result::Result<T, String>;
 const MAX: u64 = 8 << 20;
 
@@ -113,7 +110,7 @@ pub(crate) struct Release {
     major_boundaries: Vec<String>,
     webmail_build_id: String,
     files: Vec<FileRecord>,
-    legacy_sources: Vec<Legacy>,
+    legacy_sources: Vec<Value>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,13 +134,6 @@ struct FileRecord {
     size: u64,
     sha256: String,
     mode: String,
-}
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct Legacy {
-    tree_sha256: String,
-    pub schema_version: i32,
-    pub source_release_id: String,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -171,12 +161,6 @@ fn signer_id(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-}
-fn release_identifier(s: &str) -> bool {
-    (1..=128).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 type Version = (u16, u8, u16);
 fn version(raw: &str) -> Result<Version> {
@@ -212,6 +196,15 @@ impl Release {
     }
 
     pub(crate) fn validate_with(&self, candidate: bool, expected_version: &str) -> Result<()> {
+        self.validate_catalog(candidate, expected_version, MIGRATIONS)
+    }
+
+    fn validate_catalog(
+        &self,
+        candidate: bool,
+        expected_version: &str,
+        catalog: &[(i32, &str, &str)],
+    ) -> Result<()> {
         let head = version(&self.version)?;
         if self.format != "setjoin.package.v1"
             || self.os != "linux"
@@ -225,17 +218,15 @@ impl Release {
             || self.channels.iter().collect::<BTreeSet<_>>().len() != self.channels.len()
             || self.webmail_build_id.trim().is_empty()
             || !hex(&self.registry_sha256, 64)
-            || self.schema_floor <= 0
-            || self.schema_floor > self.schema_version
-            || !MIGRATIONS.iter().any(|m| m.0 == self.schema_floor)
-            || !MIGRATIONS.iter().any(|m| m.0 == self.schema_version)
+            || self.schema_floor != 1
+            || !catalog.iter().any(|m| m.0 == self.schema_version)
         {
             return Err("invalid package identity or schema range".into());
         }
         if candidate
             && (self.version != expected_version
                 || self.registry_sha256 != COMPILED_REGISTRY_DIGEST
-                || MIGRATIONS.last().map(|m| m.0) != Some(self.schema_version))
+                || catalog.last().map(|m| m.0) != Some(self.schema_version))
         {
             return Err("package differs from compiled candidate".into());
         }
@@ -247,20 +238,29 @@ impl Release {
             }
             last = Some(v)
         }
-        let mut trees = BTreeSet::new();
-        for source in &self.legacy_sources {
-            if !hex(&source.tree_sha256, 64)
-                || !trees.insert(&source.tree_sha256)
-                || !release_identifier(&source.source_release_id)
-                || !(self.schema_floor..=336.min(self.schema_version))
-                    .contains(&source.schema_version)
-                || !MIGRATIONS.iter().any(|m| m.0 == source.schema_version)
-            {
-                return Err("invalid legacy source".into());
+        if !self.legacy_sources.is_empty() {
+            return Err("historical package sources are unsupported".into());
+        }
+
+        let mut files = BTreeMap::new();
+        for file in &self.files {
+            if let Some(name) = file.path.strip_prefix("sql/dbschema/") {
+                if files.insert(name, file).is_some() {
+                    return Err("duplicate package schema file".into());
+                }
             }
         }
+        for &(_, name, raw) in catalog.iter().take_while(|m| m.0 <= self.schema_version) {
+            let file = files.remove(name).ok_or("missing package schema file")?;
+            if file.sha256 != digest(raw.as_bytes()) || file.size != raw.len() as u64 {
+                return Err(format!("package schema file differs from {name}"));
+            }
+        }
+        if !files.is_empty() {
+            return Err("unexpected package schema file".into());
+        }
         let mut records = self.migrations.iter();
-        for &(number, name, raw) in MIGRATIONS
+        for &(number, name, raw) in catalog
             .iter()
             .filter(|m| m.0 > self.schema_floor && m.0 <= self.schema_version)
         {
@@ -375,7 +375,7 @@ impl Package {
         })
     }
     pub(super) fn read(root: PathBuf, candidate: bool) -> Result<Self> {
-        let access = SourceAccess::host(None, PathBuf::new());
+        let access = SourceAccess::host();
         Self::read_with(root, candidate, &host_trust()?, &access)
     }
     pub(super) fn admit_with(
@@ -395,7 +395,7 @@ impl Package {
     }
     pub fn admit(root: PathBuf) -> Result<Self> {
         let result = host_trust().and_then(|trust| {
-            let access = SourceAccess::host(None, root.clone());
+            let access = SourceAccess::host();
             Self::admit_with(root.clone(), &trust, &access)
         });
         if result.is_err() {

@@ -8,12 +8,8 @@
 # to be: both are "still broken after every legitimate retry", named and
 # reported the same way).
 # Usage: bash scripts/reload-reducers.sh
-#        bash scripts/reload-reducers.sh --preflight-only   # ARCH-007 input
-#            validation only: refuses archived SQL before ANY psql invocation
-#            (used by check-archive-exclusion-selftest.sh; never touches a DB).
-#
-# REDUCERS_ROOT (test-only): relocates the reducer tree (preflight AND
-# load) to a synthetic scratch root; unset means the repo ROOT.
+#        bash scripts/reload-reducers.sh --preflight-only   # no DB contact
+# REDUCERS_ROOT points at the verified SQL tree in a packaged installation.
 #
 # FAIL-LOUD CONTRACT (do not weaken):
 # the apply loops classify each `psql` by exit code and NEVER silently drop a
@@ -43,9 +39,6 @@
 # gate exactly like the old "pass 2".
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# Test-only input-root override (check-archive-exclusion-selftest.sh case C):
-# relocates the reducer-tree enumeration to a synthetic scratch root. Unset →
-# exactly the historical $ROOT behavior.
 REDUCERS_ROOT="${REDUCERS_ROOT:-$ROOT}"
 
 DB="${DB_NAME:-mailserver}"
@@ -95,7 +88,7 @@ apply_reducer() {
   local path="$1" label="$2"
   local attempt=0 rc out
   while :; do
-    out="$(psql $PG_OPTS -f "$path" -q 2>&1)"
+    out="$(psql -X $PG_OPTS -f "$path" -q 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
       [ -n "$out" ] && printf '%s\n' "$out"
@@ -121,7 +114,7 @@ apply_reducer() {
 }
 
 # ── Load a set of reducer files to a fixed point ────────────────────────
-# Loads the files checked by archive_preflight in LC_ALL=C path order. Anything
+# Loads the files checked by reducer_preflight in LC_ALL=C path order. Anything
 # that fails is retried next iteration; the loop stops the instant an
 # iteration adds zero new successes (a fixed point — nothing left pending can
 # ever resolve, since resolving would require a file not-yet-loaded that
@@ -173,54 +166,33 @@ load_reducer_set() {
   echo "    Done: $loaded / $total files applied clean ($iteration iteration(s))."
 }
 
-# ── ARCHIVE PREFLIGHT (ARCH-007) — pure input validation, zero DB contact ──
-# The fixed-point load below feeds every sql/reducers/*.sql to psql.
-# This preflight enumerates that EXACT selection first and refuses — loudly,
-# naming the offending file — BEFORE the first psql invocation, so an
-# accidentally-redirected loader can never execute archived provenance SQL.
-# Both the literal enumerated path and its symlink-resolved realpath must be
-# free of /_archive/ (docs/adr/ARCH-007-schema-baseline-collapse.md).
-archive_guard_refuse() {
-  echo "✗ refusing to execute archived SQL — non-executed provenance: $1" >&2
-  echo "  archived trees under */sql/_archive/ are provenance only; every loader" >&2
-  echo "  rejects them (ARCH-007: docs/adr/ARCH-007-schema-baseline-collapse.md)." >&2
-  exit 1
-}
-
-archive_guard_check_one() {
-  local rp
-  rp="$(realpath "$1" 2>/dev/null)" || rp=""
-  [ -n "$rp" ] || rp="$1"
-  case "$1" in
-    */_archive/*) archive_guard_refuse "$1" ;;
-  esac
-  case "$rp" in
-    */_archive/*) archive_guard_refuse "$rp" ;;
-  esac
-}
-
-archive_preflight() {
+# Validate the same list we will execute before opening a connection.
+reducer_preflight() {
   local LC_ALL=C f
+  local dir="$REDUCERS_ROOT/sql/reducers"
+  if [[ ! -d "$dir" || -L "$REDUCERS_ROOT/sql" || -L "$dir" ]]; then
+    echo "Missing or linked reducer directory: $dir" >&2
+    exit 1
+  fi
   REDUCER_FILES=()
-  for f in "$REDUCERS_ROOT/sql/reducers/"*.sql; do
-    [[ -e "$f" || -L "$f" ]] || continue
-    archive_guard_check_one "$f"
+  for f in "$dir"/*.sql; do
+    if [[ ! -f "$f" || -L "$f" ]]; then
+      echo "Expected a regular reducer file: $f" >&2
+      exit 1
+    fi
     REDUCER_FILES+=("${f##*/}")
   done
-  if [ "${#REDUCER_FILES[@]}" -eq 0 ]; then
-    echo "    ✗ no *.sql files found in $REDUCERS_ROOT/sql/reducers — refusing a silent empty load" >&2
+  if ((${#REDUCER_FILES[@]} == 0)); then
+    echo "Missing reducer SQL in $dir" >&2
     exit 1
   fi
 }
 
-# Self-test entry: run ONLY the preflight (pure; no psql is ever invoked) and exit.
-if [ "${1:-}" = "--preflight-only" ]; then
-  archive_preflight
-  echo "==> archive preflight clean (no database contact made)."
+reducer_preflight
+if [[ "${1:-}" == --preflight-only ]]; then
+  echo "==> Reducer inputs checked (no database contact made)."
   exit 0
 fi
-
-archive_preflight # ARCH-007: refuse archived SQL before any psql runs (see above)
 
 echo "==> Reloading reducers (fixed-point order)..."
 load_reducer_set

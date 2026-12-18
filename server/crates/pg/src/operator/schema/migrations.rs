@@ -23,23 +23,14 @@ pub struct MigrationEvidence {
 impl LockedSchema {
     pub async fn evidence(&self) -> Result<Vec<MigrationEvidence>, String> {
         let current = self.ledger().await?.current;
-        let query = match current {
-            ..178 => return Ok(Vec::new()),
-            178..336 => {
-                "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
-                          FROM public.upgrade_schema_migration_evidence ORDER BY schema_version"
-            }
-            _ => {
-                "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
-                    FROM public.schema_migration_evidence ORDER BY schema_version"
-            }
-        };
+        let query = "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
+                    FROM public.schema_migration_evidence ORDER BY schema_version";
         let rows = self.db.query(query, &[]).await?;
         self.check_lock().await?;
         rows.iter()
             .map(|row| {
                 let schema_version = row.try_get(0).map_err(error)?;
-                if schema_version > current || migration_body(schema_version).is_none() {
+                if schema_version > current || !MIGRATIONS.iter().any(|m| m.0 == schema_version) {
                     return Err("migration evidence lies outside the installed ledger".into());
                 }
                 Ok(MigrationEvidence {
@@ -60,58 +51,16 @@ impl LockedSchema {
         &mut self,
         versions: &[i32],
         release: Option<&MigrationRelease>,
-        before_step: impl FnMut(i32) -> Result<(), String>,
-    ) -> Result<(), String> {
-        if versions.is_empty() {
-            return Err(
-                "migration batch must be an exact nonempty prefix of the pending catalog".into(),
-            );
-        }
-        self.apply_package_batch(&[], versions, release, before_step)
-            .await
-    }
-
-    /// Commit V336+ adoption provenance for already-applied migrations and an
-    /// optional nonempty prefix of pending migrations in one transaction.
-    pub async fn apply_package_batch(
-        &mut self,
-        adoption_versions: &[i32],
-        versions: &[i32],
-        release: Option<&MigrationRelease>,
         mut before_step: impl FnMut(i32) -> Result<(), String>,
     ) -> Result<(), String> {
-        if adoption_versions.is_empty() && versions.is_empty() {
-            return Ok(());
-        }
         let state = self.verify_source().await?;
         let pending = &MIGRATIONS[MIGRATIONS.len() - state.pending.len()..];
-        let batch = if versions.is_empty() {
-            &[]
-        } else {
-            pending
-                .get(..versions.len())
-                .filter(|steps| {
-                    !steps.is_empty() && steps.iter().map(|m| m.0).eq(versions.iter().copied())
-                })
-                .ok_or("migration batch must be an exact nonempty prefix of the pending catalog")?
-        };
-        let mut adoption_steps = Vec::with_capacity(adoption_versions.len());
-        if !adoption_versions.is_empty() {
-            if release.is_none() {
-                return Err("release identity is required to record adoption provenance".into());
-            }
-            for &v in adoption_versions {
-                if v < 336 || v > state.current {
-                    return Err(format!("invalid adoption migration version V{v}"));
-                }
-                let step = MIGRATIONS
-                    .iter()
-                    .copied()
-                    .find(|m| m.0 == v)
-                    .ok_or("missing embedded adoption migration")?;
-                adoption_steps.push(step);
-            }
-        }
+        let batch = pending
+            .get(..versions.len())
+            .filter(|steps| {
+                !steps.is_empty() && steps.iter().map(|m| m.0).eq(versions.iter().copied())
+            })
+            .ok_or("migration batch must be an exact nonempty prefix of the pending catalog")?;
         let tx = self.db.client.transaction().await.map_err(error)?;
         check_session(&tx, self.pid, &self.database).await?;
         tx.batch_execute("LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE")
@@ -119,14 +68,6 @@ impl LockedSchema {
             .map_err(error)?;
         if read_ledger(&tx).await? != state {
             return Err("schema changed after preflight, inspect again".into());
-        }
-        for (version, name, raw) in adoption_steps {
-            before_step(version)?;
-            check_session(&tx, self.pid, &self.database).await?;
-            let rel =
-                release.ok_or("release identity is required to record adoption provenance")?;
-            check_release_valid(&tx, rel).await?;
-            record(&tx, rel, version, name, raw.as_bytes()).await?;
         }
         for &(version, name, raw) in batch {
             let sql = migration_body(version).ok_or("missing embedded migration body")?;
@@ -145,7 +86,7 @@ impl LockedSchema {
             if read_ledger(&tx).await?.current != version {
                 return Err(format!("{name} recorded the wrong schema version"));
             }
-            if let Some(release) = release.filter(|_| version >= 178) {
+            if let Some(release) = release {
                 record(&tx, release, version, name, raw.as_bytes()).await?;
             }
         }
@@ -180,27 +121,13 @@ async fn record(
     name: &str,
     raw: &[u8],
 ) -> Result<(), String> {
-    // V336 moves the evidence within its transaction. A conflicting row must
-    // fail, including on a resume. Never replace an existing attestation.
-    let (insert, verify) = if version >= 336 {
-        (
-            "INSERT INTO public.schema_migration_evidence
-               (schema_version,release_id,manifest_digest,migration_id,migration_sha256)
-             VALUES ($1,$2,$3,$4,pg_catalog.encode(pg_catalog.sha256($5),'hex'))",
-            "SELECT FROM public.schema_migration_evidence
-             WHERE schema_version=$1 AND release_id=$2 AND manifest_digest=$3
-                 AND migration_id=$4 AND migration_sha256=pg_catalog.encode(pg_catalog.sha256($5),'hex')",
-        )
-    } else {
-        (
-            "INSERT INTO public.upgrade_schema_migration_evidence
-               (schema_version,release_id,manifest_digest,migration_id,migration_sha256)
-             VALUES ($1,$2,$3,$4,pg_catalog.encode(pg_catalog.sha256($5),'hex'))",
-            "SELECT FROM public.upgrade_schema_migration_evidence
-             WHERE schema_version=$1 AND release_id=$2 AND manifest_digest=$3
-                 AND migration_id=$4 AND migration_sha256=pg_catalog.encode(pg_catalog.sha256($5),'hex')",
-        )
-    };
+    // A conflicting row must fail, including on a resume.
+    let insert = "INSERT INTO public.schema_migration_evidence
+                  (schema_version,release_id,manifest_digest,migration_id,migration_sha256)
+                  VALUES ($1,$2,$3,$4,pg_catalog.encode(pg_catalog.sha256($5),'hex'))";
+    let verify = "SELECT FROM public.schema_migration_evidence
+                  WHERE schema_version=$1 AND release_id=$2 AND manifest_digest=$3
+                    AND migration_id=$4 AND migration_sha256=pg_catalog.encode(pg_catalog.sha256($5),'hex')";
     let params: &[crate::Param<'_>] = &[
         (&version, Type::INT4),
         (&release.release_id, Type::TEXT),

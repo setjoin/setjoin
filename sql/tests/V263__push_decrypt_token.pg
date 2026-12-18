@@ -20,9 +20,10 @@
 BEGIN;
 SELECT plan(8);
 
--- ── Migration bookkeeping ────────────────────────────────────────────────────
-SELECT is((SELECT count(*)::int FROM schema_migrations WHERE version = 263),
-          1, 'schema_migrations records version 263');
+-- ── Live schema contract ────────────────────────────────────────────────────
+SELECT ok((SELECT NOT prosecdef AND has_function_privilege('setjoin_app', oid, 'EXECUTE')
+           FROM pg_proc WHERE oid = 'public.push_decrypt_token(bytea)'::regprocedure),
+          'push_decrypt_token preserves caller authority on the request path');
 SELECT has_function('public', 'push_decrypt_token', ARRAY['bytea'],
           'push_decrypt_token(bytea) is installed');
 

@@ -67,7 +67,7 @@ check_guide() {
 
 check_recovery_guide() {
   contains_all "$1" '.package-pending' 'setjoinctl upgrade' 'upgrade.sh recover' \
-    'Before crossing V333' 'Before crossing V334' 'V336' 'WAL/PITR'
+    '.package-shutdown' 'same authenticated' 'WAL/PITR'
 }
 
 check_restore_guide() {
@@ -81,7 +81,9 @@ check_activation_lib() {
     'fcntl.flock(' 'O_NOFOLLOW' 'def activate_locked(' \
     'ExecStopPost=' 'ExecMainExitTimestampMonotonic' 'ExecMainStatus' 'restart_checked(' \
     'recv(child, "prepared"' 'snd(child, "continue"' \
-    'recv(child, "schemaReady"' 'snd(child, "activated"' 'check_proof(' || return 1
+    'recv(child, "schemaReady"' 'snd(child, "activated"' 'check_proof(' \
+    'def source_catalog(' 'data["schemaFloor"] == 1' 'data.get("legacySources") == []' \
+    'catalog[1][0] == "sql/dbschema/V001__baseline.sql"' || return 1
   python3 - "$1" <<'PY' || return 1
 import re
 import sys
@@ -112,15 +114,23 @@ if not re.search(
 PY
 }
 
+check_signed_source() {
+  contains_all "$1" '{"release.json", "release.json.sig"} <= files.keys()' \
+    'old = manifest(active)' 'source_catalog(old, require)' \
+    'installed == catalog[:len(installed)]' \
+    'files.pop(record["path"], None)' 'record["sha256"]' 'changed active release'
+}
+
 check_hook() {
   contains_all "$1" 'lock_installation' 'AUTO_RESTART_ON_UPGRADE=false' \
     'shutdown.recover(pending)' '"shutdown": shutdown' \
     'os.fsync(' 'os.replace(' 'release-status.json' '.package-pending' \
-    'lib-activation.py' 'enable_legacy_control' 'pin_legacy' \
+    'lib-activation.py' \
     '"package", "verify", "--package"' '"schema", "apply", "--yes", "--handoff", "--package"' \
     'mailctl backup create && setjoinctl upgrade' \
     'ConditionPathExists=!' 'socket_ids(names)' 'check_proof' \
     '"/.well-known/jwks.json"' || return 1
+  check_signed_source "$1" || return 1
   if grep -Eq 'setjoinctl restart|source .*upgrade\.env|shell=True|os\.link\(' "$1"; then
     echo '[upgrade-contract] package hook bypasses lifecycle isolation' >&2
     return 1
@@ -136,9 +146,10 @@ check_oci_compose() {
   contains_all "$script" 'lock_installation' '.package-pending' '.package-maintenance' \
     'shutdown.recover(pending)' '"shutdown": shutdown' \
     'os.fsync(' 'os.replace(' 'release-status.json' '"--profile"' '"upgrade"' \
-    'lib-activation.py' 'legacy-backup.env' 'ConditionPathExists=!' \
+    'lib-activation.py' 'ConditionPathExists=!' \
     'socket_ids(names)' 'check_proof' '"/.well-known/jwks.json"' \
     'systemctl' || return 1
+  check_signed_source "$script"
 }
 
 check_rehearsal_u8_eligibility() {
@@ -232,12 +243,13 @@ if [ "${1:-}" = "--self-test" ]; then
   check_hook "$HOOK"
   check_activation_lib "$ACT_LIB"
   check_oci_compose "$OCI_SH"
-  for edit in 's/enable_legacy_control/skip_control/' 's/lib-activation\.py/other.py/' 's/lock_installation/no_lock/'; do
+  for edit in 's/source_catalog(old, require)/skip_catalog(old, require)/' 's/lib-activation\.py/other.py/' 's/lock_installation/no_lock/'; do
     sed "$edit" "$HOOK" >"$tmp/hook"
     if check_hook "$tmp/hook" 2>/dev/null; then echo "accepted $edit in hook" >&2; exit 1; fi
   done
   for edit in 's/O_NOFOLLOW/O_RDONLY/g' 's/activated/swapped/g' 's/16 \* 1024/32 * 1024/' \
-    's/shutdown\.confirm(.*/pass/' 's/shutdown\.restart(.*/pass/'; do
+    's/shutdown\.confirm(.*/pass/' 's/shutdown\.restart(.*/pass/' \
+    's/schemaFloor"] == 1/schemaFloor"] == 0/' 's/legacySources") == \[\]/legacySources") is None/'; do
     sed "$edit" "$ACT_LIB" >"$tmp/lib-activation.py"
     if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted $edit in activation lib" >&2; exit 1; fi
   done
@@ -250,7 +262,8 @@ assert count == 1, count
 Path(sys.argv[2]).write_text(mutated, encoding="utf-8")
 PY
   if check_activation_lib "$tmp/lib-activation.py" 2>/dev/null; then echo "accepted removed final check_proof(plan) in activation lib" >&2; exit 1; fi
-  for edit in 's/legacy-backup\.env/other.env/' 's/lib-activation\.py/other.py/' 's/"upgrade"/"other"/'; do
+  for edit in 's/"release.json", "release.json.sig"} <= files.keys()/"release.json"} <= files.keys()/' \
+    's/lib-activation\.py/other.py/' 's/"upgrade"/"other"/'; do
     sed "$edit" "$OCI_SH" >"$tmp/compose-upgrade.sh"
     chmod +x "$tmp/compose-upgrade.sh"
     if check_oci_compose "$tmp/compose-upgrade.sh" 2>/dev/null; then echo "accepted $edit in oci" >&2; exit 1; fi
@@ -301,6 +314,14 @@ PY
     echo "upgrade contract self-test failed: missing U8 rows passed" >&2
     exit 1
   fi
+  printf "%s\n" "INSERT INTO public.feature_toggles (key, enabled) VALUES ('feature.active', false);" >"$tmp/seed.sql"
+  python3 "$ROOT/scripts/guards/check-baseline-seed.py" "$tmp/seed.sql" upgrade
+  printf "%s\n" "INSERT INTO public.feature_toggles (key, enabled) VALUES ('feature.client_recovery_ingest', false);" >>"$tmp/seed.sql"
+  if output="$(python3 "$ROOT/scripts/guards/check-baseline-seed.py" "$tmp/seed.sql" upgrade 2>&1)" ||
+    [[ "$output" != *'retired feature toggle seeded: feature.client_recovery_ingest'* ]]; then
+    echo "upgrade contract self-test failed: retired seed was not refused: $output" >&2
+    exit 1
+  fi
   echo "E_UPGRADE_CONTRACT_DRIFT problem=planted_incomplete_contract cause=required_U8_or_recovery_evidence_missing value=self-test-fixture fix='restore every named contract row and recovery instruction' rerun='bash scripts/guards/check-upgrade-contracts.sh'" >&2
   echo "upgrade contract self-test passed"
   exit 0
@@ -339,16 +360,7 @@ if grep -Eq 'setjoin-updater|allow-updater-stop|render_updater_unit' \
 fi
 if grep -Eq 'activate-previous|setjoin-recovery' "$ROOT/deploy/scripts/upgrade.sh"; then exit 1; fi
 bash "$ROOT/scripts/guards/check-installer-migration-order.sh"
-if grep -Eq "'feature\.transactional_upgrades_(catalog|execution)',[[:space:]]*true" \
-  "$ROOT/sql/dbschema/V178__transactional_upgrade_control.sql"; then
-  echo "[upgrade-contract] transactional-upgrade rollout flag is seeded ON" >&2
-  exit 1
-fi
-if grep -Eq "'feature\.client_recovery_(receipts|cache|ingest)',[[:space:]]*true" \
-  "$ROOT/sql/dbschema/V178__transactional_upgrade_control.sql"; then
-  echo "[upgrade-contract] client-assisted recovery rollout flag is seeded ON" >&2
-  exit 1
-fi
+python3 "$ROOT/scripts/guards/check-baseline-seed.py" "$ROOT/sql/dbschema/V001__baseline.sql" upgrade
 verification="$ROOT/docs/verification/2026-08-01-transactional-updater-u3-u4-local.md"
 for gate in \
   "Ubuntu same-set isolated restore" \
@@ -412,12 +424,6 @@ for gate in \
     echo "[upgrade-contract] structured U5/U8 gate is missing: $gate" >&2; exit 1;
   }
 done
-if grep -Eq '^\| Physical (iOS|Android) device \| OPEN \|' "$continuity_verification"; then
-  grep -Eq "'feature\.client_recovery_(cache|ingest)',[[:space:]]*false" \
-    "$ROOT/sql/dbschema/V178__transactional_upgrade_control.sql" || {
-      echo "[upgrade-contract] physical-device gate is OPEN but continuity flags are not pinned OFF" >&2; exit 1;
-    }
-fi
 check_rehearsal_u8_eligibility || true
 bash "$ROOT/deploy/oci/test-compose-upgrade.sh"
 bash "$ROOT/scripts/guards/check-unified-deployment-contracts.sh"

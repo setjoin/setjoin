@@ -592,8 +592,9 @@ RESET ROLE;
 -- ══════════════════════════════════════════════════════════════════════
 -- Item 12 — migration bookkeeping.
 -- ══════════════════════════════════════════════════════════════════════
-SELECT is((SELECT count(*)::int FROM schema_migrations WHERE version = 254), 1,
-    'schema_migrations records version 254');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity
+           FROM pg_class WHERE oid = 'public.mdm_device_state'::regclass),
+          'mdm_device_state enforces row-level security even for its owner');
 
 SELECT * FROM finish();
 ROLLBACK;

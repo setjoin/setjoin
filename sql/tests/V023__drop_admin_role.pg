@@ -5,7 +5,7 @@
 -- dropped (V023). This pins the post-drop schema:
 --   * users.admin_role is GONE (column + its CHECK constraint).
 --   * users.is_admin is RETAINED (still feeds Claims.IsAdmin + impersonate DiD).
---   * the V023 migration is recorded.
+--   * governed role assignments remain the source of truth.
 BEGIN;
 SELECT plan(4);
 
@@ -29,10 +29,8 @@ SELECT ok(
   ),
   'users_admin_role_check CHECK constraint dropped with the column');
 
--- 4. The V023 migration is recorded in schema_migrations.
-SELECT ok(
-  EXISTS(SELECT 1 FROM schema_migrations WHERE version = 23),
-  'V023 recorded in schema_migrations');
+-- 4. Check the retained authority.
+SELECT has_table('public', 'admin_role_assignments', 'governed role assignments remain available');
 
 SELECT * FROM finish();
 ROLLBACK;

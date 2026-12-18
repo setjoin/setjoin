@@ -6,7 +6,7 @@
 -- authorized_perms ceilings that cover the role groups' live permissions, and
 -- the exact containment predicate the authserver mint fence evaluates.
 BEGIN;
-SELECT plan(10);
+SELECT plan(11);
 
 -- ── Shape: the case-bound result store ───────────────────────────────────────
 SELECT has_table('ediscovery_search_results');
@@ -77,9 +77,19 @@ SELECT is(
     false,
     'a role widened beyond its authorized ceiling fails the containment predicate (authority loss refused)');
 
--- ── Migration bookkeeping ────────────────────────────────────────────────────
-SELECT is((SELECT count(*)::int FROM schema_migrations WHERE version = 244),
-          1, 'schema_migrations records version 244');
+-- ── Live schema contract ────────────────────────────────────────────────────
+SELECT ok(EXISTS (SELECT FROM pg_constraint
+                  WHERE conrelid = 'public.ediscovery_search_results'::regclass
+                    AND conname = 'ediscovery_search_results_search_id_fkey' AND convalidated),
+          'the ediscovery_search_results_search_id_fkey constraint is validated');
+
+-- The permission snapshot carries UTC seconds, independent of the session timezone.
+SELECT is((SELECT count(*) FROM public.system_config c
+           CROSS JOIN LATERAL jsonb_each(c.value) AS grant_row(role_name, attrs)
+           WHERE c.key = 'sso_admin_role_grant_authority'
+             AND grant_row.attrs->>'authorized_at' ~
+                 '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'),
+          4::bigint, 'all four role grant timestamps use canonical UTC seconds');
 
 SELECT * FROM finish();
 ROLLBACK;

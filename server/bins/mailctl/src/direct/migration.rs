@@ -7,10 +7,7 @@ use crate::{
 use jiff::Timestamp;
 use serde_json::{json, Value};
 use setjoin_backup::recovery::{instant, Envelope, VerifiedSet};
-use setjoin_pg::{
-    operator::{LockedSchema, MigrationRelease, OperatorConnection, RecoveryContext},
-    Type,
-};
+use setjoin_pg::operator::{LockedSchema, MigrationRelease};
 
 mod handoff;
 
@@ -30,59 +27,8 @@ async fn clock(db: &mut LockedSchema) -> Result<Timestamp, String> {
     Timestamp::from_microsecond(us).map_err(|_| "invalid database clock".into())
 }
 
-async fn registration(
-    db: &mut LockedSchema,
-    source: &Active,
-    ctx: &RecoveryContext,
-) -> Result<Value, String> {
-    if !source.legacy || source.schema >= 336 {
-        // Slice A, owner-only backup_upgrade_input() at V336 and later.
-        return crate::offline::strict(db.backup_upgrade_input().await?.as_bytes());
-    }
-    // FORCE RLS on V179 hides these rows from the DDL login. Only the
-    // isolated worker selects a UUID and the actual registering actor.
-    let (dsn, password) = recovery::backup_dsn()?;
-    let mut worker = OperatorConnection::connect_password(&dsn, &password).await?;
-    let tx = worker.backup_snapshot().await?;
-    recovery::worker(&tx).await?;
-    let rows = tx
-        .query(
-            "SELECT recovery_set_id::text, recorded_by_user_id
-           FROM public.upgrade_recovery_sets
-          WHERE installation_id=$1::text::uuid AND timeline_id=$2::text::uuid
-            AND schema_version=$3 AND source_release_id=$4
-          ORDER BY created_at DESC, recovery_set_id DESC LIMIT 1",
-            &[
-                (&ctx.installation_id, Type::TEXT),
-                (&ctx.timeline_id, Type::TEXT),
-                (&source.schema, Type::INT4),
-                (&source.version, Type::TEXT),
-            ],
-        )
-        .await?;
-    let [row] = rows.as_slice() else {
-        return Ok(Value::Null);
-    };
-    let id: String = row.try_get(0).map_err(|_| "invalid recovery id")?;
-    let actor: i64 = row.try_get(1).map_err(|_| "missing registering actor")?;
-    tx.commit().await?;
-    let tx = db.read_only().await?;
-    let rows = tx
-        .query(
-            "SELECT public.upgrade_recovery_set_read($1,$2::text::uuid)::text",
-            &[(&actor, Type::INT8), (&id, Type::TEXT)],
-        )
-        .await?;
-    let [row] = rows.as_slice() else {
-        return Err("missing registered set".into());
-    };
-    let raw: String = row.try_get(0).map_err(|_| "missing registered set")?;
-    tx.commit().await?;
-    let row: Value = crate::offline::strict(raw.as_bytes())?;
-    if row["recoverySetId"] != id {
-        return Err("legacy recovery locator mismatch".into());
-    }
-    Ok(row)
+async fn registration(db: &LockedSchema) -> Result<Value, String> {
+    crate::offline::strict(db.backup_upgrade_input().await?.as_bytes())
 }
 
 fn revalidate_fields(
@@ -93,13 +39,8 @@ fn revalidate_fields(
     recovery::registered(latest, env).and_then(|()| fresh)
 }
 
-async fn recheck(
-    db: &mut LockedSchema,
-    source: &Active,
-    ctx: &RecoveryContext,
-    set: &VerifiedSet,
-) -> Result<Result<(), String>, String> {
-    let latest = registration(db, source, ctx).await?;
+async fn recheck(db: &mut LockedSchema, set: &VerifiedSet) -> Result<Result<(), String>, String> {
+    let latest = registration(db).await?;
     let now = clock(db).await?;
     Ok(revalidate_fields(
         &latest,
@@ -172,7 +113,7 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
     let set = if required {
         // A failed database read or invalid database clock is an operational
         // failure. A successful lookup with no eligible proof is exit 2.
-        let row = registration(&mut db, &active, &context).await?;
+        let row = registration(&db).await?;
         let verified = recovery::verify_registered(
             &row,
             &context.installation_id,
@@ -184,7 +125,7 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
         .await;
         match verified {
             Ok(ref candidate) => {
-                let outcome = recheck(&mut db, &active, &context, candidate).await;
+                let outcome = recheck(&mut db, candidate).await;
                 admit_verified(verified, outcome)?
             }
             Err(e) => admit_verified(Err(e), Ok(Ok(())))?,
@@ -239,7 +180,7 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
     }
     let mut until = p.expires()?;
     if let Some(set) = &set {
-        recheck(&mut db, &active, &context, set)
+        recheck(&mut db, set)
             .await?
             .map_err(|e| format!("{e}\n{REMEDY}"))?;
         until = until.min(instant(&set.envelope().manifest.expires_at)?);
@@ -261,20 +202,17 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
         Ok(())
     };
     if required {
-        db.apply_package_batch(
-            &plan.adoption_versions,
-            &plan.versions,
-            Some(&release),
-            before_step,
-        )
-        .await
-        .map_err(|e| {
-            if e.contains("expired") {
-                format!("{e}\n{REMEDY}")
-            } else {
-                e
-            }
-        })?;
+        if !plan.versions.is_empty() {
+            db.apply_batch(&plan.versions, Some(&release), before_step)
+                .await
+                .map_err(|e| {
+                    if e.contains("expired") {
+                        format!("{e}\n{REMEDY}")
+                    } else {
+                        e
+                    }
+                })?;
+        }
     } else {
         for steps in plan.versions.chunks(1) {
             db.apply_batch(steps, Some(&release), before_step).await?;
@@ -341,7 +279,7 @@ mod tests {
                 installation_id: "bbbbbbbb-0000-4000-8000-000000000002".into(),
                 timeline_id: "cccccccc-0000-4000-8000-000000000003".into(),
                 source_release_id: "2027.1.0".into(),
-                schema_version: 336,
+                schema_version: 1,
                 counts: Counts {
                     users: 1,
                     mailboxes: 1,
@@ -370,7 +308,7 @@ mod tests {
             "recoverySetId": "aaaaaaaa-0000-4000-8000-000000000001",
             "installationId": "bbbbbbbb-0000-4000-8000-000000000002",
             "timelineId": "cccccccc-0000-4000-8000-000000000003",
-            "schemaVersion": 336,
+            "schemaVersion": 1,
             "sourceReleaseId": "2027.1.0",
             "manifestDigest": "d".repeat(64),
             "createdAt": created_at,

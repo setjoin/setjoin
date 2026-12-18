@@ -14,7 +14,7 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
         })?;
         if name.starts_with('V') && name.ends_with(".sql") {
             if let Some((version, _)) = name[1..].split_once("__") {
-                // A link into archived SQL must never ship in mailctl.
+                // Embedded migration bytes must come from the canonical directory.
                 if !path.is_file() || path.canonicalize()? != path {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -35,13 +35,28 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
         }
     }
     migrations.sort_by_key(|m| m.0);
+    if !migrations
+        .first()
+        .is_some_and(|(version, name, _)| *version == 1 && name == "V001__baseline.sql")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "migration catalog must start with V001__baseline.sql",
+        ));
+    }
     let mut source = "pub const MIGRATIONS: &[(i32, &str, &str)] = &[\n".to_owned();
     let mut ranges = Vec::new();
-    for (version, name, path) in migrations {
+    for (index, (version, name, path)) in migrations.into_iter().enumerate() {
         if version <= 0 || ranges.last().is_some_and(|&(v, _, _)| v == version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("duplicate or invalid migration version: {name}"),
+            ));
+        }
+        if usize::try_from(version).ok() != Some(index + 1) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("migration catalog has a version gap before {name}"),
             ));
         }
         println!("cargo:rerun-if-changed={}", path.display());

@@ -62,12 +62,12 @@ async fn registered_objects_and_context() {
     }
     let inventory = serde_json::json!({"type":"incr","timestamp":"20260101T000000Z","hashes":[hash],"count":1,"total_size":3});
     let m = Manifest {
-        version: 1,
+        version: MANIFEST_VERSION,
         recovery_set_id: ID.into(),
         installation_id: OTHER.into(),
         timeline_id: ID.into(),
         source_release_id: "2026.1.0".into(),
-        schema_version: 335,
+        schema_version: 1,
         created_at: START.into(),
         expires_at: END.into(),
         database: put(
@@ -113,7 +113,7 @@ async fn registered_objects_and_context() {
         installation_id: OTHER,
         timeline_id: ID,
         source_release_id: "2026.1.0",
-        schema_version: 335,
+        schema_version: 1,
         manifest_digest: Some(&e.manifest_sha256),
     };
     let keys = || Keys {
@@ -139,7 +139,7 @@ async fn registered_objects_and_context() {
             ..expected
         },
         ExpectedSet {
-            schema_version: 336,
+            schema_version: 2,
             ..expected
         },
         ExpectedSet {

@@ -1,9 +1,9 @@
-# Embedded schema catalog (#354)
+# Embedded schema catalog (#354, #771)
 
 The [SQL tree](../../../sql/AGENTS.md) supplies the migration catalog shared
 by `mailctl schema` and `setjoind`. The build embeds every
-`sql/dbschema/V*.sql` verbatim in ascending numeric version order. It rejects
-redirected migration files so archived definitions cannot enter the catalog.
+`sql/dbschema/V*.sql` verbatim in contiguous numeric order beginning with
+`V001__baseline.sql`. It rejects redirected files, duplicates and gaps.
 The two role-provisioning passes come from `scripts/provision-roles.sql`.
 
 `BUILD_VERSION` comes from the workspace package version. `0.0.0` denotes an
@@ -13,10 +13,12 @@ and returns a numeric `(u16, u8, u16)` tuple for ordering.
 The build script rescans the SQL tree every invocation, including fixed-cwd
 `--manifest-path` builds with a shared target and older checkout timestamps.
 It tokenizes SQL to reject interior transaction control and computes byte
-ranges for `migration_body`. V001 remains a psql bootstrap. Hash the untouched
-`MIGRATIONS` bytes, including any outer `BEGIN;` and `COMMIT;`.
-`compare_ledger` requires a nonempty sorted prefix of that catalog. At V340 it
-contains 336 files, with historical gaps at 136, 228, 230 and 231.
+ranges for `migration_body`. V001 runs as a psql file in the matching source tree.
+Forward DDL starts at V002. Hash the untouched `MIGRATIONS` bytes, including
+any outer `BEGIN;` and `COMMIT;`. `compare_ledger` requires a nonempty
+ascending prefix of that catalog. The shared ledger query also reads the
+DDL-owner comment `setjoin.schema.v1.771` on `public.schema_migrations`.
+Database admission rejects a missing or incompatible comment.
 
 The crate opens no database connections. The CLI applies pending migrations
 through `setjoin-pg` and the server checks the compiled version before binding.
@@ -32,5 +34,8 @@ The shared-target probe builds two older checkouts offline in the order
 `2 → 3 → 2`. Its [archive shard](../../DOX.md#parallel-full-lane-550) first
 runs `cargo fetch --locked` for Linux x86_64 in the lane container. A cold
 registry cannot supply the build script's dependencies from test binaries.
-The `setjoind` test `suite_misc schema_refusal` covers startup against both
-older and newer schema versions.
+The `setjoind` test `suite_misc schema_refusal` exercises missing, ahead,
+duplicate and wrong-generation ledgers. The isolated V002 and V003
+[fixture migrations](tests/fixtures/) verify behind and gapped ledgers as
+well as the real forward apply and retry contract. See the
+[CLI rehearsal](../../bins/mailctl/DOX.md#schema-and-upgrade-rehearsals).

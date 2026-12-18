@@ -118,10 +118,6 @@ LANGUAGE sql STABLE SECURITY DEFINER AS $$
 $$;
 """
     gc_sql.write_text(gc_body, encoding="utf-8")
-    v1_path = schema_dir / "V001__baseline.sql"
-    if not v1_path.exists():
-        v1_path = sorted(schema_dir.glob("V*.sql"))[0]
-    v1_path.write_text(v1_path.read_text(encoding="utf-8") + "\n" + gc_body, encoding="utf-8")
     return manifest_path, schema_dir, gc_sql
 
 
@@ -325,8 +321,8 @@ $$;
         )
 
         # Mutant 5d: Embedded migration blob_has_live_reference() drift (upgrade parity)
-        v999_drift = s_dir / "V999__drifted_gc.sql"
-        v999_drift.write_text(
+        patch = s_dir / "V002__drifted_gc.sql"
+        patch.write_text(
             gc_commented.read_text(encoding="utf-8"),
             encoding="utf-8",
         )
@@ -334,10 +330,10 @@ $$;
         _assert_fails_with(
             errs,
             "SQL_CATALOG_DRIFT",
-            "V999__drifted_gc.sql",
+            "V002__drifted_gc.sql",
             "mutant-migration-sql-drift",
         )
-        v999_drift.unlink()
+        patch.unlink()
 
         # Mutant 6: ALTER TABLE ... RENAME COLUMN updates columns and FKs
         v4_rename = s_dir / "V004__rename_col.sql"
@@ -403,6 +399,26 @@ $$;
             "SQL_CATALOG_DRIFT",
             "blob_live_catalog()",
             "mutant-live-catalog-missing",
+        )
+
+        patch = s_dir / "V002__drifted_catalog.sql"
+        patch.write_text(gc_cat_missing.read_text(encoding="utf-8"), encoding="utf-8")
+        errs, _ = guard.validate(m_path, s_dir, g_path)
+        _assert_fails_with(
+            errs, "SQL_CATALOG_DRIFT", "V002__drifted_catalog.sql", "mutant-migration-catalog"
+        )
+        patch.unlink()
+
+        gc_missing = work / "gc_missing.sql"
+        gc_missing.write_text(
+            g_path.read_text(encoding="utf-8").split(
+                "CREATE OR REPLACE FUNCTION public.blob_live_catalog()", 1
+            )[0],
+            encoding="utf-8",
+        )
+        errs, _ = guard.validate(m_path, s_dir, gc_missing)
+        _assert_fails_with(
+            errs, "SQL_CATALOG_DRIFT", "blob_live_catalog()", "mutant-missing-bootstrap-catalog"
         )
 
         gc_cat_extra = work / "gc_cat_extra.sql"

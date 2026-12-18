@@ -11,7 +11,7 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 - [Rust operator CLI and backup transfer (#355)](DOX.md#rust-operator-cli-and-backup-transfer-355)
 - [Native federation deployment (#347)](DOX.md#native-federation-deployment-347)
 - [Native HTTPS deployment (#413)](DOX.md#native-https-deployment-413)
-- [Package activation, pre-V336 adoption and maintenance recovery (#778)](DOX.md#package-activation-778)
+- [Signed package activation and maintenance recovery (#778, #771)](DOX.md#package-activation-778)
 - [Additive shutdown evidence and interrupted restart recovery](DOX.md#additive-shutdown-evidence-778)
 - [Native SMTP deployment (#501 / #526)](DOX.md#native-smtp-deployment-501--526)
 - [Native IMAP deployment (#202)](DOX.md#native-imap-deployment-202)
