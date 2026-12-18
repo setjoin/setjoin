@@ -171,10 +171,16 @@ describe('service worker generation lifecycle', () => {
 		expect(await sw.readState()).toMatchObject({ candidateBuildId: BUILD, candidateActivatedAtMs: null, failedBuildId: null });
 		expect(sw.entries.has(shellCacheName(BUILD))).toBe(true);
 
+		const client = { url: sw.at('/inbox'), postMessage: vi.fn(), navigate: vi.fn() };
+		sw.matchAll.mockResolvedValue([client as unknown as WindowClient]);
 		const request = sw.get('/health');
 		expect(await (await request.response).text()).toBe('network');
 		await Promise.all(request.extensions);
 		expect(await sw.readState()).toMatchObject({ candidateBuildId: null, failedBuildId: BUILD });
+		expect(client.postMessage).toHaveBeenCalledExactlyOnceWith({
+			type: 'SETJOIN_CANDIDATE_FAILED', protocolVersion: 1, buildId: BUILD, previousBuildId: null,
+		});
+		expect(client.navigate).not.toHaveBeenCalled();
 		expect(sw.entries.has(shellCacheName(BUILD))).toBe(false);
 		await expect(sw.get('/', true).response).rejects.toThrow('validated shell generation is unavailable');
 		expect(sw.matchAll).toHaveBeenCalledTimes(1);
