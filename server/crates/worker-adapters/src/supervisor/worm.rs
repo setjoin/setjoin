@@ -62,19 +62,11 @@ async fn record_worm_and_complete(
             return Err(err.into());
         }
     }
-    if let Err(err) = tx
-        .query(
-            "SELECT public.work_queue_complete($1, $2, $3)",
-            &[
-                (&item_id, Type::INT8),
-                (&claim_generation, Type::INT4),
-                (&worker_id, Type::TEXT),
-            ],
-        )
-        .await
-    {
-        let _ = tx.rollback().await;
-        return Err(err.into());
+    // A peer can reclaim the item while the storage response is in flight,
+    // before the next heartbeat. Never commit the stale worker's metadata.
+    if !WorkQueue::complete_tx(&mut tx, item_id, claim_generation, worker_id).await? {
+        tx.rollback().await?;
+        return Ok(());
     }
     tx.commit().await?;
     Ok(())
@@ -206,7 +198,7 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
         };
 
         // Keep lease alive while S3 retries run (Drop-guarded so cancellation never leaks).
-        let _hb_guard = WorkHeartbeatGuard::spawn(
+        let heartbeat = WorkHeartbeatGuard::spawn(
             queue.clone(),
             item.id,
             item.claim_generation,
@@ -223,11 +215,13 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
             .unwrap_or(now_plus_days);
         let effective_until = effective_dt.to_string();
 
-        match self
-            .store
-            .retain_object(&payload.object_key, &payload.mode, &effective_until)
-            .await
-        {
+        let cancel = heartbeat.cancel_token();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            result = self.store.retain_object(&payload.object_key, &payload.mode, &effective_until) => result,
+        };
+        match result {
             Ok(()) => {
                 record_worm_and_complete(
                     queue,
@@ -270,23 +264,27 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
                 } else {
                     payload_dt.unwrap_or(effective_dt)
                 };
-                let observed_sufficient =
-                    match self.store.object_retention(&payload.object_key).await {
-                        Ok(Some(existing)) => {
-                            let existing_dt = existing.retain_until.parse::<Timestamp>().ok();
-                            if existing.mode.eq_ignore_ascii_case(&payload.mode)
-                                && existing_dt.is_some_and(|dt| dt >= required_dt)
-                            {
-                                let recorded_dt = existing_dt
-                                    .map(|dt| dt.max(required_dt))
-                                    .unwrap_or(required_dt);
-                                Some(recorded_dt.to_string())
-                            } else {
-                                None
-                            }
+                let observed = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    result = self.store.object_retention(&payload.object_key) => result,
+                };
+                let observed_sufficient = match observed {
+                    Ok(Some(existing)) => {
+                        let existing_dt = existing.retain_until.parse::<Timestamp>().ok();
+                        if existing.mode.eq_ignore_ascii_case(&payload.mode)
+                            && existing_dt.is_some_and(|dt| dt >= required_dt)
+                        {
+                            let recorded_dt = existing_dt
+                                .map(|dt| dt.max(required_dt))
+                                .unwrap_or(required_dt);
+                            Some(recorded_dt.to_string())
+                        } else {
+                            None
                         }
-                        _ => None,
-                    };
+                    }
+                    _ => None,
+                };
                 if let Some(observed_until) = observed_sufficient {
                     record_worm_and_complete(
                         queue,

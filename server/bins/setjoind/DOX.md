@@ -406,7 +406,8 @@ items, never aborting mid-Tx 2B):
   not referenced by any pending/leased `blob.promote_recover` or `blob.promote_verify`
   work item.
 - **WorkQueue consumers (`../../crates/worker-adapters/src/supervisor/worm.rs`):** `WormArmConsumer` drains
-  `blob.worm_arm` and atomically records `worm_locked_until` in `blob_gc_state`;
+  `blob.worm_arm` and records `worm_locked_until` in `blob_gc_state` only on
+  [fenced completion](../../crates/worker-adapters/DOX.md#worm-lease-loss).
   `BlobPromoteConsumer` renews each queue claim and delegates `blob.promote_recover`
   and `blob.promote_verify` to [Blobs](../../crates/domains/blobs/DOX.md#deferred-promotion).
   Staging cleanup requires acknowledged completion and a committed check that no sibling still needs the object.
