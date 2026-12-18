@@ -7,61 +7,49 @@ contracts, they do not become a second source of business authority.
 
 ## Authority and rollout model
 
-- `server/crates/domains/platform/src/registry_data.rs` owns the sorted feature-toggle catalog and finite authentication-provider catalog (provider-specific feature keys are derived from it); versioned registry snapshots live in `server/crates/domains/platform/testdata/toggle/`.
-- `sql/generated/feature_toggle_registry_current.sql` is generated
-  classifier input. Never edit it by hand.
-- V183 introduced the database registry state, reducer-authoritative SET,
-  unknown-only DELETE, observe/enforce transitions, audit, trigger fence, and
-  notification. V183 and `registry-v183.json` are immutable.
-- Observe preserves the historical runtime behavior of retained unknown rows so
-  a rolling deployment can be inspected and cleaned. Enforce ignores unknown
-  rows and rejects new unknown writes. Moving to enforce requires the installed
-  digest to match and the unknown-row count to be zero; returning to observe
-  remains available even under digest skew.
-- Releases targeting schema 183 or later carry the signed
-  `feature_registry` contract. The updater checks it before host mutation,
-  after migrations, and after rollback. Enforce cannot cross a digest change;
-  an observe rollout must name compatible rollback digests.
+- The [typed catalog](../../server/crates/schema/src/feature_registry.rs)
+  owns the switch keys, categories, defaults and compiled digest. Platform
+  re-exports the same catalog. The latest versioned snapshot is
+  [V334](../../server/crates/domains/platform/testdata/toggle/registry-v334.json).
+- SQL observe mode permits inspection and audited cleanup of unknown keys.
+  Enforce requires a matching digest and no unknown keys. Its write guard
+  rejects unknown keys. Returning to observe permits cleanup during drift.
+- [Strict startup](../../server/crates/boot/DOX.md#switch-registry-admission)
+  rejects a stale digest or unknown keys in either mode. The
+  [locked package check](../../server/crates/pg/DOX.md#package-registry-checks)
+  requires a clean registry at source inspection and target verification.
+  SQL observe mode does not bypass either check.
 
 ## Add or change a feature key
 
-1. Add a typed constant and exactly one default to the sorted catalog in
-   `server/crates/domains/platform/src/registry_data.rs` and update the
-   versioned snapshot under `server/crates/domains/platform/testdata/toggle/`.
-   Do not pass a raw key to feature checks; dynamic suffix families must first
-   be reduced to a reviewed finite source.
-2. Find the next unused schema migration number. Never reuse or edit V183 (or
-   another committed registry projection).
-3. From `server/`, run the typed registry tests and generate/verify the SQL
-   classifier projection against `V311`:
+1. Define the key, typed metadata and default in the shared catalog.
+   Dynamic suffixes require a finite, reviewed set of keys.
+2. Add a new forward migration and a matching versioned snapshot. Preserve
+   V183 and all subsequent published projections. Keep
+   `sql/generated/feature_toggle_registry_current.sql` in sync with the
+   classifier generated from the catalog. Verify the current SQL and compiled
+   registry against the newest snapshot.
+3. The [named build](../../deploy/packages/README.md#tagged-build) derives
+   `registrySha256` from the tagged source. Verify the approved source and
+   target digests with `mailctl`. [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)
+   retired the separate updater.
+4. Run the catalog, boot and admission tests from the repository root.
 
    ```bash
-   cargo test --locked -p setjoin-schema -p setjoin-platform --lib
+   cargo test --locked --manifest-path server/Cargo.toml -p setjoin-schema -p setjoin-platform -p setjoin-boot --lib
    ```
 
-   Update `server/crates/schema/src/feature_registry.rs`, the versioned snapshot
-   under `server/crates/domains/platform/testdata/toggle/`, the new forward
-   migration, and `sql/generated/feature_toggle_registry_current.sql`.
-   CI never mutates checked-in files during `--locked` checks.
-4. Update the signed release draft's `feature_registry.catalog_digest` and its
-   sorted `compatible_modes`. When the digest changes in observe mode, include
-   the installed/rollback cohort digest in
-   `compatible_rollback_digests`. Do not claim enforce compatibility across a
-   digest change.
-5. Run:
+   Use an [isolated test cluster](TASK_EXECUTION_AND_CLEANUP.md) with
+   `TEST_DB_DSN` set to the schema-loaded template and the required
+   credentials. The owner test creates and removes its own databases.
 
    ```bash
-   cargo test --locked -p setjoin-platform registry_matches_newest_snapshot
-   bash scripts/ci/verify-architecture-r2.sh registry
-   bash scripts/ci/verify-architecture-r2.sh full
+   REQUIRE_DB=1 cargo test --locked --manifest-path server/Cargo.toml -p setjoin-pg --features operator --test suite_misc rls_preflight::
    ```
 
-`--check` verifies every versioned migration/snapshot checksum and requires the
-latest snapshot, generated SQL, and latest migration to match the compiled
-catalog. The DB lane proves known/unknown writes, audit/NOTIFY, both cutover race
-orders, N-1 handler behavior, updater preflight/post-commit/rollback, and the
-digest-independent observe rollback. An intentionally deleted unknown row is
-not resurrected by rollback.
+   Run [feature_toggle_registry.pg](../../sql/tests/feature_toggle_registry.pg)
+   in the pgTAP lane for observe and enforce transitions, audited writes
+   and cleanup. Retain the queue results for the affected migration.
 
 ## Five common architecture recipes
 
@@ -157,10 +145,9 @@ evidence.
 - Toggle registry drift: do not edit a historical artifact. Confirm the
   typed authority, generate the next unused migration locally, inspect it, and
   rerun the platform feature-registry snapshot test.
-- `feature registry release contract differs`: return the database to observe
-  if needed; use a target/rollback cohort whose signed digest/mode declarations
-  match the live state. Never bypass updater preflight.
-- `unknown_rows`: remove or register every reported row through the audited
-  admin flow before enforce.
+- Unknown keys or digest drift block strict admission. Inspect the installed
+  registry against the approved release and use the audited
+  `feature_toggle_delete_unknown` path for verified stale entries. Recheck
+  the digest and inventory before retrying. Retain the failure evidence.
 - `E_ARCH_R2_METRICS`: preserve the failed evidence, correct the named
   population/hash/threshold problem, and rerun the exact command in the error.

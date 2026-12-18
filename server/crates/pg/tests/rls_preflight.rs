@@ -346,6 +346,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             locked.backup_upgrade_input().await.unwrap();
             locked.provision_and_verify().await.unwrap();
             assert_eq!(locked.backend_pid(), pid);
+            owner_ledger::check_registry_admission(&locked, &super_client).await;
 
             // R3-S1 / R3-P2: simulate unsigned V336 bootstrap (no V336 evidence row), record
             // adoption provenance atomically, verify idempotent replay and conflict refusal.
