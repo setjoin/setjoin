@@ -65,7 +65,8 @@ sync with `scripts/api-pinned-prefixes.txt`.
 - Status and health expose process metrics. The HTTP tests check the process ID,
   counters and start time against live measurements. Schema version reports
   applied and compiled migrations and surfaces database errors. Only an
-  exact ordered ledger matching the compiled head is up to date.
+  exact ordered ledger matching the compiled head is up to date. A nonempty
+  ledger requires the current owner-stamped schema generation.
 - GET and HEAD `/api/admin/system/version` require `SYSTEM_CONSOLE`.
   `version` always comes from `setjoin_schema::BUILD_VERSION`. Each request
   reads the host-published `/var/lib/setjoin/release-status.json` (16 KiB

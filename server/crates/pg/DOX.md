@@ -26,18 +26,20 @@ lock through inspection, migration, provisioning and verification. Dropping
 the handle aborts the connection driver. After a connection loss or unknown
 commit, acquire a new lock and reconcile the complete ledger and evidence.
 
-`apply_batch` admits only a pending prefix. It checks expiry before each step
-and writes the canonical filename and raw SQL digest in the DDL transaction.
-V178 through V335 use the legacy evidence table. V336 and later use
-`schema_migration_evidence`. Even a current target requires grant repair and
-verification. Provisioning checks exactly the owner, app and worker roles.
+Owner reads and writes verify the schema generation and complete ordered ledger.
+`apply_batch` admits only a pending prefix and rechecks it under the ledger table
+lock. For signed steps, it checks expiry before each step and writes the release,
+canonical filename and raw SQL digest to `schema_migration_evidence` in the DDL
+transaction. Signed initial installation records V001 evidence with the baseline.
+Even a current target requires grant repair and verification. Provisioning checks
+exactly the owner, app and worker roles.
 Run `cargo test --locked -p setjoin-pg --features operator --test suite_misc rls_preflight`
 with a disposable `TEST_DB_DSN` and a matching direct `TEST_OWNER_DSN`.
 Without the latter the test serializes temporary access to a dormant,
 passwordless owner and restores it on exit.
 
 `LockedSchema::backup_upgrade_input` returns JSON text from the owner-only
-invoker at V336 or later. The flat object has the live installation, timeline
+invoker. The flat object has the live installation, timeline
 and schema, and the newest matching registration fields. A null `recoverySetId`
 means no registration. Verify the source release, status, lifetime and signed
 bytes independently. Never fall back to older evidence on refusal.

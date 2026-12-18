@@ -409,16 +409,10 @@ provision_b_database_grants() {
 }
 
 load_b_database_schema() {
-  local mig version
-  local -a transaction
+  local mig
   provision_b_database_grants
   for mig in sql/dbschema/V[0-9]*__*.sql; do
-    transaction=()
-    version="${mig##*/V}"
-    if ((10#${version%%__*} >= 333)); then
-      transaction=(--single-transaction)
-    fi
-    psql -Xw -v ON_ERROR_STOP=1 "${transaction[@]}" -f "$mig" >/dev/null
+    psql -Xw -v ON_ERROR_STOP=1 --single-transaction -f "$mig" >/dev/null
   done
   DB_NAME="$PGDATABASE" DB_HOST="$PGHOST" DB_PORT="$PGPORT" DB_USER="$PGUSER" \
     bash scripts/reload-reducers.sh >/dev/null

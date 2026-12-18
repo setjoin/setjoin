@@ -10,7 +10,6 @@ import contextlib
 import datetime as dt
 import hashlib
 import importlib.util
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -215,13 +214,6 @@ def inventory(root):
     return entries
 
 
-def tree_hash(files):
-    h = hashlib.sha256()
-    for name, (mode, size, sha) in sorted(files.items()):
-        h.update(f"{name}\0{mode:04o}\0{size}\0{sha}\n".encode())
-    return h.hexdigest()
-
-
 def manifest(path):
     raw = read(path / "release.json", 16 << 20)
     data = parse(raw)
@@ -229,21 +221,30 @@ def manifest(path):
     return data
 
 
-def verify(path, expected=None):
+def verify(path, expected=None, active=None):
     ancestry(path)
+    pinned = manifest(path)
+    if expected is not None:
+        require(pinned["manifestSha256"] == expected, "staged manifest changed")
+    catalog = activation_lib(pinned).source_catalog(pinned, require)
+    baseline = path / catalog[0][0]
+    ancestry(baseline.parent)
+    controlled(baseline)
+    require(digest(baseline) == catalog[0][1], "package baseline bytes changed")
+    if active is not None:
+        pinned["activeIdentity"] = source_info(active, catalog)
     cli = path / "mailctl"
     info = controlled(cli)
     # Independently staged bytes have a previously authenticated digest.
     # Bind the executable to that receipt before asking it to verify the tree.
     if expected is not None:
-        pinned = manifest(path)
-        require(pinned["manifestSha256"] == expected, "staged manifest changed")
         record, = [r for r in pinned["files"] if r["path"] == "mailctl"]
         require(info.st_size == record["size"] and stat.S_IMODE(info.st_mode) == int(record["mode"], 8)
                 and digest(cli) == record["sha256"], "staged mailctl changed")
     result = parse(sp.check_output([path / "mailctl", "package", "verify", "--package", path, "--json"],
                                    env=ENV, timeout=600))
     data = manifest(path)
+    require(data["manifestSha256"] == pinned["manifestSha256"], "package manifest changed")
     require(all(data[k] == result[k] for k in ("manifestSha256", "version", "arch", "sourceCommit",
                                                 "schemaVersion", "webmailBuildId"))
             and re.fullmatch(VERSION, data["version"]) and data["arch"] == ARCH[os.uname().machine]
@@ -251,6 +252,8 @@ def verify(path, expected=None):
             and instant(data["publishedAt"]) <= time.time() < instant(data["expiresAt"]),
             "package identity or lifetime mismatch")
     data["advisory"] = result["advisory"]
+    if active is not None:
+        data["activeIdentity"] = pinned["activeIdentity"]
     return data
 
 
@@ -284,22 +287,20 @@ def stage(path, data, dest):
             shutil.rmtree(tmp)
 
 
-def source_info(active, data):
+def source_info(active, catalog):
     files = inventory(active)
-    if "release.json" in files:
-        old = manifest(active)
-        require(active.name == old["version"] + "-" + old["manifestSha256"]
-                and re.fullmatch(VERSION, old["version"]), "active release identity mismatch")
-        for record in old["files"]:
-            require(files.pop(record["path"], None) == (int(record["mode"], 8), record["size"], record["sha256"]),
-                    "changed active release")
-        require(files.keys() <= {"release.json", "release.json.sig", "advisory.json", "advisory.json.sig"},
-                "unexpected active release files")
-        return old["version"], old["schemaVersion"], False
-    tree = tree_hash(files)
-    matches = [r for r in data["legacySources"] if r["treeSha256"] == tree]
-    require(len(matches) == 1, "unqualified pre-package source")
-    return matches[0]["sourceReleaseId"], matches[0]["schemaVersion"], True
+    require({"release.json", "release.json.sig"} <= files.keys(), "unqualified unsigned package source")
+    old = manifest(active)
+    require(active.name == old["version"] + "-" + old["manifestSha256"]
+            and re.fullmatch(VERSION, old["version"]), "active release identity mismatch")
+    installed = activation_lib().source_catalog(old, require)
+    require(installed == catalog[:len(installed)], "active migration catalog differs")
+    for record in old["files"]:
+        require(files.pop(record["path"], None) == (int(record["mode"], 8), record["size"], record["sha256"]),
+                "changed active release")
+    require(files.keys() <= {"release.json", "release.json.sig", "advisory.json", "advisory.json.sig"},
+            "unexpected active release files")
+    return old["version"], old["schemaVersion"]
 
 
 def ctl(*args, timeout=20):
@@ -325,9 +326,9 @@ def executable(pid, release):
     return pid and os.path.samefile(f"/proc/{pid}/exe", release / "setjoind")
 
 
-def registration(legacy=False):
+def registration():
     command = 'source "$1"; check_setjoind_layout "$2" "$3" && '
-    command += 'check_legacy_setjoind_registration' if legacy else 'check_setjoind_registration'
+    command += 'check_setjoind_registration'
     sp.run(["bash", "-eu", "-c", command + ' "$2" "$3/current"', "check", CATALOG, UNITS, ROOT],
            env=ENV, check=True, timeout=15)
 
@@ -423,215 +424,30 @@ def drain(names, prepared, pending):
     check_proof(prepared)
 
 
-OLD_UNIT = UNITS / "setjoin-updater.service"
-OLD_BIN = Path("/usr/libexec/setjoin-updater")
-OLD_RECOVERY = Path("/usr/libexec/setjoin-recovery")
-OLD_CONFIG = Path("/etc/setjoin-updater")
-JOURNAL = Path("/var/lib/setjoin-updater/journal")
-
-
-def reconcile_legacy():
-    # Only the predecessor understands its checksummed journal and database
-    # reconciliation. Run its fixed idle check before and after fencing claims.
-    if not any(present(p) for p in (OLD_UNIT, OLD_BIN, OLD_RECOVERY, OLD_CONFIG / "updater-dsn",
-                                    OLD_CONFIG / "execution.json", JOURNAL / "rust-events.jsonl")):
-        return
-    controlled(OLD_UNIT)
-    ancestry(OLD_BIN.parent)
-    controlled(OLD_BIN)
-    ancestry(OLD_CONFIG)
-    ancestry(JOURNAL)
-    execution = parse(read(OLD_CONFIG / "execution.json"))
-    require(execution.get("version") == 1 and execution.get("enabled") is False,
-            "disable legacy execution and reconcile outstanding work before adoption")
-    def idle():
-        sp.run([OLD_BIN, "check-swap"], check=True, env=ENV, timeout=30)
-    idle()
-    ctl("disable", "--now", OLD_UNIT.name, timeout=50)
-    require(prop(OLD_UNIT.name, "ActiveState") == "inactive", "legacy service is still active")
-    idle()
-    # Preserve evidence and the original recovery keys independently of the
-    # executable. V336 checks for live intents and approvals under the DB lock.
-    archive = ROOT / ".legacy-evidence"
-    archive.mkdir(mode=0o700, exist_ok=True)
-    controlled(archive, True)
-    require(stat.S_IMODE(archive.stat().st_mode) == 0o700, "unsafe evidence directory")
-    for path in (JOURNAL / "rust-events.jsonl", OLD_UNIT, OLD_CONFIG / "execution.json"):
-        if present(path):
-            contents = read(path, 64 << 20)
-            saved = archive / path.name
-            if present(saved):
-                require(read(saved, 64 << 20) == contents, "legacy evidence changed")
-            else:
-                atomic(saved, contents)
-    atomic(archive / "idle", b"reconciled\n")
-
-
-def retire_legacy():
-    archive = ROOT / ".legacy-evidence"
-    if not present(archive / "idle"):
-        return
-    # Recovery access, secret and HMAC files remain operator-owned. Never
-    # delete the directory or other keys, including offline client trust.
-    for path in (OLD_UNIT, OLD_BIN, OLD_RECOVERY,
-                 OLD_CONFIG / "updater-dsn", OLD_CONFIG / "owner-dsn", OLD_CONFIG / "app-worker-dsn",
-                 OLD_CONFIG / "probe-credential.json", OLD_CONFIG / "execution.json", JOURNAL / "rust-events.jsonl"):
-        if present(path):
-            if path.name == "rust-events.jsonl":
-                require(digest(archive / path.name) == digest(path), "unreconciled journal")
-            unlink(path)
-    ctl("daemon-reload")
-    unlink(archive / "idle")
-
-
-def legacy_lines(raw):
-    text = raw.decode()
-    # splitlines also treats lone CR and several control characters as line
-    # breaks. Do not let them hide a setting inside another physical line.
-    require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\r(?!\n)", text),
-            "invalid legacy line ending")
-    return text.splitlines(keepends=True)
-
-
-def legacy_directives(raw):
-    # The catalog checks directive identities. Keep the same simple, single-line
-    # grammar when distinguishing actual pin assignments from comments.
-    section = None
-    for line in legacy_lines(raw):
-        line = line.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        require(not line.endswith("\\"), "invalid legacy continuation")
-        if line.startswith("["):
-            require(re.fullmatch(r"\[[A-Za-z][A-Za-z0-9-]*\]", line), "invalid legacy section")
-            section = line
-            continue
-        key, sep, value = line.partition("=")
-        require(section and sep and key.strip(), "invalid legacy directive")
-        yield section, key.strip(), value.strip()
-
-
-def legacy_registration(*, allow_unpinned=True):
-    raw = read(UNITS / SERVICE)
-    sockets = {name: read(UNITS / name) for name in SOCKETS if present(UNITS / name)}
-    service = pinned = False
-    for section, key, value in legacy_directives(raw):
-        if section == "[Service]":
-            service = True
-        if "SETJOIND_SOCKET_" in key or "SETJOIND_SOCKET_" in value:
-            require(section == "[Service]" and key == "Environment"
-                    and value.startswith("SETJOIND_SOCKET_"), "misplaced legacy pin")
-            pinned = True
-    require(service, "invalid legacy service")
-    # A partial set is never a candidate for repair. Require the entire strict
-    # registration on a retry which already published the unit.
-    registration(legacy=allow_unpinned and not pinned)
-    return raw, sockets, pinned
-
-
-def pin_legacy(raw, sockets, pinned):
-    pins = []
-    for name, socket in sockets.items():
-        fields = [(k, v) for section, k, v in legacy_directives(socket) if section == "[Socket]"]
-        fd, = [v for k, v in fields if k == "FileDescriptorName"]
-        address, = [v for k, v in fields if k == "ListenStream"]
-        expected = "http" if name == "setjoind.socket" else name.removeprefix("setjoin-").removesuffix(".socket")
-        host, sep, port = address.rpartition(":")
-        require(fd == expected and re.fullmatch(r"[0-9]+", port) and 1 <= int(port) <= 65535,
-                "invalid legacy socket")
-        if sep:
-            if host.startswith("[") and host.endswith("]"):
-                ip = ipaddress.IPv6Address(host[1:-1])
-                require(ip.scope_id is None, "invalid legacy IPv6 scope")
-            else:
-                ip = ipaddress.IPv4Address(host)
-            require(fd != "http" or ip.is_loopback, "invalid legacy HTTP endpoint")
-        else:
-            require(fd != "http", "missing legacy HTTP host")
-        pins.append(f"Environment=SETJOIND_SOCKET_{fd.upper()}={address}")
-    if pinned:
-        return raw
-    # V335 appends a separate [Service] for TLS ReadWritePaths. Preserve every
-    # section and add one block, including when the final directive lacks LF.
-    nl = b"\r\n" if b"\r\n" in raw else b"\n"
-    prefix = raw if raw.endswith(b"\n") else raw + nl
-    return prefix + nl + b"[Service]" + nl + nl.join(p.encode() for p in pins) + nl
-
-
-def _unquote_env(raw):
-    quote = '"'
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
-        raw, quote = raw[1:-1], raw[0]
-    require(not any(c in raw for c in ("'", '"', "\\")), "ambiguous legacy control setting")
-    return raw, quote
-
-
-def enable_legacy_control(raw):
-    lines = legacy_lines(raw)
-    defaults = {"RUST_WORKERS_ON": '"setup-control"', "SETJOIN_CONTROL_SOCKET": '"/run/setjoin/control.sock"'}
-    seen = set()
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith(("#", ";")):
-            continue
-        require(not line.rstrip().endswith("\\"), "ambiguous legacy environment continuation")
-        key, sep, value = line.partition("=")
-        value = value.strip()
-        # An open quote in another assignment can swallow the worker setting.
-        if value.startswith(('"', "'")):
-            pattern = r'"(?:[^"\\]|\\.)*"' if value.startswith('"') else r"'[^']*'"
-            require(re.fullmatch(pattern, value), "ambiguous legacy environment quoting")
-        if key.strip() not in defaults:
-            continue
-        require(sep and key in defaults and key not in seen, "duplicate or ambiguous legacy control setting")
-        seen.add(key)
-        val, quote = _unquote_env(value)
-        end = line[len(line.rstrip("\r\n")):]
-        if key == "RUST_WORKERS_ON":
-            workers = [w.strip() for w in val.split(",") if w.strip()]
-            require(workers.count("setup-control") <= 1, "duplicate setup-control worker")
-            if "setup-control" not in workers:
-                workers.append("setup-control")
-                lines[i] = f"{key}={quote}{','.join(workers)}{quote}{end}"
-        elif val:
-            require(val.startswith("/") and not val.endswith("/") and val.isprintable()
-                    and not {".", ".."}.intersection(val.split("/")) and len(val.encode()) <= 107,
-                    "invalid legacy control socket")
-        else:
-            lines[i] = f"{key}={defaults[key]}{end}"
-    nl = "\r\n" if b"\r\n" in raw else "\n"
-    for key, default in defaults.items():
-        if key not in seen:
-            if lines and not lines[-1].endswith("\n"):
-                lines.append(nl)
-            lines.append(f"{key}={default}{nl}")
-    return "".join(lines).encode()
-
-
-def legacy_changes(names):
-    raw, sockets, pinned = legacy_registration()
-    require(list(sockets) == names, "legacy listeners changed")
-    unit = UNITS / SERVICE
-    path = CONFIG / "setjoind.env"
-    env = read(path, limit=64 * 1024)
-    service = pin_legacy(raw, sockets, pinned)
-    control = enable_legacy_control(env)
-    require(len(service) <= LIMIT and len(control) <= 64 * 1024, "oversized legacy projection")
-    return sockets, ((unit, raw, service, stat.S_IMODE(controlled(unit).st_mode)),
-                     (path, env, control, stat.S_IMODE(controlled(path).st_mode)))
-
-
-def activation_lib():
+def activation_lib(pinned=None):
     global _ACTIVATION_MOD
     if _ACTIVATION_MOD is not None:
         return _ACTIVATION_MOD
-    lib_path = ACTIVATION_LIB or (Path(CATALOG).resolve().parent / "lib-activation.py")
+    if ACTIVATION_LIB is not None:
+        lib_path = ACTIVATION_LIB
+    elif OP in ("bootstrap", "verify-files"):
+        # The independently authenticated installer is running from this tree.
+        lib_path = Path(INPUT) / "deploy/scripts/lib-activation.py"
+    else:
+        lib_path = Path(CATALOG).resolve().parent / "lib-activation.py"
     ancestry(lib_path.parent)
-    s = controlled(lib_path)
-    require(s.st_mode & 0o400 and s.st_size <= 128 * 1024, f"unreadable or oversized {lib_path}")
+    source = read(lib_path, 128 * 1024)
+    if OP in ("bootstrap", "verify-files"):
+        require(pinned is not None, "missing installer manifest")
+        record, = [r for r in pinned["files"] if r["path"] == "deploy/scripts/lib-activation.py"]
+        require(len(source) == record["size"] and hashlib.sha256(source).hexdigest() == record["sha256"],
+                "installer activation library changed")
     spec = importlib.util.spec_from_file_location("setjoin_activation", lib_path)
     require(spec is not None and spec.loader is not None, f"cannot load {lib_path}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Use exactly the checked source. Reading or writing cached bytecode here
+    # would let an unsigned cache run or add a file to the signed inventory.
+    exec(compile(source, str(lib_path), "exec", dont_inherit=True), mod.__dict__)
     _ACTIVATION_MOD = mod
     return mod
 
@@ -670,31 +486,14 @@ def activation_lock():
     return activation_lib().activation_lock(STATE, owner_uid, ancestry, present, controlled, require)
 
 
-def activate(data, pending, active, dest, legacy, shutdown):
+def activate(data, pending, active, dest, shutdown):
     with activation_lock():
-        _activate_locked(data, pending, active, dest, legacy, shutdown)
+        _activate_locked(data, pending, active, dest, shutdown)
 
 
-def _activate_locked(data, pending, active, dest, legacy, shutdown):
-    # Validate both conversions before the owner session or drain. A deferred
-    # package never reaches this point. Nothing is published until schemaReady.
-    plan = legacy_changes(listeners()) if legacy and pending["fromSchema"] < 336 else None
-
-    def after_schema_ready(_pending, names):
-        if plan is not None:
-            require(legacy_changes(names) == plan, "legacy activation inputs changed")
-            _, files = plan
-            for path, old, new, mode in files:
-                if old != new:
-                    atomic(path, new, mode)
-                if path == UNITS / SERVICE:
-                    registration()
-            # Fenced listener restoration always reloads systemd before start,
-            # including a retry where both files were already published.
-        retire_legacy()
-
+def _activate_locked(data, pending, active, dest, shutdown):
     activation_lib().activate_locked(
-        data, pending, active, dest, legacy,
+        data, pending, active, dest,
         {
             "require": require, "present": present, "read": read, "parse": parse,
             "atomic": atomic, "unlink": unlink, "point": point, "instant": instant,
@@ -704,8 +503,6 @@ def _activate_locked(data, pending, active, dest, legacy, shutdown):
             "listeners": listeners, "root": ROOT, "pending_path": PENDING,
             "blocked_path": BLOCKED, "fence_path": FENCE, "service_name": SERVICE,
             "remedy": REMEDY, "receive": receive, "send": send, "owner_ctx": owner,
-            "before_drain": reconcile_legacy if legacy else None,
-            "after_schema_ready": after_schema_ready if legacy else None,
         },
     )
 
@@ -764,14 +561,21 @@ def run():
         return show()
     require(not present(ROOT / ".refresh-pending"), "finish upgrade.sh recover first")
     ancestry(CONFIG)
-    if OP in ("bootstrap", "installed"):
+    if OP in ("bootstrap", "installed", "verify-files"):
         require(not present(PENDING) and not present(FENCE) and not shutdown_markers(),
                 "finish the interrupted upgrade before installation")
         prepare_state()
         path = Path(INPUT)
         if OP == "installed":
             require(active_path() == path, "incorrect initial generation")
-        data = verify(path, path.name.rsplit("-", 1)[1] if OP == "installed" else None)
+        expected = None
+        if OP != "bootstrap":
+            require(path.parent == RELEASES and re.fullmatch(VERSION + "-" + HASH, path.name),
+                    "invalid verified generation")
+            expected = path.name.rsplit("-", 1)[1]
+        data = verify(path, expected)
+        if OP == "verify-files":
+            return 0
         dest = RELEASES / (data["version"] + "-" + data["manifestSha256"])
         if OP == "bootstrap":
             require(not present(ROOT / "current") or active_path() == dest, "use setjoinctl upgrade")
@@ -785,15 +589,9 @@ def run():
     pending = receipt() if present(PENDING) else None
     require(pending or not present(FENCE), "orphaned maintenance interlock")
     active = active_path()
-    prepare_state()
     shutdown = activation_lib().Shutdown(ROOT, UNITS, ctl, ancestry, atomic, unlink, parse)
-    if shutdown.present():
-        with activation_lock():
-            try:
-                shutdown.recover(pending)
-            except Exception:
-                atomic(BLOCKED, b"activation\n")
-                raise
+    interrupted = shutdown.present()
+    require(not interrupted or pending, "orphaned shutdown evidence")
     if OP == "manual":
         require(pending, "no staged package")
         path = target(pending)
@@ -801,27 +599,30 @@ def run():
         path = Path(INPUT)
         require(path.parent == PACKAGES and re.fullmatch(VERSION + "-(amd64|arm64|loong64)", path.name),
                 "invalid package location")
-        if pending and (pending["phase"] != "staged" or shutdown.data):
+        if pending and (pending["phase"] != "staged" or interrupted):
             ancestry(path)
             controlled(path / "release.json")
             require(path.name == pending["toReleaseId"] + "-" + ARCH[os.uname().machine]
                     and digest(path / "release.json") == pending["manifestSha256"],
                     "resume the incomplete activation with setjoinctl upgrade")
     try:
-        data = verify(path, pending["manifestSha256"] if OP == "manual" else None)
+        data = verify(path, pending["manifestSha256"] if OP == "manual" else None, active)
         version, sha = data["version"], data["manifestSha256"]
         dest = RELEASES / (version + "-" + sha)
         if OP == "manual":
             require(dest == path, "receipt and staged package differ")
         else:
             require(path.name == version + "-" + data["arch"], "package directory mismatch")
-        old, schema, legacy = source_info(active, data)
-        if legacy and schema < 336:
-            legacy_registration()
-        elif pending and active == dest and pending["fromSchema"] < 336:
-            legacy_registration(allow_unpinned=False)
-        else:
-            registration()
+        old, schema = data["activeIdentity"]
+        prepare_state()
+        if interrupted:
+            with activation_lock():
+                try:
+                    shutdown.recover(pending)
+                except Exception:
+                    atomic(BLOCKED, b"activation\n")
+                    raise
+        registration()
         for name in ("setjoind", "setjoind-auth", "federation", "storage", "smtp", "tls"):
             path_env = CONFIG / (name + ".env")
             require(path_env.is_file() and not path_env.is_symlink(), "missing runtime projection")
@@ -833,7 +634,7 @@ def run():
             publish(version, advisory=data["advisory"])
             return 0
         if active != dest:
-            require(legacy or tuple(map(int, old.split("."))) < tuple(map(int, version.split("."))),
+            require(tuple(map(int, old.split("."))) < tuple(map(int, version.split("."))),
                     "downgrade or conflicting active version")
             if pending:
                 require((pending["fromReleaseId"], pending["fromSchema"]) == (old, schema),
@@ -859,7 +660,7 @@ def run():
         print("Verified package staged. Run setjoinctl upgrade.")
         return 0
     try:
-        activate(data, pending, active, dest, legacy, shutdown)
+        activate(data, pending, active, dest, shutdown)
     except Exception:
         atomic(BLOCKED, b"activation\n")
         if time.time() >= instant(data["expiresAt"]):

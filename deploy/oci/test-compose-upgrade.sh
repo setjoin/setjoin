@@ -316,18 +316,6 @@ if rest and rest[0] == "exec":
         sys.exit(0)
     sys.exit(f"unhandled systemctl: {cmd}")
 
-if rest[:5] == ["--profile", "legacy-backup", "run", "--rm", "legacy-backup"]:
-    assert os.environ.get("CANDIDATE_SHA256"), "missing CANDIDATE_SHA256 for legacy-backup"
-    cmd = rest[5:]
-    assert cmd[:3] == ["backup", "create", "--pre-upgrade"], cmd
-    import datetime as dt
-    state["recovery_id"] = "a19779ed-541a-40db-8733-e3cbfe3e90ae"
-    state["recovery_expires"] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    state["handoff_mode"] = "maintenance"
-    save()
-    print(json.dumps({"recoverySetId": state["recovery_id"], "expiresAt": state["recovery_expires"]}))
-    sys.exit(0)
-
 assert rest[:5] == ["--profile", "upgrade", "run", "--rm", "-T"] and "--no-deps" in rest, rest
 cand_dir = Path(os.environ["SETJOIN_OCI_TEST_CANDIDATE_MAP"]) / os.environ["CANDIDATE_SHA256"]
 assert cand_dir.is_dir(), f"missing candidate dir for {os.environ['CANDIDATE_SHA256']}"
@@ -437,7 +425,7 @@ upgrade_sh = sys.argv[3]
 arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}[os.uname().machine]
 
 
-def make_release(target_dir: Path, version: str, schema: int, legacy_sources=None) -> tuple[str, str]:
+def make_release(target_dir: Path, version: str, schema: int, *, floor=1, baseline=None, legacy_sources=None) -> tuple[str, str]:
     target_dir.mkdir(parents=True, exist_ok=True)
     records = []
     webmail_build_id = f"web-{version}"
@@ -455,7 +443,14 @@ def make_release(target_dir: Path, version: str, schema: int, legacy_sources=Non
         ("webmail/_app/version.json", "0644", version_json),
         ("webmail/static-representations.v1.json", "0644", static_manifest),
     )
-    for rel, mode, body in files_to_write:
+    migration_files = [
+        ("sql/dbschema/V001__baseline.sql", "0644", baseline or b"SELECT 1;\n"),
+        *[
+            (f"sql/dbschema/V{i:03d}__patch.sql", "0644", f"SELECT {i};\n".encode())
+            for i in range(2, schema + 1)
+        ],
+    ] if floor == 1 else []
+    for rel, mode, body in (*files_to_write, *migration_files):
         p = target_dir / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(body)
@@ -483,7 +478,7 @@ def make_release(target_dir: Path, version: str, schema: int, legacy_sources=Non
         "publishedAt": "2026-01-01T00:00:00Z",
         "expiresAt": "2099-01-01T00:00:00Z",
         "minimumFreeBytes": 0,
-        "schemaFloor": 335,
+        "schemaFloor": floor,
         "schemaVersion": schema,
         "registrySha256": "b" * 64,
         "migrations": [],
@@ -496,21 +491,23 @@ def make_release(target_dir: Path, version: str, schema: int, legacy_sources=Non
     raw_adv = (json.dumps(advisory) + "\n").encode()
     (target_dir / "release.json").write_bytes(raw_rel)
     (target_dir / "release.json").chmod(0o644)
+    (target_dir / "release.json.sig").write_bytes(b"mock verified signature")
+    (target_dir / "release.json.sig").chmod(0o644)
     (target_dir / "advisory.json").write_bytes(raw_adv)
     (target_dir / "advisory.json").chmod(0o644)
     return hashlib.sha256(raw_rel).hexdigest(), f"sha256-{version}"
 
 
-def register_candidate(version: str, schema: int, legacy_sources=None) -> tuple[str, str]:
+def register_candidate(version: str, schema: int, **catalog) -> tuple[str, str]:
     cand = tmp / "candidates" / version
-    sha, cand_digest = make_release(cand, version, schema, legacy_sources=legacy_sources)
+    sha, cand_digest = make_release(cand, version, schema, **catalog)
     digest_hex = hashlib.sha256(f"oci-candidate-{version}".encode()).hexdigest()
     (tmp / "candidates" / digest_hex).symlink_to(cand)
     return sha, digest_hex
 
 
-# Seed initial active release 2027.8.1 at schema 336.
-sha_8, _ = make_release(tmp / "staging-8", "2027.8.1", 336)
+# Seed initial active release 2027.8.1 at schema 1.
+sha_8, _ = make_release(tmp / "staging-8", "2027.8.1", 1)
 active_8 = tmp / "opt/setjoin/releases" / f"2027.8.1-{sha_8}"
 (tmp / "staging-8").rename(active_8)
 (tmp / "opt/setjoin/current").symlink_to(f"releases/{active_8.name}")
@@ -521,7 +518,7 @@ state = {
     "pid": 100,
     "next_pid": 100,
     "running_release": active_8.name,
-    "db_schema": 336,
+    "db_schema": 1,
     "sockets": {"setjoind.socket": True, "setjoin-imap.socket": True},
     "invocations": {"setjoind.socket": "inv-http-1", "setjoin-imap.socket": "inv-imap-1"},
     "inv_seq": 1,
@@ -571,8 +568,8 @@ def run_upgrade(cand_digest: str, *args: str, expect_ok: bool = True, extra_env=
     return res
 
 
-# 1. Additive transition 2027.8.1 -> 2027.9.0 (schema 337): preserves socket invocation IDs.
-sha_9, cand_9 = register_candidate("2027.9.0", 337)
+# 1. Additive transition 2027.8.1 -> 2027.9.0 (schema 2): preserves socket invocation IDs.
+sha_9, cand_9 = register_candidate("2027.9.0", 2)
 
 def trial(name, status, fields):
     failed = tmp / name
@@ -596,7 +593,7 @@ def trial(name, status, fields):
 
 failed, root, units, failed_state, failed_log, env_9 = trial("admission", 0, {})
 env_9["SETJOIN_OCI_TEST_WATERMARK"] = "1"
-_, other_9 = register_candidate("2027.9.1", 337)
+_, other_9 = register_candidate("2027.9.1", 2)
 run_upgrade(cand_9, expect_ok=False, extra_env={**env_9, "SETJOIN_OCI_TEST_FAIL_BIND": "1"})
 original_proof = (root / ".package-shutdown").read_bytes()
 bound_pending = root / ".package-pending"
@@ -617,7 +614,7 @@ assert failed_log.read_text().count("activated\n") == 1
 assert not (root / ".package-shutdown").exists()
 
 # Preflight wiring: status skips preflight, refusal blocks mutations/recovery,
-# and malformed private projections or legacy credentials fail before preflight.
+# and malformed private projections fail before preflight.
 pf_status_dir, _, _, _, pf_status_docker_log, pf_status_env = trial("preflight-status", 0, {})
 pf_status_log = pf_status_dir / "preflight.log"
 status_res = run_upgrade(
@@ -700,38 +697,6 @@ run_upgrade(
 assert not proj_pf_log.exists(), "malformed projection reached preflight"
 assert not proj_docker_log.exists()
 
-leg_dir, _, _, _, leg_docker_log, leg_env = trial("preflight-bad-legacy", 0, {})
-leg_dir.chmod(0o700)
-bad_legacy = leg_dir / "legacy-backup.env"
-bad_legacy.write_text("# missing dsn\n")
-bad_legacy.chmod(0o600)
-leg_pf_log = leg_dir / "preflight.log"
-leg_res = run_upgrade(
-    cand_9,
-    expect_ok=False,
-    extra_env={
-        **leg_env,
-        "SETJOIN_OCI_LEGACY_BACKUP_ENV": str(bad_legacy),
-        "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(leg_pf_log),
-    },
-)
-assert "missing DB_BACKUP_DSN" in leg_res.stderr, leg_res.stderr
-assert not leg_pf_log.exists(), "malformed legacy credentials reached preflight"
-assert not leg_docker_log.exists()
-bad_legacy.write_text("DB_BACKUP_DSN=postgres://u@127.0.0.1/db\n")
-bad_legacy.chmod(0o644)
-leg_res2 = run_upgrade(
-    cand_9,
-    expect_ok=False,
-    extra_env={
-        **leg_env,
-        "SETJOIN_OCI_LEGACY_BACKUP_ENV": str(bad_legacy),
-        "SETJOIN_OCI_TEST_PREFLIGHT_LOG": str(leg_pf_log),
-    },
-)
-assert "expected mode 0600" in leg_res2.stderr, leg_res2.stderr
-assert not leg_pf_log.exists(), "non-0600 legacy credentials reached preflight"
-assert not leg_docker_log.exists()
 assert not (tmp / "deploy/oci/__pycache__").exists()
 assert not (tmp / "deploy/scripts/__pycache__").exists()
 
@@ -772,7 +737,7 @@ assert any(f"exec {'c' * 64} systemctl restart setjoind.service" in line for lin
 assert not any("systemctl stop" in line for line in log_9)
 
 # 2. Recovery-gated transition: missing/expired proof fails safely, then fresh <24h proof succeeds.
-sha_10, cand_10 = register_candidate("2027.10.0", 338)
+sha_10, cand_10 = register_candidate("2027.10.0", 3)
 s = json.loads(state_file.read_text())
 s.update(
     handoff_mode="expired-proof",
@@ -828,7 +793,7 @@ assert s_after_10["invocations"]["setjoind.socket"] != "inv-http-1"
 
 # 3. Interrupted activation resume:
 # 3a. Interrupted in 'applying' after maintenance drain & SQL commit, with mismatched digest rejected.
-sha_11, cand_11 = register_candidate("2027.11.0", 339)
+sha_11, cand_11 = register_candidate("2027.11.0", 4)
 # Stage release 2027.11.0 via a pre-existing directory, fence, and applying receipt.
 dest_11 = tmp / "opt/setjoin/releases" / f"2027.11.0-{sha_11}"
 for p in (tmp / "candidates/2027.11.0").rglob("*"):
@@ -845,7 +810,7 @@ pending_11 = {
     "format": "setjoin.package-pending.v1",
     "phase": "applying",
     "fromReleaseId": "2027.10.0",
-    "fromSchema": 338,
+    "fromSchema": 3,
     "toReleaseId": "2027.11.0",
     "manifestSha256": sha_11,
     "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
@@ -868,7 +833,7 @@ s = json.loads(state_file.read_text())
 s.update(
     pid=0,
     running_release="",
-    db_schema=339,
+    db_schema=4,
     sockets={"setjoind.socket": False, "setjoin-imap.socket": False},
     handoff_mode="resume-applying",
     recovery_id=None,
@@ -887,7 +852,7 @@ assert not (tmp / "opt/setjoin/.package-blocked").exists()
 assert json.loads(state_file.read_text())["pid"] == 103
 
 # 3b. Interrupted in 'confirming' after symlink swap and restart: finishes without extra restart.
-sha_12, cand_12 = register_candidate("2027.12.0", 340)
+sha_12, cand_12 = register_candidate("2027.12.0", 5)
 dest_12 = tmp / "opt/setjoin/releases" / f"2027.12.0-{sha_12}"
 s = json.loads(state_file.read_text())
 s["handoff_mode"] = "additive"
@@ -899,7 +864,7 @@ pending_12 = {
     "format": "setjoin.package-pending.v1",
     "phase": "confirming",
     "fromReleaseId": "2027.11.0",
-    "fromSchema": 339,
+    "fromSchema": 4,
     "toReleaseId": "2027.12.0",
     "manifestSha256": sha_12,
     "recoverySetId": None,
@@ -937,118 +902,27 @@ orphan_status = run_upgrade(cand_12, "status", expect_ok=False)
 assert "orphaned maintenance interlock" in orphan_status.stderr
 (tmp / "opt/setjoin/.package-maintenance").unlink()
 
-# 5. Unsigned V336 bootstrap-* adoption, interrupted resume after adoption commit,
-#    and subsequent signed same-schema upgrade (R1 -> R2).
-boot_dir = tmp / "opt/setjoin/releases/bootstrap-deadbeef"
-boot_dir.mkdir(parents=True)
-boot_webmail_id = "web-bootstrap"
-boot_files = (
-    ("setjoind", 0o755, b"setjoind-boot\n"),
-    ("mailctl", 0o755, b"mailctl-boot\n"),
-    ("webmail/index.html", 0o644, b"webmail-boot\n"),
-    ("webmail/_app/version.json", 0o644, json.dumps({"version": boot_webmail_id}).encode()),
-    ("webmail/static-representations.v1.json", 0o644, json.dumps({
-        "schemaVersion": 1,
-        "buildId": boot_webmail_id,
-        "parameters": {"gzip": {"level": 9, "mtime": 0}, "brotli": {"quality": 5}},
-        "assets": [],
-    }).encode()),
-    ("bootstrap.json", 0o644, b'{"format":"setjoin.bootstrap.v1","schemaVersion":336}\n'),
-)
-tree_h = hashlib.sha256()
-for rel, mode, body in sorted(boot_files, key=lambda r: r[0]):
-    p = boot_dir / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(body)
-    p.chmod(mode)
-    sha_b = hashlib.sha256(body).hexdigest()
-    tree_h.update(f"{rel}\0{mode:04o}\0{len(body)}\0{sha_b}\n".encode())
-boot_tree = tree_h.hexdigest()
-
-(tmp / "opt/setjoin/current").unlink()
-(tmp / "opt/setjoin/current").symlink_to("releases/bootstrap-deadbeef")
-if (tmp / "opt/setjoin/previous").is_symlink():
-    (tmp / "opt/setjoin/previous").unlink()
-
-sha_13, cand_13 = register_candidate(
-    "2027.12.1",
-    336,
-    legacy_sources=[{"sourceReleaseId": "2027.12.0-bootstrap", "schemaVersion": 336, "treeSha256": boot_tree}],
-)
-sha_14, cand_14 = register_candidate("2027.12.2", 336)
-
+# 5. A signed same-schema release can require a recovery proof across a
+# major boundary, and its next signed release can still be additive.
+sha_13, cand_13 = register_candidate("2027.12.1", 5)
+sha_14, cand_14 = register_candidate("2027.12.2", 5)
 s = json.loads(state_file.read_text())
-s.update(
-    pid=105,
-    next_pid=105,
-    running_release="bootstrap-deadbeef",
-    db_schema=336,
-    sockets={"setjoind.socket": True, "setjoin-imap.socket": True},
-    handoff_mode="expired-proof",
-    recovery_id="a19779ed-541a-40db-8733-e3cbfe3e90ae",
-    recovery_expires="2020-01-01T00:00:00Z",
-)
+s.update(handoff_mode="maintenance", recovery_id=None, recovery_expires=None)
 state_file.write_text(json.dumps(s))
-res_boot_fail = run_upgrade(cand_13, expect_ok=False)
-assert "backup create --pre-upgrade" in res_boot_fail.stderr, res_boot_fail.stderr
-assert os.readlink(tmp / "opt/setjoin/current") == "releases/bootstrap-deadbeef"
-assert not (tmp / "opt/setjoin/.package-maintenance").exists()
-pending_boot = json.loads((tmp / "opt/setjoin/.package-pending").read_text())
-assert pending_boot["fromReleaseId"] == "2027.12.0-bootstrap"
-assert pending_boot["fromSchema"] == 336
-assert pending_boot["phase"] == "staged"
-
-s = json.loads(state_file.read_text())
-s.update(handoff_mode="maintenance", recovery_expires=fresh_exp)
-state_file.write_text(json.dumps(s))
-log_file.write_text("")
-run_upgrade(cand_13)
-assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.1-{sha_13}"
-assert os.readlink(tmp / "opt/setjoin/previous") == "releases/bootstrap-deadbeef"
-assert not (tmp / "opt/setjoin/.package-pending").exists()
-assert not (tmp / "opt/setjoin/.package-maintenance").exists()
-assert json.loads(state_file.read_text())["pid"] == 106
-
-# Interrupted resume after V336 adoption commit at 'activating' (fenced, current == R1).
-pending_13_act = {
-    "format": "setjoin.package-pending.v1",
-    "phase": "activating",
-    "fromReleaseId": "2027.12.0-bootstrap",
-    "fromSchema": 336,
-    "toReleaseId": "2027.12.1",
-    "manifestSha256": sha_13,
-    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
-}
-(tmp / "opt/setjoin/.package-pending").write_text(json.dumps(pending_13_act) + "\n")
-(tmp / "opt/setjoin/.package-pending").chmod(0o600)
-fence_13 = {"manifestSha256": sha_13, "listeners": ["setjoind.socket", "setjoin-imap.socket"]}
-(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps(fence_13) + "\n")
-(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
-for unit in ("setjoind.service", "setjoind.socket", "setjoin-imap.socket"):
-    d = tmp / "etc/setjoin/oci/units" / f"{unit}.d"
-    d.mkdir(parents=True, exist_ok=True)
-    c = d / "90-setjoin-maintenance.conf"
-    c.write_text("[Unit]\nConditionPathExists=!/opt/setjoin/.package-maintenance\n")
-    c.chmod(0o644)
-s = json.loads(state_file.read_text())
-s.update(
-    pid=0,
-    running_release="",
-    db_schema=336,
-    sockets={"setjoind.socket": False, "setjoin-imap.socket": False},
-    handoff_mode="additive",
-    recovery_id=None,
-    recovery_expires=None,
-)
+prior_link = os.readlink(tmp / "opt/setjoin/current")
+run_upgrade(cand_13, expect_ok=False)
+assert os.readlink(tmp / "opt/setjoin/current") == prior_link
+assert json.loads((tmp / "opt/setjoin/.package-pending").read_text())["phase"] == "staged"
+s["recovery_id"] = "a19779ed-541a-40db-8733-e3cbfe3e90ae"
+s["recovery_expires"] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
 state_file.write_text(json.dumps(s))
 run_upgrade(cand_13)
-assert not (tmp / "opt/setjoin/.package-pending").exists()
-assert not (tmp / "opt/setjoin/.package-maintenance").exists()
 s_after_13 = json.loads(state_file.read_text())
-assert s_after_13["pid"] == 107
+assert s_after_13["db_schema"] == 5
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.1-{sha_13}"
 
-# Subsequent signed same-schema upgrade R1 -> R2 (2027.12.1 -> 2027.12.2, schema 336 -> 336),
-# verifying compose-upgrade passes -e BACKUP_* only when set non-empty on host.
+s_after_13.update(handoff_mode="additive", recovery_id=None, recovery_expires=None)
+state_file.write_text(json.dumps(s_after_13))
 inv_before_14 = dict(s_after_13["invocations"])
 log_file.write_text("")
 run_upgrade(cand_14)
@@ -1057,12 +931,11 @@ assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.2-{sha_14}
 assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.12.1-{sha_13}"
 assert not (tmp / "opt/setjoin/.package-pending").exists()
 s_after_14 = json.loads(state_file.read_text())
-assert s_after_14["pid"] == 108
 assert s_after_14["invocations"] == inv_before_14
 assert any(f"exec {'c' * 64} systemctl restart setjoind.service" in l for l in log_file.read_text().splitlines())
 
 # Host-set BACKUP_BUCKET flows to migrate as explicit -e flag when non-empty.
-sha_15, cand_15 = register_candidate("2027.12.3", 336)
+sha_15, cand_15 = register_candidate("2027.12.3", 5)
 log_file.write_text("")
 run_upgrade(cand_15, extra_env={"BACKUP_BUCKET": "setjoin-override"})
 lines_15 = [l for l in log_file.read_text().splitlines() if "--profile upgrade run" in l and "migrate" in l and "package verify" not in l]
@@ -1087,46 +960,30 @@ backup_env.write_text(
     "MAILCTL_SERVER=http://127.0.0.1:18090\n"
     "DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/backup_worker\n"
 )
-legacy_backup_env = compose_dir / "legacy-backup.env"
-legacy_backup_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
-legacy_backup_env.chmod(0o600)
 compose_copy = compose_dir / "compose.yml"
 compose_copy.write_text(
     (repo_root / "deploy/oci/compose.yml")
     .read_text()
     .replace("/etc/setjoin/oci/recovery-store.env", str(store_env))
     .replace("/etc/setjoin/oci/backup/backup.env", str(backup_env))
-    .replace("/etc/setjoin/oci/legacy-backup.env", str(legacy_backup_env))
 )
 dc_env = dict(os.environ, RUNTIME_SHA256="c" * 64, CANDIDATE_SHA256="d" * 64)
 for k in (*inherited_backup_keys, "DB_BACKUP_DSN"):
     dc_env.pop(k, None)
 rendered = sp.check_output(
-    [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "--profile", "legacy-backup", "config", "--format", "json"],
+    [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "config", "--format", "json"],
     env=dc_env,
     text=True,
 )
 cfg = json.loads(rendered)
-for svc in ("migrate", "backup", "legacy-backup"):
+for svc in ("migrate", "backup"):
     senv = cfg["services"][svc]["environment"]
     assert senv.get("BACKUP_ENDPOINT") == "https://s3.internal.test:9000", (svc, senv)
     assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
     assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
     assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
-leg_cfg = cfg["services"]["legacy-backup"]
-assert leg_cfg["entrypoint"] == ["/candidate/mailctl"]
-assert leg_cfg["image"] == f"ghcr.io/setjoin/candidate@sha256:{'d' * 64}"
-assert leg_cfg["user"] == "setjoin:setjoin"
-assert leg_cfg["read_only"] is True
-assert leg_cfg["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090"
-assert leg_cfg["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/backup_worker"
-assert "DB_OWNER_DSN" not in leg_cfg.get("environment", {})
-leg_mounts = {(v.get("source"), v.get("target"), bool(v.get("read_only"))) for v in leg_cfg.get("volumes", [])}
-assert ("/etc/setjoin/release-roots.json", "/etc/setjoin/release-roots.json", True) in leg_mounts, leg_mounts
-assert ("/opt/setjoin", "/opt/setjoin", True) in leg_mounts, leg_mounts
-assert not any(v.get("target") == "/var/lib/setjoin" and not v.get("read_only") for v in leg_cfg.get("volumes", [])), leg_mounts
-assert not any(v.get("target") == "/etc/setjoin/db-credentials.d" for v in leg_cfg.get("volumes", [])), leg_mounts
-assert cfg["services"]["migrate"]["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/mailserver"
+assert set(cfg["services"]) == {"runtime", "migrate", "backup"}
+assert "DB_BACKUP_DSN" not in cfg["services"]["migrate"]["environment"]
 assert "DB_BACKUP_DSN" not in cfg["services"]["runtime"].get("environment", {})
 assert cfg["services"]["backup"]["environment"].get("DB_BACKUP_DSN") == "postgres://setjoin_worker@127.0.0.1/backup_worker"
 assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
@@ -1169,7 +1026,7 @@ if mailctl_bin:
     assert no_dsn.returncode != 0 and "direct DB_BACKUP_DSN is required" in no_dsn.stderr, (no_dsn.returncode, no_dsn.stderr)
     with_dsn = sp.run(
         [mailctl_bin, "backup", "create", "--pre-upgrade", "--json", "--reason", "create pre-upgrade recovery point"],
-        env={**base_cli_env, "DB_BACKUP_DSN": leg_cfg["environment"]["DB_BACKUP_DSN"]},
+        env={**base_cli_env, "DB_BACKUP_DSN": cfg["services"]["backup"]["environment"]["DB_BACKUP_DSN"]},
         capture_output=True,
         text=True,
     )
@@ -1180,169 +1037,47 @@ if mailctl_bin:
         "http://localhost/operator/backup/context" in with_dsn.stderr
     ), (with_dsn.returncode, with_dsn.stderr)
 
-# Pre-V336 legacy adoption in Compose requires candidate CLI recovery creation,
-# fails closed without a private 0600 legacy-backup.env before SQL commit,
-# succeeds once supplied, and allows interrupted resume after SQL commit without legacy-backup.env.
-legacy_rel = tmp / "opt/setjoin/releases/legacy-335"
-legacy_rel.mkdir(parents=True)
-legacy_files = (
-    ("mailctl", 0o755, b"leg"),
-    ("setjoind", 0o755, b"leg"),
-    ("webmail/index.html", 0o644, b"leg"),
-    ("webmail/_app/version.json", 0o644, json.dumps({"version": "2027.7.0"}).encode()),
-    ("webmail/static-representations.v1.json", 0o644, json.dumps({
-        "schemaVersion": 1,
-        "buildId": "2027.7.0",
-        "parameters": {"gzip": {"level": 9, "mtime": 0}, "brotli": {"quality": 5}},
-        "assets": [],
-    }).encode()),
-)
-leg_tree_h = hashlib.sha256()
-for rel, mode, body in sorted(legacy_files, key=lambda r: r[0]):
-    p = legacy_rel / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(body)
-    p.chmod(mode)
-    sha_l = hashlib.sha256(body).hexdigest()
-    leg_tree_h.update(f"{rel}\0{mode:04o}\0{len(body)}\0{sha_l}\n".encode())
-leg_tree = leg_tree_h.hexdigest()
-cur_link = tmp / "opt/setjoin/current"
-cur_link.unlink()
-cur_link.symlink_to("releases/legacy-335")
-sha_16, cand_16 = register_candidate(
-    "2027.12.4",
-    336,
-    legacy_sources=[{"sourceReleaseId": "2027.7.0", "schemaVersion": 335, "treeSha256": leg_tree}],
-)
-s = json.loads(state_file.read_text())
-s.update(pid=109, running_release="legacy-335", db_schema=335, tree_sha=leg_tree, source_version="2027.7.0",
-         handoff_mode="missing-proof", recovery_id=None, recovery_expires=None)
-state_file.write_text(json.dumps(s))
-missing_leg_env = compose_dir / "missing-legacy.env"
-res_missing = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
-assert "unqualified pre-package source" not in res_missing.stderr, res_missing.stderr
-assert "DB_BACKUP_DSN" in res_missing.stderr, res_missing.stderr
-missing_leg_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
-missing_leg_env.chmod(0o644)
-log_file.write_text("")
-res_mode = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
-assert "unqualified pre-package source" not in res_mode.stderr, res_mode.stderr
-assert "expected mode 0600" in res_mode.stderr, res_mode.stderr
-assert log_file.read_text() == "", f"expected legacy env validation before any docker call: {log_file.read_text()}"
-missing_leg_env.chmod(0o600)
-# Even with 0600 legacy-backup.env present, upgrade fails closed until candidate legacy-backup creates proof,
-# and the missing-proof guidance specifically directs operators to --profile legacy-backup.
-res_proof = run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
-assert "--profile legacy-backup run --rm legacy-backup backup create --pre-upgrade" in res_proof.stderr, res_proof.stderr
-assert "--profile backup run --rm backup" not in res_proof.stderr, res_proof.stderr
-sp.run(
-    [
-        str(tmp / "bin/docker"),
-        "compose",
-        "-f",
-        str(compose_copy),
-        "--profile",
-        "legacy-backup",
-        "run",
-        "--rm",
-        "legacy-backup",
-        "backup",
-        "create",
-        "--pre-upgrade",
-        "--json",
-        "--reason",
-        "create pre-upgrade recovery point",
-    ],
-    env={**base_env, "CANDIDATE_SHA256": cand_16},
-    check=True,
-    stdout=sp.DEVNULL,
-)
-run_upgrade(cand_16, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
-assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.4-{sha_16}"
 
-# P2-01: Interrupted resume after SQL commit ('applying', before symlink swap) succeeds even if legacy-backup.env is absent.
-sha_17, cand_17 = register_candidate(
-    "2027.12.5",
-    336,
-    legacy_sources=[{"sourceReleaseId": "2027.7.0", "schemaVersion": 335, "treeSha256": leg_tree}],
-)
-dest_17 = tmp / "opt/setjoin/releases" / f"2027.12.5-{sha_17}"
-for p in (tmp / "candidates/2027.12.5").rglob("*"):
-    rel = p.relative_to(tmp / "candidates/2027.12.5")
-    out = dest_17 / rel
-    if p.is_dir():
-        out.mkdir(parents=True, exist_ok=True)
+# Retired sources and mismatched schema lineages are refused before staging the
+# candidate or opening the owner handoff. Run each against a separate fixture.
+sha_16, cand_16 = register_candidate("2027.12.4", 5)
+for name, reason in (
+    ("unsigned-v1", "unqualified unsigned package source"),
+    ("unsigned-v2", "unqualified unsigned package source"),
+    ("historical", "unsupported package schema catalog"),
+    ("different-baseline", "active migration catalog differs"),
+    ("legacy-sources", "unsupported package schema catalog"),
+):
+    tdir, troot, _, tstate, tlog, tenv = trial(name, 0, {})
+    current = troot / "current"
+    source = troot / os.readlink(current)
+    if name.startswith("unsigned"):
+        for metadata in ("release.json", "release.json.sig"):
+            (source / metadata).unlink()
+        (source / "bootstrap.json").write_text(
+            json.dumps({"format": "setjoin.bootstrap." + name[-2:], "schemaVersion": 1})
+        )
     else:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(p.read_bytes())
-        out.chmod(p.stat().st_mode & 0o777)
-cur_link.unlink()
-cur_link.symlink_to("releases/legacy-335")
-(tmp / "opt/setjoin/.package-pending").write_text(json.dumps({
-    "format": "setjoin.package-pending.v1",
-    "phase": "applying",
-    "fromReleaseId": "2027.7.0",
-    "fromSchema": 335,
-    "toReleaseId": "2027.12.5",
-    "manifestSha256": sha_17,
-    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
-}) + "\n")
-(tmp / "opt/setjoin/.package-pending").chmod(0o600)
-(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps({
-    "manifestSha256": sha_17,
-    "listeners": ["setjoind.socket", "setjoin-imap.socket"],
-}) + "\n")
-(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
-s = json.loads(state_file.read_text())
-s.update(
-    pid=0,
-    running_release="",
-    db_schema=336,
-    sockets={"setjoind.socket": False, "setjoin-imap.socket": False},
-    handoff_mode="resume-applying",
-    recovery_id=None,
-    recovery_expires=None,
-)
-state_file.write_text(json.dumps(s))
-# R2-P2-01 / R3-P2-02: While legacy-backup.env still exists (including applying and post-switch activating retries),
-# ownership/mode is checked before any Compose call.
-missing_leg_env.chmod(0o644)
-log_file.write_text("")
-res_applying_bad_mode = run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
-assert "expected mode 0600" in res_applying_bad_mode.stderr, res_applying_bad_mode.stderr
-assert log_file.read_text() == "", f"expected applying check before any docker call: {log_file.read_text()}"
-missing_leg_env.unlink()
-run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
-assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.5-{sha_17}"
-assert not (tmp / "opt/setjoin/.package-pending").exists()
+        version = "2027.8.1"
+        settings = {
+            "historical": {"floor": 335},
+            "different-baseline": {"baseline": b"OLD V001"},
+            "legacy-sources": {"legacy_sources": [{"sourceReleaseId": "old", "schemaVersion": 1, "treeSha256": "0" * 64}]},
+        }[name]
+        scratch = tdir / "source-metadata"
+        source_digest, _ = make_release(scratch, version, 340 if name == "historical" else 1, **settings)
+        source = troot / "releases" / (version + "-" + source_digest)
+        scratch.rename(source)
+        current.unlink()
+        current.symlink_to("releases/" + source.name)
+    current_before = os.readlink(current)
+    before_state = tstate.read_bytes()
+    result = run_upgrade(cand_16, expect_ok=False, extra_env=tenv)
+    assert reason in result.stderr, (name, result.stderr)
+    assert os.readlink(current) == current_before and tstate.read_bytes() == before_state
+    assert not (troot / ".package-pending").exists()
+    assert not (troot / "releases" / f"2027.12.4-{sha_16}").exists()
+    assert "schema apply" not in tlog.read_text()
 
-# Post-switch 'activating' retry (current already points to dest_17, legacy=False):
-# present 0o644 legacy-backup.env still fails before Compose, and once unlinked the retry finishes cleanly.
-(tmp / "opt/setjoin/.package-pending").write_text(json.dumps({
-    "format": "setjoin.package-pending.v1",
-    "phase": "activating",
-    "fromReleaseId": "2027.7.0",
-    "fromSchema": 335,
-    "toReleaseId": "2027.12.5",
-    "manifestSha256": sha_17,
-    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
-}) + "\n")
-(tmp / "opt/setjoin/.package-pending").chmod(0o600)
-(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps({
-    "manifestSha256": sha_17,
-    "listeners": ["setjoind.socket", "setjoin-imap.socket"],
-}) + "\n")
-(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
-missing_leg_env.write_text("DB_BACKUP_DSN=postgres://setjoin_worker@127.0.0.1/mailserver\n")
-missing_leg_env.chmod(0o644)
-log_file.write_text("")
-res_post_switch_bad_mode = run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)}, expect_ok=False)
-assert "expected mode 0600" in res_post_switch_bad_mode.stderr, res_post_switch_bad_mode.stderr
-assert log_file.read_text() == "", f"expected post-switch check before any docker call: {log_file.read_text()}"
-missing_leg_env.unlink()
-run_upgrade(cand_17, extra_env={"SETJOIN_OCI_LEGACY_BACKUP_ENV": str(missing_leg_env)})
-assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.5-{sha_17}"
-assert not (tmp / "opt/setjoin/.package-pending").exists()
-
-print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap, pre-V336 legacy-backup.env)")
+print("OCI Compose upgrade tests passed (V001 to V002, maintenance, interrupted resume and lineage refusal)")
 PY

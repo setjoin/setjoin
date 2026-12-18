@@ -23,7 +23,7 @@ this transition workflow. See
 ## Before configuration
 
 1. Back up PostgreSQL and the deployment configuration.
-2. Confirm schema V165 or later:
+2. Confirm the installed binary accepts the current schema and ledger.
 
    ```bash
    mailctl schema check --json

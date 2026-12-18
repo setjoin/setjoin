@@ -45,10 +45,20 @@ for pass_number in 1 2; do
 done
 
 seed
+sed -i.bak 's/ --single-transaction -f "\$mig"/ -f "$mig"/' \
+  "$TMP/case/unified-deployment-d2.sh"
+expect_failure "missing schema transaction" "transaction-framed files"
+
+seed
 sed -i.bak 's/docker exec -i /docker exec /' \
   "$TMP/case/unified-deployment-d3.sh"
 rm -f "$TMP/case/unified-deployment-d3.sh.bak"
 expect_failure "closed docker-exec stdin" "without docker exec -i"
+
+seed
+sed -i.bak 's|docker exec "$A" /opt/setjoin/current/mailctl schema check|true|' \
+  "$TMP/case/unified-deployment-d3.sh"
+expect_failure "D3 schema resume omission" "resume does not verify the installed schema catalog"
 
 seed
 sed -i.bak 's/_setjoin-im._tcp IN SRV 0 0 7443 /_setjoin-im._tcp IN SRV 0 0 443 /' \

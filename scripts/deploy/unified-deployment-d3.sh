@@ -113,6 +113,7 @@ done
 cmp server/setjoind /opt/setjoin/current/setjoind
 cmp server/mailctl /opt/setjoin/current/mailctl
 diff -qr webmail/build /opt/setjoin/current/webmail
+/opt/setjoin/current/mailctl schema check >/dev/null
 bash deploy/scripts/upgrade.sh refresh-setjoind-env
 curl -skf --max-time 5 https://127.0.0.1/ready >/dev/null
 INNER
@@ -271,10 +272,10 @@ prepare() {
   if [ "$ACTION" = "prepare" ]; then
     stage_current_build
   else
-    [ "$(psql_env "$A" "SELECT max(version) FROM schema_migrations")" = "175" ] ||
-      die "resume requires the already-verified V175 build on A"
-    grep -qx 'current_build_upgrade=PASS' "$EVIDENCE_DIR/build.txt" 2>/dev/null ||
+    grep -qx 'current_build_verified=PASS' "$EVIDENCE_DIR/build.txt" 2>/dev/null ||
       die "resume requires the successful build checkpoint"
+    docker exec "$A" /opt/setjoin/current/mailctl schema check >/dev/null ||
+      die "resume requires the current installed schema on A"
     say "Resume after successful current-build checkpoint"
   fi
   start_sink_and_private_mx

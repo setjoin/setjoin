@@ -5,7 +5,7 @@ cohorts. Production enablement is always a separate operator decision.
 
 ## Preconditions
 
-- schema V167 or later;
+- the current catalog passes `mailctl schema check --json`
 - current database/config backup restored successfully in an isolated database;
 - all deterministic tests and identity pgTAP suites pass;
 - zero unexplained critical divergence;

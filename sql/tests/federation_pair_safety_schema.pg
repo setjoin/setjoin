@@ -20,11 +20,10 @@ SELECT has_trigger(
     'trg_users_federation_identity_pair_completeness',
     'users has a federation-pair completeness trigger'
 );
-SELECT is(
-    (SELECT count(*)::integer FROM public.schema_migrations WHERE version = 155),
-    1,
-    'V155 is recorded exactly once'
-);
+SELECT ok(EXISTS (SELECT FROM pg_constraint
+                  WHERE conrelid = 'public.identity_legacy_federation_pair_inventory'::regclass
+                    AND conname = 'identity_legacy_federation_pair_inventory_incomplete_check' AND convalidated),
+          'the identity_legacy_federation_pair_inventory_incomplete_check constraint is validated');
 
 CREATE TEMP TABLE pair_fixture AS
 SELECT public.mk_account('federation-pair') AS mailbox_id;

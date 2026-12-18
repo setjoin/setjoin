@@ -9,6 +9,10 @@ use std::{fs, io};
 fn source_tree() -> io::Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     fs::create_dir_all(root.path().join("sql/dbschema"))?;
+    fs::write(
+        root.path().join("sql/dbschema/V001__baseline.sql"),
+        "\\echo bootstrap",
+    )?;
     fs::create_dir_all(root.path().join("archive"))?;
     fs::write(root.path().join("archive/V001__old.sql"), "SELECT 1;")?;
     Ok(root)
@@ -18,8 +22,8 @@ fn source_tree() -> io::Result<tempfile::TempDir> {
 fn only_live_numbered_files_ship_in_numeric_order() -> io::Result<()> {
     let root = source_tree()?;
     let dir = root.path().join("sql/dbschema");
-    fs::write(dir.join("V10__next.sql"), "SELECT 10;")?;
-    fs::write(dir.join("V2__base.sql"), "SELECT 2;")?;
+    fs::write(dir.join("V003__next.sql"), "SELECT 3;")?;
+    fs::write(dir.join("V002__patch.sql"), "SELECT 2;")?;
     fs::write(dir.join("README.md"), "not SQL")?;
     fs::write(dir.join("V9__not.sql.bak"), "SELECT 9;")?;
     let source = generator::migration_source(root.path())?;
@@ -27,9 +31,10 @@ fn only_live_numbered_files_ship_in_numeric_order() -> io::Result<()> {
         .lines()
         .filter(|line| line.contains("include_str!"))
         .collect();
-    assert_eq!(names.len(), 2);
-    assert!(names[0].contains("(2, \"V2__base.sql\""));
-    assert!(names[1].contains("(10, \"V10__next.sql\""));
+    assert_eq!(names.len(), 3);
+    assert!(names[0].contains("(1, \"V001__baseline.sql\""));
+    assert!(names[1].contains("(2, \"V002__patch.sql\""));
+    assert!(names[2].contains("(3, \"V003__next.sql\""));
     assert!(!source.contains("V001__old.sql"));
     Ok(())
 }
@@ -143,40 +148,48 @@ fn rejects_unbalanced_framing_and_nontransactional_work() {
 #[test]
 fn historical_ledger_gaps_are_not_migrations() {
     use setjoin_schema::{compare_ledger, migration_body, MIGRATIONS};
-    let mut versions: Vec<i32> = (1..=340)
-        .filter(|v| !matches!(v, 136 | 228 | 230 | 231))
-        .collect();
-    let prefix = compare_ledger(&versions[..135]).unwrap();
-    assert_eq!(prefix.current, 135);
-    assert!(prefix.pending[0].starts_with("V137__"));
-    assert!(compare_ledger(&[]).is_err());
-    assert!(compare_ledger(&[1, 2, 2]).is_err());
-    assert!(compare_ledger(&[1, 3, 2]).is_err());
-    assert!(compare_ledger(&[1, 999999]).is_err());
-    assert_eq!(MIGRATIONS.len(), 336);
+    let versions: Vec<i32> = MIGRATIONS.iter().map(|m| m.0).collect();
+    assert_eq!(versions.first(), Some(&1));
+    assert!(versions.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    let head = *versions.last().unwrap();
     let state = compare_ledger(&versions).unwrap();
-    assert_eq!((state.current, state.expected), (340, 340));
+    assert_eq!((state.current, state.expected), (head, head));
     assert!(state.pending.is_empty());
-    let mut missing = versions.clone();
-    missing.remove(177);
-    assert!(compare_ledger(&missing).is_err());
-    versions.push(341);
+    assert!(compare_ledger(&[]).is_err());
+    let mut malformed = versions.clone();
+    malformed.insert(0, 1);
     assert!(matches!(
-        compare_ledger(&versions),
+        compare_ledger(&malformed),
+        Err(setjoin_schema::LedgerError::Invalid { .. })
+    ));
+    malformed = versions;
+    malformed.push(head + 1);
+    assert!(matches!(
+        compare_ledger(&malformed),
         Err(setjoin_schema::LedgerError::Ahead { .. })
     ));
-    versions.pop();
-    versions.insert(135, 136);
-    assert!(compare_ledger(&versions).is_err());
     assert!(migration_body(1).is_none());
-    assert!(migration_body(136).is_none());
     for &(version, name, sql) in &MIGRATIONS[1..] {
         let body = migration_body(version).unwrap();
         assert!(!body.is_empty() && sql.contains(body), "{name}");
-        if matches!(version, 48 | 286..=289 | 297..=301 | 303..=306 | 321..=332) {
-            assert_ne!(body.len(), sql.len(), "{name}");
-        }
     }
+}
+
+#[test]
+fn missing_canonical_bootstrap_and_version_gaps_are_rejected() -> io::Result<()> {
+    let root = source_tree()?;
+    let dir = root.path().join("sql/dbschema");
+    fs::write(dir.join("V003__patch.sql"), "SELECT 3;")?;
+    assert!(generator::migration_source(root.path())
+        .unwrap_err()
+        .to_string()
+        .contains("version gap"));
+    fs::remove_file(dir.join("V001__baseline.sql"))?;
+    assert!(generator::migration_source(root.path())
+        .unwrap_err()
+        .to_string()
+        .contains("must start with V001"));
+    Ok(())
 }
 
 #[test]

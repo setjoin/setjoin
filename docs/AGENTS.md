@@ -25,7 +25,7 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - The [Mailserver phase checklist](phases.md) records earlier work from May 2026 onward.
 - Feature matrix: `features.md`
 - Product positioning and claim gates: `product-positioning.md`
-- [Package operations](DOX.md#package-operations) and [upgrade procedures](guides/UPGRADE.md)
+- [Schema lineage](guides/SCHEMA_BASELINE.md), [package operations](DOX.md#package-operations) and [upgrade procedures](guides/UPGRADE.md)
 - [Package recovery, shutdown evidence and approval retention](guides/UPGRADE_RECOVERY.md) and [restore proof](guides/RESTORE_REHEARSAL.md). Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use `mailctl backup`, verified restore and coordinated PostgreSQL WAL/PITR.
 - [Mail rules and preview limits](ref/RULES.md#preview-a-personal-rule)
 - Reducer errors: `reducer-error-codes.md`

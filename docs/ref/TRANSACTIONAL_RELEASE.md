@@ -17,8 +17,10 @@ source commit, lifetime, reserve, schema floor and head, migration digests
 and impact, explicit major boundaries, feature registry digest and the exact
 regular file inventory with modes and sizes. The release pairs `setjoind`,
 `mailctl`, webmail and its matching static manifest. An optional ASR bot
-and install assets belong to the inventory. The legacy source allowlist binds
-the complete tree digest, schema and source release ID.
+and install assets belong to the inventory. The schema floor is 1 and `legacySources` must be empty.
+The [baseline](../guides/SCHEMA_BASELINE.md) is authenticated in the regular
+file inventory. Only forward migrations have separate impact records.
+Each signed installation needs migration evidence starting at V001.
 
 Versions are numeric `YYYY.M.P` with unpadded month and patch. Reserve
 `0.0.0` for development. Reject downgrades and different bytes at an admitted

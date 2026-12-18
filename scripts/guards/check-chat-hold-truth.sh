@@ -15,13 +15,8 @@ cd "$(dirname "$0")/../.."
 # admin_ediscovery.go `legal_hold_objects` — mailbox/object-lock holds, not
 # chat_channels.legal_hold):
 #   chat_channel_set_hold.sql    — the boolean arm's set/release writer
-#   V126__chat_compliance.sql    — arm-1 column DDL + the original predicate
-#   V127__chat_oversight.sql     — the two-arm predicate definition (historical
-#                                   first-CREATE, untouched — arch #A6)
-#   chat_scope_helper.sql        — the LIVE chat_hold_active definition post
-#                                   arch #A6 (reducer reload CREATE OR REPLACEs
-#                                   over V127's copy; body is byte-identical)
-allow='chat_channel_set_hold\.sql|V126__chat_compliance\.sql|V127__chat_oversight\.sql|chat_scope_helper\.sql'
+#   chat_scope_helper.sql        - the canonical chat_hold_active definition
+allow='chat_channel_set_hold\.sql|chat_scope_helper\.sql'
 
 # Match RAW-COLUMN reads only (qualified reference, WHERE predicate,
 # assignment, or an unqualified SELECT-list read) — NOT the bare token: the

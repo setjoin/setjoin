@@ -156,22 +156,12 @@ check_setjoind_layout() {
 # Check installed and staged unit identities without touching the service
 # manager. Accept only the directives emitted for a unified release.
 check_setjoind_registration() {
-  _check_setjoind_registration pinned "$1" "${2:-}"
-}
-
-# Only for the explicit first adoption of an authenticated pre-package layout.
-# The installed service and all newly staged registrations use the pinned check.
-check_legacy_setjoind_registration() {
-  _check_setjoind_registration legacy "$1" "${2:-}"
-}
-
-_check_setjoind_registration() {
-  python3 - "$1" "$2" "$3" "${SETJOIN_SOCKETS[@]}" <<'PY'
+  python3 - "$1" "${2:-}" "${SETJOIN_SOCKETS[@]}" <<'PY'
 import ipaddress
 from pathlib import Path
 import sys
 
-layout, directory, runtime, *sockets = sys.argv[1:]
+directory, runtime, *sockets = sys.argv[1:]
 directory = Path(directory)
 
 
@@ -238,8 +228,7 @@ for name in sockets:
     require(socket, "[Socket]", "Accept", "no")
     require(socket, "[Socket]", "FileDescriptorName", fd)
     listener = require(socket, "[Socket]", "ListenStream")
-    if layout != "legacy":
-        expected.append(f"SETJOIND_SOCKET_{fd.upper()}={listener}")
+    expected.append(f"SETJOIND_SOCKET_{fd.upper()}={listener}")
     if fd == "http":
         host, _, port = listener.rpartition(":")
         try:

@@ -385,8 +385,9 @@ SELECT is((SELECT count(*)::int FROM auth_lockouts
 -- ══════════════════════════════════════════════════════════════════════
 -- Item 7 — migration bookkeeping.
 -- ══════════════════════════════════════════════════════════════════════
-SELECT is((SELECT count(*)::int FROM schema_migrations WHERE version = 259), 1,
-    'd2: schema_migrations records version 259');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity
+           FROM pg_class WHERE oid = 'public.auth_lockouts'::regclass),
+          'auth_lockouts enforces row-level security even for its owner');
 
 SELECT * FROM finish();
 ROLLBACK;

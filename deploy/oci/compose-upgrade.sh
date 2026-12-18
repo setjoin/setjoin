@@ -121,11 +121,6 @@ REMEDY = (
     "backup create --pre-upgrade --json --reason 'create pre-upgrade recovery point' "
     "&& deploy/oci/compose-upgrade.sh"
 )
-LEGACY_REMEDY = (
-    "docker compose -f deploy/oci/compose.yml --profile legacy-backup run --rm legacy-backup "
-    "backup create --pre-upgrade --json --reason 'create pre-upgrade recovery point' "
-    "&& deploy/oci/compose-upgrade.sh"
-)
 LIMIT = 16 * 1024
 VERSION = r"[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)"
 HASH = r"[0-9a-f]{64}"
@@ -137,11 +132,6 @@ NON_ROOT_TEST = (
     os.geteuid() != 0
     and os.environ.get("SETJOIN_OCI_ALLOW_NON_ROOT") == "1"
     and ROOT != Path("/opt/setjoin")
-)
-LEGACY_BACKUP_ENV = Path(
-    os.environ.get("SETJOIN_OCI_LEGACY_BACKUP_ENV", "/etc/setjoin/oci/legacy-backup.env")
-    if NON_ROOT_TEST
-    else "/etc/setjoin/oci/legacy-backup.env"
 )
 _ACTIVATION_MOD = None
 _PREFLIGHT_MOD = None
@@ -361,13 +351,6 @@ def inventory(root):
     return entries
 
 
-def tree_hash(files):
-    h = hashlib.sha256()
-    for name, (mode, size, sha) in sorted(files.items()):
-        h.update(f"{name}\0{mode:04o}\0{size}\0{sha}\n".encode())
-    return h.hexdigest()
-
-
 def manifest(path):
     raw = read(path / "release.json", 16 << 20)
     data = parse(raw)
@@ -537,7 +520,7 @@ def verify_candidate():
     return result
 
 
-def validate_tree(path, result):
+def validate_tree(path, result, active):
     data = manifest(path)
     require(
         all(
@@ -556,12 +539,14 @@ def validate_tree(path, result):
         )
     require(files.keys() <= SIGNED and "release.json" in files, "unexpected staged release files")
     data["advisory"] = result["advisory"]
+    catalog = activation_lib().source_catalog(data, require)
+    data["activeIdentity"] = source_info(active, catalog)
     return data
 
 
-def stage_candidate(result, dest):
+def stage_candidate(result, dest, active):
     if present(dest):
-        return validate_tree(dest, result)
+        return validate_tree(dest, result, active)
     tmp = Path(tempfile.mkdtemp(dir=RELEASES, prefix=".incoming-"))
     try:
         proc = sp.Popen(
@@ -617,7 +602,7 @@ def stage_candidate(result, dest):
             if proc.stdout:
                 proc.stdout.close()
         require(proc.wait(timeout=120) == 0, "candidate archive export failed")
-        data = validate_tree(tmp, result)
+        data = validate_tree(tmp, result, active)
         reserve = data["minimumFreeBytes"]
         require(
             type(reserve) is int
@@ -637,27 +622,25 @@ def stage_candidate(result, dest):
             shutil.rmtree(tmp)
 
 
-def source_info(active, data):
+def source_info(active, catalog):
     files = inventory(active)
-    if "release.json" in files:
-        old = manifest(active)
+    require({"release.json", "release.json.sig"} <= files.keys(), "unqualified unsigned package source")
+    old = manifest(active)
+    require(
+        active.name == old["version"] + "-" + old["manifestSha256"]
+        and re.fullmatch(VERSION, old["version"]),
+        "active release identity mismatch",
+    )
+    installed = activation_lib().source_catalog(old, require)
+    require(installed == catalog[:len(installed)], "active migration catalog differs")
+    for record in old["files"]:
         require(
-            active.name == old["version"] + "-" + old["manifestSha256"]
-            and re.fullmatch(VERSION, old["version"]),
-            "active release identity mismatch",
+            files.pop(record["path"], None)
+            == (int(record["mode"], 8), record["size"], record["sha256"]),
+            "changed active release",
         )
-        for record in old["files"]:
-            require(
-                files.pop(record["path"], None)
-                == (int(record["mode"], 8), record["size"], record["sha256"]),
-                "changed active release",
-            )
-        require(files.keys() <= SIGNED, "unexpected active release files")
-        return old["version"], old["schemaVersion"], False
-    tree = tree_hash(files)
-    matches = [r for r in data["legacySources"] if r["treeSha256"] == tree]
-    require(len(matches) == 1, "unqualified pre-package source")
-    return matches[0]["sourceReleaseId"], matches[0]["schemaVersion"], True
+    require(files.keys() <= SIGNED, "unexpected active release files")
+    return old["version"], old["schemaVersion"]
 
 
 def confirm(dest, old_pid, names, retained):
@@ -750,21 +733,6 @@ def drain(names, prepared, pending, remedy=REMEDY):
         require(prop(unit, "ActiveState") == "inactive", "incomplete maintenance stop")
     require(prop(SERVICE, "Result") == "success", "service did not drain cleanly")
     check_proof(prepared, remedy=remedy)
-
-
-def verify_legacy_backup_env():
-    require(
-        present(LEGACY_BACKUP_ENV),
-        f"pre-V336 Compose adoption requires a private 0600 DB_BACKUP_DSN env file at {LEGACY_BACKUP_ENV}",
-    )
-    ancestry(LEGACY_BACKUP_ENV.parent)
-    raw = read(LEGACY_BACKUP_ENV, limit=64 * 1024, private=True).decode("utf-8")
-    has_dsn = any(
-        line.split("=", 1)[1].strip()
-        for line in raw.splitlines()
-        if line.strip() and not line.lstrip().startswith("#") and line.startswith("DB_BACKUP_DSN=")
-    )
-    require(has_dsn, f"missing DB_BACKUP_DSN entry in {LEGACY_BACKUP_ENV}")
 
 
 def activation_lib():
@@ -860,18 +828,13 @@ def activation_lock():
     return activation_lib().activation_lock(STATE, OWNER_UID, ancestry, present, controlled, require)
 
 
-def activate(data, pending, active, dest, legacy, shutdown):
-    if legacy and pending["fromSchema"] < 336 and (
-        pending["phase"] in ("staged", "draining") or present(LEGACY_BACKUP_ENV)
-    ):
-        verify_legacy_backup_env()
+def activate(data, pending, active, dest, shutdown):
     with activation_lock():
-        _activate_locked(data, pending, active, dest, legacy, shutdown)
+        _activate_locked(data, pending, active, dest, shutdown)
 
 
-def _activate_locked(data, pending, active, dest, legacy, shutdown):
+def _activate_locked(data, pending, active, dest, shutdown):
     recheck_runtime()
-    remedy = LEGACY_REMEDY if (legacy and pending["fromSchema"] < 336) else REMEDY
 
     def confirm_pinned(*args, **kwargs):
         res = confirm(*args, **kwargs)
@@ -883,7 +846,6 @@ def _activate_locked(data, pending, active, dest, legacy, shutdown):
         pending,
         active,
         dest,
-        legacy,
         {
             "require": require,
             "present": present,
@@ -893,8 +855,8 @@ def _activate_locked(data, pending, active, dest, legacy, shutdown):
             "unlink": unlink,
             "point": point,
             "instant": instant,
-            "check_proof": lambda prepared: check_proof(prepared, remedy=remedy),
-            "drain": lambda names, prepared, cur_pending: drain(names, prepared, cur_pending, remedy=remedy),
+            "check_proof": check_proof,
+            "drain": drain,
             "restore_listeners": restore_listeners,
             "ctl": ctl,
             "shutdown": shutdown,
@@ -910,8 +872,8 @@ def _activate_locked(data, pending, active, dest, legacy, shutdown):
             "blocked_path": BLOCKED,
             "fence_path": FENCE,
             "service_name": SERVICE,
-            "remedy": remedy,
-            "receive": lambda child, event, sha, timeout: receive(child, event, sha, timeout, remedy=remedy),
+            "remedy": REMEDY,
+            "receive": receive,
             "send": send,
             "owner_ctx": owner,
         },
@@ -962,8 +924,6 @@ def run():
     require(pending or not present(FENCE), "orphaned maintenance interlock")
     active = active_path()
     prepare_state()
-    if present(LEGACY_BACKUP_ENV):
-        verify_legacy_backup_env()
     admitted = validate_admitted(
         preflight_lib().verify(
             DOCKER_BIN,
@@ -978,23 +938,31 @@ def run():
 
 def _run_admitted(pending, active):
     shutdown = activation_lib().Shutdown(ROOT, UNITS, ctl, ancestry, atomic, unlink, parse)
-    if shutdown.present():
-        with activation_lock():
-            try:
-                recheck_runtime()
-                shutdown.recover(pending)
-            except Exception:
-                atomic(BLOCKED, b"activation\n")
-                raise
+    interrupted = shutdown.present()
+    require(not interrupted or pending, "orphaned shutdown evidence")
+    if interrupted:
+        try:
+            recheck_runtime()
+        except Exception:
+            atomic(BLOCKED, b"activation\n")
+            raise
 
     try:
         result = verify_candidate()
         version, sha = result["version"], result["manifestSha256"]
         dest = RELEASES / (version + "-" + sha)
-        if pending and (pending["phase"] != "staged" or shutdown.data):
+        if pending and (pending["phase"] != "staged" or interrupted):
             require(dest == target(pending), "resume requires the pending candidate digest")
-        data = stage_candidate(result, dest)
-        old, schema, legacy = source_info(active, data)
+        data = stage_candidate(result, dest, active)
+        old, schema = data["activeIdentity"]
+        if interrupted:
+            with activation_lock():
+                try:
+                    recheck_runtime()
+                    shutdown.recover(pending)
+                except Exception:
+                    atomic(BLOCKED, b"activation\n")
+                    raise
         registration()
         if pending and dest != target(pending):
             require(not shutdown.data and pending["phase"] == "staged" and not present(FENCE), "conflicting package receipt")
@@ -1006,7 +974,7 @@ def _run_admitted(pending, active):
             return 0
         if active != dest:
             require(
-                legacy or tuple(map(int, old.split("."))) < tuple(map(int, version.split("."))),
+                tuple(map(int, old.split("."))) < tuple(map(int, version.split("."))),
                 "downgrade or conflicting active version",
             )
             if pending:
@@ -1038,7 +1006,7 @@ def _run_admitted(pending, active):
     if active != dest:
         publish(old, data, data["advisory"])
     try:
-        activate(data, pending, active, dest, legacy, shutdown)
+        activate(data, pending, active, dest, shutdown)
     except Exception:
         atomic(BLOCKED, b"activation\n")
         if time.time() >= instant(data["expiresAt"]):

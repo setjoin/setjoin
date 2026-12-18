@@ -10,7 +10,8 @@ use crate::{
     Type,
 };
 use setjoin_schema::{
-    compare_ledger, feature_registry::COMPILED_REGISTRY_DIGEST, LedgerError, SchemaState,
+    compare_ledger, feature_registry::COMPILED_REGISTRY_DIGEST, verify_generation, LedgerError,
+    SchemaState, SCHEMA_LEDGER_SQL,
 };
 use tokio_postgres::GenericClient;
 
@@ -32,11 +33,8 @@ pub struct RecoveryContext {
 const MISSING_BASELINE: &str = "database has no baseline (schema version 0) — load it first:\n  prod: deploy/scripts/install.sh\n  dev:  bash scripts/load-test-schema.sh\nthen re-run 'mailctl schema apply' for the forward migrations";
 
 async fn read_ledger(client: &impl GenericClient) -> Result<SchemaState, String> {
-    let versions = client
-        .query_typed(
-            "SELECT version FROM public.schema_migrations ORDER BY version",
-            &[],
-        )
+    let rows = client
+        .query_typed(SCHEMA_LEDGER_SQL, &[])
         .await
         .map_err(|e| {
             if e.code().is_some_and(|c| c.code() == "42P01") {
@@ -44,15 +42,23 @@ async fn read_ledger(client: &impl GenericClient) -> Result<SchemaState, String>
             } else {
                 format!("reading schema ledger: {}", error(e))
             }
-        })?
+        })?;
+    let versions = rows
         .iter()
         .map(|row| row.try_get::<_, i32>(0))
         .collect::<Result<Vec<_>, _>>()
         .map_err(error)?;
-    compare_ledger(&versions).map_err(|e| match e {
+    let state = compare_ledger(&versions).map_err(|e| match e {
         LedgerError::Empty => MISSING_BASELINE.to_owned(),
         _ => e.to_string(),
-    })
+    })?;
+    let marker = rows
+        .first()
+        .ok_or(MISSING_BASELINE)?
+        .try_get(1)
+        .map_err(error)?;
+    verify_generation(marker).map_err(|e| e.to_string())?;
+    Ok(state)
 }
 
 impl OperatorConnection {
@@ -127,15 +133,9 @@ impl LockedSchema {
         Ok(snapshot)
     }
 
-    /// Use only the reader belonging to the current authenticated schema.
-    /// A failure after retirement cannot silently fall back to the old reader.
     pub async fn recovery_context(&self) -> Result<RecoveryContext, String> {
-        let sql = if self.ledger().await?.current >= 336 {
-            "SELECT installation_id::text, timeline_id::text FROM public.installation_identity_read()"
-        } else {
-            "SELECT (id->>'installationId')::uuid::text, (id->>'timelineId')::uuid::text
-             FROM public.upgrade_recovery_identity_read() AS r(id)"
-        };
+        self.ledger().await?;
+        let sql = "SELECT installation_id::text, timeline_id::text FROM public.installation_identity_read()";
         let row = self
             .db
             .client
@@ -149,12 +149,9 @@ impl LockedSchema {
         })
     }
 
-    /// JSON text for the package verifier. Pre-retirement sources require
-    /// the separately qualified legacy snapshot, never a fallback on error.
+    /// JSON text from the owner-only reader for the package verifier.
     pub async fn backup_upgrade_input(&self) -> Result<String, String> {
-        if self.ledger().await?.current < 336 {
-            return Err("backup_upgrade_input requires schema V336 or later".into());
-        }
+        self.ledger().await?;
         let row = self
             .db
             .client

@@ -2,6 +2,9 @@
 
 ## Package operations
 
+Verify [the database generation and migration catalog](guides/SCHEMA_BASELINE.md)
+before an installation, upgrade or isolated restore.
+
 Check [switch registry admission](guides/FEATURE_REGISTRY_DEVELOPMENT.md#authority-and-rollout-model)
 when reconciling the installed switch catalog with a named build.
 

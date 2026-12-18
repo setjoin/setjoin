@@ -2,10 +2,10 @@
 
 For a new host, start with [single-node setup](SINGLE_NODE_SETUP.md).
 These steps apply to the `setjoind` package layout described by
-[the delivery contract](../ref/TRANSACTIONAL_RELEASE.md). Earlier Release-N
-split launchers require the matching legacy procedure and a verified
-adoption path. Stop if the authenticated package, signing roots, active
-source identity or recovery prerequisites are missing.
+[the delivery contract](../ref/TRANSACTIONAL_RELEASE.md). Upgrade only
+from a verified package in the [current schema lineage](UPGRADE_RECOVERY.md#schema-lineage).
+Check the signing roots, installed release, baseline digest, active sockets
+and recovery evidence before planning a transition.
 
 The [package work](https://github.com/setjoin/setjoin/issues/778) and
 [operator checks](https://github.com/setjoin/setjoin/issues/801) feed
@@ -15,8 +15,6 @@ results with the [handoff evidence](UNIFIED_DEPLOYMENT_READINESS.md#package-acti
 
 Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Plan for
 `mailctl backup`, a tested restore and coordinated PostgreSQL WAL/PITR.
-Read [the V333 retirement checklist](UPGRADE_RECOVERY.md#before-crossing-v333)
-before upgrading an installation with legacy client staging data.
 
 ## Pre-upgrade
 
@@ -94,12 +92,10 @@ it delivers. Provision approved release keys independently in
 `/etc/setjoin/release-roots.json`. Follow the [release contract](../ref/TRANSACTIONAL_RELEASE.md).
 Record the delivery digest, source and package-manager result.
 
-On a pre-package installation deploy the reviewed controller, catalog and
-private hook at the [installer paths](../../deploy/DOX.md#package-activation-778).
-Check the signed legacy source, direct owner login and worker backup access.
-Resolve pending decisions and outstanding Office work. Follow the
-[V336 checklist](UPGRADE_RECOVERY.md#before-crossing-v336). Keep the service
-and every configured socket active. A missing current link requires diagnosis.
+A missing signed active release, a pre-cut installation or a legacy
+admission request stops the upgrade. Keep the original service and
+every configured socket active while investigating. Do not add a release
+identity or change a database marker by hand.
 
 Before the first upgrade, check that the installed package hook, unit
 catalog, lifecycle command and shared activation library come from the
@@ -184,10 +180,9 @@ refresh. Both operate on configuration receipts. See [package recovery](UPGRADE_
 
 ## Identity-model upgrade (V153–V172)
 
-The identity migrations are expand-only. Applying them creates normalized
-sources, immutable subject links, lifecycle authority, source-scoped
-provenance, durable transitions, cutover controls, and bounded operator jobs;
-it does not enable the new readers or transitions.
+The baseline includes normalized sources, immutable subject links, lifecycle
+authority, source-scoped provenance, durable transitions and bounded
+operator jobs. Reader and transition rollout remains a separate decision.
 
 Before and after the binary/schema upgrade:
 

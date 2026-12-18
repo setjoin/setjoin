@@ -55,14 +55,99 @@ trap 'rm -rf "$tmp"' EXIT
 bash -n "$INSTALL"
 bash -n "$UPGRADE"
 
+# Exercise the installer's file and provenance arguments without opening a DB.
+(
+  ROOT="$tmp/bootstrap-source"
+  INSTALL_DIR="$tmp/bootstrap-destination"
+  mkdir -p "$ROOT/sql/"{dbschema,reducers} "$INSTALL_DIR"
+  cd "$tmp"
+  baseline="$ROOT/sql/dbschema/V001__baseline.sql"
+  forward="$ROOT/sql/dbschema/V002__patch.sql"
+  reducer="$ROOT/sql/reducers/example.sql"
+  printf '%s\n' '\ir ../reducers/example.sql' >"$baseline"
+  printf '%s\n' 'SELECT 1;' >"$reducer"
+  printf '%s\n' 'SELECT 2;' >"$forward"
+  digest=$(printf '%064d' 0)
+  PACKAGE_RELEASE="$tmp/2027.8.1-$digest"
+  package_locked() {
+    [[ $# = 2 && $1 = verify-files && $2 = "$PACKAGE_RELEASE" ]]
+  }
+  die() {
+    printf '%s\n' "$*" >&2
+    exit 1
+  }
+
+  sed -n '/^bootstrap_expected=()/,/^  admin=(psql/{ /^  admin=(psql/!p; }' "$INSTALL" >"$tmp/bootstrap-args"
+  printf 'fi\n' >>"$tmp/bootstrap-args"
+  bootstrap_args=()
+  source "$tmp/bootstrap-args"
+  baseline_hash=$(sha256sum "$baseline")
+  forward_hash=$(sha256sum "$forward")
+  [ "${#bootstrap_args[@]}" = 20 ]
+  [ "${bootstrap_args[0]}:${bootstrap_args[1]}" = "-f:$baseline" ]
+  [[ ${bootstrap_args[5]} == *"setjoin.schema.v1.771"* ]]
+  [[ ${bootstrap_args[7]} == *"VALUES (1, '2027.8.1', '$digest', 'V001__baseline.sql', '${baseline_hash%% *}')"* ]]
+  [ "${bootstrap_args[9]}:${bootstrap_args[11]}:${bootstrap_args[13]}" = "COMMIT;:BEGIN;:$forward" ]
+  [[ ${bootstrap_args[17]} == *"VALUES (2, '2027.8.1', '$digest', 'V002__patch.sql', '${forward_hash%% *}')"* ]]
+  [ "${bootstrap_args[19]}" = 'COMMIT;' ]
+
+  sed -n "/^if \[\[ -v 'bootstrap_expected\[0\]' \]\]; then$/,/^fi$/p" "$INSTALL" >"$tmp/bootstrap-readback"
+  [ -s "$tmp/bootstrap-readback" ]
+  DB_NAME=fixture DB_HOST=unused DB_PORT=1 DB_USER=fixture
+  psql() {
+    [[ $5:$7:$9:${11} == "$DB_HOST:$DB_PORT:$DB_USER:$DB_NAME" ]] || return 1
+    [[ ${*: -1} == *"FROM public.schema_migration_evidence ORDER BY schema_version" ]] || return 1
+    printf '%s\n' "$observed"
+  }
+  printf -v expected '%s\t%s\t%s\t%s\t%s\n' \
+    1 2027.8.1 "$digest" V001__baseline.sql "${baseline_hash%% *}" \
+    2 2027.8.1 "$digest" V002__patch.sql "${forward_hash%% *}"
+  observed="$expected"
+  source "$tmp/bootstrap-readback"
+  for observed in "" "${expected%%$'\n'*}" "${expected}extra" "${expected/$digest/changed}"; do
+    rc=0
+    (source "$tmp/bootstrap-readback") >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 1 ]
+  done
+
+  PACKAGE_RELEASE=""
+  source "$tmp/bootstrap-args"
+  [ "${#bootstrap_args[@]}" = 16 ]
+  [[ ! -v 'bootstrap_expected[0]' ]]
+  for invalid in '\i ../reducers/example.sql' '\ir ../reducers/missing.sql' '\ir ../../example.sql'; do
+    printf '%s\n' "$invalid" >"$baseline"
+    set +e
+    (
+      set -e
+      source "$tmp/bootstrap-args"
+    ) >/dev/null 2>&1
+    rc=$?
+    set -e
+    [ "$rc" = 1 ]
+  done
+  printf '%s\n' '\ir ../reducers/example.sql' >"$baseline"
+  ln "$reducer" "$tmp/reducer-link"
+  set +e
+  (
+    set -e
+    source "$tmp/bootstrap-args"
+  ) >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = 1 ]
+  printf 'install provision render: bootstrap arguments and evidence readback PASS\n'
+)
+
 # Run the actual installer validation against equivalent key representations.
 (
   source "$ROOT/deploy/scripts/lib-livekit.sh"
   CONFIG_ENV="$tmp/approval-config.env"
+  # shellcheck source=/dev/null
   source <(sed -n '/^get_env_from() {/,/^get_env() /p' "$INSTALL")
   sed -n '/^jwt_for_validation=/,/^validate_approval_link_secret /p' "$INSTALL" >"$tmp/approval-validation"
   die() { return 1; }
   check_key() {
+    # shellcheck disable=SC2034 # The extracted installer validation reads both values.
     local APPROVAL_LINK_SECRET="$1" JWT_SECRET="$2"
     source "$tmp/approval-validation"
   }
@@ -983,7 +1068,7 @@ SH
       [ -z "${PGPASSWORD+x}" ] || { echo "PGPASSWORD still set after SQL" >&2; exit 1; }
     ' _ "$tmp/pub-sql.sh"
   boot_block="$(sed -n '/if \[ -z "\$PACKAGE_RELEASE" \]; then/,/mv -T "\$generation" "\$dest"/p' "$INSTALL")"
-  printf '%s\n' "$boot_block" | grep -Fq 'setjoin.bootstrap.v1' || {
+  printf '%s\n' "$boot_block" | grep -Fq 'setjoin.bootstrap.v2' || {
     echo "install provision render: missing bootstrap.json metadata" >&2
     exit 1
   }
@@ -1011,6 +1096,7 @@ SH
   }
 
   source "$ROOT/deploy/scripts/lib-livekit.sh"
+  # shellcheck source=/dev/null
   source <(sed -n '/^get_env_from() {/,/^get_env() /p' "$INSTALL")
   r3_dir="$tmp/r3-p1"
   mkdir -p "$r3_dir"

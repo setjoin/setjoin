@@ -579,7 +579,7 @@ See `retired-docs:verification/2026-08-10-mail-platform-modernization.md`.
 2. Network mode detection (China/Global/Airgap)
 3. GeoIP DB download (fail-open)
 4. Config atomic pointer + SIGHUP hot-reload goroutine
-5. PgBouncer pool (`DB_DSN`) + database-schema-version guard: refuse to start if `MAX(schema_migrations.version)` is behind the version the binary ships. Expected version is **derived** from the embedded `V<NNN>__*.sql` in `sql/dbschema/` (`dbschema.ExpectedVersion()`) — no constant to bump. The loud error names the pending files + `mailctl schema apply`.
+5. The PgBouncer request pool (`DB_DSN`) verifies the owner-stamped schema generation and exact ordered ledger before binding. The expected version comes from the [embedded catalog](crates/schema/DOX.md). Behind, ahead and invalid ledgers refuse startup.
 5a. The [boot preflight](crates/boot/DOX.md#wave-19-release-n1-fail-closed-posture-547) requires a separate `DB_WORKER_DSN` for cross-tenant work. Partition DDL uses the optional `DB_OWNER_DSN` and is skipped on runtime units without that credential. Never `SET ROLE` on a shared pool.
 6. Direct connection (`DB_DIRECT_DSN`) — LISTEN/NOTIFY only
 7. MinIO/SeaweedFS client init

@@ -137,22 +137,28 @@ pub async fn run_for_subsystems(
         raw_owner_dsn.as_deref(),
     );
     const PROBE_ERROR: &str = "schema-version probe failed — cannot verify the database schema";
-    let versions = match db
-        .run_public_read_pipelined(
-            "SELECT version FROM schema_migrations ORDER BY version",
-            &[],
-        )
+    let rows = match db
+        .run_public_read_pipelined(setjoin_schema::SCHEMA_LEDGER_SQL, &[])
         .await
     {
-        Ok(rows) => rows
-            .iter()
-            .map(|row| row.try_get::<_, i32>(0))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| refuse(1, PROBE_ERROR))?,
+        Ok(rows) => rows,
         Err(error) if error.sqlstate.as_deref() == Some("42P01") => Vec::new(),
         Err(_) => return Err(refuse(1, PROBE_ERROR)),
     };
+    let versions = rows
+        .iter()
+        .map(|row| row.try_get::<_, i32>(0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| refuse(1, PROBE_ERROR))?;
     verify_schema_ledger(&versions, strict_schema)?;
+    let row = rows.first().ok_or_else(|| refuse(1, PROBE_ERROR))?;
+    let marker = row.try_get(1).map_err(|_| refuse(1, PROBE_ERROR))?;
+    setjoin_schema::verify_generation(marker).map_err(|_| {
+        refuse(
+            1,
+            "unsupported database schema generation — refusing to start",
+        )
+    })?;
     log("INFO", "database schema version verified");
     let store = if subsystems.workers || subsystems.http {
         Some(
@@ -654,9 +660,7 @@ mod tests {
     fn strict_schema_checks_every_ledger_row() {
         let mut versions: Vec<_> = setjoin_schema::MIGRATIONS.iter().map(|m| m.0).collect();
         assert!(super::verify_schema_ledger(&versions, true).is_ok());
-        versions.remove(1);
-        assert!(super::verify_schema_ledger(&versions, true).is_err());
-        versions.insert(1, 1);
+        versions.insert(0, 1);
         assert!(super::verify_schema_ledger(&versions, true).is_err());
     }
 

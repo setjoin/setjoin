@@ -61,10 +61,11 @@ SELECT is(
   0, 'unset actor GUC sees NO consent rows (fail-closed)');
 RESET ROLE;
 
--- ── Migration bookkeeping ────────────────────────────────────────────────────
-SELECT is(
-  (SELECT count(*)::int FROM schema_migrations WHERE version = 234),
-  1, 'schema_migrations records version 234');
+-- ── Live schema contract ────────────────────────────────────────────────────
+SELECT ok(EXISTS (SELECT FROM pg_constraint
+                  WHERE conrelid = 'public.m365_consent_states'::regclass
+                    AND conname = 'm365_consent_states_expiry_check' AND convalidated),
+          'the m365_consent_states_expiry_check constraint is validated');
 
 SELECT * FROM finish();
 ROLLBACK;

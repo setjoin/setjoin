@@ -1,32 +1,14 @@
--- pgTAP: V252__chat_unfurl_legacy_preview_quarantine.pg — med-chat-unfurl-
--- href-001 (r4 QUARANTINE arm). The forward migration strips payload.preview
--- from EVERY chat_messages row that exists at migration time, marker-bearing
--- or not: the appliedBy stamp's only writer, chat_message_unfurl_apply, is
--- installed by this same delta and migrations run at startup before the new
--- code serves traffic, so any at-migration row — a public-constant marker
--- included — predates the legitimate writer and is unprovenanced attacker-
--- controllable JSON (the old send path stored arbitrary payloads verbatim,
--- so the constant could ride inside one).
---
--- The migration statement itself already ran at schema-load, BEFORE any fixture
--- rows can exist (a data sweep cannot be observed acting on post-load rows) —
--- so this test re-executes the migration's byte-identical UPDATE against a
--- seeded at-migration population and proves its semantics end-to-end, the same
--- prove-the-installed-statement posture V240 uses for its installed function.
--- The reducer chain then runs AFTER the sweep — the production ordering, since
--- the new code only serves traffic once migrations have applied — and its row
--- is the trusted population: the only writer there is. The ledger assertion
--- below pins that the migration actually applied.
---
--- Requires: V119 chat core, V126 compliance triggers, chat_unfurl.sql
--- (the live reducer chain writes the post-migration fixture).
+-- Retain a regression example for quarantining untrusted previews, including
+-- rows with a forged marker. The historical cleanup is not a fresh-install step.
+-- Run the real reducer after the simulated legacy population is cleaned.
 BEGIN;
 SELECT plan(13);
 SELECT set_config('app.capture_notify', 'on', true);
 
--- ── Migration bookkeeping ────────────────────────────────────────────────────
-SELECT is((SELECT count(*)::int FROM schema_migrations WHERE version = 252),
-          1, 'schema_migrations records version 252');
+-- ── Live schema contract ────────────────────────────────────────────────────
+SELECT ok((SELECT prosecdef AND pg_get_userbyid(proowner) = 'setjoin_worker'
+           FROM pg_proc WHERE oid = 'public.chat_message_unfurl_apply(bigint,text)'::regprocedure),
+          'the trusted preview writer runs under its dedicated worker owner');
 
 -- ── Fixture: the at-migration population, direct-INSERTed the way the PRE-r2
 --    send path actually stored it (post-r2 chat_message_send strips sender-

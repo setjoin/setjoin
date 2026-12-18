@@ -9,67 +9,107 @@ use std::time::Duration;
 
 use tokio_postgres::NoTls;
 
-fn dsn_with_search_path(base_dsn: &str, schema: &str) -> String {
-    let sep = if base_dsn.contains('?') { '&' } else { '?' };
-    format!("{base_dsn}{sep}options=-c%20search_path%3D{schema}")
+fn database_dsn(base_dsn: &str, database: &str) -> String {
+    let mut url = url::Url::parse(base_dsn).expect("fixture database URL");
+    url.set_path(database);
+    url.to_string()
 }
 
 #[tokio::test]
-async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
+async fn invalid_schema_refuses_before_bind() {
+    use futures_util::FutureExt;
     let owner_dsn = common::test_db_dsn();
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
-    let (client, conn) = tokio_postgres::connect(&owner_dsn, NoTls)
+    let (admin, conn) = tokio_postgres::connect(&owner_dsn, NoTls)
         .await
         .expect("connect test DB");
     tokio::spawn(async move {
         let _ = conn.await;
     });
-
-    let behind_schema = format!("schema_behind_{}", std::process::id());
-    let ahead_schema = format!("schema_ahead_{}", std::process::id());
-
-    let damaged_schema = format!("schema_damaged_{}", std::process::id());
-
-    client
-        .batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS {behind_schema} CASCADE;
-             CREATE SCHEMA {behind_schema};
-             CREATE TABLE {behind_schema}.schema_migrations (version INT);
-             INSERT INTO {behind_schema}.schema_migrations VALUES (1);
-             GRANT USAGE ON SCHEMA {behind_schema} TO setjoin_app;
-             GRANT SELECT ON {behind_schema}.schema_migrations TO setjoin_app;
-             DROP SCHEMA IF EXISTS {ahead_schema} CASCADE;
-             CREATE SCHEMA {ahead_schema};
-             CREATE TABLE {ahead_schema}.schema_migrations (version INT);
-             INSERT INTO {ahead_schema}.schema_migrations VALUES (999999);
-             GRANT USAGE ON SCHEMA {ahead_schema} TO setjoin_app;
-             GRANT SELECT ON {ahead_schema}.schema_migrations TO setjoin_app;
-             CREATE SCHEMA {damaged_schema};
-             CREATE TABLE {damaged_schema}.schema_migrations AS
-                 SELECT version FROM public.schema_migrations WHERE version <> 178;
-             GRANT USAGE ON SCHEMA {damaged_schema} TO setjoin_app;
-             GRANT SELECT ON {damaged_schema}.schema_migrations TO setjoin_app;"
-        ))
+    let database = format!("setjoin_schema_refusal_{}", std::process::id());
+    admin
+        .batch_execute(&format!("CREATE DATABASE {database} TEMPLATE template0"))
         .await
-        .expect("create temporary mismatch schemas");
+        .expect("isolated refusal fixture");
 
-    let result = std::panic::catch_unwind(|| {
-        for (label, schema, expected_needle) in [
-            ("behind", behind_schema.as_str(), "behind"),
-            ("ahead", ahead_schema.as_str(), "ahead"),
+    let result = std::panic::AssertUnwindSafe(async {
+        let (client, conn) = tokio_postgres::connect(&database_dsn(&owner_dsn, &database), NoTls)
+            .await
+            .expect("connect refusal fixture");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .batch_execute(
+                "CREATE TABLE public.schema_migrations (version INT);
+                 GRANT SELECT ON public.schema_migrations TO setjoin_app",
+            )
+            .await
+            .unwrap();
+
+        let catalog: Vec<_> = setjoin_schema::MIGRATIONS.iter().map(|m| m.0).collect();
+        let head = *catalog.last().unwrap();
+        let mut duplicate = catalog.clone();
+        duplicate.insert(0, 1);
+        let mut cases = vec![
+            ("empty", vec![], true, "database has no schema"),
+            ("ahead", vec![1, head + 1], true, "ahead"),
             (
-                "missing interior migration",
-                damaged_schema.as_str(),
+                "historical V001",
+                catalog.clone(),
+                false,
+                "unsupported database schema generation",
+            ),
+            (
+                "duplicate",
+                duplicate,
+                true,
                 "incomplete or invalid schema ledger",
             ),
-        ] {
+        ];
+        if catalog.len() > 1 {
+            cases.push((
+                "behind",
+                catalog[..catalog.len() - 1].to_vec(),
+                true,
+                "behind",
+            ));
+        }
+        if catalog.len() > 2 {
+            let mut damaged = catalog.clone();
+            damaged.remove(1);
+            cases.push(("gap", damaged, true, "incomplete or invalid schema ledger"));
+        }
+        for (label, versions, current_generation, expected_needle) in cases {
+            client
+                .batch_execute("TRUNCATE public.schema_migrations")
+                .await
+                .unwrap();
+            let comment = if current_generation {
+                format!("'{}'", setjoin_schema::SCHEMA_GENERATION)
+            } else {
+                "NULL".into()
+            };
+            client
+                .batch_execute(&format!(
+                    "COMMENT ON TABLE public.schema_migrations IS {comment}"
+                ))
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO public.schema_migrations SELECT unnest($1::int[])",
+                    &[&versions],
+                )
+                .await
+                .unwrap();
             let tmp = tempfile::tempdir().expect("tempdir");
             let cfg_path = common::temp_config_file(tmp.path());
             let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
             let http_addr = common::free_addr();
-            let scoped_app_dsn = dsn_with_search_path(&app_dsn, schema);
-            let scoped_worker_dsn = dsn_with_search_path(&worker_dsn, schema);
+            let scoped_app_dsn = database_dsn(&app_dsn, &database);
+            let scoped_worker_dsn = database_dsn(&worker_dsn, &database);
 
             let mut cmd = Command::new(common::setjoind_bin());
             cmd.env_clear()
@@ -108,16 +148,14 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
                 "{label}: listener must never bind on schema mismatch"
             );
         }
-    });
+    })
+    .catch_unwind()
+    .await;
 
-    // Always clean up temporary schemas.
-    let _ = client
-        .batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS {behind_schema} CASCADE;
-             DROP SCHEMA IF EXISTS {ahead_schema} CASCADE;
-             DROP SCHEMA IF EXISTS {damaged_schema} CASCADE;"
-        ))
-        .await;
+    admin
+        .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .await
+        .expect("drop owned refusal fixture");
 
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);

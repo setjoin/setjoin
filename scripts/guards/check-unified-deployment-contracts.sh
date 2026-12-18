@@ -36,17 +36,19 @@ for name in "${required[@]}"; do
   bash -n "$file" || report "$name is not valid Bash"
 done
 
-# A recreated database has no default grants, even on a provisioned cluster.
+# Provision grants, then apply each schema file in a caller-owned transaction.
+# Use psql's file mode so the V001 includes resolve against the bootstrap file.
 if ! awk '
   /^load_b_database_schema\(\) \{/ { inside = 1; next }
   inside && /^}/ { inside = 0 }
   inside && /^  provision_b_database_grants$/ { first = first ? first : NR; last = NR }
-  inside && /for mig in sql\/dbschema/ { create = NR }
+  inside && index($0, "for mig in sql/dbschema/V[0-9]*__*.sql; do") { loop = NR }
+  inside && index($0, "psql -Xw -v ON_ERROR_STOP=1 --single-transaction -f \"$mig\"") { create = NR }
   inside && /bash scripts\/reload-reducers.sh/ { reload = NR }
   /^  load_b_database_schema$/ { run = NR }
-  END { exit !(first && first < create && create < reload && reload < last && last < run) }
+  END { exit !(first && first < loop && loop < create && create < reload && reload < last && last < run) }
 ' "$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d2.sh"; then
-  report "D2 requires the database grant pass before and after schema load"
+  report "D2 requires a grant pass before and after loading V001 and forward SQL as transaction-framed files"
 fi
 
 # A heredoc or piped script reaches `bash -s` only when docker exec keeps
@@ -120,6 +122,14 @@ if [ -f "$d6" ]; then
     report "D6 lost the exact Guest-to-Federation refusal assertion"
   grep -Fq 'guest_identity_links=0' "$d6" ||
     report "D6 lost the Guest identity-boundary assertion"
+fi
+
+d3="$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d3.sh"
+if [ -f "$d3" ]; then
+  grep -Fq 'docker exec "$A" /opt/setjoin/current/mailctl schema check' "$d3" ||
+    report "D3 resume does not verify the installed schema catalog and lineage"
+  grep -Fq "grep -qx 'current_build_verified=PASS'" "$d3" ||
+    report "D3 resume does not require its verified build checkpoint"
 fi
 
 d4="$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d4.sh"

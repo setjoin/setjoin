@@ -40,13 +40,15 @@ pub async fn schema_version(
         .run_admin_read_contract(admin, &sql::SYSTEM_SCHEMA_VERSION, &[])
         .await
     {
-        Ok(rows) => rows
-            .iter()
-            .map(|row| {
-                let value = row.try_get::<_, i64>(0).map_err(|_| invalid())?;
-                i32::try_from(value).map_err(|_| invalid())
-            })
-            .collect::<Result<Vec<_>, _>>()?,
+        Ok(rows) => {
+            if let Some(row) = rows.first() {
+                setjoin_schema::verify_generation(row.try_get(1).map_err(|_| invalid())?)
+                    .map_err(|_| invalid())?;
+            }
+            rows.iter()
+                .map(|row| row.try_get(0).map_err(|_| invalid()))
+                .collect::<Result<Vec<_>, _>>()?
+        }
         Err(e) if e.sqlstate.as_deref() == Some("42P01") => Vec::new(),
         Err(e) => return Err(e),
     };

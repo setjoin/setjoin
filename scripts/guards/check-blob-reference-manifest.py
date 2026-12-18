@@ -664,7 +664,7 @@ def extract_live_catalog_roots_from_sql(
 
 
 def _find_latest_migration_with_function(schema_dir: Path, func_name: str) -> Optional[Path]:
-    """Return the latest V*.sql migration defining `func_name()`."""
+    """Return the latest forward migration defining `func_name()`."""
     header_re = re.compile(
         r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+"
         rf'(?:public\.)?"?{re.escape(func_name)}"?\s*\(',
@@ -672,6 +672,8 @@ def _find_latest_migration_with_function(schema_dir: Path, func_name: str) -> Op
     )
     latest: Optional[Path] = None
     for mig in sorted(schema_dir.glob("V*.sql"), key=migration_sort_key):
+        if migration_sort_key(mig)[0] <= 1:
+            continue
         stripped = strip_sql_comments(
             mig.read_text(encoding="utf-8"), strip_inside_dollar=True
         )
@@ -681,7 +683,7 @@ def _find_latest_migration_with_function(schema_dir: Path, func_name: str) -> Op
 
 
 def _find_latest_migration_with_live_ref(schema_dir: Path) -> Optional[Path]:
-    """Return the latest V*.sql migration defining blob_has_live_reference()."""
+    """Return the latest forward migration defining blob_has_live_reference()."""
     return _find_latest_migration_with_function(schema_dir, "blob_has_live_reference")
 
 
@@ -762,16 +764,11 @@ def validate(
             "'live_roots'"
         )
 
-    # 4. SQL_CATALOG_DRIFT (bidirectional against blob_has_live_reference in both
-    # canonical reducers/blob_gc.sql AND latest migration embedding it, e.g. V293)
+    # 4. Fresh installs use the canonical reducer. If an upgrade overrides it,
+    # the last forward definition must cover the same manifest roots.
     sql_targets: List[Tuple[str, Path]] = [(gc_sql_path.name, gc_sql_path)]
     mig_gc = _find_latest_migration_with_live_ref(schema_dir)
-    if mig_gc is None and "blob_gc_state" in tables:
-        errors.append(
-            "SQL_CATALOG_DRIFT: no dbschema V*.sql migration defines "
-            "blob_has_live_reference() alongside blob_gc_state"
-        )
-    elif mig_gc is not None and mig_gc.resolve() != gc_sql_path.resolve():
+    if mig_gc is not None and mig_gc.resolve() != gc_sql_path.resolve():
         sql_targets.append((mig_gc.name, mig_gc))
 
     sql_roots: Set[Tuple[str, str]] = set()
@@ -794,26 +791,11 @@ def validate(
                 f"{tname}.{cname} which is not listed in manifest live_roots"
             )
 
-    # 5. SQL_CATALOG_DRIFT for blob_live_catalog() (bidirectional against manifest
-    # live_roots in both reducers/blob_gc.sql and latest migration defining it)
-    catalog_targets: List[Tuple[str, Path]] = []
-    gc_text_stripped = strip_sql_comments(
-        gc_sql_path.read_text(encoding="utf-8"), strip_inside_dollar=True
-    )
-    if re.search(
-        r'\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?"?blob_live_catalog"?\s*\(',
-        gc_text_stripped,
-        re.I,
-    ):
-        catalog_targets.append((gc_sql_path.name, gc_sql_path))
+    # 5. Apply the same parity rule to the set-based live catalog.
+    catalog_targets: List[Tuple[str, Path]] = [(gc_sql_path.name, gc_sql_path)]
     mig_cat = _find_latest_migration_with_function(schema_dir, "blob_live_catalog")
     if mig_cat is not None and mig_cat.resolve() != gc_sql_path.resolve():
         catalog_targets.append((mig_cat.name, mig_cat))
-    elif catalog_targets and mig_cat is None and "blob_gc_state" in tables:
-        errors.append(
-            "SQL_CATALOG_DRIFT: no dbschema V*.sql migration defines "
-            "blob_live_catalog() alongside blob_gc.sql"
-        )
 
     for label, target_path in catalog_targets:
         try:

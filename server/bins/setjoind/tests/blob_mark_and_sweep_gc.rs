@@ -2190,266 +2190,83 @@ async fn supervisor_empty_cron_blob_cleanup_schedule_and_consumers() -> Result<(
     Ok(())
 }
 
-/// Wave 2.4 Upgrade & Versioned Abandoned-Staging Sweep:
-/// 1. Replays `V001..V292` + `provision-roles.sql` on a fresh disposable DB,
-///    applies ONLY `V293__retire_blobs_refcount_cutover_gc.sql` as non-superuser
-///    `setjoin_owner` (`NOSUPERUSER NOBYPASSRLS`), and asserts:
-///    `blob_gc_config.mode = 'live'`, `other_secdef_drifted = 0`, retired
-///    `blobs.ref_count`/`blob_cleanup_queue`, and `blob_live_catalog()` callable
-///    by `setjoin_owner` while denied (`42501`) to `setjoin_app`.
-/// 2. Exercises `sweep_abandoned_staging` against a versioned fake S3 serving an
-///    old (>24h) hidden concrete version + delete marker under `tmp/blob-upload/`,
-///    proving `list_object_versions_prefix` discovers and permanently deletes both.
+/// Exercise the live baseline GC catalog and the concrete-version staging sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v292_to_v293_upgrade_as_non_superuser_setjoin_owner_and_versioned_staging_sweep(
-) -> Result<(), BoxError> {
+async fn baseline_blob_catalog_and_versioned_staging_sweep() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("blob-gc-v293-upgrade") else {
+    let Some(db) = Db::for_case("blob-gc-baseline-catalog") else {
         return Ok(());
     };
-
-    // Part 1: Real V292 -> V293 upgrade under non-superuser setjoin_owner
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .ok_or("resolve repo root")?;
-    let schema_dir = repo_root.join("sql/dbschema");
-    let provision_sql = repo_root.join("scripts/provision-roles.sql");
-    let v289_path = schema_dir.join("V293__retire_blobs_refcount_cutover_gc.sql");
-
-    let mut parsed_url = url::Url::parse(&db.dsn)?;
-    let temp_db_name = format!("mailserver_v289_upg_{}", std::process::id());
-    let mut maint_url = parsed_url.clone();
-    maint_url.set_path("/postgres");
-    let (maint, maint_conn) =
-        tokio_postgres::connect(maint_url.as_str(), tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = maint_conn.await;
-    });
-
-    let _ = maint
-        .batch_execute(&format!(
-            "DROP DATABASE IF EXISTS {temp_db_name} WITH (FORCE)"
-        ))
-        .await;
-    maint
-        .batch_execute(&format!("CREATE DATABASE {temp_db_name}"))
+    let mut owner = db.connect().await?;
+    let tx = owner.transaction().await?;
+    let row = tx
+        .query_one(
+            "SELECT mode,
+            to_regclass('public.blob_cleanup_queue') IS NULL,
+            NOT EXISTS (
+                SELECT FROM pg_attribute WHERE attrelid='public.blobs'::regclass
+                AND attname='ref_count' AND NOT attisdropped
+            ),
+            EXISTS (
+                SELECT FROM pg_proc WHERE oid='public.blob_live_catalog()'::regprocedure
+                AND prosecdef AND proowner='setjoin_worker'::regrole
+            )
+         FROM public.blob_gc_config WHERE id=1",
+            &[],
+        )
         .await?;
+    assert_eq!(row.get::<_, String>(0), "live");
+    assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2) && row.get::<_, bool>(3));
+    let live_sha = sha("baseline-gc-live-avatar");
+    let dead_sha = sha("baseline-gc-dead-blob");
+    tx.execute(
+        "INSERT INTO public.blobs (sha256, minio_ref, size_bytes)
+         VALUES ($1, 'mailblobs/' || $1, 10), ($2, 'mailblobs/' || $2, 10)",
+        &[&live_sha, &dead_sha],
+    )
+    .await?;
+    tx.batch_execute("INSERT INTO public.domains(name) VALUES ('baseline-gc.test')")
+        .await?;
+    tx.execute(
+        "INSERT INTO public.users (username, email, display_name, domain_id, password_hash, avatar_sha256)
+         SELECT 'baseline-gc', 'baseline-gc@baseline-gc.test', 'Fixture User', id, 'x', $1
+         FROM public.domains WHERE name='baseline-gc.test'",
+        &[&live_sha],
+    ).await?;
 
-    let upgrade_res: Result<(), BoxError> = async {
-        parsed_url.set_path(&format!("/{temp_db_name}"));
-        let (sup_client, sup_conn) =
-            tokio_postgres::connect(parsed_url.as_str(), tokio_postgres::NoTls).await?;
-        tokio::spawn(async move {
-            let _ = sup_conn.await;
-        });
+    // This single owned fixture transaction carries the two role probes.
+    tx.batch_execute("SET LOCAL ROLE setjoin_owner").await?;
+    let flags = tx
+        .query_one(
+            "SELECT NOT (rolsuper OR rolbypassrls)
+         FROM pg_roles WHERE rolname=current_user AND current_user='setjoin_owner'",
+            &[],
+        )
+        .await?;
+    assert!(flags.get::<_, bool>(0));
+    let hashes: Vec<String> = tx
+        .query(
+            "SELECT sha256::text FROM public.blob_live_catalog() WHERE sha256 IN ($1, $2)",
+            &[&live_sha, &dead_sha],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        hashes,
+        [live_sha],
+        "catalog must exclude unreferenced blobs"
+    );
 
-        // Load pre-pass provision-roles.sql + V001..V292 + post-pass provision-roles.sql
-        // via `psql` (V001__baseline.sql uses psql-formatted DDL/seed), mirroring load-test-schema.sh.
-        let psql_bin = if std::path::Path::new("/Users/cat/.local/pg17/bin/psql").is_file() {
-            "/Users/cat/.local/pg17/bin/psql"
-        } else {
-            "psql"
-        };
-        let run_psql = |file: &std::path::Path| -> Result<(), BoxError> {
-            let out = std::process::Command::new(psql_bin)
-                .arg(parsed_url.as_str())
-                .arg("-q")
-                .arg("-v")
-                .arg("ON_ERROR_STOP=1")
-                .arg("-f")
-                .arg(file)
-                .output()
-                .map_err(|e| format!("spawn {psql_bin} for {}: {e}", file.display()))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "psql {} failed: {}",
-                    file.display(),
-                    String::from_utf8_lossy(&out.stderr)
-                )
-                .into());
-            }
-            Ok(())
-        };
+    tx.batch_execute("SET LOCAL ROLE setjoin_app").await?;
+    let denied = tx
+        .query("SELECT * FROM public.blob_live_catalog()", &[])
+        .await
+        .expect_err("setjoin_app must be denied blob_live_catalog");
+    assert_eq!(denied.code().map(|code| code.code()), Some("42501"));
+    tx.rollback().await?;
 
-        run_psql(&provision_sql)?;
-
-        let mut migrations: Vec<(u32, String, std::path::PathBuf)> = Vec::new();
-        for entry in std::fs::read_dir(&schema_dir)? {
-            let path = entry?.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if let Some(rest) = name.strip_prefix('V') {
-                if let Some((num_str, _)) = rest.split_once("__") {
-                    if let Ok(ver) = num_str.parse::<u32>() {
-                        if ver <= 292 {
-                            migrations.push((ver, name.to_owned(), path));
-                        }
-                    }
-                }
-            }
-        }
-        migrations.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        assert!(
-            migrations.last().is_some_and(|(v, _, _)| *v == 292),
-            "expected V292 as last pre-upgrade migration"
-        );
-        for (_ver, _name, path) in &migrations {
-            run_psql(path)?;
-        }
-        run_psql(&provision_sql)?;
-        sup_client
-            .batch_execute(
-                "ALTER ROLE setjoin_owner NOSUPERUSER NOBYPASSRLS; \
-                 ALTER SCHEMA public OWNER TO setjoin_owner; \
-                 GRANT setjoin_worker TO setjoin_owner; \
-                 DO $$ \
-                 DECLARE r record; \
-                 BEGIN \
-                   FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP \
-                     EXECUTE format('ALTER TABLE public.%I OWNER TO setjoin_owner', r.tablename); \
-                   END LOOP; \
-                   FOR r IN SELECT oid::regprocedure AS sig FROM pg_proc \
-                             WHERE pronamespace = 'public'::regnamespace \
-                               AND NOT prosecdef \
-                               AND pg_get_userbyid(proowner) <> 'setjoin_worker' LOOP \
-                     EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_owner', r.sig); \
-                   END LOOP; \
-                 END $$;",
-            )
-            .await?;
-
-        // Snapshot pre-V293 non-V293 SECURITY DEFINER owners to prove 0 drift.
-        sup_client
-            .batch_execute(
-                "CREATE TEMP TABLE pre_secdef AS \
-                 SELECT oid::regprocedure::text AS sig, pg_get_userbyid(proowner) AS owner \
-                   FROM pg_proc \
-                  WHERE pronamespace = 'public'::regnamespace AND prosecdef;",
-            )
-            .await?;
-
-        // Seed a live avatar blob + unreferenced blob on V292 schema.
-        let live_sha = sha("v289-upg-live-avatar");
-        let dead_sha = sha("v289-upg-dead-blob");
-        sup_client
-            .execute(
-                "INSERT INTO public.blobs (sha256, minio_ref, size_bytes) \
-                 VALUES ($1, $2, 10), ($3, $4, 10)",
-                &[
-                    &live_sha,
-                    &format!("mailblobs/{live_sha}"),
-                    &dead_sha,
-                    &format!("mailblobs/{dead_sha}"),
-                ],
-            )
-            .await?;
-        sup_client
-            .execute(
-                "INSERT INTO public.domains (name) VALUES ('v289upg.test') ON CONFLICT DO NOTHING",
-                &[],
-            )
-            .await?;
-        sup_client
-            .execute(
-                "INSERT INTO public.users (username, email, display_name, domain_id, password_hash, avatar_sha256) \
-                 SELECT 'upg', 'upg@v289upg.test', 'Upgrade User', id, 'x', $1 FROM public.domains WHERE name = 'v289upg.test'",
-                &[&live_sha],
-            )
-            .await?;
-
-        // Apply ONLY V293 as non-superuser setjoin_owner (NOSUPERUSER NOBYPASSRLS)!
-        sup_client.batch_execute("SET ROLE setjoin_owner;").await?;
-        let owner_flags = sup_client
-            .query_one(
-                "SELECT current_user::text, rolsuper, rolbypassrls \
-                   FROM pg_roles WHERE rolname = current_user",
-                &[],
-            )
-            .await?;
-        assert_eq!(owner_flags.get::<_, String>(0), "setjoin_owner");
-        assert!(!owner_flags.get::<_, bool>(1), "setjoin_owner must be NOSUPERUSER");
-        assert!(!owner_flags.get::<_, bool>(2), "setjoin_owner must be NOBYPASSRLS");
-
-        let v289_sql = std::fs::read_to_string(&v289_path)?;
-        sup_client.batch_execute(&v289_sql).await?;
-
-        // Verify blob_live_catalog() works as non-superuser setjoin_owner!
-        let live_cnt: i64 = sup_client
-            .query_one(
-                "SELECT count(*) FROM public.blob_live_catalog() WHERE sha256 = $1",
-                &[&live_sha],
-            )
-            .await?
-            .get(0);
-        let dead_cnt: i64 = sup_client
-            .query_one(
-                "SELECT count(*) FROM public.blob_live_catalog() WHERE sha256 = $1",
-                &[&dead_sha],
-            )
-            .await?
-            .get(0);
-        assert_eq!(live_cnt, 1, "setjoin_owner must see live blob in blob_live_catalog()");
-        assert_eq!(dead_cnt, 0, "blob_live_catalog() must exclude unreferenced blob");
-
-        // Verify setjoin_app is denied blob_live_catalog() with 42501.
-        sup_client.batch_execute("RESET ROLE; SET ROLE setjoin_app;").await?;
-        let app_err = sup_client
-            .query("SELECT * FROM public.blob_live_catalog()", &[])
-            .await
-            .expect_err("setjoin_app must be denied blob_live_catalog()");
-        assert_eq!(
-            app_err.code().map(|c| c.code()),
-            Some("42501"),
-            "expected SQLSTATE 42501 for setjoin_app"
-        );
-        sup_client.batch_execute("RESET ROLE;").await?;
-
-        // Verify V293 invariants: mode=live, ref_count dropped, blob_cleanup_queue dropped, 0 secdef drift.
-        let mode: String = sup_client
-            .query_one("SELECT mode FROM public.blob_gc_config WHERE id = 1", &[])
-            .await?
-            .get(0);
-        assert_eq!(mode, "live", "V293 must flip blob_gc_config.mode to live");
-        let ref_count_cols: i64 = sup_client
-            .query_one(
-                "SELECT count(*) FROM information_schema.columns \
-                  WHERE table_schema = 'public' AND table_name = 'blobs' AND column_name = 'ref_count'",
-                &[],
-            )
-            .await?
-            .get(0);
-        assert_eq!(ref_count_cols, 0, "blobs.ref_count must be dropped");
-        let queue_exists: bool = sup_client
-            .query_one("SELECT to_regclass('public.blob_cleanup_queue') IS NOT NULL", &[])
-            .await?
-            .get(0);
-        assert!(!queue_exists, "blob_cleanup_queue must be dropped");
-
-        let drifted: i64 = sup_client
-            .query_one(
-                "SELECT count(*) FROM pre_secdef pre \
-                   JOIN pg_proc p ON p.oid::regprocedure::text = pre.sig \
-                  WHERE pg_get_userbyid(p.proowner) <> pre.owner",
-                &[],
-            )
-            .await?
-            .get(0);
-        assert_eq!(drifted, 0, "V293 must produce 0 other_secdef_drifted rows");
-        Ok(())
-    }
-    .await;
-
-    let _ = maint
-        .batch_execute(&format!(
-            "DROP DATABASE IF EXISTS {temp_db_name} WITH (FORCE)"
-        ))
-        .await;
-    upgrade_res?;
-
-    // Part 2: Versioned abandoned staging sweep (hidden old version + delete marker >24h)
     let stale_staging_key = "tmp/blob-upload/0123456789abcdef0123456789abcdef";
     let deleted_staging_versions = Arc::new(Mutex::new(Vec::<String>::new()));
     let dsv_s = deleted_staging_versions.clone();

@@ -1,7 +1,7 @@
 -- pgTAP for V284 rust_operation_receipts retention & privilege hardening (#473).
 --
 -- Covers:
---   1. Index idx_rust_operation_receipts_committed_at, migration 284, function
+--   1. Index idx_rust_operation_receipts_committed_at, worker grants, function
 --      signature, SECURITY INVOKER posture, search_path = pg_catalog, public.
 --   2. Privilege posture: setjoin_app has SELECT/INSERT only (NO UPDATE/DELETE
 --      on table, NO EXECUTE on prune_rust_operation_receipts); setjoin_worker
@@ -31,10 +31,9 @@ SELECT has_function(
     ARRAY['integer'],
     'V284: prune_rust_operation_receipts(integer) exists'
 );
-SELECT ok(
-    EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = 284),
-    'V284: migration 284 recorded in schema_migrations'
-);
+SELECT ok(has_function_privilege('setjoin_worker', 'public.prune_rust_operation_receipts(integer)', 'EXECUTE')
+          AND NOT has_function_privilege('setjoin_app', 'public.prune_rust_operation_receipts(integer)', 'EXECUTE'),
+          'prune_rust_operation_receipts(integer) permits worker execution and denies the request role');
 SELECT is(
     (SELECT prosecdef FROM pg_proc
       WHERE oid = 'public.prune_rust_operation_receipts(integer)'::regprocedure),

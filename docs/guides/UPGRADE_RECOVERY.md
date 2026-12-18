@@ -62,24 +62,20 @@ service, database and release records before any forward repair or
 coordinated restore. A healthy status from the service manager alone
 cannot resolve the discrepancy.
 
-### Before crossing V336
+### Schema lineage
 
-Disable legacy execution, reconcile the last local journal event against
-the database and resolve all active intents and pending upgrade approvals.
-Include work requiring recovery. Preserve an independent copy of historical
-events and audit records before retirement. The first adoption requires a
-reviewed `legacySources` entry (`sourceReleaseId`, `schemaVersion` in
-`[schemaFloor, min(336, schemaVersion)]`, and unique `treeSha256`) in the
-signed `release.json` matching the pre-package installation tree, a
-qualified dedicated DDL owner and fresh proof. If the active installation
-lacks `release.json` and is not listed in `legacySources`, admission refuses
-it as an unqualified pre-package source. On a legacy source use the
-authenticated candidate CLI with
-`mailctl backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"`.
-The host checks predecessor inactivity before and after disabling the legacy
-unit, preserves evidence and removes its executable and obsolete credentials
-after provisioning. Preserve the original recovery keys, backup identities
-and client trust. Never drop a shared cluster role as a local cleanup step.
+Only packages from the [current V001](SCHEMA_BASELINE.md) can share a
+transition. The signed release must match the baseline bytes, installed
+migration prefix and release evidence. A version number of 1 is ambiguous
+without the owner-controlled catalog marker. Old test installations and
+unverified bootstrap trees have no signed upgrade path. Stop before changing
+the running generation, and keep the original media and records intact.
+
+If you must investigate a historical installation, use its own
+[pre-cut recovery instructions](https://github.com/setjoin/setjoin/blob/2d008a3638f2397aa47d4c6f0a70f0ddad461797/docs/guides/UPGRADE_RECOVERY.md).
+These cover client staging, HR receipts, legal holds and pending updater
+decisions. Never replay a historical retirement migration against the new
+schema or manually relabel an old backup.
 
 ### Application data recovery
 
@@ -111,56 +107,9 @@ traffic. `mailctl restore` operates on its supported backup format. The
 pre-upgrade manifest binds a custom database dump for `pg_restore` and
 separate objects and keys. Verify all components.
 
-### Before crossing V333
-
-1. Disable intake on the old release. Restrict operator access and preserve a
-   verified, independently restorable copy of the old database, object store,
-   protected configuration and applicable incident or legal records.
-2. On that release, finish incident decisions and close incidents. Settle open
-   uploads, run terminal cleanup until every staged chunk is gone, then stop
-   old writers and workers. A closed incident alone does not prove cleanup.
-   After the drain, remove only `mail-recovery-cleanup` from the comma-separated
-   `RUST_WORKERS_ON` in the upgrade configuration. Check the resulting service
-   environment before restart. The installer carries old settings forward and
-   the new worker rejects the retired selector. Preserve every other worker
-   and the Exchange signing configuration.
-3. Reconcile object inventory and verify every accepted message and attachment.
-   V333 checks database references and disposition under lock. It cannot read
-   object bytes. An archive for held data requires the records owner's review.
-4. If the upgrade refuses a hold, an active lease, outstanding work, unresolved
-   history, missing references or an unexpected dependency, preserve the old
-   release and investigate. Do not bypass the check, remove a hold, edit the
-   migration ledger or delete objects to get through it.
-5. Run `setjoinctl upgrade` during the authorized maintenance window.
-   V333 removes the closed incident ledger and client-only staging state,
-   revokes the retired permission and removes its schedule. It preserves accepted
-   mail, shared attachments, the installation and timeline UUIDs and application
-   restore evidence. Recheck those records before starting the new service.
-   Object reclamation belongs to normal reference-aware garbage collection.
-
-### Before crossing V334
-
-1. On the old release, stop accepting HR leave and expense requests. Resolve
-   pending approvals and failed applications with the records owner. Only
-   applied, denied, cancelled, expired and skipped requests can be archived.
-   Keep the original decisions, audit history and applicable legal holds.
-2. Stop writers, notification drains and blob GC. Verify an independent
-   backup and restore, including every receipt's size and SHA-256 against the
-   actual object. SQL checks references and row images. It cannot read object
-   bytes. Preserve the original installation if any receipt is unavailable.
-3. Apply the migration through the maintenance command. It archives terminal
-   requests and decisions, policies, receipts, matching queued notifications
-   and the retired configuration. The transaction refuses inconsistent links,
-   ambiguous approval events, dependent workflows and an inventory above
-   25,000 records or 64 MiB of serialized row images. On refusal, retain the
-   previous installation. Reconcile the inventory or agree on a supervised
-   export and verification plan with the records owner before retrying.
-4. Compare counts, source keys, digests and receipt references in the
-   restricted archive against the pre-upgrade inventory. Rehearse restore
-   with those records present. Verify unrelated governance approvals and
-   feature settings, then restart. The worker can read archived records.
-   End users cannot download files through retired approvals. Keep the
-   retained copies until authorized disposition under the applicable policy.
+For an installation from before the cut, keep the database, blob store,
+configuration, audit evidence and prior binaries together. Any recovery
+must use the matching catalog and the original authorized tools.
 
 ## Verification before leaving recovery
 

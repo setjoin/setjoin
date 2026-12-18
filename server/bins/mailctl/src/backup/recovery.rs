@@ -197,40 +197,19 @@ pub(crate) async fn worker(tx: &setjoin_pg::operator::OperatorSnapshot<'_>) -> R
     }
     Ok(())
 }
-async fn snapshot(
-    opts: &Opts,
-    legacy: bool,
-    dump: &Path,
-    list: &Path,
-) -> Result<Snapshot, Failure> {
-    let mut db = OperatorConnection::connect_password(&opts.dsn, &opts.password)
+async fn backup_connection(opts: &Opts) -> Result<OperatorConnection, Failure> {
+    OperatorConnection::connect_password(&opts.dsn, &opts.password)
         .await
-        .map_err(|e| format!("connect direct backup database: {e}"))?;
-    let tx = db
-        .backup_snapshot()
-        .await
-        .map_err(|e| format!("begin recovery snapshot: {e}"))?;
-    worker(&tx).await?;
-    let exported: String = tx
-        .query("SELECT pg_export_snapshot()", &[])
-        .await
-        .map_err(|e| format!("export PostgreSQL snapshot: {e}"))?[0]
-        .get(0);
-    let sql = if legacy {
-        "SELECT id->>'installationId',id->>'timelineId' FROM public.upgrade_recovery_identity_read() AS r(id)"
-    } else {
-        "SELECT installation_id::text,timeline_id::text FROM public.installation_identity_read()"
-    };
-    let identity = tx.query(sql, &[]).await?;
-    let [identity] = identity.as_slice() else {
-        return Err("missing backup identity".into());
-    };
-    let versions = tx
-        .query(
-            "SELECT version FROM public.schema_migrations ORDER BY version",
-            &[],
-        )
-        .await?
+        .map_err(|e| format!("connect direct backup database: {e}").into())
+}
+
+async fn backup_schema(
+    tx: &setjoin_pg::operator::OperatorSnapshot<'_>,
+    expected: i32,
+) -> Result<(), Failure> {
+    worker(tx).await?;
+    let rows = tx.query(setjoin_schema::SCHEMA_LEDGER_SQL, &[]).await?;
+    let versions = rows
         .iter()
         .map(|r| r.try_get::<_, i32>(0))
         .collect::<Result<Vec<_>, _>>()
@@ -238,9 +217,38 @@ async fn snapshot(
     let schema = setjoin_schema::compare_ledger(&versions)
         .map_err(|e| e.to_string())?
         .current;
-    if (schema < 336) != legacy {
-        return Err("unexpected backup source schema".into());
+    let marker = rows
+        .first()
+        .ok_or("missing backup ledger")?
+        .try_get(1)
+        .map_err(|_| "invalid backup schema marker")?;
+    setjoin_schema::verify_generation(marker).map_err(|e| e.to_string())?;
+    if schema != expected {
+        return Err(
+            "operator DSN and authenticated server resolve to different recovery context".into(),
+        );
     }
+    Ok(())
+}
+
+async fn snapshot(opts: &Opts, dump: &Path, list: &Path, schema: i32) -> Result<Snapshot, Failure> {
+    let mut db = backup_connection(opts).await?;
+    let tx = db
+        .backup_snapshot()
+        .await
+        .map_err(|e| format!("begin recovery snapshot: {e}"))?;
+    backup_schema(&tx, schema).await?;
+    let exported: String = tx
+        .query("SELECT pg_export_snapshot()", &[])
+        .await
+        .map_err(|e| format!("export PostgreSQL snapshot: {e}"))?[0]
+        .get(0);
+    let identity = tx
+        .query("SELECT installation_id::text,timeline_id::text FROM public.installation_identity_read()", &[])
+        .await?;
+    let [identity] = identity.as_slice() else {
+        return Err("missing backup identity".into());
+    };
     let users: i64 = tx
         .query("SELECT count(*) FROM users", &[])
         .await
@@ -593,6 +601,13 @@ pub(super) fn run(
     binary("pg_dump")?;
     binary("pg_restore")?;
     let start = Instant::now();
+    rt.block_on(async {
+        let mut db = backup_connection(&opts).await?;
+        let tx = db.backup_snapshot().await?;
+        backup_schema(&tx, schema).await?;
+        tx.commit().await?;
+        Ok::<(), Failure>(())
+    })?;
     let created = api
         .with_headers(
             "POST",
@@ -666,7 +681,7 @@ pub(super) fn run(
         .block_on(async {
             tokio::time::timeout(
                 opts.timeout.saturating_sub(start.elapsed()),
-                snapshot(&opts, op.legacy(), &dump.path, &list.path),
+                snapshot(&opts, &dump.path, &list.path, schema),
             )
             .await
         })
@@ -722,7 +737,7 @@ pub(super) fn run(
         Ok::<_, Failure>(components)
     })?;
     let m = Manifest {
-        version: 1,
+        version: format::MANIFEST_VERSION,
         recovery_set_id: set_id,
         installation_id: snapshot.installation,
         timeline_id: snapshot.timeline,

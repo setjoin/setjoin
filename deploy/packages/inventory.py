@@ -39,6 +39,7 @@ ASSETS = SCRIPTS | {
     for name in ("asr-bot", "sfu", "valkey", "egress", "funasr", "tls-export")
 } | {"deploy/setjoin-tls-export.path.template"}
 MIGRATION = re.compile(r"sql/dbschema/V([0-9]+)__[A-Za-z0-9_]+\.sql")
+BASELINE = "V001__baseline.sql"
 STATIC = "static-representations.v1.json"
 
 
@@ -220,7 +221,12 @@ def migrations(files, floor, reviewed):
             number = int(match[1])
             require(0 < number < 2**31 and number not in catalog, "bad migration number")
             catalog[number] = (name.split("/")[-1], file["sha256"])
-    require(type(floor) is int and floor in catalog and 1 in catalog, "bad schema floor")
+    require(type(floor) is int and floor == 1, "bad schema floor")
+    require(catalog.get(1, (None,))[0] == BASELINE, "missing canonical baseline")
+    require(
+        all(number == expected for expected, number in enumerate(sorted(catalog), 1)),
+        "migration catalog is not contiguous",
+    )
     records = []
     for number, (name, sha) in sorted(catalog.items()):
         if number <= floor:
@@ -234,30 +240,6 @@ def migrations(files, floor, reviewed):
         records.append({"version": number, "file": name, **review})
     require(len(records) == len(reviewed), "unexpected migration review")
     return max(catalog), records
-
-
-def validate_legacy_sources(release):
-    sources = release["legacySources"]
-    require(type(sources) is list, "invalid legacy sources")
-    floor = release["schemaFloor"]
-    limit = min(336, release["schemaVersion"])
-    trees = set()
-    for item in sources:
-        fields(item, "sourceReleaseId schemaVersion treeSha256")
-        source_id = item["sourceReleaseId"]
-        schema = item["schemaVersion"]
-        tree = item["treeSha256"]
-        require(
-            type(source_id) is str
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", source_id)
-            and type(schema) is int
-            and floor <= schema <= limit
-            and type(tree) is str
-            and re.fullmatch(r"[a-f0-9]{64}", tree)
-            and tree not in trees,
-            "invalid legacy source",
-        )
-        trees.add(tree)
 
 
 def validate(release, advisory, arch, channel):
@@ -292,7 +274,7 @@ def validate(release, advisory, arch, channel):
     reserve = release["minimumFreeBytes"]
     require(type(reserve) is int and 0 <= reserve < 2**64, "bad space reserve")
     validate_files(release)
-    validate_legacy_sources(release)
+    require(release["legacySources"] == [], "legacy sources are unsupported")
     require(
         advisory == advisory_for(release, channel),
         "advisory identity mismatch",

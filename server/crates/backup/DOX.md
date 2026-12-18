@@ -79,14 +79,17 @@ blobs, keys and configuration. Rehearse on an isolated target.
 `Platform snapshot` records an operator attestation.
 
 `recovery::verify_for_context(store, keys, expected, now)` returns a
-`VerifiedSet` only after authenticating the ordered v1 HMAC envelope at
+`VerifiedSet` only after authenticating the ordered v2 HMAC envelope at
 `recovery-sets/<uuid>/manifest.json`. Publish that object last. Bind the
 canonical UUID, installation, timeline, source release, schema, protected
-key identity and fingerprint, and any registered manifest digest. Check
+key identity and fingerprint, and any registered manifest digest. The v2
+envelope binds recovery to the current schema generation. A pre-GA envelope
+fails even if it has a valid HMAC and the same numeric schema version. Check
 the dump, restore list, feature digest, counts and representative IDs,
 protected configuration, immutable inventory and every blob's bytes.
 The CLI owns the exported snapshot, key acquisition, registration and
-comparison with PostgreSQL timestamps. Verification needs no database.
+comparison with PostgreSQL timestamps. Creation checks the generation and
+complete ledger from the same worker snapshot as the dump. Verification needs no database.
 
 Require `createdAt <= now < expiresAt <= createdAt + 24h` and elapsed age
 strictly below 24 hours. Reject invalid clocks and any future creation.

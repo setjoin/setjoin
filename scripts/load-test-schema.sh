@@ -1,43 +1,12 @@
 #!/usr/bin/env bash
-# ──────────────────────────────────────────────────────────────────────────
-# load-test-schema.sh — build the complete Setjoin schema in a freshly
-# recreated database for pgTAP.
-#
-# POST-COLLAPSE (ARCH-007): provision roles, then load in this order:
-#   1. V001__baseline.sql   — the whole combined schema (tables + types +
-#                             sequences + indexes + constraints + triggers +
-#                             trigger functions + the 123 deferred ADD-FK),
-#                             reducers STRIPPED, plus the SEED DATA (system_config,
-#                             feature_toggles, admin_permissions, … ) and the
-#                             schema_migrations baseline row (version=1),
-#                             followed by forward migrations from sql/dbschema/.
-#   2. reducers (fixed-point) — all sql/reducers/*.sql in a single fixed
-#                             point (reload-reducers.sh retries any file
-#                             that fails until an iteration adds zero new
-#                             successes — resolves forward refs of any depth
-#                             in one call). Reducers stay the canonical
-#                             CREATE OR REPLACE source in reducers/.
-#   3. _fixtures.sql         — pgTAP fixture helpers (test DB only).
-#   4. provision-roles.sql   — reapply grants to all loaded objects.
-#
-# The pre-collapse dual-source tree (authserver V000–V009 + schema/, mailserver
-# V002..V092 + schema/) is ARCHIVED under sql/_archive/
-# (non-executed, provenance only) — its end-state structure + seed lives in the
-# baseline. See docs/adr/ARCH-007-schema-baseline-collapse.md.
+# Build the combined PostgreSQL schema in a disposable test database.
+# Provision cluster roles, bootstrap V001 with its canonical dependencies,
+# apply the forward catalog, replay reducers, load test helpers, then grant.
 #
 # Usage:
-#   bash scripts/load-test-schema.sh                 # → mailserver_test
-#   DB_NAME=foo bash scripts/load-test-schema.sh     # → custom db
-#   bash scripts/load-test-schema.sh --preflight-only  # ARCH-007 input validation
-#                          only: refuses archived SQL before ANY database
-#                          contact (used by check-archive-exclusion-selftest.sh)
-#   bash scripts/load-test-schema.sh && \
-#     pg_prove -h 127.0.0.1 -p 5432 -U mail -d mailserver_test sql/tests/*.pg
-#
-# Test-only input-root overrides (self-test case C): MIGRATIONS_ROOT relocates
-# the dbschema migration inputs, REDUCERS_ROOT the reducer tree (mirrors
-# reload-reducers.sh). Unset → the repo ROOT.
-# ──────────────────────────────────────────────────────────────────────────
+#   bash scripts/load-test-schema.sh
+#   DB_NAME=mailserver_determinism_a bash scripts/load-test-schema.sh
+#   bash scripts/load-test-schema.sh --preflight-only   # no DB contact
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,98 +31,86 @@ if [ "${ARCH_R2_TEST_MODE:-0}" != "1" ]; then
   esac
 fi
 
-# Test-only input-root overrides (see Usage above).
-MIGRATIONS_ROOT="${MIGRATIONS_ROOT:-$ROOT}"
-REDUCERS_ROOT="${REDUCERS_ROOT:-$ROOT}"
-
-# ── ARCHIVE PREFLIGHT (ARCH-007) — pure input validation, zero DB contact ──
-# This script's first SQL side effect is the destructive recreate block below
-# (DROP DATABASE … WITH (FORCE)). The preflight enumerates EVERY SQL file
-# input — the baseline, every forward migration, _fixtures.sql,
-# provision-roles.sql, and the reducer tree (re-checked here ahead of
-# reload-reducers.sh's own preflight) — and refuses, naming the offending
-# file, BEFORE the recreate block, so an accidentally archive-redirected input
-# can never reach a database. Both the literal path and its symlink-resolved
-# realpath must be free of /_archive/
-# (docs/adr/ARCH-007-schema-baseline-collapse.md).
-archive_guard_refuse() {
-  echo "✗ refusing to execute archived SQL — non-executed provenance: $1" >&2
-  echo "  archived trees under */sql/_archive/ are provenance only; every loader" >&2
-  echo "  rejects them (ARCH-007: docs/adr/ARCH-007-schema-baseline-collapse.md)." >&2
-  exit 1
-}
-
-archive_guard_check_one() {
-  local rp
-  rp="$(realpath "$1" 2>/dev/null)" || rp=""
-  [ -n "$rp" ] || rp="$1"
-  case "$1" in
-    */_archive/*) archive_guard_refuse "$1" ;;
-  esac
-  case "$rp" in
-    */_archive/*) archive_guard_refuse "$rp" ;;
-  esac
-}
-
-archive_preflight() {
-  local f
-  # Direct `-f` inputs: provision-roles (pre+post pass), baseline, fixtures.
-  for f in \
-    "$ROOT/scripts/provision-roles.sql" \
-    "$MIGRATIONS_ROOT/sql/dbschema/V001__baseline.sql" \
-    "$ROOT/sql/tests/_fixtures.sql"; do
-    [ -e "$f" ] || continue # a missing input fails later at its own step
-    archive_guard_check_one "$f"
+# No inputs are selected from another checkout. In particular, V001's
+# script-relative reducer dependencies and the final replay must agree.
+export REDUCERS_ROOT="$ROOT"
+schema_preflight() {
+  local LC_ALL=C f base version idx sql="$ROOT/sql"
+  local -a catalog=()
+  for f in "$sql" "$sql/dbschema" "$sql/tests"; do
+    if [[ ! -d "$f" || -L "$f" ]]; then
+      echo "Missing or linked SQL directory: $f" >&2
+      return 1
+    fi
   done
-  # The forward-migration selection (same glob as the apply loop below).
-  # shellcheck disable=SC2012
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    archive_guard_check_one "$f"
-  done < <(LC_ALL=C ls "$MIGRATIONS_ROOT/sql/dbschema"/V[0-9]*__*.sql 2>/dev/null | LC_ALL=C sort)
-  # Keep the preflight selection for the post-load manifest check.
-  REDUCER_MANIFEST_FILES=()
-  for f in "$REDUCERS_ROOT/sql/reducers/"*.sql; do
-    [[ -e "$f" || -L "$f" ]] || continue
-    archive_guard_check_one "$f"
-    REDUCER_MANIFEST_FILES+=("$f")
+  for f in "$ROOT/scripts/provision-roles.sql" "$sql/tests/_fixtures.sql" "$sql/dbschema/V001__baseline.sql"; do
+    if [[ ! -f "$f" || -L "$f" ]]; then
+      echo "Expected an ordinary bootstrap input: $f" >&2
+      return 1
+    fi
   done
-  if [ "${#REDUCER_MANIFEST_FILES[@]}" -eq 0 ]; then
-    echo "    ✗ no *.sql files found in $REDUCERS_ROOT/sql/reducers — refusing an empty load" >&2
-    exit 1
-  fi
+  bash "$ROOT/scripts/reload-reducers.sh" --preflight-only || return 1
+  REDUCER_MANIFEST_FILES=("$sql/reducers/"*.sql)
+  for f in "$sql/dbschema/"V*.sql; do
+    base="${f##*/}"
+    if [[ ! -f "$f" || -L "$f" || ! "$base" =~ ^V([0-9]{3,9})__[a-zA-Z0-9_]+\.sql$ ]]; then
+      echo "Invalid migration path: $f" >&2
+      return 1
+    fi
+    version=$((10#${BASH_REMATCH[1]}))
+    if ((version == 0)) || [[ -n "${catalog[version]:-}" ]]; then
+      echo "Duplicate or invalid migration: $base" >&2
+      return 1
+    fi
+    catalog[version]="$f"
+  done
+  MIGRATIONS=()
+  for ((idx = 1; idx <= ${#catalog[@]}; idx++)); do
+    if [[ -z "${catalog[idx]:-}" ]]; then
+      echo "Missing migration version $idx" >&2
+      return 1
+    fi
+    MIGRATIONS+=("${catalog[idx]}")
+  done
+  # Check every literal script-relative include before recreating a database.
+  local line dependency
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*\\ ]]; then
+      if [[ "$line" == '\.' || "$line" =~ ^\\(un)?restrict[[:space:]][A-Za-z0-9]+$ ]]; then
+        continue
+      fi
+      if [[ ! "$line" =~ ^\\ir[[:space:]]\.\./reducers/([a-zA-Z0-9_]+\.sql)$ ]]; then
+        echo "Unexpected V001 metacommand: $line" >&2
+        return 1
+      fi
+      dependency="$sql/reducers/${BASH_REMATCH[1]}"
+      if [[ ! -f "$dependency" || -L "$dependency" ]]; then
+        echo "Missing or linked V001 dependency: $dependency" >&2
+        return 1
+      fi
+    fi
+  done < "$sql/dbschema/V001__baseline.sql"
 }
 
-# Self-test entry: run ONLY the preflight (pure; no psql, not even the
-# DB-validation helper below) and exit — the full loader is never executed
-# against a real cluster by the self-test.
-if [ "${1:-}" = "--preflight-only" ]; then
-  archive_preflight
-  echo "==> archive preflight clean (no database contact made)."
+schema_preflight || exit 1
+if [[ "${1:-}" == --preflight-only ]]; then
+  echo "==> Schema inputs checked (no database contact made)."
   exit 0
 fi
 
 source "$ROOT/scripts/ci/architecture-r2-test-db.sh"
 architecture_r2_validate_test_db || exit $?
 
-# ARCH-007 preflight: MUST sit between the (pure) validation above and the
-# destructive recreate below — on an archived input the refusal fires before
-# DROP/CREATE with zero database side effects.
-archive_preflight
-
 export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-15}"
 PG_NO_PROMPT=""
 [ "${PG_ALLOW_PROMPT:-0}" = "1" ] || PG_NO_PROMPT="-w"
 PG_OPTS="-h $DB_HOST -p $DB_PORT -U $DB_USER${PG_NO_PROMPT:+ $PG_NO_PROMPT}"
-PG="psql $PG_OPTS -d $DB_NAME -v ON_ERROR_STOP=1 -q"
+PG="psql -X $PG_OPTS -d $DB_NAME -v ON_ERROR_STOP=1 -q"
 
 fail=0
 
-# provision-roles.sql is idempotent and safe on an empty DB (GRANT ON ALL TABLES
-# with zero tables is a no-op). It runs TWICE: once before the baseline so the
-# cluster-global roles EXIST when forward migrations reference them (V017+ do —
-# a fresh cluster, e.g. a CI service container, has no roles), and once at 4/4
-# so the GRANTs cover every table the load created. Retries: see the 4/4 comment.
+# Provision cluster roles before V001, test the installer's immediate grants
+# before reducer replay, then grant access to the complete set after fixtures.
 provision_roles() {
   local prov_log prov_ok attempt
   prov_log="$(mktemp)"
@@ -181,7 +138,7 @@ echo "==> Recreating database: $DB_NAME"
 # (:"db_name" / :'db_name') — the repository rule forbids concatenating input
 # into SQL, and the shell-side name guard (where a lane wires one) is defense
 # in depth, not the rule's satisfaction.
-if ! psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" <<'SQL' >/dev/null; then
+if ! psql -X $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" <<'SQL' >/dev/null; then
 DROP DATABASE IF EXISTS :"db_name" WITH (FORCE);
 CREATE DATABASE :"db_name" OWNER :"db_user" TEMPLATE template0;
 SQL
@@ -203,49 +160,22 @@ $PG -c "CREATE EXTENSION IF NOT EXISTS pgtap;" >/dev/null 2>&1 || echo "    (pgt
 echo "==> 0/4 native-RLS roles (pre-pass — forward migrations reference setjoin_app)"
 provision_roles
 
-echo "==> 1/4 baseline (V001__baseline.sql — combined schema + seed) + forward migrations (V002+)"
-(cd "$MIGRATIONS_ROOT/sql/dbschema" && $PG -f V001__baseline.sql) &&
-  echo "    OK V001__baseline.sql" || {
-  echo "    FAIL (V001__baseline.sql must load clean)"
-  fail=1
-}
+echo "==> 1/4 V001 baseline and forward migrations"
+if ((fail)); then exit 1; fi
+for mig in "${MIGRATIONS[@]}"; do
+  base="${mig##*/}"
+  if ! $PG --single-transaction -f "$mig"; then
+    echo "    FAIL ($base — schema must load cleanly)" >&2
+    exit 1
+  fi
+  echo "    OK $base"
+done
 
-# ── Forward-migration apply step (RLS-flip Wave 0) ─────────────────────────
-# V001 is the FROZEN collapse snapshot; ALL new schema is V002+ forward
-# migrations applied ON TOP, in LC_ALL=C sort order (the order the dedup guard
-# pins), AFTER V001 (which seeds schema_migrations) and BEFORE the reducer reload
-# (every flip artifact is schema-only; reducers are CREATE OR REPLACE re-run after).
-# V001 is skipped here (already applied above). Each migration is expected to
-# INSERT its own schema_migrations row so MAX(version) advances.
-#
-# FAIL-LOUD (P1 harness contract): each apply runs under ON_ERROR_STOP=1 (PG), so
-# a SQL/parse error makes psql exit non-zero; we set fail=1 and NAME the file (the
-# same exit-code → fail propagation as the V001 / reducer / fixtures steps). The
-# subshell `( )` keeps the cd local; the && / || carries the verdict back out.
-# Only V001 itself FAILing aborts before this loop is meaningful; a later FAIL
-# here propagates to the fail=1 verdict (exit 1) at the end.
-if [ "$fail" -eq 0 ]; then
-  # LC_ALL=C sort over V<NNN>__*.sql, skip V001 (the baseline, already applied).
-  while IFS= read -r mig; do
-    [ -n "$mig" ] || continue
-    base="$(basename "$mig")"
-    case "$base" in
-      V001__*) continue ;;
-    esac
-    # Starting at V333 the runner owns the migration transaction.
-    # Earlier scripts include their own framing and are immutable.
-    transaction=()
-    version="${base%%__*}"
-    if ((10#${version#V} >= 333)); then
-      transaction=(--single-transaction)
-    fi
-    (cd "$MIGRATIONS_ROOT/sql/dbschema" && $PG "${transaction[@]}" -f "$base") &&
-      echo "    OK $base" || {
-      echo "    FAIL ($base — forward migration must load clean)"
-      fail=1
-    }
-  done < <(LC_ALL=C ls "$MIGRATIONS_ROOT/sql/dbschema"/V[0-9]*__*.sql 2>/dev/null | LC_ALL=C sort)
-fi
+# The real installer grants privileges before transferring ownership. A
+# full reload here would mask missing functions referenced by those grants.
+echo "    Verifying installer grants before reducer replay"
+provision_roles
+if ((fail)); then exit 1; fi
 
 echo "==> 2/4 reducers (fixed-point load — resolves forward refs internally)"
 # reload-reducers.sh loads every reducer to a FIXED POINT in one call: a file

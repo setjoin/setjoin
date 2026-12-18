@@ -41,7 +41,6 @@ scripts/guards/check-changes-journal-coverage.sh
 scripts/guards/check-chat-hold-truth.sh
 scripts/guards/check-deploy-doc-currency-selftest.sh
 scripts/guards/check-deploy-doc-currency.sh
-scripts/guards/check-drive-acl-migration-chain.sh
 scripts/guards/check-drive-authorization-ledger.sh
 scripts/guards/check-e2e-seed-drift-selftest.sh
 scripts/guards/check-e2e-seed-drift.sh

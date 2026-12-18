@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { checkSqlProjection } from './exchange-replacement-registry.mjs';
 
 test('committed registry projections are deterministic and retain CJK labels', () => {
   const result = spawnSync(process.execPath, ['scripts/guards/exchange-replacement-registry.mjs', '--check'], { encoding: 'utf8' });
@@ -13,6 +14,48 @@ test('committed registry projections are deterministic and retain CJK labels', (
   assert.match(projection.capabilities[0].outcome.zh, /[\u3400-\u9fff]/u);
   assert.equal(new Set(projection.capabilities.map((item) => item.id)).size, projection.capabilities.length);
   assert.ok(projection.sourceDigest.match(/^[a-f0-9]{64}$/));
+});
+
+test('checks the complete projected seed in V001 and prints caller-framed SQL', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'exchange-registry-seed-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const projection = JSON.parse(readFileSync('config/exchange-replacement/generated/exchange-replacement-v1.json', 'utf8'));
+  const baseline = join(dir, 'V001__baseline.sql');
+  const seed = (data) => {
+    const escaped = JSON.stringify(data).replaceAll("'", "''");
+    return [
+      'INSERT INTO public.exchange_registry_snapshots (registry_version, source_digest, projection, installed_at)',
+      "VALUES (" + data.registryVersion + ", '" + data.sourceDigest + "', '" + escaped + "', transaction_timestamp());",
+      '',
+    ].join('\n');
+  };
+  const run = (mode) => spawnSync(process.execPath, ['scripts/guards/exchange-replacement-registry.mjs', mode], {
+    encoding: 'utf8',
+    env: { ...process.env, EXCHANGE_REPLACEMENT_SCHEMA_DIR: dir },
+  });
+  const reordered = Object.fromEntries(Object.entries(projection).reverse());
+  await writeFile(baseline, seed(reordered));
+  let result = run('--check');
+  assert.equal(result.status, 0, result.stderr);
+
+  await writeFile(baseline, seed({ ...reordered, capabilities: [] }));
+  result = run('--check');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /generated SQL projection drift at V001/);
+
+  const next = { ...reordered, registryVersion: 2 };
+  await writeFile(baseline, seed(next));
+  await assert.rejects(checkSqlProjection(next, dir), /expected one SQL projection row for registry version 2/);
+  const migration = join(dir, 'V002__registry_projection.sql');
+  await writeFile(migration, seed(next));
+  await checkSqlProjection(next, dir);
+  await writeFile(join(dir, 'V003__duplicate_projection.sql'), seed(next));
+  await assert.rejects(checkSqlProjection(next, dir), /expected one SQL projection row for registry version 2/);
+
+  result = run('--print-sql');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /INSERT INTO public\.exchange_registry_snapshots/);
+  assert.doesNotMatch(result.stdout, /schema_migrations|^BEGIN;|^COMMIT;/m);
 });
 
 test('compiler is fail-closed on unsupported mode', () => {
@@ -26,12 +69,12 @@ test('compiler is fail-closed on unsupported mode', () => {
 // command allowlist, so the compiler must fail closed on any mutant of the
 // version/type/version-contract invariants — a maintainer running `--write`
 // can never project an unvalidated catalog field.
-async function withMutatedSource(t, mutate) {
+async function withMutatedSource(t, mutate, mode = '--write') {
   const dir = await mkdtemp(join(tmpdir(), 'exchange-registry-mutant-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await cp('config/exchange-replacement', dir, { recursive: true });
   await mutate(dir);
-  return spawnSync(process.execPath, ['scripts/guards/exchange-replacement-registry.mjs', '--write'], {
+  return spawnSync(process.execPath, ['scripts/guards/exchange-replacement-registry.mjs', mode], {
     encoding: 'utf8',
     env: { ...process.env, EXCHANGE_REPLACEMENT_SOURCE_DIR: dir },
   });
@@ -65,6 +108,6 @@ for (const mutant of versionMutants) {
 }
 
 test('compiler accepts the committed sources unmutated', async (t) => {
-  const result = await withMutatedSource(t, async () => {});
+  const result = await withMutatedSource(t, async () => {}, '--print-sql');
   assert.equal(result.status, 0, result.stderr);
 });

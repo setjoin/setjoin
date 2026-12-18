@@ -51,6 +51,9 @@ The same guard enforces this.
 `.github/workflows/server-rust-lane.yml` (its `pgtap` job runs all `sql/tests/*.pg` suites and its `guards` job runs `scripts/run-guards.sh --known-red scripts/guards-known-red.txt`; both gate `aggregate`) runs only on GitHub-hosted `ubuntu-latest` runners (no
 self-hosted label) and, on the `main` merge queue, runs the FULL lane on `merge_group` and `workflow_dispatch`.
 Each queue entry has its own run. Without batching (the default) every entry runs the full lane on its own commit.
+The roots job also builds a separate V001–V003 schema fixture from a disposable
+snapshot and exercises real CLI application and signed rollback under the
+restricted database owner. Its result is required for the roots job to pass.
 With `LANE_QUEUE_BATCHING=1` (repo variable) and the ruleset on HEADGREEN, the `queue` job lets the entry with no
 later queued entry (the batch head) run the full lane on its commit, which contains every earlier entry, while each
 entry with a later queued entry waits: its run stays in progress, its queue job polls every 60 s and runs no lane.

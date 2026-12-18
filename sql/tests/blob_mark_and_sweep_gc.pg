@@ -7,14 +7,14 @@
 BEGIN;
 SELECT plan(79);
 
--- ── 1. Migration bookkeeping, V293 retirement, zero feature_toggles, FORCE RLS
-SELECT is(
-  (SELECT count(*)::int FROM public.schema_migrations WHERE version = 292),
-  1, 'schema_migrations records version 292');
+-- ── 1. GC access, refcount retirement, zero feature_toggles, FORCE RLS
+SELECT ok(has_function_privilege('setjoin_worker', 'public.blob_has_live_reference(text)', 'EXECUTE')
+          AND NOT has_function_privilege('setjoin_app', 'public.blob_has_live_reference(text)', 'EXECUTE'),
+          'blob_has_live_reference(text) permits worker execution and denies the request role');
 
-SELECT is(
-  (SELECT count(*)::int FROM public.schema_migrations WHERE version = 293),
-  1, 'schema_migrations records version 293');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity
+           FROM pg_class WHERE oid = 'public.blob_gc_config'::regclass),
+          'blob_gc_config enforces row-level security even for its owner');
 
 SELECT is(
   (SELECT mode FROM public.blob_gc_config WHERE id = 1),

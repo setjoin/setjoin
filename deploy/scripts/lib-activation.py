@@ -539,7 +539,37 @@ def activation_lock(state_dir, owner_uid, ancestry, present, controlled, require
         os.close(fd)
 
 
-def activate_locked(data, pending, active, dest, legacy, ops):
+def source_catalog(data, require):
+    require(
+        data.get("format") == "setjoin.package.v1"
+        and type(data.get("schemaFloor")) is int
+        and data["schemaFloor"] == 1
+        and type(data.get("schemaVersion")) is int
+        and 1 <= data["schemaVersion"] < 2**31
+        and data.get("legacySources") == [],
+        "unsupported package schema catalog",
+    )
+    catalog = {}
+    for entry in data["files"]:
+        match = re.fullmatch(r"sql/dbschema/V([0-9]+)__[A-Za-z0-9_]+\.sql", entry["path"])
+        if match:
+            version = int(match[1])
+            require(
+                version not in catalog and re.fullmatch("[0-9a-f]{64}", entry["sha256"]),
+                "invalid package migration identity",
+            )
+            catalog[version] = (entry["path"], entry["sha256"])
+    ordered = sorted(catalog)
+    require(
+        len(ordered) == data["schemaVersion"]
+        and all(version == expected for expected, version in enumerate(ordered, 1))
+        and catalog[1][0] == "sql/dbschema/V001__baseline.sql",
+        "unsupported package migration inventory",
+    )
+    return [catalog[version] for version in ordered]
+
+
+def activate_locked(data, pending, active, dest, ops):
     require = ops["require"]
     present = ops["present"]
     read = ops["read"]
@@ -568,8 +598,6 @@ def activate_locked(data, pending, active, dest, legacy, ops):
     recv = ops["receive"]
     snd = ops["send"]
     owner_ctx = ops["owner_ctx"]
-    before_drain = ops.get("before_drain")
-    after_schema_ready = ops.get("after_schema_ready")
     shutdown = ops["shutdown"]
 
     sha = data["manifestSha256"]
@@ -616,8 +644,6 @@ def activate_locked(data, pending, active, dest, legacy, ops):
         if required:
             require(not shutdown.data, "unexpected additive shutdown evidence")
             check_proof(plan)
-            if before_drain is not None and phase == "staged":
-                before_drain()
             try:
                 drain(names, plan, pending)
             except ValueError as exc:
@@ -647,7 +673,7 @@ def activate_locked(data, pending, active, dest, legacy, ops):
                 plan["recoverySetId"] is None and plan["expiresAt"] is None,
                 "unexpected recovery evidence",
             )
-            if legacy or fenced or pending["recoverySetId"]:
+            if fenced or pending["recoverySetId"]:
                 require(
                     not shutdown.data
                     and current == head
@@ -690,8 +716,6 @@ def activate_locked(data, pending, active, dest, legacy, ops):
         if not switched:
             pending["phase"] = "activating"
             atomic(pending_path, pending)
-            if after_schema_ready is not None:
-                after_schema_ready(pending, names)
             point("previous", active)
             point("current", dest)
         if fenced:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Resumable host-side observer for the V175 OIDC authentication shadow rail.
+# Resumable host-side observer for the OIDC authentication shadow rail.
 # It runs a real RP -> OP authorization-code/TOTP flow every four hours until
 # the database itself proves >=7 matches spanning >=24 hours.
 set -Eeuo pipefail

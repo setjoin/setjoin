@@ -31,14 +31,9 @@ SELECT is(
     'identity deployment ID is non-secret AAD'
 );
 
-SELECT ok(
-    EXISTS (
-        SELECT 1
-          FROM public.schema_migrations
-         WHERE version = 154
-    ),
-    'schema migration V154 is recorded'
-);
+SELECT is((SELECT installation_id FROM public.installation_identity WHERE singleton),
+          (SELECT (value #>> '{}')::uuid FROM public.system_config WHERE key = 'identity.deployment_id'),
+          'the installation and connector deployment identities agree');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -65,23 +65,12 @@ require their own checks.
   (`BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET` and optional
   `RECOVERY_PROTECTED_KEY_ID`, no passwords) in
   `/etc/setjoin/oci/recovery-store.env` (`0644` or `0640 root:setjoin`), loaded
-  by `migrate`, `backup` and `legacy-backup`. Private `owner/db-credentials.env`
-  holds direct `DB_OWNER_DSN` mounted read-only during migration. Omit
-  `/etc/setjoin/oci/legacy-backup.env` on fresh installs. For pre-V336 Compose
-  adoptions, place only read-only `setjoin_worker` `DB_BACKUP_DSN` in `0600`
-  `root:root` `/etc/setjoin/oci/legacy-backup.env` loaded only by `migrate` and
-  remove it after `compose-upgrade.sh` confirms `package: idle`. For a pre-V336
-  source without a modern
-  package CLI, take the pre-upgrade recovery point with the authenticated
-  candidate profile (`--profile legacy-backup` invoking `/candidate/mailctl`
-  with its adjacent package manifest and `/etc/setjoin/release-roots.json`)
-  before running `compose-upgrade.sh` (which fails closed if a pre-V336
-  adoption in `staged`/`draining` lacks a `0600` `legacy-backup.env`). Provide root-only recovery files
+  by `migrate` and `backup`. Private `owner/db-credentials.env` holds the
+  direct `DB_OWNER_DSN` mounted read-only during migration. Provide root-only recovery files
   named `access`, `secret`, `hmac` and `encryption` under
   `/etc/setjoin/oci/recovery` for `migrate`. Keep `/etc/setjoin/oci/backup`
-  separate for `backup` and `legacy-backup` (both run as `setjoin:setjoin` to
-  match `0600` `/run/setjoin/control.sock` owned by `setjoin` in `runtime` and
-  mount the same private recovery files and `mailctl` config):
+  separate for `backup`, which runs as `setjoin:setjoin` to access the
+  `0600` `/run/setjoin/control.sock` owned by `setjoin` in `runtime`:
   - `/etc/setjoin/oci/backup/backup.env`: host-private `0600` `root:root` env
     file containing only the direct read-only `setjoin_worker` `DB_BACKUP_DSN`,
     explicit `MAILCTL_SERVER`
@@ -144,16 +133,15 @@ inputs before changing this set.
 
 Run these commands from the repository root with the same explicit image
 digests and local Docker settings as above. The command paths point back
-to the same Compose file.
+to the same Compose file. The running source must be a signed release in
+the final V001 lineage. The candidate must carry the same raw V001 bytes
+and every migration installed by that source.
 
 * Take pre-upgrade recovery points and record restore proofs using the
   `backup` Compose profile against the running `runtime` control socket:
 
 ```sh
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
-  backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"
-# For a pre-V336 source whose current CLI lacks candidate legacy admission:
-docker compose -f deploy/oci/compose.yml --profile legacy-backup run --rm legacy-backup \
   backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
   backup verify --json "$RECOVERY_SET_ID"

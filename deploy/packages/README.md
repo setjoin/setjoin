@@ -19,16 +19,17 @@ CalVer, a matching `vYYYY.M.P` Git tag and committed review data in
 * `channels` lists approved channels. `advisoryChannel` selects one of them.
 * `publishedAt` and `expiresAt` are UTC timestamps with whole seconds and a
   trailing Z. `minimumFreeBytes` is a nonnegative integer reserve.
-* `schemaFloor` names the oldest supported embedded migration number.
-* `migrations` maps every exact migration basename above that floor to an
+* `schemaFloor` is `1`. The file inventory includes the exact
+  `sql/dbschema/V001__baseline.sql` path and its raw SHA-256. The matching CLI
+  verifies those bytes against its embedded baseline.
+* `migrations` maps every exact basename from V002 through the catalog head to an
   object containing `sha256` of its committed bytes and an explicit `impact`
-  of `additive`, `major` or `destructive`. Include intervening releases.
+  of `additive`, `major` or `destructive`. The initial V001-only release uses
+  an empty map. Include every intervening migration for later releases.
 * `majorBoundaries` lists all named major releases in increasing numeric order.
-* `legacySources` is optional (default `[]`) and lists reviewed pre-package
-  installations eligible for V336 adoption. Each entry must supply exact keys
-  `sourceReleaseId` (safe release identifier), `schemaVersion` (integer in
-  `[schemaFloor, min(336, schemaVersion)]`), and a unique 64-lowercase-hex
-  `treeSha256` matching the pre-package tree inventory hash.
+* The signed manifest always includes `legacySources: []`. Omit the field or
+  supply an empty array in review data. Upgrade sources require a signed
+  release in the final V001 lineage with an exact migration prefix.
 
 ```sh
 bin_stage="$(mktemp -d)"

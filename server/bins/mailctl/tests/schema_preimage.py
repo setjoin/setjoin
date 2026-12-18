@@ -1,4 +1,4 @@
-"""Build the actual previous catalog on the assigned disposable CLI fixture."""
+"""Read or build the assigned CLI database under the current schema lineage."""
 
 import contextlib
 import fcntl
@@ -22,6 +22,7 @@ from direct_checks import CATALOG
 
 ROOT = Path(__file__).resolve().parents[4]
 MIGRATIONS = ROOT / "sql/dbschema"
+SCHEMA_GENERATION = "setjoin.schema.v1.771"
 LOCAL_PASS = "-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ==="
 
 
@@ -127,9 +128,10 @@ def migration_owner(dsn):
                 sql(dsn, "ALTER ROLE setjoin_owner NOLOGIN PASSWORD NULL")
 
 
-def load_previous(dsn):
-    # Replay with the loader's transaction boundaries. Today's reducers do not
-    # belong in a historical database. Cluster-global roles are already present.
+def load_owned_catalog(dsn, catalog):
+    # Build the requested prefix using the installer's dedicated DDL ownership.
+    # Canonical reducers supply the baseline and fixture deltas ship their
+    # forward SQL. Cluster-global roles were provisioned by the test loader.
     roles = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8")
     _, local = roles.split(LOCAL_PASS)
     reset_public_fixture(dsn)
@@ -146,9 +148,22 @@ def load_previous(dsn):
         )
 
     load(stdin=local)
-    for version, filename in CATALOG[:-1]:
-        flags = ["--single-transaction"] if version >= 333 else []
-        load(*flags, "--file", filename)
+    for _, filename in catalog:
+        load("--single-transaction", "--file", str(MIGRATIONS / filename))
+    # Reproduce the fresh install grant phase before the full reducer replay.
+    load(stdin=local)
+    target = urllib.parse.urlsplit(clean_dsn(dsn))
+    subprocess.run(
+        ["bash", str(ROOT / "scripts/reload-reducers.sh")],
+        env=pg_env(dsn) | {
+            "DB_NAME": urllib.parse.unquote(target.path[1:]),
+            "DB_HOST": target.hostname,
+            "DB_PORT": str(target.port),
+            "DB_USER": urllib.parse.unquote(target.username),
+        },
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
     load(stdin=local)
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
@@ -213,7 +228,9 @@ def check_catalog(dsn, catalog):
                           'mail_recovery_upload_sessions','mail_recovery_incident_accounts',
                           'mail_recovery_incidents','continuity_client_witnesses')""",
     )
-    assert retired == ("8" if catalog[-1][0] < 333 else "0"), retired
+    assert retired == "0", retired
+    assert sql(dsn, """SELECT pg_catalog.obj_description(
+        'public.schema_migrations'::regclass, 'pg_class')""") == SCHEMA_GENERATION
 
 
 def owner_refusals(binary, dsn, owner):
@@ -253,49 +270,68 @@ def owner_refusals(binary, dsn, owner):
         )
 
     # A gap with unchanged MAX and a phantom version are both corrupt.
-    for bad in (136, CATALOG[-1][0] + 1):
+    for bad in (0, CATALOG[-1][0] + 1):
         sql(dsn, f"INSERT INTO schema_migrations(version) VALUES ({bad})")
         try:
             reason = "ahead" if bad > CATALOG[-1][0] else "invalid schema ledger"
             refused("apply", reason, DB_OWNER_DSN=owner)
         finally:
             sql(dsn, f"DELETE FROM schema_migrations WHERE version={bad}")
-    saved = sql(dsn, "SELECT row_to_json(m) FROM schema_migrations m WHERE version=178")
-    sql(dsn, "DELETE FROM schema_migrations WHERE version=178")
+    sql(dsn, "COMMENT ON TABLE public.schema_migrations IS NULL")
     try:
-        refused("apply", "invalid schema ledger", DB_OWNER_DSN=owner)
+        for action in ("apply", "provision-roles"):
+            refused(action, "unsupported database schema generation", DB_OWNER_DSN=owner)
     finally:
-        escaped = saved.replace("'", "''")
-        sql(
-            dsn,
-            "INSERT INTO schema_migrations SELECT * FROM "
-            f"json_populate_record(NULL::schema_migrations, '{escaped}')",
-        )
+        sql(dsn, f"COMMENT ON TABLE public.schema_migrations IS '{SCHEMA_GENERATION}'")
+    if len(CATALOG) > 2:
+        version = CATALOG[1][0]
+        ledger = "public.schema_migrations"
+        saved = sql(dsn, f"SELECT row_to_json(m) FROM {ledger} m WHERE version={version}")
+        sql(dsn, f"DELETE FROM {ledger} WHERE version={version}")
+        try:
+            refused("apply", "invalid schema ledger", DB_OWNER_DSN=owner)
+        finally:
+            escaped = saved.replace("'", "''")
+            sql(dsn, f"INSERT INTO {ledger} SELECT * FROM json_populate_record(NULL::{ledger}, '{escaped}')")
 
 
 def exercise_upgrades(binary, dsn, pending, exercise):
     """Check, cancel and fail on one predecessor. Each successful apply consumes it."""
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)
+    current = next(c for c in pending if c["name"] == "schema-apply-current")
+    empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
+    behind = [c for c in pending if c.get("schema") == "behind"]
     successes = {"schema-apply", "schema-yes"}
-    assert successes.issubset(case["name"] for case in pending)
+    if len(CATALOG) > 1:
+        assert successes.issubset(case["name"] for case in behind)
+    else:
+        assert not behind
     with (
         tempfile.TemporaryDirectory(prefix="gofree-mctl3-upgrade-") as tmp,
         migration_owner(dsn) as owner,
         preserve_database(dsn, Path(tmp)),
     ):
+        if not behind:
+            # A one-entry catalog has no predecessor. The ordinary test loader
+            # leaves its tables owned by the fixture administrator. Exercise the
+            # real no-op and refusal paths on a fresh, installer-owned database.
+            load_owned_catalog(dsn, CATALOG)
+            check_catalog(dsn, CATALOG)
         rebuild = True
-        current = next(c for c in pending if c["name"] == "schema-apply-current")
-        behind = [c for c in pending if c is not current]
         for case in sorted(behind, key=lambda c: c["name"] in successes):
             if rebuild:
-                load_previous(dsn)
+                load_owned_catalog(dsn, CATALOG[:-1])
             check_catalog(dsn, CATALOG[:-1])
             exercise(case, owner)
             rebuild = case["name"] in successes
             check_catalog(dsn, CATALOG if rebuild else CATALOG[:-1])
         owner_refusals(binary, dsn, owner)
+        exercise(empty, owner)
+        stamps = "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
+        before = sql(dsn, stamps)
         exercise(current, owner)
+        assert sql(dsn, stamps) == before
         check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)

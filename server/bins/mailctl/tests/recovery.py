@@ -162,6 +162,7 @@ def seed(dsn, s3):
     CREATE TABLE feature_toggles(key text primary key,enabled boolean);
     CREATE TABLE installation_identity(singleton boolean,installation_id uuid,timeline_id uuid);
     CREATE TABLE schema_migrations(version int);
+    COMMENT ON TABLE schema_migrations IS 'setjoin.schema.v1.771';
     INSERT INTO users VALUES(7); INSERT INTO mailboxes VALUES(17,7);
     INSERT INTO blobs VALUES('{HASH}',{len(BLOB)});
     INSERT INTO installation_identity VALUES(true,'{INSTALL}','{TIMELINE}');INSERT INTO schema_migrations VALUES
@@ -208,20 +209,27 @@ def digest(raw):
 
 
 def sealed_manifest(
-    set_id, created, expires, objects, *, installation=INSTALL, timeline=TIMELINE
+    set_id,
+    created,
+    expires,
+    objects,
+    *,
+    installation=INSTALL,
+    timeline=TIMELINE,
+    version=2,
 ):
     def artifact(key):
         data = objects["fixture/" + key]
         return {"objectKey": key, "size": len(data), "sha256": digest(data)}
 
-    # Field order is part of the signed v1 format. Feature and representative
+    # Field order is part of the authenticated format. Feature and representative
     # evidence comes from the seed, not from the process's manifest.
     features = [
         {"key": "feature.fixture", "enabled": True},
         {"key": "feature.second", "enabled": False},
     ]
     manifest = {
-        "version": 1,
+        "version": version,
         "recoverySetId": set_id,
         "installationId": installation,
         "timelineId": timeline,
@@ -250,7 +258,7 @@ def sealed_manifest(
     }
 
 
-def invoke(binary, root, api, s3, *, dsn=None, protected=PROTECTED):
+def invoke(binary, root, api, s3, *, dsn=None, protected=PROTECTED, create_error=None):
     for name, data in [("recovery-key", KEY), ("protected-key", protected)]:
         path = root / name
         path.write_bytes(data)
@@ -301,7 +309,11 @@ def invoke(binary, root, api, s3, *, dsn=None, protected=PROTECTED):
     assert not list(root.glob("mailctl-recovery-set-*")), (
         "retained temporary recovery component"
     )
-    if creating:
+    if creating and create_error is not None:
+        assert result.returncode == 1 and not result.stdout
+        assert create_error in result.stderr, result.stderr
+        assert not audit.exists(), "refused backup started PostgreSQL tools"
+    elif creating:
         assert result.returncode == 0, result.stderr
         assert_private_children(audit, worker, "pg_dump")
     return result
@@ -411,6 +423,10 @@ def restore_export(dsn, root, original, data, listing):
     assert canonical_snapshot(dsn) == original, (
         "dump does not contain the exported snapshot"
     )
+    assert sql(
+        dsn,
+        "SELECT pg_catalog.obj_description('public.schema_migrations'::regclass, 'pg_class')",
+    ) == "setjoin.schema.v1.771"
 
 
 def create(binary, dsn):
@@ -425,6 +441,23 @@ def create(binary, dsn):
             original = canonical_snapshot(dsn)
             gateway = dict(s3.objects)
             standalone = independent_archive(dsn)
+            sql(dsn, "COMMENT ON TABLE public.schema_migrations IS NULL")
+            rejected = root / "markerless"
+            rejected.mkdir()
+            invoke(
+                binary,
+                rejected,
+                api,
+                s3,
+                dsn=dsn,
+                create_error="unsupported database schema generation",
+            )
+            assert api.requests == [
+                private_request("GET", "/operator/backup/context", token=TOKEN)
+            ]
+            assert s3.objects == gateway and not s3.requests
+            api.requests.clear()
+            sql(dsn, "COMMENT ON TABLE public.schema_migrations IS 'setjoin.schema.v1.771'")
             result = invoke(binary, root, api, s3, dsn=dsn)
             (key,) = [k for k in s3.objects if k.endswith("/manifest.json")]
             manifest = json.loads(s3.objects[key])["manifest"]
@@ -503,6 +536,7 @@ def verify(binary, gateway, standalone, variant, error):
             s3.objects,
             installation=OTHER_ID if variant == "verify-installation" else INSTALL,
             timeline=OTHER_ID if variant == "verify-timeline" else TIMELINE,
+            version=1 if variant == "verify-legacy-generation" else 2,
         )
         if variant == "verify-hmac":
             envelope["hmacSha256"] = "0" * 64
@@ -532,6 +566,7 @@ def verify(binary, gateway, standalone, variant, error):
             metadata_only=variant
             in {
                 "verify-hmac",
+                "verify-legacy-generation",
                 "verify-protected",
                 "verify-timeline",
                 "verify-expired",
@@ -621,6 +656,7 @@ if __name__ == "__main__":
         for variant, error in {
             "verify": None,
             "verify-hmac": "recovery set HMAC mismatch",
+            "verify-legacy-generation": "unsupported recovery set manifest version",
             "verify-expired": "recovery set is stale",
             "verify-protected": "protected configuration key does not match recovery-set evidence",
             "verify-timeline": "recovery set timeline mismatch",

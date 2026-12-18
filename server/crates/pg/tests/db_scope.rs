@@ -280,19 +280,17 @@ async fn submission_uuid(env: &Env, operation: OperationId) -> String {
 #[tokio::test]
 async fn foundation_receipt_tracks_submission_commit_and_rollback() {
     with_env("foundation_receipt", async |env: &Env| {
-        let registered: bool = env
+        let ledger = env
             .owner
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=276)",
-                &[],
-            )
+            .query(setjoin_schema::SCHEMA_LEDGER_SQL, &[])
             .await
+            .unwrap();
+        let versions: Vec<i32> = ledger.iter().map(|row| row.get(0)).collect();
+        assert!(setjoin_schema::compare_ledger(&versions)
             .unwrap()
-            .get(0);
-        assert!(
-            registered,
-            "receipt migration must register its schema version"
-        );
+            .pending
+            .is_empty());
+        setjoin_schema::verify_generation(ledger[0].get(1)).unwrap();
         let mb = env.a.mailbox_cap();
         let pool = submission_pool();
         let failed_op = envelope(mb.authority()).operation;

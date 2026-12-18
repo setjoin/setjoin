@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # guard-requires: db
-# Proves owner-run backfill ordering, worker ownership transfers, and FORCE RLS
-# behavior under the migration roles. V320+ must use the safe DDL patterns.
+# Proves worker ownership transfers and FORCE RLS under the migration roles.
+# Forward migrations use the owner-safe DDL patterns.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -31,19 +31,9 @@ def sql_code(sql, *, mask_strings=False):
 
 
 errors = []
-for file, force_table, backfill_table in (
-    ("V156__identity_source_link_substrate.sql", "user_identity_links", "identity_link_events"),
-    ("V157__identity_authority_shadow.sql", "identity_attribute_authority", "identity_attribute_authority"),
-):
-    sql = sql_code((migrations / file).read_text(encoding="utf-8"), mask_strings=True)
-    force = re.search(rf"\bALTER\s+TABLE\s+public\.{force_table}\s+FORCE\s+ROW\s+LEVEL\s+SECURITY\b", sql, re.IGNORECASE)
-    backfills = list(re.finditer(rf"\bINSERT\s+INTO\s+public\.{backfill_table}\b", sql, re.IGNORECASE))
-    if not force or not backfills or force.start() < backfills[-1].start():
-        errors.append(f"identity owner migration ordering invalid: {file}")
-
 for path in sorted(migrations.glob("V*.sql")):
     version = re.match(r"V(\d+)__", path.name)
-    if not version or int(version[1]) < 320:
+    if not version or int(version[1]) < 2:
         continue
     sql = path.read_text(encoding="utf-8")
     uncommented = sql_code(sql)
@@ -70,14 +60,9 @@ PY
 if [[ "${1:-}" == "--self-test" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  v156="$tmp/V156__identity_source_link_substrate.sql"
-  v320="$tmp/V320__probe.sql"
-  force='ALTER TABLE public.user_identity_links FORCE ROW LEVEL SECURITY;'
-  backfill='INSERT INTO public.identity_link_events VALUES (1);'
-  printf '%s\n' "$force" "$backfill" >"$v156"
-  printf '%s\n' 'INSERT INTO public.identity_attribute_authority VALUES (1);' \
-    'ALTER TABLE public.identity_attribute_authority FORCE ROW LEVEL SECURITY;' \
-    >"$tmp/V157__identity_authority_shadow.sql"
+  printf '%s\n' '-- V001 is loaded by the bootstrap.' >"$tmp/V001__baseline.sql"
+  check_static "$tmp"
+  migration="$tmp/V002__probe.sql"
 
   expect_static_failure() {
     local output
@@ -87,21 +72,19 @@ if [[ "${1:-}" == "--self-test" ]]; then
     fi
   }
 
-  expect_static_failure 'ordering invalid: V156'
-  printf '%s\n' "$backfill" "$force" >"$v156"
-  printf '%s\n' "SELECT public.apply_worker_ownership('sample()'::regprocedure);" >"$v320"
-  expect_static_failure 'V320__probe.sql: apply_worker_ownership()'
+  printf '%s\n' "SELECT public.apply_worker_ownership('sample()'::regprocedure);" >"$migration"
+  expect_static_failure 'V002__probe.sql: apply_worker_ownership()'
 
-  cat >"$v320" <<'SQL'
+  cat >"$migration" <<'SQL'
 -- SELECT public.apply_worker_ownership('sample()'::regprocedure);
 -- SELECT pg_catalog.row_security_active('child');
 ALTER TABLE child
   ADD CONSTRAINT "child parent FK"
   FOREIGN KEY (parent_id) REFERENCES parent(id);
 SQL
-  expect_static_failure 'V320__probe.sql: ADD CONSTRAINT ... FOREIGN KEY'
-  cat >"$v320" <<'SQL'
-BEGIN;
+  expect_static_failure 'V002__probe.sql: ADD CONSTRAINT ... FOREIGN KEY'
+  cat >"$migration" <<'SQL'
+-- The migration runner provides the transaction.
 -- SELECT public.apply_worker_ownership('sample()'::regprocedure);
 SET LOCAL ROLE setjoin_worker;
 DO $$
@@ -113,7 +96,6 @@ BEGIN
   END IF;
 END
 $$;
-COMMIT;
 SQL
   check_static "$tmp"
   echo "identity owner migration guard self-test: PASS"
@@ -126,6 +108,16 @@ psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
   -v ON_ERROR_STOP=1 -q <<'SQL'
 DO $guard$
 BEGIN
+  IF (
+    SELECT COUNT(*) FROM pg_class
+    WHERE oid IN ('public.user_identity_links'::regclass,
+                  'public.identity_link_events'::regclass,
+                  'public.identity_attribute_authority'::regclass)
+      AND relrowsecurity AND relforcerowsecurity
+      AND relowner = 'setjoin_owner'::regrole
+  ) <> 3 THEN
+    RAISE EXCEPTION 'identity link, event and authority tables require FORCE RLS under setjoin_owner';
+  END IF;
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'setjoin_owner' AND NOT rolbypassrls AND NOT rolsuper) THEN
     RAISE EXCEPTION 'setjoin_owner must remain NOSUPERUSER NOBYPASSRLS';
   END IF;

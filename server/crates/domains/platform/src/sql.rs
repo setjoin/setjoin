@@ -1297,9 +1297,12 @@ pub const STORAGE_MIGRATION_ROW_STATUS: SqlContract = SqlContract {
 pub const SYSTEM_SCHEMA_VERSION: SqlContract = SqlContract {
     id: "platform.system_schema_version",
     domain: "platform",
-    sql: "SELECT version::bigint FROM schema_migrations ORDER BY version",
+    sql: setjoin_schema::SCHEMA_LEDGER_SQL,
     params: &[],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
+    columns: &[
+        ColumnSpec::unnamed(Type::INT4),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,

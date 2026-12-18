@@ -14,7 +14,7 @@ from typing import Any
 
 PINNED_PROFILE = "setjoin-runtime-v1-18d492ac58ac"
 POLICY_SHA256 = "e0c4221ca91f5c6fe8a18340704e49e5e85ebb921153eca5546801ae1392a076"
-COMPOSE_SHA256 = "014cee6cf90c6503c567517a59c3c3cb776d6fd7f5fa5402caecefbb505d2902"
+COMPOSE_SHA256 = "a1bc1609b1901c116ba004f69fb1cb3758fe5484b70ddc2025b8ec4fc27d400d"
 POLICY_FILENAME = "setjoin-runtime.apparmor"
 COMPOSE_FILENAME = "compose.yml"
 HOST_UNITS = (
@@ -50,13 +50,11 @@ _SERVICE_IMAGES = {
     "runtime": ("ghcr.io/setjoin/runtime", "runtime"),
     "migrate": ("ghcr.io/setjoin/candidate", "candidate"),
     "backup": ("ghcr.io/setjoin/runtime", "runtime"),
-    "legacy-backup": ("ghcr.io/setjoin/candidate", "candidate"),
 }
 _SERVICE_IMAGE_TEMPLATES = {
     "runtime": "ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}",
     "migrate": "ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}",
     "backup": "ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}",
-    "legacy-backup": "ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}",
 }
 _MASKED_PATHS = frozenset(
     {
@@ -375,7 +373,6 @@ _RECOVERY_ENV = {
 }
 _BACKUP_ENV = {**_RECOVERY_ENV, "SETJOIN_CONTROL_SOCKET": "/run/setjoin/control.sock"}
 _RECOVERY_STORE_ENV = "/etc/setjoin/oci/recovery-store.env"
-_LEGACY_BACKUP_ENV = "/etc/setjoin/oci/legacy-backup.env"
 _BACKUP_SECRET_ENV = "/etc/setjoin/oci/backup/backup.env"
 _BACKUP_ENV_FILES = (_RECOVERY_STORE_ENV, _BACKUP_SECRET_ENV)
 _MAX_ENV_FILE_BYTES = 64 * 1024
@@ -396,12 +393,6 @@ _OPTIONAL_ENV_SPECS: dict[str, dict[str, Any]] = {
         ),
         "allowed_modes": _RECOVERY_STORE_MODES,
         "require_root_gid": False,
-    },
-    _LEGACY_BACKUP_ENV: {
-        "label": "legacy-backup.env",
-        "allowed_keys": frozenset({"DB_BACKUP_DSN"}),
-        "allowed_modes": _PRIVATE_ENV_MODES,
-        "require_root_gid": True,
     },
     _BACKUP_SECRET_ENV: {
         "label": "backup/backup.env",
@@ -474,7 +465,7 @@ _ONESHOT_SPECS: dict[str, dict[str, Any]] = {
         "entrypoint": ["/candidate/mailctl"],
         "command": ["schema", "apply", "--yes", "--handoff", "--package", "/candidate"],
         "stdin_open": True,
-        "env_file": (_RECOVERY_STORE_ENV, _LEGACY_BACKUP_ENV),
+        "env_file": (_RECOVERY_STORE_ENV,),
         "environment": _RECOVERY_ENV,
         "mounts": frozenset(
             {
@@ -496,16 +487,7 @@ _ONESHOT_SPECS: dict[str, dict[str, Any]] = {
         "environment": _BACKUP_ENV,
         "mounts": _BACKUP_MOUNTS,
     },
-    "legacy-backup": {
-        "profile": "legacy-backup",
-        "user": "setjoin:setjoin",
-        "entrypoint": ["/candidate/mailctl"],
-        "command": None,
-        "stdin_open": False,
-        "env_file": _BACKUP_ENV_FILES,
-        "environment": _BACKUP_ENV,
-        "mounts": _BACKUP_MOUNTS | {_ROOTS_MOUNT},
-    },
+
 }
 
 

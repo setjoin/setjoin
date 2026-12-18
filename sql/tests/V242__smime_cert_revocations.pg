@@ -50,10 +50,13 @@ SELECT is(
   2::bigint,
   'exactly the two seeded fixture rows exist (durability key held)');
 
--- ── Migration bookkeeping ────────────────────────────────────────────────────
-SELECT is(
-  (SELECT count(*)::int FROM schema_migrations WHERE version = 242),
-  1, 'schema_migrations records version 242');
+-- ── Live schema contract ────────────────────────────────────────────────────
+SELECT ok(EXISTS (SELECT FROM pg_index i
+                  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                  WHERE i.indrelid = 'public.smime_cert_revocations'::regclass
+                    AND i.indisvalid AND i.indisunique AND i.indnkeyatts = 1
+                    AND i.indpred IS NULL AND a.attname = 'fingerprint'),
+          'fingerprint uniqueness applies to every smime_cert_revocations row');
 
 SELECT * FROM finish();
 ROLLBACK;

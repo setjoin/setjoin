@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import TestCase
 from unittest.mock import patch
 
 source = Path(sys.argv[1]).read_text().split("<<'PY'\n")[1].split("\nPY\n")[0]
@@ -93,7 +94,7 @@ def manager(h, host, ctl):
     return command
 
 
-def fixture(tmp, maintenance=False):
+def fixture(tmp, maintenance=False, stage_initial=True):
     h = {"__name__": "fixture"}
     with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
         exec(code, h)
@@ -109,8 +110,6 @@ def fixture(tmp, maintenance=False):
         h[key] = tmp / key
         h[key].mkdir()
     root, units, config = h["ROOT"], h["UNITS"], h["CONFIG"]
-    h.update(OLD_BIN=tmp / "predecessor", OLD_UNIT=units / "setjoin-updater.service",
-             OLD_RECOVERY=tmp / "recovery", OLD_CONFIG=tmp / "predecessor-etc", JOURNAL=tmp / "journal")
     h.update(POLICY=config / "upgrade.env", PENDING=root / ".package-pending",
              BLOCKED=root / ".package-blocked", FENCE=root / ".package-maintenance",
              RELEASES=root / "releases")
@@ -129,7 +128,8 @@ def fixture(tmp, maintenance=False):
     def package(version, schema):
         path = h["PACKAGES"] / (version + "-" + arch)
         path.mkdir()
-        raw = dict(version=version, schemaVersion=schema, arch=arch, sourceCommit="1"*40,
+        raw = dict(format="setjoin.package.v1", version=version, schemaVersion=schema, schemaFloor=1,
+                   legacySources=[], arch=arch, sourceCommit="1"*40,
                    webmailBuildId="web", publishedAt="2026-01-01T00:00:00Z",
                    expiresAt="2099-01-01T00:00:00Z", minimumFreeBytes=0, files=[])
         for name in ["mailctl", "setjoind", "webmail/index.html"]:
@@ -138,19 +138,28 @@ def fixture(tmp, maintenance=False):
             file.write_bytes(version.encode())
             file.chmod(0o755)
             raw["files"].append(dict(path=name, size=len(version), mode="0755", sha256=sha(version.encode())))
+        for number in range(1, schema + 1):
+            name = "V001__baseline.sql" if number == 1 else f"V{number:03d}__patch.sql"
+            file = path / "sql/dbschema" / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            body = f"SELECT {number};\n".encode()
+            file.write_bytes(body)
+            file.chmod(0o644)
+            raw["files"].append(dict(path=f"sql/dbschema/{name}", size=len(body), mode="0644", sha256=sha(body)))
         (path / "release.json").write_text(json.dumps(raw))
+        (path / "release.json.sig").write_bytes(b"mock verified signature")
         return path
 
-    old = package("2027.8.1", 336)
+    old = package("2027.8.1", 1)
     active = h["RELEASES"] / ("2027.8.1-" + h["digest"](old / "release.json"))
     old.rename(active)
     h["point"]("current", active)
-    candidate = package("2027.9.0", 337)
+    candidate = package("2027.9.0", 2)
     h["INPUT"] = str(candidate)
     digest = h["digest"](candidate / "release.json")
     dest = h["RELEASES"] / ("2027.9.0-" + digest)
     actions = []
-    host = dict(pid=12, release=active, required=False, bad="", current=336)
+    host = dict(pid=12, release=active, required=False, bad="", current=1)
 
     def ctl(*args, **kwargs):
         cmd, name = args[0], args[-1]
@@ -165,7 +174,7 @@ def fixture(tmp, maintenance=False):
                 host["now"] += 3600
         if cmd in ("restart", "start") and name == h["SERVICE"]:
             assert h["active_path"]() == dest and not h["FENCE"].exists()
-            assert host["current"] == 337
+            assert host["current"] == 2
             host["source_status"] = 1 if host["bad"] == "old-exit" else 0
             host.update(pid=23, release=dest)
         return ""
@@ -191,7 +200,7 @@ def fixture(tmp, maintenance=False):
     def owner(path):
         assert path == dest
         actions.append("prepared")
-        plan = dict(event="prepared", manifestSha256=digest, current=host["current"], expected=337,
+        plan = dict(event="prepared", manifestSha256=digest, current=host["current"], expected=2,
                     requiresRecoveryPoint=host["required"], recoverySetId=None, expiresAt=None)
         if host["required"]:
             plan.update(recoverySetId=proof, expiresAt="2027-01-01T01:00:00Z")
@@ -210,7 +219,7 @@ def fixture(tmp, maintenance=False):
         if bad == "oversize":
             line = b" "*16384 + line
         if bad == "duplicate":
-            line = b'{"current":336,' + line[1:]
+            line = b'{"current":1,' + line[1:]
 
         class Peer:
             def poll(self):
@@ -225,13 +234,13 @@ def fixture(tmp, maintenance=False):
                 actions.append(event)
                 if event == "continue":
                     assert bool(host["pid"]) != host["required"] or (
-                        h["receipt"]()["phase"] == "confirming" and host["current"] == 337
+                        h["receipt"]()["phase"] == "confirming" and host["current"] == 2
                     )
-                    assert h["receipt"]()["phase"] == "applying" or host["current"] == 337
-                    host["current"] = 337
-                    ready = dict(event="schemaReady", manifestSha256=digest, expected=337)
+                    assert h["receipt"]()["phase"] == "applying" or host["current"] == 2
+                    host["current"] = 2
+                    ready = dict(event="schemaReady", manifestSha256=digest, expected=2)
                     if bad == "wrong-schema":
-                        ready.update(expected=338)
+                        ready.update(expected=3)
                     self.line = json.dumps(ready).encode() + b"\n"
                 else:
                     assert event == "activated" and host["pid"] == 23
@@ -253,6 +262,8 @@ def fixture(tmp, maintenance=False):
     status = h["STATE"] / "release-status.json"
     policy = h["POLICY"]
     policy.write_text("AUTO_RESTART_ON_UPGRADE=false\n")
+    if not stage_initial:
+        return h, host, actions, active, dest, external, status
     with patch.object(subprocess, "check_output", side_effect=external), \
          patch.object(h["time"], "time", return_value=1798761600):
         assert h["run"]() == 0 and not actions
@@ -301,38 +312,6 @@ def fixture(tmp, maintenance=False):
         return h, host, actions, active, dest, external, status
 
 
-def adoption(h, actions):
-    cfg = h["OLD_CONFIG"]
-    cfg.mkdir()
-    h["JOURNAL"].mkdir()
-    evidence = h["JOURNAL"] / "rust-events.jsonl"
-    keys = [cfg / "recovery-hmac-key", h["CONFIG"] / "backup-signing-key",
-            h["CONFIG"] / "client-update-key"]
-    for path in [*keys, h["OLD_UNIT"], h["OLD_BIN"], h["OLD_RECOVERY"], cfg / "updater-dsn", evidence]:
-        path.write_text("preserve")
-    policy = cfg / "execution.json"
-    policy.write_text('{"version":1,"enabled":true}')
-    with patch.object(subprocess, "run") as checker:
-        refuses(h["reconcile_legacy"])
-        checker.assert_not_called()
-        policy.write_text('{"version":1,"enabled":false}')
-        checker.side_effect = subprocess.CalledProcessError(1, "check-swap")
-        refuses(h["reconcile_legacy"])
-        assert not actions and evidence.exists()
-        checker.side_effect = None
-        checker.reset_mock()
-        h["reconcile_legacy"]()
-        assert checker.call_count == 2 and checker.call_args.args[0] == [h["OLD_BIN"], "check-swap"]
-        assert actions == ["disable --now setjoin-updater.service"]
-        assert h["OLD_UNIT"].exists() and h["OLD_BIN"].exists()
-        h["retire_legacy"]()
-        assert all(k.read_text() == "preserve" for k in keys)
-        assert (h["ROOT"] / ".legacy-evidence" / evidence.name).read_text() == "preserve"
-        assert not any(p.exists() for p in (h["OLD_UNIT"], h["OLD_BIN"], h["OLD_RECOVERY"],
-                                             cfg / "updater-dsn", evidence))
-        actions.clear()
-
-
 def exercise(tmp):
     h, host, actions, active, dest, external, status = fixture(tmp)
     with patch.object(subprocess, "check_output", side_effect=external), \
@@ -360,7 +339,7 @@ def exercise(tmp):
         with patch.dict(h, socket_ids=lambda units: {u: "replaced" for u in units}):
             refuses(h["run"])
         for malformed in (b"{}", b'{"state":1,"state":2}', b" " * 16385,
-                          original.replace(b'"schema": 336', b'"schema": true'),
+                          original.replace(b'"schema": 1', b'"schema": true'),
                           original.replace(b'"2027.9.0-', b'"2027.9.1-')):
             assert malformed != original
             exit_path.write_bytes(malformed)
@@ -415,11 +394,125 @@ def exercise(tmp):
         refuses(h["policy"])
 
 
+def exercise_installer_package(tmp):
+    h, host, actions, active, _, external, status = fixture(tmp, stage_initial=False)
+    assertions = TestCase()
+    other = Path(h["INPUT"])
+    incoming = tmp / "installer-input"
+    active.rename(incoming)
+    (h["ROOT"] / "current").unlink()
+    h["CATALOG"] = str(tmp / "absent-catalog/unit-catalog.sh")
+
+    name = "deploy/scripts/lib-activation.py"
+    original = Path(sys.argv[2]).read_bytes()
+    lib = incoming / name
+    lib.parent.mkdir(parents=True)
+    lib.write_bytes(original)
+    lib.chmod(0o755)  # deploy/packages/inventory.py classifies this as a script.
+    manifest = h["manifest"](incoming)
+    manifest.pop("manifestSha256")
+    manifest["files"].append(dict(path=name, size=len(original), mode="0755", sha256=sha(original)))
+    (incoming / "release.json").write_text(json.dumps(manifest))
+    release_sha = h["digest"](incoming / "release.json")
+    staged = h["RELEASES"] / (manifest["version"] + "-" + release_sha)
+
+    def verify_payload(cmd, **kwargs):
+        path = cmd[4]
+        expected = {record["path"]: (int(record["mode"], 8), record["size"], record["sha256"])
+                    for record in h["manifest"](path)["files"]}
+        actual = h["inventory"](path)
+        for metadata in ("release.json", "release.json.sig"):
+            actual.pop(metadata)
+        if actual.keys() - expected.keys():
+            raise ValueError("unlisted package files")
+        if actual != expected:
+            raise ValueError("invalid package file")
+        return external(cmd, **kwargs)
+
+    def run(operation, path):
+        # Each package_locked invocation has a new activation module cache.
+        with patch.dict(h, OP=operation, INPUT=str(path), _ACTIVATION_MOD=None):
+            result = h["run"]()
+            assert Path(h["_ACTIVATION_MOD"].source_catalog.__code__.co_filename).samefile(path / name)
+            return result
+
+    with patch.object(subprocess, "check_output", side_effect=verify_payload) as cli, \
+         patch.object(h["time"], "time", return_value=1798761600):
+        with patch("builtins.print") as emitted:
+            assert run("bootstrap", incoming) == 0
+        emitted.assert_called_once_with(staged)
+        assert cli.call_count == 2  # Input and the staged copy both go through package verify.
+        assert cli.call_args_list[0].args[0][4] == incoming
+        assert cli.call_args_list[1].args[0][4].parent == h["RELEASES"]
+        assert h["inventory"](incoming) == h["inventory"](staged)
+        assert h["digest"](staged / "release.json") == release_sha
+        staged_lib = staged / name
+        assert staged_lib.read_bytes() == original and not staged_lib.samefile(lib)
+
+        cli.reset_mock()
+        assert run("verify-files", staged) == 0
+        assert cli.call_args.args[0][4] == staged and cli.call_count == 1
+        for package in (incoming, staged):
+            assert not list(package.rglob("__pycache__")) and not list(package.rglob("*.pyc"))
+
+        cli.reset_mock()
+        with assertions.assertRaisesRegex(ValueError, "^invalid verified generation$"):
+            run("verify-files", other)
+        cli.assert_not_called()
+
+        staged_manifest = staged / "release.json"
+        release_bytes = staged_manifest.read_bytes()
+        staged_manifest.write_bytes(release_bytes + b"\n")
+        with assertions.assertRaisesRegex(ValueError, "^staged manifest changed$"):
+            run("verify-files", staged)
+        cli.assert_not_called()
+        staged_manifest.write_bytes(release_bytes)
+
+        saved = tmp / "saved-activation.py"
+        staged_lib.rename(saved)
+        with assertions.assertRaises(FileNotFoundError) as missing:
+            run("verify-files", staged)
+        assert Path(missing.exception.filename) == staged_lib
+        cli.assert_not_called()
+        saved.rename(staged_lib)
+
+        staged_lib.write_bytes(original + b"\nraise AssertionError('changed library executed')\n")
+        with assertions.assertRaisesRegex(ValueError, "^installer activation library changed$"):
+            run("verify-files", staged)
+        cli.assert_not_called()
+        staged_lib.write_bytes(original)
+
+        def wrong_package(cmd, **kwargs):
+            verified = json.loads(verify_payload(cmd, **kwargs))
+            verified["manifestSha256"] = h["digest"](other / "release.json")
+            return json.dumps(verified).encode()
+
+        cli.side_effect = wrong_package
+        with assertions.assertRaisesRegex(ValueError, "^package identity or lifetime mismatch$"):
+            run("verify-files", staged)
+        assert cli.call_count == 1
+
+        cli.reset_mock(side_effect=True)
+        cli.side_effect = verify_payload
+        (staged / "unlisted-file").write_bytes(b"not in the manifest")
+        with assertions.assertRaisesRegex(ValueError, "^unlisted package files$"):
+            run("verify-files", staged)
+        assert cli.call_count == 1
+        assert not h["PENDING"].exists() and not (h["ROOT"] / "current").exists()
+        assert not status.exists() and host["pid"] == 12 and not actions
+
+
 with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     tmp = Path(directory).resolve()
     source = source.replace("s.st_uid == 0", "s.st_uid == os.getuid()")
     code = compile(source, "package-postinstall.sh", "exec")
     exercise(tmp)
+# Start with Python's normal bytecode behavior so an import regression cannot
+# be hidden by the interpreter flags or a preceding test.
+with tempfile.TemporaryDirectory(prefix="sj-771-bootstrap-") as directory, \
+     patch.object(sys, "dont_write_bytecode", False):
+    exercise_installer_package(Path(directory).resolve())
+
 with tempfile.TemporaryDirectory(prefix="sj-778-stop-") as directory:
     h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
     h.update(OP="manual")
@@ -540,8 +633,7 @@ with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
     # Independent maintenance transition with the same registered listener set.
     actions.clear()
-    adoption(h, actions)
-    host.update(bad="expire-draining", required=True, current=336, now=1798761600)
+    host.update(bad="expire-draining", required=True, current=1, now=1798761600)
     h.update(OP="automatic", INPUT=str(h["PACKAGES"] / "2027.9.0-amd64"))
     h["POLICY"].unlink()
     actions.clear()
@@ -563,590 +655,75 @@ with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
         assert h["run"]() == 0 and not actions
 
 
-def bootstrap_adoption(tmp):
-    h = {"__name__": "fixture"}
-    with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
-        exec(code, h)
-    lib_dir = tmp / "lib"
-    lib_dir.mkdir()
-    (lib_dir / "unit-catalog.sh").write_text("# test catalog\n")
-    activation_lib_copy = lib_dir / "lib-activation.py"
-    shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
-    activation_lib_copy.chmod(0o644)
-    h["CATALOG"] = str(lib_dir / "unit-catalog.sh")
-    h["ACTIVATION_LIB"] = None
-    for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
-        h[key] = tmp / key
-        h[key].mkdir()
-    root, units, config = h["ROOT"], h["UNITS"], h["CONFIG"]
-    h.update(OLD_BIN=tmp / "predecessor", OLD_UNIT=units / "setjoin-updater.service",
-             OLD_RECOVERY=tmp / "recovery", OLD_CONFIG=tmp / "predecessor-etc", JOURNAL=tmp / "journal")
-    h.update(POLICY=config / "upgrade.env", PENDING=root / ".package-pending",
-             BLOCKED=root / ".package-blocked", FENCE=root / ".package-maintenance",
-             RELEASES=root / "releases")
-    h["RELEASES"].mkdir()
-    h["ancestry"] = lambda path: path.relative_to(tmp)
-    for name in ("setjoind", "setjoind-auth", "federation", "storage", "smtp", "tls"):
-        (config / (name + ".env")).write_text("keep")
-    for unit in names:
-        (units / unit).write_text("ListenStream=127.0.0.1:8090\n")
-    service_text = "[Unit]\nConditionPathExists=/opt/setjoin/current/setjoind\n[Service]\nEnvironment=SETJOIND_SOCKET_HTTP=127.0.0.1:8090\n"
-    (units / h["SERVICE"]).write_text(service_text)
-    h["registration"] = lambda **kwargs: None
-    h["prepare_state"] = lambda: None
-    arch = "amd64"
-    h["ARCH"] = {os.uname().machine: arch}
-
-    boot = h["RELEASES"] / "bootstrap-deadbeef"
-    boot.mkdir()
-    for rel, body in (("mailctl", b"boot"), ("setjoind", b"boot"), ("webmail/index.html", b"boot"),
-                      ("bootstrap.json", b'{"format":"setjoin.bootstrap.v1","schemaVersion":336}\n')):
-        p = boot / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(body)
-        p.chmod(0o755 if rel in ("mailctl", "setjoind") else 0o644)
-    h["point"]("current", boot)
-    boot_tree = h["tree_hash"](h["inventory"](boot))
-
-    def make_pkg(version, schema, legacy_sources=()):
-        path = h["PACKAGES"] / (version + "-" + arch)
-        path.mkdir()
-        raw = dict(version=version, schemaVersion=schema, arch=arch, sourceCommit="1"*40,
-                   webmailBuildId="web", publishedAt="2026-01-01T00:00:00Z",
-                   expiresAt="2099-01-01T00:00:00Z", minimumFreeBytes=0, files=[],
-                   legacySources=list(legacy_sources))
-        for name in ["mailctl", "setjoind", "webmail/index.html"]:
-            file = path / name
-            file.parent.mkdir(exist_ok=True)
-            file.write_bytes(version.encode())
-            file.chmod(0o755)
-            raw["files"].append(dict(path=name, size=len(version), mode="0755", sha256=sha(version.encode())))
-        (path / "release.json").write_text(json.dumps(raw))
-        return path, h["digest"](path / "release.json")
-
-    r1_pkg, r1_sha = make_pkg("2027.8.1", 336, [{"sourceReleaseId": "2027.8.0-bootstrap",
-                                                  "schemaVersion": 336, "treeSha256": boot_tree}])
-    r1_dest = h["RELEASES"] / ("2027.8.1-" + r1_sha)
-    r2_pkg, r2_sha = make_pkg("2027.8.2", 336)
-    r2_dest = h["RELEASES"] / ("2027.8.2-" + r2_sha)
-
-    actions = []
-    host = dict(pid=12, release=boot, current=336, expected=336, required=True, bad="",
-                digest=r1_sha, dest=r1_dest, next_pid=12)
-
-    def ctl(*args, **kwargs):
-        cmd, name = args[0], args[-1]
-        if cmd == "is-enabled":
-            return "enabled"
-        actions.append(" ".join(args))
-        if cmd == "stop":
-            assert h["FENCE"].exists() and h["receipt"]()["phase"] == "draining"
-            if name == h["SERVICE"]:
-                host["pid"] = 0
-        if cmd in ("restart", "start") and name == h["SERVICE"]:
-            assert h["active_path"]() == host["dest"] and not h["FENCE"].exists()
-            host["next_pid"] += 1
-            host.update(pid=host["next_pid"], release=host["dest"])
-        return ""
-
-    def external(cmd, **kwargs):
-        if str(cmd[0]) == "curl":
-            assert host["pid"] == host["next_pid"]
-            if cmd[-1].endswith("jwks.json"):
-                return b'{"keys":[{}]}'
-            return b"200" if cmd[-1].endswith("/ready") else b"ok"
-        path = cmd[4]
-        data = h["manifest"](path)
-        for record in data.pop("files"):
-            assert h["digest"](path / record["path"]) == record["sha256"]
-        data["advisory"] = dict(channel="community", latestVersion=data["version"],
-                                publishedAt=data["publishedAt"], expiresAt=data["expiresAt"])
-        return json.dumps(data).encode()
-
-    @contextlib.contextmanager
-    def owner(path):
-        assert path == host["dest"]
-        actions.append("prepared")
-        plan = dict(event="prepared", manifestSha256=host["digest"], current=host["current"],
-                    expected=host["expected"], requiresRecoveryPoint=host["required"],
-                    recoverySetId=proof if host["required"] else None,
-                    expiresAt="2027-01-01T01:00:00Z" if host["required"] else None)
-        if host["bad"] == "missing":
-            plan.update(recoverySetId=None)
-
-        class Peer:
-            def poll(self):
-                return None
-            def wait(self, timeout):
-                return 1
-            def flush(self):
-                pass
-            def write(self, raw):
-                event = json.loads(raw)["event"]
-                assert json.loads(raw) == {"event": event, "manifestSha256": host["digest"]}
-                actions.append(event)
-                if event == "continue":
-                    assert bool(host["pid"]) != host["required"] or host["release"] == host["dest"]
-                    ready = dict(event="schemaReady", manifestSha256=host["digest"], expected=host["expected"])
-                    self.line = json.dumps(ready).encode() + b"\n"
-                else:
-                    assert event == "activated" and host["pid"] == host["next_pid"]
-
-        peer = Peer()
-        peer.line = json.dumps(plan).encode() + b"\n"
-        peer.stdin = peer.stdout = peer
-        peer.fileno = lambda: 42
-        with patch.object(h["activation_lib"]().select, "select", return_value=([peer], [], [])), \
-             patch.object(os, "read", side_effect=lambda fd, n: peer.line[:n]):
-            yield peer
-
-    h.update(ctl=manager(h, host, ctl), owner=owner, running=lambda: host["pid"],
-             executable=lambda pid, path: pid and host["release"] == path,
-             prop=lambda unit, key: {"SubState": "listening", "InvocationID": unit,
-                                     "ActiveState": "inactive", "Result": "success"}[key])
-    h["pin_legacy"] = lambda *_args, **_kwargs: (_ for _ in ()).throw(
-        AssertionError("pin_legacy must not run for V336 bootstrap"))
-    h["POLICY"].write_text("AUTO_RESTART_ON_UPGRADE=false\n")
-
+with tempfile.TemporaryDirectory(prefix="sj-771-maintenance-resume-") as directory:
+    h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
+    h.update(OP="manual")
+    host.update(required=True, bad="ack")
     with patch.object(subprocess, "check_output", side_effect=external), \
          patch.object(h["time"], "time", return_value=1798761600):
-        # Stage unsigned V336 bootstrap -> R1 (2027.8.1, schema 336).
-        h.update(OP="automatic", INPUT=str(r1_pkg))
-        assert h["run"]() == 0 and not actions
-        assert h["receipt"]()["fromReleaseId"] == "2027.8.0-bootstrap"
-        assert h["receipt"]()["fromSchema"] == 336 and h["receipt"]()["phase"] == "staged"
-
-        # Missing proof refuses safely without fencing or switching current.
-        h.update(OP="manual")
-        host.update(bad="missing")
         refuses(h["run"])
-        assert h["active_path"]() == boot and not h["FENCE"].exists()
-        assert h["receipt"]()["phase"] == "staged" and h["receipt"]()["recoverySetId"] is None
-
-        # Valid proof executes V336 -> V336 maintenance adoption without pin_legacy.
-        host.update(bad="")
+        assert h["active_path"]() == dest and h["receipt"]()["phase"] == "confirming"
+        assert h["receipt"]()["recoverySetId"] == proof and host["current"] == 2
+        host.update(required=False, bad="")
         actions.clear()
         assert h["run"]() == 0
+        assert actions == ["prepared", "continue", "activated"]
         assert not h["PENDING"].exists() and not h["FENCE"].exists()
-        assert h["active_path"]() == r1_dest and (h["ROOT"] / "previous").resolve() == boot
-        assert (units / h["SERVICE"]).read_text() == service_text
-        assert "continue" in actions and "activated" in actions
-
-        # Interrupted resume after adoption commit at 'activating' (fenced, active == R1).
-        h["atomic"](h["PENDING"], dict(
-            format=h["FORMAT"], phase="activating", fromReleaseId="2027.8.0-bootstrap",
-            fromSchema=336, toReleaseId="2027.8.1", manifestSha256=r1_sha, recoverySetId=proof))
-        h["atomic"](h["FENCE"], {"manifestSha256": r1_sha, "listeners": names})
-        host.update(pid=0, release=r1_dest, required=False, bad="")
-        actions.clear()
-        assert h["run"]() == 0
-        assert not h["PENDING"].exists() and not h["FENCE"].exists()
-        assert "start setjoind.service" in actions and "activated" in actions
-
-        # Interrupted resume at 'confirming' (already restarted onto R1).
-        h["atomic"](h["PENDING"], dict(
-            format=h["FORMAT"], phase="confirming", fromReleaseId="2027.8.0-bootstrap",
-            fromSchema=336, toReleaseId="2027.8.1", manifestSha256=r1_sha, recoverySetId=proof))
-        actions.clear()
-        assert h["run"]() == 0 and not h["PENDING"].exists()
-        assert not any(x.startswith(("start", "stop", "restart")) for x in actions)
-
-        # Subsequent signed same-schema upgrade R1 -> R2 (336 -> 336, additive restart).
-        h["POLICY"].unlink()
-        h.update(OP="automatic", INPUT=str(r2_pkg))
-        host.update(digest=r2_sha, dest=r2_dest, required=False, bad="")
-        actions.clear()
-        assert h["run"]() == 0 and not h["PENDING"].exists()
-        assert h["active_path"]() == r2_dest and (h["ROOT"] / "previous").resolve() == r1_dest
-        assert [x for x in actions if x.startswith(("start", "stop", "restart"))] == ["restart setjoind.service"]
+        assert (h["ROOT"] / "previous").resolve() == active
 
 
-def render_legacy_units(h):
-    # #778, V335 at 08f4cd366a9f732bf61ed997407ceebe7fbbcd20. The old renderer
-    # already appended a second [Service] for TLS and optional Unit/Install blocks.
-    # Only the per-listener Service blocks with modern pins were absent.
-    deploy = Path(sys.argv[1]).resolve().parents[1]
-    root, units, config = h["ROOT"], h["UNITS"], h["CONFIG"]
-    workers = "federation-residue-reap,cert-monitor,http-tls,http-h2c"
-    (config / "config.env").write_text(
-        f"RUST_WORKERS_ON={workers}\nTLS_CERT=/fixture/leaf\nTLS_KEY=/fixture/key\n"
-        "TLS_AUTOCERT_CACHE_DIR=/var/cache/mailserver/autocert\n"
-    )
-    (config / "setjoind.env").write_text(f'# existing\nRUST_WORKERS_ON="{workers}"\n')
-    result = subprocess.run(["bash", "-euo", "pipefail", "-c", r'''
-        source "$1/scripts/lib-livekit.sh"
-        source "$1/generated/unit-catalog.sh"
-        INSTALL_DIR=$2 CONFIG_ENV=$3/config.env SETJOIND_ENV=$3/setjoind.env
-        SETJOIND_AUTH_ENV=$3/setjoind-auth.env
-        GATEWAY_LISTEN=127.0.0.1:8090 GATEWAY_HTTPS_LISTEN=127.0.0.1:18443
-        IMAP_ADDR=127.0.0.1:1143 IMAP_TLS_ADDR=127.0.0.1:1993
-        SMTP_INBOUND_ADDR=127.0.0.1:1025 SMTP_INBOUND_TLS_ADDR=127.0.0.1:1465
-        SMTP_SUBMISSION_ADDR=127.0.0.1:1587
-        FEDERATION_ENABLED=true FEDERATION_LISTEN_ADDR=127.0.0.1:17443
-        render_setjoind_unit "$1/setjoind.service.template" "$4/setjoind.service"
-        printf '%s\n' "${SETJOIN_SOCKETS[@]}"
-    ''', "render", deploy, root, config, units], env=h["ENV"], check=True,
-        text=True, stdout=subprocess.PIPE)
-    h["SOCKETS"] = result.stdout.splitlines()
-    assert len(h["SOCKETS"]) == 8 and set(h["SOCKETS"]) == {p.name for p in units.glob("*.socket")}
-    shutil.copyfile(deploy / "generated/unit-catalog.sh", h["CATALOG"])
-    service = units / h["SERVICE"]
-    h["registration"]()
-    raw = service.read_bytes()
-    pins = []
-    for name, port in zip(("http", "https", "imap", "imaps", "smtp", "smtps", "submission", "federation"),
-                          (8090, 18443, 1143, 1993, 1025, 1465, 1587, 17443)):
-        pin = f"Environment=SETJOIND_SOCKET_{name.upper()}=127.0.0.1:{port}\n".encode()
-        block = b"\n[Service]\n" + pin
-        assert raw.count(block) == 1
-        raw = raw.replace(block, b"")
-        pins.append(pin)
-    assert raw.count(b"[Service]\n") == 2 and b"SETJOIND_SOCKET_" not in raw
-    assert b"[Service]\nReadWritePaths=-/var/cache/mailserver/autocert\n" in raw
-    service.write_bytes(raw)
-    service.chmod(0o640)
-    h["registration"](legacy=True)
-    return raw, b"".join(pins), workers
+for mutation, reason in (
+    ("unsigned-v1", "unqualified unsigned package source"),
+    ("unsigned-v2", "unqualified unsigned package source"),
+    ("old-floor", "unsupported package schema catalog"),
+    ("historical-candidate", "unsupported package schema catalog"),
+    ("legacy-sources", "unsupported package schema catalog"),
+    ("old-baseline", "active migration catalog differs"),
+    ("changed-baseline", "changed active release"),
+    ("candidate-baseline", "package baseline bytes changed"),
+):
+    with tempfile.TemporaryDirectory(prefix="sj-771-refusal-") as directory:
+        h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), stage_initial=False)
+        current = active
+        baseline = "sql/dbschema/V001__baseline.sql"
+        if mutation.startswith("unsigned"):
+            for file in ("release.json", "release.json.sig"):
+                (active / file).unlink()
+            (active / "bootstrap.json").write_text(
+                json.dumps({"format": "setjoin.bootstrap." + mutation[-2:], "schemaVersion": 1})
+            )
+        elif mutation == "candidate-baseline":
+            (Path(h["INPUT"]) / baseline).write_bytes(b"changed")
+        elif mutation == "changed-baseline":
+            (active / baseline).write_bytes(b"changed")
+        else:
+            generation = Path(h["INPUT"]) if mutation == "historical-candidate" else active
+            release = generation / "release.json"
+            data = json.loads(release.read_text())
+            if mutation in ("old-floor", "historical-candidate"):
+                data.update(schemaFloor=335, schemaVersion=340)
+            elif mutation == "legacy-sources":
+                data["legacySources"] = [{"sourceReleaseId": "historical", "schemaVersion": 1, "treeSha256": "0"*64}]
+            else:
+                body = b"OLD V001"
+                (active / baseline).write_bytes(body)
+                record, = [f for f in data["files"] if f["path"] == baseline]
+                record.update(size=len(body), sha256=sha(body))
+            release.write_text(json.dumps(data))
+            if generation == active:
+                current = h["RELEASES"] / (data["version"] + "-" + h["digest"](release))
+                active.rename(current)
+                h["point"]("current", current)
+        with patch.object(subprocess, "check_output") as outside:
+            try:
+                h["run"]()
+            except ValueError as error:
+                assert str(error) == reason, (mutation, error)
+            else:
+                raise AssertionError(f"accepted stale package source: {mutation}")
+            outside.assert_not_called()
+        assert h["active_path"]() == current and host["pid"] == 12
+        assert not h["PENDING"].exists() and not dest.exists() and not status.exists() and not actions
 
-
-def pre_v336_legacy_control(tmp, rendered=False, interrupted=False):
-    h = {"__name__": "fixture"}
-    with patch.object(sys, "argv", ["hook", "automatic", "", "catalog", *names]):
-        exec(code, h)
-    lib_dir = tmp / "lib"
-    lib_dir.mkdir()
-    (lib_dir / "unit-catalog.sh").write_text("# test catalog\n")
-    activation_lib_copy = lib_dir / "lib-activation.py"
-    shutil.copy2(Path(sys.argv[2]).resolve(), activation_lib_copy)
-    activation_lib_copy.chmod(0o644)
-    h["CATALOG"] = str(lib_dir / "unit-catalog.sh")
-    h["ACTIVATION_LIB"] = None
-    for key in ("ROOT", "CONFIG", "UNITS", "STATE", "PACKAGES"):
-        h[key] = tmp / key
-        h[key].mkdir()
-    root, units, config = h["ROOT"], h["UNITS"], h["CONFIG"]
-    h.update(OLD_BIN=tmp / "predecessor", OLD_UNIT=units / "setjoin-updater.service",
-             OLD_RECOVERY=tmp / "recovery", OLD_CONFIG=tmp / "predecessor-etc", JOURNAL=tmp / "journal")
-    h.update(POLICY=config / "upgrade.env", PENDING=root / ".package-pending",
-             BLOCKED=root / ".package-blocked", FENCE=root / ".package-maintenance",
-             RELEASES=root / "releases")
-    h["RELEASES"].mkdir()
-    h["ancestry"] = lambda path: path.relative_to(tmp)
-    (config / "setjoind.env").write_text('# existing\nRUST_WORKERS_ON="federation-residue-reap"\n')
-    (config / "setjoind.env").chmod(0o644)
-    for name in ("setjoind-auth", "federation", "storage", "smtp", "tls"):
-        (config / (name + ".env")).write_text("KEEP_ME=1\n")
-    h["prepare_state"] = lambda: None
-    arch = "amd64"
-    h["ARCH"] = {os.uname().machine: arch}
-
-    legacy_active = h["RELEASES"] / "legacy-335"
-    legacy_active.mkdir()
-    web = Path("webmail")
-    metadata = ((web / "static-representations.v1.json", b'{"schemaVersion":1,"buildId":"web","assets":[]}'),
-                (web / "_app" / "version.json", b'{"version":"web"}'))
-    for rel, body in (("mailctl", b"leg"), ("setjoind", b"leg"), (web / "index.html", b"leg"), *metadata):
-        p = legacy_active / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(body)
-        p.chmod(0o755 if rel in ("mailctl", "setjoind") else 0o644)
-    h["point"]("current", legacy_active)
-    leg_tree = h["tree_hash"](h["inventory"](legacy_active))
-    service = units / h["SERVICE"]
-    env = config / "setjoind.env"
-    if rendered:
-        original, pins, workers = render_legacy_units(h)
-        if interrupted:
-            # A comment is not an assignment. The final directive has no line ending.
-            original = (b"; SETJOIND_SOCKET_HTTP is not set\n" + original.rstrip(b"\n")).replace(b"\n", b"\r\n")
-            service.write_bytes(original)
-            env.write_bytes(env.read_bytes().rstrip(b"\n").replace(b"\n", b"\r\n"))
-            env.chmod(0o640)
-        newline = b"\r\n" if interrupted else b"\n"
-        expected_service = original + (b"" if original.endswith(b"\n") else newline)
-        expected_service += newline + (b"[Service]\n" + pins).replace(b"\n", newline)
-    else:
-        workers = "federation-residue-reap"
-        for unit, fd, address in zip(names, ("http", "imap", "federation"), ("127.0.0.1:8090", "143", "[::1]:17443")):
-            (units / unit).write_text(f"[Socket]\nFileDescriptorName={fd}\nListenStream={address}\n")
-        service.write_text("[Unit]\nConditionPathExists=/opt/setjoin/current/setjoind\n[Service]\nExecStart=/opt/setjoin/current/setjoind\n")
-        h["registration"] = lambda **kwargs: None
-
-    pkg = h["PACKAGES"] / f"2027.8.1-{arch}"
-    pkg.mkdir()
-    pkg_files = []
-    for rel, body in (("mailctl", b"2027.8.1"), ("setjoind", b"2027.8.1"), (web / "index.html", b"new"), *metadata):
-        p = pkg / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(body)
-        mode = 0o755 if rel in ("mailctl", "setjoind") else 0o644
-        p.chmod(mode)
-        pkg_files.append({"path": p.relative_to(pkg).as_posix(), "size": len(body),
-                          "mode": f"{mode:04o}", "sha256": sha(body)})
-    manifest_doc = dict(format="setjoin.release.v1", version="2027.8.1", arch=arch, channel="community",
-                        sourceCommit="1" * 40, webmailBuildId="web",
-                        publishedAt="2026-01-01T00:00:00Z", expiresAt="2099-01-01T00:00:00Z",
-                        minimumFreeBytes=0, schemaFloor=335, schemaVersion=340 if rendered else 336,
-                        treeSha256=sha(b"r1"), files=pkg_files, migrations={},
-                        legacySources=[{"sourceReleaseId": "2027.7.0-legacy", "schemaVersion": 335, "treeSha256": leg_tree}],
-                        advisory={"channel": "community", "latestVersion": "2027.8.1",
-                                  "publishedAt": "2026-01-01T00:00:00Z", "expiresAt": "2099-01-01T00:00:00Z"})
-    raw = json.dumps(manifest_doc).encode()
-    (pkg / "release.json").write_bytes(raw)
-    manifest_doc["manifestSha256"] = sha(raw)
-    dest = h["RELEASES"] / ("2027.8.1-" + manifest_doc["manifestSha256"])
-
-    actions = []
-    host = dict(pid=12, release=legacy_active, required=True, bad="", current=335, expected=manifest_doc["schemaVersion"],
-                now=1798761600, digest=manifest_doc["manifestSha256"], dest=dest)
-
-    def external(cmd, **kwargs):
-        if Path(cmd[0]).name == "mailctl" and cmd[1:3] == ["package", "inspect-source"]:
-            return json.dumps({"sourceReleaseId": "2027.7.0-legacy", "schemaVersion": 335,
-                               "treeSha256": leg_tree, "legacy": True}).encode()
-        if Path(cmd[0]).name == "mailctl" and cmd[1:3] == ["package", "verify"]:
-            return json.dumps(manifest_doc).encode()
-        if cmd[0] == "curl":
-            assert host["pid"] == 22 and host["release"] == dest
-            if host["bad"] == "health":
-                return b"not ready"
-            if "/_gateway/healthz" in cmd[-1]:
-                return b"ok"
-            if "/ready" in cmd[-1]:
-                return b"200"
-            return b'{"keys":["k1"]}'
-        if cmd[:2] == ["systemctl", "show"]:
-            return f"MainPID={host['pid']}\nActiveState=inactive\nResult=success\n".encode()
-        raise AssertionError(cmd)
-
-    @contextlib.contextmanager
-    def owner(_dest):
-        actions.append("owner")
-        host["stdin"] = b""
-        class Child:
-            def __init__(self):
-                r, w = os.pipe()
-                self.stdout = os.fdopen(r, "rb", 0)
-                self._w = w
-                self.waited = False
-                os.write(w, json.dumps({
-                    "event": "prepared", "manifestSha256": host["digest"],
-                    "current": host["current"], "expected": host["expected"],
-                    "requiresRecoveryPoint": host["required"],
-                    "recoverySetId": proof if host["required"] else None,
-                    "expiresAt": "2027-01-01T01:00:00Z" if host["required"] else None,
-                }).encode() + b"\n")
-            @property
-            def stdin(self):
-                class In:
-                    def write(_, b):
-                        host["stdin"] += b
-                        actions.append(json.loads(b)["event"])
-                        if b'"continue"' in b:
-                            if host["required"]:
-                                assert host["pid"] == 0 and h["FENCE"].is_file()
-                            host.update(current=host["expected"], required=False)
-                            if host["bad"] == "changed":
-                                env.write_bytes(env.read_bytes() + b"\n# changed during migration\n")
-                            os.write(self._w, json.dumps({
-                                "event": "schemaReady", "manifestSha256": host["digest"],
-                                "expected": host["expected"]
-                            }).encode() + b"\n")
-                    def flush(_): pass
-                    def close(_): os.close(self._w)
-                return In()
-            def poll(_): return None
-            def wait(_, timeout=0): return 0
-            def kill(_): pass
-        child = Child()
-        try:
-            yield child
-        finally:
-            child.stdout.close()
-            child.stdin.close()
-
-    def ctl(*args, timeout=0):
-        if args[0] == "is-enabled":
-            return "enabled"
-        actions.append(" ".join(args))
-        if args[0] == "daemon-reload" and h["active_path"]() == dest:
-            if host["bad"] == "reload":
-                raise subprocess.CalledProcessError(1, "daemon-reload")
-            assert not rendered or service.read_bytes() == expected_service
-            host["reloaded"] = True
-        if args[0] == "stop" and args[1] == h["SERVICE"]:
-            host["pid"] = 0
-        elif args[0] in ("start", "restart"):
-            assert host["reloaded"] and h["active_path"]() == dest
-            if args[1] == h["SERVICE"]:
-                assert not h["FENCE"].exists()
-                host.update(pid=22, release=dest)
-        return ""
-
-    h.update(ctl=ctl, owner=owner, running=lambda: host["pid"],
-             executable=lambda pid, path: pid and host["release"] == path,
-             prop=lambda unit, key: {"SubState": "listening", "InvocationID": unit,
-                                     "ActiveState": "inactive", "Result": "success"}[key],
-             OP="automatic", INPUT=str(pkg))
-    with patch.object(subprocess, "check_output", side_effect=external), \
-         patch.object(h["time"], "time", return_value=1798761600):
-        if interrupted:
-            initial_env = env.read_bytes()
-            h["POLICY"].write_text("AUTO_RESTART_ON_UPGRADE=false\n")
-            assert h["run"]() == 0 and not actions and h["receipt"]()["phase"] == "staged"
-            assert env.read_bytes() == initial_env and service.read_bytes() == original
-            h["OP"] = "manual"
-            http = units / "setjoind.socket"
-            optional = units / "setjoin-imap.socket"
-            pinned = expected_service + b"\r\n[Unit]\r\n"
-            prefix = initial_env + b"\r\n"
-            for path, bad in (
-                (service, original.replace(b"[Service]", b"[Unit]")),
-                (service, original + b"\n[Service"),
-                (service, original + b"\n[Service]\nEnvironment=SETJOIND_SOCKET_HTTP=127.0.0.1:8090"),
-                (service, expected_service + b"Environment=SETJOIND_SOCKET_IMAP=143"),
-                (service, pinned + b"Environment=SETJOIND_SOCKET_IMAP=143"),
-                (service, expected_service.replace(b"127.0.0.1:18443", b"127.0.0.1:18444")),
-                (service, original + b"\n[Service]\nEnvironmentFile=/etc/setjoin/config.env"),
-                (service, original + b"\n#" + b"x" * (16382 - len(original))),
-                (http, http.read_bytes() + b"\n[Socket]\nFileDescriptorName=http\n"),
-                (optional, optional.read_bytes().replace(b"127.0.0.1:1143", b"127.0.0.1:65536")),
-                (env, prefix + b"RUST_WORKERS_ON=setup-control\n"),
-                (env, prefix + b" RUST_WORKERS_ON=setup-control\n"),
-                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/a\nSETJOIN_CONTROL_SOCKET=/b\n"),
-                (env, b'RUST_WORKERS_ON="http-tls,\nsetup-control"\n'),
-                (env, b'RUST_WORKERS_ON=setup-control,setup-control\n'),
-                (env, b'OTHER="unterminated\n' + prefix),
-                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/run/control\\\n.sock\n"),
-                (env, prefix + b"SETJOIN_CONTROL_SOCKET=../bad\n"),
-                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/run/../bad\n"),
-                (env, prefix + b"SETJOIN_CONTROL_SOCKET=/" + b"a" * 107),
-                (env, prefix + b"#" + b"x" * (65535 - len(prefix))),
-            ):
-                before = path.read_bytes()
-                path.write_bytes(bad)
-                refuses(h["run"])
-                assert not actions and host["pid"] == 12 and not h["FENCE"].exists()
-                assert h["receipt"]()["phase"] == "staged" and path.read_bytes() == bad
-                path.write_bytes(before)
-
-            # Recheck before either publication even if the changed file is valid.
-            host["bad"] = "changed"
-            refuses(h["run"])
-            assert actions[-1] == "continue" and h["receipt"]()["phase"] == "activating"
-            assert service.read_bytes() == original and env.read_bytes().endswith(b"# changed during migration\n")
-            env.write_bytes(initial_env)
-            host["bad"] = ""
-
-            # Recover the original V340 incident checkpoint, then interrupt between
-            # the two atomic writes. No SQL replay or premature listener start.
-            replace = os.replace
-            def fail_write(src, dst):
-                if dst == failed:
-                    assert h["receipt"]()["phase"] == "activating" and host["current"] == 340
-                    raise OSError(28, "fixture out of space")
-                replace(src, dst)
-
-            for failed in (service, env):
-                actions.clear()
-                with patch.object(os, "replace", side_effect=fail_write):
-                    refuses(h["run"])
-                assert h["receipt"]()["phase"] == "activating" and h["FENCE"].is_file()
-                assert h["BLOCKED"].is_file() and h["active_path"]() == legacy_active and host["pid"] == 0
-                assert actions == ["owner", "continue"]
-                assert service.read_bytes() == (original if failed == service else expected_service)
-                assert env.read_bytes() == initial_env
-
-            # Already pinned source, then switched but still fenced after a failed reload.
-            service_inode = service.stat().st_ino
-            actions.clear()
-            host["bad"] = "reload"
-            refuses(h["run"])
-            assert actions == ["owner", "continue", "daemon-reload"]
-            assert h["receipt"]()["phase"] == "activating" and h["active_path"]() == dest
-            assert h["FENCE"].is_file() and host["pid"] == 0
-            assert service.stat().st_ino == service_inode and "setup-control" in env.read_text()
-            env_inode = env.stat().st_ino
-            # A switched target cannot use legacy registration to recover missing
-            # pins, even when its receipt identifies an authentic V335 source.
-            actions.clear()
-            for malformed in (original, pinned + b"Environment=SETJOIND_SOCKET_IMAP=143"):
-                service.write_bytes(malformed)
-                refuses(h["run"])
-                assert not actions and h["FENCE"].is_file() and service.read_bytes() == malformed
-            service.write_bytes(expected_service)
-            host["bad"] = "health"
-            actions.clear()
-            refuses(h["run"])
-            assert actions == ["owner", "continue", "daemon-reload",
-                               *["start " + n for n in h["SOCKETS"]], "start setjoind.service"]
-            assert h["receipt"]()["phase"] == "confirming" and host["pid"] == 22
-            assert not h["FENCE"].exists() and h["BLOCKED"].is_file()
-            host["bad"] = ""
-            actions.clear()
-        assert h["run"]() == 0
-        assert "activated" in actions and not h["PENDING"].exists() and not h["BLOCKED"].exists()
-        assert h["active_path"]() == dest and (root / "previous").resolve() == legacy_active
-        if interrupted:
-            assert actions == ["owner", "continue", "activated"]
-            h["OP"] = "automatic"
-            actions.clear()
-            assert h["run"]() == 0 and not actions
-            assert service.stat().st_ino == service_inode and env.stat().st_ino == env_inode
-    if rendered:
-        assert service.read_bytes() == expected_service
-        assert service.stat().st_mode & 0o777 == 0o640
-        h["registration"]()
-    env_text = env.read_text()
-    assert f'RUST_WORKERS_ON="{workers},setup-control"' in env_text, env_text
-    assert 'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"' in env_text, env_text
-    assert env_text.count("setup-control") == env_text.count("SETJOIN_CONTROL_SOCKET=") == 1
-    assert env.stat().st_mode & 0o777 == (0o640 if interrupted else 0o644)
-    if interrupted:
-        assert env.read_bytes() == (initial_env[:-1] + b',setup-control"\r\n'
-                                    b'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"\r\n')
-    assert h["enable_legacy_control"](env.read_bytes()) == env.read_bytes()
-    assert (config / "setjoind.env").read_text() == env_text
-    for other in ("setjoind-auth", "federation", "storage", "smtp", "tls"):
-        assert (config / (other + ".env")).read_text() == "KEEP_ME=1\n"
-
-    # P1-02: Refreshing setjoind.env from legacy config.env must preserve setup-control and socket.
-    legacy_cfg = tmp / "refresh-config.env"
-    legacy_cfg.write_text("GATEWAY_LISTEN=127.0.0.1:8090\nRUST_WORKERS_ON=federation-residue-reap\n")
-    refreshed_env = tmp / "refreshed-setjoind.env"
-    repo_scripts = Path(sys.argv[1]).resolve().parent
-    refresh_script = (
-        f"set -euo pipefail\n"
-        f"source {json.dumps(str(repo_scripts / 'lib-livekit.sh'))}\n"
-        f"eval \"$(sed -n '/^preserve_legacy_control_projection()/,/^}}/p' {json.dumps(str(repo_scripts / 'upgrade.sh'))})\"\n"
-        f"CONFIG_ENV={json.dumps(str(legacy_cfg))}\n"
-        f"GATEWAY_LISTEN=127.0.0.1:8090\n"
-        f"GATEWAY_TRUSTED_PROXIES=127.0.0.1\n"
-        f"render_setjoind_env {json.dumps(str(refreshed_env))}\n"
-        f"preserve_legacy_control_projection \"$CONFIG_ENV\" {json.dumps(str(config / 'setjoind.env'))} {json.dumps(str(refreshed_env))}\n"
-    )
-    subprocess.run(["bash", "-c", refresh_script], check=True)
-    refreshed_text = refreshed_env.read_text()
-    assert "setup-control" in refreshed_text and "federation-residue-reap" in refreshed_text, refreshed_text
-    assert 'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"' in refreshed_text, refreshed_text
-    assert "setup-control" not in legacy_cfg.read_text()
-
-    custom = b"RUST_WORKERS_ON='http-tls,cert-monitor'\nSETJOIN_CONTROL_SOCKET=/run/custom/control.sock"
-    assert h["enable_legacy_control"](custom) == custom.replace(b"cert-monitor'", b"cert-monitor,setup-control'")
-    assert h["enable_legacy_control"](b'SETJOIN_CONTROL_SOCKET=""') == (
-        b'SETJOIN_CONTROL_SOCKET="/run/setjoin/control.sock"\nRUST_WORKERS_ON="setup-control"\n'
-    )
-
-
-with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
-    source = source.replace("s.st_uid == 0", "s.st_uid == os.getuid()")
-    code = compile(source, "package-postinstall.sh", "exec")
-    bootstrap_adoption(Path(directory).resolve())
-with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
-    pre_v336_legacy_control(Path(directory).resolve())
-with tempfile.TemporaryDirectory(prefix="sj-778-legacy-") as directory:
-    pre_v336_legacy_control(Path(directory).resolve(), rendered=True)
-with tempfile.TemporaryDirectory(prefix="sj-778-resume-") as directory:
-    pre_v336_legacy_control(Path(directory).resolve(), rendered=True, interrupted=True)
-print("Package staging, policy, bounded handoff, interruptions, listener preservation and retirement passed")
+print("Signed package staging, policy, V001 to V002, bounded handoff, interruptions and rejections passed")
 PY

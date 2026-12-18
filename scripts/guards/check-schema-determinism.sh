@@ -7,15 +7,9 @@
 # noise (dump banner, SET / SELECT pg_catalog.set_config, OWNER TO, COMMENTs,
 # blank lines), and asserts the two dumps are BYTE-IDENTICAL.
 #
-# WHAT THIS PROVES. It proves the loader is DETERMINISTIC: building twice from the
-# single V001 baseline (→ reducers → fixtures) produces a byte-identical schema,
-# independent of run-to-run ordering. Post-collapse (ARCH-007) the schema↔migration
-# duplication is gone (one baseline, one home), so the old fresh-vs-replay
-# convergence guard retired — this determinism double-build is the surviving
-# load-bearing schema guard.
-#
-# COST. This is the slow guard (it rebuilds the DB twice). It is wired into
-# scripts/test.sh but is the heaviest static check; run it last.
+# Each rebuild uses the current V001 baseline, all forward migrations, and the
+# same reducer replay, test fixtures and role provisioning. Comparing two
+# independent loads catches run-to-run schema drift.
 #
 # Requires: pg_dump 17.x on PATH (PG_DUMP override; default /opt/homebrew/bin/pg_dump
 # then `pg_dump`). A non-empty diff on the first run is a REAL finding (the loader

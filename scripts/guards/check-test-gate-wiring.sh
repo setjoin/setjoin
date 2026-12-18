@@ -122,6 +122,8 @@ run_check() {
   require_job_literal "$LANE_WORKFLOW" 'build' "needs.plan.outputs.mode != 'gone'" 'server-rust lane build does not run for a queue entry that left the queue' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'build' 'cargo nextest list --workspace --locked --message-format json' 'complete nextest selection' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'build' 'scripts/ci/lane-shard-plan.py --validate' 'validate unfiltered build selection' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'roots' 'bash scripts/ci/check-schema-fixture.sh --self-test' 'forward schema fixture staging verification' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'roots' 'bash scripts/ci/check-schema-fixture.sh 2>&1' 'forward schema fixture execution' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'shard' 'scripts/ci/lane-shard-plan.py --lane-list "$LANE_LIST"' 'native shard planner' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'shard' 'SERVER_RUST_NEXTEST_FILTER_FILE="$PLAN_DIR/shard-filter.toml"' 'apply planned selector filter' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'shard' 'LANE_SHARD: ${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}' 'shard assignment' || failed=1
@@ -226,6 +228,13 @@ if [[ "${1:-}" == "--self-test" ]]; then
   LANE_WORKFLOW="$tmp/lane-queue-no-actions-read.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: lane queue job without actions: read was accepted" >&2
+    exit 1
+  fi
+  LANE_WORKFLOW="$original_lane"
+  sed 's#bash scripts/ci/check-schema-fixture.sh 2>\&1#true 2>\&1#' "$original_lane" >"$tmp/lane-no-schema-fixture.yml"
+  LANE_WORKFLOW="$tmp/lane-no-schema-fixture.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: lane roots without the forward schema fixture was accepted" >&2
     exit 1
   fi
   LANE_WORKFLOW="$original_lane"
