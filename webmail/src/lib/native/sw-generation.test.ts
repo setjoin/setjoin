@@ -75,6 +75,60 @@ describe('shell generation state', () => {
 		expect(candidateExpired(state, 999, 15_000)).toBe(true);
 	});
 
+	it('rejects activation for a wrong build or a missing installed generation', () => {
+		const state = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html'],
+		});
+		expect(reduceShellGenerationState(state, {
+			type: 'activated', buildId: 'other', activatedAtMs: 1_000,
+		})).toEqual(state);
+
+		const missingGeneration = { ...state, generations: {} };
+		expect(reduceShellGenerationState(missingGeneration, {
+			type: 'activated', buildId: 'b1', activatedAtMs: 1_000,
+		})).toEqual(missingGeneration);
+	});
+
+	it.each([NaN, Infinity, -Infinity])('rejects the nonfinite activation clock %s', (activatedAtMs) => {
+		const state = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html'],
+		});
+		expect(reduceShellGenerationState(state, {
+			type: 'activated', buildId: 'b1', activatedAtMs,
+		})).toEqual(state);
+	});
+
+	it.each([undefined, ' 1000 ', NaN, Infinity])('does not repair malformed persisted activation time %s', (malformed) => {
+		const installed = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html'],
+		});
+		const state = { ...installed, candidateActivatedAtMs: malformed as number };
+		const next = reduceShellGenerationState(state, {
+			type: 'activated', buildId: 'b1', activatedAtMs: 1_000,
+		});
+		expect(next.candidateActivatedAtMs).toBe(malformed);
+		expect(candidateExpired(next, 1_001, 15_000)).toBe(true);
+	});
+
+	it.each([
+		[999, true],
+		[1_001, false],
+		[16_000, true],
+	] as const)('preserves the installed activation and its deadline at %s', (nowMs, expired) => {
+		const installed = reduceShellGenerationState(emptyShellGenerationState(), {
+			type: 'installed', buildId: 'b1', members: ['/index.html'],
+		});
+		const active = reduceShellGenerationState(installed, {
+			type: 'activated', buildId: 'b1', activatedAtMs: 1_000,
+		});
+		const restarted = JSON.parse(JSON.stringify(active)) as typeof active;
+		const repeated = reduceShellGenerationState(restarted, {
+			type: 'activated', buildId: 'b1', activatedAtMs: nowMs,
+		});
+		expect(repeated).toEqual(active);
+		expect(candidateExpired(repeated, nowMs, 15_000)).toBe(expired);
+	});
+
 	it('does not mount an installed candidate before activation evidence exists', () => {
 		let state = reduceShellGenerationState(emptyShellGenerationState(), {
 			type: 'installed', buildId: 'b1', members: ['/index.html'],

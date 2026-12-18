@@ -123,8 +123,14 @@ export function reduceShellGenerationState(
 			members: [...new Set(event.members)].sort(),
 			acknowledged: state.currentBuildId === event.buildId,
 		};
-	} else if (event.type === 'activated' && state.candidateBuildId === event.buildId) {
-		if (!Number.isFinite(state.candidateActivatedAtMs)) state.candidateActivatedAtMs = event.activatedAtMs;
+	} else if (
+		event.type === 'activated' &&
+		state.candidateBuildId === event.buildId &&
+		state.generations[event.buildId]?.buildId === event.buildId &&
+		state.candidateActivatedAtMs === null &&
+		Number.isFinite(event.activatedAtMs)
+	) {
+		state.candidateActivatedAtMs = event.activatedAtMs;
 	} else if (
 		event.type === 'mounted' &&
 		state.candidateBuildId === event.buildId &&

@@ -57,33 +57,27 @@ function assertUnique(tests, label) {
   }
 }
 
-function parsePlaywrightJSON(output, phase) {
-  const start = output.indexOf('{');
-  const end = output.lastIndexOf('}');
-  if (start < 0 || end <= start) fail(`${phase} Playwright --list did not return JSON`);
-  try {
-    return JSON.parse(output.slice(start, end + 1));
-  } catch (error) {
-    fail(`${phase} Playwright --list returned malformed JSON: ${error.message}`);
-  }
-}
+const nodeTestImportGuard = `
+import { registerHooks } from 'node:module';
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'node:test' || specifier.startsWith('node:test/')) {
+      throw new Error('Browser discovery imported ' + specifier + ' from ' + context.parentURL);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+`;
+const discoveryPreload = 'data:text/javascript,' + encodeURIComponent(nodeTestImportGuard);
 
-function expectedInventoryPath(manifestPath, configuredPath) {
-  if (!configuredPath) return null;
-  return path.resolve(path.dirname(manifestPath), configuredPath);
-}
-
-function readExpectedInventory(phase, config, manifestPath) {
-  const inventoryPath = expectedInventoryPath(manifestPath, config.inventory);
-  if (inventoryPath) return flattenPlaywrightReport(readJSON(inventoryPath, `${phase} expected inventory`), { listed: true });
-
-  if (!Array.isArray(config.listArgs) || config.listArgs.length === 0) {
-    fail(`${phase} manifest entry must provide listArgs or inventory`);
+export function listBrowserPhase(phase, config, manifestPath) {
+  if (!Array.isArray(config?.listArgs) || config.listArgs.length === 0) {
+    fail(`${phase} manifest entry must provide listArgs`);
   }
   const webmailRoot = path.resolve(path.dirname(manifestPath), '..');
-  const playwright = path.join(webmailRoot, 'node_modules', '.bin', 'playwright');
+  const playwright = path.join(webmailRoot, 'node_modules', '@playwright', 'test', 'cli.js');
   if (!fs.statSync(playwright, { throwIfNoEntry: false })?.isFile()) {
-    fail(`${phase} expected inventory requires ${playwright}; install Webmail dependencies or provide a test inventory`);
+    fail(`${phase} expected inventory requires ${playwright}; install Webmail dependencies`);
   }
   const env = { ...process.env, ...(config.env ?? {}) };
   // The list command is deliberately source/config-only. Never let a prior
@@ -91,15 +85,29 @@ function readExpectedInventory(phase, config, manifestPath) {
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   env.E2E_SERVER ??= 'http://127.0.0.1:8080';
   env.E2E_BASE_URL ??= env.E2E_SERVER;
+  const args = [...config.listArgs, '--list', '--reporter=json'];
   const result = spawnSync(
-    playwright,
-    [...config.listArgs, '--list', '--reporter=json'],
-    { cwd: webmailRoot, env, encoding: 'utf8' },
+    process.execPath,
+    ['--import', discoveryPreload, playwright, ...args],
+    { cwd: webmailRoot, env, encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
   );
-  if (result.status !== 0) {
-    fail(`${phase} Playwright --list failed (exit ${result.status}): ${(result.stderr || result.stdout).trim()}`);
+  if (result.error || result.status !== 0) {
+    fail(`${phase} Playwright --list failed (exit ${result.status}): ${result.error?.message ?? (result.stderr || result.stdout).trim()}`);
   }
-  return flattenPlaywrightReport(parsePlaywrightJSON(result.stdout, phase), { listed: true });
+  try {
+    return { report: JSON.parse(result.stdout), args };
+  } catch (error) {
+    fail(`${phase} Playwright --list did not return clean JSON: ${error.message}`);
+  }
+}
+
+function readExpectedInventory(phase, config, manifestPath) {
+  if (config.inventory) {
+    const inventoryPath = path.resolve(path.dirname(manifestPath), config.inventory);
+    return flattenPlaywrightReport(readJSON(inventoryPath, `${phase} expected inventory`), { listed: true });
+  }
+  const { report } = listBrowserPhase(phase, config, manifestPath);
+  return flattenPlaywrightReport(report, { listed: true });
 }
 
 function validateManifest(manifest, manifestPath) {

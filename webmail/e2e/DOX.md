@@ -30,7 +30,12 @@ the matrix into a broad console-error or 404 allow-list.
 `browser-complete-coverage.json` is the machine contract for those six phases.
 The evidence checker runs each phase's Playwright `--list --reporter=json`
 selector and compares every listed case by exact source file, source line,
-project, and title with the retained result report. A non-empty narrowed report,
+project, and title with the retained result report. The canonical Playwright
+config excludes individual Node unit files and keeps Playwright's default
+browser test matching. `npm run test:e2e:discovery` runs the six manifest
+selectors with a `node:test` import guard and requires clean JSON. The PR
+self-test includes this source-only check before its browser fixtures.
+A non-empty narrowed report,
 an extra project, or a same-title pass in another project fails closed. Every
 main-phase skip must match the manifest. Native and not-applicable exclusions
 carry a reason. A separately run installer must match one file, project, title
@@ -125,7 +130,7 @@ the product APIs.
     Inbox reading and reconnect tests scroll the Messages grid to the seeded rows. New mail from earlier cases can put older rows outside the virtualized window.
 
 11. **Visual baselines protect layout, not host rasterization.** `guest-invite-accept-ui.spec.ts` is the first release-gated pixel baseline. It uses the production build, self-hosted fonts, fixed locale/timezone/viewport/theme, disabled animation, and mocked pre-auth disclosure/policy responses. `playwright.config.ts` deliberately omits the host OS from the snapshot path and allows only a small antialiasing delta; do not raise that tolerance to hide real spacing, wrapping, overflow, focus, or hierarchy drift. Regenerate a baseline only after a reviewed intentional UI change, then inspect the new PNG before accepting it.
-12. **Install first-document state before the first navigation.** Specs that control local/session storage for first-run behavior authenticate with `apiLogin`, register `page.addInitScript`, and then navigate once. The canonical `chromium` and `admin-chromium` feature projects block service workers so unrelated product journeys cannot race the first-install `clients.claim()` handoff. The real SW lifecycle remains mandatory in `webmail-performance.spec.ts`, whose explicit browser contexts use the browser default and prove cold/warm navigation plus the CacheStorage public-data boundary. Persistence journeys still use `page = await reloadAfterServiceWorkerControl(page)`; it preserves page-scoped routes, init scripts, viewport/emulation, cookies, origin storage, and server state and also fences the handoff when a caller deliberately enables service workers. Neither helper retries a journey or assertion.
+12. **Install first-document state before the first navigation.** Specs that control local/session storage for first-run behavior authenticate with `apiLogin`, register `page.addInitScript`, and then navigate once. The canonical `chromium` and `admin-chromium` feature projects block service workers so unrelated product journeys cannot race the first-install `clients.claim()` handoff. The public-login and authenticated Inbox timing journeys in `webmail-performance.spec.ts` explicitly allow service workers. They collect the cold sample before waiting for the first registered worker to activate, then use `reloadAfterServiceWorkerControl` for the full warm reload and require an activated controller on the loaded page. The Inbox still audits CacheStorage for public data only. Persistence journeys still use `page = await reloadAfterServiceWorkerControl(page)`; it preserves page-scoped routes, init scripts, viewport/emulation, cookies, origin storage, and server state and also fences the handoff when a caller deliberately enables service workers. Neither helper retries a journey or assertion.
 
 The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unchecked forwarding rule through the browser, reload and edit the saved preference, and verify delivery and both historical sweeps in a rolled-back transaction. Each case deletes its captured rule through the product API.
 

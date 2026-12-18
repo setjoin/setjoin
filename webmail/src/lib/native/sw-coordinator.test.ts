@@ -2,7 +2,43 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { installServiceWorkerGenerationCoordinator } from './sw-coordinator';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
+
+function worker() {
+	return { postMessage: vi.fn() };
+}
+
+function setupPage(
+	controller: ReturnType<typeof worker> | null = null,
+	waiting: ReturnType<typeof worker> | null = null,
+) {
+	const registration = Object.assign(new EventTarget(), { waiting, installing: null });
+	const serviceWorker = Object.assign(new EventTarget(), {
+		controller,
+		ready: Promise.resolve(registration),
+		getRegistration: vi.fn().mockResolvedValue(registration),
+	});
+	const frames: FrameRequestCallback[] = [];
+	vi.stubGlobal('navigator', { serviceWorker });
+	vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+	vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+	return {
+		claim(next: ReturnType<typeof worker>) {
+			serviceWorker.controller = next;
+			serviceWorker.dispatchEvent(new Event('controllerchange'));
+		},
+		paintFrame() {
+			const frame = frames.shift();
+			if (!frame) throw new Error('no paint frame queued');
+			frame(0);
+		},
+	};
+}
+
+const mounted = { type: 'SETJOIN_SHELL_MOUNTED', protocolVersion: 1, buildId: 'build-1' };
 
 describe('service worker generation coordinator', () => {
 	it('acknowledges the mounted executable build without exposing identity', async () => {
@@ -25,6 +61,117 @@ describe('service worker generation coordinator', () => {
 		coordinator.dispose();
 	});
 
+	it.each(['before paint', 'after paint'])('acknowledges first control arriving %s only once per controller', async (order) => {
+		const page = setupPage();
+		const controller = worker();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await Promise.resolve();
+
+		page.paintFrame();
+		if (order === 'before paint') {
+			page.claim(controller);
+			page.claim(controller);
+			expect(controller.postMessage).not.toHaveBeenCalled();
+		}
+		page.paintFrame();
+		if (order === 'after paint') {
+			expect(controller.postMessage).not.toHaveBeenCalled();
+			page.claim(controller);
+			expect(controller.postMessage.mock.calls).toEqual([[mounted]]);
+		}
+		page.claim(controller);
+		expect(controller.postMessage.mock.calls).toEqual([[mounted]]);
+
+		const nextController = worker();
+		page.claim(nextController);
+		page.claim(controller);
+		expect(nextController.postMessage.mock.calls).toEqual([[mounted]]);
+		expect(controller.postMessage.mock.calls).toEqual([[mounted]]);
+		coordinator.dispose();
+	});
+
+	it('suppresses an acknowledgement after disposal while paint and first control are pending', async () => {
+		const page = setupPage();
+		const controller = worker();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await Promise.resolve();
+		page.paintFrame();
+		coordinator.dispose();
+		page.claim(controller);
+		page.paintFrame();
+		page.claim(controller);
+		expect(controller.postMessage).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ protocolVersion: 2, buildId: 'foreign-build' },
+		{ protocolVersion: 1, buildId: 123 },
+	])('does not adopt an untrusted candidate envelope %j', async (envelope) => {
+		const controller = worker();
+		const waiting = worker();
+		const page = setupPage(controller, waiting);
+		const json = vi.fn().mockResolvedValue(envelope);
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+			ok: true,
+			redirected: false,
+			url: location.origin + '/critical-shell.v1.json',
+			json,
+		}));
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await vi.waitFor(() => expect(json).toHaveBeenCalledTimes(1));
+		page.paintFrame();
+		page.paintFrame();
+		expect(waiting.postMessage).not.toHaveBeenCalled();
+		expect(controller.postMessage.mock.calls).toEqual([[mounted]]);
+		coordinator.dispose();
+	});
+
+	it('reloads once for the exact waiting build and leaves acknowledgement to the new document', async () => {
+		const oldController = worker();
+		const waiting = worker();
+		const page = setupPage(oldController, waiting);
+		const reload = vi.fn();
+		const origin = location.origin;
+		const storage = new Map<string, string>();
+		vi.stubGlobal('location', { origin, reload });
+		vi.stubGlobal('sessionStorage', {
+			getItem: (key: string) => storage.get(key) ?? null,
+			setItem: (key: string, value: string) => storage.set(key, value),
+		});
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+			ok: true,
+			redirected: false,
+			url: origin + '/critical-shell.v1.json',
+			json: async () => ({ protocolVersion: 1, buildId: 'build-2' }),
+		}));
+		const oldPage = installServiceWorkerGenerationCoordinator('build-1');
+		await vi.waitFor(() => expect(waiting.postMessage.mock.calls).toEqual([[
+			{ type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2' },
+		]]));
+
+		page.claim(waiting);
+		page.paintFrame();
+		page.paintFrame();
+		page.claim(waiting);
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect([...storage.keys()]).toEqual(['setjoin-sw-reload-v1:build-2']);
+		expect(oldController.postMessage).not.toHaveBeenCalled();
+		expect(waiting.postMessage).toHaveBeenCalledTimes(1);
+		oldPage.dispose();
+
+		const updatedPage = installServiceWorkerGenerationCoordinator('build-2', false);
+		await Promise.resolve();
+		page.paintFrame();
+		page.paintFrame();
+		page.claim(waiting);
+		expect(waiting.postMessage.mock.calls).toEqual([
+			[{ type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2' }],
+			[{ ...mounted, buildId: 'build-2' }],
+		]);
+		expect(reload).toHaveBeenCalledTimes(1);
+		updatedPage.dispose();
+	});
+
 	it('keeps a candidate waiting until the caller reports a safe boundary', async () => {
 		const postMessage = vi.fn();
 		const waiting = { postMessage } as unknown as ServiceWorker;
@@ -42,7 +189,7 @@ describe('service worker generation coordinator', () => {
 			url: `${location.origin}/critical-shell.v1.json`,
 			json: async () => ({ protocolVersion: 1, buildId: 'build-2' }),
 		}));
-		Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+		vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
 		const coordinator = installServiceWorkerGenerationCoordinator('build-1', false);
 		await Promise.resolve();
 		expect(postMessage).not.toHaveBeenCalled();
