@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import TestCase
 from unittest.mock import patch
 
 source = Path(sys.argv[1]).read_text().split("<<'PY'\n")[1].split("\nPY\n")[0]
@@ -393,11 +394,125 @@ def exercise(tmp):
         refuses(h["policy"])
 
 
+def exercise_installer_package(tmp):
+    h, host, actions, active, _, external, status = fixture(tmp, stage_initial=False)
+    assertions = TestCase()
+    other = Path(h["INPUT"])
+    incoming = tmp / "installer-input"
+    active.rename(incoming)
+    (h["ROOT"] / "current").unlink()
+    h["CATALOG"] = str(tmp / "absent-catalog/unit-catalog.sh")
+
+    name = "deploy/scripts/lib-activation.py"
+    original = Path(sys.argv[2]).read_bytes()
+    lib = incoming / name
+    lib.parent.mkdir(parents=True)
+    lib.write_bytes(original)
+    lib.chmod(0o755)  # deploy/packages/inventory.py classifies this as a script.
+    manifest = h["manifest"](incoming)
+    manifest.pop("manifestSha256")
+    manifest["files"].append(dict(path=name, size=len(original), mode="0755", sha256=sha(original)))
+    (incoming / "release.json").write_text(json.dumps(manifest))
+    release_sha = h["digest"](incoming / "release.json")
+    staged = h["RELEASES"] / (manifest["version"] + "-" + release_sha)
+
+    def verify_payload(cmd, **kwargs):
+        path = cmd[4]
+        expected = {record["path"]: (int(record["mode"], 8), record["size"], record["sha256"])
+                    for record in h["manifest"](path)["files"]}
+        actual = h["inventory"](path)
+        for metadata in ("release.json", "release.json.sig"):
+            actual.pop(metadata)
+        if actual.keys() - expected.keys():
+            raise ValueError("unlisted package files")
+        if actual != expected:
+            raise ValueError("invalid package file")
+        return external(cmd, **kwargs)
+
+    def run(operation, path):
+        # Each package_locked invocation has a new activation module cache.
+        with patch.dict(h, OP=operation, INPUT=str(path), _ACTIVATION_MOD=None):
+            result = h["run"]()
+            assert Path(h["_ACTIVATION_MOD"].source_catalog.__code__.co_filename).samefile(path / name)
+            return result
+
+    with patch.object(subprocess, "check_output", side_effect=verify_payload) as cli, \
+         patch.object(h["time"], "time", return_value=1798761600):
+        with patch("builtins.print") as emitted:
+            assert run("bootstrap", incoming) == 0
+        emitted.assert_called_once_with(staged)
+        assert cli.call_count == 2  # Input and the staged copy both go through package verify.
+        assert cli.call_args_list[0].args[0][4] == incoming
+        assert cli.call_args_list[1].args[0][4].parent == h["RELEASES"]
+        assert h["inventory"](incoming) == h["inventory"](staged)
+        assert h["digest"](staged / "release.json") == release_sha
+        staged_lib = staged / name
+        assert staged_lib.read_bytes() == original and not staged_lib.samefile(lib)
+
+        cli.reset_mock()
+        assert run("verify-files", staged) == 0
+        assert cli.call_args.args[0][4] == staged and cli.call_count == 1
+        for package in (incoming, staged):
+            assert not list(package.rglob("__pycache__")) and not list(package.rglob("*.pyc"))
+
+        cli.reset_mock()
+        with assertions.assertRaisesRegex(ValueError, "^invalid verified generation$"):
+            run("verify-files", other)
+        cli.assert_not_called()
+
+        staged_manifest = staged / "release.json"
+        release_bytes = staged_manifest.read_bytes()
+        staged_manifest.write_bytes(release_bytes + b"\n")
+        with assertions.assertRaisesRegex(ValueError, "^staged manifest changed$"):
+            run("verify-files", staged)
+        cli.assert_not_called()
+        staged_manifest.write_bytes(release_bytes)
+
+        saved = tmp / "saved-activation.py"
+        staged_lib.rename(saved)
+        with assertions.assertRaises(FileNotFoundError) as missing:
+            run("verify-files", staged)
+        assert Path(missing.exception.filename) == staged_lib
+        cli.assert_not_called()
+        saved.rename(staged_lib)
+
+        staged_lib.write_bytes(original + b"\nraise AssertionError('changed library executed')\n")
+        with assertions.assertRaisesRegex(ValueError, "^installer activation library changed$"):
+            run("verify-files", staged)
+        cli.assert_not_called()
+        staged_lib.write_bytes(original)
+
+        def wrong_package(cmd, **kwargs):
+            verified = json.loads(verify_payload(cmd, **kwargs))
+            verified["manifestSha256"] = h["digest"](other / "release.json")
+            return json.dumps(verified).encode()
+
+        cli.side_effect = wrong_package
+        with assertions.assertRaisesRegex(ValueError, "^package identity or lifetime mismatch$"):
+            run("verify-files", staged)
+        assert cli.call_count == 1
+
+        cli.reset_mock(side_effect=True)
+        cli.side_effect = verify_payload
+        (staged / "unlisted-file").write_bytes(b"not in the manifest")
+        with assertions.assertRaisesRegex(ValueError, "^unlisted package files$"):
+            run("verify-files", staged)
+        assert cli.call_count == 1
+        assert not h["PENDING"].exists() and not (h["ROOT"] / "current").exists()
+        assert not status.exists() and host["pid"] == 12 and not actions
+
+
 with tempfile.TemporaryDirectory(prefix="sj-778e-") as directory:
     tmp = Path(directory).resolve()
     source = source.replace("s.st_uid == 0", "s.st_uid == os.getuid()")
     code = compile(source, "package-postinstall.sh", "exec")
     exercise(tmp)
+# Start with Python's normal bytecode behavior so an import regression cannot
+# be hidden by the interpreter flags or a preceding test.
+with tempfile.TemporaryDirectory(prefix="sj-771-bootstrap-") as directory, \
+     patch.object(sys, "dont_write_bytecode", False):
+    exercise_installer_package(Path(directory).resolve())
+
 with tempfile.TemporaryDirectory(prefix="sj-778-stop-") as directory:
     h, host, actions, active, dest, external, status = fixture(Path(directory).resolve(), maintenance=True)
     h.update(OP="manual")

@@ -224,7 +224,9 @@ def manifest(path):
 def verify(path, expected=None, active=None):
     ancestry(path)
     pinned = manifest(path)
-    catalog = activation_lib().source_catalog(pinned, require)
+    if expected is not None:
+        require(pinned["manifestSha256"] == expected, "staged manifest changed")
+    catalog = activation_lib(pinned).source_catalog(pinned, require)
     baseline = path / catalog[0][0]
     ancestry(baseline.parent)
     controlled(baseline)
@@ -236,7 +238,6 @@ def verify(path, expected=None, active=None):
     # Independently staged bytes have a previously authenticated digest.
     # Bind the executable to that receipt before asking it to verify the tree.
     if expected is not None:
-        require(pinned["manifestSha256"] == expected, "staged manifest changed")
         record, = [r for r in pinned["files"] if r["path"] == "mailctl"]
         require(info.st_size == record["size"] and stat.S_IMODE(info.st_mode) == int(record["mode"], 8)
                 and digest(cli) == record["sha256"], "staged mailctl changed")
@@ -423,7 +424,7 @@ def drain(names, prepared, pending):
     check_proof(prepared)
 
 
-def activation_lib():
+def activation_lib(pinned=None):
     global _ACTIVATION_MOD
     if _ACTIVATION_MOD is not None:
         return _ACTIVATION_MOD
@@ -435,12 +436,18 @@ def activation_lib():
     else:
         lib_path = Path(CATALOG).resolve().parent / "lib-activation.py"
     ancestry(lib_path.parent)
-    s = controlled(lib_path)
-    require(s.st_mode & 0o400 and s.st_size <= 128 * 1024, f"unreadable or oversized {lib_path}")
+    source = read(lib_path, 128 * 1024)
+    if OP in ("bootstrap", "verify-files"):
+        require(pinned is not None, "missing installer manifest")
+        record, = [r for r in pinned["files"] if r["path"] == "deploy/scripts/lib-activation.py"]
+        require(len(source) == record["size"] and hashlib.sha256(source).hexdigest() == record["sha256"],
+                "installer activation library changed")
     spec = importlib.util.spec_from_file_location("setjoin_activation", lib_path)
     require(spec is not None and spec.loader is not None, f"cannot load {lib_path}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Use exactly the checked source. Reading or writing cached bytecode here
+    # would let an unsigned cache run or add a file to the signed inventory.
+    exec(compile(source, str(lib_path), "exec", dont_inherit=True), mod.__dict__)
     _ACTIVATION_MOD = mod
     return mod
 

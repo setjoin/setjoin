@@ -144,6 +144,52 @@ SQL
     ok "(G) unrelated activation does not cover the expiry predicate"
   fi
 
+  cat > "$SELF_WORK/unwrapped_do.sql" <<'SQL'
+DO LANGUAGE /* option comment */ "plpgsql" $jit$
+BEGIN
+  -- A mention of admin_assignment_active(eligible, activated_until) is not a gate.
+  PERFORM 1 FROM admin_role_assignments
+    WHERE (expires_at IS NULL OR expires_at > now());
+END;
+$jit$;
+DO LANGUAGE 'plpgsql' 'BEGIN
+  PERFORM 1 FROM admin_role_assignments WHERE (expires_at IS NULL OR expires_at > now());
+END;';
+DO $jit$BEGIN
+  PERFORM 1 FROM admin_role_assignments WHERE (expires_at IS NULL OR expires_at > now());
+END;$jit$ LANGUAGE plpgsql;
+SQL
+  if out_do="$(JIT_SCAN_SQL_FILES="$SELF_WORK/unwrapped_do.sql" \
+      JIT_ALLOWLIST_FILE="$ALLOW_EMPTY" bash "$SELF_GUARD" 2>&1)" ||
+    [[ "$out_do" != *'unwrapped_do.sql:1:'* || "$out_do" != *'unwrapped_do.sql:8:'* ||
+      "$out_do" != *'unwrapped_do.sql:11:'* ]]; then
+    bad "(H) unwrapped DO site was missed: $out_do"
+  else
+    ok "(H) both LANGUAGE positions and both body quote forms are checked"
+  fi
+
+  cat > "$SELF_WORK/safe_do.sql" <<'SQL'
+DO LANGUAGE plpgsql $jit$
+BEGIN
+  PERFORM 1 FROM admin_role_assignments
+    WHERE (expires_at IS NULL OR expires_at > now())
+      AND admin_assignment_active(eligible, activated_until);
+END;
+$jit$;
+DO LANGUAGE /* option comment */ plpgsql $jit$
+BEGIN
+  -- SELECT FROM admin_role_assignments WHERE expires_at is null or expires_at > now ( );
+  RAISE NOTICE 'DO LANGUAGE plpgsql';
+END;
+$jit$;
+SQL
+  if out_do="$(JIT_SCAN_SQL_FILES="$SELF_WORK/safe_do.sql" \
+      JIT_ALLOWLIST_FILE="$ALLOW_EMPTY" bash "$SELF_GUARD" 2>&1)"; then
+    ok "(I) wrapped DO and comment-only filter pass"
+  else
+    bad "(I) wrapped DO or comment-only filter was rejected: $out_do"
+  fi
+
   if [ "$sfail" -ne 0 ]; then
     echo "JIT-coverage guard self-test FAILED ($sfail/$((pass+sfail)) checks failed)."
     exit 1

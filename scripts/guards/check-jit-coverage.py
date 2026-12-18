@@ -50,6 +50,9 @@ def declaration(words):
 
 
 def site_text(words, kind):
+    # PostgreSQL also allows the LANGUAGE clause before an anonymous body.
+    if words[:2] == ["do", "language"]:
+        words = [words[0], *words[3:]]
     if kind in ("function", "procedure") or words[:1] == ["do"]:
         for keyword, body in zip(words, words[1:]):
             if (

@@ -72,7 +72,10 @@ Fresh provisioning uses a temporary administrator on a dedicated cluster.
 Under the host and schema locks, check the pristine database before loading
 the authenticated `V001__baseline.sql` by absolute file path. Its reviewed
 relative includes resolve to canonical reducer files in the same verified
-tree. The new catalog is marked `setjoin.schema.v1.771` on
+tree. The package hook checks the activation helper against the manifest
+and loads those bytes directly. Neither bootstrap nor the pre-DDL check may
+load or create Python bytecode in the signed tree.
+The new catalog is marked `setjoin.schema.v1.771` on
 `public.schema_migrations`. Each subsequent migration starting at V002 runs
 in a caller-owned transaction. A signed install records the exact migration
 filename, raw SHA-256, release and manifest identity with each migration,

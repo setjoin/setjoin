@@ -954,7 +954,7 @@ class RuntimePreflightTest(unittest.TestCase):
                 (mod._RECOVERY_STORE_ENV, 997, 0),
                 (mod._BACKUP_SECRET_ENV, 997, 0),
                 (mod._BACKUP_SECRET_ENV, 0, 997),
-                (mod._BACKUP_SECRET_ENV, 0, 997),
+                (mod._BACKUP_SECRET_ENV, 997, 997),
             ):
                 fs = _FakePosixFS()
                 fs.add_file(target, b"", mode=0o100600, uid=uid, gid=gid)

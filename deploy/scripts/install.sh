@@ -1223,7 +1223,7 @@ PYSQL
     bootstrap_args+=(-f "$ROOT/sql/dbschema/$sql" -c 'RESET ALL;')
     if ((number == 1)); then
       bootstrap_args+=(-c "DO \$\$ BEGIN
-        IF obj_description('public.schema_migrations'::regclass) IS DISTINCT FROM 'setjoin.schema.v1.771'
+        IF pg_catalog.obj_description('public.schema_migrations'::regclass, 'pg_class') IS DISTINCT FROM 'setjoin.schema.v1.771'
         THEN RAISE EXCEPTION 'unsupported bootstrap schema generation'; END IF;
       END \$\$;")
     fi
