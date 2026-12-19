@@ -315,3 +315,289 @@ async fn wave5c_contacts_import_export_fixes() -> Result<(), common::BoxError> {
         Err(p) => std::panic::resume_unwind(p),
     }
 }
+
+#[tokio::test]
+async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_http_adapters::{contacts::ContactsRoute, TrustedProxies};
+    use setjoind::{Config, Gateway, RouteTable};
+    use std::sync::Arc;
+
+    let _serial = contacts_oracle::SERIAL.lock().await;
+    let Some(db) = Db::for_case("vcf-atomic-ow-864") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "vcf864").await?;
+    let book_id: i64 = owner
+        .query_one(
+            "INSERT INTO addressbooks(mailbox_id,name,is_default) VALUES($1,'Atomic864',true) RETURNING id",
+            &[&a.mailbox],
+        )
+        .await?
+        .get(0);
+    let group_id: i64 = owner
+        .query_one(
+            "INSERT INTO contact_groups(mailbox_id,name) VALUES($1,'Grp864') RETURNING id",
+            &[&a.mailbox],
+        )
+        .await?
+        .get(0);
+    let bad_orig: (i64, String) = {
+        let r = owner
+            .query_one(
+                "INSERT INTO contacts(addressbook_id,vcard_uid,display_name,notes,etag) \
+                 VALUES($1,'u-bad','Orig Bad','keep','etag-bad-orig') RETURNING id, etag",
+                &[&book_id],
+            )
+            .await?;
+        (r.get(0), r.get(1))
+    };
+    let ok_orig: i64 = owner
+        .query_one(
+            "INSERT INTO contacts(addressbook_id,vcard_uid,display_name,notes,etag) \
+             VALUES($1,'u-ok','Orig OK','replace','etag-ok-orig') RETURNING id",
+            &[&book_id],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO contact_group_members(group_id,contact_id) VALUES($1,$2)",
+            &[&group_id, &bad_orig.0],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO contact_group_members(group_id,contact_id) VALUES($1,$2)",
+            &[&group_id, &ok_orig],
+        )
+        .await?;
+
+    let patient = std::time::Duration::from_secs(30);
+    let exec = setjoin_pg::AppPool::from_dsn_with(
+        db.app.as_deref().unwrap_or(&db.dsn),
+        4,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
+    .map_err(|e| e.0)?;
+    let route = ContactsRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
+        exec,
+        keys: Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+    };
+    let gateway = Gateway::new(
+        Config {
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::default().with(route),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+    let token = common::recovery_token(a.user);
+    let boundary = "atomic864bound";
+    let book_s = book_id.to_string();
+    let upload = |vcf: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"addressBookId\"\r\n\r\n{book_s}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"strategy\"\r\n\r\noverwrite\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"c.vcf\"\r\n\r\n{vcf}\r\n\
+             --{boundary}--\r\n"
+        )
+    };
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut notices = db.listen(&format!("contact:{}", a.mailbox)).await?;
+        let mut bells = db.listen("sync").await?;
+        let pre_state: i64 = owner
+            .query_one(
+                "SELECT jmap_state FROM addressbooks WHERE id=$1",
+                &[&book_id],
+            )
+            .await?
+            .get(0);
+        let pre_journal: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id=$1 AND datatype='ContactCard'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+
+        // 1. All-failed overwrite (bad BDAY) keeps ID, etag, notes, group membership, state, journal, and emits zero wakeups.
+        let bad_vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-bad\r\nFN:Bad Card\r\nBDAY:00000101\r\nEND:VCARD\r\n";
+        let resp = common::send(
+            addr,
+            Request::builder()
+                .method("POST")
+                .uri("/api/contacts/import/vcf")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(common::full(upload(bad_vcf)))?,
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let doc: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        assert_eq!(doc["imported"], 0, "{doc}");
+        assert_eq!(
+            doc["errors"],
+            serde_json::json!(["contact u-bad: database error"]),
+            "{doc}"
+        );
+        let kept = owner
+            .query_one(
+                "SELECT id, etag, display_name, notes FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-bad'",
+                &[&book_id],
+            )
+            .await?;
+        assert_eq!(kept.get::<_, i64>(0), bad_orig.0);
+        assert_eq!(kept.get::<_, String>(1), bad_orig.1);
+        assert_eq!(kept.get::<_, String>(2), "Orig Bad");
+        assert_eq!(kept.get::<_, String>(3), "keep");
+        let grp_kept: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM contact_group_members WHERE group_id=$1 AND contact_id=$2",
+                &[&group_id, &bad_orig.0],
+            )
+            .await?
+            .get(0);
+        assert_eq!(grp_kept, 1);
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT jmap_state FROM addressbooks WHERE id=$1",
+                    &[&book_id]
+                )
+                .await?
+                .get::<_, i64>(0),
+            pre_state
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id=$1 AND datatype='ContactCard'",
+                    &[&a.mailbox],
+                )
+                .await?
+                .get::<_, i64>(0),
+            pre_journal
+        );
+        assert!(notices.drain(&owner).await?.is_empty());
+        assert!(bells.drain(&owner).await?.is_empty());
+
+        // 2. Mixed batch: failed u-bad + valid u-ok + later failing duplicate u-ok.
+        // Keeps u-bad intact, replaces u-ok with a new ID, keeps that winning replacement on the duplicate failure,
+        // and emits exactly one batch notice and sync wake.
+        let mixed_vcf = "\
+            BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-bad\r\nFN:Still Bad\r\nBDAY:00000101\r\nEND:VCARD\r\n\
+            BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-ok\r\nFN:Winner OK\r\nBDAY:19920304\r\nEND:VCARD\r\n\
+            BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-ok\r\nFN:Loser Bad\r\nBDAY:00000101\r\nEND:VCARD\r\n";
+        let resp = common::send(
+            addr,
+            Request::builder()
+                .method("POST")
+                .uri("/api/contacts/import/vcf")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(common::full(upload(mixed_vcf)))?,
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let doc: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        assert_eq!(doc["imported"], 1, "{doc}");
+        assert_eq!(
+            doc["errors"],
+            serde_json::json!([
+                "contact u-bad: database error",
+                "contact u-ok: database error"
+            ]),
+            "{doc}"
+        );
+        let kept_bad: i64 = owner
+            .query_one(
+                "SELECT id FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-bad'",
+                &[&book_id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(kept_bad, bad_orig.0);
+        let winner = owner
+            .query_one(
+                "SELECT id, display_name FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-ok'",
+                &[&book_id],
+            )
+            .await?;
+        assert_ne!(winner.get::<_, i64>(0), ok_orig);
+        assert_eq!(winner.get::<_, String>(1), "Winner OK");
+        assert_eq!(notices.drain(&owner).await?.len(), 1);
+        assert_eq!(
+            bells.drain(&owner).await?,
+            vec![format!("mailbox:{}:0:Contact", a.mailbox)]
+        );
+        let ops: Vec<(i64, String)> = owner
+            .query(
+                "SELECT entity_id, op FROM jmap_changes_journal \
+                 WHERE mailbox_id=$1 AND datatype='ContactCard' ORDER BY state_seq",
+                &[&a.mailbox],
+            )
+            .await?
+            .into_iter()
+            .skip(pre_journal as usize)
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                (ok_orig, "destroyed".to_string()),
+                (winner.get::<_, i64>(0), "created".to_string()),
+            ]
+        );
+        Ok::<_, common::BoxError>(())
+    });
+    let result = futures_util::FutureExt::catch_unwind(result).await;
+    server.abort();
+    let _ = server.await;
+    owner
+        .execute(
+            "DELETE FROM jmap_changes_journal WHERE mailbox_id=$1",
+            &[&a.mailbox],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM contact_groups WHERE mailbox_id=$1",
+            &[&a.mailbox],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM addressbooks WHERE mailbox_id=$1",
+            &[&a.mailbox],
+        )
+        .await?;
+    common::remove_blob_account(&owner, &a).await?;
+    match result {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}

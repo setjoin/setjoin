@@ -48,34 +48,126 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- jmap_calendar_event_set_create: insert new events.
-CREATE OR REPLACE FUNCTION jmap_calendar_event_set_create(
-  p_mailbox_id BIGINT,
-  p_actor_id   BIGINT,
+-- jmap_calendar_event_set_create_with_replace: shared invoker core for event
+-- creation with an optional server-generated replacement plan (no defaults).
+-- When p_replace_map is NULL or '{}', ordinary create and worker callers retain
+-- their existing behavior. When populated, actor/mailbox GUCs, personal mailbox
+-- ownership, map structure, and target calendar ownership are validated before
+-- entering the per-item subtransaction loop, and each matched UID group is
+-- deleted inside the same item savepoint as its replacement INSERT.
+CREATE OR REPLACE FUNCTION jmap_calendar_event_set_create_with_replace(
+  p_mailbox_id  BIGINT,
+  p_actor_id    BIGINT,
   p_actor_email TEXT,
-  p_creates    JSONB
-) RETURNS JSONB AS $$
+  p_creates     JSONB,
+  p_replace_map JSONB
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+AS $$
 DECLARE
-  v_key            TEXT;
-  v_obj            JSONB;
-  v_calendar_id    BIGINT;
-  v_event_id       BIGINT;
-  v_created        JSONB := '{}'::JSONB;
-  v_notCreated     JSONB := '{}'::JSONB;
-  v_old_state      BIGINT;
-  v_new_state      BIGINT;
-  v_attendee       JSONB;
-  v_delegated_from TEXT;
-  v_delegator_mbox BIGINT;
-  v_delegator_user BIGINT;
-  v_delegator_name TEXT;
-  v_rrule_err      TEXT;
+  v_key             TEXT;
+  v_obj             JSONB;
+  v_calendar_id     BIGINT;
+  v_event_id        BIGINT;
+  v_uid             TEXT;
+  v_created         JSONB := '{}'::JSONB;
+  v_notCreated      JSONB := '{}'::JSONB;
+  v_old_state       BIGINT;
+  v_new_state       BIGINT;
+  v_attendee        JSONB;
+  v_delegated_from  TEXT;
+  v_delegator_mbox  BIGINT;
+  v_delegator_user  BIGINT;
+  v_delegator_name  TEXT;
+  v_rrule_err       TEXT;
+  v_has_replace_map BOOLEAN := FALSE;
+  v_replace_cal_id  BIGINT;
+  v_replace_by_uid  JSONB := '{}'::JSONB;
+  v_consumed_uids   JSONB := '{}'::JSONB;
+  v_guc_actor_txt   TEXT;
+  v_guc_mailbox_txt TEXT;
+  v_map_uid         TEXT;
+  v_map_ids         JSONB;
+  v_orig_ids        BIGINT[];
+  v_in_delete_phase BOOLEAN;
+  v_did_replace     BOOLEAN;
 BEGIN
+  IF p_replace_map IS NOT NULL AND p_replace_map <> '{}'::JSONB THEN
+    IF jsonb_typeof(p_replace_map) <> 'object' THEN
+      RAISE EXCEPTION 'Invalid replacement plan'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    v_guc_actor_txt := NULLIF(current_setting('app.current_user_id', TRUE), '');
+    v_guc_mailbox_txt := NULLIF(current_setting('app.current_mailbox_id', TRUE), '');
+    IF v_guc_actor_txt IS NULL
+       OR v_guc_mailbox_txt IS NULL
+       OR v_guc_actor_txt !~ '^[0-9]{1,18}$'
+       OR v_guc_mailbox_txt !~ '^[0-9]{1,18}$'
+       OR p_actor_id IS DISTINCT FROM v_guc_actor_txt::BIGINT
+       OR p_mailbox_id IS DISTINCT FROM v_guc_mailbox_txt::BIGINT THEN
+      RAISE EXCEPTION 'Replacement requires matching authenticated actor and mailbox scope'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"forbidden"}';
+    END IF;
+
+    PERFORM 1 FROM mailboxes
+    WHERE id = p_mailbox_id
+      AND user_id = p_actor_id
+      AND type = 'personal';
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Replacement requires verified personal mailbox ownership'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"forbidden"}';
+    END IF;
+
+    IF (SELECT count(*) FROM jsonb_object_keys(p_replace_map)) <> 2
+       OR NOT (p_replace_map ? 'calendarId')
+       OR NOT (p_replace_map ? 'byUid')
+       OR jsonb_typeof(p_replace_map->'calendarId') NOT IN ('number', 'string')
+       OR (p_replace_map->>'calendarId') !~ '^[0-9]{1,18}$'
+       OR (p_replace_map->>'calendarId')::BIGINT <= 0
+       OR jsonb_typeof(p_replace_map->'byUid') <> 'object' THEN
+      RAISE EXCEPTION 'Invalid replacement plan structure'
+        USING ERRCODE = 'BZ113', HINT = '{"type":"invalidArguments"}';
+    END IF;
+
+    v_replace_cal_id := (p_replace_map->>'calendarId')::BIGINT;
+    v_replace_by_uid := p_replace_map->'byUid';
+
+    PERFORM 1 FROM calendars
+    WHERE id = v_replace_cal_id
+      AND mailbox_id = p_mailbox_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Calendar not found or not owned'
+        USING ERRCODE = 'BZ113',
+              HINT = jsonb_build_object('type', 'notFound', 'calendar_id', v_replace_cal_id)::TEXT;
+    END IF;
+
+    FOR v_map_uid, v_map_ids IN SELECT * FROM jsonb_each(v_replace_by_uid)
+    LOOP
+      IF v_map_uid = ''
+         OR jsonb_typeof(v_map_ids) <> 'array'
+         OR jsonb_array_length(v_map_ids) = 0
+         OR EXISTS (
+           SELECT 1 FROM jsonb_array_elements(v_map_ids) AS e(val)
+           WHERE jsonb_typeof(e.val) NOT IN ('number', 'string')
+              OR (e.val #>> '{}') !~ '^[0-9]{1,18}$'
+              OR (e.val #>> '{}')::BIGINT <= 0
+         ) THEN
+        RAISE EXCEPTION 'Invalid replacement ID group'
+          USING ERRCODE = 'BZ113', HINT = '{"type":"invalidArguments"}';
+      END IF;
+    END LOOP;
+
+    v_has_replace_map := TRUE;
+  END IF;
+
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
   PERFORM 1 FROM calendars
   WHERE mailbox_id = p_mailbox_id
     AND (
-      id IN (
+      (v_has_replace_map AND id = v_replace_cal_id)
+      OR id IN (
         SELECT CASE WHEN (e.obj->>'calendarId') ~ '^[0-9]{1,18}$'
           THEN (e.obj->>'calendarId')::BIGINT END
         FROM jsonb_each(COALESCE(p_creates, '{}'::JSONB)) e(k, obj)
@@ -93,6 +185,8 @@ BEGIN
 
   FOR v_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
   LOOP
+    v_in_delete_phase := FALSE;
+    v_did_replace := FALSE;
     BEGIN
       v_calendar_id := COALESCE((v_obj->>'calendarId')::BIGINT,
         (SELECT id FROM calendars WHERE mailbox_id = p_mailbox_id AND is_default = TRUE LIMIT 1));
@@ -150,13 +244,35 @@ BEGIN
         CONTINUE;
       END IF;
 
+      v_uid := COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT);
+
+      IF v_has_replace_map
+         AND v_calendar_id = v_replace_cal_id
+         AND (v_replace_by_uid ? v_uid)
+         AND NOT (v_consumed_uids ? v_uid) THEN
+        v_orig_ids := ARRAY(
+          SELECT (e.val #>> '{}')::BIGINT
+          FROM jsonb_array_elements(v_replace_by_uid->v_uid) AS e(val)
+        );
+        v_in_delete_phase := TRUE;
+        DELETE FROM calendar_events ce
+        USING calendars c
+        WHERE ce.calendar_id = c.id
+          AND c.id = v_replace_cal_id
+          AND c.mailbox_id = p_mailbox_id
+          AND ce.uid = v_uid
+          AND ce.id = ANY(v_orig_ids);
+        v_in_delete_phase := FALSE;
+        v_did_replace := TRUE;
+      END IF;
+
       INSERT INTO calendar_events (
         calendar_id, uid, title, description, location, color,
         start_at, end_at, all_day, timezone, status, transp, classification,
         valarm, rrule, organizer_email, organizer_name, sequence, etag, jmap_state
       ) VALUES (
         v_calendar_id,
-        COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT),
+        v_uid,
         COALESCE(v_obj->>'title', 'Untitled'),
         v_obj->>'description',
         v_obj->>'location',
@@ -215,10 +331,20 @@ BEGIN
       -- owner mailbox here).
       PERFORM notify_calendar_state(p_mailbox_id, v_event_id, v_calendar_id, 'event_created');
 
+      IF v_did_replace THEN
+        v_consumed_uids := v_consumed_uids || jsonb_build_object(v_uid, TRUE);
+      END IF;
+
       v_created := v_created || jsonb_build_object(v_key, v_event_id::TEXT);
-    EXCEPTION WHEN OTHERS THEN
-      v_notCreated := v_notCreated || jsonb_build_object(v_key,
-        jsonb_build_object('type', 'invalidArguments', 'description', 'creation failed'));
+    EXCEPTION
+      WHEN deadlock_detected OR query_canceled OR transaction_rollback THEN
+        RAISE;
+      WHEN OTHERS THEN
+        IF v_in_delete_phase THEN
+          RAISE;
+        END IF;
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'creation failed'));
     END;
   END LOOP;
 
@@ -232,7 +358,25 @@ BEGIN
     'notCreated', v_notCreated
   );
 END;
-$$ LANGUAGE plpgsql;
+$$;
+
+REVOKE ALL ON FUNCTION public.jmap_calendar_event_set_create_with_replace(bigint, bigint, text, jsonb, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_calendar_event_set_create_with_replace(bigint, bigint, text, jsonb, jsonb) TO setjoin_app, setjoin_worker;
+
+-- jmap_calendar_event_set_create: insert new events (thin wrapper with no replacement plan).
+CREATE OR REPLACE FUNCTION jmap_calendar_event_set_create(
+  p_mailbox_id  BIGINT,
+  p_actor_id    BIGINT,
+  p_actor_email TEXT,
+  p_creates     JSONB
+) RETURNS JSONB
+LANGUAGE sql
+SECURITY INVOKER
+AS $$
+  SELECT jmap_calendar_event_set_create_with_replace(
+    p_mailbox_id, p_actor_id, p_actor_email, p_creates, '{}'::JSONB
+  );
+$$;
 
 
 -- jmap_calendar_event_set_destroy: delete events.
