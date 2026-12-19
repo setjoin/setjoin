@@ -1,0 +1,132 @@
+-- pgTAP: Issue #864 — atomic 18-arg rust_contacts_import_write overload,
+-- ACL posture, mode-flag rejection, group-membership rollback/cascade, and
+-- legacy 17-arg / 3-arg compatibility on V002.
+BEGIN;
+SELECT plan(20);
+
+CREATE TEMP TABLE _a AS SELECT mk_account('cnt864a') AS mb;
+CREATE TEMP TABLE _b AS SELECT mk_account('cnt864b') AS mb;
+
+CREATE TEMP TABLE _ctx AS
+SELECT
+  a.id AS mb_a, a.user_id AS uid_a,
+  b.id AS mb_b, b.user_id AS uid_b
+FROM mailboxes a, mailboxes b
+WHERE a.id = (SELECT mb FROM _a) AND b.id = (SELECT mb FROM _b);
+
+INSERT INTO addressbooks (id, mailbox_id, name, is_default) VALUES
+  (86451, (SELECT mb_a FROM _ctx), 'Book A', TRUE),
+  (86452, (SELECT mb_b FROM _ctx), 'Book B', TRUE);
+
+INSERT INTO contact_groups (id, mailbox_id, name) VALUES
+  (86461, (SELECT mb_a FROM _ctx), 'Team 864');
+
+-- ACL & invoker posture checks.
+SELECT ok(
+  NOT (SELECT prosecdef FROM pg_proc WHERE oid = 'public.rust_contacts_import_write(bigint,bigint,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean)'::regprocedure),
+  '18-arg rust_contacts_import_write is SECURITY INVOKER'
+);
+SELECT ok(
+  NOT EXISTS (
+    SELECT 1
+    FROM aclexplode(COALESCE((SELECT proacl FROM pg_proc WHERE oid = 'public.rust_contacts_import_write(bigint,bigint,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean)'::regprocedure), ARRAY[]::aclitem[])) a
+    WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+  ),
+  'PUBLIC has no EXECUTE on 18-arg rust_contacts_import_write'
+);
+SELECT ok(
+  has_function_privilege('setjoin_app', 'public.rust_contacts_import_write(bigint,bigint,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean)', 'EXECUTE'),
+  'setjoin_app can EXECUTE 18-arg rust_contacts_import_write'
+);
+SELECT ok(
+  has_function_privilege('setjoin_worker', 'public.rust_contacts_import_write(bigint,bigint,text,text,text,text,text,text,text,text,text,text,text,text,text,text,boolean,boolean)', 'EXECUTE'),
+  'setjoin_worker can EXECUTE 18-arg rust_contacts_import_write'
+);
+
+-- Trigger for zero-row-insert-after-delete proof.
+CREATE FUNCTION pg_temp.suppress_insert_864() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.vcard_uid = 'u-suppress' THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER trg_suppress_insert_864
+  BEFORE INSERT ON contacts
+  FOR EACH ROW EXECUTE FUNCTION pg_temp.suppress_insert_864();
+
+GRANT SELECT ON _ctx TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', (SELECT uid_a::TEXT FROM _ctx), TRUE);
+SELECT set_config('app.current_mailbox_id', (SELECT mb_a::TEXT FROM _ctx), TRUE);
+
+-- Invalid mode flags rejected with BZ040 before any mutation.
+SELECT throws_ok(
+  format($$SELECT rust_contacts_import_write(%s, 86451, 'u-badmode', 'X', '', '', '', '', '[]', '[]', '[]', '[]', '[]', '', NULL, NULL, NULL, false)$$, (SELECT mb_a FROM _ctx)),
+  'BZ040', NULL, 'NULL p_upsert rejected with BZ040'
+);
+SELECT throws_ok(
+  format($$SELECT rust_contacts_import_write(%s, 86451, 'u-badmode', 'X', '', '', '', '', '[]', '[]', '[]', '[]', '[]', '', NULL, NULL, false, NULL)$$, (SELECT mb_a FROM _ctx)),
+  'BZ040', NULL, 'NULL p_replace rejected with BZ040'
+);
+SELECT throws_ok(
+  format($$SELECT rust_contacts_import_write(%s, 86451, 'u-badmode', 'X', '', '', '', '', '[]', '[]', '[]', '[]', '[]', '', NULL, NULL, true, true)$$, (SELECT mb_a FROM _ctx)),
+  'BZ040', NULL, 'p_upsert=true AND p_replace=true rejected with BZ040'
+);
+
+-- Legacy 17-arg insert and 3-arg remove remain callable as setjoin_app on V002.
+SELECT is(
+  rust_contacts_import_write((SELECT mb_a FROM _ctx), 86451, 'u-leg', 'Leg', 'L', '', '', '', '[]', '[]', '[]', '[]', '[]', '', NULL, NULL, false),
+  1::BIGINT, 'legacy 17-arg write inserts as setjoin_app'
+);
+SELECT is(
+  rust_contacts_import_remove((SELECT mb_a FROM _ctx), 86451, 'u-leg'),
+  1::BIGINT, 'legacy 3-arg remove deletes as setjoin_app'
+);
+
+-- Foreign-owned address book returns 0 rows.
+SELECT is(
+  rust_contacts_import_write((SELECT mb_a FROM _ctx), 86452, 'u-for', 'For', '', '', '', '', '[]', '[]', '[]', '[]', '[]', '', NULL, NULL, false, true),
+  0::BIGINT, 'foreign-owned addressbook replace returns 0'
+);
+
+-- Seed contact + group membership for failed/successful replace & zero-row-insert tests.
+SELECT is(
+  rust_contacts_import_write((SELECT mb_a FROM _ctx), 86451, 'u-grp', 'Orig Grp', 'O', 'G', 'Co', '', '[]', '[]', '[]', '[]', '[]', 'old', NULL, NULL, false, false),
+  1::BIGINT, '18-arg insert seeds group contact'
+);
+CREATE TEMP TABLE _orig AS
+SELECT id, etag FROM contacts WHERE addressbook_id = 86451 AND vcard_uid = 'u-grp';
+INSERT INTO contact_group_members (group_id, contact_id) VALUES (86461, (SELECT id FROM _orig));
+
+-- Failed replace (invalid birthday date) rolls back DELETE and keeps contact + etag + group membership.
+SELECT throws_ok(
+  format($$SELECT rust_contacts_import_write(%s, 86451, 'u-grp', 'New Grp', 'N', 'G', 'Co2', '', '[]', '[]', '[]', '[]', '[]', 'new', 'not-a-date', NULL, false, true)$$, (SELECT mb_a FROM _ctx)),
+  '22007', NULL, 'invalid birthday date aborts atomic replace'
+);
+SELECT is((SELECT id FROM contacts WHERE addressbook_id = 86451 AND vcard_uid = 'u-grp'), (SELECT id FROM _orig), 'failed replace preserves original contact ID');
+SELECT is((SELECT etag FROM contacts WHERE id = (SELECT id FROM _orig)), (SELECT etag FROM _orig), 'failed replace preserves original etag');
+SELECT is((SELECT count(*)::INT FROM contact_group_members WHERE group_id = 86461 AND contact_id = (SELECT id FROM _orig)), 1, 'failed replace preserves contact_group_members row');
+
+-- Successful replace assigns new ID and cascades group membership as declared.
+SELECT is(
+  rust_contacts_import_write((SELECT mb_a FROM _ctx), 86451, 'u-grp', 'New Grp', 'N', 'G', 'Co2', '', '[]', '[]', '[]', '[]', '[]', 'new', '1991-02-03', NULL, false, true),
+  1::BIGINT, 'valid 18-arg replace commits'
+);
+SELECT isnt((SELECT id FROM contacts WHERE addressbook_id = 86451 AND vcard_uid = 'u-grp'), (SELECT id FROM _orig), 'valid replace assigns new contact ID');
+SELECT is((SELECT count(*)::INT FROM contact_group_members WHERE group_id = 86461 AND contact_id = (SELECT id FROM _orig)), 0, 'valid replace cascades old group membership');
+
+-- Zero-row insert after a real eligible delete raises BZ010 and rolls back the DELETE.
+-- Seed under a different UID first so the BEFORE INSERT trigger only blocks the replacement insert.
+INSERT INTO contacts (addressbook_id, vcard_uid, display_name) VALUES (86451, 'u-tmp-sup', 'Keep Me');
+UPDATE contacts SET vcard_uid = 'u-suppress' WHERE addressbook_id = 86451 AND vcard_uid = 'u-tmp-sup';
+
+SELECT throws_ok(
+  format($$SELECT rust_contacts_import_write(%s, 86451, 'u-suppress', 'Blocked', '', '', '', '', '[]', '[]', '[]', '[]', '[]', '', NULL, NULL, false, true)$$, (SELECT mb_a FROM _ctx)),
+  'BZ010', NULL, 'zero-row insert after real delete raises BZ010'
+);
+SELECT is((SELECT display_name FROM contacts WHERE addressbook_id = 86451 AND vcard_uid = 'u-suppress'), 'Keep Me', 'BZ010 rolls back delete and keeps original contact');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -1320,3 +1320,268 @@ async fn calendar_event_set_occurrence_advances_rust_journal() {
     .await
     .unwrap();
 }
+
+async fn run_jmap_ics_case<F, Fut>(case_name: &str, body: F) -> Result<(), BoxError>
+where
+    F: FnOnce(
+        std::net::SocketAddr,
+        tokio_postgres::Client,
+        setjoin_conformance::fixture::Account,
+        i64,
+        String,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<(), BoxError>>,
+{
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute, JmapServices};
+    use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let Some(db) = Db::for_case(case_name) else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, case_name).await?;
+    let cal_id: i64 = owner
+        .query_one(
+            "INSERT INTO calendars (mailbox_id, name, timezone, is_default) VALUES ($1, 'Own Cal', 'UTC', true) RETURNING id",
+            &[&a.mailbox],
+        )
+        .await?
+        .get(0);
+    let services = JmapServices::new(
+        crate::common::patient_worker(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 4)?,
+        "mail.test".into(),
+        52428800,
+    );
+    let denylist = crate::common::loaded_denylist(&db).await?;
+    let exec = crate::common::patient_exec(db.app.as_deref().ok_or("DB_APP_DSN required")?, 4)?;
+    let worker = Some(crate::common::patient_worker(
+        db.worker.as_deref().ok_or("DB_WORKER_DSN required")?,
+        1,
+    )?);
+    let commands = Arc::new(JmapCommands {
+        tx_factory: crate::common::tx_factory_with(&exec, &worker),
+        services: Some(Arc::new(services)),
+        worker,
+        exec,
+        keys: crate::common::recovery_keys(),
+        issuer: "mailserver".into(),
+        denylist: Some(denylist),
+    });
+    let gateway = Gateway::new(
+        Config {
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: Duration::from_secs(30),
+            edge_limit: None,
+        },
+        RouteTable::default().with(JmapRoute::new(commands)),
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+    let token = crate::common::recovery_token(a.user);
+    let out = std::panic::AssertUnwindSafe(body(addr, owner, a, cal_id, token));
+    let res = futures_util::FutureExt::catch_unwind(out).await;
+    server.abort();
+    let _ = server.await;
+    match res {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+async fn post_jmap(
+    addr: std::net::SocketAddr,
+    token: &str,
+    payload: &Value,
+) -> Result<Value, BoxError> {
+    let resp = crate::common::send(
+        addr,
+        hyper::Request::builder()
+            .method("POST")
+            .uri("/jmap")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(crate::common::full(serde_json::to_vec(payload)?))?,
+    )
+    .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let bytes = crate::common::body_bytes(resp).await;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[tokio::test]
+async fn calendar_event_import_overwrite_bad_rrule_preserves_original() -> Result<(), BoxError> {
+    run_jmap_ics_case("ics864-bad", |addr, owner, a, cal_id, token| async move {
+        let orig_id: i64 = owner
+            .query_one(
+                "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at, status) \
+                 VALUES ($1, 'uid-jmap-bad', 'Original Keep', '2026-12-01T09:00:00Z'::timestamptz, '2026-12-01T10:00:00Z'::timestamptz, 'confirmed') RETURNING id",
+                &[&cal_id],
+            )
+            .await?
+            .get(0);
+        let pre_state: i64 = owner
+            .query_one("SELECT jmap_state FROM calendars WHERE id = $1", &[&cal_id])
+            .await?
+            .get(0);
+        let pre_resync: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = $1 AND datatype = 'CalendarEvent' AND op = 'resync'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n\
+            BEGIN:VEVENT\r\nUID:uid-jmap-bad\r\nDTSTART:20261201T120000Z\r\nDTEND:20261201T130000Z\r\n\
+            SUMMARY:Bad RRULE\r\nRRULE:FREQ=DAILY;FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let req = serde_json::json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
+            "methodCalls": [["CalendarEvent/import", {
+                "accountId": a.mailbox.to_string(),
+                "calendarId": cal_id.to_string(),
+                "ics": ics,
+                "strategy": "overwrite"
+            }, "c1"]]
+        });
+        let doc = post_jmap(addr, &token, &req).await?;
+        assert_eq!(doc["methodResponses"][0][0], "CalendarEvent/import", "{doc}");
+        let body = &doc["methodResponses"][0][1];
+        assert_eq!(body["imported"], 0, "{doc}");
+        assert_eq!(body["errors"]["0"]["type"], "invalidArguments", "{doc}");
+        // Fresh read after COMMIT proves original survived and no resync fired.
+        let row = owner
+            .query_one(
+                "SELECT id, uid, title FROM calendar_events WHERE calendar_id = $1 AND uid = 'uid-jmap-bad'",
+                &[&cal_id],
+            )
+            .await?;
+        assert_eq!(row.get::<_, i64>(0), orig_id);
+        assert_eq!(row.get::<_, String>(1), "uid-jmap-bad");
+        assert_eq!(row.get::<_, String>(2), "Original Keep");
+        let post_state: i64 = owner
+            .query_one("SELECT jmap_state FROM calendars WHERE id = $1", &[&cal_id])
+            .await?
+            .get(0);
+        let post_resync: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM jmap_changes_journal WHERE mailbox_id = $1 AND datatype = 'CalendarEvent' AND op = 'resync'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        assert_eq!(post_state, pre_state);
+        assert_eq!(post_resync, pre_resync);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn calendar_event_import_overwrite_mixed_batch() -> Result<(), BoxError> {
+    run_jmap_ics_case("ics864-mix", |addr, owner, a, cal_id, token| async move {
+        let bad_id: i64 = owner
+            .query_one(
+                "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at, status) \
+                 VALUES ($1, 'uid-mix-bad', 'Keep Bad', '2026-12-01T09:00:00Z'::timestamptz, '2026-12-01T10:00:00Z'::timestamptz, 'confirmed') RETURNING id",
+                &[&cal_id],
+            )
+            .await?
+            .get(0);
+        let ok_id: i64 = owner
+            .query_one(
+                "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at, status) \
+                 VALUES ($1, 'uid-mix-ok', 'Old Good', '2026-12-02T09:00:00Z'::timestamptz, '2026-12-02T10:00:00Z'::timestamptz, 'confirmed') RETURNING id",
+                &[&cal_id],
+            )
+            .await?
+            .get(0);
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n\
+            BEGIN:VEVENT\r\nUID:uid-mix-bad\r\nDTSTART:20261201T120000Z\r\nDTEND:20261201T130000Z\r\n\
+            SUMMARY:Broken\r\nRRULE:FREQ=DAILY;FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:uid-mix-ok\r\nDTSTART:20261202T120000Z\r\nDTEND:20261202T130000Z\r\n\
+            SUMMARY:Replaced Good\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let req = serde_json::json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
+            "methodCalls": [["CalendarEvent/import", {
+                "accountId": a.mailbox.to_string(),
+                "calendarId": cal_id.to_string(),
+                "ics": ics,
+                "strategy": "overwrite"
+            }, "c1"]]
+        });
+        let doc = post_jmap(addr, &token, &req).await?;
+        let body = &doc["methodResponses"][0][1];
+        assert_eq!(body["imported"], 1, "{doc}");
+        assert!(body["errors"]["0"].is_object(), "{doc}");
+        let kept = owner
+            .query_one(
+                "SELECT id, title FROM calendar_events WHERE calendar_id = $1 AND uid = 'uid-mix-bad'",
+                &[&cal_id],
+            )
+            .await?;
+        assert_eq!(kept.get::<_, i64>(0), bad_id);
+        assert_eq!(kept.get::<_, String>(1), "Keep Bad");
+        let replaced = owner
+            .query_one(
+                "SELECT id, title FROM calendar_events WHERE calendar_id = $1 AND uid = 'uid-mix-ok'",
+                &[&cal_id],
+            )
+            .await?;
+        assert_ne!(replaced.get::<_, i64>(0), ok_id);
+        assert_eq!(replaced.get::<_, String>(1), "Replaced Good");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn calendar_event_set_create_ignores_replace_map_property() -> Result<(), BoxError> {
+    run_jmap_ics_case("ics864-set", |addr, owner, a, cal_id, token| async move {
+        let orig_id: i64 = owner
+            .query_one(
+                "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at, status) \
+                 VALUES ($1, 'uid-no-ow', 'Stay Intact', '2026-12-03T09:00:00Z'::timestamptz, '2026-12-03T10:00:00Z'::timestamptz, 'confirmed') RETURNING id",
+                &[&cal_id],
+            )
+            .await?
+            .get(0);
+        let req = serde_json::json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
+            "methodCalls": [["CalendarEvent/set", {
+                "accountId": a.mailbox.to_string(),
+                "create": {
+                    "k1": {
+                        "calendarId": cal_id.to_string(),
+                        "uid": "uid-no-ow",
+                        "title": "Attempt Overwrite",
+                        "start": "2026-12-03T12:00:00Z",
+                        "end": "2026-12-03T13:00:00Z",
+                        "replaceMap": {"calendarId": cal_id, "byUid": {"uid-no-ow": [orig_id]}}
+                    }
+                }
+            }, "c1"]]
+        });
+        let doc = post_jmap(addr, &token, &req).await?;
+        assert!(
+            doc["methodResponses"][0][1]["notCreated"]["k1"].is_object(),
+            "ordinary create must not overwrite: {doc}"
+        );
+        let row = owner
+            .query_one(
+                "SELECT id, title FROM calendar_events WHERE calendar_id = $1 AND uid = 'uid-no-ow'",
+                &[&cal_id],
+            )
+            .await?;
+        assert_eq!(row.get::<_, i64>(0), orig_id);
+        assert_eq!(row.get::<_, String>(1), "Stay Intact");
+        Ok(())
+    })
+    .await
+}
