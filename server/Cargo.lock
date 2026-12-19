@@ -5356,7 +5356,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-admin-adapters"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bcrypt",
@@ -5415,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-admin-identity"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "mailparse",
@@ -5434,7 +5434,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-agent"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
@@ -5457,7 +5457,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-approvals"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -5475,7 +5475,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-asrbot"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5504,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-auth"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -5555,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-authz"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-backup"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "jiff",
@@ -5614,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-blobs"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -5643,7 +5643,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-boot"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5671,7 +5671,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-calendar"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -5701,7 +5701,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-calendar-format"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -5712,7 +5712,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-certificates"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "der",
@@ -5731,7 +5731,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-chat"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde_json",
  "setjoin-authz",
@@ -5744,7 +5744,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-compliance"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5758,7 +5758,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-conditional-access"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "ipnet",
  "jiff",
@@ -5777,7 +5777,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-config-secret"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -5791,7 +5791,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-conformance"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "futures-util",
  "http",
@@ -5810,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-contracts"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -5822,14 +5822,14 @@ dependencies = [
 
 [[package]]
 name = "setjoin-db"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "setjoin-contracts",
 ]
 
 [[package]]
 name = "setjoin-devices"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde_json",
  "setjoin-authz",
@@ -5843,7 +5843,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-directory-sync"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -5868,7 +5868,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-drive"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde_json",
  "setjoin-authz",
@@ -5883,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-edge-contract"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5891,7 +5891,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-federation"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5917,7 +5917,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-guests"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "mailparse",
  "serde_json",
@@ -5932,7 +5932,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-http-adapters"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "async_zip",
  "base64 0.22.1",
@@ -6005,7 +6005,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-http-wire"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6024,7 +6024,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-identity"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bcrypt",
@@ -6070,7 +6070,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-imap"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6093,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-jmap"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "async_zip",
  "base64 0.22.1",
@@ -6133,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-ldap"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6153,7 +6153,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-mail-security"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6188,7 +6188,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-mailboxes"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -6211,7 +6211,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-mailctl"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bcrypt",
@@ -6247,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-meet"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6275,7 +6275,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-mime"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -6286,7 +6286,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-office"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde_json",
  "setjoin-authz",
@@ -6299,7 +6299,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-pg"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "deadpool",
  "futures-util",
@@ -6317,11 +6317,11 @@ dependencies = [
 
 [[package]]
 name = "setjoin-pg-mint"
-version = "0.0.0"
+version = "2026.12.0"
 
 [[package]]
 name = "setjoin-platform"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6366,7 +6366,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-push"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "jiff",
@@ -6382,7 +6382,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-recording"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "setjoin-contracts",
  "setjoin-db",
@@ -6390,7 +6390,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-rules"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6405,7 +6405,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-schema"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "sqlparser",
  "tempfile",
@@ -6413,7 +6413,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-search"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -6445,7 +6445,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-smtp"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -6493,7 +6493,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-spam"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "regex",
  "setjoin-mime",
@@ -6502,14 +6502,14 @@ dependencies = [
 
 [[package]]
 name = "setjoin-sql-catalog"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "tokio-postgres",
 ]
 
 [[package]]
 name = "setjoin-sql-contracts"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6543,7 +6543,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-static"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -6560,7 +6560,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-threat"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -6576,7 +6576,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-tls"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -6586,7 +6586,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-user-settings"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "serde_json",
  "setjoin-authz",
@@ -6600,7 +6600,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-worker-adapters"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6648,7 +6648,7 @@ dependencies = [
 
 [[package]]
 name = "setjoin-workqueue"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "ring",
  "serde",
@@ -6664,7 +6664,7 @@ dependencies = [
 
 [[package]]
 name = "setjoind"
-version = "0.0.0"
+version = "2026.12.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
