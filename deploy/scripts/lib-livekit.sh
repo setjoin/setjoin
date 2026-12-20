@@ -1485,16 +1485,15 @@ tls_front_enabled() {
 # and inspects both CONFIG_ENV and the caller's environment without leaking values.
 check_no_retired_acme_config() {
   local config="${1:-}"
-  python3 - "$_LIB_LIVEKIT_DIR/yaml-config.py" "$config" <<'PY'
-import importlib.util, os, sys
+  # Read the shipped parser directly. The signed package must remain unchanged.
+  python3 -I -B - "$_LIB_LIVEKIT_DIR/yaml-config.py" "$config" <<'PY'
+import os, runpy, sys
 
 yc_path, config_path = sys.argv[1], sys.argv[2]
 parsed = {}
 if config_path and os.path.isfile(config_path):
-    spec = importlib.util.spec_from_file_location("yc", yc_path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    parsed = mod.parse_systemd_env_file(config_path)
+    parse_env = runpy.run_path(yc_path)["parse_systemd_env_file"]
+    parsed = parse_env(config_path)
 
 truthy = {"1", "t", "T", "TRUE", "true", "True"}
 triggers = set()

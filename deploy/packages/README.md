@@ -101,6 +101,18 @@ children untouched. A creation collision or failed mode change stops that
 attempt before admission. Inspect any private directory left by an
 interrupted initialization before retrying.
 
+## Configuration preflight
+
+Install and configuration refresh read the parser shipped in the signed
+tree. Neither operation may leave Python bytecode in that tree. The
+[package tests](../../scripts/deploy/test-package-server-release.py)
+verify a signed copy after accepted settings and after rejection of
+retired ACME settings in a file or in the environment.
+
+An unexpected file still invalidates a package. Preserve the failing
+inventory and stop. Use a clean, independently authenticated copy for the
+next attempt. The fix leaves any previously changed release untouched.
+
 ## Before any install or script execution
 
 Provision `trust.py`, `delivery.py` and `inventory.py` independently in

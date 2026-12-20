@@ -375,6 +375,47 @@ class ServerRelease(unittest.TestCase):
                 self.keys, path.read_bytes() + b" ", json.dumps(sig).encode()
             )
 
+    def test_config_preflight_preserves_signed_package(self):
+        release = package(self.root)
+        config = self.tmp / "installer config.env"
+        sentinel = "private-preflight-value"
+        permitted = (
+            'ACME_EMAIL=""\n'
+            "TLS_DNS_CONFIG=''\n"
+            "TLS_AUTOCERT_CACHE_DIR=/var/cache/setjoin\n"
+        )
+        for name, settings, environment, trigger in (
+            ("allowed", permitted, {}, None),
+            ("file", f'TLS_DNS_TSIG_SECRET="{sentinel}"\n', {}, "TLS_DNS_TSIG_SECRET"),
+            ("environment", permitted, {"ACME_EMAIL": sentinel}, "ACME_EMAIL"),
+        ):
+            with self.subTest(source=name):
+                signed = self.tmp / name
+                sign.sign_payload(self.root, signed, self.keys, self.private)
+                config.write_text(settings, encoding="utf-8")
+                # Use normal Python cache settings even if the outer suite disables them.
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-ec",
+                        'source "$1"; check_no_retired_acme_config "$2"',
+                        "preflight",
+                        signed / "deploy/scripts/lib-livekit.sh",
+                        config,
+                    ],
+                    cwd=self.tmp,
+                    env={"PATH": os.environ["PATH"], **environment},
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotIn(sentinel, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 1 if trigger else 0, result.stderr)
+                if trigger:
+                    self.assertIn(f"triggers=[{trigger}]", result.stderr)
+                self.assertEqual(formats.verify(signed, self.keys), release)
+
     def test_mixed_and_altered_payload(self):
         package(self.root)
         root = self.tmp / "signed"

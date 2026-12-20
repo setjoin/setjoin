@@ -175,6 +175,12 @@ grant a narrow writable path and use mode 0700 owned by the service. Rollback
 checks the recorded device and inode before undoing cache metadata changes.
 Keep static certificates read-only.
 
+Install and refresh run [the retired ACME check](scripts/lib-livekit.sh)
+against the configuration file and process environment. Load the shipped
+environment parser directly from source with bytecode writes disabled.
+The [signed inventory](packages/README.md#configuration-preflight) must
+survive both acceptance and refusal.
+
 `scripts/yaml-config.py` resolves storage under the existing YAML, `S3_*` and
 `MINIO_*` precedence and handles systemd environment quoting. Keep the same
 storage values in `smtp.env` when enabled. Always emit `WORM_MODE` explicitly,
