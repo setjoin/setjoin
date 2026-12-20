@@ -121,8 +121,7 @@ ledger continuity, sign-in and full attachment comparison passed.
 
 ### Recovery of the automatic upgrade
 
-The first restore stopped on default grants for the missing, retired
-`mail` role. A fresh trial [matched that role](../guides/RESTORE_REHEARSAL.md#match-the-bootstrap-role)
+The first restore lacked the retired grantor `mail`. A fresh trial [matched that role](../guides/RESTORE_REHEARSAL.md#match-the-bootstrap-role)
 without enabling login and retired its temporary privileges. The
 installed CLI authenticated a new set. All 9,403 catalog entries matched.
 
@@ -225,6 +224,8 @@ in an offline Ubuntu 24.04 container. The remaining suites passed on WSL2.
 
 ## Owners and open decisions
 
+- **Deployment maintainers · #803.** Resolve the [preflight cache write](#rollback-and-file-inventory).
+  Reverify signed inventories after install, refresh and rollback.
 - **Release engineering · [#803](https://github.com/setjoin/setjoin/issues/803).**
   Review the named revisions, migration impact, build provenance,
   independent trust roots and [delivery index](../../deploy/packages/README.md).
