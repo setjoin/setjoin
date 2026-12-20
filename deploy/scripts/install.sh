@@ -1789,7 +1789,7 @@ fi
 info "Installed immutable release at $RUNTIME_DIR."
 say "systemd"
 if command -v systemctl >/dev/null 2>&1; then
-  render_runtime_units
+  render_runtime_units install
   systemctl daemon-reload
   for _socket in "${SETJOIN_SOCKETS[@]}"; do
     if [ -f "/etc/systemd/system/$_socket" ]; then systemctl enable "$_socket"; fi

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Shared O(n) Rust source scanner for comments, literals, and #[cfg(test)] scopes.
 
 Used by:
