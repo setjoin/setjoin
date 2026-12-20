@@ -75,6 +75,10 @@ run() {
   step "check-rust-sql-contracts" python3 scripts/guards/check-rust-sql-contracts.py --root "$ROOT"
   step "check-group-resolver-overwrite" bash scripts/guards/check-group-resolver-overwrite.sh
   step "check-no-swallowed-commit" bash scripts/guards/check-no-swallowed-commit.sh
+  step "check-bz-code-coverage" bash scripts/guards/check-bz-code-coverage.sh
+  step "check-bz-codes" bash scripts/guards/check-bz-codes.sh
+  step "check-reducer-upgrade-delivery" env REDUCER_UPGRADE_BASE="$BASE" bash scripts/guards/check-reducer-upgrade-delivery.sh
+  step "check-rust-unwrap-ratchet" bash scripts/guards/check-rust-unwrap-ratchet.sh
   mapfile -t added < <(git -c diff.renameLimit=0 diff -M --name-only --diff-filter=A "$BASE...HEAD" -- '*.rs' 2>/dev/null)
   if [ "${#added[@]}" -eq 0 ]; then
     skip "rustfmt added files" "no Rust file added"

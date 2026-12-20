@@ -20,7 +20,7 @@ Apply every matching precondition before coding and before reporting ready:
 
 - **When touching `auth/tokens`, `tenant isolation/ACL`, `crypto/keys/signing`, `user-data delete/move`, `migrations`, `data egress`, `production`, or concurrency/protocol design:** write a short `PLAN.md` (threats, invariant, failure cases—full quota, old/large data, mid-run restart, concurrency—abusable inputs, upgrade path, and required tests; keep `PLAN.md` out of commits) and pass a **fresh read-only plan review** before coding. Reviewer cases become required tests.
 - **When touching `server/`:** run Rust toolchain, clippy, family-isolation, and unwrap-ratchet checks (`bash scripts/guards/check-server-rust.sh`, `bash scripts/guards/check-rust-unwrap-ratchet.sh`); format added and touched Rust files via `bash scripts/ci/fmt-added.sh --touched` / `--touched --check` (never run workspace-wide `cargo fmt`).
-- **When touching `sql/`:** run reducer, caller, schema, and xinchuang guards (`bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`, `bash scripts/guards/check-account-scope.sh`, `bash scripts/guards/check-xinchuang-matrix.sh`).
+- **When touching `sql/`:** run reducer, caller, schema, and xinchuang guards (`bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`, `bash scripts/guards/check-bz-codes.sh`, `bash scripts/guards/check-bz-code-coverage.sh`, `bash scripts/guards/check-reducer-upgrade-delivery.sh`, `bash scripts/guards/check-account-scope.sh`, `bash scripts/guards/check-xinchuang-matrix.sh`).
 - **When touching `contracts/edge/` or `server/crates/edge-contract/`:** run `bash scripts/guards/check-edge-contract-drift.sh`, `bash scripts/guards/check-edge-contract-ratchet.sh`, and `bash scripts/guards/check-openapi-proc-macro-ban.sh`; when `webmail/src/lib/edge/schema.d.ts` changes, also run `npm run check` in `webmail/`.
 - **When touching `**/AGENTS.md` or `docs/agents/*.md`:** run `bash scripts/guards/check-agent-context-budget.sh`, `bash scripts/guards/check-agent-docs.sh`, and `bash scripts/guards/check-dox-deleted-crates.sh`.
 - **When touching the native Rust test lane**, run the [selector, JUnit and coverage checks](../guides/VERIFICATION_COMMANDS.md#build-and-verification) and `bash scripts/guards/check-test-gate-wiring.sh --self-test`.
@@ -53,6 +53,7 @@ Separate mechanically verified checks from semantic reviewer judgment:
   - Scope/ownership logic uses authenticated authority (`R1`–`R4`) with zero wrong-scope reads or writes.
   - Caller audit completed via `git grep` before any deletion or rename; no merge-resolution loss.
   - Prose and DOX contracts reflect actual runtime behavior; any `"bounded"` or `"unlikely"` caveats are treated as defects (fixed or filed).
+  - Changed executable Rust lines meet the coverage gate (on `merge_group`, `server-rust-lane` enforces 90% standard / 95% critical changed-line coverage via `scripts/ci/report-rust-changed-coverage.py`; `pr-precheck` runs without coverage instrumentation or enforcement).
 - **Review protocol:**
   - Run a fresh read-only review per PR (never the authoring session) with explicit diff range, files/callers, and pre-run greps. Small PRs queuing together may share one call (one verdict per PR).
   - Skip LLM review for pure docs-only changes, deleting unreferenced files (after grepping callers), and Dependabot version bumps (CI is gate); keep review for CI, guards, `deny.toml`, and code.
@@ -62,7 +63,7 @@ Separate mechanically verified checks from semantic reviewer judgment:
 
 ## Merge queue & GitHub API
 
-- Merge `origin/main` (merge commit, never force-push) into each ticket branch before queuing; resolve conflicts and rerun CI if needed. Queue green PRs as a group.
+- Merge `origin/main` (merge commit, never force-push) into each ticket branch before queuing; resolve conflicts and rerun CI if needed. Queue green PRs as a group. Use the GraphQL `enqueuePullRequest`/`dequeuePullRequest` mutations in [TASK_EXECUTION_AND_CLEANUP.md](../guides/TASK_EXECUTION_AND_CLEANUP.md#windows--wsl2-hosts) (`gh pr merge --auto` is disabled).
 - Respect the shared 5,000 REST/hr account limit: never run `gh run watch` or polling loops; use `If-None-Match` ETags (304 is free), batch/GraphQL reads, filtered failure logs only, and `gh api rate_limit` (free) before bursts. Back off at `<1,000` (5 min), `<200` (15 min), and wait for reset on 403/429; an API error is never a test/gate failure.
 - Edit running scripts atomically (write temp file, then `mv`); stop only owned processes by recorded PID and start time.
 
