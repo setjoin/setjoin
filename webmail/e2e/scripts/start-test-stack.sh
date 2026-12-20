@@ -121,17 +121,31 @@ if ! mkdir -m 0700 "$RUN_DIR"; then
     echo "ERROR: E2E instance busy or interrupted. Inspect $RUN_DIR before retrying." >&2
     exit 1
 fi
-directory_id() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"; }
-RUN_ID=$(directory_id "$RUN_DIR")
+file_id() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"; }
+RUN_ID=$(file_id "$RUN_DIR")
 WEED_PID=""
 AUTH_PID=""
 GW_PID=""
 LIVEKIT_ID=""
+SOCKET_ID=""
 
 own_child() {
     local parent
     [ -n "$1" ] && parent=$(ps -o ppid= -p "$1" 2>/dev/null) &&
         [ "${parent// /}" = "$$" ] && jobs -p | grep -Fxq "$1"
+}
+
+# Onboarding may use a custom Unix socket outside the private run directory.
+# Record the file identity while the new gateway owns the listener.
+remember_control_socket() {
+    if [ "${E2E_SKIP_SEED:-0}" != 1 ] || [ "${E2E_STACK_NOTIFY:-0}" != 1 ] ||
+        [ -z "${E2E_CONTROL_SOCKET:-}" ] || [ ! -S "$CONTROL_SOCKET" ]; then return 0; fi
+    [ ! -L "$CONTROL_SOCKET" ] && [ -O "$CONTROL_SOCKET" ] && own_child "$GW_PID" || return 1
+    local identity
+    identity=$(file_id "$CONTROL_SOCKET") || return 1
+    lsof -nP -a -p "$GW_PID" -U -Fn 2>/dev/null |
+        grep -Fx -e "n$CONTROL_SOCKET" -e "n$CONTROL_SOCKET type=STREAM" >/dev/null || return 1
+    SOCKET_ID=$identity
 }
 
 stop_livekit() {
@@ -157,6 +171,7 @@ cleanup() {
     trap - EXIT
     trap '' INT TERM
     echo "[e2e] Shutting down services..."
+    if [ -z "$SOCKET_ID" ] && [ -n "$GW_PID" ]; then remember_control_socket || failed=1; fi
     for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
         if own_child "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
     done
@@ -168,7 +183,16 @@ cleanup() {
         if own_child "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
         if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || true; fi
     done
-    if [ -L "$RUN_DIR" ] || [ "$(directory_id "$RUN_DIR")" != "$RUN_ID" ]; then
+    if [ -n "$SOCKET_ID" ] && { [ -e "$CONTROL_SOCKET" ] || [ -L "$CONTROL_SOCKET" ]; }; then
+        if [ -S "$CONTROL_SOCKET" ] && [ ! -L "$CONTROL_SOCKET" ] &&
+            [ "$(file_id "$CONTROL_SOCKET")" = "$SOCKET_ID" ]; then
+            rm -- "$CONTROL_SOCKET" || failed=1
+        else
+            echo "ERROR: control socket replaced during shutdown, leaving it intact" >&2
+            failed=1
+        fi
+    fi
+    if [ -L "$RUN_DIR" ] || [ "$(file_id "$RUN_DIR")" != "$RUN_ID" ]; then
         failed=1
     else
         stop_livekit || failed=1
@@ -501,6 +525,7 @@ for i in $(seq 1 60); do
             echo "ERROR: expected E2E listener is not owned by the launched process" >&2
             exit 1
         fi
+        remember_control_socket || { echo "ERROR: cannot confirm control socket ownership" >&2; exit 1; }
         echo "[e2e] All services ready after ${i}s"
         ready=1
         break

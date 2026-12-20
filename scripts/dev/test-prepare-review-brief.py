@@ -181,6 +181,17 @@ class ReviewBrief(unittest.TestCase):
             self.context["checks"] = "PASSWORD" + "=" + value
             self.rejected()
 
+    def test_path_inventory_is_never_treated_as_diff_context(self):
+        for name in ("@@ heading", " leading space"):
+            with self.subTest(name=name):
+                self.base = self.context["base"] = self.head
+                (self.repo / name).write_text("fixture")
+                self.git("add", "--", name)
+                self.head = self.context["head"] = self.commit(
+                    self.ref + "\necho after\n"
+                )
+                self.rejected()
+
     def test_sensitive_and_binary_changes_cannot_be_omitted(self):
         for text in (
             self.ref + " added",

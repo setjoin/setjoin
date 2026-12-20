@@ -257,7 +257,7 @@ test('browser-complete retains all six fresh reports and a failure from any phas
     });
     assert.ifError(result.error);
     assert.equal(result.signal, null, result.stderr);
-    assert.deepEqual(fs.readdirSync(root).filter((file) => file.startsWith('setjoin-stack-')), []);
+    assert.deepEqual(fs.readdirSync(root).filter((file) => file.startsWith('setjoin-stack.')), []);
     const events = fs.readFileSync(log, 'utf8').trim().split('\n');
     if (fault) {
       assert.notEqual(result.status, 0, result.stdout);

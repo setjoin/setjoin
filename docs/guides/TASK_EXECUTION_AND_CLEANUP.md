@@ -108,8 +108,8 @@ python3 scripts/dev/prepare-review-brief.py --scope "$scope" --base "$base" --he
 
 The command rebuilds the local diff, removes hunk labels and redacts
 credential-like context lines and simple DSN references. It refuses
-suspect changed lines, incomplete input, binary changes, revision drift
-or an existing output. It never sends anything. Inspect the complete
+suspect changed lines, ambiguous paths, incomplete input, binary changes,
+revision drift or an existing output. It never sends anything. Inspect the complete
 result for private data and missing context. Pattern checks cannot prove
 a packet safe. Record the output SHA-256 with the primary review.
 

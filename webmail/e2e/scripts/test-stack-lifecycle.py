@@ -156,6 +156,130 @@ class StackLifecycle(unittest.TestCase):
         self.assertFalse((self.root / "bucket").exists())
         self.assertFalse(self.state.exists())
 
+    def ready_storage(self):
+        self.put("bin/weed", "[[ $1 == server ]] || exit 0\nexec sleep 40\n")
+        self.put("bin/curl", "exit 0\n")
+        self.put(
+            "bin/lsof",
+            """
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p) shift; child=$1 ;;
+    -U) echo "n$E2E_CONTROL_SOCKET type=STREAM"; exit 0 ;;
+  esac
+  shift
+done
+echo "$child"
+""",
+        )
+
+    def test_livekit_failed_launch_only_stops_an_owned_id(self):
+        self.ready_storage()
+        self.put(
+            "bin/docker",
+            """
+case "$1" in
+  container) exit 1 ;;
+  run)
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --cidfile) shift; printf '%064d' 1 >"$1" ;;
+        org.setjoin.instance=*) echo "${1#*=}" > "$TMPDIR/label" ;;
+      esac
+      shift
+    done
+    exit 8 ;;
+  inspect) if [[ "$MISMATCH" == yes ]]; then echo foreign; else cat "$TMPDIR/label"; fi ;;
+  stop) echo "${!#}" > "$TMPDIR/stopped" ;;
+esac
+""",
+        )
+        first = self.run_stack(E2E_MEET_LIVE="1", MISMATCH="no")
+        self.assertEqual(first.returncode, 8, first.stderr)
+        stopped = self.root / "stopped"
+        self.assertEqual(stopped.read_text().strip(), "1".zfill(64))
+        self.assertFalse(self.state.exists())
+        stopped.unlink()
+        second = self.run_stack(E2E_MEET_LIVE="1", MISMATCH="yes")
+        self.assertEqual(second.returncode, 8, second.stderr)
+        self.assertIn("ownership mismatch", second.stderr)
+        self.assertFalse(stopped.exists())
+        self.assertTrue((self.state / "livekit.cid").is_file())
+
+    def test_onboarding_socket_cleanup_respects_replacements(self):
+        self.ready_storage()
+        scripts = self.root / "scripts/dev"
+        scripts.mkdir()
+        for name in ("e2e-onboarding.sh", "e2e-stack.sh"):
+            shutil.copyfile(SCRIPTS.parents[2] / "scripts/dev" / name, scripts / name)
+        self.put(
+            "bin/curl",
+            """
+if [[ $* == *setup/status* ]]; then
+  echo '{"initialized":false}'
+elif [[ $* == *jwks* ]]; then
+  [[ -S "$E2E_CONTROL_SOCKET" ]]
+fi
+""",
+        )
+        self.put("target/debug/mailctl", "exit 0\n")
+        self.put(
+            "target/debug/setjoind",
+            """exec python3 - <<'PY'
+import os, socket, time
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.bind(os.environ['SETJOIN_CONTROL_SOCKET'])
+    sock.listen()
+    time.sleep(45)
+PY
+""",
+        )
+        self.put(
+            "scripts/ci/playwright-supported.sh",
+            """
+test -S "$SETJOIN_CONTROL_SOCKET" || exit 3
+if [[ "$REPLACE" == yes ]]; then
+  mv "$SETJOIN_CONTROL_SOCKET" "$SETJOIN_CONTROL_SOCKET.old"
+  python3 -c 'import os,socket; socket.socket(socket.AF_UNIX).bind(os.environ["SETJOIN_CONTROL_SOCKET"])'
+fi
+""",
+        )
+        custom = self.root / "custom.sock"
+
+        def run(replace):
+            env = {
+                **self.env,
+                "REPLACE": replace,
+                "E2E_ONBOARDING_CONTROL_SOCKET": str(custom),
+                "E2E_ONBOARDING_READY_TIMEOUT_SEC": "6",
+                "CARGO_TARGET_DIR": str(self.root / "target"),
+                "E2E_SKIP_RUST_BUILD": "1",
+            }
+            for name in ("GATEWAY", "S3", "IMAP", "SMTP_INBOUND", "SMTP_SUBMISSION"):
+                env[
+                    "E2E_ONBOARDING_"
+                    + (name + "_" if name != "GATEWAY" else "")
+                    + "PORT"
+                ] = self.env[f"E2E_{name}_PORT"]
+            return subprocess.run(
+                ["bash", scripts / "e2e-onboarding.sh"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=18,
+            )
+
+        normal = run("no")
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertFalse(custom.exists(), "custom control socket left behind")
+        replaced = run("yes")
+        self.assertNotEqual(replaced.returncode, 0)
+        self.assertTrue(custom.is_socket())
+        before = custom.stat().st_ino
+        self.assertNotEqual(run("no").returncode, 0)
+        self.assertEqual(custom.stat().st_ino, before)
+
     def test_storage_exit_aborts_before_bucket_creation(self):
         self.put(
             "bin/weed",

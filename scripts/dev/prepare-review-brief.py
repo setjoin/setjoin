@@ -107,13 +107,18 @@ def prepare(args):
         count += n
         parts.append(key.title() + "\n" + clean)
     diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
-    paths = git(*diff, "--name-only", base, head)
+    paths = git(*diff, "--name-only", "-z", base, head).split("\x00")[:-1]
+    for path in paths:
+        require(
+            path == path.strip() and not path.startswith("@@ ") and path.isprintable(),
+            "ambiguous review path",
+        )
     delta = git(*diff, "--unified=3", base, head)
     require(
         delta and paths and not re.search(r"(?m)^Binary files ", delta),
         "empty or binary diff",
     )
-    inventory, _ = screen(paths, "paths", patch=True)
+    inventory, _ = screen("\n".join(paths), "paths")
     patch, n = screen(delta, "diff", patch=True)
     count += n
     revisions = git("rev-list", "--reverse", f"{base}..{head}").strip()

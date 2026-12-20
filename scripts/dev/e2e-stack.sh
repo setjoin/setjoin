@@ -46,7 +46,6 @@ stop_stack() {
     STACK_PID=""
   fi
   if [[ -n "$STACK_STATE" ]]; then
-    if [[ -S "$STACK_STATE/control.sock" ]]; then rm -f -- "$STACK_STATE/control.sock" || status=1; fi
     rm -f -- "$STACK_STATE/ready" && rmdir -- "$STACK_STATE" || status=1
     STACK_STATE=""
   fi
