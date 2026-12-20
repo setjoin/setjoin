@@ -150,7 +150,11 @@ remember_control_socket() {
 
 stop_livekit() {
     # A failed docker run may still have created a container and written its ID.
-    [ -e "$RUN_DIR/livekit.cid" ] || { [ -z "$LIVEKIT_ID" ]; return; }
+    if [ ! -e "$RUN_DIR/livekit.cid" ]; then
+        # Bash 5.2 can carry the original EXIT status through a bare return.
+        [ -z "$LIVEKIT_ID" ] || return 1
+        return 0
+    fi
     local id
     id=$(cat "$RUN_DIR/livekit.cid") || return 1
     [[ "$id" =~ ^[a-f0-9]{64}$ && "${LIVEKIT_ID:-$id}" = "$id" ]] || return 1

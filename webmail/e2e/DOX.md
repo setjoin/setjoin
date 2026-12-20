@@ -276,6 +276,9 @@ The supervisor checks the new processes own their listeners with
 `lsof`. It keeps the current PID, storage and LiveKit container ID below
 the instance's exclusive `running/` directory. On exit it stops its
 children and checks the container ID and label before stopping LiveKit.
+An early startup failure before LiveKit runs releases the lock and preserves
+the startup exit code. If Docker reported an ID but the ID file is missing,
+cleanup fails and keeps the lock for inspection.
 For onboarding, an existing control socket is refused. If a gateway
 opens a custom `E2E_ONBOARDING_CONTROL_SOCKET`, cleanup checks the
 listener owner and removes only that socket. A replacement survives

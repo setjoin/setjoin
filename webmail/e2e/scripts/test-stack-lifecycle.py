@@ -151,7 +151,8 @@ class StackLifecycle(unittest.TestCase):
         )
         self.put("bin/curl", "exit 0\n")
         result = self.run_stack()
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("cleanup incomplete", result.stderr)
         self.assertIn("SeaweedFS did not bind", result.stderr)
         self.assertFalse((self.root / "bucket").exists())
         self.assertFalse(self.state.exists())
@@ -205,6 +206,24 @@ esac
         self.assertIn("ownership mismatch", second.stderr)
         self.assertFalse(stopped.exists())
         self.assertTrue((self.state / "livekit.cid").is_file())
+
+    def test_reported_livekit_id_without_cidfile_keeps_the_lock(self):
+        self.ready_storage()
+        self.put(
+            "bin/docker",
+            """
+case "$1" in
+  container) exit 1 ;;
+  run) printf '%064d' 1; exit 8 ;;
+  stop) touch "$TMPDIR/stopped" ;;
+esac
+""",
+        )
+        result = self.run_stack(E2E_MEET_LIVE="1")
+        self.assertEqual(result.returncode, 8, result.stderr)
+        self.assertIn("cleanup incomplete", result.stderr)
+        self.assertTrue(self.state.is_dir())
+        self.assertFalse((self.root / "stopped").exists())
 
     def test_onboarding_socket_cleanup_respects_replacements(self):
         self.ready_storage()
@@ -286,7 +305,8 @@ fi
             'if [[ $1 == shell ]]; then touch "$TMPDIR/bucket"; fi\nexit 7\n',
         )
         result = self.run_stack()
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("cleanup incomplete", result.stderr)
         self.assertIn("SeaweedFS exited", result.stderr)
         self.assertFalse((self.root / "bucket").exists())
         self.assertFalse(self.state.exists())
