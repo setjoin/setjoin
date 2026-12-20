@@ -280,3 +280,21 @@ test('incomplete source locations cannot become valid test identities through ty
 	held(result, 1, 2, 'invalid-phase:ca');
 	assert.ok(JSON.parse(result.stdout).nights.slice(1, 6).every((n) => n.reason?.startsWith('invalid-phase:')));
 });
+
+test('incomplete runs break the streak even when no duration is available yet', (t) => {
+	const { runs, check } = week(t);
+	Object.assign(runs[0], { status: 'queued', conclusion: null, run_started_at: null });
+	Object.assign(runs[1], { status: 'in_progress', conclusion: null, updated_at: runs[1].run_started_at });
+	Object.assign(runs[2], { conclusion: 'cancelled', run_started_at: null });
+	runs[3].conclusion = 'failure';
+	runs[4].run_started_at = null;
+	const result = check();
+	held(result, 2, 5, 'invalid-timing');
+	const { nights } = JSON.parse(result.stdout);
+	for (const night of nights.slice(0, 3)) {
+		assert.equal(night.reason, 'unsuccessful');
+		assert.equal(night.workflowSeconds, undefined);
+	}
+	assert.equal(nights[3].reason, 'unsuccessful');
+	assert.equal(nights[3].workflowSeconds, 2100);
+});

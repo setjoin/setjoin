@@ -70,9 +70,10 @@ function inspect(root, date, runs, duplicates) {
 	const start = instant(run.run_started_at);
 	const elapsed = instant(run.updated_at) - start;
 	const night = { date, run: run.html_url, revision: run.head_sha };
-	if (!(elapsed > 0 && start >= instant(run.created_at))) return { ...night, reason: 'invalid-timing' };
-	night.workflowSeconds = elapsed / 1000;
+	const validTiming = elapsed > 0 && start >= instant(run.created_at);
+	if (validTiming) night.workflowSeconds = elapsed / 1000;
 	if (run.status !== 'completed' || run.conclusion !== 'success') return { ...night, reason: 'unsuccessful' };
+	if (!validTiming) return { ...night, reason: 'invalid-timing' };
 	if (elapsed > TARGET_RUNTIME_MS) return { ...night, reason: 'over-budget' };
 	if (!Number.isSafeInteger(run.artifact_id) || run.artifact_id <= 0 ||
 		typeof run.zip_sha256 !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(run.zip_sha256) ||
