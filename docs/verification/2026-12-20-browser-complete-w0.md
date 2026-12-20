@@ -62,7 +62,10 @@ required check. Otherwise document the reason to stay nightly-only.
   The only workflow difference from the draft is the unified server build.
   The [20 December hosted job](https://github.com/setjoin/setjoin/actions/runs/50609923462/job/156163725045)
   completed database setup, all phases and artifact upload. Local checks
-  listed 414 cases and passed 19 Node tests and 38 service-worker tests.
+  listed 414 cases. All 19 browser tooling tests and all 7,277 Webmail
+  unit tests in 556 files passed, including 38 service-worker cases.
+  Seven Windows Chromium fixture controls gave the expected results
+  with retries disabled.
 - **Parallel guards.** [#746](https://github.com/setjoin/setjoin/issues/746#issuecomment-7443018026)
   reproduced three failures in 240 runs before [#807](https://github.com/setjoin/setjoin/pull/807).
   Exclusive claims passed 240 original runs and 100 collision regressions.
@@ -110,7 +113,7 @@ happened in that run.
 
 **Weekly Assurance.** The [20 December schedule](https://github.com/setjoin/setjoin/actions/runs/50607267593)
 on 73f4a1a6 failed during setup. These jobs are non-blocking and provide no
-evidence toward #707. The workflow owners should triage them independently.
+evidence toward #707. Workflow owners should correct setup before interpreting campaign results.
 
 | Job | Observed stopping point |
 | --- | --- |
