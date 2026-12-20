@@ -1,0 +1,36 @@
+{
+  "channels": [
+    "community"
+  ],
+  "advisoryChannel": "community",
+  "publishedAt": "2026-12-17T00:00:00Z",
+  "expiresAt": "2027-01-16T00:00:00Z",
+  "minimumFreeBytes": 1073741824,
+  "schemaFloor": 335,
+  "migrations": {
+    "V336__retire_transactional_updater.sql": {
+      "sha256": "27e5a614cb9f2e5c5ad4dd82abddede0d28f344e3d0c64d1b4532495ff2d2a0a",
+      "impact": "destructive"
+    },
+    "V337__outbound_dlp_before_approval.sql": {
+      "sha256": "cf0527b78b4f10a14c6e33db80228e2ef80a11e351a8cc6184cda4fd0e330510",
+      "impact": "major"
+    },
+    "V338__rule_hardening.sql": {
+      "sha256": "ad0709327cb39a05252264e9cbb158052f8beffd260fd2c366237b837751d814",
+      "impact": "major"
+    },
+    "V339__account_insert_state.sql": {
+      "sha256": "5429902be7348f18a0348f5e565b570024f080d81a1ea1d73b27b057c455137b",
+      "impact": "major"
+    },
+    "V340__mailbox_lifecycle_trigger_ownership.sql": {
+      "sha256": "4d53b98282b607513b918bf11fbf5b35c550b30385049ba6454709d5505d4738",
+      "impact": "major"
+    }
+  },
+  "majorBoundaries": [
+    "2026.12.0"
+  ],
+  "legacySources": []
+}

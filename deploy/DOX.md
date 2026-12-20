@@ -184,6 +184,10 @@ refresh and require matching WORM and storage values before activation.
 
 ## Package activation (#778)
 
+Use the [candidate review](packages/README.md#candidate-review) to check
+the catalog, migration impact and trust prerequisites before preparing a tag.
+The release owner supplies trust independently and qualifies the actual media.
+
 Install `scripts/setjoin-lifecycle.sh` as `/usr/local/sbin/setjoinctl` and
 `generated/unit-catalog.sh`, `scripts/package-postinstall.sh` and
 `scripts/lib-activation.py` under `/usr/local/lib/setjoin/`. Authenticate the
