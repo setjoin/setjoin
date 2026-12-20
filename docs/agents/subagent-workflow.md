@@ -53,7 +53,7 @@ Separate mechanically verified checks from semantic reviewer judgment:
   - Scope/ownership logic uses authenticated authority (`R1`–`R4`) with zero wrong-scope reads or writes.
   - Caller audit completed via `git grep` before any deletion or rename; no merge-resolution loss.
   - Prose and DOX contracts reflect actual runtime behavior; any `"bounded"` or `"unlikely"` caveats are treated as defects (fixed or filed).
-  - Every modified non-test Rust function has an executed test caller in the lane (`server-rust-lane` enforces `scripts/ci/report-rust-changed-coverage.py` at 90% standard / 95% critical; `pr-precheck` runs with `LANE_COVERAGE=0`).
+  - Changed executable Rust lines meet the coverage gate (on `merge_group`, `server-rust-lane` enforces 90% standard / 95% critical changed-line coverage via `scripts/ci/report-rust-changed-coverage.py`; `pr-precheck` runs without coverage instrumentation or enforcement).
 - **Review protocol:**
   - Run a fresh read-only review per PR (never the authoring session) with explicit diff range, files/callers, and pre-run greps. Small PRs queuing together may share one call (one verdict per PR).
   - Skip LLM review for pure docs-only changes, deleting unreferenced files (after grepping callers), and Dependabot version bumps (CI is gate); keep review for CI, guards, `deny.toml`, and code.
