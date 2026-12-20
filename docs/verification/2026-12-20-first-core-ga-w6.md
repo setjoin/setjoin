@@ -145,22 +145,23 @@ downgrade and preserved the active V002 link, ledger and high-water mark.
 An occupied HTTP bind forced automatic configuration rollback. The service
 restored its units and projections. Login and the draft attachment passed.
 
-**Open packaging defect.** The configuration preflight wrote
-`deploy/scripts/__pycache__/yaml-config.cpython-312.pyc` into the installer
-working copy and, on refresh, into the active release. Both retained trees
-matched before refresh. `mailctl package verify` refused the changed trees
-and preserved the high-water mark.
+**Original inventory failure.** Configuration preflight created
+`deploy/scripts/__pycache__/yaml-config.cpython-312.pyc` in the installer
+copy and, on refresh, in the active release. Both retained trees matched
+before refresh. `mailctl package verify` refused the changed trees and
+preserved the high-water mark.
 
 ### Package checks
 
-With the [mode fixes](../../deploy/packages/README.md#package-directory-modes),
-all 19 [package tests](../../scripts/deploy/test-package-server-release.py)
-passed under `022`, `027` and `077`. The rebuilt Debian control root and
-37 data directories were `0755`. Signed file bytes and modes matched.
-After the guest runs, package tests verified the final scan-error fix,
-failed mode changes, private staging and no publication on failure.
-The [upgrade suite](../../scripts/guards/check-upgrade-contracts.sh)
-passed under a private home. Compose used a stub runtime.
+The [mode fixes](../../deploy/packages/README.md#package-directory-modes)
+passed 19 [package tests](../../scripts/deploy/test-package-server-release.py)
+under `022`, `027` and `077`. All 38 Debian directories were `0755`.
+The suite covers scan errors, failed mode changes, staging privacy and
+refusal to publish on error. The [upgrade suite](../../scripts/guards/check-upgrade-contracts.sh)
+used a private home and a stub Compose runtime.
+
+The [preflight recheck](2026-12-20-signed-package-preflight.md) covers
+the correction, twentieth test and fresh QA pair `2099.1.805` and `2099.1.806`.
 
 ## Development upgrade and recovery
 
@@ -224,8 +225,8 @@ in an offline Ubuntu 24.04 container. The remaining suites passed on WSL2.
 
 ## Owners and open decisions
 
-- **Deployment maintainers · #803.** Resolve the [preflight cache write](#rollback-and-file-inventory).
-  Reverify signed inventories after install, refresh and rollback.
+- **Deployment maintainers · #803.** Recheck [inventory integrity](#rollback-and-file-inventory)
+  after install, refresh and rollback on final media.
 - **Release engineering · [#803](https://github.com/setjoin/setjoin/issues/803).**
   Review the named revisions, migration impact, build provenance,
   independent trust roots and [delivery index](../../deploy/packages/README.md).
