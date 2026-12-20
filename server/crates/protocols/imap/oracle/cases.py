@@ -273,10 +273,10 @@ def build():
             [
                 login("a1"),
                 step("", "*", conn=1),
-                login("b1") | dict(conn=1),
+                login("b1") | {"conn": 1},
                 cmd("a2", "LOGOUT"),
                 step("", "none", conn=1, sleep_ms=300),
-                login("b2") | dict(conn=1),
+                login("b2") | {"conn": 1},
             ],
             per_user_max=1,
         )
@@ -287,13 +287,21 @@ def build():
             [
                 login("a1"),
                 cmd("a2", "SELECT Inbox"),
-                dict(
-                    action=dict(kind="revoke_all", user=9343012, not_before_offset_s=0)
-                ),
+                {
+                    "action": {
+                        "kind": "revoke_all",
+                        "user": 9343012,
+                        "not_before_offset_s": 0,
+                    }
+                },
                 cmd("a3", "NOOP"),
-                dict(
-                    action=dict(kind="revoke_all", user=9343011, not_before_offset_s=0)
-                ),
+                {
+                    "action": {
+                        "kind": "revoke_all",
+                        "user": 9343011,
+                        "not_before_offset_s": 0,
+                    }
+                },
                 step("", "eof", sleep_ms=200),
             ],
             registry=True,
@@ -303,12 +311,14 @@ def build():
         session(
             "revoked-before-login",
             [
-                dict(
-                    action=dict(
-                        kind="revoke_all", user=9343011, not_before_offset_s=3600
-                    )
-                ),
-                step('l1 LOGIN "alice@imap1.test" "%s"\r\n' % PW, "eof"),
+                {
+                    "action": {
+                        "kind": "revoke_all",
+                        "user": 9343011,
+                        "not_before_offset_s": 3600,
+                    }
+                },
+                step(f'l1 LOGIN "alice@imap1.test" "{PW}"\r\n', "eof"),
             ],
             registry=True,
         )

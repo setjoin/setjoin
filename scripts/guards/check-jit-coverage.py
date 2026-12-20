@@ -7,7 +7,6 @@ from pathlib import Path
 
 from sql_schema import ident, literal, statements
 
-
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ALLOWLIST = Path(__file__).with_name("jit-coverage-allowlist.txt")
 ASSIGNMENTS = re.compile(r"\badmin_role_assignments\b")
@@ -58,7 +57,10 @@ def site_text(words, kind):
     if words[:2] == ["do", "language"]:
         words = [words[0], *words[3:]]
     if kind in ("function", "procedure") or words[:1] == ["do"]:
-        for keyword, body in zip(words, words[1:]):
+        for index, body in enumerate(words):
+            if not index:
+                continue
+            keyword = words[index - 1]
             if (
                 keyword == "as" or words[:1] == ["do"] and keyword == "do"
             ) and body.startswith(("$", "'")):

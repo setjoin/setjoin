@@ -153,11 +153,8 @@ def scan_webmail_bindings(
             if not src_file.is_file() or src_file.suffix not in (".ts", ".svelte"):
                 continue
             rel = src_file.relative_to(webmail_src_dir).as_posix()
-            if (
-                rel.endswith(".test.ts")
-                or rel.endswith(".spec.ts")
-                or rel.endswith("edge/schema.d.ts")
-                or rel.endswith("edge/client.ts")
+            if rel.endswith(
+                (".test.ts", ".spec.ts", "edge/schema.d.ts", "edge/client.ts")
             ):
                 continue
             text = src_file.read_text(encoding="utf-8", errors="ignore")
@@ -227,6 +224,7 @@ def git_show_optional(
     check = subprocess.run(
         ["git", "-C", str(repo_root), "cat-file", "-e", f"{diff_base}:{rel_path}"],
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     if check.returncode != 0:
         return None

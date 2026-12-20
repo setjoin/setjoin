@@ -386,12 +386,12 @@ def build():
                 login(),
                 select(),
                 cmd("n0", "FETCH 1:* (UID)"),
-                dict(action=dict(kind="sql", sql=null_subject)),
+                {"action": {"kind": "sql", "sql": null_subject}},
                 cmd("n1", "FETCH 1:* (UID)"),
                 cmd("n2", "SEARCH ALL"),
                 cmd("n3", "UID FETCH 8 (UID)"),
                 cmd("n4", "STORE 1 +FLAGS (\\Seen)"),
-                dict(action=dict(kind="sql", sql=null_uid)),
+                {"action": {"kind": "sql", "sql": null_uid}},
                 cmd("n5", "SEARCH ALL"),
                 cmd("n6", "UID SEARCH SEEN"),
                 cmd("n7", "STORE 1 +FLAGS (\\Flagged)"),
@@ -404,12 +404,12 @@ def build():
         run(
             "membership-uid-mode",
             [
-                dict(
-                    action=dict(
-                        kind="sql",
-                        sql="INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true",
-                    )
-                ),
+                {
+                    "action": {
+                        "kind": "sql",
+                        "sql": "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true",
+                    }
+                },
                 login(),
                 select(),
                 cmd("m1", "FETCH 1:* (UID)"),

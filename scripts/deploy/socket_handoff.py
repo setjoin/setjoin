@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from systemd_fixture import health
@@ -514,7 +514,7 @@ class _SseClient:
             try:
                 if not self._resp.read1(4096):
                     return
-            except TimeoutError:
+            except socket.timeout:  # noqa: UP041 - distinct from TimeoutError on Python 3.9
                 continue
             except (
                 EOFError,
@@ -528,13 +528,11 @@ class _SseClient:
 
     def close(self):
         try:
-            self._resp.close()
-        except Exception:
-            pass
-        try:
-            self._cm.__exit__(None, None, None)
-        except OSError:
-            pass
+            with suppress(OSError, http.client.HTTPException):
+                self._resp.close()
+        finally:
+            with suppress(OSError):
+                self._cm.__exit__(None, None, None)
 
 
 class SyncContinuity:

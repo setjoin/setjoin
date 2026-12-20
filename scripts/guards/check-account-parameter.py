@@ -4,13 +4,12 @@ import re
 import sys
 from pathlib import Path
 
-
 # Keep literals opaque, including PL/pgSQL bodies. Nested block comments are
 # handled separately because their contents can themselves contain comments.
 TOKEN = re.compile(
     r"""--[^\n]*|/\*|(?P<tag>\$(?:[a-z_]\w*)?\$).*?(?-i:(?P=tag))|"""
     r"""E'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|"(?:[^"]|"")*"|[\w$]+|[^\s]""",
-    re.I | re.S,
+    re.IGNORECASE | re.DOTALL,
 )
 BLOCK_EDGE = re.compile(r"/\*|\*/")
 

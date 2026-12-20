@@ -521,11 +521,11 @@ try:
             if (
                 dep_name in ADAPTER_CONSUMERS
                 and pkg_name not in ADAPTER_CONSUMERS[dep_name]
+                and not (pkg_name == "setjoin-auth" and dependency["kind"] == "dev")
             ):
-                if not (pkg_name == "setjoin-auth" and dependency["kind"] == "dev"):
-                    errors.append(
-                        f"host adapter dependency forbidden: {pkg_name} -> {dep_name}"
-                    )
+                errors.append(
+                    f"host adapter dependency forbidden: {pkg_name} -> {dep_name}"
+                )
             if is_domain and dep_name in ("deadpool-postgres", "deadpool"):
                 errors.append(
                     "forbidden pool dependency in domain crate: "

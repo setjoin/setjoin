@@ -442,7 +442,7 @@ def render_reset_sql(meta: dict) -> str:
         f"  SELECT {CATALOG_FP_EXPR} INTO v_fp;",
         f"  IF v_fp <> {fp_lit} THEN",
         "    RAISE EXCEPTION",
-        f"      'pool_reset_drift: catalog fingerprint mismatch (got %, expected %)',",
+        "      'pool_reset_drift: catalog fingerprint mismatch (got %, expected %)',",
         f"      v_fp, {fp_lit};",
         "  END IF;",
         "",

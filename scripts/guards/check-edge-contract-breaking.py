@@ -62,7 +62,7 @@ def _parse_scalar(raw: str) -> Any:
         return s[1:-1].replace("''", "'")
     if s.startswith('"') and s.endswith('"') and len(s) >= 2:
         return json.loads(s)
-    if s.startswith("{") or s.startswith("["):
+    if s.startswith(("{", "[")):
         try:
             return json.loads(s)
         except json.JSONDecodeError:
@@ -130,7 +130,7 @@ def _strip_yaml_comment(line: str) -> str:
 
 def _load_yaml_stdlib(text: str) -> Any:
     stripped = text.lstrip()
-    if stripped.startswith("{") or stripped.startswith("["):
+    if stripped.startswith(("{", "[")):
         return json.loads(text)
 
     tokens: list[tuple[int, str]] = []
@@ -145,7 +145,7 @@ def _load_yaml_stdlib(text: str) -> Any:
         return {}
 
     def _looks_like_mapping(s: str) -> bool:
-        if s.startswith("{") or s.startswith("["):
+        if s.startswith(("{", "[")):
             return False
         try:
             _split_key_value(s)
@@ -246,9 +246,9 @@ def load_openapi(path: pathlib.Path) -> dict[str, Any]:
         doc = _pyyaml.safe_load(text)
     else:
         doc = _load_yaml_stdlib(text)
-    if not isinstance(doc, dict):
-        raise ValueError(f"OpenAPI document is not a mapping: {path}")
-    return doc
+    if isinstance(doc, dict):
+        return doc
+    raise ValueError(f"OpenAPI document is not a mapping: {path}")
 
 
 # ── OpenAPI 3.1 schema resolution & compatibility comparison ────────────────
@@ -324,23 +324,24 @@ def types_compatible(
     ht, hfmt, hnull = head_type
     if bt is None or ht is None:
         return True
-    if bt != ht:
-        if direction == "request" and bt == "integer" and ht == "number":
-            pass
-        else:
-            return False
-    if bt == "integer" and bfmt and hfmt and bfmt != hfmt:
-        if direction == "request" and bfmt == "int32" and hfmt == "int64":
-            pass
-        elif direction == "response" and bfmt == "int64" and hfmt == "int32":
-            pass
-        else:
-            return False
-    if direction == "response" and (not bnull) and hnull:
+    if bt != ht and not (direction == "request" and bt == "integer" and ht == "number"):
         return False
-    if direction == "request" and bnull and (not hnull):
+    if (
+        bt == "integer"
+        and bfmt
+        and hfmt
+        and bfmt != hfmt
+        and (direction, bfmt, hfmt)
+        not in (
+            ("request", "int32", "int64"),
+            ("response", "int64", "int32"),
+        )
+    ):
         return False
-    return True
+    return not (
+        (direction == "response" and not bnull and hnull)
+        or (direction == "request" and bnull and not hnull)
+    )
 
 
 def branch_key(doc: dict[str, Any], branch: dict[str, Any], idx: int) -> str:

@@ -41,8 +41,7 @@ class YamlError(ValueError):
 class _Parser:
     def __init__(self, src: str) -> None:
         self.s = src.replace("\r\n", "\n").replace("\r", "\n")
-        if self.s.startswith("\ufeff"):
-            self.s = self.s[1:]
+        self.s = re.sub("^\ufeff", "", self.s, count=1)
         self.n = len(self.s)
         self.i = 0
         self.anchors: dict = {}

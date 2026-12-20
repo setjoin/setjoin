@@ -25,7 +25,7 @@ def select(folder="Inbox", tag="s1"):
 
 
 def sql(text):
-    return dict(action=dict(kind="sql", sql=text))
+    return {"action": {"kind": "sql", "sql": text}}
 
 
 def append(tag, head, data):

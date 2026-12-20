@@ -6,7 +6,6 @@ import sys
 
 import caldav
 
-
 base = sys.argv[1]
 assert caldav.__version__ == "3.7.0"
 outcomes = []
@@ -33,7 +32,7 @@ def operation(name, action):
         count = len(result) if isinstance(result, list) else None
         outcomes.append([name, "ok", count])
         return result
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Rust asserts each client exception by type
         # Rust checks every operation, including client exceptions. Keep host
         # addresses and private request fields out of assertion output.
         outcomes.append([name, type(exc).__name__, None])

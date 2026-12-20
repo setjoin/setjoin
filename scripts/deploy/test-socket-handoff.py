@@ -406,7 +406,7 @@ class Local:
             try:
                 assert self.notify.recv(1024) == value
                 return
-            except TimeoutError:
+            except socket.timeout:  # noqa: UP041 - distinct from TimeoutError on Python 3.9
                 self.check()
         raise TimeoutError(value)
 

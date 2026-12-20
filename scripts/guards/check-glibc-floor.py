@@ -25,9 +25,8 @@ def newer(required, floor):
 def check(binary, floor, floor_text):
     result = subprocess.run(
         ["readelf", "--wide", "--version-info", str(binary)],
-        universal_newlines=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        text=True,
+        capture_output=True,
         check=False,
     )
     if result.returncode:

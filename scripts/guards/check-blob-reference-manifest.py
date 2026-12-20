@@ -24,9 +24,8 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
 
-CATEGORIES: Tuple[str, ...] = (
+CATEGORIES: tuple[str, ...] = (
     "live_roots",
     "blobs_internal",
     "separate_storage_plane",
@@ -40,16 +39,16 @@ CANDIDATE_COL_RE = re.compile(
     r"(sha256|blob|minio|raw_ref|object_ref|object_key|storage_ref|storage_key|"
     r"export_ref|report_ref|avatar|staging_key|snapshot_ref|artifact_ref|"
     r"content_ref|s3_key)",
-    re.I,
+    re.IGNORECASE,
 )
 CANDIDATE_TYPE_RE = re.compile(
     r"^(?:text|character\s+varying|varchar|char(?:acter)?|bytea|jsonb|json|citext)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 # Tables under blobs_internal that legitimately hold an FK to public.blobs(sha256)
 # without being a live retention root (bookkeeping / GC state / legacy queue).
-BLOBS_INTERNAL_FK_ALLOWED: Set[Tuple[str, str]] = {
+BLOBS_INTERNAL_FK_ALLOWED: set[tuple[str, str]] = {
     # Verified dedup uploads cascade with the object, just like quota charges.
     # sql/tests/jmap_contact_photo.pg proves neither record retains a blob.
     ("blob_dedup_uploads", "blob_sha256"),
@@ -57,7 +56,7 @@ BLOBS_INTERNAL_FK_ALLOWED: Set[Tuple[str, str]] = {
     ("blob_gc_state", "blob_sha256"),
 }
 
-_SQL_KEYWORDS: Set[str] = {
+_SQL_KEYWORDS: set[str] = {
     "where",
     "join",
     "inner",
@@ -87,7 +86,7 @@ _SQL_KEYWORDS: Set[str] = {
 }
 
 
-def migration_sort_key(path: Path) -> Tuple[int, str]:
+def migration_sort_key(path: Path) -> tuple[int, str]:
     m = re.match(r"^V0*([0-9]+)", path.name)
     return (int(m.group(1)) if m else 0, path.name)
 
@@ -97,13 +96,13 @@ def strip_sql_comments(sql: str, strip_inside_dollar: bool = True) -> str:
 
     Preserves single-quoted string literals and double-quoted identifiers.
     """
-    out: List[str] = []
+    out: list[str] = []
     i = 0
     n = len(sql)
     comment_depth = 0
     in_sq = False
     in_dq = False
-    dollar_tag: Optional[str] = None
+    dollar_tag: str | None = None
 
     while i < n:
         c = sql[i]
@@ -212,9 +211,9 @@ def strip_sql_comments(sql: str, strip_inside_dollar: bool = True) -> str:
     return "".join(out)
 
 
-def _split_top_level_commas(body: str) -> List[str]:
-    parts: List[str] = []
-    buf: List[str] = []
+def _split_top_level_commas(body: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
     depth = 0
     in_sq = False
     i = 0
@@ -253,7 +252,7 @@ def _split_top_level_commas(body: str) -> List[str]:
 
 def replay_schema(
     schema_dir: Path,
-) -> Tuple[Dict[str, Dict[str, str]], Set[Tuple[str, str]]]:
+) -> tuple[dict[str, dict[str, str]], set[tuple[str, str]]]:
     """Replay V*.sql migrations in numeric order.
 
     Returns:
@@ -264,35 +263,35 @@ def replay_schema(
     if not migs:
         raise RuntimeError(f"no V*.sql migrations found under {schema_dir}")
 
-    tables: Dict[str, Dict[str, str]] = {}
-    partition_children: Set[str] = set()
-    fks_to_blobs: Set[Tuple[str, str]] = set()
+    tables: dict[str, dict[str, str]] = {}
+    partition_children: set[str] = set()
+    fks_to_blobs: set[tuple[str, str]] = set()
 
     create_part_re = re.compile(
         r"\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
         r'(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s+PARTITION\s+OF\b',
-        re.I,
+        re.IGNORECASE,
     )
     create_tbl_re = re.compile(
         r"\bCREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
         r'(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s*\(',
-        re.I,
+        re.IGNORECASE,
     )
     alter_tbl_re = re.compile(
         r"\bALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?"
         r'(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s+([^;]+);',
-        re.I,
+        re.IGNORECASE,
     )
     drop_tbl_re = re.compile(
         r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?"
         r'(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)',
-        re.I,
+        re.IGNORECASE,
     )
-    fk_inline_re = re.compile(r"\bREFERENCES\s+(?:public\.)?blobs\b", re.I)
+    fk_inline_re = re.compile(r"\bREFERENCES\s+(?:public\.)?blobs\b", re.IGNORECASE)
     fk_table_re = re.compile(
         r'FOREIGN\s+KEY\s*\(\s*("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s*\)\s*'
         r"REFERENCES\s+(?:public\.)?blobs\b",
-        re.I,
+        re.IGNORECASE,
     )
 
     for mig in migs:
@@ -343,7 +342,9 @@ def replay_schema(
                     if fk_m:
                         fks_to_blobs.add((tname, fk_m.group(1).strip('"').lower()))
                     continue
-                col_m = re.match(r'^("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s+(.+)$', item, re.S)
+                col_m = re.match(
+                    r'^("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s+(.+)$', item, re.DOTALL
+                )
                 if col_m:
                     cname = col_m.group(1).strip('"').lower()
                     cdef = " ".join(col_m.group(2).split())
@@ -357,14 +358,14 @@ def replay_schema(
             for pm in re.finditer(
                 r'\bATTACH\s+PARTITION\s+(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)',
                 clause,
-                re.I,
+                re.IGNORECASE,
             ):
                 partition_children.add(pm.group(1).strip('"').lower())
             for am in re.finditer(
                 r"\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"
                 r'("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s+([a-zA-Z][^,]*)',
                 clause,
-                re.I,
+                re.IGNORECASE,
             ):
                 cname = am.group(1).strip('"').lower()
                 if cname in (
@@ -383,7 +384,7 @@ def replay_schema(
             for dm in re.finditer(
                 r'\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)',
                 clause,
-                re.I,
+                re.IGNORECASE,
             ):
                 cname = dm.group(1).strip('"').lower()
                 if tname in tables:
@@ -393,7 +394,7 @@ def replay_schema(
                 r"\bRENAME\s+(?:COLUMN\s+)?"
                 r'("?[a-zA-Z_][a-zA-Z0-9_]*"?)\s+TO\s+("?[a-zA-Z_][a-zA-Z0-9_]*"?)',
                 clause,
-                re.I,
+                re.IGNORECASE,
             ):
                 old_col = rm.group(1).strip('"').lower()
                 new_col = rm.group(2).strip('"').lower()
@@ -420,11 +421,11 @@ def replay_schema(
 
 
 def discover_candidate_columns(
-    tables: Dict[str, Dict[str, str]],
-    fks_to_blobs: Set[Tuple[str, str]],
-) -> Set[Tuple[str, str]]:
+    tables: dict[str, dict[str, str]],
+    fks_to_blobs: set[tuple[str, str]],
+) -> set[tuple[str, str]]:
     """Return every logical (table, column) that must be classified in the manifest."""
-    candidates: Set[Tuple[str, str]] = set()
+    candidates: set[tuple[str, str]] = set()
     for tname, cols in tables.items():
         for cname, cdef in cols.items():
             if (tname, cname) in fks_to_blobs:
@@ -441,13 +442,13 @@ def extract_function_body(sql_text: str, func_name: str) -> str:
     header_re = re.compile(
         r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+"
         rf'(?:public\.)?"?{re.escape(func_name)}"?\s*\(',
-        re.I,
+        re.IGNORECASE,
     )
     m = header_re.search(stripped)
     if not m:
         raise RuntimeError(f"function {func_name}() not found")
     rest = stripped[m.end() :]
-    tag_m = re.search(r"\bAS\s+(\$[a-zA-Z_][a-zA-Z0-9_]*\$|\$\$)", rest, re.I)
+    tag_m = re.search(r"\bAS\s+(\$[a-zA-Z_][a-zA-Z0-9_]*\$|\$\$)", rest, re.IGNORECASE)
     if not tag_m:
         raise RuntimeError(f"function {func_name}() has no dollar-quoted AS body")
     tag = tag_m.group(1)
@@ -458,7 +459,7 @@ def extract_function_body(sql_text: str, func_name: str) -> str:
     return rest[body_start:body_end]
 
 
-def _extract_balanced_parens(text: str, open_idx: int) -> Tuple[str, int]:
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
     """Return (inner_text, close_idx) for balanced '(' at open_idx."""
     depth = 1
     in_sq = False
@@ -486,8 +487,8 @@ def _extract_balanced_parens(text: str, open_idx: int) -> Tuple[str, int]:
 
 def extract_live_roots_from_sql(
     gc_sql_path: Path,
-    tables: Dict[str, Dict[str, str]],
-) -> Set[Tuple[str, str]]:
+    tables: dict[str, dict[str, str]],
+) -> set[tuple[str, str]]:
     """Parse comment-stripped blob_has_live_reference() for (table, column) roots."""
     body = extract_function_body(
         gc_sql_path.read_text(encoding="utf-8"),
@@ -497,12 +498,12 @@ def extract_live_roots_from_sql(
     # raw_body for JSONB key extraction checks (e.g. elem->>'sha256' = p_sha256).
     code = re.sub(r"'(?:[^']|'')*'", "''", body)
 
-    roots: Set[Tuple[str, str]] = set()
-    exists_re = re.compile(r"\bEXISTS\s*\(", re.I)
+    roots: set[tuple[str, str]] = set()
+    exists_re = re.compile(r"\bEXISTS\s*\(", re.IGNORECASE)
     from_re = re.compile(
         r'\bFROM\s+(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)'
         r'(?:\s+(?:AS\s+)?("?[a-zA-Z_][a-zA-Z0-9_]*"?))?',
-        re.I,
+        re.IGNORECASE,
     )
 
     pos = 0
@@ -539,7 +540,7 @@ def extract_live_roots_from_sql(
         eq_pat = re.compile(
             rf"\b(?:{qual_pat})\.([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*p_sha256\b|"
             rf"\bp_sha256\s*=\s*(?:{qual_pat})\.([a-zA-Z_][a-zA-Z0-9_]*)\b",
-            re.I,
+            re.IGNORECASE,
         )
         for cm in eq_pat.finditer(subquery):
             col = (cm.group(1) or cm.group(2)).lower()
@@ -550,7 +551,7 @@ def extract_live_roots_from_sql(
             bare_pat = re.compile(
                 r"(?<!\.)\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*p_sha256\b|"
                 r"\bp_sha256\s*=\s*(?<!\.)([a-zA-Z_][a-zA-Z0-9_]*)\b",
-                re.I,
+                re.IGNORECASE,
             )
             known_cols = set(tables.get(tname, {}).keys())
             for cm in bare_pat.finditer(subquery):
@@ -565,7 +566,7 @@ def extract_live_roots_from_sql(
             rf"\bjsonb_array_elements\s*\(\s*(?:(?:{qual_pat})\.)?"
             r"([a-zA-Z_][a-zA-Z0-9_]*)\s*\)"
             r"(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?",
-            re.I,
+            re.IGNORECASE,
         )
         for jm in jsonb_pat.finditer(raw_subquery):
             col = jm.group(1).lower()
@@ -577,7 +578,7 @@ def extract_live_roots_from_sql(
                 r"\s*=\s*p_sha256\b|"
                 rf"\bp_sha256\s*=\s*{re.escape(elem_alias)}\s*->>\s*"
                 r"'(?:sha256|objectRef)'",
-                re.I,
+                re.IGNORECASE,
             )
             if elem_pat.search(raw_subquery):
                 roots.add((tname, col))
@@ -587,25 +588,27 @@ def extract_live_roots_from_sql(
 
 def extract_live_catalog_roots_from_sql(
     gc_sql_path: Path,
-    tables: Dict[str, Dict[str, str]],
-) -> Set[Tuple[str, str]]:
+    tables: dict[str, dict[str, str]],
+) -> set[tuple[str, str]]:
     """Parse comment-stripped blob_live_catalog() UNION arms for (table, column) roots."""
     body = extract_function_body(
         gc_sql_path.read_text(encoding="utf-8"),
         "blob_live_catalog",
     )
-    cte_m = re.search(r"\bWITH\s+live_shas\s*(?:\([^)]*\))?\s+AS\s*\(", body, re.I)
+    cte_m = re.search(
+        r"\bWITH\s+live_shas\s*(?:\([^)]*\))?\s+AS\s*\(", body, re.IGNORECASE
+    )
     if not cte_m:
         raise RuntimeError("blob_live_catalog() missing WITH live_shas AS (...) CTE")
     cte_body, _ = _extract_balanced_parens(body, cte_m.end() - 1)
 
-    arms = re.split(r"\bUNION(?:\s+ALL)?\b", cte_body, flags=re.I)
+    arms = re.split(r"\bUNION(?:\s+ALL)?\b", cte_body, flags=re.IGNORECASE)
     from_re = re.compile(
         r'\bFROM\s+(?:public\.)?("?[a-zA-Z_][a-zA-Z0-9_]*"?)'
         r'(?:\s+(?:AS\s+)?("?[a-zA-Z_][a-zA-Z0-9_]*"?))?',
-        re.I,
+        re.IGNORECASE,
     )
-    roots: Set[Tuple[str, str]] = set()
+    roots: set[tuple[str, str]] = set()
     for arm in arms:
         fm = from_re.search(arm)
         if not fm:
@@ -625,7 +628,7 @@ def extract_live_catalog_roots_from_sql(
             rf"\bjsonb_array_elements\s*\(\s*(?:(?:{qual_pat})\.)?"
             r"([a-zA-Z_][a-zA-Z0-9_]*)\s*\)"
             r"(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?",
-            re.I,
+            re.IGNORECASE,
         )
         matched_jsonb = False
         for jm in jsonb_pat.finditer(arm):
@@ -635,7 +638,7 @@ def extract_live_catalog_roots_from_sql(
                 continue
             sel_elem_pat = re.compile(
                 rf"\bSELECT\b.*?\b{re.escape(elem_alias)}\s*->>\s*'(?:sha256|objectRef)'",
-                re.I | re.S,
+                re.IGNORECASE | re.DOTALL,
             )
             if sel_elem_pat.search(arm[: fm.start()]):
                 roots.add((tname, col))
@@ -647,7 +650,7 @@ def extract_live_catalog_roots_from_sql(
         select_clause = arm[: fm.start()]
         qual_col_pat = re.compile(
             rf"\b(?:{qual_pat})\.([a-zA-Z_][a-zA-Z0-9_]*)\b",
-            re.I,
+            re.IGNORECASE,
         )
         found_qual = False
         for cm in qual_col_pat.finditer(select_clause):
@@ -656,7 +659,7 @@ def extract_live_catalog_roots_from_sql(
         if not found_qual and alias is None:
             known_cols = set(tables.get(tname, {}).keys())
             bare_sel = re.search(
-                r"\bSELECT\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", select_clause, re.I
+                r"\bSELECT\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", select_clause, re.IGNORECASE
             )
             if bare_sel:
                 col = bare_sel.group(1).lower()
@@ -667,14 +670,14 @@ def extract_live_catalog_roots_from_sql(
 
 def _find_latest_migration_with_function(
     schema_dir: Path, func_name: str
-) -> Optional[Path]:
+) -> Path | None:
     """Return the latest forward migration defining `func_name()`."""
     header_re = re.compile(
         r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+"
         rf'(?:public\.)?"?{re.escape(func_name)}"?\s*\(',
-        re.I,
+        re.IGNORECASE,
     )
-    latest: Optional[Path] = None
+    latest: Path | None = None
     for mig in sorted(schema_dir.glob("V*.sql"), key=migration_sort_key):
         if migration_sort_key(mig)[0] <= 1:
             continue
@@ -686,7 +689,7 @@ def _find_latest_migration_with_function(
     return latest
 
 
-def _find_latest_migration_with_live_ref(schema_dir: Path) -> Optional[Path]:
+def _find_latest_migration_with_live_ref(schema_dir: Path) -> Path | None:
     """Return the latest forward migration defining blob_has_live_reference()."""
     return _find_latest_migration_with_function(schema_dir, "blob_has_live_reference")
 
@@ -695,8 +698,8 @@ def validate(
     manifest_path: Path,
     schema_dir: Path,
     gc_sql_path: Path,
-) -> Tuple[List[str], Dict[str, int]]:
-    errors: List[str] = []
+) -> tuple[list[str], dict[str, int]]:
+    errors: list[str] = []
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     if manifest.get("schema_version") != 1:
@@ -708,8 +711,8 @@ def validate(
     tables, fks_to_blobs = replay_schema(schema_dir)
     candidates = discover_candidate_columns(tables, fks_to_blobs)
 
-    seen: Dict[Tuple[str, str], str] = {}
-    by_category: Dict[str, Set[Tuple[str, str]]] = {cat: set() for cat in CATEGORIES}
+    seen: dict[tuple[str, str], str] = {}
+    by_category: dict[str, set[tuple[str, str]]] = {cat: set() for cat in CATEGORIES}
 
     for cat in CATEGORIES:
         entries = manifest.get(cat)
@@ -770,16 +773,16 @@ def validate(
 
     # 4. Fresh installs use the canonical reducer. If an upgrade overrides it,
     # the last forward definition must cover the same manifest roots.
-    sql_targets: List[Tuple[str, Path]] = [(gc_sql_path.name, gc_sql_path)]
+    sql_targets: list[tuple[str, Path]] = [(gc_sql_path.name, gc_sql_path)]
     mig_gc = _find_latest_migration_with_live_ref(schema_dir)
     if mig_gc is not None and mig_gc.resolve() != gc_sql_path.resolve():
         sql_targets.append((mig_gc.name, mig_gc))
 
-    sql_roots: Set[Tuple[str, str]] = set()
+    sql_roots: set[tuple[str, str]] = set()
     for label, target_path in sql_targets:
         try:
             parsed_roots = extract_live_roots_from_sql(target_path, tables)
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             errors.append(f"SQL_CATALOG_DRIFT: failed to parse {target_path}: {exc}")
             continue
         if target_path == gc_sql_path:
@@ -796,7 +799,7 @@ def validate(
             )
 
     # 5. Apply the same parity rule to the set-based live catalog.
-    catalog_targets: List[Tuple[str, Path]] = [(gc_sql_path.name, gc_sql_path)]
+    catalog_targets: list[tuple[str, Path]] = [(gc_sql_path.name, gc_sql_path)]
     mig_cat = _find_latest_migration_with_function(schema_dir, "blob_live_catalog")
     if mig_cat is not None and mig_cat.resolve() != gc_sql_path.resolve():
         catalog_targets.append((mig_cat.name, mig_cat))
@@ -804,7 +807,7 @@ def validate(
     for label, target_path in catalog_targets:
         try:
             cat_roots = extract_live_catalog_roots_from_sql(target_path, tables)
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             errors.append(
                 f"SQL_CATALOG_DRIFT: failed to parse blob_live_catalog() in {target_path}: {exc}"
             )

@@ -165,6 +165,7 @@ def authenticate(keys, raw, signatures):
                     sig,
                 ],
                 capture_output=True,
+                check=False,
             )
             require(check.returncode == 0, "invalid signature")
 

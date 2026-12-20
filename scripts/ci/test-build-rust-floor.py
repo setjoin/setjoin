@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the floor build command as an operator would run it."""
 
-import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "build-rust-floor.py"
@@ -43,6 +42,7 @@ printf 'Version needs section\\n Name: GLIBC_2.28\\n'
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
@@ -74,6 +74,7 @@ else:
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("two", result.stderr)

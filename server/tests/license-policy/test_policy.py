@@ -28,6 +28,7 @@ class LicensePolicy(unittest.TestCase):
                 ["python3", str(EXCEPTION_GUARD), str(root)],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("demo@1.0.0", result.stderr)
@@ -38,6 +39,7 @@ class LicensePolicy(unittest.TestCase):
                 ["python3", str(EXCEPTION_GUARD), str(root)],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -62,6 +64,7 @@ class LicensePolicy(unittest.TestCase):
                         ["python3", str(EXCEPTION_GUARD), str(root)],
                         capture_output=True,
                         text=True,
+                        check=False,
                     )
                     self.assertEqual(result.returncode == 0, ok, result.stderr)
                     if not ok:
@@ -123,6 +126,7 @@ class LicensePolicy(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("source not explicitly allowed", result.stderr)
@@ -166,6 +170,7 @@ class LicensePolicy(unittest.TestCase):
                         cwd=root,
                         capture_output=True,
                         text=True,
+                        check=False,
                     )
                     self.assertEqual(result.returncode == 0, allowed, result.stderr)
 

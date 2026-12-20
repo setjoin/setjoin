@@ -6,7 +6,6 @@ from pathlib import Path
 
 from sql_schema import clauses, ident, literal, statements
 
-
 RETIRED_TOGGLES = {
     "feature.transactional_upgrades_catalog",
     "feature.transactional_upgrades_execution",
@@ -33,7 +32,8 @@ def feature_toggle_rows(sql):
             values = list(clauses(words[columns_end + 3 : -1]))
             if words[-1] != ")" or len(columns) != len(values):
                 raise ValueError("expected one seed row with all named values")
-            row = dict(zip(columns, values, strict=True))
+            # The explicit length check above also works on Python 3.8 and 3.9.
+            row = dict(zip(columns, values))
             (key,) = row["key"]
             (enabled,) = row["enabled"]
             key = literal(key)
@@ -59,18 +59,19 @@ def check_mailbox_trigger(sql):
             "mailbox_lifecycle_mailbox_delete_guard",
         ]:
             continue
-        for keyword, body in zip(words, words[1:]):
-            if keyword == "as" and body.startswith(("$", "'")):
-                if any(
-                    (stmt[:1] == ["if"] or stmt[:2] == ["begin", "if"])
-                    and "'retained'" in stmt
-                    and f"'{MAILBOX_TOGGLE}'" in stmt
-                    and "raise" in stmt
-                    and "'retained mailbox requires approved purge'" in stmt
-                    and "'BZ313'" in stmt
-                    for stmt, _ in statements(literal(body))
-                ):
-                    return
+        for index, body in enumerate(words):
+            if not index or words[index - 1] != "as" or not body.startswith(("$", "'")):
+                continue
+            if any(
+                (stmt[:1] == ["if"] or stmt[:2] == ["begin", "if"])
+                and "'retained'" in stmt
+                and f"'{MAILBOX_TOGGLE}'" in stmt
+                and "raise" in stmt
+                and "'retained mailbox requires approved purge'" in stmt
+                and "'BZ313'" in stmt
+                for stmt, _ in statements(literal(body))
+            ):
+                return
     raise ValueError(
         "missing retained-mailbox refusal (BZ313) in the mailbox delete trigger"
     )

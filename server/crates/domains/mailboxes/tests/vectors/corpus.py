@@ -4,7 +4,8 @@ Run in this directory after intentionally changing a case. Expectations live
 in ../mimeutil_vectors.rs and are checked independently.
 """
 
-import base64, json
+import base64
+import json
 
 M = []
 
@@ -544,16 +545,19 @@ MT = [
     "multipart/mixed;boundary=x;",
 ]
 
-json.dump(
-    {
-        "messages": M,
-        "addresses": [
-            base64.b64encode(a.encode("utf-8", "surrogateescape")).decode() for a in A
-        ],
-        "media_types": [
-            base64.b64encode(a.encode("utf-8", "surrogateescape")).decode() for a in MT
-        ],
-    },
-    open("corpus.json", "w"),
-)
+with open("corpus.json", "w") as output:
+    json.dump(
+        {
+            "messages": M,
+            "addresses": [
+                base64.b64encode(a.encode("utf-8", "surrogateescape")).decode()
+                for a in A
+            ],
+            "media_types": [
+                base64.b64encode(a.encode("utf-8", "surrogateescape")).decode()
+                for a in MT
+            ],
+        },
+        output,
+    )
 print(len(M), len(A), len(MT))

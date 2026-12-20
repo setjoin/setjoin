@@ -42,10 +42,43 @@ async def operation(name, action):
         count = len(result) if isinstance(result, list) else None
         outcomes.append([phase, name, "ok", count])
         return result
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - Rust asserts each client exception by type
         # Rust checks the exact client operation and exception for refusals.
         outcomes.append([phase, name, type(error).__name__, None])
         return None
+
+
+async def exercise_addressbook(connector, version):
+    book = CardDAVStorage(
+        url=base + "/carddav/994271/",
+        connector=connector,
+        use_vcard_4=version == "4.0",
+    )
+    await operation("addressbook-name", lambda: book.get_meta("displayname"))
+    card = (
+        "BEGIN:VCARD\r\nVERSION:"
+        + version
+        + "\r\nUID:cal5-client-v"
+        + version[0]
+        + "\r\nFN:Real client round trip\r\nN:Client;Alice;;;\r\n"
+        "EMAIL;TYPE=WORK:alice@example.test\r\nEND:VCARD\r\n"
+    )
+    created = await operation("create-contact", lambda: book.upload(Item(card)))
+    if created:
+        href, etag = created
+        await operation("get-returned-href", lambda: book.get(href))
+        listing = await operation("list-contacts", lambda: collect(book.list()))
+        if listing:
+            await operation(
+                "get-listed-contacts",
+                lambda: collect(book.get_multi([entry[0] for entry in listing])),
+            )
+        updated = Item(card.replace("Real client round trip", "Real client updated"))
+        next_etag = await operation(
+            "update-contact", lambda: book.update(href, updated, etag)
+        )
+        await operation("delete-contact", lambda: book.delete(href, next_etag or etag))
+    await operation("empty-after-delete", lambda: collect(book.list()))
 
 
 async def main():
@@ -60,42 +93,7 @@ async def main():
         )
         for version in ("3.0", "4.0"):
             phase = "configured-vcard-" + version
-            book = CardDAVStorage(
-                url=base + "/carddav/994271/",
-                connector=connector,
-                use_vcard_4=version == "4.0",
-            )
-            await operation("addressbook-name", lambda: book.get_meta("displayname"))
-            card = (
-                "BEGIN:VCARD\r\nVERSION:"
-                + version
-                + "\r\nUID:cal5-client-v"
-                + version[0]
-                + "\r\nFN:Real client round trip\r\nN:Client;Alice;;;\r\n"
-                "EMAIL;TYPE=WORK:alice@example.test\r\nEND:VCARD\r\n"
-            )
-            created = await operation("create-contact", lambda: book.upload(Item(card)))
-            if created:
-                href, etag = created
-                await operation("get-returned-href", lambda: book.get(href))
-                listing = await operation("list-contacts", lambda: collect(book.list()))
-                if listing:
-                    await operation(
-                        "get-listed-contacts",
-                        lambda: collect(
-                            book.get_multi([entry[0] for entry in listing])
-                        ),
-                    )
-                updated = Item(
-                    card.replace("Real client round trip", "Real client updated")
-                )
-                next_etag = await operation(
-                    "update-contact", lambda: book.update(href, updated, etag)
-                )
-                await operation(
-                    "delete-contact", lambda: book.delete(href, next_etag or etag)
-                )
-            await operation("empty-after-delete", lambda: collect(book.list()))
+            await exercise_addressbook(connector, version)
         phase = "configured-gal"
         gal = CardDAVStorage(url=base + "/carddav/gal/", connector=connector)
         listing = await operation("list-directory", lambda: collect(gal.list()))

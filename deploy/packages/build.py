@@ -6,9 +6,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import tomllib
 from pathlib import Path
 
+import tomllib
 from inventory import (
     ASSETS,
     MACHINES,

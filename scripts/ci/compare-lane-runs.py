@@ -26,27 +26,28 @@ FAILBLOCK = re.compile(r"^---- (\S+) stdout ----")
 def serial(path):
     ran, failed, ignored = collections.Counter(), set(), set()
     binary = None
-    for line in open(path, errors="replace"):
-        if DOCTESTS.match(line):
-            binary = None
-            continue
-        m = RUNNING.match(line)
-        if m:
-            binary = m.group(1)
-            continue
-        if binary is None:
-            continue
-        m = CASE.search(line)
-        if m and not line.startswith(" "):
-            ran[(binary, m.group(1))] += 1
-            if m.group(2) == "FAILED":
+    with open(path, errors="replace") as stream:
+        for line in stream:
+            if DOCTESTS.match(line):
+                binary = None
+                continue
+            m = RUNNING.match(line)
+            if m:
+                binary = m.group(1)
+                continue
+            if binary is None:
+                continue
+            m = CASE.search(line)
+            if m and not line.startswith(" "):
+                ran[(binary, m.group(1))] += 1
+                if m.group(2) == "FAILED":
+                    failed.add((binary, m.group(1)))
+                elif m.group(2) == "ignored":
+                    ignored.add((binary, m.group(1)))
+                continue
+            m = FAILBLOCK.match(line)
+            if m:
                 failed.add((binary, m.group(1)))
-            elif m.group(2) == "ignored":
-                ignored.add((binary, m.group(1)))
-            continue
-        m = FAILBLOCK.match(line)
-        if m:
-            failed.add((binary, m.group(1)))
     return ran, failed, ignored
 
 

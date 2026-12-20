@@ -12,7 +12,7 @@ import zipfile
 
 raw = sys.stdin.buffer.read()
 if not raw.startswith(b"PK\x03\x04"):
-    raise ValueError("response is not a zip with a first local header: %r" % raw[:120])
+    raise ValueError(f"response is not a zip with a first local header: {raw[:120]!r}")
 archive = zipfile.ZipFile(io.BytesIO(raw))
 entries = []
 for entry in archive.infolist():

@@ -2,10 +2,10 @@
 """Black-box CLI checks for the floor-container Rust build entry point."""
 
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -40,6 +40,7 @@ class RustCrossBuild(unittest.TestCase):
                         env=env,
                         capture_output=True,
                         text=True,
+                        check=False,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     args = (tmp / "log").read_text().splitlines()
@@ -58,6 +59,7 @@ class RustCrossBuild(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            check=False,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("smoke", result.stderr.lower())
