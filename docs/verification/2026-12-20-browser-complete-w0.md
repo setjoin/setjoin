@@ -94,6 +94,47 @@ required check. Otherwise document the reason to stay nightly-only.
   administrator shutdown. [#770](https://github.com/setjoin/setjoin/issues/770)
   keeps agent rule proposals outside this release.
 
+## Local verification on isolated ports
+
+These runs used WSL2 Ubuntu 26.04.1, the explicit host browser override,
+Node 26.13.1, Chromium, a disposable PG17 cluster, SeaweedFS and LiveKit.
+They diagnose the local runner. They earn no scheduled credit and do not
+qualify a hosted runtime. All attempts had retries disabled.
+
+| Revision | Selected | Passed | Declared skips | Failed | Did not start | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `eae9dd7b1` | 395 | 349 | 45 | 1 | 0 | 12m 35s |
+| `c53f4664a` | 414 | 352 | 45 | 7 | 10 | 11m 49s |
+| `f4231c192` | 414 | 369 | 45 | 0 | 0 | 12m 28s |
+
+1. The forced-colors login check stopped before the form appeared.
+   The trace recorded 18 failed requests with `ERR_NETWORK_CHANGED`.
+   Ten isolated repetitions passed. Later, SeaweedFS could not bind its
+   volume gRPC port, so the first run stopped before selecting Meet.
+   The next two runs used checked ports outside the local ephemeral range.
+2. With only `E2E_GATEWAY_PORT=28797` selecting the gateway, Meet's
+   [login setup](../../webmail/e2e/global.setup.ts) tried `localhost:8080`.
+   Seven connection refusals prevented ten meeting cases from starting.
+   All 19 selections passed separately with both origins set explicitly.
+   The [runner](../../scripts/dev/e2e-browser-complete.sh) now passes the
+   same validated origin to setup and the live UI. The
+   [offline regression](../../webmail/e2e/scripts/check-complete-browser-evidence.test.mjs)
+   failed before the change and passed afterward.
+3. With the same port and no `E2E_SERVER` override, the fixed runner
+   passed 297, 20, 26, 1, 6 and 19 cases in phase order. All 45 declared
+   skips were in main. Rechecking the six reports against source reproduced
+   the verdict byte for byte. Its SHA-256 was
+   `e4409725f44bc0c11d65360143afa67a25ea99edaff0d9d20d00f2030c5d7408`.
+
+On `c53f4664a`, Webmail passed type checking, ESLint, Stylelint and
+7,277 Vitest cases in 556 files. Coverage was 86.73% of statements,
+75.88% of branches, 86.76% of functions and 88.94% of lines. The
+changed-coverage check selected no product source lines. The static
+browser gate passed 39 cases plus one CSP check. Seven fixture controls
+gave the expected results. The 35 browser tooling tests on `f4231c192`
+included 16 offline nightly cases. No screenshot tolerance, assertion,
+retry policy or runtime budget changed to admit a failure.
+
 ## Separate findings
 
 **Desktop.** After [#853](https://github.com/setjoin/setjoin/pull/853),

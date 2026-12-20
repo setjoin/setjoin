@@ -109,7 +109,10 @@ Exit 1 means hold. Exit 2 means invalid arguments or an unreadable index.
 Exit 0 means seven qualifying nights are ready for administrator review.
 The [dated W0 record](../../docs/verification/2026-12-20-browser-complete-w0.md)
 shows a week with a broken streak. Run `npm run test:e2e:selftest` to
-exercise positive and negative cases before browser discovery.
+exercise positive and negative cases before browser discovery. On Linux with Bash,
+run `node --test scripts/check-browser-nightlies.test.mjs e2e/scripts/*.test.mjs`
+from `webmail/` to include the shell runner, phase inventory, static server
+and summary tests without launching the product stack.
 
 ## Project routing — tags, not skips
 
