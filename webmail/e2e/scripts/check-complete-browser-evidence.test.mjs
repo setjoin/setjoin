@@ -201,6 +201,7 @@ test('browser-complete retains all six fresh reports and a failure from any phas
   const record = [
     'name=$(basename "$PLAYWRIGHT_JSON_OUTPUT_FILE" .json)',
     'echo "$name" >> "$LOG"',
+    'if [[ "$name" == meet ]]; then echo "$E2E_SERVER $MEET_LIVE_UI_BASE" > "$LOG.origins"; fi',
     // Model how Playwright replaces the contents of its output directory.
     'if [[ "$name" != csp && "$name" != onboarding ]]; then',
     '  results=$(dirname "$PLAYWRIGHT_JSON_OUTPUT_FILE")',
@@ -231,6 +232,7 @@ test('browser-complete retains all six fresh reports and a failure from any phas
       env: {
         PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
         LOG: log, FAIL: fail, OMIT: omit,
+        E2E_GATEWAY_PORT: '17493', MEET_LIVE_UI_BASE: 'stale',
         E2E_DB_NAME: 'matrix_e2e', E2E_PGPORT: '15473', E2E_PGUSER: 'mail',
         E2E_DB_DSN: 'stale', MEET_LIVE_UI_DSN: 'stale',
       },
@@ -240,6 +242,8 @@ test('browser-complete retains all six fresh reports and a failure from any phas
     assert.deepEqual(events.filter(line => !line.startsWith('stack ')),
       ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet', 'verify']);
     assert.deepEqual(events.filter(line => line.startsWith('stack ')), ['stack 1 0', 'stack 0 1']);
+    assert.equal(fs.readFileSync(log + '.origins', 'utf8').trim(), 'http://127.0.0.1:17493 http://127.0.0.1:17493',
+      'Meet setup and the live UI must use the same disposable gateway');
     for (const phase of ['main', 'user-parallel', 'ca', 'meet']) {
       const artifact = path.join(root, 'webmail/test-results/browser-complete/artifacts', phase, 'trace.zip');
       assert.equal(fs.readFileSync(artifact, 'utf8').trim(), phase + ':' + fail);

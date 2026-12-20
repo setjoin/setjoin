@@ -151,7 +151,8 @@ PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/onboarding.json" E2E_SKIP_WEBMAIL_BUILD=1 
 
 echo "==> [browser-complete] real LiveKit meeting"
 start_stack meet
-MEET_LIVE_UI=1 MEET_LIVE_UI_BASE="$BASE" \
+# Playwright setup reads E2E_SERVER before the Meet spec reads MEET_LIVE_UI_BASE.
+E2E_SERVER="$BASE" MEET_LIVE_UI=1 MEET_LIVE_UI_BASE="$BASE" \
 MEET_LIVE_UI_DSN="$E2E_DB_DSN" \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/meet.json" \
   run_pw npx playwright test --output="$RESULTS/artifacts/meet" e2e/meet-live-ui.spec.ts --project=chromium || record_failure meet
