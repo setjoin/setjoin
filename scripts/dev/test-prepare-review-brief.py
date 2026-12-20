@@ -85,10 +85,12 @@ class ReviewBrief(unittest.TestCase):
         )
 
     def rejected(self, **kwargs):
+        number = len(list(self.root.glob("*.txt")))
+        kwargs.setdefault("target", f"rejected-{number}.txt")
         result = self.prepare(**kwargs)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("sensitive-fixture", result.stdout + result.stderr)
-        self.assertFalse((self.root / kwargs.get("target", "brief.txt")).exists())
+        self.assertFalse((self.root / kwargs["target"]).exists())
 
     def test_clean_delta_redacts_references_and_preserves_changes(self):
         result = self.prepare()
@@ -126,11 +128,21 @@ class ReviewBrief(unittest.TestCase):
         self.rejected()
 
     def test_rejects_credentials_without_logging_the_value(self):
+        fields = (
+            "APP_DSN",
+            "ENC_KEY",
+            "DB_ENCRYPTION_KEY",
+            "JWT_SIGNING_KEY",
+            "SESSION_COOKIE",
+            "DATABASE_URL",
+            "DB_PASS",
+            "PASSWORD",
+            "token",
+        )
         for prefix in (
-            "APP_" + "DSN=",
-            "api_" + "key: ",
-            "PASSWORD" + "=",
-            "token" + "=",
+            *(field + "=" for field in fields),
+            "api_key" + ": ",
+            "api-key" + ": ",
             "Authorization: " + "Bearer ",
             "-----BEGIN " + "PRIVATE KEY-----",
             "postgres" + "ql://test:",

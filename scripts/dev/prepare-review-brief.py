@@ -18,7 +18,8 @@ SENSITIVE = re.compile(
     r"|\bbearer\s+[\w.+/=-]{6,}|\b(?:gh[pousr]_|github_pat_)\w+"
     r"|(?:[a-z]:[\\/]Users[\\/]|/(?:home|Users)/)[^/\s]+(?:/|$)"
     r"|[a-z]:\\Users\\"
-    r"|\b[\w.-]*(?:password|secret|api[_-]?key|access_key|token|_dsn)\b[\"']?\s*[:=](?!\s*<redacted>\s*$)\s*\S",
+    r"|\b[\w.-]*(?:password|_pass|secret|api[-_]?key|_key|token|cookie|database_url|_dsn)"
+    r"\b[\"']?\s*[:=](?!\s*<redacted>\s*$)\s*\S",
     re.IGNORECASE,
 )
 
