@@ -106,6 +106,10 @@ run_check() {
   require_literal "$PLAYWRIGHT_RUNNER" 'PLAYWRIGHT_CONNECT_WS_ENDPOINT' 'supported browser endpoint input' || failed=1
   require_literal "$PLAYWRIGHT_RUNNER" 'this Linux host is outside the supported browser matrix' 'unsupported Linux fail-closed gate' || failed=1
   require_literal "$WORKFLOW" 'run: npm run test:coverage' 'Webmail CI' || failed=1
+  require_job_literal "$WORKFLOW" 'webmail-tests' 'run: npm run test:e2e:selftest' 'Webmail browser selftest' || failed=1
+  require_literal "$PACKAGE_JSON" '"test:e2e:selftest": "npm run test:e2e:tools && npm run test:e2e:discovery && node e2e/scripts/selftest-fail-closed-fixture.mjs"' 'browser tools before discovery and fixture controls' || failed=1
+  # With several paths in one invocation Node can silently ignore a missing file.
+  require_literal "$PACKAGE_JSON" '"test:e2e:tools": "node --test scripts/check-browser-nightlies.test.mjs && node --test e2e/scripts/check-complete-browser-evidence.test.mjs && node --test e2e/scripts/summarize-browser-complete.test.mjs"' 'required browser evidence tests' || failed=1
   require_job_literal "$WORKFLOW" 'webmail-tests' "COVERAGE_BASE: \${{ github.event.pull_request.base.sha || github.event.before || (github.ref == 'refs/heads/main' && 'HEAD^' || 'refs/remotes/origin/main') }}" 'Webmail merge-base coverage input' || failed=1
   require_job_literal "$WORKFLOW" 'webmail-tests' 'fetch-depth: 0' 'Webmail merge-base checkout history' || failed=1
   require_literal "$WORKFLOW" 'run: node scripts/ci/report-changed-coverage.mjs --mode enforce' 'Webmail changed-coverage enforcement' || failed=1
@@ -181,7 +185,24 @@ if [[ "${1:-}" == "--self-test" ]]; then
   fi
   TEST_SH="$original_test_sh"
   printf 'name: fixture\nrun: npm test\n' >"$tmp/workflow.yml"
+  original_package="$PACKAGE_JSON"
+  for required in 'npm run test:e2e:tools' 'check-browser-nightlies.test.mjs' 'check-complete-browser-evidence.test.mjs' 'summarize-browser-complete.test.mjs'; do
+    sed "s/$required/removed/" "$original_package" >"$tmp/unwired-browser.json"
+    PACKAGE_JSON="$tmp/unwired-browser.json"
+    if run_check >/dev/null 2>&1; then
+      echo "test-gate-wiring self-test: browser selftest lost $required" >&2
+      exit 1
+    fi
+  done
+  PACKAGE_JSON="$original_package"
   original_workflow="$WORKFLOW"
+  grep -Fv 'run: npm run test:e2e:selftest' "$original_workflow" >"$tmp/no-browser-selftest.yml"
+  WORKFLOW="$tmp/no-browser-selftest.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: browser selftest missing from the Webmail job" >&2
+    exit 1
+  fi
+  WORKFLOW="$original_workflow"
   WORKFLOW="$tmp/workflow.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: workflow without coverage was accepted" >&2
@@ -347,6 +368,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   fi
   GUARDS_DIR="$original_guards_dir"
 
+  python3 "$ROOT/webmail/e2e/scripts/test-stack-lifecycle.py"
   echo "test-gate-wiring self-test: PASS"
   exit 0
 fi
