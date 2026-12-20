@@ -38,6 +38,7 @@ configuration error is an evidence failure, not a clean result.
 - First-boot E2E: `bash scripts/verify-all.sh onboarding` (disposable uninitialized DB)
 - Complete verification matrix: `bash scripts/verify-all.sh list`; `all` runs deterministic local lanes and `extended` adds an explicitly bounded live browser origin.
 - Browser lanes route through `scripts/ci/playwright-supported.sh`: supported hosts run locally, unsupported Linux fails closed unless an explicit loopback endpoint reaches a separate supported browser host; the exact-version container is diagnostic because it still shares the host kernel.
+- For the hosted six-phase browser run, follow [the coverage contract](../../webmail/e2e/COVERAGE.md#canonical-phases). The [W0 verification record](../verification/2026-12-20-browser-complete-w0.md) separates scheduled results, manual runs and the administrator's decision.
 - Fresh test DB: `bash scripts/load-test-schema.sh`
 - For server archive staging on an isolated native host, see [the package builder and required inputs](../../deploy/packages/build.py) behind `scripts/deploy/package-server-release.sh`. Run `python3 scripts/deploy/test-package-server-release.py` against the assembled commit for its local contract. Staging does not publish or qualify the media.
 - Toolchain-upgrade smoke: `bash scripts/deploy/post-upgrade-smoke.sh`
