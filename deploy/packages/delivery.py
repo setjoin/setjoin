@@ -104,7 +104,8 @@ def prepare_state(state=STATE, *, setjoin_uid=None, owner_uid=0, check_parent=Tr
             os.chown(state, owner_uid, owner_uid)
             os.chmod(state, 0o755)
     else:
-        state.mkdir(mode=0o755)
+        state.mkdir(mode=0o700)
+        state.chmod(0o755, follow_symlinks=False)
 
 
 @contextlib.contextmanager

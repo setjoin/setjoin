@@ -3,12 +3,14 @@
 
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -469,6 +471,55 @@ class ServerRelease(unittest.TestCase):
         self.assertEqual(mark.read_bytes(), accepted)
         self.assertEqual(len(list(state.glob("quarantine-*/rejection.json"))), 7)
 
+    def test_delivery_state_under_private_umask(self):
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        state = self.tmp / "state"
+        delivery.prepare_state(state, owner_uid=os.getuid(), check_parent=False)
+        self.assertEqual(state.stat().st_mode & 0o7777, 0o755)
+        self.assertEqual(os.umask(0o077), 0o077)
+
+        state.chmod(0o700)
+        child = state / "backups"
+        child.mkdir()
+        receipt = child / "receipt"
+        receipt.write_bytes(b"private")
+        delivery.prepare_state(state, owner_uid=os.getuid(), check_parent=False)
+        self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(child.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(receipt.stat().st_mode & 0o7777, 0o600)
+        self.assertEqual(receipt.read_bytes(), b"private")
+        self.assertEqual(os.umask(0o077), 0o077)
+
+    def test_delivery_state_creation_collision_preserves_other_creator(self):
+        state = self.tmp / "state"
+        mkdir = os.mkdir
+
+        def concurrent_create(path, mode):
+            mkdir(path, 0o700)
+            (state / "delivery-high-water.json").write_bytes(b"other writer")
+            mkdir(path, mode)
+
+        with (
+            patch.object(os, "mkdir", side_effect=concurrent_create),
+            self.assertRaises(FileExistsError),
+        ):
+            delivery.prepare_state(state, owner_uid=os.getuid(), check_parent=False)
+        self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual((state / "delivery-high-water.json").read_bytes(), b"other writer")
+
+    def test_failed_delivery_state_chmod_leaves_private_state(self):
+        state = self.tmp / "state"
+        with (
+            patch.object(os, "chmod", side_effect=PermissionError("read-only fixture")),
+            self.assertRaises(PermissionError),
+        ):
+            delivery.prepare_state(state, owner_uid=os.getuid(), check_parent=False)
+        self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+        delivery.prepare_state(state, owner_uid=os.getuid(), check_parent=False)
+        self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(list(state.iterdir()), [])
+
     def test_delivery_prepare_state_and_activation_coordination(self):
         import fcntl
 
@@ -541,6 +592,66 @@ class ServerRelease(unittest.TestCase):
         delivery.advance(state, other_index, pending_path=pending_file)
         self.assertEqual(json.loads((state / "delivery-high-water.json").read_text()), other_index)
 
+    def test_debian_directory_failure_does_not_publish(self):
+        package(self.root)
+        output = self.tmp / "rejected"
+        chmod = os.chmod
+
+        def read_only_control(path, mode, **kwargs):
+            if Path(path).name == "DEBIAN":
+                raise PermissionError("read-only control directory")
+            chmod(path, mode, **kwargs)
+
+        with (
+            patch.object(os, "chmod", side_effect=read_only_control),
+            self.assertRaisesRegex(PermissionError, "read-only control directory"),
+        ):
+            formats.build(self.root, output, ["deb"], None)
+        self.assertFalse(output.exists())
+        self.assertEqual(set(self.tmp.iterdir()), {self.root})
+
+    def verify_private_umask_deb(self, signed):
+        prefix = Path(f"usr/lib/setjoin/packages/{LAST}-amd64")
+        payload = {
+            prefix / path.relative_to(signed): (path.stat().st_mode & 0o7777, path.read_bytes())
+            for path in signed.rglob("*")
+            if path.is_file()
+        }
+        output = self.tmp / "private-build"
+        previous = os.umask(0o077)
+        try:
+            formats.build(signed, output, ["deb"], self.keys)
+        finally:
+            observed = os.umask(previous)
+        self.assertEqual(observed, 0o077)
+        self.assertEqual(self.tmp.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual((signed / "webmail").stat().st_mode & 0o7777, 0o700)
+
+        (deb,) = output.glob("*.deb")
+        metadata = {}
+        for name, mode in (("control", 0o644), ("postinst", 0o755)):
+            template = (ROOT / "deploy/packages/debian" / name).read_bytes()
+            metadata[Path(name)] = (
+                mode,
+                template.replace(b"@VERSION@", LAST.encode()).replace(b"@ARCH@", b"amd64"),
+            )
+        for option, files in (("--ctrl-tarfile", metadata), ("--fsys-tarfile", payload)):
+            dirs = {parent for name in files for parent in name.parents}
+            stream = subprocess.check_output(["dpkg-deb", option, deb])
+            with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
+                for item in archive:
+                    name = Path(item.name)
+                    if item.isdir():
+                        dirs.remove(name)
+                        self.assertEqual(item.mode, 0o755, name)
+                    else:
+                        self.assertTrue(item.isfile(), name)
+                        mode, data = files.pop(name)
+                        self.assertEqual(item.mode, mode, name)
+                        self.assertEqual(archive.extractfile(item).read(), data, name)
+            self.assertFalse(dirs, dirs)
+            self.assertFalse(files, list(files))
+
     def test_native_packages(self):
         kinds = [k for k, cmd in (("deb", "dpkg-deb"), ("rpm", "rpmbuild")) if shutil.which(cmd)]
         if os.getenv("REQUIRE_NATIVE_PACKAGES") == "1":
@@ -552,6 +663,9 @@ class ServerRelease(unittest.TestCase):
         package(self.root)
         signed = self.tmp / "signed"
         sign.sign_payload(self.root, signed, self.keys, self.private)
+        if "deb" in kinds:
+            (signed / "webmail").chmod(0o700)
+            self.verify_private_umask_deb(signed)
         for root, keys in ((self.root, None), (signed, self.keys)):
             output = self.tmp / (root.name + "-artifacts")
             formats.build(root, output, kinds, keys)

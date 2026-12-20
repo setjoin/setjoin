@@ -1,6 +1,7 @@
 """Build immutable transport artifacts. No maintainer scripts run on this host."""
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -52,6 +53,9 @@ def deb(root, version, arch, output, work):
     shutil.copytree(root, destination)
     control = package / "DEBIAN"
     control.mkdir()
+    # Both the caller's umask and copytree's source modes can hide installed files.
+    for directory, _, _ in os.walk(package):
+        os.chmod(directory, 0o755, follow_symlinks=False)
     for name in ("control", "postinst"):
         path = control / name
         path.write_text(debian_file(name, version, arch))
