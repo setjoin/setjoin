@@ -5,7 +5,6 @@
 # A code that is neither tested nor ledgered fails CI; a ledgered code that IS
 # now tested also fails CI (stale allowlist) — this list only shrinks.
 BZ008	deliver_internal.sql,import_export.sql
-BZ010	rule_engine_or.sql
 BZ042	quick_steps.sql
 BZ046	set_vacation.sql
 BZ047	set_vacation.sql

@@ -302,7 +302,7 @@ pub const CONTACT_EXISTS: SqlContract = SqlContract {
 pub const WRITE_CONTACT: SqlContract = SqlContract {
     id: "calendar.contacts.write_contact",
     domain: "calendar",
-    sql: "SELECT rust_contacts_import_write($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+    sql: "SELECT rust_contacts_import_write($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
     params: &[
         Type::INT8,
         Type::INT8,
@@ -321,18 +321,8 @@ pub const WRITE_CONTACT: SqlContract = SqlContract {
         Type::TEXT,
         Type::TEXT,
         Type::BOOL,
+        Type::BOOL,
     ],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const REMOVE_CONTACT: SqlContract = SqlContract {
-    id: "calendar.contacts.remove_contact",
-    domain: "calendar",
-    sql: "SELECT rust_contacts_import_remove($1,$2,$3)",
-    params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -856,7 +846,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OWNS_CONTACT,
     CONTACT_EXISTS,
     WRITE_CONTACT,
-    REMOVE_CONTACT,
     NOTIFY_IMPORT,
     EXPORT_CSV_ROWS,
     EXPORT_VCARD_ROWS,

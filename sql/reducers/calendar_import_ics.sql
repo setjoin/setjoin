@@ -12,7 +12,8 @@
 --
 -- Conflict strategy (per UID, within the target calendar):
 --   * skip      — a UID that already exists is left untouched (counted skipped).
---   * overwrite — delete-then-recreate the existing UID (opt-in; destructive).
+--   * overwrite — atomically replace the existing UID group (master + overrides)
+--                 inside the same per-item savepoint as its replacement insert.
 --   * rename    — suffix the incoming UID until unique (keeps both copies).
 --
 -- Errors: BZ113 = the target calendar is missing / not owned, or the request is
@@ -26,15 +27,18 @@ CREATE OR REPLACE FUNCTION calendar_import_ics(
   p_strategy    TEXT DEFAULT 'skip'
 ) RETURNS JSONB AS $$
 DECLARE
-  v_strategy  TEXT := lower(COALESCE(p_strategy, 'skip'));
-  v_elem      JSONB;
-  v_uid       TEXT;
-  v_creates   JSONB := '{}'::JSONB;
-  v_idx       INT   := 0;
-  v_skipped   INT   := 0;
-  v_imported  INT   := 0;
-  v_res       JSONB;
-  v_errors    JSONB := '{}'::JSONB;
+  v_strategy       TEXT  := lower(COALESCE(p_strategy, 'skip'));
+  v_elem           JSONB;
+  v_uid            TEXT;
+  v_creates        JSONB := '{}'::JSONB;
+  v_replace_by_uid JSONB := '{}'::JSONB;
+  v_replace_map    JSONB := '{}'::JSONB;
+  v_orig_ids       JSONB;
+  v_idx            INT   := 0;
+  v_skipped        INT   := 0;
+  v_imported       INT   := 0;
+  v_res            JSONB;
+  v_errors         JSONB := '{}'::JSONB;
 BEGIN
   IF v_strategy NOT IN ('skip', 'overwrite', 'rename') THEN
     RAISE EXCEPTION 'Invalid conflict strategy: %', p_strategy
@@ -66,8 +70,19 @@ BEGIN
         v_skipped := v_skipped + 1;
         CONTINUE;
       ELSIF v_strategy = 'overwrite' THEN
-        -- Opt-in destructive replace. Scoped to the verified-owned calendar.
-        DELETE FROM calendar_events WHERE calendar_id = p_calendar_id AND uid = v_uid;
+        -- Snapshot the complete original UID row-ID group (master + overrides)
+        -- once per UID so replacement executes inside the per-item savepoint.
+        IF NOT (v_replace_by_uid ? v_uid) THEN
+          SELECT jsonb_agg(ce.id ORDER BY ce.id) INTO v_orig_ids
+          FROM calendar_events ce
+          JOIN calendars c ON c.id = ce.calendar_id
+          WHERE ce.calendar_id = p_calendar_id
+            AND c.mailbox_id = p_mailbox_id
+            AND ce.uid = v_uid;
+          IF v_orig_ids IS NOT NULL THEN
+            v_replace_by_uid := v_replace_by_uid || jsonb_build_object(v_uid, v_orig_ids);
+          END IF;
+        END IF;
       ELSE  -- rename: keep both — suffix until unique
         WHILE EXISTS (SELECT 1 FROM calendar_events WHERE calendar_id = p_calendar_id AND uid = v_uid) LOOP
           v_uid := v_uid || '-imported';
@@ -84,19 +99,24 @@ BEGIN
   END LOOP;
 
   IF v_creates <> '{}'::JSONB THEN
-    -- Route every staged event through the ownership+state+notify create path.
-    v_res := jmap_calendar_event_set_create(p_mailbox_id, p_actor_id, p_actor_email, v_creates);
+    IF v_replace_by_uid <> '{}'::JSONB THEN
+      v_replace_map := jsonb_build_object('calendarId', p_calendar_id, 'byUid', v_replace_by_uid);
+    END IF;
+
+    -- Route every staged event through the ownership+state+notify create path,
+    -- passing any server-captured overwrite replacement plan separately.
+    v_res := jmap_calendar_event_set_create_with_replace(
+      p_mailbox_id, p_actor_id, p_actor_email, v_creates, v_replace_map
+    );
     v_imported := (SELECT count(*)::INT FROM jsonb_object_keys(COALESCE(v_res->'created', '{}'::JSONB)));
     v_errors   := COALESCE(v_res->'notCreated', '{}'::JSONB);
 
-    -- A4/F4 coarse-path sentinel: a bulk import (esp. 'overwrite', which
-    -- delete-recreates UIDs → old ids destroyed under new ids) is a coarse replace.
-    -- The per-row triggers DO journal precise created/destroyed, but the one
-    -- in-window resync sentinel wins in jmap_entity_changes (it checks for any
-    -- resync row before collapse → BZ011), degrading a client spanning the import to
-    -- a full CalendarEvent resync rather than streaming a churn of id changes. Same
-    -- mailbox as the acting CallScoped GUC (p_mailbox_id = owner), so no BYPASS needed.
-    PERFORM journal_resync(p_mailbox_id, 'CalendarEvent');
+    -- A4/F4 coarse-path sentinel: emit for non-overwrite imports as before, and
+    -- for overwrite only when at least one replacement/create actually committed
+    -- (all-failed overwrites must leave state, journal, and notifications untouched).
+    IF v_strategy <> 'overwrite' OR v_imported > 0 THEN
+      PERFORM journal_resync(p_mailbox_id, 'CalendarEvent');
+    END IF;
   END IF;
 
   RETURN jsonb_build_object(

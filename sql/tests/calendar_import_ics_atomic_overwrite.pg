@@ -1,0 +1,196 @@
+-- pgTAP: Issue #864 — atomic Calendar ICS overwrite import, ACL posture,
+-- GUC/ownership validation, late create failure rollback, and delete-phase rethrow.
+BEGIN;
+SELECT plan(35);
+
+CREATE TEMP TABLE _own AS SELECT mk_account('ics864own') AS mb;
+CREATE TEMP TABLE _other AS SELECT mk_account('ics864oth') AS mb;
+INSERT INTO calendars (id, mailbox_id, name, is_default) VALUES
+  (86401, (SELECT mb FROM _own), 'Primary', TRUE),
+  (86402, (SELECT mb FROM _own), 'Secondary', FALSE),
+  (86403, (SELECT mb FROM _other), 'Foreign', TRUE);
+
+-- Seed original UID groups (master + recurrence override + attendee) + unrelated + same-UID on secondary calendar.
+INSERT INTO calendar_events (id, calendar_id, uid, title, start_at, end_at, rrule, recurrence_override, jmap_state) VALUES
+  (86411, 86401, 'uid-bad-rrule', 'Orig Bad RRULE', '2040-02-01T09:00:00Z', '2040-02-01T10:00:00Z', NULL, NULL, 1),
+  (86412, 86401, 'uid-late-fail', 'Orig Late Fail', '2040-02-02T09:00:00Z', '2040-02-02T10:00:00Z', NULL, NULL, 2),
+  (86413, 86401, 'uid-mix-ok', 'Orig Mix Master', '2040-02-03T09:00:00Z', '2040-02-03T10:00:00Z', 'FREQ=DAILY;COUNT=3', NULL, 3),
+  (86414, 86401, 'uid-mix-ok', 'Orig Mix Override', '2040-02-04T11:00:00Z', '2040-02-04T12:00:00Z', NULL, '2040-02-04T09:00:00Z', 4),
+  (86415, 86401, 'uid-keep', 'Unrelated Keep', '2040-02-05T09:00:00Z', '2040-02-05T10:00:00Z', NULL, NULL, 5),
+  (86416, 86401, 'uid-dup-retry', 'Orig Dup Retry', '2040-02-06T09:00:00Z', '2040-02-06T10:00:00Z', NULL, NULL, 6),
+  (86417, 86401, 'uid-dup-win', 'Orig Dup Win', '2040-02-07T09:00:00Z', '2040-02-07T10:00:00Z', NULL, NULL, 7),
+  (86418, 86401, 'uid-del-boom', 'Orig Del Boom', '2040-02-08T09:00:00Z', '2040-02-08T10:00:00Z', NULL, NULL, 8),
+  (86419, 86402, 'uid-mix-ok', 'Secondary Same UID', '2040-02-03T09:00:00Z', '2040-02-03T10:00:00Z', NULL, NULL, 9);
+
+INSERT INTO event_attendees (event_id, email, name, role, status, rsvp) VALUES
+  (86411, 'orig-rrule@t.test', 'Orig RRULE Att', 'required', 'accepted', TRUE),
+  (86412, 'orig-late@t.test', 'Orig Late Att', 'required', 'accepted', TRUE),
+  (86413, 'orig-mix@t.test', 'Orig Mix Att', 'required', 'accepted', TRUE);
+
+SELECT ok(
+  NOT (SELECT prosecdef FROM pg_proc WHERE oid = 'public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure),
+  'jmap_calendar_event_set_create_with_replace is SECURITY INVOKER'
+);
+SELECT ok(
+  NOT EXISTS (
+    SELECT 1
+    FROM aclexplode(COALESCE((SELECT proacl FROM pg_proc WHERE oid = 'public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure), ARRAY[]::aclitem[])) a
+    WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+  ),
+  'PUBLIC has no EXECUTE on jmap_calendar_event_set_create_with_replace'
+);
+SELECT ok(
+  has_function_privilege('setjoin_app', 'public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', 'EXECUTE'),
+  'setjoin_app can EXECUTE jmap_calendar_event_set_create_with_replace'
+);
+SELECT ok(
+  has_function_privilege('setjoin_worker', 'public.jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)', 'EXECUTE'),
+  'setjoin_worker can EXECUTE jmap_calendar_event_set_create_with_replace'
+);
+
+CREATE TEMP TABLE _ctx AS
+SELECT m.id AS mb, m.user_id AS uid, m.email
+FROM mailboxes m WHERE m.id = (SELECT mb FROM _own);
+
+CREATE TEMP TABLE _pre AS
+SELECT
+  (SELECT jmap_state FROM calendars WHERE id = 86401) AS cal_state,
+  (SELECT COALESCE(max(state_seq), 0) FROM jmap_changes_journal WHERE mailbox_id = (SELECT mb FROM _ctx) AND datatype = 'CalendarEvent') AS journal_seq,
+  (SELECT count(*)::INT FROM jmap_changes_journal WHERE mailbox_id = (SELECT mb FROM _ctx) AND datatype = 'CalendarEvent' AND op = 'resync') AS resync_cnt;
+
+-- Trigger for command-fatal DELETE-phase rethrow test (fires only for uid-del-boom).
+CREATE FUNCTION pg_temp.boom_on_del_864() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.uid = 'uid-del-boom' THEN
+    RAISE EXCEPTION 'synthetic delete boom' USING ERRCODE = 'P9999';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+CREATE TRIGGER trg_boom_del_864
+  BEFORE DELETE ON calendar_events
+  FOR EACH ROW EXECUTE FUNCTION pg_temp.boom_on_del_864();
+
+GRANT SELECT ON _ctx, _pre TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', (SELECT uid::TEXT FROM _ctx), TRUE);
+SELECT set_config('app.current_mailbox_id', (SELECT mb::TEXT FROM _ctx), TRUE);
+
+-- 1. All-failed overwrite (duplicate FREQ RRULE) preserves original + attendee + state + journal + no resync.
+CREATE TEMP TABLE _r1 AS
+SELECT calendar_import_ics(
+  (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx), 86401,
+  '[{"uid":"uid-bad-rrule","title":"Bad Replacement","start":"2040-02-01T12:00:00Z","end":"2040-02-01T13:00:00Z","recurrenceRule":"FREQ=DAILY;FREQ=WEEKLY"}]'::JSONB,
+  'overwrite'
+) AS res;
+
+SELECT is(((SELECT res FROM _r1)->>'imported')::INT, 0, 'bad RRULE overwrite reports imported=0');
+SELECT is((SELECT res->'errors'->'0'->>'type' FROM _r1), 'invalidArguments', 'bad RRULE overwrite returns invalidArguments error');
+SELECT is((SELECT title FROM calendar_events WHERE id = 86411), 'Orig Bad RRULE', 'bad RRULE overwrite keeps original row intact');
+SELECT is((SELECT count(*)::INT FROM event_attendees WHERE event_id = 86411 AND email = 'orig-rrule@t.test'), 1, 'bad RRULE overwrite keeps original attendee');
+SELECT is((SELECT title FROM calendar_events WHERE id = 86415), 'Unrelated Keep', 'unrelated event survives failed overwrite');
+SELECT is((SELECT jmap_state FROM calendars WHERE id = 86401), (SELECT cal_state FROM _pre), 'all-failed overwrite does not bump calendar jmap_state');
+SELECT is((SELECT COALESCE(max(state_seq), 0) FROM jmap_changes_journal WHERE mailbox_id = (SELECT mb FROM _ctx) AND datatype = 'CalendarEvent'), (SELECT journal_seq FROM _pre), 'all-failed overwrite writes no CalendarEvent journal row');
+SELECT is((SELECT count(*)::INT FROM jmap_changes_journal WHERE mailbox_id = (SELECT mb FROM _ctx) AND datatype = 'CalendarEvent' AND op = 'resync'), (SELECT resync_cnt FROM _pre), 'all-failed overwrite emits no resync sentinel');
+
+-- 2. Late creation failure AFTER replacement DELETE (case-folded duplicate attendee email hits unique index).
+CREATE TEMP TABLE _r2 AS
+SELECT calendar_import_ics(
+  (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx), 86401,
+  '[{"uid":"uid-late-fail","title":"Late Fail Replacement","start":"2040-02-02T12:00:00Z","end":"2040-02-02T13:00:00Z","attendees":[{"email":"Alice@t.test","role":"required"},{"email":"alice@t.test","role":"required"}]}]'::JSONB,
+  'overwrite'
+) AS res;
+
+SELECT is(((SELECT res FROM _r2)->>'imported')::INT, 0, 'late attendee failure reports imported=0');
+SELECT is((SELECT res->'errors'->'0'->>'description' FROM _r2), 'creation failed', 'late attendee failure keeps per-item creation failed error');
+SELECT is((SELECT title FROM calendar_events WHERE id = 86412), 'Orig Late Fail', 'late attendee failure rolls back DELETE and keeps original event');
+SELECT is((SELECT count(*)::INT FROM event_attendees WHERE event_id = 86412 AND email = 'orig-late@t.test'), 1, 'late attendee failure keeps original attendee');
+SELECT is((SELECT count(*)::INT FROM jmap_changes_journal WHERE mailbox_id = (SELECT mb FROM _ctx) AND datatype = 'CalendarEvent' AND op = 'resync'), (SELECT resync_cnt FROM _pre), 'all-failed late overwrite emits no resync sentinel');
+
+-- 3. Normal 4-arg create cannot overwrite an existing UID (empty replacement plan).
+CREATE TEMP TABLE _r_norm AS
+SELECT jmap_calendar_event_set_create(
+  (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx),
+  '{"k0":{"calendarId":"86401","uid":"uid-keep","title":"Sneaky","start":"2040-02-05T12:00:00Z","end":"2040-02-05T13:00:00Z"}}'::JSONB
+) AS res;
+SELECT is((SELECT res->'notCreated'->'k0'->>'description' FROM _r_norm), 'creation failed', 'ordinary create rejects duplicate UID');
+SELECT is((SELECT title FROM calendar_events WHERE id = 86415), 'Unrelated Keep', 'ordinary create preserves existing UID row');
+
+-- 4. Mixed batch: failed replacement + master/override replacement + new UID + secondary calendar same-UID untouched.
+CREATE TEMP TABLE _r3 AS
+SELECT calendar_import_ics(
+  (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx), 86401,
+  '[
+    {"uid":"uid-bad-rrule","title":"Still Bad","start":"2040-02-01T12:00:00Z","end":"2040-02-01T13:00:00Z","recurrenceRule":"FREQ=DAILY;FREQ=WEEKLY"},
+    {"uid":"uid-mix-ok","title":"Replaced Mix","start":"2040-02-03T12:00:00Z","end":"2040-02-03T13:00:00Z"},
+    {"uid":"uid-brand-new","title":"Brand New","start":"2040-02-09T09:00:00Z","end":"2040-02-09T10:00:00Z"}
+  ]'::JSONB,
+  'overwrite'
+) AS res;
+
+SELECT is(((SELECT res FROM _r3)->>'imported')::INT, 2, 'mixed batch imports the 2 valid items');
+SELECT is((SELECT title FROM calendar_events WHERE id = 86411), 'Orig Bad RRULE', 'mixed batch preserves failed original');
+SELECT is((SELECT count(*)::INT FROM calendar_events WHERE id IN (86413, 86414)), 0, 'mixed batch deletes entire original master+override group');
+SELECT is((SELECT count(*)::INT FROM calendar_events WHERE calendar_id = 86401 AND uid = 'uid-mix-ok' AND title = 'Replaced Mix'), 1, 'mixed batch inserts replacement');
+SELECT is((SELECT title FROM calendar_events WHERE id = 86419), 'Secondary Same UID', 'same UID in another owned calendar is untouched');
+SELECT is((SELECT count(*)::INT FROM jmap_changes_journal WHERE mailbox_id = (SELECT mb FROM _ctx) AND datatype = 'CalendarEvent' AND op = 'resync') - (SELECT resync_cnt FROM _pre), 1, 'mixed batch emits exactly one resync sentinel');
+
+-- 5. Duplicate UIDs within one overwrite batch: invalid-first/valid-second succeeds; valid-first/valid-second keeps first winner.
+CREATE TEMP TABLE _r4 AS
+SELECT calendar_import_ics(
+  (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx), 86401,
+  '[
+    {"uid":"uid-dup-retry","title":"Retry Bad","start":"2040-02-06T12:00:00Z","end":"2040-02-06T13:00:00Z","recurrenceRule":"FREQ=DAILY;FREQ=WEEKLY"},
+    {"uid":"uid-dup-retry","title":"Retry Good","start":"2040-02-06T14:00:00Z","end":"2040-02-06T15:00:00Z"},
+    {"uid":"uid-dup-win","title":"Win First","start":"2040-02-07T12:00:00Z","end":"2040-02-07T13:00:00Z"},
+    {"uid":"uid-dup-win","title":"Lose Second","start":"2040-02-07T14:00:00Z","end":"2040-02-07T15:00:00Z"}
+  ]'::JSONB,
+  'overwrite'
+) AS res;
+
+SELECT is(((SELECT res FROM _r4)->>'imported')::INT, 2, 'duplicate batch imports Retry Good and Win First');
+SELECT is((SELECT title FROM calendar_events WHERE calendar_id = 86401 AND uid = 'uid-dup-retry'), 'Retry Good', 'invalid-first duplicate leaves original available for valid-second');
+SELECT is((SELECT title FROM calendar_events WHERE calendar_id = 86401 AND uid = 'uid-dup-win'), 'Win First', 'valid-first duplicate keeps winner and does not delete it on second duplicate');
+SELECT is((SELECT res->'errors'->'3'->>'description' FROM _r4), 'creation failed', 'second duplicate after winner returns creation failed');
+
+-- 6. Wrong replacement IDs delete nothing.
+SELECT jmap_calendar_event_set_create_with_replace(
+  (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx),
+  '{"k0":{"calendarId":"86401","uid":"uid-wrong-id-target","title":"New","start":"2040-02-10T09:00:00Z","end":"2040-02-10T10:00:00Z"}}'::JSONB,
+  '{"calendarId":86401,"byUid":{"uid-keep":[86411]}}'::JSONB
+);
+SELECT is((SELECT title FROM calendar_events WHERE id = 86415), 'Unrelated Keep', 'wrong replacement IDs delete nothing');
+
+-- 7. Security negative proofs on populated replacement map (malformed map, missing/wrong GUC).
+SELECT throws_ok(
+  format($$SELECT jmap_calendar_event_set_create_with_replace(%s, %s, %L, '{}'::jsonb, '{"calendarId":86401,"byUid":{"uid-keep":[86415]},"extra":1}'::jsonb)$$,
+         (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx)),
+  'BZ113', NULL, 'malformed replacement map with extra key raises BZ113'
+);
+
+SELECT set_config('app.current_user_id', '', TRUE);
+SELECT throws_ok(
+  format($$SELECT jmap_calendar_event_set_create_with_replace(%s, %s, %L, '{}'::jsonb, '{"calendarId":86401,"byUid":{"uid-keep":[86415]}}'::jsonb)$$,
+         (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx)),
+  'BZ113', NULL, 'missing app.current_user_id GUC with populated map raises BZ113'
+);
+
+SELECT set_config('app.current_user_id', (SELECT (uid + 1)::TEXT FROM _ctx), TRUE);
+SELECT throws_ok(
+  format($$SELECT jmap_calendar_event_set_create_with_replace(%s, %s, %L, '{}'::jsonb, '{"calendarId":86401,"byUid":{"uid-keep":[86415]}}'::jsonb)$$,
+         (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx)),
+  'BZ113', NULL, 'mismatched app.current_user_id GUC with populated map raises BZ113'
+);
+
+SELECT set_config('app.current_user_id', (SELECT uid::TEXT FROM _ctx), TRUE);
+
+-- 8. Command-fatal DELETE-phase trigger error is rethrown (not downgraded) and preserves original row.
+SELECT throws_ok(
+  format($$SELECT calendar_import_ics(%s, %s, %L, 86401, '[{"uid":"uid-del-boom","title":"Boom","start":"2040-02-08T12:00:00Z","end":"2040-02-08T13:00:00Z"}]'::jsonb, 'overwrite')$$,
+         (SELECT mb FROM _ctx), (SELECT uid FROM _ctx), (SELECT email FROM _ctx)),
+  'P9999', 'synthetic delete boom', 'delete-phase error P9999 is rethrown out of calendar_import_ics'
+);
+SELECT is((SELECT title FROM calendar_events WHERE id = 86418), 'Orig Del Boom', 'delete-phase rethrow preserves original row');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -1,6 +1,6 @@
 -- pgTAP: Issue #481 — Mailbox delete vs journaled mutation lock ordering & cascade 23503 fix.
 BEGIN;
-SELECT plan(46);
+SELECT plan(47);
 
 -- ───────────────────────────────────────────────────────────────────────────
 -- Fixture: divergent user_id != mailbox_id accounts with populated calendars,
@@ -414,10 +414,16 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create(bigint,bigint,text,jsonb)'::regprocedure)) > 0
-  AND position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create(bigint,bigint,text,jsonb)'::regprocedure))
-      < position('FOR v_key, v_obj IN' IN pg_get_functiondef('jmap_calendar_event_set_create(bigint,bigint,text,jsonb)'::regprocedure)),
-  'jmap_calendar_event_set_create pre-locks distinct calendars ORDER BY id FOR NO KEY UPDATE before loop'
+  position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)) > 0
+  AND position('ORDER BY id FOR NO KEY UPDATE' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure))
+      < position('FOR v_key, v_obj IN' IN pg_get_functiondef('jmap_calendar_event_set_create_with_replace(bigint,bigint,text,jsonb,jsonb)'::regprocedure)),
+  'jmap_calendar_event_set_create_with_replace pre-locks distinct calendars ORDER BY id FOR NO KEY UPDATE before loop'
+);
+
+SELECT ok(
+  position('jmap_calendar_event_set_create_with_replace' IN pg_get_functiondef('jmap_calendar_event_set_create(bigint,bigint,text,jsonb)'::regprocedure)) > 0
+  AND position('''{}''::jsonb' IN lower(pg_get_functiondef('jmap_calendar_event_set_create(bigint,bigint,text,jsonb)'::regprocedure))) > 0,
+  'jmap_calendar_event_set_create delegates to shared core with an empty replacement plan'
 );
 
 SELECT ok(

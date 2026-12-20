@@ -68,17 +68,48 @@ pub struct NewContact<'a> {
     pub anniversary: Option<&'a str>,
 }
 
-/// Go's `contactStore.insert`, or `upsert` (`ON CONFLICT DO UPDATE`), as the
-/// reducer `rust_contacts_import_write`.
+/// Explicit mode for `rust_contacts_import_write` (18-arg overload).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactWriteMode {
+    Insert,
+    Upsert,
+    Replace,
+}
+
+impl ContactWriteMode {
+    pub const fn flags(self) -> (bool, bool) {
+        match self {
+            Self::Insert => (false, false),
+            Self::Upsert => (true, false),
+            Self::Replace => (false, true),
+        }
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Upsert => "upsert",
+            Self::Replace => "replace",
+        }
+    }
+}
+
+/// Write one contact in `Insert`, `Upsert` (CSV ID-preserving), or atomic
+/// `Replace` (vCard destroy+create) mode via `rust_contacts_import_write`.
 pub async fn write_contact(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
     owner: i64,
     book: i64,
     contact: &NewContact<'_>,
-    upsert: bool,
+    mode: ContactWriteMode,
 ) -> Result<i64, StatementFailure> {
-    let tag = format!("write_contact:{owner}:{book}:{}:{upsert}", contact.uid);
+    let (upsert, replace) = mode.flags();
+    let tag = format!(
+        "write_contact:{owner}:{book}:{}:{}",
+        contact.uid,
+        mode.tag()
+    );
     let mut op_bytes = [0u8; 16];
     op_bytes.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(tag.as_bytes())[..16]);
     op_bytes[0] |= 1;
@@ -107,42 +138,8 @@ pub async fn write_contact(
                 &contact.birthday,
                 &contact.anniversary,
                 &upsert,
+                &replace,
             ],
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await
-    {
-        CommandOutcome::Committed(n) => Ok(n),
-        CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
-        | CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(e)) => Err(e),
-        _ => Err(invalid()),
-    }
-}
-
-/// Go's `contactStore.remove`: one `DELETE` with the ownership join in its WHERE.
-pub async fn remove_contact(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    owner: i64,
-    book: i64,
-    uid: &str,
-) -> Result<i64, StatementFailure> {
-    let tag = format!("remove_contact:{owner}:{book}:{uid}");
-    let mut op_bytes = [0u8; 16];
-    op_bytes.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(tag.as_bytes())[..16]);
-    op_bytes[0] |= 1;
-    let env = user_envelope(user, OperationId(op_bytes), &tag);
-    match tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &crate::sql::REMOVE_CONTACT,
-            &[&owner, &book, &uid],
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())

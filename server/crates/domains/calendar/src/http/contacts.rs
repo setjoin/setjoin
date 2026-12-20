@@ -171,7 +171,7 @@ fn invalid_outcome() -> StatementFailure {
 }
 
 impl Ctx<'_> {
-    async fn write(&self, vc: &vcard::VCard, upsert: bool) -> Result<(), String> {
+    async fn write(&self, vc: &vcard::VCard, mode: db::ContactWriteMode) -> Result<(), String> {
         let emails = vcard::values_json(&vc.emails, "address");
         let phones = vcard::values_json(&vc.phones, "number");
         let urls = vcard::values_json(&vc.urls, "url");
@@ -179,9 +179,13 @@ impl Ctx<'_> {
         let addresses = vcard::addresses_json(&vc.addresses);
         let display = if vc.fn_.is_empty() { &vc.n } else { &vc.fn_ };
         let (first, last) = (vcard::first_name(&vc.n), vcard::last_name(&vc.n));
+        let (upsert, replace) = mode.flags();
         let tag = format!(
-            "write_contact:{}:{}:{}:{upsert}",
-            self.owner, self.book, vc.uid
+            "write_contact:{}:{}:{}:{}",
+            self.owner,
+            self.book,
+            vc.uid,
+            mode.tag()
         );
         let env = mailbox_envelope(&self.mutate, &tag);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -216,6 +220,7 @@ impl Ctx<'_> {
                     (&birthday, Type::TEXT),
                     (&anniversary, Type::TEXT),
                     (&upsert, Type::BOOL),
+                    (&replace, Type::BOOL),
                 ],
                 |rows| {
                     rows.first()
@@ -231,31 +236,6 @@ impl Ctx<'_> {
             _ => Err(invalid_outcome()),
         };
         written(outcome)
-    }
-
-    async fn remove(&self, uid: &str) {
-        let tag = format!("remove_contact:{}:{}:{uid}", self.owner, self.book);
-        let env = mailbox_envelope(&self.mutate, &tag);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let _ = self
-            .tx
-            .run_mailbox_write_pipelined(
-                &self.mutate,
-                &env,
-                deadline,
-                crate::sql::REMOVE_CONTACT.sql,
-                &[
-                    (&self.owner, Type::INT8),
-                    (&self.book, Type::INT8),
-                    (&uid, Type::TEXT),
-                ],
-                |rows| {
-                    rows.first()
-                        .and_then(|r| r.try_get::<_, i64>(0).ok())
-                        .ok_or_else(invalid_outcome)
-                },
-            )
-            .await;
     }
 
     async fn exists(&self, uid: &str) -> bool {
@@ -520,7 +500,7 @@ async fn run_csv(
                 }
             }
             "overwrite" => {
-                match ctx.write(&vc, true).await {
+                match ctx.write(&vc, db::ContactWriteMode::Upsert).await {
                     Ok(()) => imported += 1,
                     Err(e) => errors.push(format!("row {}: {e}", i + 2)),
                 }
@@ -528,7 +508,7 @@ async fn run_csv(
             }
             _ => {}
         }
-        match ctx.write(&vc, false).await {
+        match ctx.write(&vc, db::ContactWriteMode::Insert).await {
             Ok(()) => imported += 1,
             Err(e) => errors.push(format!("row {}: {e}", i + 2)),
         }
@@ -584,6 +564,7 @@ async fn import_vcf(
         }
     }
     for mut vc in cards {
+        let mut mode = db::ContactWriteMode::Insert;
         match strategy.as_str() {
             "skip" => {
                 if ctx.exists(&vc.uid).await {
@@ -591,7 +572,7 @@ async fn import_vcf(
                     continue;
                 }
             }
-            "overwrite" => ctx.remove(&vc.uid).await,
+            "overwrite" => mode = db::ContactWriteMode::Replace,
             "rename" => {
                 while ctx.exists(&vc.uid).await {
                     vc.uid.push_str("-migrated");
@@ -599,7 +580,7 @@ async fn import_vcf(
             }
             _ => {}
         }
-        match ctx.write(&vc, false).await {
+        match ctx.write(&vc, mode).await {
             Ok(()) => imported += 1,
             Err(e) => errors.push(format!("contact {}: {e}", vc.uid)),
         }
