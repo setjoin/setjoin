@@ -11,9 +11,9 @@ The spec-writing contract for `webmail/e2e/`. Parent: `webmail/AGENTS.md`. Refer
 
 By default one `setjoind --subsystems=all` process hosts HTTP, auth, mail protocols and workers. Readiness checks both `/health` and `/.well-known/jwks.json`. Only the web-root swap rehearsal uses two processes. It keeps `--subsystems=auth` running and replaces `--subsystems=http,protocols,workers` while verifying ES256 sessions with the same loopback JWKS endpoint.
 
-`scripts/start-test-stack.sh` builds the Webmail SPA first, then builds instance-scoped `setjoind` and `mailctl` binaries below `${TMPDIR}/setjoin-e2e-<db>-<gateway-port>`, reloads `mailserver_e2e` from the collapsed baseline + forward migrations + reducers, creates the catalog-derived current/next monthly partitions **before** `fixtures/seed.sql` can place current-month rows in a DEFAULT partition, starts SeaweedFS S3, and supervises the server in the foreground. Building before the database reset prevents stale `build/` output from testing an older product; `E2E_SKIP_WEBMAIL_BUILD=1` is allowed only when the caller already built and verified the same output, and the script refuses that override when `build/index.html` is absent. The default HTTP/S3 ports are `8080`/`9000`. The swap rehearsal also uses port `8443` for auth; the disposable SMTP inbound/submission/IMAP listeners bind only `127.0.0.1` on `1025`/`1587`/`1143`, preserving the production IMAP TLS fence without exposing test authentication. Each has a matching `E2E_*_PORT` override. The reaper kills only this exact instance's binaries/Seaweed children and refuses non-E2E port owners, so isolated stacks can coexist. Pass the matching `E2E_SERVER=http://localhost:<gateway-port>` to Playwright; config, setup, helpers, and seeded `authserver.public_url` then share that browser-visible origin. A standalone ordinary stack clears inherited `LIVEKIT_*` values. The complete ordinary matrix (`E2E_BROWSER_COMPLETE=1`) and live meeting stack (`E2E_MEET_LIVE=1`) each start a pinned disposable SFU. Poll `/health` for HTTP 200 — never a blind sleep or body-agnostic curl; child exit, degraded health, or timeout fails and cleans every sibling.
+`scripts/start-test-stack.sh` builds the Webmail SPA first, then builds instance-scoped `setjoind` and `mailctl` binaries below `${TMPDIR}/setjoin-e2e-<db>-<gateway-port>`, reloads `mailserver_e2e` from the collapsed baseline + forward migrations + reducers, creates the catalog-derived current/next monthly partitions **before** `fixtures/seed.sql` can place current-month rows in a DEFAULT partition, starts SeaweedFS S3, and supervises the server in the foreground. Building before the database reset prevents stale `build/` output from testing an older product; `E2E_SKIP_WEBMAIL_BUILD=1` is allowed only when the caller already built and verified the same output, and the script refuses that override when `build/index.html` is absent. The default HTTP/S3 ports are `8080`/`9000`. The swap rehearsal also uses port `8443` for auth; the disposable SMTP inbound/submission/IMAP listeners bind only `127.0.0.1` on `1025`/`1587`/`1143`, preserving the production IMAP TLS fence without exposing test authentication. Each has a matching `E2E_*_PORT` override. Use [local stack checks](#local-stack-checks) to verify ports, startup and cleanup. Pass the matching `E2E_SERVER=http://localhost:<gateway-port>` to Playwright; config, setup, helpers, and seeded `authserver.public_url` then share that browser-visible origin. A standalone ordinary stack clears inherited `LIVEKIT_*` values. The complete ordinary matrix (`E2E_BROWSER_COMPLETE=1`) and live meeting stack (`E2E_MEET_LIVE=1`) each start a pinned disposable SFU. Poll `/health` for HTTP 200 — never a blind sleep or body-agnostic curl; child exit, degraded health, or timeout fails and cleans every sibling.
 
-The complete browser run starts a disposable LiveKit instance and the email address policy, migration and calendar subscription workers. Ordinary phases leave the organization Meet and guest access toggles at their seeded values. Only the live Meet fixture enables both. The stack passes connection details for its own disposable database to the test helpers, including when it uses a nondefault port.
+The complete browser run starts a disposable LiveKit instance and the email address policy, migration and calendar subscription workers. Ordinary phases leave the organization Meet and guest access toggles at their seeded values. Only the live Meet fixture enables both. The stack passes connection details for its own disposable database to the test helpers, including when it uses a nondefault port. The Meet phase passes the same validated gateway origin to Playwright login setup (`E2E_SERVER`) and the live UI (`MEET_LIVE_UI_BASE`), even when only `E2E_GATEWAY_PORT` is set.
 
 The local core request budget defaults to 100,000 per minute so serial browser journeys can load the SPA assets. Specs that exercise throttling can set `CORE_RATE_LIMIT` explicitly.
 
@@ -65,6 +65,51 @@ The full link-protect SMTP/Safe Browsing flow is an external credential/service
 gate and is intentionally absent from the default protocol `all` lane. Use
 `scripts/dev/e2e.sh link-protect` only with its explicit credentials; the local
 `scripts/dev/e2e.sh link-protect-local` lane covers the in-process token contract.
+
+## Offline nightly review
+
+Use the [nightly checker](../scripts/check-browser-nightlies.mjs) to
+recount the seven UTC dates ending on the date you supply. Run from
+`webmail/` with Node 26. The command reads local files and prints JSON.
+It never starts a browser, contacts a service, changes branch protection
+or records an administrator decision.
+
+```sh
+npm run --silent test:e2e:nightlies -- 2026-12-20 /private/archive/runs.json
+```
+
+Use a **trusted index** recorded when the original artifacts were verified.
+The checker rechecks extracted files. It cannot authenticate an arbitrary
+index or recreate the source inventory from summaries. Keep the index
+independent of the reports. Before indexing, verify the ZIP digest against
+its published metadata and bind the artifact, revision and first attempt
+to the same run. Keep the source-bound verdict from that revision.
+
+- Store `runs.json` as an array of the original run records. Retain `id`,
+  `html_url`, `path`, `event`, `head_branch`, `head_sha`, `run_attempt`,
+  `status`, `conclusion`, `created_at`, `run_started_at` and `updated_at`.
+  Include failures and incomplete runs. Group by UTC creation date even
+  when execution finishes after midnight.
+- For each success retain numeric `artifact_id`, `zip_sha256` in
+  `sha256:<64 lowercase hex digits>` form and a `files` object. Its keys
+  are the six phase names, `verdict` and `timing`. Each value is the
+  lowercase SHA-256 of that exact JSON member, without a prefix.
+- Put those eight files in `<id>/` next to `runs.json`, such as
+  `50609923462/main.json`. Keep original bytes and filenames. Omit
+  traces, credentials and screenshots. Keep the archive private.
+
+Only the first attempt of the scheduled `browser-complete.yml` workflow
+on Setjoin's `main` can count. The budget applies to the entire workflow,
+from `run_started_at` to the completed attempt's `updated_at`. The
+matrix time in `timing.json` is a separate value. A gap, ambiguous night,
+failed run, missing or mismatched report, retry or overrun resets the
+streak. Declared main skips remain separate from passes.
+
+Exit 1 means hold. Exit 2 means invalid arguments or an unreadable index.
+Exit 0 means seven qualifying nights are ready for administrator review.
+The [dated W0 record](../../docs/verification/2026-12-20-browser-complete-w0.md)
+shows a week with a broken streak. The [local checks](#local-stack-checks)
+exercise the positive and negative cases before browser discovery.
 
 ## Project routing — tags, not skips
 
@@ -201,6 +246,41 @@ The stack defaults to PostgreSQL at `127.0.0.1:5432` as `mail`/`mail`, but
 a disposable cluster. Use that isolation when a verification host already runs
 a deployed Setjoin database: the E2E stack resets its database and rotates the
 cluster-global `setjoin_app`/`setjoin_worker` test passwords.
+
+## Local stack checks
+
+Choose distinct loopback ports outside the host's ephemeral range where
+possible. The [preflight](scripts/check-stack-ports.py) checks the gateway,
+SMTP, submission, IMAP and the optional flip auth listener. SeaweedFS
+uses the S3 base plus offsets 533, 540 and 550 for master, volume and
+filer unless overridden. Each of the four also uses its own port plus
+10,000 for gRPC. LiveKit needs two TCP ports and exactly eleven consecutive
+UDP ports. Choose a different range if a listener is busy. No port owner is
+signalled during startup.
+
+The [controller](../../scripts/dev/e2e-stack.sh) requires the current
+supervisor's PID on a fresh private descriptor before it probes HTTP.
+The supervisor checks the new processes own their listeners with
+`lsof`. It keeps the current PID, storage and LiveKit container ID below
+the instance's exclusive `running/` directory. On exit it stops its
+children and checks the container ID and label before stopping LiveKit.
+For onboarding, an existing control socket is refused. If a gateway
+opens a custom `E2E_ONBOARDING_CONTROL_SOCKET`, cleanup checks the
+listener owner and removes only that socket. A replacement survives
+and fails the run. The controller waits up to 25 seconds.
+If shutdown times out, or a previous run left `running/`, inspect the recorded process, container and
+paths using the [cleanup guide](../../docs/guides/TASK_EXECUTION_AND_CLEANUP.md#terminal-cleanup-on-every-outcome).
+A failed cleanup fails the lane.
+
+From `webmail/`, run `npm run test:e2e:tools` for the offline nightly,
+six-phase runner and summary tests. Each required file runs separately
+because Node can ignore a missing path in a multi-file invocation.
+`npm run test:e2e:selftest` runs those tests before Playwright discovery
+and the Chromium fault controls. The shell fixture needs Bash on Linux
+or macOS and Git Bash on Windows. It never starts the product stack.
+The [wiring guard](../../scripts/guards/check-test-gate-wiring.sh)
+checks the entry points. Its `--self-test` also exercises the
+[local lifecycle controls](scripts/test-stack-lifecycle.py) on Linux.
 
 ## Local repeat-runs
 
