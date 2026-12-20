@@ -14,7 +14,6 @@ IMAP_PORT="${E2E_ONBOARDING_IMAP_PORT:-11143}"
 DB_NAME="${E2E_ONBOARDING_DB_NAME:-mailserver_onboarding_e2e}"
 BASE="http://127.0.0.1:${PORT}"
 INSTANCE_DIR="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${PORT}"
-CONTROL_SOCKET="${E2E_ONBOARDING_CONTROL_SOCKET:-/tmp/sj-onboard-${PORT}-$$.sock}"
 MAILCTL_BIN="$INSTANCE_DIR/mailctl"
 OWNER_DSN="user=${E2E_PGUSER:-mail} host=${E2E_PGHOST:-127.0.0.1} port=${E2E_PGPORT:-5432} dbname=${DB_NAME} sslmode=disable"
 STACK_LOG="${TMPDIR:-/tmp}/setjoin-onboarding-stack.log"
@@ -27,23 +26,14 @@ case "$DB_NAME" in
   *[!A-Za-z0-9_]*) echo "onboarding-e2e: database name must match [A-Za-z0-9_]+" >&2; exit 2 ;;
 esac
 
-cleanup() {
-  if [ -n "${STACK_PID:-}" ]; then
-    kill "$STACK_PID" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      kill -0 "$STACK_PID" 2>/dev/null || break
-      sleep 0.25
-    done
-    if kill -0 "$STACK_PID" 2>/dev/null; then
-      kill -9 "$STACK_PID" 2>/dev/null || true
-    fi
-    wait "$STACK_PID" 2>/dev/null || true
-  fi
-  if [ -S "$CONTROL_SOCKET" ]; then
-    rm -f "$CONTROL_SOCKET"
-  fi
-}
-trap cleanup EXIT INT TERM
+source "$ROOT/scripts/dev/e2e-stack.sh"
+prepare_stack
+CONTROL_SOCKET="${E2E_ONBOARDING_CONTROL_SOCKET:-$STACK_STATE/control.sock}"
+
+if [[ -e "$CONTROL_SOCKET" || -L "$CONTROL_SOCKET" ]]; then
+  echo 'onboarding-e2e: control socket already exists' >&2
+  exit 1
+fi
 
 E2E_SKIP_WEBMAIL_BUILD="${E2E_SKIP_WEBMAIL_BUILD:-0}" \
 E2E_SKIP_SEED=1 \
@@ -55,11 +45,10 @@ E2E_SMTP_SUBMISSION_PORT="$SMTP_SUBMISSION_PORT" \
 E2E_IMAP_PORT="$IMAP_PORT" \
 E2E_DB_NAME="$DB_NAME" \
 E2E_CONTROL_SOCKET="$CONTROL_SOCKET" \
-bash "$ROOT/webmail/e2e/scripts/start-test-stack.sh" >"$STACK_LOG" 2>&1 &
-STACK_PID=$!
+launch_stack "$ROOT/webmail/e2e/scripts/start-test-stack.sh" "$STACK_LOG"
 
 for _ in $(seq 1 "$READY_TIMEOUT_SEC"); do
-  if curl -fsS "$BASE/setup/status" 2>/dev/null | grep -q '"initialized":false'; then
+  if stack_ready && curl -fsS --max-time 3 "$BASE/setup/status" 2>/dev/null | grep -q '"initialized":false'; then
     break
   fi
   if ! kill -0 "$STACK_PID" 2>/dev/null; then
@@ -70,7 +59,7 @@ for _ in $(seq 1 "$READY_TIMEOUT_SEC"); do
   sleep 1
 done
 
-curl -fsS "$BASE/setup/status" | grep -q '"initialized":false' || {
+stack_ready && curl -fsS --max-time 3 "$BASE/setup/status" | grep -q '"initialized":false' || {
   echo "onboarding-e2e: no uninitialized stack after ${READY_TIMEOUT_SEC}s" >&2
   tail -80 "$STACK_LOG" >&2
   exit 1

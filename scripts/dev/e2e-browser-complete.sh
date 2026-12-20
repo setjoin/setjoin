@@ -12,7 +12,6 @@ GATEWAY_PORT="${E2E_GATEWAY_PORT:-8080}"
 BASE="${E2E_SERVER:-http://127.0.0.1:${GATEWAY_PORT}}"
 CSP_PORT="${E2E_CSP_PORT:-8199}"
 MAILCTL_BIN="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${GATEWAY_PORT}/mailctl"
-STACK_PID=""
 MANIFEST="$WEBMAIL/e2e/browser-complete-coverage.json"
 
 # This front door creates and mutates its own disposable stack. A caller may
@@ -71,33 +70,19 @@ record_failure() {
   failed=1
 }
 
-stop_stack() {
-  if [ -z "$STACK_PID" ]; then return; fi
-  kill -TERM "$STACK_PID" 2>/dev/null || true
-  for _ in $(seq 1 40); do
-    kill -0 "$STACK_PID" 2>/dev/null || break
-    sleep 0.25
-  done
-  if kill -0 "$STACK_PID" 2>/dev/null; then
-    kill -9 "$STACK_PID" 2>/dev/null || true
-  fi
-  wait "$STACK_PID" 2>/dev/null || true
-  STACK_PID=""
-}
-trap stop_stack EXIT INT TERM
+source "$ROOT/scripts/dev/e2e-stack.sh"
 
 start_stack() {
   local mode="$1" log="$RESULTS/stack-${1}.log"
   if [ "$mode" = "meet" ]; then
     E2E_SERVER="$BASE" E2E_GATEWAY_PORT="$GATEWAY_PORT" E2E_DB_NAME="$DB_NAME" \
-      E2E_SKIP_WEBMAIL_BUILD=1 E2E_BROWSER_COMPLETE=0 E2E_MEET_LIVE=1 bash "$STACK" >"$log" 2>&1 &
+      E2E_SKIP_WEBMAIL_BUILD=1 E2E_BROWSER_COMPLETE=0 E2E_MEET_LIVE=1 launch_stack "$STACK" "$log"
   else
     E2E_SERVER="$BASE" E2E_GATEWAY_PORT="$GATEWAY_PORT" E2E_DB_NAME="$DB_NAME" \
-      E2E_BROWSER_COMPLETE=1 E2E_MEET_LIVE=0 bash "$STACK" >"$log" 2>&1 &
+      E2E_BROWSER_COMPLETE=1 E2E_MEET_LIVE=0 launch_stack "$STACK" "$log"
   fi
-  STACK_PID=$!
   for _ in $(seq 1 240); do
-    if curl -fsS "$BASE/health" >/dev/null 2>&1; then return; fi
+    if stack_ready && curl -fsS --max-time 3 "$BASE/health" >/dev/null 2>&1; then return; fi
     if ! kill -0 "$STACK_PID" 2>/dev/null; then
       echo "complete-browser-e2e: $mode stack exited during startup" >&2
       tail -100 "$log" >&2
