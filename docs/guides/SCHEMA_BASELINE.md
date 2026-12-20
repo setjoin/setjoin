@@ -57,7 +57,9 @@ to the previous V340 catalog. A post-cut release needs its own identity.
 
 ## How to add a change
 
-Add the next consecutive `VNNN__description.sql` file, starting with V002.
+[V002](../../sql/dbschema/V002__atomic_overwrite_import.sql) delivers atomic
+overwrite imports for Calendar and Contacts. Add the next consecutive
+`VNNN__description.sql` file after the highest committed version.
 Keep version numbers unique. A forward migration contains SQL suitable
 for the caller's transaction and records its own version once. Leave out
 psql directives and transaction control. Changes to reducer bodies and
@@ -114,5 +116,7 @@ The comparison also covered 21,384 rows across 34 seeded tables, 203
 sequences, policies, trigger bindings, routine ownership and grants.
 Installation-specific UUIDs and timestamps were checked separately.
 The new ledger starts with version 1 and no historical evidence.
-[W6](https://github.com/setjoin/setjoin/issues/803) owns release qualification,
-including the signed first patch, rollback and isolated restore.
+The [W6 record](../verification/2026-12-20-first-core-ga-w6.md) compares
+this cut with the historical input and the first real V002 upgrade.
+[#803](https://github.com/setjoin/setjoin/issues/803) remains open for the
+signed first patch, rollback and isolated restore on the supported profile.

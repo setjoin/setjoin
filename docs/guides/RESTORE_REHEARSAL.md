@@ -54,11 +54,37 @@ Do not continue unless this returns exit 0, the expected recovery-set UUID, and
 `status: verified`. The verifier reads and hashes every referenced blob; a
 present or same-sized object is not sufficient.
 
+## Match the bootstrap role
+
+A [single-database dump](https://www.postgresql.org/docs/18/backup-dump.html)
+omits cluster roles. It can still contain [default privileges](https://www.postgresql.org/docs/18/sql-alterdefaultprivileges.html)
+for the original bootstrap administrator. For example, the
+[single-node installer](SINGLE_NODE_SETUP.md#2-provision-postgresql-and-pgbouncer)
+uses `mail` in its example. Restoring its archive without that role stops
+at `ALTER DEFAULT PRIVILEGES FOR ROLE mail`.
+
+Before provisioning the empty target, compare the authenticated restore
+list with the trusted source role inventory. Check owners and default
+privilege entries, including retired roles. Stop on unrecognized names or
+conflicting existing roles. Never create privileged roles from archive
+text alone or reuse source passwords.
+
+Use a direct, isolated administrative connection. For the documented
+`mail` installation, the target administrator can provision a temporary
+`NOLOGIN` bootstrap role named `mail` with the required setup privileges.
+Run the role script as that identity and select the same identity with
+[`pg_restore --role=mail`](https://www.postgresql.org/docs/18/app-pgrestore.html).
+Keep this connection out of shared pools. Remove temporary bootstrap
+privileges on success or failure. Keep the role without login while
+restored grants reference it. Never omit owners or grants to work around
+a missing role. After a failed restore, start again on an empty target.
+
 ## Restore into the new target
 
 1. Record the source and target PostgreSQL system identifiers using
    `SELECT system_identifier FROM pg_control_system();`; they must differ.
-2. As the bootstrap administrator, run the complete [role provisioning
+2. As the [matched bootstrap administrator](#match-the-bootstrap-role),
+   run the complete [role provisioning
    script](../../scripts/provision-roles.sql) in the empty target database.
    Its default grants cover extensions created during restore. Configure
    separate target logins for `setjoin_owner`, `setjoin_worker` and
@@ -70,7 +96,8 @@ present or same-sized object is not sufficient.
    `mailctl schema provision-roles --yes` with the target's direct owner
    connection to reapply restrictions after PostgreSQL assigns default grants.
    Run `mailctl schema preflight` and compare role memberships and privileges
-   with the source. Stop on any error or difference.
+   with the source, including default privileges. Confirm temporary
+   privileges are gone. Stop on any error or difference.
 4. Preserve the `encrypted` flag and give only the isolated services access to
    the protected configuration key. The [auth service](../../server/bins/auth/DOX.md#runtime)
    also needs the source installation's `JWT_SECRET` from the same cutoff to

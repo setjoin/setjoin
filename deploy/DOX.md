@@ -184,6 +184,12 @@ refresh and require matching WORM and storage values before activation.
 
 ## Package activation (#778)
 
+The [Debian builder and delivery verifier](packages/README.md#package-directory-modes)
+set new package directories and freshly created delivery state to `0755`
+even under umask `077`. The verifier prepares the state directory before
+locking and preserves existing safe private modes. Keep the incoming media
+and signing material private.
+
 Install `scripts/setjoin-lifecycle.sh` as `/usr/local/sbin/setjoinctl` and
 `generated/unit-catalog.sh`, `scripts/package-postinstall.sh` and
 `scripts/lib-activation.py` under `/usr/local/lib/setjoin/`. Authenticate the

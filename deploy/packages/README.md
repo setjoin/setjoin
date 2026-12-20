@@ -1,9 +1,10 @@
 # Linux release delivery
 
-**HOLD #801**. The workspace is unpublished. No GA version, approved vendor
-root digest, repository signing keys, GitHub signing secrets, production image
-digests or release-owner installation evidence are provided. The empty pin
-set in `trust.py` rejects every production keyring. Provision the trusted
+**[HOLD #803](../../docs/verification/2026-12-20-first-core-ga-w6.md).**
+[#801](https://github.com/setjoin/setjoin/issues/801) qualified the
+historical V340 delivery. The V001 lineage needs separate named, signed
+media and operator evidence. The empty pin set in `trust.py` rejects
+every production keyring. Provision the trusted
 bootstrap tool and a reviewed SHA-256 pin independently of the delivery.
 Never install a verifier, keyring or pin obtained from an incoming package.
 GitHub Actions builds unsigned inputs only.
@@ -83,6 +84,23 @@ recompress, rebuild or sign containers after indexing. Keep the approved
 root digest, source commit, run ID, signed index, native package identities,
 repository metadata and installation results for release review.
 
+## Package directory modes
+
+The [Debian builder](formats.py) sets directory modes inside the new
+package tree to `0755`, including the control directory and every parent of
+the installed files. This also applies under umask `077`. The signed file
+modes, input directories, private work parent and caller's umask stay
+unchanged. A permission error stops the build before publication.
+
+[Delivery admission](delivery.py) prepares `/var/lib/setjoin` before taking
+the state and activation locks. On a fresh host it creates this root-owned
+directory privately and sets it to `0755`. It preserves a safe existing
+root-owned directory's permissions, including `0700`. Legacy
+`setjoin`-owned state transfers to root with mode `0755`. Preparation leaves
+children untouched. A creation collision or failed mode change stops that
+attempt before admission. Inspect any private directory left by an
+interrupted initialization before retrying.
+
 ## Before any install or script execution
 
 Provision `trust.py`, `delivery.py` and `inventory.py` independently in
@@ -99,10 +117,9 @@ python3 -EBs /usr/local/lib/setjoin/bootstrap/delivery.py /root/incoming communi
 Use `rpm` or `tar.gz` for the corresponding file. For OCI use `candidate`
 or `runtime` with `--image-digest "sha256:$DIGEST"` from the resolved image.
 Only proceed on success. Keep rejected inputs isolated in that directory.
-Before verifying state, `delivery.py` ensures `/var/lib/setjoin` is root-owned
-mode 0755 (migrating legacy `setjoin`-owned directories without disturbing
-subdirectories) and acquires `.activation-lock` while checking `.package-pending`,
-refusing to advance the delivery high-water mark to a different release while
+After [state preparation](#package-directory-modes), `delivery.py` checks
+`.package-pending` under `.activation-lock`. It refuses to advance the
+delivery high-water mark to a different release while
 an activation is active or interrupted past `staged`. The verifier records a
 private rejection receipt and preserves the previous high-water mark. An
 identical authenticated retry is permitted. Serialize verification and
