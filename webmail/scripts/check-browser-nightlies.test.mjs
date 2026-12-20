@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const checker = fileURLToPath(new URL('./check-browser-nightlies.mjs', import.meta.url));
+const phases = ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet'];
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+function week(t) {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'setjoin-nights-'));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const runs = [];
+	function store(run, name, value) {
+		const bytes = JSON.stringify(value);
+		fs.writeFileSync(path.join(root, String(run.id), name + '.json'), bytes);
+		run.files[name] = sha(bytes);
+	}
+	for (let day = 1; day <= 7; day++) {
+		const date = '2026-12-0' + day;
+		const run = {
+			id: day,
+			html_url: 'https://github.com/setjoin/setjoin/actions/runs/' + day,
+			path: '.github/workflows/browser-complete.yml',
+			head_sha: 'a'.repeat(40),
+			event: 'schedule',
+			head_branch: 'main',
+			run_attempt: 1,
+			created_at: date + 'T04:00:00Z',
+			run_started_at: date + 'T04:00:00Z',
+			updated_at: date + 'T04:35:00Z',
+			status: 'completed',
+			conclusion: 'success',
+			artifact_id: 100 + day,
+			zip_sha256: 'sha256:' + sha(date),
+			files: {},
+		};
+		fs.mkdirSync(path.join(root, String(run.id)));
+		const verdict = { status: 'pass', manifest: 'webmail/e2e/browser-complete-coverage.json', phases: {} };
+		for (const phase of phases) {
+			const specs = [{
+				file: phase + '.spec.ts', line: 1, column: 1, title: 'ordinary case',
+				tests: [{ projectName: 'chromium', results: [{ status: 'passed', retry: 0 }] }],
+			}];
+			if (phase === 'main') {
+				specs.push({
+					...specs[0], line: 2, title: 'declared skip',
+					tests: [{ projectName: 'chromium', results: [{ status: 'skipped', retry: 0 }] }],
+				});
+			}
+			const skipped = specs.length - 1;
+			verdict.phases[phase] = { expected: specs.length, passed: 1, skipped };
+			store(run, phase, {
+				errors: [], suites: [{ specs }],
+				stats: { startTime: date + 'T04:01:00.000Z', duration: 1000, expected: 1, skipped, unexpected: 0, flaky: 0 },
+			});
+		}
+		store(run, 'timing', { wallClockSeconds: 600 });
+		store(run, 'verdict', verdict);
+		runs.push(run);
+	}
+	function check(through = '2026-12-07') {
+		const index = path.join(root, 'runs.json');
+		fs.writeFileSync(index, JSON.stringify(runs));
+		return spawnSync(process.execPath, [checker, through, index], { cwd: root, encoding: 'utf8' });
+	}
+	return { root, runs, store, check };
+}
+
+test('seven first-attempt nights at the budget boundary qualify only for administrator review', (t) => {
+	const { check } = week(t);
+	const result = check();
+	assert.equal(result.status, 0, result.stderr);
+	const summary = JSON.parse(result.stdout);
+	assert.equal(summary.streak, 7);
+	assert.equal(summary.status, 'administrator-review-required');
+	assert.equal(summary.nights.length, 7);
+	assert.deepEqual(summary.nights[0].phases.main, { passed: 1, skipped: 1 });
+	assert.equal(summary.nights[0].workflowSeconds, 2100);
+	assert.equal(summary.nights[0].matrixSeconds, 600);
+});
+
+function held(result, streak, day, reason) {
+	assert.equal(result.status, 1, result.stderr);
+	const summary = JSON.parse(result.stdout);
+	assert.equal(summary.status, 'hold');
+	assert.equal(summary.streak, streak);
+	assert.equal(summary.nights[day - 1].reason, reason);
+}
+
+test('an explicit UTC window cannot borrow an old pass, a manual run, a branch run or a rerun', (t) => {
+	const { runs, check } = week(t);
+	runs[1].head_branch = 'test';
+	runs[2].event = 'workflow_dispatch';
+	runs[3].run_attempt = 2;
+	const result = check();
+	held(result, 3, 4, 'missing-first-attempt');
+	assert.deepEqual(JSON.parse(result.stdout).nights.slice(1, 3).map((row) => row.reason),
+		['missing-first-attempt', 'missing-first-attempt']);
+	held(check('2026-12-08'), 0, 7, 'missing-first-attempt');
+});
+
+test('a duplicate night is ambiguous even if one run reports success', (t) => {
+	const { runs, check } = week(t);
+	runs.push({ ...runs[5], conclusion: 'failure' });
+	runs.reverse();
+	held(check(), 1, 6, 'multiple-first-attempts');
+});
+
+test('the full run must complete successfully within 35 minutes', (t) => {
+	const { runs, check } = week(t);
+	runs[0].conclusion = 'failure';
+	runs[1].status = 'in_progress';
+	runs[2].updated_at = '2026-12-03T04:35:01Z';
+	runs[3].updated_at = '2026-12-04T03:15:00Z';
+	const result = check();
+	held(result, 3, 3, 'over-budget');
+	const rows = JSON.parse(result.stdout).nights;
+	assert.equal(rows[0].reason, 'unsuccessful');
+	assert.equal(rows[1].reason, 'unsuccessful');
+	assert.equal(rows[3].reason, 'invalid-timing');
+});
+
+test('changed, missing or malformed retained files break the streak without exposing report contents', (t) => {
+	const { root, runs, store, check } = week(t);
+	fs.appendFileSync(path.join(root, '1', 'main.json'), ' ');
+	fs.unlinkSync(path.join(root, '2', 'onboarding.json'));
+	store(runs[2], 'meet', { confidential: 'must-not-appear' });
+	delete runs[3].files.verdict;
+	runs[4].zip_sha256 = 'missing';
+	const result = check();
+	held(result, 2, 4, 'invalid-artifact');
+	const rows = JSON.parse(result.stdout).nights;
+	assert.deepEqual(rows.slice(0, 5).map((r) => r.reason), Array(5).fill('invalid-artifact'));
+	assert.doesNotMatch(result.stdout + result.stderr, /must-not-appear/);
+});
+
+test('run and artifact identities cannot be relabelled, reused or used as paths', (t) => {
+	const { runs, check } = week(t);
+	runs[0].id = '../elsewhere';
+	runs[1].html_url = runs[6].html_url;
+	runs[2].head_sha = 'a'.repeat(8);
+	runs[3].artifact_id = runs[4].artifact_id;
+	const result = check();
+	held(result, 2, 5, 'invalid-artifact');
+	assert.deepEqual(JSON.parse(result.stdout).nights.slice(0, 5).map((r) => r.reason), Array(5).fill('invalid-artifact'));
+	assert.doesNotMatch(result.stdout, /elsewhere/);
+});
+
+test('the same immutable ZIP cannot count for two nights', (t) => {
+	const { runs, check } = week(t);
+	runs[0].zip_sha256 = runs[6].zip_sha256;
+	held(check(), 0, 7, 'invalid-artifact');
+});
+
+function change(week, day, name, mutate) {
+	const report = JSON.parse(fs.readFileSync(path.join(week.root, String(day), name + '.json'), 'utf8'));
+	mutate(report);
+	week.store(week.runs[day - 1], name, report);
+}
+
+test('a passing summary cannot cover retries, absent attempts, runner errors or skipped dedicated cases', (t) => {
+	const sample = week(t);
+	const attempts = (day, results) => change(sample, day, 'meet', (r) => {
+		r.suites[0].specs[0].tests[0].results = results;
+	});
+	attempts(1, [{ status: 'failed', retry: 0 }, { status: 'passed', retry: 1 }]);
+	attempts(2, []);
+	attempts(3, [{ status: 'passed', retry: 1 }]);
+	attempts(4, [{ status: 'skipped', retry: 0 }]);
+	change(sample, 5, 'main', (r) => r.errors.push({ message: 'private diagnostic' }));
+	change(sample, 6, 'ca', (r) => { r.stats.flaky = 1; });
+	const result = sample.check();
+	held(result, 1, 1, 'invalid-phase:meet');
+	assert.deepEqual(JSON.parse(result.stdout).nights.slice(0, 6).map((night) => night.reason),
+		['meet', 'meet', 'meet', 'meet', 'main', 'ca'].map((name) => 'invalid-phase:' + name));
+	assert.doesNotMatch(result.stdout + result.stderr, /private diagnostic/);
+});
+
+test('counts must reconcile against the retained verdict for every phase and actual source identities', (t) => {
+	const sample = week(t);
+	change(sample, 1, 'verdict', (v) => { v.phases.main.expected--; });
+	change(sample, 2, 'verdict', (v) => { delete v.phases.csp; });
+	change(sample, 3, 'verdict', (v) => { v.phases.meet.passed = 2; });
+	change(sample, 4, 'main', (r) => { r.stats.skipped = 0; });
+	change(sample, 5, 'main', (r) => {
+		r.suites[0].specs[1] = { ...r.suites[0].specs[0], tests: r.suites[0].specs[1].tests };
+	});
+	change(sample, 6, 'meet', (r) => { r.stats.startTime = '2026-12-03T04:01:00.000Z'; });
+	const result = sample.check();
+	held(result, 1, 1, 'invalid-phase:main');
+	assert.ok(JSON.parse(result.stdout).nights.slice(0, 6).every((night) => night.reason));
+});
+
+test('a missing or impossible matrix duration cannot use a local timing override', (t) => {
+	const sample = week(t);
+	for (const [index, duration] of [null, 0, -1, '60', 2101].entries()) {
+		sample.store(sample.runs[index], 'timing', { wallClockSeconds: duration });
+	}
+	const result = sample.check();
+	held(result, 2, 5, 'invalid-timing');
+	assert.ok(JSON.parse(result.stdout).nights.slice(0, 5).every((night) => night.reason === 'invalid-timing'));
+});
+
+test('a delayed schedule belongs to its UTC creation day even when the job crosses midnight', (t) => {
+	const sample = week(t);
+	const run = sample.runs[6];
+	run.created_at = '2026-12-07T23:58:00Z';
+	run.run_started_at = '2026-12-07T23:59:00Z';
+	run.updated_at = '2026-12-08T00:09:00Z';
+	for (const phase of phases) {
+		change(sample, 7, phase, (r) => { r.stats.startTime = '2026-12-08T00:01:00.000Z'; });
+	}
+	assert.equal(sample.check().status, 0);
+	assert.equal(sample.check('2026-02-29').status, 2);
+	assert.equal(sample.check('2026-12-7').status, 2);
+});
+
+test('a wrong workflow, reused ID, missing test identity or unrelated verdict cannot supply a night', (t) => {
+	const sample = week(t);
+	sample.runs[0].path = '.github/workflows/other.yml';
+	sample.runs[1].id = 3;
+	sample.runs[1].html_url = sample.runs[2].html_url;
+	change(sample, 4, 'csp', (r) => { delete r.suites[0].specs[0].title; });
+	change(sample, 5, 'verdict', (v) => { v.manifest = 'other.json'; });
+	change(sample, 6, 'ca', (r) => { r.suites[0].specs[0].line = 0; });
+	const result = sample.check();
+	held(result, 1, 1, 'missing-first-attempt');
+	const rows = JSON.parse(result.stdout).nights;
+	assert.deepEqual(rows.slice(1, 6).map((n) => n.reason),
+		['invalid-artifact', 'invalid-artifact', 'invalid-phase:csp', 'invalid-artifact', 'invalid-phase:ca']);
+});
+
+test('read-only replay keeps the source files and never writes a hosted step summary', (t) => {
+	const sample = week(t);
+	const file = path.join(sample.root, '7', 'main.json');
+	const original = fs.readFileSync(file);
+	const summary = path.join(sample.root, 'summary.md');
+	const index = path.join(sample.root, 'runs.json');
+	fs.writeFileSync(index, JSON.stringify(sample.runs));
+	const result = spawnSync(process.execPath, [checker, '2026-12-07', index], {
+		encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: summary, BROWSER_COMPLETE_WALL_SECONDS: '1' },
+	});
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(JSON.parse(result.stdout).nights[6].matrixSeconds, 600);
+	assert.deepEqual(fs.readFileSync(file), original);
+	assert.equal(fs.existsSync(summary), false);
+});

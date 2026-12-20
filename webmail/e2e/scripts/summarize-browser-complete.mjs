@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { PHASES, flattenPlaywrightReport } from './playwright-report.mjs';
 
 export { PHASES };
-const TARGET_RUNTIME_MS = 35 * 60 * 1000;
+export const TARGET_RUNTIME_MS = 35 * 60 * 1000;
 
 function readOptionalJson(filePath) {
 	if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
