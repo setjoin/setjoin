@@ -12,7 +12,9 @@ from pathlib import Path
 SECTIONS = ("requirements", "standards", "callers", "checks")
 # An unchanged shell handoff such as a DSN copied from another environment
 # variable can be safely described without exposing either variable's value.
-REFERENCE = re.compile(r'(\b\w+_DSN[=])(?:"\$\w+_DSN"|\$\w+_DSN)(?=\s|$)')
+REFERENCE = re.compile(
+    r'(\s*(?:export\s+)?\w+_DSN[=])(?:"\$\w+_DSN"|\$\w+_DSN)(\s*\\?\s*)'
+)
 SENSITIVE = re.compile(
     r"-----BEGIN [\w ]*PRIVATE KEY-----|(?:https?|postgres(?:ql)?|redis|mysql)://[^\s/]+:[^\s/]+@"
     r"|\bbearer\s+[\w.+/=-]{6,}|\b(?:gh[pousr]_|github_pat_)\w+"
@@ -51,10 +53,11 @@ def screen(text, label, *, patch=False):
         if patch and line.startswith("@@ "):
             # Git's optional section suffix can include an assignment.
             line = line.partition(" @@")[0] + " @@"
-        if not patch:
-            line, count = REFERENCE.subn(r"\1<redacted>", line)
-            redacted += count
-        if SENSITIVE.search(line):
+        reference = REFERENCE.fullmatch(line) if label == "callers" else None
+        if reference:
+            line = reference[1] + "<redacted>" + reference[2]
+            redacted += 1
+        elif SENSITIVE.search(line):
             if patch and line.startswith(" "):
                 line = " <redacted>"
                 redacted += 1

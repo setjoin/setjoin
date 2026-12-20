@@ -111,6 +111,16 @@ class ReviewBrief(unittest.TestCase):
         self.assertNotEqual(self.prepare().returncode, 0)
         self.assertEqual(body, path.read_bytes())
 
+    def test_caller_reference_keeps_the_shell_continuation(self):
+        self.context["callers"] = self.ref + " \\\n  run_pw"
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = (self.root / "brief.txt").read_text()
+        self.assertIn("<redacted> \\\n  run_pw", body)
+        self.assertNotIn(self.ref, body)
+        self.context["callers"] = self.ref + " sensitive-fixture"
+        self.rejected()
+
     def test_refuses_incomplete_inputs_revision_drift_and_dirty_trees(self):
         for raw in (b"", b"{", b"[]", b"\xff", b"{}", b"\0"):
             self.rejected(raw=raw)
