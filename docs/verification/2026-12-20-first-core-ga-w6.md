@@ -72,10 +72,9 @@ These offline QEMU guests used the committed V002,
 Ubuntu 24.04.5 LTS x86_64, kernel `6.8.0-155-generic`, systemd 255,
 PostgreSQL 18.7, PgBouncer 1.26.2 and local SeaweedFS 4.56.
 
-The lab used disposable signing keys and synthetic Cargo versions. It
-optimized `sha2`, `hmac` and `postgres-protocol` for software emulation.
-Both fixtures used Webmail build `1797755687267` from their shared Webmail
-tree. The lab treated V002 as additive.
+Both QA builds used disposable keys, synthetic Cargo versions, Webmail
+`1797755687267` and optimized `sha2`, `hmac` and `postgres-protocol` for
+emulation. The lab treated V002 as additive.
 
 | QA build | Inventory | Release manifest SHA-256 |
 | --- | ---: | --- |
@@ -94,10 +93,9 @@ ran through APT. DNF and live OCI remain unverified for these builds.
 | RPM | `f4e00f8d5756070780cb9f33b865134df414388ba0d3584f7a09c6eed81d0c54` | `c4fc42420bd04e7dda07980922cac6f3c65aea12ddc61a01861e1bdaa2075488` |
 | Debian | `eab4a030aa6b1274cd60a68a69c2c30a543f4f1b375962267ddcbc274db4dd3e` | See both builds below |
 
-Each [install](../../deploy/scripts/install.sh) started with a pristine
-cluster and provisioned V001 and one administrator. The lab then retired
-the bootstrap login. The operator signed in and saved a 4,021-byte draft attachment.
-The guest used a verified baseline tree and a separate QA trust volume.
+Each [install](../../deploy/scripts/install.sh) used a fresh cluster, a
+verified V001 tree and a separate QA trust volume. After bootstrap login
+retirement, one administrator signed in and saved a 4,021-byte attachment.
 
 | Debian patch | SHA-256 of package | SHA-256 of APT `InRelease` |
 | --- | --- | --- |
@@ -157,9 +155,11 @@ and preserved the high-water mark.
 ### Package checks
 
 With the [mode fixes](../../deploy/packages/README.md#package-directory-modes),
-all 18 [package tests](../../scripts/deploy/test-package-server-release.py)
+all 19 [package tests](../../scripts/deploy/test-package-server-release.py)
 passed under `022`, `027` and `077`. The rebuilt Debian control root and
 37 data directories were `0755`. Signed file bytes and modes matched.
+After the guest runs, package tests verified the final scan-error fix,
+failed mode changes, private staging and no publication on failure.
 The [upgrade suite](../../scripts/guards/check-upgrade-contracts.sh)
 passed under a private home. Compose used a stub runtime.
 

@@ -714,6 +714,32 @@ class ServerRelease(unittest.TestCase):
             json.loads((state / "delivery-high-water.json").read_text()), other_index
         )
 
+    def test_unreadable_staged_directory_stops_debian_publication(self):
+        package(self.root)
+        source = self.root / "webmail"
+        source.chmod(0o700)
+        output = self.tmp / "artifacts"
+        scandir = os.scandir
+        failed = False
+
+        def scan_once(path):
+            nonlocal failed
+            if not failed and not isinstance(path, int):
+                directory = Path(path)
+                if directory.name == "webmail" and directory != source:
+                    failed = True
+                    raise PermissionError("cannot scan staged webmail")
+            return scandir(path)
+
+        with (
+            patch.object(os, "scandir", side_effect=scan_once),
+            self.assertRaisesRegex(PermissionError, "cannot scan staged webmail"),
+        ):
+            formats.build(self.root, output, ["deb"], None)
+        self.assertEqual(set(self.tmp.iterdir()), {self.root})
+        self.assertEqual(source.stat().st_mode & 0o7777, 0o700)
+        formats.verify(self.root)
+
     def test_debian_directory_failure_does_not_publish(self):
         package(self.root)
         output = self.tmp / "rejected"
@@ -743,11 +769,23 @@ class ServerRelease(unittest.TestCase):
             if path.is_file()
         }
         output = self.tmp / "private-build"
+        work_modes = []
+        run = subprocess.run
+
+        def observe_build(args, **kwargs):
+            if args[0] == "dpkg-deb" and "--build" in args:
+                staged = Path(args[args.index("--build") + 1])
+                work_modes.append(staged.parent.stat().st_mode & 0o7777)
+            return run(args, **kwargs)
+
         previous = os.umask(0o077)
         try:
-            formats.build(signed, output, ["deb"], self.keys)
+            with patch.object(subprocess, "run", observe_build):
+                formats.build(signed, output, ["deb"], self.keys)
         finally:
             observed = os.umask(previous)
+        self.assertEqual(work_modes, [0o700])
+        self.assertEqual(output.stat().st_mode & 0o7777, 0o700)
         self.assertEqual(observed, 0o077)
         self.assertEqual(self.tmp.stat().st_mode & 0o7777, 0o700)
         self.assertEqual((signed / "webmail").stat().st_mode & 0o7777, 0o700)

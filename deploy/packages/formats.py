@@ -47,15 +47,23 @@ def debian_file(name, version, arch):
     return template.replace("@VERSION@", version).replace("@ARCH@", arch)
 
 
+def prepare_deb_directories(package):
+    # Normalize only the staging copy. A failed scan must abort publication.
+    pending = [package]
+    while pending:
+        directory = pending.pop()
+        os.chmod(directory, 0o755, follow_symlinks=False)
+        with os.scandir(directory) as entries:
+            pending.extend(e.path for e in entries if e.is_dir(follow_symlinks=False))
+
+
 def deb(root, version, arch, output, work):
     package = work / "deb"
     destination = package / "usr/lib/setjoin/packages" / f"{version}-{arch}"
     shutil.copytree(root, destination)
     control = package / "DEBIAN"
     control.mkdir()
-    # Both the caller's umask and copytree's source modes can hide installed files.
-    for directory, _, _ in os.walk(package):
-        os.chmod(directory, 0o755, follow_symlinks=False)
+    prepare_deb_directories(package)
     for name in ("control", "postinst"):
         path = control / name
         path.write_text(debian_file(name, version, arch))
