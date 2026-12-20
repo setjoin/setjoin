@@ -1,7 +1,8 @@
 export const PHASES = ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet'];
 
 function normalizeFile(file) {
-	return String(file).replaceAll('\\', '/').replace(/^\.\//, '');
+	if (typeof file !== 'string') return '';
+	return file.replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
 /**
@@ -37,8 +38,8 @@ export function flattenPlaywrightReport(report, { listed = false, allowEmpty = f
 
 					tests.push({
 						file: normalizeFile(spec.file),
-						line: Number(spec.line ?? 0),
-						column: Number(spec.column ?? 0),
+						line: Number.isSafeInteger(spec.line) ? spec.line : 0,
+						column: Number.isSafeInteger(spec.column) ? spec.column : 0,
 						title: spec.title,
 						project: testCase.projectName ?? testCase.projectId,
 						status,

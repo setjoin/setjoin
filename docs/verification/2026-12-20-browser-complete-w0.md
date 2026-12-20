@@ -8,6 +8,8 @@ been made.
 
 ## Scheduled evidence on main
 
+The [local verifier](../../webmail/e2e/DOX.md#offline-nightly-review) reproduced the two-night streak from retained first attempts. It excluded the manual control.
+
 For each run, the first attempt's artifact ZIP matched GitHub's SHA-256.
 Where reports were present, we checked all six against the
 [source inventory](../../webmail/e2e/scripts/check-complete-browser-evidence.mjs)

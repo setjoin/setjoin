@@ -20,7 +20,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
-  - [e2e suite](DOX.md#e2e-suite)
+  - [e2e suite](DOX.md#e2e-suite) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api)
   - [i18n](DOX.md#i18n)
   - [App/feature gating](DOX.md#appfeature-gating)

@@ -250,3 +250,33 @@ test('read-only replay keeps the source files and never writes a hosted step sum
 	assert.deepEqual(fs.readFileSync(file), original);
 	assert.equal(fs.existsSync(summary), false);
 });
+
+test('matrix duration must cover the observed span of all six phases', (t) => {
+	const sample = week(t);
+	change(sample, 6, 'meet', (r) => { r.stats.startTime = '2026-12-06T04:21:00.000Z'; });
+	held(sample.check(), 1, 6, 'invalid-timing');
+});
+
+test('successful rows retain their exact artifact identities without requiring a current checkout', (t) => {
+	const { runs, check } = week(t);
+	runs.reverse();
+	const result = check();
+	assert.equal(result.status, 0, result.stderr);
+	const { nights } = JSON.parse(result.stdout);
+	assert.equal(nights[0].run, runs[6].html_url);
+	assert.equal(nights[0].revision, runs[6].head_sha);
+	assert.equal(nights[0].artifactId, runs[6].artifact_id);
+	assert.equal(nights[0].zipSha256, runs[6].zip_sha256);
+});
+
+test('incomplete source locations cannot become valid test identities through type coercion', (t) => {
+	const sample = week(t);
+	change(sample, 2, 'ca', (r) => { delete r.suites[0].specs[0].file; });
+	change(sample, 3, 'main', (r) => { r.suites[0].specs[0].file = null; });
+	change(sample, 4, 'csp', (r) => { r.suites[0].specs[0].file = {}; });
+	change(sample, 5, 'meet', (r) => { r.suites[0].specs[0].line = true; });
+	change(sample, 6, 'onboarding', (r) => { r.suites[0].specs[0].column = '1'; });
+	const result = sample.check();
+	held(result, 1, 2, 'invalid-phase:ca');
+	assert.ok(JSON.parse(result.stdout).nights.slice(1, 6).every((n) => n.reason?.startsWith('invalid-phase:')));
+});

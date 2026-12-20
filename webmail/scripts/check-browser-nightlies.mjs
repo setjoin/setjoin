@@ -55,7 +55,7 @@ function phaseCounts(report, expected, phase, start, end) {
 	if (passed === 0 || (phase !== 'main' && skipped !== 0) ||
 		tests.length !== expected.expected || passed !== expected.passed || skipped !== expected.skipped ||
 		stats.expected !== passed || stats.skipped !== skipped) return null;
-	return { passed, skipped };
+	return { passed, skipped, began, ended: began + stats.duration };
 }
 
 function inspect(root, date, runs, duplicates) {
@@ -92,12 +92,18 @@ function inspect(root, date, runs, duplicates) {
 			return { ...night, reason: 'invalid-timing' };
 		}
 		const phases = {};
+		let first = Infinity;
+		let last = -Infinity;
 		for (const phase of PHASES) {
 			const counts = phaseCounts(read(phase), verdict.phases[phase], phase, start, start + elapsed);
 			if (!counts) return { ...night, reason: 'invalid-phase:' + phase };
-			phases[phase] = counts;
+			first = Math.min(first, counts.began);
+			last = Math.max(last, counts.ended);
+			phases[phase] = { passed: counts.passed, skipped: counts.skipped };
 		}
-		return { ...night, matrixSeconds, phases };
+		// The runner records wall time in whole seconds, Playwright in milliseconds.
+		if (last - first >= (matrixSeconds + 1) * 1000) return { ...night, reason: 'invalid-timing' };
+		return { ...night, artifactId: run.artifact_id, zipSha256: run.zip_sha256, matrixSeconds, phases };
 	} catch {
 		return { ...night, reason: 'invalid-artifact' };
 	}

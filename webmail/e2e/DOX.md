@@ -66,6 +66,51 @@ gate and is intentionally absent from the default protocol `all` lane. Use
 `scripts/dev/e2e.sh link-protect` only with its explicit credentials; the local
 `scripts/dev/e2e.sh link-protect-local` lane covers the in-process token contract.
 
+## Offline nightly review
+
+Use the [nightly checker](../scripts/check-browser-nightlies.mjs) to
+recount the seven UTC dates ending on the date you supply. Run from
+`webmail/` with Node 26. The command reads local files and prints JSON.
+It never starts a browser, contacts a service, changes branch protection
+or records an administrator decision.
+
+```sh
+npm run --silent test:e2e:nightlies -- 2026-12-20 /private/archive/runs.json
+```
+
+Use a **trusted index** recorded when the original artifacts were verified.
+The checker rechecks extracted files. It cannot authenticate an arbitrary
+index or recreate the source inventory from summaries. Keep the index
+independent of the reports. Before indexing, verify the ZIP digest against
+its published metadata and bind the artifact, revision and first attempt
+to the same run. Keep the source-bound verdict from that revision.
+
+- Store `runs.json` as an array of the original run records. Retain `id`,
+  `html_url`, `path`, `event`, `head_branch`, `head_sha`, `run_attempt`,
+  `status`, `conclusion`, `created_at`, `run_started_at` and `updated_at`.
+  Include failures and incomplete runs. Group by UTC creation date even
+  when execution finishes after midnight.
+- For each success retain numeric `artifact_id`, `zip_sha256` in
+  `sha256:<64 lowercase hex digits>` form and a `files` object. Its keys
+  are the six phase names, `verdict` and `timing`. Each value is the
+  lowercase SHA-256 of that exact JSON member, without a prefix.
+- Put those eight files in `<id>/` next to `runs.json`, such as
+  `50609923462/main.json`. Keep original bytes and filenames. Omit
+  traces, credentials and screenshots. Keep the archive private.
+
+Only the first attempt of the scheduled `browser-complete.yml` workflow
+on Setjoin's `main` can count. The budget applies to the entire workflow,
+from `run_started_at` to the completed attempt's `updated_at`. The
+matrix time in `timing.json` is a separate value. A gap, ambiguous night,
+failed run, missing or mismatched report, retry or overrun resets the
+streak. Declared main skips remain separate from passes.
+
+Exit 1 means hold. Exit 2 means invalid arguments or an unreadable index.
+Exit 0 means seven qualifying nights are ready for administrator review.
+The [dated W0 record](../../docs/verification/2026-12-20-browser-complete-w0.md)
+shows a week with a broken streak. Run `npm run test:e2e:selftest` to
+exercise positive and negative cases before browser discovery.
+
 ## Project routing — tags, not skips
 
 Tag the top-level describe: `@user` runs only under `chromium` (alice storageState, serial), `@user-parallel` runs only under `user-parallel` (`fullyParallel: true`, per-worker `e2e-w0`..`e2e-w3` storageState via `workerUser`), `@admin` only under `admin-chromium` (admin storageState); untagged runs under BOTH `chromium` and `admin-chromium` (shared surfaces: smoke, a11y, csp, welcome-tour). Routing is `grep` / `grepInvert` in `playwright.config.ts`. Do NOT use body-level `test.skip(project…)` — a skipped test still executes `beforeEach` (logins, psql arranges) and that concurrency corrupted shared fixtures for months. Keep specs that depend on Alice's fixed seeded inbox rows, `setFeature()` global toggles, shared/delegated state, or `*-chromium.png` snapshot baselines on `@user` (`chromium`); migrate only stateless or self-seeding worker-isolated specs to `@user-parallel`.
