@@ -601,3 +601,178 @@ async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), 
         Err(p) => std::panic::resume_unwind(p),
     }
 }
+
+/// Issue #864: exercise `setjoin_calendar::contacts::write_contact` directly
+/// across `Insert`, `Upsert`, failed atomic `Replace`, and successful `Replace`
+/// so the public DB helper has full changed-line coverage and verified rollback.
+#[tokio::test]
+async fn contacts_db_write_contact_modes_and_atomic_replace() -> Result<(), common::BoxError> {
+    use setjoin_calendar::contacts::{write_contact, ContactWriteMode, NewContact};
+    use setjoin_conformance::{fixture, harness::Db};
+
+    let Some(db) = Db::for_case("contacts-db-write-modes-864") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "cnt-db-write-864").await?;
+    let book_id: i64 = owner
+        .query_one(
+            "INSERT INTO addressbooks (mailbox_id, name, is_default) \
+             VALUES ($1, 'DB Modes 864', true) RETURNING id",
+            &[&a.mailbox],
+        )
+        .await?
+        .get(0);
+    let exec = common::patient_exec(db.app.as_deref().ok_or("DB_APP_DSN required")?, 4)?;
+    let worker = Some(common::patient_worker(
+        db.worker.as_deref().ok_or("DB_WORKER_DSN required")?,
+        1,
+    )?);
+    let tx_factory = common::tx_factory_with(&exec, &worker);
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("host", "mail.test".parse()?);
+        headers.insert("origin", "http://mail.test".parse()?);
+        let token = common::recovery_token(a.user);
+        headers.insert("authorization", format!("Bearer {token}").parse()?);
+        let auth = setjoin_authz::authorize_request(
+            &exec,
+            &common::recovery_keys(),
+            "mailserver",
+            &headers,
+            "http",
+        )
+        .await
+        .ok_or("verified actor")?;
+        let user = tx_factory
+            .mint_user_from_authorized(&auth, "127.0.0.1")
+            .await
+            .map_err(|e| common::BoxError::from(e.to_string()))?;
+
+        let make = |name: &'static str, bday: Option<&'static str>| NewContact {
+            uid: "u-db-864",
+            display_name: name,
+            first_name: "DB",
+            last_name: "Mode",
+            company: "",
+            job_title: "",
+            emails: "[]",
+            phones: "[]",
+            urls: "[]",
+            instant_msgs: "[]",
+            addresses: "[]",
+            notes: "",
+            birthday: bday,
+            anniversary: None,
+        };
+
+        // 1. Insert seeds the original row.
+        assert_eq!(
+            write_contact(
+                &tx_factory,
+                &user,
+                a.mailbox,
+                book_id,
+                &make("DB Orig", None),
+                ContactWriteMode::Insert,
+            )
+            .await
+            .map_err(|e| common::BoxError::from(e.message))?,
+            1
+        );
+        let orig_id: i64 = owner
+            .query_one(
+                "SELECT id FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-db-864'",
+                &[&book_id],
+            )
+            .await?
+            .get(0);
+
+        // 2. Upsert updates in place and keeps the original ID.
+        assert_eq!(
+            write_contact(
+                &tx_factory,
+                &user,
+                a.mailbox,
+                book_id,
+                &make("DB Upserted", None),
+                ContactWriteMode::Upsert,
+            )
+            .await
+            .map_err(|e| common::BoxError::from(e.message))?,
+            1
+        );
+        let upserted = owner
+            .query_one(
+                "SELECT id, display_name FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-db-864'",
+                &[&book_id],
+            )
+            .await?;
+        assert_eq!(upserted.get::<_, i64>(0), orig_id);
+        assert_eq!(upserted.get::<_, String>(1), "DB Upserted");
+
+        // 3. Failed Replace rolls back delete and keeps original ID + display_name.
+        assert!(write_contact(
+            &tx_factory,
+            &user,
+            a.mailbox,
+            book_id,
+            &make("DB Bad Replace", Some("not-a-date")),
+            ContactWriteMode::Replace,
+        )
+        .await
+        .is_err());
+        let kept = owner
+            .query_one(
+                "SELECT id, display_name FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-db-864'",
+                &[&book_id],
+            )
+            .await?;
+        assert_eq!(kept.get::<_, i64>(0), orig_id);
+        assert_eq!(kept.get::<_, String>(1), "DB Upserted");
+
+        // 4. Successful Replace swaps in a new ID.
+        assert_eq!(
+            write_contact(
+                &tx_factory,
+                &user,
+                a.mailbox,
+                book_id,
+                &make("DB Replaced", Some("1993-04-05")),
+                ContactWriteMode::Replace,
+            )
+            .await
+            .map_err(|e| common::BoxError::from(e.message))?,
+            1
+        );
+        let replaced = owner
+            .query_one(
+                "SELECT id, display_name FROM contacts WHERE addressbook_id=$1 AND vcard_uid='u-db-864'",
+                &[&book_id],
+            )
+            .await?;
+        assert_ne!(replaced.get::<_, i64>(0), orig_id);
+        assert_eq!(replaced.get::<_, String>(1), "DB Replaced");
+
+        Ok::<_, common::BoxError>(())
+    });
+    let result = futures_util::FutureExt::catch_unwind(result).await;
+    owner
+        .execute(
+            "DELETE FROM jmap_changes_journal WHERE mailbox_id=$1",
+            &[&a.mailbox],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM addressbooks WHERE mailbox_id=$1",
+            &[&a.mailbox],
+        )
+        .await?;
+    common::remove_blob_account(&owner, &a).await?;
+    match result {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
