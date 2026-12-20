@@ -43,7 +43,11 @@ def declaration(words):
         words = ["create", *words[3:]]
     if len(words) < 3:
         return "", ""
-    if words[0] in ("create", "alter") and words[1] in ("policy", "function", "procedure"):
+    if words[0] in ("create", "alter") and words[1] in (
+        "policy",
+        "function",
+        "procedure",
+    ):
         name = words[4] if words[3:4] == ["."] else words[2]
         return words[1], ident(name)
     return "", ""
@@ -102,7 +106,9 @@ def scan(paths, exemptions):
             if name in exemptions.get(path.name, ()):
                 continue
             label = f" ({name})" if name else ""
-            failures.append(f"{path}:{line}{label}: active assignment filter without JIT gate")
+            failures.append(
+                f"{path}:{line}{label}: active assignment filter without JIT gate"
+            )
     return failures
 
 

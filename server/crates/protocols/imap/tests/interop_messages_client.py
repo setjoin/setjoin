@@ -2,6 +2,7 @@
 """Third-party IMAP client (CPython imaplib) for the message commands (#344),
 run inside the owned interop image against the plaintext Rust socket. Prints one
 JSON object. argv: plain_port."""
+
 import imaplib
 import json
 import sys
@@ -11,7 +12,9 @@ out = {}
 
 
 def text(items):
-    return [i.decode() if isinstance(i, bytes) else repr(i) for i in items if i is not None]
+    return [
+        i.decode() if isinstance(i, bytes) else repr(i) for i in items if i is not None
+    ]
 
 
 def esearch(c):

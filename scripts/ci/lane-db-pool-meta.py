@@ -490,83 +490,91 @@ def render_reset_sql(meta: dict) -> str:
     ]
 
     if domain_ids:
-        lines.extend([
-            "",
-            "  -- Remove test-created throwaway rows from public.domains",
-            "  -- (e.g. mk_account's mk.test) while preserving template seed rows;",
-            "  -- exact seed verification below still catches updates/deletes to",
-            "  -- template seed domain(s).",
-            "  IF EXISTS (",
-            f"    SELECT 1 FROM public.domains WHERE id <> ALL({domain_id_array})",
-            "  ) THEN",
-            "    SET LOCAL session_replication_role = 'replica';",
-            f"    DELETE FROM public.domains WHERE id <> ALL({domain_id_array});",
-            "    RESET session_replication_role;",
-            "  END IF;",
-        ])
+        lines.extend(
+            [
+                "",
+                "  -- Remove test-created throwaway rows from public.domains",
+                "  -- (e.g. mk_account's mk.test) while preserving template seed rows;",
+                "  -- exact seed verification below still catches updates/deletes to",
+                "  -- template seed domain(s).",
+                "  IF EXISTS (",
+                f"    SELECT 1 FROM public.domains WHERE id <> ALL({domain_id_array})",
+                "  ) THEN",
+                "    SET LOCAL session_replication_role = 'replica';",
+                f"    DELETE FROM public.domains WHERE id <> ALL({domain_id_array});",
+                "    RESET session_replication_role;",
+                "  END IF;",
+            ]
+        )
 
     if seed_rows:
-        lines.extend([
-            "",
-            "  FOR v_rec IN",
-            "    SELECT tbl, expected_cnt, expected_xor, expected_sum",
-            "    FROM (VALUES",
-            ",\n".join(seed_rows),
-            "    ) AS s(tbl, expected_cnt, expected_xor, expected_sum)",
-            "  LOOP",
-            "    EXECUTE format(",
-            "      'SELECT count(*), '",
-            "      || 'coalesce(bit_xor(hashtextextended(t::text, 1)), 0), '",
-            "      || 'coalesce(sum(hashtextextended(t::text, 2)), 0)::text '",
-            "      || 'FROM %s t',",
-            "      v_rec.tbl",
-            "    ) INTO v_cnt, v_xor, v_sum;",
-            "    IF v_cnt <> v_rec.expected_cnt",
-            "      OR v_xor <> v_rec.expected_xor",
-            "      OR v_sum <> v_rec.expected_sum",
-            "    THEN",
-            "      RAISE EXCEPTION",
-            (
-                "        'pool_reset_drift: seed table % drifted "
-                "(rows % vs %, xor % vs %, sum % vs %)',"
-            ),
-            "        v_rec.tbl, v_cnt, v_rec.expected_cnt,",
-            "        v_xor, v_rec.expected_xor, v_sum, v_rec.expected_sum;",
-            "    END IF;",
-            "  END LOOP;",
-        ])
+        lines.extend(
+            [
+                "",
+                "  FOR v_rec IN",
+                "    SELECT tbl, expected_cnt, expected_xor, expected_sum",
+                "    FROM (VALUES",
+                ",\n".join(seed_rows),
+                "    ) AS s(tbl, expected_cnt, expected_xor, expected_sum)",
+                "  LOOP",
+                "    EXECUTE format(",
+                "      'SELECT count(*), '",
+                "      || 'coalesce(bit_xor(hashtextextended(t::text, 1)), 0), '",
+                "      || 'coalesce(sum(hashtextextended(t::text, 2)), 0)::text '",
+                "      || 'FROM %s t',",
+                "      v_rec.tbl",
+                "    ) INTO v_cnt, v_xor, v_sum;",
+                "    IF v_cnt <> v_rec.expected_cnt",
+                "      OR v_xor <> v_rec.expected_xor",
+                "      OR v_sum <> v_rec.expected_sum",
+                "    THEN",
+                "      RAISE EXCEPTION",
+                (
+                    "        'pool_reset_drift: seed table % drifted "
+                    "(rows % vs %, xor % vs %, sum % vs %)',"
+                ),
+                "        v_rec.tbl, v_cnt, v_rec.expected_cnt,",
+                "        v_xor, v_rec.expected_xor, v_sum, v_rec.expected_sum;",
+                "    END IF;",
+                "  END LOOP;",
+            ]
+        )
 
     if seq_rows:
-        lines.extend([
-            "",
-            "  FOR v_seq IN",
-            "    SELECT s.schemaname, s.sequencename, e.exp_val, e.start_val",
-            "    FROM (VALUES",
-            ",\n".join(seq_rows),
-            "    ) AS e(schemaname, sequencename, exp_val, start_val)",
-            "    JOIN pg_sequences s",
-            "      ON s.schemaname = e.schemaname AND s.sequencename = e.sequencename",
-            "    WHERE s.last_value IS DISTINCT FROM e.exp_val",
-            "  LOOP",
-            "    IF v_seq.exp_val IS NULL THEN",
-            "      PERFORM setval(",
-            "        format('%I.%I', v_seq.schemaname, v_seq.sequencename),",
-            "        v_seq.start_val, false",
-            "      );",
-            "    ELSE",
-            "      PERFORM setval(",
-            "        format('%I.%I', v_seq.schemaname, v_seq.sequencename),",
-            "        v_seq.exp_val, true",
-            "      );",
-            "    END IF;",
-            "  END LOOP;",
-        ])
+        lines.extend(
+            [
+                "",
+                "  FOR v_seq IN",
+                "    SELECT s.schemaname, s.sequencename, e.exp_val, e.start_val",
+                "    FROM (VALUES",
+                ",\n".join(seq_rows),
+                "    ) AS e(schemaname, sequencename, exp_val, start_val)",
+                "    JOIN pg_sequences s",
+                "      ON s.schemaname = e.schemaname AND s.sequencename = e.sequencename",
+                "    WHERE s.last_value IS DISTINCT FROM e.exp_val",
+                "  LOOP",
+                "    IF v_seq.exp_val IS NULL THEN",
+                "      PERFORM setval(",
+                "        format('%I.%I', v_seq.schemaname, v_seq.sequencename),",
+                "        v_seq.start_val, false",
+                "      );",
+                "    ELSE",
+                "      PERFORM setval(",
+                "        format('%I.%I', v_seq.schemaname, v_seq.sequencename),",
+                "        v_seq.exp_val, true",
+                "      );",
+                "    END IF;",
+                "  END LOOP;",
+            ]
+        )
 
-    lines.extend([
-        "END",
-        "$pool_reset$;",
-        "",
-    ])
+    lines.extend(
+        [
+            "END",
+            "$pool_reset$;",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 

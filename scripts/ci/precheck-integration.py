@@ -530,8 +530,7 @@ def selftest():
             '#[path = "startup.rs"]\nmod startup;\n'
         ),
         gw_dir + "platform_dns.rs": (
-            "mod common;\nmod dns_checks;\n"
-            '#[path = "wire_checks.rs"]\nmod checks;\n'
+            'mod common;\nmod dns_checks;\n#[path = "wire_checks.rs"]\nmod checks;\n'
         ),
         gw_dir + "dns_checks.rs": "pub fn check() {}\n",
         gw_dir + "wire_checks.rs": "pub fn verify() {}\n",
@@ -540,7 +539,8 @@ def selftest():
         gw_dir
         + "assets/dispatch.rs": 'use crate::common;\nconst D: &str = "tests/static_helpers/cases.rs";\n',
         gw_dir + "identity_self_service.rs": "use crate::common;\n",
-        gw_dir + "fixture_user.rs": 'use crate::wire_checks;\ninclude_str!("fixtures/request.json");\n',
+        gw_dir
+        + "fixture_user.rs": 'use crate::wire_checks;\ninclude_str!("fixtures/request.json");\n',
         gw_dir + "startup.rs": "use crate::{common, f16_http};\n",
         gw_dir + "f16_http.rs": "pub fn setup() {}\n",
         gw_dir + "support/wire.rs": "use crate::f16_http;\n",

@@ -34,7 +34,14 @@ from typing import Any
 from edge_routes import CATALOG, load_routes
 
 EXCLUDED_LISTENERS = frozenset({"control", "asrbot", "fedharness", "acme"})
-EXCLUDED_PROTOCOL_PREFIXES = ("/jmap", "/dav", "/caldav", "/carddav", "/.well-known", "/mcp")
+EXCLUDED_PROTOCOL_PREFIXES = (
+    "/jmap",
+    "/dav",
+    "/caldav",
+    "/carddav",
+    "/.well-known",
+    "/mcp",
+)
 GATEWAY_LIVENESS_OPERATIONS = frozenset({"GET /healthz", "GET /_gateway/healthz"})
 HTTP_METHODS = ("get", "post", "put", "delete", "patch", "head", "options")
 
@@ -49,7 +56,9 @@ LEGACY_FETCH_CALL_RE = re.compile(
 )
 
 
-def load_yaml_via_breaking(root: pathlib.Path, spec_path: pathlib.Path) -> dict[str, Any]:
+def load_yaml_via_breaking(
+    root: pathlib.Path, spec_path: pathlib.Path
+) -> dict[str, Any]:
     helper = root / "scripts" / "guards" / "check-edge-contract-breaking.py"
     spec = importlib.util.spec_from_file_location("edge_breaking_helper", str(helper))
     if spec is None or spec.loader is None:
@@ -159,7 +168,10 @@ def scan_webmail_bindings(
                 names = {name.strip() for name in import_match.group(1).split(",")}
                 client_names.update(names & {"edgeClient", "adminEdgeClient"})
                 if "createEdgeClient" in names:
-                    client_names.update(decl.group(1) for decl in CREATE_EDGE_CLIENT_DECL_RE.finditer(text))
+                    client_names.update(
+                        decl.group(1)
+                        for decl in CREATE_EDGE_CLIENT_DECL_RE.finditer(text)
+                    )
             if client_names:
                 call_re = re.compile(
                     r"\b(?:"
@@ -191,15 +203,27 @@ def scan_webmail_bindings(
 def verify_git_ref(repo_root: pathlib.Path, diff_base: str) -> str:
     try:
         return subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--end-of-options", f"{diff_base}^{{commit}}"],
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                f"{diff_base}^{{commit}}",
+            ],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
     except subprocess.CalledProcessError as exc:
-        raise ValueError(f"cannot resolve --diff-base '{diff_base}' to a git commit") from exc
+        raise ValueError(
+            f"cannot resolve --diff-base '{diff_base}' to a git commit"
+        ) from exc
 
 
-def git_show_optional(repo_root: pathlib.Path, diff_base: str, rel_path: str) -> str | None:
+def git_show_optional(
+    repo_root: pathlib.Path, diff_base: str, rel_path: str
+) -> str | None:
     check = subprocess.run(
         ["git", "-C", str(repo_root), "cat-file", "-e", f"{diff_base}:{rel_path}"],
         stderr=subprocess.DEVNULL,
@@ -221,7 +245,8 @@ def changed_routes(
         current = [dict(row, scope="-") for row in current]
     previous = extract_contractable_routes(base)
     return {
-        key for key, rows in extract_contractable_routes(current).items()
+        key
+        for key, rows in extract_contractable_routes(current).items()
         if previous.get(key) != rows
     }
 
@@ -280,9 +305,13 @@ def main() -> int:
 
     covered = sorted(contractable_keys & openapi_ops)
     gateway_liveness = sorted(GATEWAY_LIVENESS_OPERATIONS & openapi_ops)
-    unaccounted_openapi = sorted(openapi_ops - contractable_keys - GATEWAY_LIVENESS_OPERATIONS)
+    unaccounted_openapi = sorted(
+        openapi_ops - contractable_keys - GATEWAY_LIVENESS_OPERATIONS
+    )
     uncovered = sorted(contractable_keys - openapi_ops)
-    webmail_bound, legacy_regressions = scan_webmail_bindings(args.webmail_src, openapi_ops)
+    webmail_bound, legacy_regressions = scan_webmail_bindings(
+        args.webmail_src, openapi_ops
+    )
 
     if args.write_baseline:
         if legacy_regressions:
@@ -320,7 +349,10 @@ def main() -> int:
         return 0
 
     if not args.ratchet.exists():
-        print(f"EDGE-CONTRACT-RATCHET-FAIL: missing ratchet file {args.ratchet}", file=sys.stderr)
+        print(
+            f"EDGE-CONTRACT-RATCHET-FAIL: missing ratchet file {args.ratchet}",
+            file=sys.stderr,
+        )
         return 1
 
     ratchet = json.loads(args.ratchet.read_text(encoding="utf-8"))
@@ -333,7 +365,9 @@ def main() -> int:
     errors: list[str] = []
 
     if len(covered) < floor:
-        errors.append(f"covered contractable routes regressed: {len(covered)} < floor {floor}")
+        errors.append(
+            f"covered contractable routes regressed: {len(covered)} < floor {floor}"
+        )
     for route in sorted((previous_covered & contractable_keys) - set(covered)):
         errors.append(f"previously covered route dropped out of EdgeContract: {route}")
     for route in sorted(previous_liveness - set(gateway_liveness)):
@@ -344,7 +378,9 @@ def main() -> int:
         )
 
     for route in sorted(set(uncovered) - legacy_ceiling):
-        errors.append(f"new non-JMAP/non-DAV route lacks OpenAPI 3.1 EdgeContract entry: {route}")
+        errors.append(
+            f"new non-JMAP/non-DAV route lacks OpenAPI 3.1 EdgeContract entry: {route}"
+        )
 
     if len(webmail_bound) < webmail_floor:
         errors.append(
@@ -361,7 +397,9 @@ def main() -> int:
 
         # Enforce monotonic ratchet file evolution against diff-base when ratchet exists on base.
         try:
-            ratchet_rel = args.ratchet.resolve().relative_to(repo_root.resolve()).as_posix()
+            ratchet_rel = (
+                args.ratchet.resolve().relative_to(repo_root.resolve()).as_posix()
+            )
         except ValueError:
             ratchet_rel = "config/edge-contract-ratchet.json"
         base_ratchet_raw = git_show_optional(repo_root, commit, ratchet_rel)
@@ -385,7 +423,10 @@ def main() -> int:
                 )
 
     if errors:
-        print(f"EDGE-CONTRACT-RATCHET-FAIL: {len(errors)} ratchet violation(s):", file=sys.stderr)
+        print(
+            f"EDGE-CONTRACT-RATCHET-FAIL: {len(errors)} ratchet violation(s):",
+            file=sys.stderr,
+        )
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1

@@ -655,7 +655,9 @@ def extract_live_catalog_roots_from_sql(
             found_qual = True
         if not found_qual and alias is None:
             known_cols = set(tables.get(tname, {}).keys())
-            bare_sel = re.search(r"\bSELECT\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", select_clause, re.I)
+            bare_sel = re.search(
+                r"\bSELECT\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", select_clause, re.I
+            )
             if bare_sel:
                 col = bare_sel.group(1).lower()
                 if col in known_cols or not known_cols:
@@ -663,7 +665,9 @@ def extract_live_catalog_roots_from_sql(
     return roots
 
 
-def _find_latest_migration_with_function(schema_dir: Path, func_name: str) -> Optional[Path]:
+def _find_latest_migration_with_function(
+    schema_dir: Path, func_name: str
+) -> Optional[Path]:
     """Return the latest forward migration defining `func_name()`."""
     header_re = re.compile(
         r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+"

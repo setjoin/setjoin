@@ -85,7 +85,10 @@ class API:
                         "schemaVersion": SCHEMA_LATEST,
                         "sourceReleaseId": "2026.8.1",
                         "counts": {
-                            "users": 1, "mailboxes": 1, "blobs": 1, "blobBytes": len(BLOB)
+                            "users": 1,
+                            "mailboxes": 1,
+                            "blobs": 1,
+                            "blobBytes": len(BLOB),
                         },
                         "representativeIds": ["blob:" + HASH, "user:7", "mailbox:17"],
                     }
@@ -332,9 +335,7 @@ def validate_output(result, api, envelope, *, creating=False, error=None):
     base = "/operator/backup/"
     expected = [private_request("GET", base + "context", token=TOKEN)]
     if creating:
-        expected.extend(
-            [request("backup", write=True), request("backup/list")]
-        )
+        expected.extend([request("backup", write=True), request("backup/list")])
     if error is not None:
         assert result.returncode == 2 and not result.stdout, (
             "invalid recovery set accepted"
@@ -423,10 +424,13 @@ def restore_export(dsn, root, original, data, listing):
     assert canonical_snapshot(dsn) == original, (
         "dump does not contain the exported snapshot"
     )
-    assert sql(
-        dsn,
-        "SELECT pg_catalog.obj_description('public.schema_migrations'::regclass, 'pg_class')",
-    ) == "setjoin.schema.v1.771"
+    assert (
+        sql(
+            dsn,
+            "SELECT pg_catalog.obj_description('public.schema_migrations'::regclass, 'pg_class')",
+        )
+        == "setjoin.schema.v1.771"
+    )
 
 
 def create(binary, dsn):
@@ -457,7 +461,10 @@ def create(binary, dsn):
             ]
             assert s3.objects == gateway and not s3.requests
             api.requests.clear()
-            sql(dsn, "COMMENT ON TABLE public.schema_migrations IS 'setjoin.schema.v1.771'")
+            sql(
+                dsn,
+                "COMMENT ON TABLE public.schema_migrations IS 'setjoin.schema.v1.771'",
+            )
             result = invoke(binary, root, api, s3, dsn=dsn)
             (key,) = [k for k in s3.objects if k.endswith("/manifest.json")]
             manifest = json.loads(s3.objects[key])["manifest"]
@@ -601,8 +608,13 @@ def record_proof(binary):
             "targetId": "isolated-rehearsal",
             "checks": dict.fromkeys(
                 [
-                    "isolated", "schema", "login", "mail", "blob",
-                    "protectedConfig", "productionEndpointsAbsent",
+                    "isolated",
+                    "schema",
+                    "login",
+                    "mail",
+                    "blob",
+                    "protectedConfig",
+                    "productionEndpointsAbsent",
                 ],
                 True,
             ),
@@ -613,7 +625,14 @@ def record_proof(binary):
         def submit():
             path.write_text(json.dumps(proof))
             return subprocess.run(
-                [binary, "backup", "record-restore-proof", "--json", "--file", str(path)],
+                [
+                    binary,
+                    "backup",
+                    "record-restore-proof",
+                    "--json",
+                    "--file",
+                    str(path),
+                ],
                 env={
                     "MAILCTL_TOKEN": TOKEN,
                     "SETJOIN_CONTROL_SOCKET": api.socket,

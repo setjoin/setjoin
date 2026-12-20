@@ -27,7 +27,11 @@ HOST_ADAPTERS = {
     "setjoin-admin-adapters": "crates/admin-adapters",
 }
 ADAPTER_CONSUMERS = {
-    "setjoin-worker-adapters": {"setjoind", "setjoin-http-adapters", "setjoin-admin-adapters"},
+    "setjoin-worker-adapters": {
+        "setjoind",
+        "setjoin-http-adapters",
+        "setjoin-admin-adapters",
+    },
     "setjoin-http-adapters": {"setjoind", "setjoin-admin-adapters"},
     "setjoin-admin-adapters": {"setjoind"},
 }
@@ -415,7 +419,9 @@ def edge_contract_dependencies(
         return candidates
 
     confirmed: set[str] = set()
-    for target, host in compilation_configurations(target_selectors, host_selectors, root):
+    for target, host in compilation_configurations(
+        target_selectors, host_selectors, root
+    ):
         reachable, _, _ = walk_edge_contract(origin, nodes, packages, target, host)
         confirmed.update(reachable & candidates)
         if confirmed == candidates:
@@ -488,7 +494,9 @@ try:
             errors.append(f"retired front door: {pkg_name}")
         for adapter, directory in HOST_ADAPTERS.items():
             if (pkg_name == adapter) != (pkg_manifest_dir == root / directory):
-                errors.append(f"adapter location mismatch: {adapter} belongs in {directory}")
+                errors.append(
+                    f"adapter location mismatch: {adapter} belongs in {directory}"
+                )
         is_domain = pkg_manifest_dir.is_relative_to(root / "crates/domains")
         pg_keys = {
             dep.get("rename") or dep["name"]
@@ -510,9 +518,14 @@ try:
             if path and pathlib.Path(path).resolve() not in workspace_paths:
                 errors.append(f"non-workspace path: {pkg_name} -> {dependency['name']}")
             dep_name = dependency["name"]
-            if dep_name in ADAPTER_CONSUMERS and pkg_name not in ADAPTER_CONSUMERS[dep_name]:
+            if (
+                dep_name in ADAPTER_CONSUMERS
+                and pkg_name not in ADAPTER_CONSUMERS[dep_name]
+            ):
                 if not (pkg_name == "setjoin-auth" and dependency["kind"] == "dev"):
-                    errors.append(f"host adapter dependency forbidden: {pkg_name} -> {dep_name}")
+                    errors.append(
+                        f"host adapter dependency forbidden: {pkg_name} -> {dep_name}"
+                    )
             if is_domain and dep_name in ("deadpool-postgres", "deadpool"):
                 errors.append(
                     "forbidden pool dependency in domain crate: "
@@ -686,9 +699,13 @@ try:
             # Resolve optional edges absent from the default graph. Keep the
             # existing family checks on their original resolution.
             edge_metadata = json.loads(
-                subprocess.check_output([*command, "--all-features"], cwd=root, text=True)
+                subprocess.check_output(
+                    [*command, "--all-features"], cwd=root, text=True
+                )
             )
-            edge_nodes = {node["id"]: node for node in edge_metadata["resolve"]["nodes"]}
+            edge_nodes = {
+                node["id"]: node for node in edge_metadata["resolve"]["nodes"]
+            }
             edge_packages = {
                 package["id"]: package for package in edge_metadata["packages"]
             }

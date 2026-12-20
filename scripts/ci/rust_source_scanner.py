@@ -20,7 +20,16 @@ ITEM_HEADER_RE = re.compile(
     r"(?:fn|impl|trait|struct|enum|union|type)\b"
 )
 MACRO_RULES_NAME_RE = re.compile(r"(?:r#)?[^\W\d]\w*")
-EXPRESSION_KEYWORDS = {"become", "break", "if", "in", "match", "return", "while", "yield"}
+EXPRESSION_KEYWORDS = {
+    "become",
+    "break",
+    "if",
+    "in",
+    "match",
+    "return",
+    "while",
+    "yield",
+}
 
 
 def _is_ident_char(ch: str) -> bool:

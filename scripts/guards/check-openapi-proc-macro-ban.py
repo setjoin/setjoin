@@ -54,6 +54,7 @@ RS_PATTERN = re.compile(
 
 def strip_rust_comments_preserve_lines(text: str) -> str:
     """Strip /* ... */ and // ... comments while preserving line numbers."""
+
     # Replace block comments with equivalent newlines so line numbers stay exact.
     def _block_repl(match: re.Match[str]) -> str:
         return "\n" * match.group(0).count("\n")
@@ -171,7 +172,10 @@ def main() -> int:
     args = parser.parse_args()
     root = args.root.resolve()
     if not root.is_dir():
-        print(f"OPENAPI-PROC-MACRO-BAN-FAIL: root directory not found: {root}", file=sys.stderr)
+        print(
+            f"OPENAPI-PROC-MACRO-BAN-FAIL: root directory not found: {root}",
+            file=sys.stderr,
+        )
         return 2
 
     files_scanned, violations = scan_root(root)

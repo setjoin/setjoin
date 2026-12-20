@@ -234,7 +234,10 @@ _WS_MAGIC = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 def _origin_header(traffic, name):
     scheme = "https" if name == "https" else "http"
-    return f"127.0.0.1:{traffic.ports[name]}", f"{scheme}://127.0.0.1:{traffic.ports[name]}"
+    return (
+        f"127.0.0.1:{traffic.ports[name]}",
+        f"{scheme}://127.0.0.1:{traffic.ports[name]}",
+    )
 
 
 def _recv_exact(sock, buf, size):
@@ -403,7 +406,10 @@ class _WsClient:
     def attach(self, scopes, request_id):
         self.send_json({"@type": "ScopeAttach", "id": request_id, "scopes": scopes})
         return self.wait_for(
-            lambda f: f.get("@type") == "ScopeAttachResponse" and f.get("requestId") == request_id
+            lambda f: (
+                f.get("@type") == "ScopeAttachResponse"
+                and f.get("requestId") == request_id
+            )
         )
 
     def drain_until_closed(self, timeout=45):
@@ -510,7 +516,13 @@ class _SseClient:
                     return
             except TimeoutError:
                 continue
-            except (EOFError, ConnectionResetError, BrokenPipeError, OSError, http.client.HTTPException):
+            except (
+                EOFError,
+                ConnectionResetError,
+                BrokenPipeError,
+                OSError,
+                http.client.HTTPException,
+            ):
                 return
         raise AssertionError("SSE stream stayed open after old process exited")
 
@@ -528,7 +540,9 @@ class _SseClient:
 class SyncContinuity:
     """Verify authenticated member and mailbox-less guest SSE/WS sync across handoff."""
 
-    def __init__(self, member_email, member_password, guest_email, guest_password, guest_user_id):
+    def __init__(
+        self, member_email, member_password, guest_email, guest_password, guest_user_id
+    ):
         self.member_creds = {"email": member_email, "password": member_password}
         self.guest_creds = {"email": guest_email, "password": guest_password}
         self.guest_user_id = int(guest_user_id)
@@ -544,7 +558,12 @@ class SyncContinuity:
         self.msg2 = None
         self.msg3 = None
         self.connections = 0
-        self.wakeups = {"memberBefore": 0, "guestBefore": 0, "memberAfter": 0, "guestAfter": 0}
+        self.wakeups = {
+            "memberBefore": 0,
+            "guestBefore": 0,
+            "memberAfter": 0,
+            "guestAfter": 0,
+        }
         self.guest_mailbox_denied = False
         self.sse_reconnected = False
 
@@ -566,7 +585,9 @@ class SyncContinuity:
 
     def _sse(self, traffic, path, token, last_event_id=None):
         self.connections += 1
-        return _SseClient(traffic, self.scheme, path, token, last_event_id=last_event_id)
+        return _SseClient(
+            traffic, self.scheme, path, token, last_event_id=last_event_id
+        )
 
     def _login(self, traffic, creds):
         status, _, doc = self._http(traffic, "POST", "/auth/login", body=creds)
@@ -623,7 +644,10 @@ class SyncContinuity:
             traffic,
             "POST",
             "/api/chat/channels",
-            body={"name": f"handoff-sync-{os.getpid()}-{int(time.time())}", "visibility": "private"},
+            body={
+                "name": f"handoff-sync-{os.getpid()}-{int(time.time())}",
+                "visibility": "private",
+            },
             token=self.member_token,
         )
         assert status == 201 and created and "channelId" in created, (status, created)
@@ -646,7 +670,9 @@ class SyncContinuity:
         assert guest_ws_status.startswith("HTTP/1.1 403 "), guest_ws_status
         self.guest_mailbox_denied = True
 
-        self.sse_guest = self._sse(traffic, "/jmap/eventsource?types=*&ping=5", self.guest_token)
+        self.sse_guest = self._sse(
+            traffic, "/jmap/eventsource?types=*&ping=5", self.guest_token
+        )
         assert self.sse_guest.status == 200, self.sse_guest.status
         time.sleep(0.25)
 
@@ -777,7 +803,11 @@ def exercise(traffic, manager, *, staged=False, sync=None):
                 manager.finish()
                 assert manager.pid() == old, "staging restarted the service"
                 assert descriptors(old, traffic.ports) == original
-                during_sync = pool.submit(sync.commit_during_handoff, traffic) if sync is not None else None
+                during_sync = (
+                    pool.submit(sync.commit_during_handoff, traffic)
+                    if sync is not None
+                    else None
+                )
             else:
                 # The active requests keep the old process alive while the
                 # listener copies are dropped. PID 1 must still own them all.
@@ -819,7 +849,11 @@ def exercise(traffic, manager, *, staged=False, sync=None):
     sync_scheme = sync.scheme if sync is not None else None
     assert all(count == 3 for count in completed.values())
     assert all(
-        total == completed[name] + sampled[name] + drained.get(name, 0) + (sync_extra if name == sync_scheme else 0)
+        total
+        == completed[name]
+        + sampled[name]
+        + drained.get(name, 0)
+        + (sync_extra if name == sync_scheme else 0)
         for name, total in traffic.attempted.items()
     ), "not every attempted connection was verified"
     summary = {

@@ -158,7 +158,9 @@ def verify_source_pins() -> None:
     for name, want in sorted(pinned.items()):
         path = SOURCE_DIR / name
         if not path.is_file():
-            raise RuntimeError(f"pinned font source {name} is missing from {SOURCE_DIR}")
+            raise RuntimeError(
+                f"pinned font source {name} is missing from {SOURCE_DIR}"
+            )
         got = sha256(path)
         if got != want:
             raise RuntimeError(

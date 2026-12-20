@@ -2,6 +2,7 @@
 """Third-party IMAP client (CPython imaplib) for the folder, copy/move, APPEND and
 IDLE commands (#345), run inside the owned interop image against the plaintext
 Rust socket. Prints one JSON object. argv: plain_port."""
+
 import imaplib
 import json
 import sys
@@ -12,11 +13,15 @@ out = {}
 
 
 def text(items):
-    return [i.decode() if isinstance(i, bytes) else repr(i) for i in items if i is not None]
+    return [
+        i.decode() if isinstance(i, bytes) else repr(i) for i in items if i is not None
+    ]
 
 
 out["login"] = c.login("alice@imap3.test", "imap3-app-token-alice")[0]
-out["status"] = [c.status("INBOX", "(MESSAGES UNSEEN)")[0]] + text(c.status("Project", "(MESSAGES)")[1])
+out["status"] = [c.status("INBOX", "(MESSAGES UNSEEN)")[0]] + text(
+    c.status("Project", "(MESSAGES)")[1]
+)
 out["create"] = [c.create("Interop")[0]]
 out["rename"] = [c.rename("Interop", "Interop2")[0]]
 out["select_new"] = c.select("Interop2")[0]

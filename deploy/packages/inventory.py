@@ -16,28 +16,49 @@ BINARIES = {"setjoind", "mailctl", "asrbotd"}
 SCRIPTS = {
     "deploy/scripts/" + name
     for name in (
-        "install.sh", "upgrade.sh", "setjoin-lifecycle.sh", "package-postinstall.sh",
-        "lib-activation.py", "lib-livekit.sh", "lib-release-roots.sh", "lib-s3-identity.sh",
-        "yaml-config.py", "export-edge-pem.sh",
+        "install.sh",
+        "upgrade.sh",
+        "setjoin-lifecycle.sh",
+        "package-postinstall.sh",
+        "lib-activation.py",
+        "lib-livekit.sh",
+        "lib-release-roots.sh",
+        "lib-s3-identity.sh",
+        "yaml-config.py",
+        "export-edge-pem.sh",
     )
 } | {"deploy/generated/unit-catalog.sh", "scripts/reload-reducers.sh"}
-ASSETS = SCRIPTS | {
-    "scripts/provision-roles.sql",
-    "deploy/setjoind.service.template",
-    "deploy/setjoind.socket.template",
-    "deploy/config.env.sample",
-    "deploy/asrbot.env.template",
-    "deploy/livekit.yaml.template",
-    "deploy/egress.yaml.template",
-    "deploy/failover.sh.template",
-    "deploy/certbot-deploy-hook.sh.template",
-} | {
-    f"deploy/setjoin-{name}.socket.template"
-    for name in ("https", "imap", "imaps", "smtp", "smtps", "submission", "federation")
-} | {
-    f"deploy/setjoin-{name}.service.template"
-    for name in ("asr-bot", "sfu", "valkey", "egress", "funasr", "tls-export")
-} | {"deploy/setjoin-tls-export.path.template"}
+ASSETS = (
+    SCRIPTS
+    | {
+        "scripts/provision-roles.sql",
+        "deploy/setjoind.service.template",
+        "deploy/setjoind.socket.template",
+        "deploy/config.env.sample",
+        "deploy/asrbot.env.template",
+        "deploy/livekit.yaml.template",
+        "deploy/egress.yaml.template",
+        "deploy/failover.sh.template",
+        "deploy/certbot-deploy-hook.sh.template",
+    }
+    | {
+        f"deploy/setjoin-{name}.socket.template"
+        for name in (
+            "https",
+            "imap",
+            "imaps",
+            "smtp",
+            "smtps",
+            "submission",
+            "federation",
+        )
+    }
+    | {
+        f"deploy/setjoin-{name}.service.template"
+        for name in ("asr-bot", "sfu", "valkey", "egress", "funasr", "tls-export")
+    }
+    | {"deploy/setjoin-tls-export.path.template"}
+)
 MIGRATION = re.compile(r"sql/dbschema/V([0-9]+)__[A-Za-z0-9_]+\.sql")
 BASELINE = "V001__baseline.sql"
 STATIC = "static-representations.v1.json"
@@ -55,13 +76,17 @@ def calver(value):
 def fresh(obj):
     def timestamp(value):
         require(
-            re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value),
+            re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+            ),
             "expected UTC timestamp",
         )
         return datetime.fromisoformat(value)
 
     require(
-        timestamp(obj["publishedAt"]) <= datetime.now(timezone.utc) < timestamp(obj["expiresAt"]),
+        timestamp(obj["publishedAt"])
+        <= datetime.now(timezone.utc)
+        < timestamp(obj["expiresAt"]),
         "outside validity interval",
     )
 
@@ -155,8 +180,7 @@ def validate_files(release):
         "webmail/index.html",
     }
     require(
-        required <= files.keys()
-        and any(p.startswith("sql/reducers/") for p in files),
+        required <= files.keys() and any(p.startswith("sql/reducers/") for p in files),
         "incomplete package",
     )
     reviews = {}
@@ -192,12 +216,17 @@ def webmail(root, files):
     )
     remaining = {p[7:]: f for p, f in files.items() if p.startswith("webmail/")}
     del remaining["/" + STATIC]
-    require("/index.html" in remaining and remaining["/index.html"]["size"], "missing index")
+    require(
+        "/index.html" in remaining and remaining["/index.html"]["size"], "missing index"
+    )
 
     def check(name, size, sha):
         found = remaining.pop(name, None)
         require(
-            found and type(size) is int and size == found["size"] and sha == found["sha256"],
+            found
+            and type(size) is int
+            and size == found["size"]
+            and sha == found["sha256"],
             "webmail asset mismatch",
         )
 
@@ -219,7 +248,9 @@ def migrations(files, floor, reviewed):
         match = MIGRATION.fullmatch(name)
         if match:
             number = int(match[1])
-            require(0 < number < 2**31 and number not in catalog, "bad migration number")
+            require(
+                0 < number < 2**31 and number not in catalog, "bad migration number"
+            )
             catalog[number] = (name.split("/")[-1], file["sha256"])
     require(type(floor) is int and floor == 1, "bad schema floor")
     require(catalog.get(1, (None,))[0] == BASELINE, "missing canonical baseline")
@@ -234,7 +265,8 @@ def migrations(files, floor, reviewed):
         review = reviewed.get(name)
         fields(review, "sha256 impact")
         require(
-            review["sha256"] == sha and review["impact"] in ("additive", "major", "destructive"),
+            review["sha256"] == sha
+            and review["impact"] in ("additive", "major", "destructive"),
             "unreviewed migration",
         )
         records.append({"version": number, "file": name, **review})
@@ -270,7 +302,10 @@ def validate(release, advisory, arch, channel):
     boundaries = release["majorBoundaries"]
     require(type(boundaries) is list, "invalid major boundaries")
     versions = list(map(calver, boundaries))
-    require(versions == sorted(set(versions)) and all(v <= head for v in versions), "bad boundaries")
+    require(
+        versions == sorted(set(versions)) and all(v <= head for v in versions),
+        "bad boundaries",
+    )
     reserve = release["minimumFreeBytes"]
     require(type(reserve) is int and 0 <= reserve < 2**64, "bad space reserve")
     validate_files(release)

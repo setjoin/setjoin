@@ -335,11 +335,14 @@ def run(binary, case, owner=None):
         check=False,
     )
     if case["args"][:2] in (["schema", "check"], ["schema", "apply"]):
-        assert sql("""SELECT NOT EXISTS (
+        assert (
+            sql("""SELECT NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_attribute
             WHERE attrelid = 'public.users'::regclass
               AND attname = 'webauthn_credentials' AND NOT attisdropped
-        )""") == "t", "the pre-cut WebAuthn column must stay retired"
+        )""")
+            == "t"
+        ), "the pre-cut WebAuthn column must stay retired"
     proc.stdout = proc.stdout.replace(case["root"], "{ROOT}")
     proc.stderr = proc.stderr.replace(case["root"], "{ROOT}")
     if case.get("service_object"):
