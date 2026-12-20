@@ -148,11 +148,11 @@ downgrade and preserved the active V002 link, ledger and high-water mark.
 An occupied HTTP bind forced automatic configuration rollback. The service
 restored its units and projections. Login and the draft attachment passed.
 
-The original probe selected the installer working copy. Python had added
-`deploy/scripts/__pycache__/yaml-config.cpython-312.pyc`. The two
-retained releases matched their inventories before refresh. Afterwards
-V002 contained the same extra file. `mailctl package verify` rejected
-both changed trees. The high-water mark stayed intact.
+**Open packaging defect.** The configuration preflight wrote
+`deploy/scripts/__pycache__/yaml-config.cpython-312.pyc` into the installer
+working copy and, on refresh, into the active release. Both retained trees
+matched before refresh. `mailctl package verify` refused the changed trees
+and preserved the high-water mark.
 
 ### Package checks
 
@@ -240,12 +240,11 @@ in an offline Ubuntu 24.04 container. The remaining suites passed on WSL2.
   load, security and recovery evidence. Keep Office and Meet optional and
   off by default. HA and other server profiles have separate gates.
 - **Verification · [#797](https://github.com/setjoin/setjoin/issues/797).**
-  The [19 December scheduled run](https://github.com/setjoin/setjoin/actions/runs/50472694097)
-  had 369 passes, 45 declared skips and zero retry flakes after a
-  [failed night](https://github.com/setjoin/setjoin/actions/runs/50274093711).
-  [#707](https://github.com/setjoin/setjoin/issues/707) needs seven
-  consecutive qualifying nights and a human administrator decision.
-  Manual runs cannot fill gaps.
+  [19 December](https://github.com/setjoin/setjoin/actions/runs/50472694097)
+  and [20 December](https://github.com/setjoin/setjoin/actions/runs/50609923462)
+  each passed 369 cases with 45 declared skips and no retries.
+  [#707](https://github.com/setjoin/setjoin/issues/707) has two of seven
+  qualifying nights. A human administrator decides on promotion.
 
 [Signed v2026.12.0](https://github.com/setjoin/setjoin/issues/778)
 and [W4 recovery](https://github.com/setjoin/setjoin/issues/801) cover
