@@ -166,6 +166,7 @@ export function createErrorGuard(): ErrorGuard {
 	};
 	const matchedHttpStatuses = new Set<number>();
 	let pendingBootstrap401ConsoleErrors = 0;
+	let networkChangedAssets = 0;
 
 	function findAndHitRule(predicate: (rule: ExpectedErrorRule) => boolean): boolean {
 		const candidates = trackedRules.filter((entry) => predicate(entry.rule));
@@ -238,6 +239,9 @@ export function createErrorGuard(): ErrorGuard {
 			if (event.errorText === 'net::ERR_ABORTED' && !isStaticAssetUrl(event.url)) {
 				return;
 			}
+			if (event.errorText === 'net::ERR_NETWORK_CHANGED' && isStaticAssetUrl(event.url)) {
+				networkChangedAssets++;
+			}
 			record({
 				kind: 'requestfailed',
 				message: `${event.method.toUpperCase()} ${event.url} (${event.errorText})`,
@@ -290,6 +294,12 @@ export function createErrorGuard(): ErrorGuard {
 			const testPassed = options.testPassed ?? true;
 			if (violations.length > 0) {
 				const lines = violations.map((v, i) => `  ${i + 1}. [${v.kind}] ${v.message}`);
+				if (networkChangedAssets > 0) {
+					const label = networkChangedAssets === 1 ? 'request' : 'requests';
+					lines.unshift(
+						`${networkChangedAssets} static asset ${label} failed with net::ERR_NETWORK_CHANGED. Check host network events during the run.`,
+					);
+				}
 				throw new Error(
 					`E2E fail-closed error guard detected ${violations.length} unexpected browser fault(s):\n${lines.join('\n')}`,
 				);

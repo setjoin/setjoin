@@ -119,6 +119,18 @@ Tag the top-level describe: `@user` runs only under `chromium` (alice storageSta
 
 Every spec MUST import `test`, `expect`, and Playwright types from `./fixtures/test` (enforced by ESLint `no-restricted-imports`). `fixtures/test.ts` wraps every page and popup with `fixtures/error-guard.ts`, failing closed on uncaught `pageerror`, HTTP `>= 500`, static asset `404` (`/_app/` or `.js`/`.css`/`.woff2`), unexpected `requestfailed`, and `console.error`. Tests that intentionally inject transport faults (`route.abort('internetdisconnected')`) or HTTP 4xx/401 responses MUST declare narrow `allowExpectedErrors(...)` matchers with a non-empty `reason`; unused rules also fail closed. `eslint-plugin-playwright` enforces zero `waitForTimeout`, zero `force: true`, zero `networkidle`, zero `elementHandle`, `missing-playwright-await`, and no unconditional `test.skip`.
 
+When Chromium reports `net::ERR_NETWORK_CHANGED`, the guard counts unexpected
+static asset failures and lists each fault. Compare request times with host
+interface or address changes. A loopback server can also be affected. A reset
+or a missing chunk warrants separate investigation. Preserve the first failed
+report and the original retry policy.
+
+To isolate the local static fixture on Linux with user namespaces enabled,
+run `unshare -Urn sh -ec 'ip link set lo up && npm run test:e2e:selftest'`
+from `webmail/` after installing dependencies, building the SPA and provisioning
+Chromium. The new namespace has its own loopback device. Use the normal
+supported runner for live stack checks and qualification.
+
 ## Seeded fixtures (fixtures/seed.sql)
 
 The ordinary stack compares the switch map before and after seeding.
