@@ -23,6 +23,9 @@ distinguish local fixtures and real systemd package delivery evidence.
 
 ## Local verification
 
+[PowerShell checks](guides/TASK_EXECUTION_AND_CLEANUP.md#choose-the-execution-environment)
+cover nested scripts and fail when the input tree is empty.
+
 For [browser stack checks](../webmail/e2e/DOX.md#local-stack-checks),
 use the [WSL launcher](guides/TASK_EXECUTION_AND_CLEANUP.md#local-wsl-checks)
 when running from PowerShell. Follow the [review preflight](guides/TASK_EXECUTION_AND_CLEANUP.md#prepare-a-review-brief)

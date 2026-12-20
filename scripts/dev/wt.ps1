@@ -34,7 +34,8 @@ function Invoke-Git {
 }
 
 function Remove-JunctionSafe {
-	param([string]$LinkPath, [string]$WorktreePath)
+	[CmdletBinding(SupportsShouldProcess = $true)]
+	param([string]$LinkPath, [string]$WorktreePath, [switch]$AllowRealDirectory)
 	if (-not (Test-Path -LiteralPath $LinkPath)) {
 		return
 	}
@@ -50,8 +51,8 @@ function Remove-JunctionSafe {
 		}
 	}
 	if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-		if (-not $ForceCleanupRealNodeModules) {
-			throw "Refusing to unlink non-junction directory via rmdir: $LinkPath. Use -ForceCleanupRealNodeModules for a real directory."
+		if (-not $AllowRealDirectory) {
+			throw "Refusing to unlink non-junction directory at $LinkPath. Use -ForceCleanupRealNodeModules for a real directory."
 		}
 		# Walk one level at a time so Windows PowerShell never recurses through a nested link.
 		$directories = New-Object 'System.Collections.Generic.Stack[string]'
@@ -66,13 +67,19 @@ function Remove-JunctionSafe {
 				}
 			}
 		}
+		if (-not $PSCmdlet.ShouldProcess($item.FullName, 'Remove real dependency directory')) {
+			throw 'Worktree cleanup cancelled.'
+		}
 		$LinkPath = $item.FullName
 		Write-Output "Removing real node_modules directory: $LinkPath"
 		Remove-Item -LiteralPath $LinkPath -Recurse -Force
 		return
 	}
-	cmd /c rmdir "$LinkPath" | Out-Null
-	if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $LinkPath)) {
+	if (-not $PSCmdlet.ShouldProcess($item.FullName, 'Unlink dependency junction')) {
+		throw 'Worktree cleanup cancelled.'
+	}
+	$item.Delete()
+	if (Test-Path -LiteralPath $LinkPath) {
 		throw "Failed to unlink junction cleanly: $LinkPath"
 	}
 }
@@ -133,8 +140,8 @@ switch ($Action) {
 			}
 		}
 		if (Test-Path -LiteralPath $wtPath) {
-			Remove-JunctionSafe (Join-Path $wtPath 'webmail\node_modules') $wtPath
-			Remove-JunctionSafe (Join-Path $wtPath 'contracts\edge\node_modules') $wtPath
+			Remove-JunctionSafe (Join-Path $wtPath 'webmail\node_modules') $wtPath -AllowRealDirectory:$ForceCleanupRealNodeModules
+			Remove-JunctionSafe (Join-Path $wtPath 'contracts\edge\node_modules') $wtPath -AllowRealDirectory:$ForceCleanupRealNodeModules
 			Invoke-Git @('worktree', 'remove', $wtPath)
 		}
 		if ($DeleteBranch -and $Branch) {

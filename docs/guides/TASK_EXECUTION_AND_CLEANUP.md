@@ -41,7 +41,9 @@ verification when local capacity proves insufficient.
 | Required CI | Always run the workflow-required jobs, regardless of local success |
 
 [PowerShell quality](../../scripts/ci/quality-powershell.ps1) is the Windows quality entry
-point.
+point. It reports how many scripts it parsed under `scripts/` and fails on
+an empty tree. Run `pwsh -NoProfile -File scripts/ci/quality-powershell.test.ps1`
+to verify discovery and rejection of a malformed nested script.
 
 ### Windows & WSL2 hosts
 
