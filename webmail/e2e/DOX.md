@@ -311,10 +311,13 @@ bootstrap-admin` against the owner DSN with the password on stdin. The test wait
 the retired probe's GET 404 and the login form at the root URL. After
 atomic local bootstrap, the instance is intentionally terminally initialized
 for the rest of the login journey.
-The onboarding project retries up to twice only under `CI`, matching the main
-browser lane's recovery from native browser-process crashes while keeping local
-failures immediate; retries never convert a failing product assertion into a
-pass unless the whole assertion succeeds on a later attempt.
+
+The onboarding project runs once per fresh database on every host. Playwright
+restarts a serial group at its first test on retry. After the local bootstrap,
+that test would wait for a setup page the instance must never show again.
+Keep the first failure and its trace. For another diagnostic run, use the
+onboarding front door to create a fresh instance. Discovery checks the project
+has zero retries. A later diagnostic pass cannot replace the original result.
 
 ## Supported Linux browser runtime
 

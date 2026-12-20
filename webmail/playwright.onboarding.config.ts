@@ -12,10 +12,9 @@ export default defineConfig({
   timeout: 60_000,
   workers: 1,
   fullyParallel: false,
-  // Keep local failures immediate, but let CI recover from a browser-process
-  // crash before treating the first-boot product journey as failed. Assertion
-  // failures still have to pass cleanly on the retry.
-  retries: process.env.CI ? 2 : 0,
+  // A serial retry would restart before setup on an already initialized database.
+  // Preserve the first failure. Only the launcher can provision a fresh database.
+  retries: 0,
   reporter: [
     ['list'],
     ['json', { outputFile: JSON_REPORT }],
