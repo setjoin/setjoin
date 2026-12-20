@@ -17,3 +17,11 @@ Keep [incident recovery](guides/UPGRADE_RECOVERY.md) and the
 [isolated restore rehearsal](guides/RESTORE_REHEARSAL.md) separate from
 configuration rollback. [Verification commands](guides/VERIFICATION_COMMANDS.md)
 distinguish local fixtures and real systemd package delivery evidence.
+
+## Nightly browser evidence
+
+The [W0 record](verification/2026-12-20-browser-complete-w0.md) separates
+scheduled first attempts from manual and local checks. Use the
+[offline review](../webmail/e2e/DOX.md#offline-nightly-review) to verify a
+retained week. After seven qualifying nights, the repository administrator
+records a decision in [#707](https://github.com/setjoin/setjoin/issues/707).
