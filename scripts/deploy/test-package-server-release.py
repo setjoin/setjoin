@@ -36,7 +36,9 @@ DEB_MEMBERS = ["debian-binary", "control.tar.xz", "data.tar.xz"]
 
 
 def timestamp(days):
-    return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (datetime.now(timezone.utc) + timedelta(days=days)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
 
 def write(path, body, mode=0o644):
@@ -93,14 +95,19 @@ def fixture(root, version=LAST, arch="amd64", asr=True):
     webmail(root, version)
     write(root / "sql/reducers/example.sql", b"SELECT 1;\n")
     reviews = {}
-    for i, impact in enumerate(("bootstrap", "additive", "destructive", "major", "additive"), 1):
+    for i, impact in enumerate(
+        ("bootstrap", "additive", "destructive", "major", "additive"), 1
+    ):
         if version == FIRST and i > 1:
             break
         name = inventory.BASELINE if i == 1 else f"V{i:03d}__reviewed.sql"
         body = f"SELECT {i};\n".encode()
         write(root / "sql/dbschema" / name, body)
         if i > 1:
-            reviews[name] = {"sha256": hashlib.sha256(body).hexdigest(), "impact": impact}
+            reviews[name] = {
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "impact": impact,
+            }
     return {
         "schemaFloor": 1,
         "channels": ["community"],
@@ -126,9 +133,13 @@ def keyring(root):
     records = []
     for name in ("first", "second"):
         pem = root / (name + ".pem")
-        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", pem], check=True)
+        subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "Ed25519", "-out", pem], check=True
+        )
         pem.chmod(0o600)
-        der = subprocess.check_output(["openssl", "pkey", "-in", pem, "-pubout", "-outform", "DER"])
+        der = subprocess.check_output(
+            ["openssl", "pkey", "-in", pem, "-pubout", "-outform", "DER"]
+        )
         records.append(
             {
                 "id": name,
@@ -242,14 +253,29 @@ class ServerRelease(unittest.TestCase):
         self.root = self.tmp / "draft"
 
     def test_version_and_committed_catalog(self):
-        for value in ("0.0.0", "2027.09.1", "2027.0.1", "2027.13.0", "2027.1.01",
-                      "2027.1.65536", "v2027.1.0", "2027.1.0-beta", "2027.1.0+1"):
+        for value in (
+            "0.0.0",
+            "2027.09.1",
+            "2027.0.1",
+            "2027.13.0",
+            "2027.1.01",
+            "2027.1.65536",
+            "v2027.1.0",
+            "2027.1.0-beta",
+            "2027.1.0+1",
+        ):
             with self.assertRaises(ValueError):
                 inventory.calver(value)
         self.assertLess(inventory.calver(FIRST), inventory.calver(LAST))
-        with patch.object(build, "git", side_effect=[SHA.encode(), b'[workspace.package]\nversion="0.0.0"']):
-            with self.assertRaisesRegex(ValueError, "CalVer"):
-                build.source()
+        with (
+            patch.object(
+                build,
+                "git",
+                side_effect=[SHA.encode(), b'[workspace.package]\nversion="0.0.0"'],
+            ),
+            self.assertRaisesRegex(ValueError, "CalVer"),
+        ):
+            build.source()
         for path in (ROOT / "sql/dbschema").glob("V*__*.sql"):
             self.assertRegex("sql/dbschema/" + path.name, inventory.MIGRATION)
 
@@ -260,7 +286,9 @@ class ServerRelease(unittest.TestCase):
             self.assertEqual(formats.verify(root), doc)
             files = {f["path"] for f in doc["files"]}
             self.assertEqual("asrbotd" in files, arch == "arm64")
-            self.assertFalse(any("roots.json" in f or f.endswith(".pem") for f in files))
+            self.assertFalse(
+                any("roots.json" in f or f.endswith(".pem") for f in files)
+            )
             self.assertEqual(doc["majorBoundaries"], ["2027.9.0"])
             self.assertEqual([m["version"] for m in doc["migrations"]], [2, 3, 4, 5])
             self.assertEqual(doc["migrations"][1]["impact"], "destructive")
@@ -273,14 +301,26 @@ class ServerRelease(unittest.TestCase):
         review = fixture(self.root)
         name = "V003__reviewed.sql"
         records = review["migrations"]
-        for row in (None, {"impact": "unknown"}, {"sha256": "0" * 64}, {"impact": None}):
+        for row in (
+            None,
+            {"impact": "unknown"},
+            {"sha256": "0" * 64},
+            {"impact": None},
+        ):
             changed = records.copy()
             if row is None:
                 del changed[name]
             else:
                 changed[name] = changed[name] | row
             with self.assertRaises(ValueError):
-                build.manifest(self.root, "amd64", SHA, LAST, "a" * 64, dict(review, migrations=changed))
+                build.manifest(
+                    self.root,
+                    "amd64",
+                    SHA,
+                    LAST,
+                    "a" * 64,
+                    dict(review, migrations=changed),
+                )
         for override in (
             {"majorBoundaries": [LAST, FIRST]},
             {"majorBoundaries": [LAST, LAST]},
@@ -289,14 +329,18 @@ class ServerRelease(unittest.TestCase):
             {"minimumFreeBytes": True},
         ):
             with self.assertRaises(ValueError):
-                build.manifest(self.root, "amd64", SHA, LAST, "a" * 64, review | override)
+                build.manifest(
+                    self.root, "amd64", SHA, LAST, "a" * 64, review | override
+                )
 
     def test_roots_and_exact_bytes(self):
         raw = json.dumps(self.roots).encode()
         with self.assertRaises(ValueError):
             trust.public_keys(raw)
         with self.assertRaises(ValueError):
-            trust.public_keys(raw.replace(b"release", b"offline_update"), test_only=True)
+            trust.public_keys(
+                raw.replace(b"release", b"offline_update"), test_only=True
+            )
         with self.assertRaises(ValueError):
             trust.public_keys(raw.replace(b'"second"', b'"first"'), test_only=True)
         colon_roots = json.loads(raw)
@@ -310,9 +354,11 @@ class ServerRelease(unittest.TestCase):
                 trust.public_keys(json.dumps(bad_roots).encode(), test_only=True)
         with self.assertRaises(ValueError):
             trust.parse(b'{"keys":[{"id":"one","id":"two"}]}')
-        with patch.dict(os.environ, SETJOIN_RELEASE_TRUST_ROOTS="inline"):
-            with self.assertRaisesRegex(ValueError, "inline"):
-                trust.host_keys()
+        with (
+            patch.dict(os.environ, SETJOIN_RELEASE_TRUST_ROOTS="inline"),
+            self.assertRaisesRegex(ValueError, "inline"),
+        ):
+            trust.host_keys()
         package(self.root)
         path = self.root / "release.json"
         with self.assertRaises(FileNotFoundError):
@@ -321,17 +367,25 @@ class ServerRelease(unittest.TestCase):
         sig = json.loads((self.root / "release.json.sig").read_bytes())
         for bad in (sig[:1], [sig[0]] * 2, [sig[0], dict(sig[1], keyId="unknown")]):
             with self.assertRaises(ValueError):
-                trust.authenticate(self.keys, path.read_bytes(), json.dumps(bad).encode())
+                trust.authenticate(
+                    self.keys, path.read_bytes(), json.dumps(bad).encode()
+                )
         with self.assertRaises(ValueError):
-            trust.authenticate(self.keys, path.read_bytes() + b" ", json.dumps(sig).encode())
+            trust.authenticate(
+                self.keys, path.read_bytes() + b" ", json.dumps(sig).encode()
+            )
 
     def test_mixed_and_altered_payload(self):
         package(self.root)
         root = self.tmp / "signed"
         sign.sign_payload(self.root, root, self.keys, self.private)
         for name in (
-            "setjoind", "mailctl", "sql/dbschema/V003__reviewed.sql",
-            "webmail/_app/version.json", "advisory.json", "release.json.sig",
+            "setjoind",
+            "mailctl",
+            "sql/dbschema/V003__reviewed.sql",
+            "webmail/_app/version.json",
+            "advisory.json",
+            "release.json.sig",
         ):
             path = root / name
             original = path.read_bytes()
@@ -385,8 +439,11 @@ class ServerRelease(unittest.TestCase):
         self.assertEqual(initial["legacySources"], [])
         self.assertEqual(formats.verify(initial_root), initial)
         baseline_path = "sql/dbschema/" + inventory.BASELINE
-        baseline, = [row for row in initial["files"] if row["path"] == baseline_path]
-        self.assertEqual(baseline["sha256"], hashlib.sha256((initial_root / baseline_path).read_bytes()).hexdigest())
+        (baseline,) = [row for row in initial["files"] if row["path"] == baseline_path]
+        self.assertEqual(
+            baseline["sha256"],
+            hashlib.sha256((initial_root / baseline_path).read_bytes()).hexdigest(),
+        )
 
         patch_root = self.tmp / "patch"
         review = fixture(patch_root)
@@ -398,32 +455,71 @@ class ServerRelease(unittest.TestCase):
         self.assertEqual(patch["schemaVersion"], 2)
         self.assertEqual(
             patch["migrations"],
-            [{"version": 2, "file": "V002__reviewed.sql", **review["migrations"]["V002__reviewed.sql"]}],
+            [
+                {
+                    "version": 2,
+                    "file": "V002__reviewed.sql",
+                    **review["migrations"]["V002__reviewed.sql"],
+                }
+            ],
         )
         self.assertIn(baseline, patch["files"])
 
     def test_rejects_retired_sources_and_stale_baselines(self):
         review = fixture(self.root)
-        release, advisory = build.manifest(self.root, "amd64", SHA, LAST, "a" * 64, review)
+        release, advisory = build.manifest(
+            self.root, "amd64", SHA, LAST, "a" * 64, review
+        )
         write(self.root / "advisory.json", advisory)
-        for bad_sources in ({}, None, "[]", [{"sourceReleaseId": "old", "schemaVersion": 1, "treeSha256": "b" * 64}]):
+        for bad_sources in (
+            {},
+            None,
+            "[]",
+            [{"sourceReleaseId": "old", "schemaVersion": 1, "treeSha256": "b" * 64}],
+        ):
             with self.subTest(sources=bad_sources):
                 with self.assertRaisesRegex(ValueError, "legacy sources"):
                     build.manifest(
-                        self.root, "amd64", SHA, LAST, "a" * 64, review | {"legacySources": bad_sources}
+                        self.root,
+                        "amd64",
+                        SHA,
+                        LAST,
+                        "a" * 64,
+                        review | {"legacySources": bad_sources},
                     )
-                write(self.root / "release.json", release | {"legacySources": bad_sources})
+                write(
+                    self.root / "release.json", release | {"legacySources": bad_sources}
+                )
                 with self.assertRaisesRegex(ValueError, "legacy sources"):
                     formats.verify(self.root)
         for change, message in (
             ({"schemaFloor": 335, "schemaVersion": 340}, "bad schema floor"),
-            ({"files": [r for r in release["files"] if r["path"] != "sql/dbschema/" + inventory.BASELINE]},
-             "missing canonical baseline"),
-            ({"files": [r for r in release["files"] if r["path"] != "sql/dbschema/V002__reviewed.sql"]},
-             "not contiguous"),
+            (
+                {
+                    "files": [
+                        r
+                        for r in release["files"]
+                        if r["path"] != "sql/dbschema/" + inventory.BASELINE
+                    ]
+                },
+                "missing canonical baseline",
+            ),
+            (
+                {
+                    "files": [
+                        r
+                        for r in release["files"]
+                        if r["path"] != "sql/dbschema/V002__reviewed.sql"
+                    ]
+                },
+                "not contiguous",
+            ),
         ):
             write(self.root / "release.json", release | change)
-            with self.subTest(change=message), self.assertRaisesRegex(ValueError, message):
+            with (
+                self.subTest(change=message),
+                self.assertRaisesRegex(ValueError, message),
+            ):
                 formats.verify(self.root)
         write(self.root / "release.json", release)
         write(self.root / "sql/dbschema" / inventory.BASELINE, b"old V001")
@@ -442,14 +538,26 @@ class ServerRelease(unittest.TestCase):
             artifacts = self.tmp / (version + "-artifacts")
             formats.build(signed, artifacts, [], self.keys)
             for kind in ("deb", "rpm"):
-                write(artifacts / delivery.filename(release, kind), (version + kind).encode())
+                write(
+                    artifacts / delivery.filename(release, kind),
+                    (version + kind).encode(),
+                )
             sign.sign_index(signed, artifacts, IMAGES, self.keys, self.private)
             deliveries.append(artifacts)
-            index = delivery.admit(artifacts, self.keys, "amd64", "community", "tar.gz", None, state)
+            index = delivery.admit(
+                artifacts, self.keys, "amd64", "community", "tar.gz", None, state
+            )
             self.assertEqual(index["version"], version)
         first, last = deliveries
         delivery.admit(last, self.keys, "amd64", "community", "deb", None, state)
-        delivery.verify(last, self.keys, "amd64", "community", "candidate", "sha256:" + IMAGES["candidate"])
+        delivery.verify(
+            last,
+            self.keys,
+            "amd64",
+            "community",
+            "candidate",
+            "sha256:" + IMAGES["candidate"],
+        )
         mark = state / "delivery-high-water.json"
         accepted = mark.read_bytes()
         with self.assertRaisesRegex(ValueError, "downgrade"):
@@ -506,7 +614,9 @@ class ServerRelease(unittest.TestCase):
         ):
             delivery.prepare_state(state, owner_uid=os.getuid(), check_parent=False)
         self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
-        self.assertEqual((state / "delivery-high-water.json").read_bytes(), b"other writer")
+        self.assertEqual(
+            (state / "delivery-high-water.json").read_bytes(), b"other writer"
+        )
 
     def test_failed_delivery_state_chmod_leaves_private_state(self):
         state = self.tmp / "state"
@@ -537,7 +647,10 @@ class ServerRelease(unittest.TestCase):
         (sub / "keep").write_text("ok")
         with patch.object(os, "chown") as chown_mock:
             delivery.prepare_state(
-                legacy, setjoin_uid=os.getuid(), owner_uid=os.getuid() + 1, check_parent=False
+                legacy,
+                setjoin_uid=os.getuid(),
+                owner_uid=os.getuid() + 1,
+                check_parent=False,
             )
             chown_mock.assert_called_once_with(legacy, os.getuid() + 1, os.getuid() + 1)
         self.assertEqual(legacy.stat().st_mode & 0o777, 0o755)
@@ -545,12 +658,17 @@ class ServerRelease(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "unexpected state owner"):
             delivery.prepare_state(
-                legacy, setjoin_uid=os.getuid() + 2, owner_uid=os.getuid() + 1, check_parent=False
+                legacy,
+                setjoin_uid=os.getuid() + 2,
+                owner_uid=os.getuid() + 1,
+                check_parent=False,
             )
         symlink_state = parent / "symlink-state"
         symlink_state.symlink_to(pristine)
         with self.assertRaisesRegex(ValueError, "invalid state directory"):
-            delivery.prepare_state(symlink_state, owner_uid=os.getuid(), check_parent=False)
+            delivery.prepare_state(
+                symlink_state, owner_uid=os.getuid(), check_parent=False
+            )
 
         state = self.tmp / "state-coord"
         state.mkdir()
@@ -564,7 +682,9 @@ class ServerRelease(unittest.TestCase):
             "manifestSha256": "c" * 64,
             "publishedAt": timestamp(-1),
             "expiresAt": timestamp(1),
-            "sha256": {k: "1" * 64 for k in ("deb", "rpm", "tar.gz", "candidate", "runtime")},
+            "sha256": {
+                k: "1" * 64 for k in ("deb", "rpm", "tar.gz", "candidate", "runtime")
+            },
         }
         receipt = {
             "format": "setjoin.package-pending.v1",
@@ -590,7 +710,9 @@ class ServerRelease(unittest.TestCase):
             os.close(fd)
 
         delivery.advance(state, other_index, pending_path=pending_file)
-        self.assertEqual(json.loads((state / "delivery-high-water.json").read_text()), other_index)
+        self.assertEqual(
+            json.loads((state / "delivery-high-water.json").read_text()), other_index
+        )
 
     def test_debian_directory_failure_does_not_publish(self):
         package(self.root)
@@ -613,7 +735,10 @@ class ServerRelease(unittest.TestCase):
     def verify_private_umask_deb(self, signed):
         prefix = Path(f"usr/lib/setjoin/packages/{LAST}-amd64")
         payload = {
-            prefix / path.relative_to(signed): (path.stat().st_mode & 0o7777, path.read_bytes())
+            prefix / path.relative_to(signed): (
+                path.stat().st_mode & 0o7777,
+                path.read_bytes(),
+            )
             for path in signed.rglob("*")
             if path.is_file()
         }
@@ -633,9 +758,14 @@ class ServerRelease(unittest.TestCase):
             template = (ROOT / "deploy/packages/debian" / name).read_bytes()
             metadata[Path(name)] = (
                 mode,
-                template.replace(b"@VERSION@", LAST.encode()).replace(b"@ARCH@", b"amd64"),
+                template.replace(b"@VERSION@", LAST.encode()).replace(
+                    b"@ARCH@", b"amd64"
+                ),
             )
-        for option, files in (("--ctrl-tarfile", metadata), ("--fsys-tarfile", payload)):
+        for option, files in (
+            ("--ctrl-tarfile", metadata),
+            ("--fsys-tarfile", payload),
+        ):
             dirs = {parent for name in files for parent in name.parents}
             stream = subprocess.check_output(["dpkg-deb", option, deb])
             with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
@@ -653,11 +783,18 @@ class ServerRelease(unittest.TestCase):
             self.assertFalse(files, list(files))
 
     def test_native_packages(self):
-        kinds = [k for k, cmd in (("deb", "dpkg-deb"), ("rpm", "rpmbuild")) if shutil.which(cmd)]
+        kinds = [
+            k
+            for k, cmd in (("deb", "dpkg-deb"), ("rpm", "rpmbuild"))
+            if shutil.which(cmd)
+        ]
         if os.getenv("REQUIRE_NATIVE_PACKAGES") == "1":
             self.assertEqual(kinds, ["deb", "rpm"])
         if len(kinds) != 2:
-            print(f"Native package builders available: {kinds}. Linux qualification incomplete.", file=sys.stderr)
+            print(
+                f"Native package builders available: {kinds}. Linux qualification incomplete.",
+                file=sys.stderr,
+            )
         if not kinds:
             self.skipTest("requires dpkg-deb or rpmbuild")
         package(self.root)
@@ -686,10 +823,16 @@ class ServerRelease(unittest.TestCase):
                     hook = (unpacked / "DEBIAN/postinst").read_text()
                     formats.verify(unpacked / expected.lstrip("/"), keys)
                 else:
-                    hook = subprocess.check_output(["rpm", "-qp", "--scripts", artifact], text=True)
-                    listing = subprocess.check_output(["rpm", "-qpl", artifact], text=True)
+                    hook = subprocess.check_output(
+                        ["rpm", "-qp", "--scripts", artifact], text=True
+                    )
+                    listing = subprocess.check_output(
+                        ["rpm", "-qpl", artifact], text=True
+                    )
                     self.assertIn(expected + "/mailctl\n", listing)
-                self.assertIn("/usr/local/lib/setjoin/package-postinstall.sh " + expected, hook)
+                self.assertIn(
+                    "/usr/local/lib/setjoin/package-postinstall.sh " + expected, hook
+                )
                 self.assertNotIn("systemctl", hook)
                 self.assertNotIn("deb-systemd-invoke", hook)
 
@@ -700,8 +843,15 @@ class ServerRelease(unittest.TestCase):
             try:
                 subprocess.run(
                     [
-                        "gpg", "--batch", "--passphrase", "", "--quick-generate-key",
-                        "Setjoin Fixture <fixture@example.invalid>", "rsa2048", "sign", "0",
+                        "gpg",
+                        "--batch",
+                        "--passphrase",
+                        "",
+                        "--quick-generate-key",
+                        "Setjoin Fixture <fixture@example.invalid>",
+                        "rsa2048",
+                        "sign",
+                        "0",
                     ],
                     check=True,
                 )
@@ -709,7 +859,9 @@ class ServerRelease(unittest.TestCase):
                     ["gpg", "--batch", "--with-colons", "--list-secret-keys"], text=True
                 )
                 fingerprint = next(
-                    row.split(":")[9] for row in keys.splitlines() if row.startswith("fpr:")
+                    row.split(":")[9]
+                    for row in keys.splitlines()
+                    if row.startswith("fpr:")
                 )
                 for kind in ("deb", "rpm"):
                     (path,) = output.glob("*." + kind)

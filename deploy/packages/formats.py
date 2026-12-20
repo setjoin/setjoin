@@ -80,10 +80,16 @@ def rpm(offline, version, arch, output, work):
     shutil.copyfile(offline, sources / "payload.tar.gz")
     subprocess.run(
         [
-            "rpmbuild", "-bb", "--target", RPM_ARCH[arch],
-            "--define", f"_topdir {work}",
-            "--define", f"product_version {version}",
-            "--define", f"product_arch {arch}",
+            "rpmbuild",
+            "-bb",
+            "--target",
+            RPM_ARCH[arch],
+            "--define",
+            f"_topdir {work}",
+            "--define",
+            f"product_version {version}",
+            "--define",
+            f"product_arch {arch}",
             HERE / "setjoin.spec",
         ],
         check=True,
@@ -102,8 +108,13 @@ def native_sign(path, fingerprint):
     else:
         subprocess.run(
             [
-                "rpmsign", "--addsign", "--define", "_gpg_name " + fingerprint,
-                "--define", "__gpg /usr/bin/gpg", path,
+                "rpmsign",
+                "--addsign",
+                "--define",
+                "_gpg_name " + fingerprint,
+                "--define",
+                "__gpg /usr/bin/gpg",
+                path,
             ],
             check=True,
         )
@@ -130,7 +141,10 @@ def verify_native(payload, artifacts, doc, keys):
         for name in SIGNED:
             require(read(unpacked / name) == read(payload / name), "different metadata")
         require(
-            all(p.is_relative_to(unpacked) or p.is_relative_to(control) for p in paths(Path(tmp))),
+            all(
+                p.is_relative_to(unpacked) or p.is_relative_to(control)
+                for p in paths(Path(tmp))
+            ),
             "extra Debian files",
         )
 
@@ -145,21 +159,37 @@ def verify_native(payload, artifacts, doc, keys):
         "RPM identity mismatch",
     )
     require(
-        query("%{POSTIN}").strip() == "exec /usr/local/lib/setjoin/package-postinstall.sh " + prefix
+        query("%{POSTIN}").strip()
+        == "exec /usr/local/lib/setjoin/package-postinstall.sh " + prefix
         and query("%{POSTINPROG}") == "/bin/sh",
         "RPM hook mismatch",
     )
-    for script in ("PREIN", "PREUN", "POSTUN", "PRETRANS", "POSTTRANS", "TRIGGERSCRIPTS", "FILETRIGGERSCRIPTS", "TRANSFILETRIGGERSCRIPTS"):
+    for script in (
+        "PREIN",
+        "PREUN",
+        "POSTUN",
+        "PRETRANS",
+        "POSTTRANS",
+        "TRIGGERSCRIPTS",
+        "FILETRIGGERSCRIPTS",
+        "TRANSFILETRIGGERSCRIPTS",
+    ):
         require(query("%{" + script + "}") == "(none)", "unexpected RPM script")
-    remaining = {prefix + "/" + p.relative_to(payload).as_posix(): p for p in paths(payload)}
-    for line in query("[%{FILEMODES:octal} %{FILEDIGESTS} %{FILENAMES}\\n]").splitlines():
+    remaining = {
+        prefix + "/" + p.relative_to(payload).as_posix(): p for p in paths(payload)
+    }
+    for line in query(
+        "[%{FILEMODES:octal} %{FILEDIGESTS} %{FILENAMES}\\n]"
+    ).splitlines():
         permissions, sha, name = line.split(" ", 2)
         if int(permissions, 8) & 0o170000 == 0o040000:
-            require(name == prefix or name.startswith(prefix + "/"), "extra RPM directory")
+            require(
+                name == prefix or name.startswith(prefix + "/"), "extra RPM directory"
+            )
             continue
         file = remaining.pop(name)
         require(
-            int(permissions, 8) == 0o100000 | int(mode(name[len(prefix) + 1:]), 8)
+            int(permissions, 8) == 0o100000 | int(mode(name[len(prefix) + 1 :]), 8)
             and sha == digest(file),
             "RPM file mismatch",
         )
@@ -193,7 +223,17 @@ if __name__ == "__main__":
     parser.add_argument("payload", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--unsigned", action="store_true", help="fixture builds only")
-    parser.add_argument("--gpg-key", help="fingerprint for native DEB and RPM signatures")
-    parser.add_argument("--native", choices=["deb", "rpm"], nargs="*", default=["deb", "rpm"])
+    parser.add_argument(
+        "--gpg-key", help="fingerprint for native DEB and RPM signatures"
+    )
+    parser.add_argument(
+        "--native", choices=["deb", "rpm"], nargs="*", default=["deb", "rpm"]
+    )
     args = parser.parse_args()
-    build(args.payload, args.output, args.native, None if args.unsigned else host_keys(), args.gpg_key)
+    build(
+        args.payload,
+        args.output,
+        args.native,
+        None if args.unsigned else host_keys(),
+        args.gpg_key,
+    )
