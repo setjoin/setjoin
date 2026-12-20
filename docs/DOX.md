@@ -18,6 +18,13 @@ Keep [incident recovery](guides/UPGRADE_RECOVERY.md) and the
 configuration rollback. [Verification commands](guides/VERIFICATION_COMMANDS.md)
 distinguish local fixtures and real systemd package delivery evidence.
 
+## Local verification
+
+For [browser stack checks](../webmail/e2e/DOX.md#local-stack-checks),
+use the [WSL launcher](guides/TASK_EXECUTION_AND_CLEANUP.md#local-wsl-checks)
+when running from PowerShell. Follow the [review preflight](guides/TASK_EXECUTION_AND_CLEANUP.md#prepare-a-review-brief)
+when preparing authorized evidence.
+
 ## Nightly browser evidence
 
 The [W0 record](verification/2026-12-20-browser-complete-w0.md) separates

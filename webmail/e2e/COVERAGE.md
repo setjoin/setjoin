@@ -41,6 +41,8 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 - **Nightly / manual full-stack gate (`.github/workflows/browser-complete.yml`):** executes all 6 `browser-complete` phases against disposable PostgreSQL 17, SeaweedFS, Rust services, and LiveKit on GitHub-hosted `ubuntu-24.04` (`0 4 * * *` and `workflow_dispatch`; no `pull_request` or `merge_group`), publishing per-phase runtime/flake telemetry (`summarize-browser-complete.mjs`) and 14-day retained artifacts.
 - **Merge-queue graduation criteria (`#707`):** (1) `>= 7` consecutive green nightly runs on `main`, (2) zero retry-flakes across all 6 phases, (3) total wall-clock runtime `<= 35` minutes, and (4) explicit human repository-administrator approval and ruleset update (`#707`).
 
+[Local stack checks](DOX.md#local-stack-checks) cover runner startup, shutdown and evidence tooling. The Node-only cases receive no browser credit.
+
 [Offline nightly review](DOX.md#offline-nightly-review) recomputes the qualifying streak from retained first attempts. Only a human administrator can promote the workflow.
 
 ## Feature-option ownership

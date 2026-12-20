@@ -4,7 +4,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 
 ## DOX sections
 
-- [Stack and phase evidence](DOX.md#stack)
+- [Stack and phase evidence](DOX.md#stack) and [local ports, cleanup and self-tests](DOX.md#local-stack-checks)
 - [Browser coverage details](DOX.md#browser-coverage-details)
 - [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria) and [offline nightly review](DOX.md#offline-nightly-review)
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
