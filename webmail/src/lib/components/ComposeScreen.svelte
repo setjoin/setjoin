@@ -152,6 +152,9 @@
 		`s:${accountId}:alias:${encodeURIComponent(email)}`;
 
 	function handleFromSelectChange() {
+		// An explicit sender change also retires the prior Undo and delayed
+		// close, even when the user immediately switches back to the same From.
+		edited();
 		compose.invalidateHydration();
 		const v = fromSelectValue;
 		if (v === 'own') {
@@ -796,6 +799,7 @@
 		const permission = grant?.grants.join(',');
 		return () => !closed && mountedLogin() && id !== undefined && session?.id === id &&
 			$composeStore.sessions.some((entry) => entry.id === id) && edit === revision &&
+			compose.sharedAccountId === account &&
 			(!account || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
 	}
 
@@ -1015,6 +1019,17 @@
 		// body directly (backspace) — otherwise it would survive invisibly, still
 		// eating the shared attachment budget (and, if still uploading, the gate).
 		compose.pruneOrphanedInlineImages(html);
+		scheduleDraftSave();
+	}
+
+	function handleFieldInput(event: Event) {
+		if (!(event.target instanceof HTMLInputElement)) return;
+		// Record a subject edit once, then capture its revision for autosave.
+		edited();
+		if (event.target.id === `${uid}-subject`) scheduleDraftSave();
+	}
+
+	function scheduleDraftSave() {
 		if (draftTimer) clearTimeout(draftTimer);
 		const current = captureEditor();
 		draftTimer = setTimeout(() => { void saveDraft(current); }, 5000);
@@ -1175,7 +1190,7 @@
 		aria-label={t('compose.title')}
 		tabindex="-1"
 		onkeydown={handleDialogKeydown}
-		oninput={(e) => { if (e.target instanceof HTMLInputElement) edited(); }}
+		oninput={handleFieldInput}
 		onpaste={handlePaste}
 	>
 		<div class="sj-compose-header">
@@ -1409,8 +1424,7 @@
 
 				<div class="cp-field">
 					<label class="cp-label" for={`${uid}-subject`}>{t('compose.subject')}</label>
-					<input id={`${uid}-subject`} class="cp-input cp-input--subject" class:cp-input--error={formErrors.subject} type="text" bind:value={compose.subject} maxlength="998"
-						oninput={() => handleUpdate(compose.bodyHtml, compose.bodyText)} />
+					<input id={`${uid}-subject`} class="cp-input cp-input--subject" class:cp-input--error={formErrors.subject} type="text" bind:value={compose.subject} maxlength="998" />
 					{#if formErrors.subject}<span class="cp-field-error">{formErrors.subject}</span>{/if}
 				</div>
 
