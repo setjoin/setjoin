@@ -217,14 +217,6 @@ export function installCapsHandler(deps?: {
 	// unit tests without fabricating a window.setjoinNative bridge.
 	if (!(deps?.available ?? isOfflineAvailable)()) return () => {};
 
-	const doFetch: typeof globalThis.fetch =
-		deps?.fetch ??
-		((input, init) =>
-			httpRequest(
-				typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString(),
-				{ ...init, loginRedirect: null },
-			));
-
 	const owner = Symbol();
 	capsOwner = owner;
 	const sameLogin = captureMailLogin();
@@ -232,6 +224,7 @@ export function installCapsHandler(deps?: {
 	let waiting: { response: JmapSession; current: () => boolean } | null = null;
 	const stopAuthority = mailAuthorityRevision.subscribe(() => {
 		if (capsOwner !== owner) return;
+		generation++;
 		waiting = null;
 		offline.capsAllowed = false;
 		offline.watermarkEnabled = false;
@@ -258,22 +251,25 @@ export function installCapsHandler(deps?: {
 		if (capsOwner !== owner || !sameLogin()) return;
 		const request = ++generation;
 		const valid = captureMailRequest();
-		const current = () => valid() && request === generation && capsOwner === owner;
+		const latest = () => sameLogin() && request === generation && capsOwner === owner;
+		const current = () => latest() && valid();
 		waiting = null;
 		offline.capsAllowed = false;
 		offline.watermarkEnabled = false;
 		suspendMailPolicy();
-		const response = await pairedDiscovery(async () => {
-			const res = await doFetch('/.well-known/jmap', { credentials: 'include' });
-			if (!res.ok) throw new Error('Offline discovery unavailable');
+		let replace = () => false;
+		const response = await pairedDiscovery(async active => {
+			const path = '/.well-known/jmap';
+			const res = deps?.fetch
+				? await deps.fetch(path, { credentials: 'include' })
+				: await httpRequest(path, { credentials: 'include', loginRedirect: null, stillCurrent: active });
+			if (!active() || !res.ok) throw new Error('Offline discovery unavailable');
 			return await res.json() as JmapSession;
-		}, current);
+		}, current, { latest, allowReplacement(check) { replace = check; } });
 		if (!current()) {
-			// Rotation can complete during discovery. Only the latest request for
-			// this same login may replace its obsolete response, at most once.
-			if (replaceRotatedRequest && request === generation && capsOwner === owner && sameLogin()) {
-				await applyCaps(false);
-			}
+			// Only a valid preflight can issue a one-use replacement. No
+			// implicit refresh after dispatch, denial, revocation or disposal.
+			if (replaceRotatedRequest && latest() && replace()) await applyCaps(false);
 			return;
 		}
 		if (!response) return;

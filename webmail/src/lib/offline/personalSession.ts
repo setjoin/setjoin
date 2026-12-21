@@ -164,27 +164,27 @@ function hasPolicy(s: JmapSession): boolean {
 		policy.approvalState === 'approved' && parsePreviewProjection(payload.offline) !== null;
 }
 
+/** A primary mailbox is a canonical positive int64 owned by this response. */
+export function personalPrimary(s: JmapSession): string | null {
+	const id = s?.primaryAccounts?.[MAIL];
+	if (typeof id !== 'string' || id.length > 19 || !/^[1-9][0-9]*$/.test(id) ||
+		BigInt(id) > 9223372036854775807n || !Object.hasOwn(s, 'primaryAccounts') ||
+		!Object.hasOwn(s.primaryAccounts, MAIL) || !Object.hasOwn(s, 'accounts') ||
+		!s.accounts || !Object.hasOwn(s.accounts, id) ||
+		s.accounts[id]?.isPersonal !== true || !Object.hasOwn(s.accounts[id], 'isPersonal')) return null;
+	return id;
+}
+
 function confirmedPrimary(s: JmapSession, owner: Member): string | null {
-	const primary = s?.primaryAccounts?.[MAIL];
-	if (!primary || typeof primary !== 'string' || primary.length > 19 ||
-		!/^[1-9][0-9]*$/.test(primary) || BigInt(primary) > 9223372036854775807n ||
-		!Object.hasOwn(s.primaryAccounts, MAIL) || !s.accounts || !Object.hasOwn(s.accounts, primary) ||
-		s.accounts[primary]?.isPersonal !== true || s.username !== owner.email ||
+	if (!s || !Object.hasOwn(s, 'username') || s.username !== owner.email ||
 		(s.isGuest !== undefined && s.isGuest !== false)) return null;
-	return primary;
+	return personalPrimary(s);
 }
 
 function personalAccount(s: JmapSession, owner: Member, origin: string): string | null {
-	const primary = confirmedPrimary(s, owner);
-	if (!primary || typeof s.apiUrl !== 'string') return null;
-	try {
-		const url = new URL(s.apiUrl);
-		if (url.protocol !== 'https:' || url.origin !== origin || url.username || url.password ||
-			url.pathname !== '/jmap' || /[?#]/.test(s.apiUrl) || s.apiUrl.trim() !== s.apiUrl) return null;
-		return primary;
-	} catch {
-		return null;
-	}
+	// preflight already verified a canonical HTTPS origin. Do not normalize
+	// aliases, default ports or dot segments in the response.
+	return s && Object.hasOwn(s, 'apiUrl') && s.apiUrl === origin + '/jmap' ? confirmedPrimary(s, owner) : null;
 }
 
 function nativeReady(native: SetjoinNativeBridge): boolean {
@@ -284,15 +284,17 @@ export function isDisplayOnlySession(session: JmapSession | null): boolean {
 	return pairing.displayOnly || (!!session && displaySessions.has(session));
 }
 
-type Discovery = {
+type DiscoveryLifetime = {
+	// Includes login and listener ownership, independent of credential rotation.
+	latest: () => boolean;
+	allowReplacement: (eligible: () => boolean) => void;
+};
+type Discovery = Partial<DiscoveryLifetime> & {
 	current: () => boolean;
 	load: (current: () => boolean, hosted?: string) => Promise<JmapSession>;
 };
-type DesktopBoot = Discovery & {
-	// Still the latest request and login, even if its credentials rotated.
-	latest: () => boolean;
+type DesktopBoot = Discovery & DiscoveryLifetime & {
 	publish: (session: JmapSession) => void;
-	allowReplacement: (eligible: () => boolean) => void;
 };
 
 function presentation(response: JmapSession, actor: Member): JmapSession | null {
@@ -313,7 +315,10 @@ async function discover(request: Discovery | DesktopBoot): Promise<JmapSession |
 	const actor = member;
 	if (!actor || !request.current()) return null;
 	const history = pairing;
-	const latest = () => actor === member && (boot?.latest ?? request.current)();
+	const sameLogin = captureMailLogin();
+	// An obsolete credential must not hide malformed pairing evidence from
+	// the still-current actor. Only current credentials may start a request.
+	const latest = () => sameLogin() && actor === member && (request.latest?.() ?? true);
 	const permission = policyGeneration;
 	try {
 		const shell = boundShell();
@@ -332,8 +337,8 @@ async function discover(request: Discovery | DesktopBoot): Promise<JmapSession |
 		const mayPresent = () => !history.pairedObserved && !history.deniedOrRevoked &&
 			shell.complete && !!origin && hostedOrigin() === origin;
 		if (!request.current()) {
-			boot?.allowReplacement(() => latest() && shell.active() && !history.deniedOrRevoked &&
-				(first.kind === 'enrolled' || mayPresent()));
+			request.allowReplacement?.(() => latest() && shell.active() && !history.deniedOrRevoked &&
+				(first.kind === 'enrolled' ? permission === policyGeneration : !!boot && mayPresent()));
 			return null;
 		}
 		if (first.kind === 'unavailable') {
@@ -358,13 +363,23 @@ async function discover(request: Discovery | DesktopBoot): Promise<JmapSession |
 			return null;
 		}
 		if (first.kind !== 'enrolled') return null;
-		const current = () => request.current() && actor === member && shell.active();
+		const current = () => latest() && request.current() && shell.active();
 		const response = await request.load(current);
-		if (!current()) return null;
-		const after = await preflight(shell, current);
+		if (!latest()) return null;
+		if (!shell.active()) {
+			revokeMailPolicy();
+			return null;
+		}
+		if (!request.current()) return null;
+		const after = await preflight(shell, latest);
+		if (!latest()) return null;
+		if (after.kind !== 'enrolled' || after.origin !== first.origin || !shell.active()) {
+			revokeMailPolicy();
+			return null;
+		}
 		if (!current()) return null;
 		const mailboxId = personalAccount(response, actor, first.origin);
-		if (after.kind !== 'enrolled' || after.origin !== first.origin || !mailboxId) {
+		if (!mailboxId) {
 			revokeMailPolicy();
 			return null;
 		}
@@ -395,9 +410,10 @@ export async function discoverDesktopSession(boot: DesktopBoot): Promise<void> {
 
 // No UI handler on the caps path. Only the exact paired response carries proof.
 export function pairedDiscovery(
-	load: () => Promise<JmapSession>, current: () => boolean
+	load: (active: () => boolean) => Promise<JmapSession>, current: () => boolean,
+	lifetime?: DiscoveryLifetime
 ): Promise<JmapSession | null> {
-	return discover({ current, load });
+	return discover({ current, load, latest: lifetime?.latest, allowReplacement: lifetime?.allowReplacement });
 }
 
 export function publishMailPolicy(fresh: JmapSession, current: JmapSession): boolean {
@@ -536,7 +552,7 @@ async function withIssueQueue<T>(
 			throw new Error('Personal mailbox changed');
 		}
 		const outcome = await use(queue);
-		if (!lease.isCurrent()) throw new Error('Personal mailbox changed');
+		if (!visible() || view !== viewGeneration || !lease.isCurrent()) throw new Error('Personal mailbox changed');
 		return outcome;
 	} finally {
 		release();
