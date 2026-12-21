@@ -9,7 +9,7 @@ import { emailChanges, emailGetWithState, emailQuery, JmapMethodError } from '$l
 import type { JmapSession } from '$lib/types/jmap';
 import type { SyncCoordinator } from '$lib/sync/core/coordinator';
 import { createAttachmentPrefetchAdapter } from '$lib/sync/webmail/adapters/attachmentPrefetch';
-import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
+import { createOfflineMailSyncAdapter, type OfflineMailSyncAdapterOptions } from '$lib/sync/webmail/adapters/offlineMail';
 import { createDurableJobPersistence, durableJobPersistenceAvailable } from './jobStore';
 import { getStore } from './store';
 import { offline } from './state.svelte';
@@ -22,6 +22,34 @@ export function permitsCacheWork(policy: E5PreviewProjection | null, cost: Netwo
 	if (!policy?.allowed || (!policy.backgroundAllowed && !(userInitiated && work === 'metadata')) || policy.maxOfflineDays <= 0) return false;
 	const limit = work === 'metadata' ? policy.effective.automaticNetwork : policy.effective.attachmentPrefetch;
 	return limit === 'any' || limit === 'always' || (limit === 'unmetered' && cost === 'unmetered');
+}
+
+// The regular and metadata-only adapters share the same typed JMAP reads.
+// The latter must still own its open store at dispatch and after the reply.
+export function mailSyncClient(
+	accountId: string, guard?: { current(): boolean; ready(): Promise<boolean> },
+): OfflineMailSyncAdapterOptions['client'] {
+	const options = { accountId, errorPolicy: 'throw' as const, ...(guard && { stillCurrent: guard.current }) };
+	async function read<T>(operation: () => Promise<T>): Promise<T> {
+		if (guard && (!await guard.ready() || !guard.current())) throw new Error('Mail cache unavailable');
+		const value = await operation();
+		if (guard && !guard.current()) throw new Error('Mail cache changed');
+		return value;
+	}
+	return {
+		emailGet: (args, cancellation) => read(() =>
+			emailGetWithState(args.ids, args.properties, cancellation?.signal, options)),
+		emailQuery: (filter, sort, limit, position, cancellation) => read(() =>
+			emailQuery(filter, sort, limit, position, cancellation?.signal, options)),
+		async emailChanges(args, cancellation) {
+			try {
+				return await read(() => emailChanges(args.sinceState, args.maxChanges, cancellation?.signal, options));
+			} catch (e) {
+				if (e instanceof JmapMethodError) throw Object.assign(new Error(e.message), { type: e.jmapType });
+				throw e;
+			}
+		},
+	};
 }
 
 let manualRefresh: (() => Promise<boolean>) | undefined;
@@ -46,7 +74,6 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		const cost = await native.networkCost?.().catch(() => 'unknown' as const) ?? 'unknown';
 		return permitsCacheWork(currentPolicy(), cost, work, userInitiated);
 	};
-	const readOptions = { accountId, errorPolicy: 'throw' as const };
 	const adapter = createOfflineMailSyncAdapter({
 		mailboxScopeId: accountId, store, jobs: createDurableJobPersistence(native.db),
 		maxOfflineDays: policy.maxOfflineDays,
@@ -68,18 +95,7 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		},
 		mayMaintain: () => active() && policy.allowed && offline.capsAllowed,
 		maySync: userInitiated => mayRun('metadata', userInitiated),
-		client: {
-			emailGet: (args, cancellation) => emailGetWithState(args.ids, args.properties, cancellation?.signal, readOptions),
-			emailQuery: (filter, sort, limit, position, cancellation) => emailQuery(filter, sort, limit, position, cancellation?.signal, readOptions),
-			async emailChanges(args, cancellation) {
-				try {
-					return await emailChanges(args.sinceState, args.maxChanges, cancellation?.signal, readOptions);
-				} catch (e) {
-					if (e instanceof JmapMethodError) throw Object.assign(new Error(e.message), { type: e.jmapType });
-					throw e;
-				}
-			},
-		},
+		client: mailSyncClient(accountId),
 	});
 	const db = native.db;
 	const prefetch = native.capabilities.includes('attachmentCache') && native.attachmentTransfer && native.attachmentCache && createAttachmentPrefetchAdapter({

@@ -1043,6 +1043,26 @@ Ignore a late reply, including one still reading its body during logout.
 Changing the sender retires pending Undo callbacks. Capture the updated
 editor revision once per subject edit before scheduling autosave.
 
+##### Metadata-only cache synchronization
+
+[Metadata sync](src/lib/offline/metadataSync.ts) owns the existing primary
+mailbox cursor on v2 shells that start with a mail database and no vault or
+attachment interfaces. A fresh same-origin discovery must match the current
+authenticated user, personal primary and approved retention and network
+policy. The online profile may omit its account class for this limited
+consumer. A guest, an impersonated session or an offline-only login cannot
+use it. No personal grant, inspector, attachment or manual control follows
+from this metadata registration. A failed full-shell pairing cannot enter it.
+
+Only work on an already open store is eligible. Recheck authority at each
+database and JMAP boundary. On revocation, credential change or a new caps
+request, detach the previous adapter immediately. A failed reload cannot
+reuse a retained UI session. Preserve coordinator-owned purge and the existing
+retention window. The unchanged [browser cursor test](e2e/offline-policy.spec.ts)
+uses a synthetic bridge. It does not establish device enrollment.
+
+##### Personal queue receipts
+
 A successful claim changes one exact pending row to `awaiting_receipt`
 before dispatch. Only the claim winner can issue that operation. A
 correlated reply can acknowledge it, charge a definite transient failure

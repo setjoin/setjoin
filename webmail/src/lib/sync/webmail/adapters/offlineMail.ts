@@ -13,6 +13,8 @@ export interface OfflineMailSyncAdapterOptions {
 	jobs: JobPersistence;
 	client: DeltaChangesClient & WindowQueryClient;
 	maxOfflineDays: number;
+	/** Already-open metadata stores must never run the ordinary open fallback. */
+	initIfOpen?(assertCurrent: () => void): Promise<boolean>;
 	mayMaintain?(): boolean;
 	maySync(userInitiated: boolean): boolean | Promise<boolean>;
 	onMessagesCommitted?(hasAttachments: boolean): void;
@@ -41,7 +43,11 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 		const mayRead = await options.maySync(ctx.userInitiated === true);
 		if (!mayRead && !options.mayMaintain?.() && !await store.isOpen()) return { kind: 'deferred' };
 		ctx.fence.assertCommitAllowed();
-		await store.init(ctx.fence.assertCommitAllowed);
+		if (options.initIfOpen) {
+			if (!await options.initIfOpen(ctx.fence.assertCommitAllowed)) return { kind: 'deferred' };
+		} else {
+			await store.init(ctx.fence.assertCommitAllowed);
+		}
 		ctx.fence.assertCommitAllowed();
 		const now = Date.now();
 		await jobs.reclaimExpiredLeases(now);

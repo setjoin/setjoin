@@ -6,7 +6,7 @@
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
-  import { onMount, setContext } from 'svelte';
+  import { onMount, setContext, untrack } from 'svelte';
   import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
@@ -47,6 +47,8 @@
   } from '$lib/onboarding/host';
   import { installWipeHandler, installCapsHandler } from '$lib/offline/wipe';
   import { registerOfflineMail } from '$lib/offline/boot';
+  import { metadataOnlyHost } from '$lib/offline/metadataBridge';
+  import { installMetadataSync } from '$lib/offline/metadataSync';
   import { hasMailMember, mailLoginGeneration, setPersonalIssueView } from '$lib/offline/personalSession';
   import { setPushSessionReady } from '$lib/jmap/websocket';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
@@ -150,13 +152,26 @@
   // masquerade as a successful response. The effect follows session changes
   // and tears the listener down automatically on logout.
   const offlineMember = $derived(
-    $authenticated && !$impersonating && !guestSession && $user?.accountType === 'member' && $user.hasMailbox
+    !metadataOnlyHost && $authenticated && !$impersonating && !guestSession &&
+      $user?.accountType === 'member' && $user.hasMailbox
       ? `${$mailLoginGeneration}:${$user.userId}`
       : null
   );
   $effect.pre(() => {
     const delegated = page.url.pathname === '/inbox' && page.url.searchParams?.get('mbx') != null;
     setPersonalIssueView(!delegated);
+  });
+  // A metadata-only shell has no personal issue, attachment or manual controls.
+  // Bind one listener per authenticated login, independent of UI session refresh.
+  const cacheLogin = $derived(
+    metadataOnlyHost && $authenticated && $authResolution.state === 'authenticated' &&
+    !$impersonating && !guestSession && $user?.hasMailbox && ($user.accountType === 'member' ||
+      $user.accountType === undefined) && $user.email.trim() && Number.isSafeInteger($user.userId) &&
+    ($user.userId ?? 0) > 0 ? $mailLoginGeneration : null
+  );
+  $effect(() => {
+    if (cacheLogin === null) return;
+    return untrack(() => installMetadataSync(getWebmailSyncCoordinator('member')));
   });
   $effect(() => {
     if (!offlineMember || !hasMailMember()) return;
