@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { get } from 'svelte/store';
+import * as dpop from '$lib/auth/dpop';
 import { deviceBlock } from '$lib/stores/deviceBlock';
 import { composeStore } from '$lib/stores/compose';
 import {
@@ -14,6 +15,9 @@ import {
 	getAccountId,
 	mailboxGet,
 	emailQuery,
+	emailChanges,
+	emailGetWithState,
+	type MailReadOptions,
 	emailGet,
 	calendarGet,
 	addressBookGet,
@@ -219,6 +223,163 @@ describe('jmap client', () => {
 				ok: true, status: 200, json: async () => ({ methodResponses: [['error', { type: 'forbidden' }, '0']] })
 			}));
 			await expect(emailSet(null, { a: {} }, null, '71', () => true)).rejects.toBeInstanceOf(JmapMethodError);
+		});
+	});
+
+	// The #756 metadata cursor is valid only for the explicit personal mailbox
+	// and the same live registration. A stale page must never become a checkpoint.
+	describe('guarded metadata reads', () => {
+		const page = { ids: ['7'], position: 3, total: 4 };
+		const changes = { newState: '11', created: [], updated: ['7'], destroyed: [], hasMoreChanges: false };
+		const messages = { state: '11', list: [{ id: '7', subject: 'Synthetic' }] };
+		const reads = [
+			{
+				method: 'Email/query',
+				read: (options: MailReadOptions) => emailQuery({}, null, 12, 3, undefined, options),
+				args: { filter: {}, sort: [{ property: 'receivedAt', isAscending: false }], limit: 12, position: 3 },
+				result: page,
+			},
+			{
+				method: 'Email/changes',
+				read: (options: MailReadOptions) => emailChanges('10', 64, undefined, options),
+				args: { sinceState: '10', maxChanges: 64 },
+				result: changes,
+			},
+			{
+				method: 'Email/get',
+				read: (options: MailReadOptions) => emailGetWithState(['7'], ['id', 'subject'], undefined, options),
+				args: { ids: ['7'], properties: ['id', 'subject'] },
+				result: messages,
+			},
+		];
+		const live: MailReadOptions = { accountId: '42', errorPolicy: 'throw', stillCurrent: () => true };
+		const reply = (methodResponses: unknown[]) => ({
+			ok: true, status: 200, json: async () => ({ methodResponses }),
+		});
+
+		afterEach(() => { vi.restoreAllMocks(); });
+
+		it.each(reads)('binds $method to its explicit account without serializing guard fields', async ({ method, read, args, result }) => {
+			const fetch = vi.fn().mockResolvedValue(reply([[method, { accountId: '42', ...result }, '0']]));
+			vi.stubGlobal('fetch', fetch);
+			await expect(read(live)).resolves.toEqual(result);
+			expect(fetch).toHaveBeenCalledTimes(1);
+			const request = fetch.mock.calls[0][1];
+			expect(request).not.toHaveProperty('stillCurrent');
+			expect(JSON.parse(request.body).methodCalls).toEqual([[method, { accountId: '42', ...args }, '0']]);
+		});
+
+		it.each(reads)('refuses obsolete or unbound $method reads before dispatch', async ({ read }) => {
+			const fetch = vi.fn();
+			vi.stubGlobal('fetch', fetch);
+			await expect(read({ ...live, stillCurrent: () => false })).rejects.toMatchObject({ name: 'AbortError' });
+			await expect(read({ ...live, accountId: null })).rejects.toThrow();
+			await expect(read({ stillCurrent: () => true })).rejects.toThrow();
+			expect(fetch).not.toHaveBeenCalled();
+		});
+
+		it.each(reads)('refuses unrelated $method replies and malformed errors', async ({ read, method, result }) => {
+			const valid = [method, { accountId: '42', ...result }, '0'];
+			const fetch = vi.fn();
+			vi.stubGlobal('fetch', fetch);
+			for (const responses of [
+				[], [valid, valid], [[method, result, '0']],
+				[[method, { accountId: '41', ...result }, '0']],
+				[['Mailbox/get', valid[1], '0']], [[method, valid[1], 'other']],
+				[['error', {}, '0']], [['error', { type: 'cannotCalculateChanges' }, 'other']],
+				[[method, { accountId: '42', type: 'forbidden' }, '0']],
+			]) {
+				fetch.mockResolvedValueOnce(reply(responses));
+				await expect(read(live)).rejects.toThrow('Unconfirmed mail response');
+			}
+		});
+
+		it.each(reads)('checks $method again before and after response decoding', async ({ read, method, result }) => {
+			for (const phase of ['response', 'decode']) {
+				let current = true;
+				const json = vi.fn(async () => {
+					current = false;
+					return { methodResponses: [[method, { accountId: '42', ...result }, '0']] };
+				});
+				vi.stubGlobal('fetch', vi.fn(async () => {
+					if (phase === 'response') current = false;
+					return { status: 200, ok: true, json };
+				}));
+				await expect(read({ ...live, stillCurrent: () => current })).rejects.toMatchObject({ name: 'AbortError' });
+				expect(json).toHaveBeenCalledTimes(phase === 'response' ? 0 : 1);
+			}
+		});
+
+		it('preserves cannotCalculateChanges as a typed method error, never an empty page', async () => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply([['error', { type: 'cannotCalculateChanges' }, '0']])));
+			await expect(emailChanges('10', 64, undefined, live)).rejects.toMatchObject({
+				name: 'JmapMethodError', jmapType: 'cannotCalculateChanges',
+			});
+			await expect(emailChanges('10', 64)).resolves.toEqual({
+				newState: '', created: [], updated: [], destroyed: [], hasMoreChanges: false,
+			});
+		});
+
+		it('drops a page cancelled while its JSON response is being decoded', async () => {
+			const abort = new AbortController();
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+				ok: true, status: 200,
+				json: async () => {
+					abort.abort();
+					return { methodResponses: [['Email/get', { accountId: '42', ...messages }, '0']] };
+				},
+			}));
+			await expect(emailGetWithState(['7'], undefined, abort.signal, live))
+				.rejects.toMatchObject({ name: 'AbortError' });
+		});
+
+		it('does not publish a superseded device denial into the next session', async () => {
+			let current = true;
+			deviceBlock.set({ blocked: false });
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+				ok: false, status: 403, headers: new Headers(),
+				clone: () => ({ json: async () => { current = false; return { code: 'BZ095' }; } }),
+			}));
+			await expect(emailQuery({}, null, 1, 0, undefined, { ...live, stillCurrent: () => current })).rejects.toThrow();
+			expect(get(deviceBlock)).toEqual({ blocked: false });
+		});
+
+		it('does not dispatch after the device proof invalidates the read', async () => {
+			let current = true;
+			const deviceProof = vi.fn(async () => { current = false; return null; });
+			vi.stubGlobal('window', { location: { href: '' }, setjoinNative: {
+				version: 2, capabilities: ['deviceProof'], deviceProof, secureStore: { get: async () => '7' },
+			} });
+			const fetch = vi.fn();
+			vi.stubGlobal('fetch', fetch);
+			await expect(emailGetWithState([], undefined, undefined, { ...live, stillCurrent: () => current }))
+				.rejects.toMatchObject({ name: 'AbortError' });
+			expect(deviceProof).toHaveBeenCalledOnce();
+			expect(fetch).not.toHaveBeenCalled();
+		});
+
+		it.each(['signing', 'recovery'])('guards the real HTTP dispatch after asynchronous %s', async (phase) => {
+			let current = true;
+			vi.stubGlobal('location', { protocol: 'https:', host: 'example.test', origin: 'https://example.test' });
+			vi.spyOn(dpop, 'peekDpopKeySync').mockReturnValue({
+				jwk: { kty: 'EC' },
+				sign: async () => {
+					if (phase === 'signing') current = false;
+					return 'synthetic-proof';
+				},
+			});
+			const recover = vi.spyOn(dpop, 'recoverAccessTokenForProofs').mockImplementation(async () => {
+				current = false;
+				return 'synthetic';
+			});
+			const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 'dpop_admission' }), {
+				status: 401, headers: { 'content-type': 'application/problem+json' },
+			}));
+			vi.stubGlobal('fetch', fetch);
+			await expect(emailChanges('10', 64, undefined, { ...live, stillCurrent: () => current }))
+				.rejects.toMatchObject({ name: 'AbortError' });
+			expect(recover).toHaveBeenCalledTimes(phase === 'recovery' ? 1 : 0);
+			expect(fetch).toHaveBeenCalledTimes(phase === 'recovery' ? 1 : 0);
 		});
 	});
 

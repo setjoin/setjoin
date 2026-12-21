@@ -161,12 +161,22 @@ export function usingFor(methods: string[]): string[] {
   return [...caps];
 }
 
+function requireCurrentRead(current?: () => boolean): void {
+  if (current && !current()) throw new DOMException("Operation expired", "AbortError");
+}
+
 export async function jmapCall(
   methodCalls: JmapMethodCall[],
   capabilities?: string[],
   signal?: AbortSignal,
   stillCurrent?: () => boolean,
 ): Promise<JmapResponse> {
+  // Only the three opt-in metadata reads have a cursor to protect. Preserve
+  // the existing stale-receipt handling of writes and ordinary JMAP calls.
+  const readGuard = stillCurrent && methodCalls.length === 1 &&
+    ["Email/query", "Email/changes", "Email/get"].includes(methodCalls[0][0])
+    ? stillCurrent : undefined;
+  requireCurrentRead(readGuard);
   const using = capabilities || usingFor(methodCalls.map((c) => c[0]));
   const headers = new Headers({ "Content-Type": "application/json" });
   // ponytail: guard before await to skip the microtask when capability is absent —
@@ -174,6 +184,7 @@ export async function jmapCall(
   // with test-controlled mock-fetch resolvers.
   if (hasCapability("deviceProof")) {
     await attachDeviceProofHeaders(headers);
+    requireCurrentRead(readGuard);
   }
   const res = await httpRequest(API_URL, {
     method: "POST",
@@ -189,7 +200,7 @@ export async function jmapCall(
       if (r.status === 403) {
         try {
           const body = await r.clone().json();
-          if (body?.code === "BZ095") {
+          if (body?.code === "BZ095" && (!readGuard || readGuard())) {
             const ref = r.headers.get("X-CA-Correlation-Id") ?? undefined;
             deviceBlock.set({ blocked: true, ref });
             throw new Error("device_blocked");
@@ -202,7 +213,10 @@ export async function jmapCall(
       return "JMAP error: " + r.status;
     },
   });
-  return parseJmapResponse(await res.json());
+  requireCurrentRead(readGuard);
+  const body = await res.json();
+  requireCurrentRead(readGuard);
+  return parseJmapResponse(body);
 }
 
 /**
@@ -362,6 +376,8 @@ export type MailReadErrorPolicy = "return-empty" | "throw";
 export interface MailReadOptions {
   accountId?: string | null;
   errorPolicy?: MailReadErrorPolicy;
+  /** Metadata page reads only. Requires the caller's explicit verified mailbox. */
+  stillCurrent?: () => boolean;
 }
 
 type MailReadContext = MailReadOptions | string | null | undefined;
@@ -436,6 +452,45 @@ export async function mailboxState(
   return String((resp as unknown as Record<string, unknown>).state ?? "");
 }
 
+function mailPageContext(options: MailReadContext, signal?: AbortSignal) {
+  const explicit = typeof options === "object" ? options : undefined;
+  const current = explicit?.stillCurrent;
+  if (current && !explicit?.accountId?.trim()) {
+    throw new Error("Guarded mail read requires an explicit account");
+  }
+  const stillCurrent = current && (() => !signal?.aborted && current());
+  return { ...mailReadContext(options), stillCurrent };
+}
+
+// A missing or unrelated response cannot stand in for an empty page. Method
+// errors such as cannotCalculateChanges remain typed for the re-anchor path.
+function mailPageResponse(
+  data: JmapResponse,
+  method: "Email/query" | "Email/changes" | "Email/get",
+  context: ReturnType<typeof mailPageContext>,
+): JmapMethodResponse {
+  const [entry] = data.methodResponses;
+  if (!context.stillCurrent) {
+    return applyMailReadErrorPolicy(entry[1], context.errorPolicy);
+  }
+  requireCurrentRead(context.stillCurrent);
+  if (data.methodResponses.length !== 1 || !entry || entry[2] !== "0") {
+    throw new Error("Unconfirmed mail response");
+  }
+  // Method-level errors use the protocol's "error" token outside the
+  // request-method union, just like guarded writes.
+  const name: string = entry[0];
+  const response = entry[1];
+  if (name === "error" && typeof response.type === "string" && response.type &&
+      (response.accountId === undefined || response.accountId === context.accountId)) {
+    throw new JmapMethodError(response.type, response.description);
+  }
+  if (name !== method || response.accountId !== context.accountId || response.type !== undefined) {
+    throw new Error("Unconfirmed mail response");
+  }
+  return response;
+}
+
 export async function emailQuery(
   filter: Record<string, unknown>,
   sort: unknown,
@@ -444,7 +499,7 @@ export async function emailQuery(
   signal?: AbortSignal,
   options?: MailReadOptions | string | null,
 ): Promise<{ ids: string[]; total?: number; position?: number }> {
-  const context = mailReadContext(options);
+  const context = mailPageContext(options, signal);
   const args: Record<string, unknown> = {
     accountId: context.accountId,
     filter,
@@ -452,11 +507,8 @@ export async function emailQuery(
     limit,
   };
   if (position !== undefined) args.position = position;
-  const data = await jmapCall([["Email/query", args, "0"]], undefined, signal);
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
+  const data = await jmapCall([["Email/query", args, "0"]], undefined, signal, context.stillCurrent);
+  const resp = mailPageResponse(data, "Email/query", context);
   return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
 }
 
@@ -476,13 +528,10 @@ export async function emailChanges(
   updated: string[];
   destroyed: string[];
 }> {
-  const context = mailReadContext(options);
+  const context = mailPageContext(options, signal);
   const args = { accountId: context.accountId, sinceState, maxChanges };
-  const data = await jmapCall([["Email/changes", args, "0"]], undefined, signal);
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
+  const data = await jmapCall([["Email/changes", args, "0"]], undefined, signal, context.stillCurrent);
+  const resp = mailPageResponse(data, "Email/changes", context);
   // newState/hasMoreChanges are plain RFC 8620 Email/changes response fields;
   // the shared response type does not carry them yet (unvalidated wire cast).
   const raw = resp as unknown as Record<string, unknown>;
@@ -548,7 +597,7 @@ export async function emailGetWithState(
   signal?: AbortSignal,
   options?: MailReadOptions | string | null,
 ): Promise<EmailGetResult> {
-  const context = mailReadContext(options);
+  const context = mailPageContext(options, signal);
   const data = await jmapCall(
     [
       [
@@ -574,11 +623,9 @@ export async function emailGetWithState(
     ],
     undefined,
     signal,
+    context.stillCurrent,
   );
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
+  const resp = mailPageResponse(data, "Email/get", context);
   // `state` is a plain RFC 8620 Email/get response field; the shared response
   // type does not carry it yet (unvalidated wire cast, same as emailChanges).
   const raw = resp as unknown as Record<string, unknown>;
