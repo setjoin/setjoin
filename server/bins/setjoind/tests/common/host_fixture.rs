@@ -361,6 +361,104 @@ pub async fn seed_test_user(dsn: &str, email: &str, password: &str) -> i64 {
 /// and `agent_org_policies` rows on the shared disposable test database.
 pub static AGENT_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Read the address announced after bind on this child's stderr. Never send
+/// a request to an address just because it was printed or happens to be open.
+async fn child_http_address(
+    pid: u32,
+    stderr: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<SocketAddr> {
+    use std::io::{Error, ErrorKind};
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut logs = BufReader::new(stderr.take(64 * 1024));
+    let mut line = String::new();
+    while logs.read_line(&mut line).await? != 0 {
+        if !line.ends_with('\n') {
+            return Err(Error::new(ErrorKind::InvalidData, "truncated startup log"));
+        }
+        if let Some(value) = line.strip_prefix("setjoind: listening on ") {
+            let addr = value
+                .trim_end()
+                .parse::<SocketAddr>()
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid HTTP listener address"))?;
+            if addr.ip() != Ipv4Addr::LOCALHOST || addr.port() == 0 {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "expected a bound loopback listener",
+                ));
+            }
+            require_listener_owner(pid, addr)?;
+            return Ok(addr);
+        }
+        line.clear();
+    }
+    Err(Error::new(
+        ErrorKind::UnexpectedEof,
+        "missing HTTP listener announcement",
+    ))
+}
+
+fn require_listener_owner(pid: u32, addr: SocketAddr) -> std::io::Result<()> {
+    if !setjoin_conformance::ports::listens_here(pid, addr) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("child {pid} does not own listener {addr}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Bound address discovery, connection and the entire HTTP response together.
+/// Keep draining startup output while probing and leave no detached reader.
+pub async fn child_http_response(
+    pid: u32,
+    stderr: &mut (impl tokio::io::AsyncRead + Unpin),
+    path: &str,
+    limit: Duration,
+) -> std::io::Result<(hyper::StatusCode, bytes::Bytes)> {
+    use http_body_util::{BodyExt, Empty, Limited};
+    use std::io::{Error, ErrorKind};
+
+    tokio::time::timeout(limit, async {
+        let addr = child_http_address(pid, stderr).await?;
+        let probe = async {
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            require_listener_owner(pid, addr)?;
+            let request = hyper::Request::get(path)
+                .header("Host", "localhost")
+                .header("Connection", "close")
+                .body(Empty::<bytes::Bytes>::new())
+                .map_err(Error::other)?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                    .await.map_err(Error::other)?;
+            let response = async move {
+                let response = sender.send_request(request).await.map_err(Error::other)?;
+                if response.version() != hyper::Version::HTTP_11 {
+                    return Err(Error::new(ErrorKind::InvalidData, "expected HTTP/1.1"));
+                }
+                let status = response.status();
+                let body = Limited::new(response.into_body(), 64 * 1024)
+                    .collect().await.map_err(Error::other)?.to_bytes();
+                Ok((status, body))
+            };
+            let (_, reply) = tokio::try_join!(async { connection.await.map_err(Error::other) }, response)?;
+            Ok(reply)
+        };
+        let mut sink = tokio::io::sink();
+        tokio::select! {
+            result = probe => result,
+            end = tokio::io::copy(stderr, &mut sink) => {
+                end?;
+                Err(Error::new(ErrorKind::UnexpectedEof, "child closed stderr before health response"))
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::new(ErrorKind::TimedOut, format!("child {pid} did not answer {path}")))?
+}
+
 /// Wait until a loopback TCP endpoint answers an HTTP GET on `path`.
 pub async fn wait_http_ready(addr: SocketAddr, path: &str, timeout: Duration) {
     setjoin_tls::install_default_provider();
