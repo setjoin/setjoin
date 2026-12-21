@@ -100,12 +100,13 @@
 					feedback = t(outcome === 'unknown' ? 'offline.conflict.uncertain' : 'offline.conflict.changed');
 				}
 			}
-			// An expired handle is never reused. Refresh the scoped view only.
-			if (lease.isCurrent()) notifyIssueChange();
 		} catch {
 			if (current()) feedback = t('offline.conflict.write_error');
 		} finally {
 			if (changing === row) changing = null;
+			// Reopening retires the old result, but its IPC may have committed.
+			// Ask the current personal view to reread without reusing the row.
+			if (lease.isCurrent()) notifyIssueChange();
 		}
 	}
 

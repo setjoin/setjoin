@@ -45,6 +45,13 @@ function loginHistory() {
 let pairing = loginHistory();
 
 let generation = 0;
+let loginActivity = new AbortController();
+
+/** Cancel unfinished auth work at teardown, including a deferred proof. */
+export function mailLoginSignal(): AbortSignal {
+	return loginActivity.signal;
+}
+
 let credentials = 0;
 let readGeneration = 0;
 let policyGeneration = 0;
@@ -165,6 +172,8 @@ export function revokeMailPolicy(): void {
 }
 
 export function endMailLogin(): void {
+	const expired = loginActivity;
+	loginActivity = new AbortController();
 	generation++;
 	principal = null;
 	pairing = loginHistory();
@@ -174,6 +183,7 @@ export function endMailLogin(): void {
 	retireMetadata();
 	clearMailPolicy();
 	login.set(generation);
+	expired.abort();
 }
 
 export function updateMailIdentity(profile: Profile, online: boolean, impersonating: boolean): void {

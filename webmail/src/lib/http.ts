@@ -261,7 +261,9 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		const nativeRead = typeof location !== 'undefined' && location.protocol === 'file:' && isNativeMailReadPath(input);
 		let proofSigned = false;
 		const requireCurrent = () => {
-			if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
+			if (externalSignal?.aborted || (stillCurrent && !stillCurrent())) {
+				throw new DOMException('Operation expired', 'AbortError');
+			}
 		};
 		const wireFetch = (headers: HeadersInit | undefined): Promise<Response> => {
 			requireCurrent();

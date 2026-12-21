@@ -5,7 +5,7 @@ import { ProblemError, problemFromPayload, problemFromResponse } from '$lib/http
 import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 import { loadSessionStore, jmapSession } from '$lib/stores/session';
 import {
-	beginMailTeardown, captureMailLogin, captureMailRequest, endMailLogin, mailTeardownPending,
+	beginMailTeardown, captureMailLogin, captureMailRequest, endMailLogin, mailLoginSignal, mailTeardownPending,
 	rotateMailCredentials, startFreshMailLogin, updateMailIdentity
 } from '$lib/offline/personalSession';
 import type { ConsoleId } from '$lib/admin/consoles';
@@ -289,7 +289,7 @@ export async function refreshSession(): Promise<void> {
 	if (mailTeardownPending()) return;
 	const current = captureMailRequest();
 	await authRefreshEdge
-		.POST('/auth/refresh', { parseAs: 'stream' })
+		.POST('/auth/refresh', { parseAs: 'stream', signal: mailLoginSignal() })
 		.then(async ({ response: res }) => {
 			if (!res.ok || !current()) return;
 			// Reading the body can outlive this login or a newer credential rotation.
@@ -307,6 +307,7 @@ export async function refreshSession(): Promise<void> {
 export async function checkAuth(): Promise<boolean> {
 	if (mailTeardownPending()) return false;
 	const sameLogin = captureMailLogin();
+	const signal = mailLoginSignal();
 	logger.log('checkAuth: start');
 	if (!browser) {
 		authResolution.set({ state: 'anonymous', attempt: authAttempt, status: 401 });
@@ -321,7 +322,7 @@ export async function checkAuth(): Promise<boolean> {
 	authInitializing.set(true);
 	authResolution.set({ state: 'probing', attempt });
 	try {
-		const result = await doCheckAuth(attempt, controller.signal);
+		const result = await doCheckAuth(attempt, AbortSignal.any([controller.signal, signal]));
 		if (attempt !== authAttempt || controller !== checkAuthController) return get(authenticated);
 		if (!sameLogin() || mailTeardownPending()) return false;
 		return applyProbe(result);
@@ -1064,10 +1065,11 @@ export async function logout(): Promise<void> {
 	const leaving = beginMailTeardown();
 	logger.log('logout: start');
 	try {
-		const { response } = await authRefreshEdge.POST('/auth/logout', { parseAs: 'stream' });
+		if (!leaving.current()) return;
+		const { response } = await authRefreshEdge.POST('/auth/logout', { parseAs: 'stream', signal: mailLoginSignal() });
 		logger.log('logout: /auth/logout response', { status: response.status });
 	} catch (err) {
-		logger.error('logout: error', err);
+		if (leaving.current()) logger.error('logout: error', err);
 	} finally {
 		leaving.release();
 		if (leaving.current()) {
