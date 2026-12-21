@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { beginSend, confirmedEdit, createdItem, sendBlocked } from './mailWrite';
+import type { JmapMethodResponse } from '$lib/types/jmap';
+import { beginSend, confirmedEdit, createdItem, MailWriteIssue, sendBlocked } from './mailWrite';
 
 let generation = 0;
 vi.mock('$lib/offline/personalSession', () => ({
@@ -32,6 +33,85 @@ describe('mail write receipts', () => {
 		expect(() => confirmedEdit({ offline: true }, ['a'], null)).toThrow();
 		expect(() => confirmedEdit({ kind: 'unknown' }, ['a'], null)).toThrow();
 		expect(() => confirmedEdit({ kind: 'queued', offline: true, operation: 'create' }, ['a'], null)).toThrow();
+	});
+
+	// #756. The gateway reports one own, ID-keyed null per successful
+	// Email/set update. A partial or contradictory result cannot authorize cleanup.
+	const denied = { type: 'forbidden', description: 'Access denied' };
+	const key = 'a';
+	const edit = (response: unknown, ids = [key]) =>
+		confirmedEdit({ kind: 'online', response: response as JmapMethodResponse }, ids, null);
+	const create = (response: unknown) => createdItem(response as JmapMethodResponse, key, 'Unconfirmed');
+
+	function issue(action: () => unknown): MailWriteIssue {
+		try {
+			action();
+		} catch (error) {
+			expect(error).toBeInstanceOf(MailWriteIssue);
+			return error as MailWriteIssue;
+		}
+		throw new Error('Expected an uncertain or rejected receipt');
+	}
+
+	it('preserves complete gateway updates, creation, approval and empty companion buckets', () => {
+		const empty = { created: {}, updated: {}, destroyed: [], notCreated: {}, notUpdated: {}, notDestroyed: {} };
+		expect(edit({ ...empty, updated: { a: null, b: null } }, ['b', 'a'])).toBeNull();
+		const item = { id: '42' };
+		expect(create({ created: { a: item }, notCreated: {} })).toEqual(item);
+		const held = { id: '73', emailId: '42', heldForApproval: true };
+		expect(create({ ...empty, created: { a: held } })).toEqual(held);
+	});
+
+	it('keeps the code and description of a single definitive rejection', () => {
+		const expected = { reason: 'rejected', code: denied.type, message: denied.description };
+		expect(issue(() => edit({ updated: {}, notUpdated: { a: denied } }))).toMatchObject({
+			reason: 'rejected', code: denied.type,
+		});
+		expect(issue(() => create({ created: {}, notCreated: { a: denied } }))).toMatchObject(expected);
+	});
+
+	it.each([
+		{ updated: { a: null }, notUpdated: { a: denied } },
+		{ updated: { b: null }, notUpdated: { a: denied } },
+		{ notUpdated: { a: denied } },
+		{ updated: { a: null } },
+	])('treats incomplete or mixed thread outcomes as unknown regardless of order, case %#', (response) => {
+		for (const ids of [['a', 'b'], ['b', 'a']]) {
+			expect(issue(() => edit(response, ids)).reason).toBe('unknown');
+		}
+	});
+
+	it.each([
+		{ updated: { a: null }, notUpdated: { a: denied } },
+		{ notUpdated: { a: denied, other: denied } },
+		{ notUpdated: { a: denied }, created: { other: { id: '2' } } },
+		{ updated: { a: null }, notDestroyed: { other: denied } },
+		{ updated: { a: null }, destroyed: ['other'] },
+		{ updated: { a: {} } },
+		{ updated: ['a'] },
+		{ updated: { a: null }, notUpdated: [] },
+		{ updated: { a: null }, created: false },
+		{ notUpdated: { a: { type: '  ' } } },
+		{ notUpdated: { a: 'forbidden' } },
+	])('does not treat an ambiguous update as a refusal or success, case %#', (response) => {
+		expect(issue(() => edit(response)).reason).toBe('unknown');
+	});
+
+	it.each([
+		{ created: { a: { id: '1' } }, notCreated: { a: denied } },
+		{ created: { other: { id: '1' } }, notCreated: { a: denied } },
+		{ notCreated: { a: denied, other: denied } },
+		{ notCreated: { a: denied }, updated: { other: null } },
+		{ created: { a: { id: '1' } }, notUpdated: { other: denied } },
+		{ created: { a: { id: '1' } }, destroyed: ['other'] },
+		{ created: { a: { id: '1' } }, notDestroyed: { other: denied } },
+		{ created: { a: { id: '1' } }, notCreated: [] },
+		{ created: { a: { id: '1' } }, destroyed: {} },
+		{ notCreated: { a: { type: '', description: 'forbidden' } } },
+		{ notCreated: { a: { description: 'forbidden' } } },
+		{ notCreated: { a: [] } },
+	])('does not turn an ambiguous creation into permission to remove a draft, case %#', (response) => {
+		expect(issue(() => create(response)).reason).toBe('unknown');
 	});
 
 	it('rejects a missing, foreign, empty, or ambiguous create acknowledgement', () => {
