@@ -113,7 +113,9 @@ export type DispatchResult =
 
 export function sharedWriteDenied(error: unknown) {
 	const reason = isJmapMethodError(error) ? error.jmapType : error instanceof MailWriteIssue ? error.code : undefined;
-	return reason === 'forbidden' || reason === 'accountNotFound';
+	return reason === 'forbidden' || reason === 'accountNotFound' ||
+		reason === 'urn:ietf:params:jmap:error:forbidden' ||
+		reason === 'urn:ietf:params:jmap:error:accountNotFound';
 }
 
 interface Scope {
