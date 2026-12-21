@@ -7,9 +7,9 @@
 #    (webpki-roots / webpki-root-certs), [licenses.private] ignore must be
 #    true, and every first-party client crate must set publish = false so
 #    cargo-deny skips it as private (Setjoin's own licence is the root LICENSE).
-# 2. cargo-deny 0.19.0 (when installed): `cargo deny check licenses sources`
-#    on both manifests with clients/deny.toml. Without cargo-deny this prints
-#    `CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found)` and exits 0.
+# 2. Check the locked clients workspace against clients/deny.toml.
+#    --require-tools fails without Python tomllib or the pinned cargo-deny.
+#    Without arguments, report missing optional local tools as before.
 #
 # --self-test: the drift check must go red on a deny.toml whose allow-list
 # lost an entry and on one with private.ignore = false.
@@ -157,30 +157,46 @@ selftest() {
   return "$st_rc"
 }
 
+usage() {
+  echo "usage: $0 [--self-test | --require-tools]" >&2
+  exit 2
+}
+
+(($# <= 1)) || usage
+required=0
 case "${1:-}" in
+  --require-tools) required=1 ;;
   --self-test)
     selftest
     exit $?
     ;;
   "") ;;
-  *)
-    echo "usage: $0 [--self-test]" >&2
-    exit 2
-    ;;
+  *) usage ;;
 esac
 
 rc=0
 if have_tomllib; then
   policy_check "$CLIENT_DENY" || rc=1
+elif ((required)); then
+  echo "clients-licenses: install Python 3.11+ with tomllib for the policy check" >&2
+  exit 1
 else
   echo "CLIENTS-LICENSES-SKIP (reason=python-without-tomllib) — policy drift check NOT run"
 fi
 
 CARGO_BIN="${CARGO_BIN:-cargo}"
-if ! command -v "$CARGO_BIN" >/dev/null 2>&1 || ! "$CARGO_BIN" deny --version >/dev/null 2>&1; then
-  echo "CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found) — clients cargo-deny licences/sources NOT run"
-  exit "$rc"
+if ! version="$("$CARGO_BIN" deny --version 2>/dev/null)"; then
+  if ((!required)); then
+    echo "CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found) — clients cargo-deny licences/sources NOT run"
+    exit "$rc"
+  fi
+  version=
 fi
+if ((required)) && [[ "$version" != "cargo-deny 0.19.0" ]]; then
+  echo "clients-licenses: install cargo-deny 0.19.0 using scripts/server-rust-lane-tools.sh --cargo-deny-only and add its directory to PATH" >&2
+  exit 1
+fi
+if ((required)); then echo "$version"; fi
 for manifest in "${MANIFESTS[@]}"; do
   echo "cargo deny (licenses, sources): ${manifest#"$ROOT"/}"
   "$CARGO_BIN" deny --manifest-path "$manifest" --locked check --config "$CLIENT_DENY" licenses sources || rc=1

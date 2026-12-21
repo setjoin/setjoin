@@ -17,6 +17,15 @@ conformance guards on `clients/**` and shared contract changes (pull_request, pu
 `guards` job runs the structural guards previously covered by the retired Xinchuang
 workflow (#142). Run individual guards locally.
 
+## Client dependency checks
+
+The [Clients workflow](workflows/clients.yml) prepares cargo-deny 0.19.0
+in a job-local directory using the repository checksum. The next step
+runs the [client licence guard](../scripts/guards/check-clients-licenses.sh)
+with `--self-test` and `--require-tools`. Missing Python `tomllib`, an
+unexpected cargo-deny version or a rejected licence or source fails CI.
+Changes to the installer or the shared server allow-list also trigger the job.
+
 ## First Core GA server builds
 
 [Server qualification](../docs/design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)

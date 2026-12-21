@@ -45,10 +45,10 @@ require_job_literal() {
   if ! awk -v header="  ${job}:" -v literal="$literal" -v command_step="${5:-}" '
     $0 == header { in_job = 1; next }
     in_job && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
-    in_job && command_step {
-      if (/^      - /) { step++; run = 0 }
+    in_job && command_step == "command-step" {
+      if (/^      - /) { step++; run = ($2 == "run:" && $3 ~ /^[|]/) }
       if (/^        [^[:space:]#]/) run = ($1 == "run:" && $2 ~ /^[|]/)
-      if (!run || !sub(/^          +/, "")) next
+      if (!step || !run || !sub(/^          +/, "")) next
       sub(/[[:space:]]+#.*$/, "")
       sub(/[[:space:]]+$/, "")
       if ($0 == literal) { found = 1; print step; exit }
@@ -233,6 +233,16 @@ if [[ "${1:-}" == "--self-test" ]]; then
       exit 1
     fi
   done
+  # All four commands still exist in the right job, but PATH is exported too late.
+  awk -v publish="${client_commands[1]}" -v scan="${client_commands[2]}" '
+    index($0, publish) { delayed = $0; next }
+    index($0, scan) { print delayed }
+    { print }
+  ' "$CLIENTS_WORKFLOW" >"$tmp/clients.yml"
+  if require_clients_policy "$tmp/clients.yml" >/dev/null 2>&1; then
+    echo 'test-gate-wiring self-test: accepted late client PATH export' >&2
+    exit 1
+  fi
   for event in push pull_request; do
     for path in "${client_inputs[@]}"; do
       awk -v event="  $event:" -v path="$path" '

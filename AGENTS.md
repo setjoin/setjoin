@@ -56,7 +56,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 - `sql/AGENTS.md` — [V001 bootstrap and forward migrations](sql/DOX.md#schema-truth-rule-post-collapse--arch-007), PL/pgSQL reducers, [MAM transactions](sql/DOX.md#rust-mam-data-transactions-311), [Drive checkouts](sql/DOX.md#drive-version-checkouts), [rule attribution and rescue](sql/DOX.md#rule-attribution-and-rescue), [policy replay](sql/DOX.md#policy-replay-and-protection), [authentication and threat reducers](sql/DOX.md#authentication-and-threat-reducers), [live RLS coverage](sql/DOX.md#live-rls-coverage), [webhook and mail receipts](sql/DOX.md#rust-operation-receipts-v276) and pgTAP tests.
 - `webmail/AGENTS.md` — SvelteKit webmail SPA, [task creation and refresh](webmail/DOX.md#tasks-srcroutestaskspagesvelte), Settings rule previews and exclusions, Admin Portal policy previews, UI primitives and Playwright E2E suite.
 - `deploy/AGENTS.md` — systemd unit/socket templates, [OCI Compose admission](deploy/oci/README.md#start-and-verify-the-resident-service), installer/upgrader scripts, [private signing settings](deploy/DOX.md#ownership-and-installer-contracts), [signed package activation and lineage](deploy/DOX.md#package-activation-778), lifecycle controller, and monitoring assets.
-- `clients/AGENTS.md` — Electron desktop and shared client Rust crates.
+- `clients/AGENTS.md` — Electron desktop, shared client Rust crates and [client dependency checks](.github/CI-RUNNERS.md#client-dependency-checks).
 - `docs/AGENTS.md` — documentation taxonomy, owners and [application recovery](docs/guides/UPGRADE_RECOVERY.md).
 
 Excluded: `node_modules/`, generated `build/`.
