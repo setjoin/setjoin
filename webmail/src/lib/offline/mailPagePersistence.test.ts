@@ -1,9 +1,17 @@
 /** Real SQLite composition tests. These are NOT SQLCipher/shell crash qualification. */
 import { DatabaseSync } from 'node:sqlite';
-import { writeFileSync } from 'node:fs';
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { get } from 'svelte/store';
 import type { OfflineDbBridge, NativeBatchStatement } from '$lib/native/types';
-import type { Email } from '$lib/types/jmap';
+import type { Email, JmapSession } from '$lib/types/jmap';
+import { pendingMessageIds, syncDelta, toStored } from './sync';
+import {
+	captureMailRequest, endMailLogin, pairedDiscovery, personalLease,
+	publishMailPolicy, registerPersonalMailbox, updateMailIdentity
+} from './personalSession';
 import { MAIL_MIGRATION_MANIFEST, MAIL_SCHEMA_VERSION } from './migrations';
 import { makeNativeStore } from './store-native';
 import { createDurableJobPersistence, type OptionalJobRecord } from './jobStore';
@@ -29,10 +37,13 @@ function email(id: string, tags = ['inbox']): Email {
 		from: [{ email: 'sender@example.test' }], to: [], cc: [], bcc: [],
 	} as Email;
 }
-async function fixture() {
-	const sqlite = new DatabaseSync(':memory:');
+function nativeStore(path = ':memory:', reopen = false) {
+	const sqlite = new DatabaseSync(path);
 	databases.push(sqlite);
-	for (const step of MAIL_MIGRATION_MANIFEST.steps) for (const sql of step.statements) sqlite.exec(sql);
+	if (!reopen) {
+		for (const step of MAIL_MIGRATION_MANIFEST.steps) for (const sql of step.statements) sqlite.exec(sql);
+		sqlite.prepare('INSERT INTO meta_mail(key,value) VALUES (?,?)').run('schema_version', String(MAIL_SCHEMA_VERSION));
+	}
 	const controls: { before?: () => void; failStatement?: number; failCommit?: boolean } = {};
 	const batches: NativeBatchStatement[][] = [];
 	const bridge = {
@@ -56,7 +67,45 @@ async function fixture() {
 			} catch (error) { sqlite.exec('ROLLBACK'); throw error; }
 		},
 	} as unknown as OfflineDbBridge;
-	const store = makeNativeStore(bridge);
+	return { sqlite, bridge, store: makeNativeStore(bridge), controls, batches };
+}
+
+async function authorize({ bridge, store }: ReturnType<typeof nativeStore>) {
+	const origin = 'https://mail.example.test';
+	const member = { userId: 19, email: 'member@example.test', hasMailbox: true, accountType: 'member' } as const;
+	const prefs = { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' };
+	const session: JmapSession = {
+		apiUrl: origin + '/jmap', username: member.email, state: 'fixture',
+		downloadUrl: '', uploadUrl: '', eventSourceUrl: '', capabilities: {},
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' },
+		accounts: { '42': { isPersonal: true, name: member.email, accountCapabilities: {} } },
+		effectiveCapabilities: { apps: { mail: true }, features: {}, offline: {
+			allowed: true, approvalState: 'approved', maxOfflineDays: 30,
+			wipeOnLogout: 'never', requireApproval: false,
+			syncQoS: { schemaVersion: 1, backgroundAllowed: false,
+				requested: { ...prefs, backgroundSyncEnabled: false }, effective: prefs }
+		} }
+	};
+	vi.stubGlobal('location', new URL(origin));
+	vi.stubGlobal('setjoinNative', {
+		version: 2, capabilities: ['mailDb', 'vault', 'attachmentCache'], db: bridge,
+		attachmentTransfer: { context: async () => ({ origin }) },
+		vault: { version: 2, isUnlocked: async () => true }
+	});
+	onTestFinished(() => { endMailLogin(); vi.unstubAllGlobals(); });
+	updateMailIdentity(member, true, false);
+	const proof = await pairedDiscovery(async () => session, captureMailRequest());
+	if (!proof || !publishMailPolicy(proof, session)) throw new Error('Mailbox admission failed');
+	onTestFinished(registerPersonalMailbox(session, store, () => true));
+	return vi.waitFor(() => {
+		const lease = get(personalLease);
+		if (!lease) throw new Error('Waiting for mailbox admission');
+		return lease;
+	});
+}
+
+async function fixture() {
+	const { sqlite, bridge, store, controls, batches } = nativeStore();
 	const jobs = createDurableJobPersistence(bridge, { nowUtcMs: () => 1_000 });
 	await jobs.enqueueJob({ ...job });
 	const fence = (await jobs.claimLease(job.jobId, 'owner', 1_000))!;
@@ -213,6 +262,111 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 		delete f.bridge.transactionBatch;
 		await expect(f.runWindow([email('1')])).rejects.toThrow(/transactionBatch/);
 		expect(await f.store.getMessage('1')).toBeNull();
+	});
+
+	it('uses one page-wide outbox check per statement for normal deletes', async () => {
+		const f = await fixture();
+		await f.page.store.deleteMessage('first');
+		await f.page.store.deleteMessage('second');
+		const batches = f.batches.length;
+		expect(await f.page.commit({ version: 1, cursor: 'delta:state:10' })).toEqual({ kind: 'committed' });
+		expect(f.batches).toHaveLength(batches + 1);
+		const statements = f.batches.at(-1)!;
+		expect(statements).toHaveLength(9); // four projections per deletion and the checkpoint
+		for (const statement of statements) {
+			expect(statement.sql.match(/FROM action_queue q/g)).toHaveLength(1);
+			expect(statement.params).toEqual(expect.arrayContaining(['first', 'second']));
+		}
+	});
+
+	it('observes one validated temporary mapping through the staged native store', async () => {
+		const f = await fixture();
+		await f.store.setMeta('idmap:tmp_7', '2');
+		await f.store.enqueueOptimisticEdit('tmp_7', {}, {
+			type: 'emailSetUpdate', payload: { id: 'tmp_7', patch: {}, acct: 'shared' }
+		});
+		const query = vi.spyOn(f.bridge, 'query');
+		const generic = vi.spyOn(f.store, 'getMeta');
+		expect(await pendingMessageIds(f.page.store)).toEqual(new Set(['tmp_7', '2']));
+		expect(query.mock.calls.filter(([, , params]) => params?.[0] === 'idmap:tmp_7')).toHaveLength(1);
+		expect(generic).not.toHaveBeenCalled();
+	});
+
+	it('rejects an obsolete lease during an outstanding barrier read', async () => {
+		const f = nativeStore();
+		const lease = await authorize(f);
+		const held = Promise.withResolvers<Set<string>>();
+		const scan = vi.spyOn(f.store, 'pendingMessageIds').mockReturnValueOnce(held.promise);
+		const mapped = vi.spyOn(f.store, 'getMeta');
+		const result = pendingMessageIds(f.store);
+		await vi.waitFor(() => expect(scan).toHaveBeenCalledWith(lease));
+		endMailLogin();
+		held.resolve(new Set(['tmp_7']));
+		await expect(result).rejects.toThrow('Mail scope changed');
+		expect(mapped).not.toHaveBeenCalled();
+		expect(f.batches).toHaveLength(0);
+	});
+
+	it('does not read the queue when the admitted store is no longer open', async () => {
+		const f = nativeStore();
+		const open = vi.spyOn(f.bridge, 'isOpen');
+		await authorize(f);
+		const scan = vi.spyOn(f.store, 'pendingMessageIds');
+		open.mockResolvedValue(false);
+		await expect(pendingMessageIds(f.store)).rejects.toThrow('Mail store unavailable');
+		expect(scan).not.toHaveBeenCalled();
+		expect(f.batches).toHaveLength(0);
+	});
+
+	it('holds updates and destroys after reopening a claim and acknowledging a second edit', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'setjoin-f2-'));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const path = join(dir, 'mail.db');
+		const first = nativeStore(path);
+		await first.store.init();
+		const lease = await authorize(first);
+		const queue = first.store.personalQueue!;
+		await first.store.upsertMessage({ ...toStored(email('2')), subject: 'Local', version: 1 });
+		await first.store.setMeta('emailState', '3');
+		await first.store.setMeta('idmap:tmp_7', '2');
+		const edits = ['tmp_7', '2'].map(id => ({
+			type: 'emailSetUpdate', payload: { id, patch: { subject: 'Local' }, acct: null }
+		}));
+		expect(await queue.enqueue(lease, edits)).toBe('committed');
+		const claim = await queue.claim(lease, (await queue.pending(lease)).rows[0]);
+		if (typeof claim === 'string') throw new Error('First edit was not claimed');
+		expect(await pendingMessageIds(first.store)).toEqual(new Set(['tmp_7', '2']));
+		endMailLogin();
+		first.sqlite.close();
+		databases.splice(databases.indexOf(first.sqlite), 1);
+
+		const next = nativeStore(path, true);
+		await next.store.init();
+		const renewed = await authorize(next);
+		const reopened = next.store.personalQueue!;
+		const scan = await reopened.pending(renewed);
+		expect(scan).toMatchObject({ incomplete: false, unsettled: 1, rows: [{ payload: { id: '2' } }] });
+		expect(await reopened.settle(renewed, claim, 'ack')).toBe('stale');
+		const remaining = await reopened.claim(renewed, scan.rows[0]);
+		if (typeof remaining === 'string') throw new Error('Second edit was not claimed');
+		expect(await reopened.settle(renewed, remaining, 'ack')).toBe('committed');
+		expect(await reopened.pending(renewed)).toEqual({ rows: [], incomplete: false, unsettled: 1 });
+		expect(await pendingMessageIds(next.store)).toEqual(new Set(['tmp_7', '2']));
+
+		const changes = vi.fn()
+			.mockResolvedValueOnce({ created: [], updated: ['2'], destroyed: [], newState: '4', hasMoreChanges: false })
+			.mockResolvedValueOnce({ created: [], updated: [], destroyed: ['2'], newState: '5', hasMoreChanges: false });
+		const fetch = vi.fn(async () => ({ list: [{ ...email('2'), subject: 'Remote' }], state: '4' }));
+		const client = { emailChanges: changes, emailGet: fetch };
+		await syncDelta(client, next.store);
+		expect((await next.store.getMessage('2'))?.subject).toBe('Local');
+		expect(await next.store.getMeta('emailState')).toBe('4');
+		await syncDelta(client, next.store);
+		expect(changes).toHaveBeenCalledTimes(2);
+		expect(fetch).toHaveBeenCalledOnce();
+		expect((await next.store.getMessage('2'))?.subject).toBe('Local');
+		expect(await next.store.getMeta('emailState')).toBe('4');
+		expect(await reopened.pending(renewed)).toEqual({ rows: [], incomplete: false, unsettled: 1 });
 	});
 
 	it.each(['pending', 'awaiting_receipt'])('keeps the old cursor when a %s record takes ownership after staging', async (status) => {
