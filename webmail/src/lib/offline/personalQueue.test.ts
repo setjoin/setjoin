@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeBatchStatement, OfflineDbBridge } from '$lib/native/types';
 import { makeNativeStore } from './store-native';
@@ -195,6 +196,66 @@ describe('personal routing and reconciliation',()=>{
 		];
 		for (const item of invalid) await expect(api.enqueue(lease, [item])).rejects.toThrow();
 		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+	});
+
+	it('decodes an exact primary account without accepting explicit overrides at enqueue', async () => {
+		const { api, db, lease, queue, issues, store } = setup();
+		const payload = { ...action.payload, acct: owner.mailboxId };
+		const expected = { type: action.type, payload };
+		await expect(api.enqueue(lease, [expected])).rejects.toThrow();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+
+		const marked = (acct: string) => text(JSON.stringify({
+			...payload, acct, _sjOwner: { v: 1, ...owner }
+		}));
+		queue[0].payload = issues[0].payload = marked(owner.mailboxId);
+		queue.push({ ...pending, id: 2, payload: marked('12') });
+		issues.push({ ...issue, id: 2, payload: marked('12') });
+		const result = await api.pending(lease);
+		expect(result.rows).toEqual([{ ...expected, id: 1, personal: true }]);
+		expect(result.incomplete).toBe(true);
+		const visible = await api.issues(lease);
+		expect(visible.rows.map(row => row.id)).toEqual([1]);
+		expect(visible.incomplete).toBe(true);
+		expect(await store.listPendingOps()).toEqual([]);
+		const claim = await api.claim(lease, result.rows[0]);
+		if (typeof claim === 'string') throw new Error('expected a verified claim');
+		expect(claim.payload).toEqual(payload);
+		expect(claim.payload).not.toHaveProperty('_sjOwner');
+		expect(db.transactionBatch).toHaveBeenCalledOnce();
+	});
+
+	it('refuses malformed mapping results instead of certifying an incomplete F2 barrier', async () => {
+		const { db, store, lease, queue } = setup();
+		for (const response of [{ length: 0 }, { value: 'server-id' }, [{ value: 17 }]]) {
+			db.query.mockResolvedValueOnce(queue).mockResolvedValueOnce(response as unknown as typeof queue);
+			await expect(store.pendingMessageIds(lease)).rejects.toThrow('Mail queue unavailable');
+		}
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	it('distinguishes an absent mapping from a BLOB before the native bridge encodes it as text', async () => {
+		const { db, store, lease, queue } = setup();
+		const sqlite = new DatabaseSync(':memory:');
+		try {
+			sqlite.exec('CREATE TABLE meta_mail (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+			const put = sqlite.prepare('INSERT OR REPLACE INTO meta_mail VALUES (?, ?)');
+			db.query.mockImplementation(async (_app, sql, params) => {
+				if (sql === fixture.queries.pending) return queue;
+				// Match offline-core::store::rusqlite_to_json at the public query boundary.
+				return sqlite.prepare(sql).all(...(params as SQLInputValue[])).map(row => ({
+					...row, value: ArrayBuffer.isView(row.value)
+						? Buffer.from(row.value).toString('base64') : row.value
+				}));
+			});
+			expect(await store.pendingMessageIds(lease)).toEqual(new Set(['tmp_draft']));
+			put.run('idmap:tmp_draft', Buffer.from('server-id'));
+			await expect(store.pendingMessageIds(lease)).rejects.toThrow('Mail queue unavailable');
+			put.run('idmap:tmp_draft', 'server-id');
+			expect(await store.pendingMessageIds(lease)).toEqual(new Set(['tmp_draft', 'server-id']));
+		} finally {
+			sqlite.close();
+		}
 	});
 
 	it('distinguishes a valid unsettled claim from damaged or terminal receipts', async () => {

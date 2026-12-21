@@ -134,6 +134,15 @@ fn concurrent_claims_have_one_winner_and_three_exact_transport_charges() {
         );
     }
     assert_eq!(run(&db, &batch("claim")), 0);
+    // Even a selector matching every stored column cannot reclaim a terminal row.
+    let terminal = rows(&db, "pending");
+    assert_eq!(terminal.len(), 1);
+    let mut exact = batch("claim");
+    exact[0]["params"][3] = json!("failed");
+    exact[0]["params"][4] = json!(3);
+    exact[0]["params"][5] = json!("transport");
+    assert_eq!(run(&db, &exact), 0);
+    assert_eq!(rows(&db, "pending"), terminal);
     assert!(rows(&db, "issues").is_empty());
 }
 
