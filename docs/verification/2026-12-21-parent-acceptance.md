@@ -20,8 +20,12 @@ in [#839](https://github.com/setjoin/setjoin/pull/839) at [`b66593b7`](https://g
 | 11 | On 21 December the [workflows job](https://github.com/setjoin/setjoin/actions/runs/50747082225/job/156595244494) confirmed both workflow files matched `73f4a1a6` and passed `actionlint` 1.7.12. This result covers only that job. |
 | 15–23 | [#704](https://github.com/setjoin/setjoin/issues/704) and [#705](https://github.com/setjoin/setjoin/issues/705) cover [contrast, routes and overlays](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/webmail/e2e/a11y.spec.ts), [offline, duplicate submit and draft recovery](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/webmail/e2e/network-resilience.spec.ts) and [project isolation and coverage](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/webmail/e2e/COVERAGE.md). |
 
-The [W0 record](2026-12-20-browser-complete-w0.md) counts **two qualifying
-nights through 20 December**. A retry broke the streak on 18 December.
+The [W0 record](2026-12-20-browser-complete-w0.md) counted two qualifying
+nights through 20 December. The [first scheduled run on 21 December](https://github.com/setjoin/setjoin/actions/runs/50790415011)
+added a third consecutive night. Its six phases passed 369 cases with 45
+declared skips and zero retries in 12 minutes 18 seconds. The workflow
+finished in 17 minutes 3 seconds. The [read-only seven-day check](https://github.com/setjoin/setjoin/actions/runs/50793421302/job/156749126602)
+confirmed **three of seven**. A retry on 18 December broke the earlier streak.
 [Manual dispatch on 21 December](https://github.com/setjoin/setjoin/actions/runs/50704010328) on
 `73f4a1a6` completed all six phases and adds no night. [#797](https://github.com/setjoin/setjoin/issues/797) owns
 verification. Under [#707](https://github.com/setjoin/setjoin/issues/707), a human repository administrator decides
@@ -40,7 +44,7 @@ the merge-group trigger and the required check.
 | 8–12 | [#786](https://github.com/setjoin/setjoin/pull/786) at [`eba049ce`](https://github.com/setjoin/setjoin/commit/eba049ce65395a6f7c7b7107472b346499d9756f) covers client cleanup. [Live reconnect and revocation](https://github.com/setjoin/setjoin/actions/runs/48277918735/job/148212448041) passed. The [native inspector case](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/webmail/e2e/offline-mail.spec.ts#L17-L35) opens the inspector without exercising retry. [Browser coverage](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/webmail/e2e/COVERAGE.md#L110-L113) excludes the native bridge. Retain a real native retry result through the SQLCipher queue for story 9. |
 | 19, 21 | [#811](https://github.com/setjoin/setjoin/pull/811), [#814](https://github.com/setjoin/setjoin/pull/814), [#823](https://github.com/setjoin/setjoin/pull/823) and [#837](https://github.com/setjoin/setjoin/pull/837) removed specific signatures, including all seven Drive cutover functions. [The retirement test](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/sql/tests/retired_reducer_signatures.pg) preserves rate-limit cleanup. The [four-argument hold test](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/server/bins/setjoind/tests/retention_audit/state.rs#L367) still calls a listed overload. Reconcile each remaining signature with its owner. |
 
-**Story 21 remains partial.** [The capability resolver](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/sql/reducers/effective_capabilities.sql#L81-L89)
+**On main, story 21 remains partial.** [The capability resolver](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/sql/reducers/effective_capabilities.sql#L81-L89)
 calls the user authority directly. The [mailbox wrapper](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/sql/reducers/check_app_entitlement.sql)
 remains. [#814](https://github.com/setjoin/setjoin/pull/814) demonstrated an older installed resolver calling it.
 [#823](https://github.com/setjoin/setjoin/pull/823) recorded no deployed databases at that time. The [SQL contract](https://github.com/setjoin/setjoin/blob/73f4a1a6b8867fafae1d2a7fbaf1189ab1a12279/sql/DOX.md#L441)
@@ -81,3 +85,41 @@ which already calls the user authority.
 - **Customer qualification** remains with [#1](https://github.com/setjoin/setjoin/issues/1). [#5](https://github.com/setjoin/setjoin/issues/5) closed for read-only
   asset binding. [#2](https://github.com/setjoin/setjoin/issues/2) and [#8](https://github.com/setjoin/setjoin/issues/8) retain their own prerequisites. A Core GA
   decision cannot establish Outlook, AD or migration acceptance.
+
+## Additional branch evidence
+
+The comparison above used main at `73f4a1a6`. These results apply to the named candidate
+commits. They grant no merge, promotion or deployment approval.
+
+| Requirement | Verified behavior | Outstanding evidence |
+| --- | --- | --- |
+| [#797](https://github.com/setjoin/setjoin/issues/797) · client checks | The [earlier job](https://github.com/setjoin/setjoin/actions/runs/50809666350/job/156804266349) skipped dependency licences and sources. [5196c08ae](https://github.com/setjoin/setjoin/commit/5196c08ae3e7658c5526c45301ed9eac13af46c9) passed [strict tool controls](https://github.com/setjoin/setjoin/actions/runs/50812385067) and the [actual Clients job](https://github.com/setjoin/setjoin/actions/runs/50812532629/job/156814041753) with cargo-deny 0.19.0. | Keep the seven-night and human decision gates separate. |
+| [#756](https://github.com/setjoin/setjoin/issues/756) · story 21 | [7a487f4f3](https://github.com/setjoin/setjoin/commit/7a487f4f3827c8a3387e87c353ccf0a8d38bbbc7) retires the mailbox entitlement wrapper in V003. V001 and V002 are unchanged. [PostgreSQL 17.12](https://github.com/setjoin/setjoin/actions/runs/50773735677/job/156682517446) and [18.7](https://github.com/setjoin/setjoin/actions/runs/50784041955/job/156717465945) each passed 13,811 pgTAP assertions across 694 files, alongside [ownership and access checks](https://github.com/setjoin/setjoin/actions/runs/50785095746). | Confirm integration and release lineage. Keep story 19 independent. |
+| [#756](https://github.com/setjoin/setjoin/issues/756) · story 9 | [eac189271](https://github.com/setjoin/setjoin/commit/eac1892714c7127a78534d2a03382c22644893ed) passed [1,994 targeted assertions](https://github.com/setjoin/setjoin/actions/runs/50818031292/job/156833015697) across 82 files, including all 31 modified test files. [Managed storage](https://github.com/setjoin/setjoin/actions/runs/50818618723/job/156835027473) passed five queue tests and ten transaction tests. Only newly attributable personal issues can be shown. Historical unowned records remain in storage. | The positive paired Electron journey needs an enrolled device, trusted write channel and supported rollback. |
+| [#8](https://github.com/setjoin/setjoin/issues/8) · synthetic mail | [2fed067f5](https://github.com/setjoin/setjoin/commit/2fed067f5a14e38b4d7c10d09f5b8e61717ae35b) exercised recipient bytes and read-state convergence with two clients. [The test overlay on eac189271](https://github.com/setjoin/setjoin/actions/runs/50818668403/job/156835193447) passed all 11 selected cases. | A customer must still confirm the supported environment. Classic Outlook, directory access and migration require an approved customer scope. |
+| [#803](https://github.com/setjoin/setjoin/issues/803) · installation | [8c3b999a5](https://github.com/setjoin/setjoin/commit/8c3b999a5337b91f4c547e02785b040e2f43a997) passed [four HTTP smoke runs and cancellation controls](https://github.com/setjoin/setjoin/actions/runs/50765260269/job/156654310218). | Keep the signed post-cut baseline, first patch and independent operator requirements. |
+
+[Client checks](https://github.com/setjoin/setjoin/actions/runs/50818540828) and [Webmail](https://github.com/setjoin/setjoin/actions/runs/50818534792)
+ran at `eac189271`. All 7,939 Webmail tests passed. Changed-line coverage
+was 3,142 of 3,169 and all 64 critical lines were covered. The [branch browser
+run](https://github.com/setjoin/setjoin/actions/runs/50818528065) finished its six phases
+in 15 minutes 48 seconds, with 369 passes, 45 declared skips and no retries.
+This manual run adds no qualifying night. The existing Clients workflow omitted cargo-deny on that revision, so the [pinned licence
+and source check](https://github.com/setjoin/setjoin/actions/runs/50818668403/job/156835194076) ran separately.
+
+[Five independent native processes](https://github.com/setjoin/setjoin/actions/runs/50818618723/job/156835026955)
+used SQLCipher, the desktop addon and the Linux keyring with synthetic
+login and policy data. Changing the user, primary mailbox or origin hid the
+original issues. A [separate test](https://github.com/setjoin/setjoin/actions/runs/50818644302)
+remounted the inspector during Retry and Discard. Each action performed
+one transaction. The [ordinary Electron login](https://github.com/setjoin/setjoin/actions/runs/50818596463)
+used an unpaired shell on Ubuntu 22.04. A real paired-device test still
+needs an approved host.
+
+The [disposable compatibility run](https://github.com/setjoin/setjoin/actions/runs/50818668403/job/156835194242)
+checked all 221 shell scripts, documentation links, test wiring and
+dependency policy together. It preserved both changes to the root index
+by applying the client documentation row separately after verifying its
+original text. It also included the inactive rule and grant analysis
+sources. This static check did not run a merge group, alter main or enable
+any feature.
