@@ -140,6 +140,7 @@
 		finally { draftHandoffBusy = false; }
 	}
 
+	let userEmail = $derived($user?.email ?? '');
 	let delegates = $state<EmailAddress[]>([]);
 	let aliases = $state<EmailAddress[]>([]);
 
@@ -161,13 +162,50 @@
 			(a) => a.grants.includes('send_on_behalf') && !a.grants.includes('send_as') && !a.grants.includes('full_access'),
 		),
 	);
-	// The native <select> is keyed by an opaque token (own/d:<email>/a:<email>/
-	// s:<id>:as/s:<id>:onbehalf) rather than bound directly to compose.fromEmail —
-	// "on behalf of" rows must be selectable as DISTINCT options even though their
-	// From address (the caller's own) is identical to the plain "own" row's.
+	// Only a current sender option can supply the mailbox and From address.
+	// A personal sender and an on-behalf sender have distinct values even
+	// when both use the same address.
+	type SenderOption = {
+		value: string;
+		account: string | null;
+		email: string;
+		label: string;
+		caption?: string;
+	};
+	const nonempty = (value: string) => typeof value === 'string' && value.trim().length > 0;
 	let fromSelectValue = $state('own');
-	const sharedAliasToken = (accountId: string, email: string) =>
-		`s:${accountId}:alias:${encodeURIComponent(email)}`;
+	let senderOptions = $derived.by(() => {
+		const options: SenderOption[] = [];
+		if (nonempty(userEmail)) options.push({ value: 'own', account: null, email: userEmail, label: userEmail });
+		for (const { email, name } of delegates) {
+			if (nonempty(email)) options.push({
+				value: 'd:' + email, account: null, email, label: name ? `${name} <${email}>` : email,
+			});
+		}
+		for (const { email } of aliases) {
+			if (nonempty(email)) options.push({ value: 'a:' + email, account: null, email, label: email });
+		}
+		for (const { id, name, sendAsAliases } of sendAsShared) {
+			options.push({
+				value: `s:${id}:as`, account: id, email: name, label: name,
+				caption: t('compose.sendingAsShared', { name }),
+			});
+			for (const email of sendAsAliases) {
+				if (nonempty(email)) options.push({
+					value: `s:${id}:alias:${encodeURIComponent(email)}`, account: id, email, label: email,
+					caption: t('compose.sendingAsShared', { name: email }),
+				});
+			}
+		}
+		for (const { id, name } of onBehalfShared) {
+			if (nonempty(userEmail)) options.push({
+				value: `s:${id}:onbehalf`, account: id, email: userEmail,
+				label: t('compose.on_behalf_of', { name }), caption: t('compose.sendingOnBehalf', { name }),
+			});
+		}
+		return options;
+	});
+	let fromCaption = $derived(senderOptions.find(option => option.value === fromSelectValue)?.caption);
 
 	function canSelectAccount(account: string | null) {
 		return account === compose.sharedAccountId ||
@@ -175,56 +213,22 @@
 	}
 
 	function handleFromSelectChange(select: HTMLSelectElement) {
-		const v = select.value;
+		const sender = senderOptions.find(option => option.value === select.value);
 		// A sender alias may change within a mailbox. Never transfer a draft
 		// ID, lease or outstanding operation to another mailbox via From.
-		if (!v || !canSelectAccount(v.startsWith('s:') ? v.split(':')[1] : null)) {
+		if (!sender || !canSelectAccount(sender.account)) {
 			select.value = fromSelectValue;
 			return;
 		}
-		fromSelectValue = v;
+		fromSelectValue = sender.value;
 		// An explicit sender change also retires the prior Undo and delayed
 		// close, even when the user immediately switches back to the same From.
 		edited();
 		compose.invalidateHydration();
-		if (v === 'own') {
-			compose.fromEmail = userEmail;
-			compose.sharedAccountId = null;
-		} else if (v.startsWith('d:') || v.startsWith('a:')) {
-			compose.fromEmail = v.slice(2);
-			compose.sharedAccountId = null;
-		} else if (v.startsWith('s:')) {
-			const [, id, mode] = v.split(':');
-			const acct = sharedAccounts.find((a) => a.id === id);
-			compose.sharedAccountId = id;
-			if (mode === 'alias') {
-				let selected = '';
-				try {
-					selected = decodeURIComponent(v.slice(`s:${id}:alias:`.length));
-				} catch {
-					// Malformed opaque state fails closed to the caller's address;
-					// the reducer independently rejects any unauthorized From.
-				}
-				compose.fromEmail = acct?.sendAsAliases.includes(selected) ? selected : userEmail;
-			} else {
-				compose.fromEmail = mode === 'as' ? (acct?.name ?? userEmail) : userEmail;
-			}
-		}
+		compose.fromEmail = sender.email;
+		compose.sharedAccountId = sender.account;
 		pickSignatureForAlias(compose.fromEmail);
 	}
-
-	// Caption under the From row when the resolved From address differs from the
-	// caller's own — names the shared mailbox / on-behalf relationship rather
-	// than leaving the address unexplained (#13 design pin).
-	let fromCaption = $derived.by(() => {
-		if (!fromSelectValue.startsWith('s:')) return '';
-		const [, id, mode] = fromSelectValue.split(':');
-		const acct = sharedAccounts.find((a) => a.id === id);
-		if (!acct) return '';
-		return mode === 'as'
-			? t('compose.sendingAsShared', { name: acct.name })
-			: t('compose.sendingOnBehalf', { name: acct.name });
-	});
 
 	let showCc = $state(false);
 	let showBcc = $state(false);
@@ -305,8 +309,6 @@
 		const d = new Date(`${until}T12:00:00`);
 		return isNaN(d.getTime()) ? until : formatDate(d, 'medium');
 	}
-
-	let userEmail = $derived($user?.email ?? '');
 
 	// -- Meeting / AvailabilityGrid state --
 	const meetingStore = new SchedulingStore();
@@ -534,31 +536,16 @@
 		});
 	});
 
-	// #13: `loadMailboxes()` fetches sharedAccounts ASYNCHRONOUSLY, so the preset
-	// above (a synchronous guess of ':as') self-corrects here once the real grant
-	// set is in — an onbehalf-only account (no send_as/full_access) never gets a
-	// sendAsShared row, so its guessed ':as' selection wouldn't match any
-	// rendered <option>; this flips it to ':onbehalf' (From=own) instead.
+	// Resolve a shared preset after mailbox discovery. Prefer a matching alias,
+	// then the mailbox's default authorized sender, including on-behalf only.
 	$effect(() => {
 		const id = compose.sharedAccountId;
 		if (!id) return;
-		if (onBehalfShared.some((a) => a.id === id) && !sendAsShared.some((a) => a.id === id)) {
-			fromSelectValue = 's:' + id + ':onbehalf';
-			compose.fromEmail = userEmail;
-		} else {
-			const acct = sendAsShared.find((a) => a.id === id);
-			if (!acct) return;
-			const presetAlias = acct.sendAsAliases.find(
-				(alias) => alias.toLowerCase() === compose.fromEmail.toLowerCase(),
-			);
-			if (presetAlias) {
-				fromSelectValue = sharedAliasToken(id, presetAlias);
-				compose.fromEmail = presetAlias;
-			} else {
-				fromSelectValue = 's:' + id + ':as';
-				compose.fromEmail = acct.name;
-			}
-		}
+		const choices = senderOptions.filter(option => option.account === id);
+		const sender = choices.find(option => option.email.toLowerCase() === compose.fromEmail.toLowerCase()) ?? choices[0];
+		if (!sender) return;
+		fromSelectValue = sender.value;
+		compose.fromEmail = sender.email;
 	});
 
 	$effect(() => {
@@ -665,9 +652,8 @@
 		// not block the rest of compose (the select just omits the shared rows).
 		try {
 			const all = await getDelegatedAccounts();
-			sharedAccounts = all.filter(
-				(a) => a.grants.includes('send_as') || a.grants.includes('send_on_behalf') || a.grants.includes('full_access'),
-			);
+			sharedAccounts = all.filter(a => nonempty(a.id) && nonempty(a.name) &&
+				(a.grants.includes('send_as') || a.grants.includes('send_on_behalf') || a.grants.includes('full_access')));
 		} catch {
 			sharedAccounts = [];
 		}
@@ -831,7 +817,7 @@
 		return () => !closed && mountedLogin() && id !== undefined && session?.id === id &&
 			$composeStore.sessions.some((entry) => entry.id === id) && edit === revision &&
 			compose.sharedAccountId === account &&
-			(!account || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
+			(account === null || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
 	}
 
 	function edited() {
@@ -1304,23 +1290,8 @@
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>
 					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue}
 						onchange={(event) => handleFromSelectChange(event.currentTarget)}>
-						<option value="own" disabled={!canSelectAccount(null)}>{userEmail}</option>
-						{#each delegates as d, i (`${d.email}-${i}`)}
-							<option value={'d:' + d.email} disabled={!canSelectAccount(null)}>{d.name ? `${d.name} <${d.email}>` : d.email}</option>
-						{/each}
-						{#each aliases as a, i (`${a.email}-${i}`)}
-							<option value={'a:' + a.email} disabled={!canSelectAccount(null)}>{a.email}</option>
-						{/each}
-						<!-- #13 shared-mailbox use-surface: send-as / on-behalf-of rows for
-						     every MAIL-delegated mailbox with a send grant. -->
-						{#each sendAsShared as acct (acct.id)}
-							<option value={'s:' + acct.id + ':as'} disabled={!canSelectAccount(acct.id)}>{acct.name}</option>
-							{#each acct.sendAsAliases as alias, i (`${alias}-${i}`)}
-								<option value={sharedAliasToken(acct.id, alias)} disabled={!canSelectAccount(acct.id)}>{alias}</option>
-							{/each}
-						{/each}
-						{#each onBehalfShared as acct (acct.id)}
-							<option value={'s:' + acct.id + ':onbehalf'} disabled={!canSelectAccount(acct.id)}>{t('compose.on_behalf_of', { name: acct.name })}</option>
+						{#each senderOptions as sender, i (`${sender.value}-${i}`)}
+							<option value={sender.value} disabled={!canSelectAccount(sender.account)}>{sender.label}</option>
 						{/each}
 					</select>
 					<svg class="cp-select-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
