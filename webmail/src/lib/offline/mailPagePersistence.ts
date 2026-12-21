@@ -76,14 +76,12 @@ export function mailPageStatements(
 	const statements: NativeBatchStatement[] = [];
 	for (const op of operations) {
 		const id = op.kind === 'upsert' ? op.message.id : op.id;
-		const clear = freeOfOutbox([id]);
-		const available = `${fence.sql} AND ${clear.sql}`;
-		const availableParams = [...fence.params, ...clear.params];
 		if (op.kind === 'delete') {
+			// The page fence already covers every ordinary deletion, including this ID.
 			// An absent snapshot must not delete a row created meanwhile, even at watermark zero.
-			const safe = op.expiredBefore !== undefined ? `${fence.sql} AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND received_at < ?)` : `${available} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?${
+			const safe = op.expiredBefore !== undefined ? `${fence.sql} AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND received_at < ?)` : `${fence.sql} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?${
 				op.expectedVersion == null ? '' : ` AND (dirty_fields != '[]' OR version > ?)`})`;
-			const params = op.expiredBefore !== undefined ? [...fence.params, id, op.expiredBefore] : [...availableParams, id, ...(op.expectedVersion == null ? [] : [op.expectedVersion])];
+			const params = op.expiredBefore !== undefined ? [...fence.params, id, op.expiredBefore] : [...fence.params, id, ...(op.expectedVersion == null ? [] : [op.expectedVersion])];
 			// The message predicate stays stable until the last delete. These four tables
 			// have no schema triggers or foreign-key effects that can change the job fence.
 			for (const [table, column] of [['message_tags', 'message_id'], ['bodies', 'id'], ['messages_fts', 'id'], ['messages', 'id']]) {
@@ -91,6 +89,9 @@ export function mailPageStatements(
 			}
 			continue;
 		}
+		const clear = freeOfOutbox([id]);
+		const available = `${fence.sql} AND ${clear.sql}`;
+		const availableParams = [...fence.params, ...clear.params];
 		if (op.kind === 'upsert') {
 			const m = op.message;
 			const keys = Object.keys(COLUMNS) as (keyof StoredMessage)[];

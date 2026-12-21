@@ -1,6 +1,7 @@
 import { emailQuery, emailGet } from "$lib/jmap/client";
 import { withSyncOwnership } from "./leader";
 import { getStore, type StoredMessage, type OfflineStore } from "./store";
+import { hasNativeMappings } from "./personalQueue";
 import { get } from "svelte/store";
 import { beginPersonalOperation, personalLease, verifyPersonalLease } from "./personalSession";
 import {
@@ -89,8 +90,11 @@ export async function pendingMessageIds(
     requireCurrent();
     const raw = await store.pendingMessageIds(lease ?? undefined);
     requireCurrent();
+    // Native scans already checked the mapping's SQLite storage class. Reading
+    // it again through getMeta could observe a replacement or an encoded BLOB.
+    if (hasNativeMappings(raw)) return raw;
     const resolved = new Set(raw);
-    // Resolve on the same handle. A new login must not supply the mapping.
+    // Other adapters supply raw IDs. Resolve them on the same store handle.
     for (const id of raw) {
       if (!id.startsWith("tmp_")) continue;
       const mapped = await store.getMeta("idmap:" + id);

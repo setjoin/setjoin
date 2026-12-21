@@ -61,6 +61,14 @@ function settlement(row: Operation, result: Outcome) {
 	}
 }
 
+// Staged pages and the restricted metadata adapter forward the original set.
+// Track only completed scans, including those with no temporary mapping yet.
+const mappedScans = new WeakSet<Set<string>>();
+
+export function hasNativeMappings(ids: Set<string>): boolean {
+	return mappedScans.has(ids);
+}
+
 export function makeQueueStorage(db: OfflineDbBridge) {
 	// Only the adapter-issued object identifies its original row. A competing
 	// click on another projection of that row consumes the same serial.
@@ -342,6 +350,8 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 					unavailable();
 				}
 			}
+			ticket?.check();
+			mappedScans.add(ids);
 			return ids;
 		},
 		async listPendingOps() {
