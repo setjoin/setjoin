@@ -1,5 +1,12 @@
 # Operator documentation
 
+## Release decisions
+
+The [parent acceptance record](verification/2026-12-21-parent-acceptance.md)
+maps browser coverage, pre-GA cleanup and delivery evidence to the original
+stories. The [branch results](verification/2026-12-21-parent-acceptance.md#additional-branch-evidence)
+separate technical verification from operator and administrator decisions.
+
 ## Package operations
 
 Verify [the database generation and migration catalog](guides/SCHEMA_BASELINE.md)
