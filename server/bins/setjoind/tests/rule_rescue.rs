@@ -80,7 +80,8 @@ async fn effects(db: &Client, a: &Account, other: &Account, matched: i64, rescue
         "SELECT match_count, last_matched_at IS NOT NULL, rescue_count,
             (SELECT count(*) FROM rule_applications WHERE mailbox_id=$1 AND rescued_at IS NOT NULL),
             (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=$1 AND actor_user_id=$2 AND action='rule.rescue'),
-            id, mailbox_id, enabled, priority, run_on, conditions::text, stop_processing
+            id, mailbox_id, enabled, priority, run_on, conditions::text, stop_processing,
+            ARRAY(SELECT DISTINCT rule_id FROM rule_applications WHERE mailbox_id=$1)
          FROM rules WHERE mailbox_id=$1 AND name='archive'",
         &[&a.mailbox, &a.user],
     ).await.unwrap();
@@ -94,6 +95,8 @@ async fn effects(db: &Client, a: &Account, other: &Account, matched: i64, rescue
     // below independently verify which of these rules each mailbox can see.
     let rule_id: i64 = row.get(5);
     assert!(rule_id > 0);
+    // The counters must belong to the actual rule behind every delivery.
+    assert_eq!(row.get::<_, Vec<i64>>(12), [rule_id]);
     assert_eq!(row.get::<_, i64>(6), a.mailbox);
     assert_eq!(row.get::<_, &str>(9), "server");
     let conditions: RuleConditionProgram = serde_json::from_str(row.get(10)).unwrap();
@@ -122,10 +125,9 @@ async fn effects(db: &Client, a: &Account, other: &Account, matched: i64, rescue
     rule_id
 }
 
-async fn assert_replay_scope(app_dsn: &str, a: &Account, b: &Account, a_rule: i64, b_rule: i64) {
+async fn assert_replay_scope(app_dsn: &str, a: &Account, b: &Account) {
     let mut app = connect(app_dsn).await;
-    assert_ne!(a_rule, b_rule);
-    for (tenant, foreign, expected, rule_id) in [(a, b, true, a_rule), (b, a, false, b_rule)] {
+    for (tenant, foreign, expected) in [(a, b, true), (b, a, false)] {
         let tx = app.transaction().await.unwrap();
         tx.query_one("SELECT set_config('app.current_mailbox_id',$1,true), set_config('app.current_user_id',$2,true)",
             &[&tenant.mailbox.to_string(), &tenant.user.to_string()]).await.unwrap();
@@ -137,7 +139,8 @@ async fn assert_replay_scope(app_dsn: &str, a: &Account, b: &Account, a_rule: i6
                 WHERE oid='public.rules'::regclass),
              pg_catalog.row_security_active('public.rules'::regclass),
              (SELECT id FROM public.rules WHERE mailbox_id=$1 AND name='archive' AND NOT is_transport_rule),
-             (SELECT count(*) FROM public.rules WHERE mailbox_id=$3 AND name='archive' AND NOT is_transport_rule)",
+             (SELECT count(*) FROM public.rules WHERE mailbox_id=$3 AND name='archive' AND NOT is_transport_rule),
+             ARRAY(SELECT DISTINCT rule_id FROM public.rule_applications WHERE mailbox_id=$1)",
             &[&tenant.mailbox, &a.mailbox, &foreign.mailbox],
         ).await.unwrap();
         assert!(row.get::<_, bool>(0));
@@ -147,8 +150,11 @@ async fn assert_replay_scope(app_dsn: &str, a: &Account, b: &Account, a_rule: i6
         assert_eq!(row.get::<_, i64>(4), if expected { 3 } else { 1 });
         assert!(row.get::<_, bool>(5));
         assert!(row.get::<_, bool>(6));
-        assert_eq!(row.get::<_, i64>(7), rule_id);
+        let owned_id: i64 = row.get(7);
+        assert!(owned_id > 0);
         assert_eq!(row.get::<_, i64>(8), 0);
+        // The scoped app connection must agree on the delivery and the rule.
+        assert_eq!(row.get::<_, Vec<i64>>(9), [owned_id]);
         tx.commit().await.unwrap();
     }
 }
@@ -265,7 +271,8 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
             "reply"
         );
 
-        assert_replay_scope(&app_dsn, &a, &b, a_rule, b_rule).await;
+        assert_ne!(a_rule, b_rule);
+        assert_replay_scope(&app_dsn, &a, &b).await;
     })
     .catch_unwind()
     .await;
