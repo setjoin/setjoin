@@ -1136,7 +1136,7 @@ describe('#756 inline reply outcomes', () => {
 			email: makeEmail({ id }), mailboxes: [], currentRole: null, actions: acts({ onSendReply }),
 		});
 		const input = view.container.querySelector('textarea')!;
-		const send = within(view.container).getByRole('button', { name: 'Send', exact: true });
+		const send = within(view.container).getByRole('button', { name: /^Send$/ });
 		return { input, send, unmount: view.unmount };
 	}
 

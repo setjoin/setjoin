@@ -301,8 +301,10 @@ export class ComposeStore {
 			textBody: [{ partId: 'text', type: 'text/plain' }],
 			mailboxIds: draftsId ? { [draftsId]: true } : {},
 			priority: priorityValue(this.priority),
-			sensitivity: this.sensitivity !== 'normal' ? this.sensitivity : undefined,
-			readReceiptRequested: this.readReceipt || undefined
+			// The offline writer validates before JSON serialization. Omit defaults
+			// just as the online JSON encoder omits an absent optional field.
+			...(this.sensitivity !== 'normal' ? { sensitivity: this.sensitivity } : {}),
+			...(this.readReceipt ? { readReceiptRequested: true } : {})
 		};
 
 		if (this.cc) msg.cc = this.parseAddrList(this.cc);

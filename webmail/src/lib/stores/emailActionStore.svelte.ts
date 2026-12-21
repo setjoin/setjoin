@@ -11,6 +11,7 @@
 // reaches it through the small `ActionHost` interface so the two stores stay
 // decoupled and the action store is unit-testable against a plain host object.
 
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { Email, Mailbox } from '$lib/types/jmap';
 import { httpRequest } from '$lib/http';
 import { captureMailLogin } from '$lib/offline/personalSession';
@@ -130,9 +131,9 @@ async function edit({ current, account }: Scope, update: Record<string, unknown>
 export class EmailActionStore {
 	#undoScopes = new WeakMap<Snapshot, Scope>();
 	#usedUndo = new WeakSet<Snapshot>();
-	#usedCancel = new Set<string>();
-	#replyScopes = new Map<string, Scope>();
-	#active = new Map<string, Current>();
+	#usedCancel = new SvelteSet<string>();
+	#replyScopes = new SvelteMap<string, Scope>();
+	#active = new SvelteMap<string, Current>();
 	#host: ActionHost;
 
 	/** Per-email tail of in-flight tag writes (see toggleTag). */
@@ -546,7 +547,7 @@ export class EmailActionStore {
 		requireCurrent(scope.current);
 		const msg: Partial<Email> & Record<string, unknown> = {
 			mailboxIds: draftsMb ? { [draftsMb.id]: true } : {},
-			from: selfEmail ? [{ email: selfEmail }] : undefined,
+			...(selfEmail ? { from: [{ email: selfEmail }] } : {}),
 			to: toAddr ? [{ email: toAddr }] : [],
 			subject,
 			inReplyTo: email.id,

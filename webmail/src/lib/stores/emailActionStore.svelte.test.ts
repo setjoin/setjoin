@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { JmapMethodError } from '$lib/jmap/client';
+import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import type { Email, Mailbox } from '$lib/types/jmap';
 
 // ── JMAP client / offline-client mocks ──
@@ -520,7 +521,10 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'r1' } } } });
 		await store.dispatch({ type: 'sendReply', email: em('e1', { subject: 'Re: Existing' }), text: 'ok', selfEmail: '' });
 		const msg = emailSet.mock.calls[0][0]['reply-1'];
-		expect(msg).toMatchObject({ mailboxIds: {}, from: undefined, to: [], subject: 'Re: Existing' });
+		expect(msg).toMatchObject({ mailboxIds: {}, to: [], subject: 'Re: Existing' });
+		expect(msg.from).toBeUndefined();
+		expect(msg).not.toHaveProperty('from');
+		expect(() => assertQueueInput(emailSet.mock.calls[0][0])).not.toThrow();
 		expect(emailSubmissionSet.mock.calls[0][0]['sub-1'].envelope).toEqual({
 			mailFrom: { email: 'unknown@unknown' }, rcptTo: [],
 		});

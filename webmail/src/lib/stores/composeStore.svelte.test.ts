@@ -5,6 +5,7 @@ import type { Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
 import { galSearch, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
+import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import { mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
 import { recordSend, removeRecipient, suggestRecipients } from '$lib/utils/contactRanking';
@@ -219,6 +220,24 @@ describe('ComposeStore source — outbound sanitize profile invariant', () => {
 });
 
 describe('ComposeStore.buildMsg', () => {
+	it('preserves the same JSON fields on the wire and at the strict queue boundary', () => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.to = 'recipient@example.test';
+		c.subject = 'Queue test';
+		const standard = c.buildMsg(null, 'sender@example.test');
+		expect(standard).not.toHaveProperty('sensitivity');
+		expect(standard).not.toHaveProperty('readReceiptRequested');
+		expect(() => assertQueueInput({ create: { 'email-1': standard }, update: null, destroy: null })).not.toThrow();
+		expect(() => assertQueueInput({ ...standard, sensitivity: undefined })).toThrow();
+
+		c.sensitivity = 'confidential';
+		c.readReceipt = true;
+		const explicit = c.buildMsg(null, 'sender@example.test');
+		expect(explicit).toEqual({ ...standard, sensitivity: 'confidential', readReceiptRequested: true });
+		expect(() => assertQueueInput(explicit)).not.toThrow();
+	});
+
 	it('builds a JMAP Email/set create object from the draft fields (representative draft)', () => {
 		const c = new ComposeStore();
 		c.mailboxes = MAILBOXES;
