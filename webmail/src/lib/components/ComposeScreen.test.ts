@@ -9,7 +9,7 @@ import { composeStore } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 import { recordSend, suggestRecipients } from '$lib/utils/contactRanking';
-import { assistComplete, emailGet, mailboxGet } from '$lib/jmap/client';
+import { assistComplete, emailGet, emailSubmissionCancel, mailboxGet } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import { get } from 'svelte/store';
@@ -24,7 +24,7 @@ const emailSetMock = vi.fn(async (
 	_update?: Record<string, unknown> | null,
 	_destroy?: string[] | null,
 	_accountId?: string | null,
-) => {
+): Promise<JmapMethodResponse> => {
 	void create;
 	return { created: { 'email-1': { id: 'eid-1' } }, notCreated: {} };
 });
@@ -130,6 +130,123 @@ describe('ComposeScreen', () => {
 
 	afterEach(() => {
 		user.set(null);
+	});
+
+	describe('Send and Undo retain the initiating mailbox', () => {
+		beforeEach(() => {
+			clearToasts();
+			vi.mocked(emailSubmissionCancel).mockClear();
+			emailSubmissionSetMock.mockClear();
+			getDelegatedAccountsMock.mockResolvedValue([{
+				id: '9200', name: 'team@example.test', isReadOnly: false,
+				grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+			}]);
+		});
+
+		afterEach(() => clearToasts());
+
+		async function sentMessage(shared = false) {
+			openCompose({ to: 'recipient@example.test', subject: 'For approval' });
+			render(ComposeScreen);
+			const alias = await screen.findByRole('option', { name: 'sales@example.test' });
+			if (shared) {
+				await fireEvent.change(screen.getByLabelText('From'), { target: { value: (alias as HTMLOptionElement).value } });
+			}
+			await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+			const undo = await screen.findByRole('button', { name: /^Undo$/ });
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1);
+			const notification = toasts.find((toast) => toast.actionLabel === 'Cancel');
+			expect(notification?.onAction).toBeTypeOf('function');
+			return { undo, cancel: notification!.onAction! };
+		}
+
+		it.each([false, true])('restores the accepted draft exactly once (shared = %s)', async (shared) => {
+			const { undo, cancel } = await sentMessage(shared);
+			await fireEvent.click(undo);
+			await cancel();
+			await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
+			const restored = get(composeStore).sessions.find((item) => item.opts.restored);
+			expect(restored?.opts).toEqual(shared
+				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test' }
+				: { draftId: 'eid-1', restored: true });
+			expect(emailSubmissionCancel).toHaveBeenCalledTimes(1);
+			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', shared ? '9200' : null);
+		});
+
+		it.each(['subject', 'mailbox'])('does not reopen an old draft when the %s changes during Undo', async (field) => {
+			const pending = deferred<JmapMethodResponse>();
+			vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
+			const { cancel } = await sentMessage();
+			const done = cancel();
+			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', null);
+			if (field === 'subject') {
+				await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'New message' } });
+			} else {
+				await fireEvent.change(screen.getByLabelText('From'), { target: { value: 's:9200:as' } });
+				expect(screen.getByLabelText('From')).toHaveValue('s:9200:as');
+			}
+			pending.resolve({});
+			await done;
+			await tick();
+			expect(get(composeStore).sessions).toHaveLength(1);
+			expect(get(composeStore).sessions[0].opts.restored).toBeUndefined();
+			if (field === 'subject') expect(screen.getByLabelText('Subject')).toHaveValue('New message');
+			else expect(screen.getByLabelText('From')).toHaveValue('s:9200:as');
+		});
+
+		it('reports refusal without reopening a draft or exposing the transport error', async () => {
+			vi.mocked(emailSubmissionCancel).mockRejectedValueOnce(new Error('internal failure detail'));
+			const { cancel } = await sentMessage();
+			await cancel();
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent('Could not cancel the message. Check its status.');
+			expect(alert).not.toHaveTextContent('internal failure detail');
+			expect(get(composeStore).sessions).toHaveLength(1);
+			expect(screen.queryByRole('button', { name: /^Undo$/ })).toBeNull();
+		});
+	});
+
+	it.each(['click', 'Enter'])('autosaves a subject change and retries a failed save with %s', async (action) => {
+		openCompose({ to: 'bob@test.local' });
+		render(ComposeScreen);
+		await waitFor(() => expect(screen.getByRole('option', { name: 'alice@test.local' })).toBeInTheDocument());
+		await tick();
+		const subject = screen.getByLabelText('Subject');
+		const original = emailSetMock.getMockImplementation()!;
+		const accepted = deferred<JmapMethodResponse>();
+		let attempts = 0;
+		emailSetMock.mockClear().mockImplementation(async () => {
+			if (++attempts === 1) throw new Error('save unavailable');
+			return accepted.promise;
+		});
+		vi.useFakeTimers();
+		try {
+			await fireEvent.input(subject, { target: { value: 'Keep this subject' } });
+			await vi.advanceTimersByTimeAsync(5000);
+			await tick();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(subject).toHaveValue('Keep this subject');
+			expect(screen.queryByText('Draft saved')).toBeNull();
+			const retry = screen.getByRole('button', { name: /Draft not saved/ });
+			if (action === 'Enter') await fireEvent.keyDown(retry, { key: 'Enter' });
+			else await fireEvent.click(retry);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			for (const [create, , destroy] of emailSetMock.mock.calls) {
+				expect(create?.['draft-1']).toMatchObject({ subject: 'Keep this subject' });
+				expect(destroy).toBeNull();
+			}
+			expect(screen.queryByText('Draft saved')).toBeNull();
+			accepted.resolve({ created: { 'draft-1': { id: 'saved-draft' } } });
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			expect(screen.getByText('Draft saved')).toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: /Draft not saved/ })).toBeNull();
+			expect(subject).toHaveValue('Keep this subject');
+		} finally {
+			vi.useRealTimers();
+			emailSetMock.mockImplementation(original);
+		}
 	});
 
 	it('renders nothing when composeStore is closed', () => {
