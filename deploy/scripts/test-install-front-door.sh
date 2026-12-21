@@ -19,13 +19,14 @@ cancel() {
   stop_helper
 }
 cleanup() {
-  local status=$?
+  local status=$? stopped=0
   trap '' INT TERM
   if [[ -n $helper_pid ]]; then
     stop_helper
-    wait "$helper_pid" || status=1
+    wait "$helper_pid" || stopped=$?
+    if ((status == 0)); then status=$stopped; fi
   fi
-  rm -rf -- "$tmp" || status=1
+  if ! rm -rf -- "$tmp" && ((status == 0)); then status=1; fi
   if ((cancelled)); then status=$cancelled; fi
   exit "$status"
 }
@@ -245,10 +246,15 @@ if [ -n "$SETJOIND_BIN" ]; then
   helper_pid=$!
   # A signal may have arrived between launching the helper and recording $!.
   if ((cancelled)); then exit "$cancelled"; fi
-  wait "$helper_pid"
+  helper_status=0
+  wait "$helper_pid" || helper_status=$?
+  # A trapped signal interrupts wait before it reaps the job. Leave that
+  # outstanding wait to EXIT, which masks further signals during cleanup.
+  if ((cancelled && helper_status > 128)); then exit "$cancelled"; fi
   helper_pid=
   trap - INT TERM
   if ((cancelled)); then exit "$cancelled"; fi
+  if ((helper_status)); then exit "$helper_status"; fi
 fi
 if [ "${REQUIRE_SYSTEMD:-0}" = 1 ]; then
   [ -n "$SETJOIND_BIN" ] || fail "REQUIRE_SYSTEMD=1 needs setjoind"

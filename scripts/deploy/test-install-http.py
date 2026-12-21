@@ -69,6 +69,8 @@ def validate_reply(raw, status):
             reply.begin()
             if reply.version != 11 or reply.status != status:
                 raise Failure("unexpected HTTP status")
+            if "Content-Encoding" in reply.headers:
+                raise Failure("unexpected content encoding")
             lengths = reply.headers.get_all("Content-Length", [])
             transfers = reply.headers.get_all("Transfer-Encoding", [])
             if reply.headers.defects or len(lengths) > 1 or len(transfers) > 1:
@@ -249,6 +251,8 @@ def reap(child, grace):
         child.kill()
         child.wait(timeout=5)
         raise Failure("server required KILL") from exc
+    if child.returncode == -signal.SIGTERM:
+        raise Failure("unhandled SIGTERM")
     if child.returncode != 0:
         raise Failure("server shutdown failed")
 

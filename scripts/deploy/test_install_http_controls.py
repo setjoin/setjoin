@@ -4,12 +4,14 @@
 import http.client
 import os
 import select
+import shlex
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,7 +48,12 @@ def live_peer(mode):
     def stop(_sig, _frame):
         os._exit(3 if mode == "bad-exit" else 0)
 
-    signal.signal(signal.SIGTERM, signal.SIG_IGN if mode == "ignore" else stop)
+    handlers = {"ignore": signal.SIG_IGN, "unhandled": signal.SIG_DFL}
+    signal.signal(signal.SIGTERM, handlers.get(mode, stop))
+    if mode == "bystander":
+        while ping := os.read(0, 1):
+            os.write(1, ping)
+        return
     if mode == "exit":
         return
     if mode == "silent":
@@ -82,10 +89,15 @@ def live_peer(mode):
             "partial": SUCCESS[:-1],
             "bad-body": SUCCESS[:-3] + b"no\n",
             "redirect": SUCCESS.replace(b"200 OK", b"302 Found"),
+            "encoded-health": SUCCESS.replace(
+                b"200 OK", b"200 OK\r\nContent-Encoding: gzip"
+            ),
         }.get(mode, SUCCESS)
         try:
             serve_once(server, PATHS[0], response, mode)
             second = SUCCESS if mode == "wrong-404" else MISSING
+            if mode == "encoded-404":
+                second = MISSING.replace(b"Found", b"Found\r\nContent-Encoding: gzip")
             serve_once(server, PATHS[1], second, mode)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -200,7 +212,10 @@ def self_test(helper):
     reject("bad-body", "health body mismatch")
     reject("redirect", "unexpected HTTP status")
     reject("wrong-404", "unexpected HTTP status")
+    reject("encoded-health", "unexpected content encoding")
+    reject("encoded-404", "unexpected content encoding")
     reject("bad-exit", "server shutdown failed")
+    reject("unhandled", "unhandled SIGTERM")
     reject("ignore", "server required KILL", grace=0.25)
     helper.validate_reply(CHUNKED + b"3\r\nok\n\r\n0\r\n\r\n", 200)
     for raw in (
@@ -245,6 +260,34 @@ def self_test(helper):
     print("installer HTTP controls: PASS")
 
 
+@contextmanager
+def unrelated_peer(fake):
+    # Same executable, independent parent. It must answer before and after
+    # cancellation of the installer and its entire child chain.
+    peer = subprocess.Popen(
+        [fake, "--peer", "bystander"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env={"PATH": os.environ["PATH"]},
+    )
+
+    def ping():
+        assert peer.poll() is None
+        peer.stdin.write(b"?")
+        peer.stdin.flush()
+        assert select.select([peer.stdout], [], [], 3)[0]
+        assert peer.stdout.read(1) == b"?"
+
+    try:
+        ping()
+        yield
+        ping()
+    finally:
+        stop_if_running(peer)
+        peer.stdin.close()
+        peer.stdout.close()
+
+
 def check_shell(binary):
     script = HERE.parents[2] / "deploy/scripts/test-install-front-door.sh"
     with tempfile.TemporaryDirectory() as tmp:
@@ -273,23 +316,48 @@ def check_shell(binary):
         for sig in (signal.SIGINT, signal.SIGTERM):
             marker = fake.with_suffix(".ready")
             cmd = ["bash", script, fake.name]
-            child = subprocess.Popen(cmd, env=env, cwd=root, stdout=subprocess.DEVNULL)
-            try:
-                end = time.monotonic() + 15
-                while time.monotonic() < end:
-                    assert child.poll() is None
-                    if marker.exists() and len(marker.read_text().split()) == 2:
-                        break
-                    time.sleep(0.025)
-                pids = marker.read_text().split()
-                assert len(pids) == 2
-                child.send_signal(sig)
-                assert child.wait(timeout=10) == 128 + sig
-                assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
-                assert not list(root.glob("gofree-t13-front-door.*"))
-                marker.unlink()
-            finally:
-                stop_if_running(child)
+            with unrelated_peer(fake):
+                child = subprocess.Popen(
+                    cmd, env=env, cwd=root, stdout=subprocess.DEVNULL
+                )
+                try:
+                    end = time.monotonic() + 15
+                    while time.monotonic() < end:
+                        assert child.poll() is None
+                        if marker.exists() and len(marker.read_text().split()) == 2:
+                            break
+                        time.sleep(0.025)
+                    pids = marker.read_text().split()
+                    assert len(pids) == 2
+                    child.send_signal(sig)
+                    assert child.wait(timeout=10) == 128 + sig
+                    assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
+                    assert not list(root.glob("gofree-t13-front-door.*"))
+                    marker.unlink()
+                finally:
+                    stop_if_running(child)
+
+        # Substitute only the helper invocation. All rendering still uses the
+        # real interpreter and the normal shell EXIT cleanup must run once.
+        shim = shadow / "python3"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'case "$2" in */test-install-http.py) echo injected >&2; exit 37;; esac\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        )
+        shim.chmod(0o700)
+        result = subprocess.run(
+            ["bash", script, fake.name],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        assert result.returncode == 37 and b"injected" in result.stderr
+        assert b"not a child" not in result.stderr
+        assert b"install front door: PASS" not in result.stdout
+        assert not list(root.glob("gofree-t13-front-door.*"))
     print("installer HTTP shell cancellation: PASS")
 
 
