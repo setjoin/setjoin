@@ -3,6 +3,19 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
 import InboxPage from './inbox/+page.svelte';
+import { page } from '$app/stores';
+import { tick } from 'svelte';
+
+vi.mock('$app/stores', async (original) => {
+	const { writable } = await import('svelte/store');
+	return { ...await original<typeof import('$app/stores')>(), page: writable({ url: new URL('https://local.test/inbox') }) };
+});
+
+function mailbox(account?: string) {
+	const url = new URL('/inbox', 'https://local.test');
+	if (account) url.searchParams.set('mbx', account);
+	(page as unknown as { set(value: { url: URL }): void }).set({ url });
+}
 
 // Mock websocket to noop
 vi.mock('$lib/jmap/websocket', () => ({
@@ -63,7 +76,17 @@ const defaultMailboxes = [
 /**
  * Set up a controllable fetch mock for inbox tests.
  */
-function setupInboxTest(emails: any[] = [testEmail()]) {
+function setupInboxTest(emails: any[] = [testEmail()], grants?: string[]) {
+	const discovery = grants ? {
+		...sessionResponse,
+		accounts: {
+			...sessionResponse.accounts,
+			shared: {
+				name: 'shared@example.test',
+				accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: grants } },
+			},
+		},
+	} : sessionResponse;
 	let emailSetResolve: ((v: Response) => void) | null = null;
 	let emailSetPromise: Promise<Response> | null = null;
 	const emailSetRequests: { body: any }[] = [];
@@ -92,7 +115,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 			return {
 				ok: true,
 				status: 200,
-				json: async () => sessionResponse,
+				json: async () => discovery,
 				text: async () => '',
 			};
 		}
@@ -112,6 +135,9 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 							total: emails.length,
 							position: emails.length,
 						}, callId]);
+						break;
+					case 'EmailSubmission/set':
+						responses.push([name, { created: { 'sub-1': { id: 'accepted' } } }, callId]);
 						break;
 					case 'Email/get':
 						responses.push([name, { list: emails, state: 's1' }, callId]);
@@ -146,7 +172,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 						'Email/set',
 						{
 							created: data?.created || {},
-							updated: data?.updated || ['e1'],
+							updated: data?.updated || { e1: null },
 							destroyed: data?.destroyed || [],
 							notCreated: {},
 							notUpdated: {},
@@ -172,6 +198,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 
 describe('Inbox Page - Coordinator', () => {
 	beforeEach(() => {
+		mailbox();
 		resetStores();
 	});
 
@@ -360,7 +387,7 @@ describe('Inbox Page - Coordinator', () => {
 		await waitFor(() => expect(harness.emailSetRequests.length).toBeGreaterThan(0));
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'reply-1' } } });
 
-		// kit §8: in-flight send shows "Sending in 5s…" with a Cancel action,
+		// kit $8: in-flight send shows "Sending in 5s…" with a Cancel action,
 		// NOT the old "Reply opened in composer" compose hand-off.
 		await waitFor(() => {
 			expect(toasts.some((tt) => /Sending in 5s/i.test(tt.message))).toBe(true);
@@ -381,6 +408,38 @@ describe('Inbox Page - Coordinator', () => {
 			}
 		});
 		expect(submissionCall).toBeTruthy();
+	});
+
+	it.each(['full_access', 'send_as'])('preserves the %s boundary for thread archive and Undo', async (grant) => {
+		clearToasts();
+		mailbox('shared');
+		const messages = [testEmail(), testEmail({ id: 'e2', subject: 'Second' })];
+		const harness = setupInboxTest(messages, [grant]);
+		await renderAsUser(InboxPage);
+		await waitFor(() => expect(document.body.textContent).toContain('shared@example.test'));
+		const button = await screen.findByRole('button', { name: 'Archive thread' });
+		await fireEvent.click(button);
+		if (grant === 'send_as') {
+			await tick();
+			expect(harness.emailSetRequests).toHaveLength(0);
+			expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(false);
+			return;
+		}
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		const args = () => harness.emailSetRequests.at(-1)!.body.methodCalls[0][1];
+		expect(args().accountId).toBe('shared');
+		expect(Object.keys(args().update).sort()).toEqual(['e1', 'e2']);
+		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
+		await waitFor(() => expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(true));
+		const undo = toasts.find((item) => item.message === 'Conversation archived')!.onAction!;
+		const done = undo();
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(2));
+		expect(args().accountId).toBe('shared');
+		expect(args().update.e1.mailboxIds).toEqual({ mb1: true });
+		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
+		await done;
+		await undo();
+		expect(harness.emailSetRequests).toHaveLength(2);
 	});
 
 	it('Flat tab renders one row per email; Threaded tab groups them', async () => {

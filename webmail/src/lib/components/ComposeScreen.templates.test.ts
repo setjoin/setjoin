@@ -22,8 +22,8 @@ vi.mock('$lib/jmap/emailTemplates', () => ({
 }));
 
 vi.mock('$lib/jmap/offline-client', () => ({
-	emailSet: vi.fn(async () => ({ created: {}, notCreated: {} })),
-	emailSubmissionSet: vi.fn(async () => ({ created: {} })),
+	emailSet: vi.fn(async () => ({ kind: 'online', response: { created: {}, notCreated: {} } })),
+	emailSubmissionSet: vi.fn(async () => ({ kind: 'online', response: { created: {} } })),
 }));
 
 vi.mock('$lib/jmap/client', async (orig) => {

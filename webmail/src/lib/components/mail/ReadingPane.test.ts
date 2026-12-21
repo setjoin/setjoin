@@ -1129,3 +1129,62 @@ describe('ReadingPane — Recall (Task 1)', () => {
 		});
 	});
 });
+
+describe('#756 inline reply outcomes', () => {
+	function open(id: string, onSendReply: ReadingPaneActions['onSendReply']) {
+		const view = render(ReadingPane, {
+			email: makeEmail({ id }), mailboxes: [], currentRole: null, actions: acts({ onSendReply }),
+		});
+		const input = view.container.querySelector('textarea')!;
+		const send = within(view.container).getByRole('button', { name: 'Send', exact: true });
+		return { input, send, unmount: view.unmount };
+	}
+
+	it.each(['accepted', 'held', 'queued', 'unknown', 'draft', 'failed'] as const)(
+		'clears only accepted or committed text after %s',
+		async (outcome) => {
+			const { input, send } = open('reply-' + outcome, async () => outcome);
+			await fireEvent.input(input, { target: { value: 'keep until accepted' } });
+			await fireEvent.click(send);
+			expect(input.value).toBe(['accepted', 'held', 'queued'].includes(outcome) ? '' : 'keep until accepted');
+			if (outcome === 'unknown' || outcome === 'queued') {
+				await fireEvent.input(input, { target: { value: 'another edit' } });
+				expect(send).toBeDisabled();
+			}
+		},
+	);
+
+	it('shares one synchronous guard between Ctrl+Enter and click and preserves newer edits', async () => {
+		let finish!: (v: 'accepted') => void;
+		const sendReply = vi.fn(() => new Promise<'accepted'>((resolve) => { finish = resolve; }));
+		const { input, send } = open('busy', sendReply);
+		await fireEvent.input(input, { target: { value: 'first' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(sendReply).not.toHaveBeenCalled();
+		const key = fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		const click = fireEvent.click(send);
+		await Promise.all([key, click]);
+		expect(sendReply).toHaveBeenCalledTimes(1);
+		await fireEvent.input(input, { target: { value: 'edited while sending' } });
+		finish('accepted');
+		await vi.waitFor(() => expect(send).toBeEnabled());
+		expect(input.value).toBe('edited while sending');
+	});
+
+	it('holds the initiating gesture across close and reopen until the first callback settles', async () => {
+		let finish!: (v: 'failed') => void;
+		const first = open('reopen', () => new Promise<'failed'>((resolve) => { finish = resolve; }));
+		await fireEvent.input(first.input, { target: { value: 'old' } });
+		await fireEvent.click(first.send);
+		first.unmount();
+		const retry = vi.fn(async () => 'accepted' as const);
+		const second = open('reopen', retry);
+		expect(second.input.value).toBe('');
+		await fireEvent.input(second.input, { target: { value: 'new' } });
+		await fireEvent.click(second.send);
+		expect(retry).not.toHaveBeenCalled();
+		finish('failed');
+		await vi.waitFor(() => expect(second.send).toBeEnabled());
+		expect(second.input.value).toBe('new');
+	});
+});

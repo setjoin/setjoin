@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { JmapMethodError } from '$lib/jmap/client';
 import type { Email, Mailbox } from '$lib/types/jmap';
 
 // ── JMAP client / offline-client mocks ──
@@ -9,7 +10,15 @@ const emailSet = vi.fn();
 const emailSubmissionSet = vi.fn();
 const applyQuickStep = vi.fn();
 
-vi.mock('$lib/jmap/client', () => ({
+let login = 1;
+vi.mock('$lib/offline/personalSession', () => ({
+	captureMailLogin: () => {
+		const ticket = login;
+		return () => login === ticket;
+	},
+}));
+vi.mock('$lib/jmap/client', async (original) => ({
+	...await original<typeof import('$lib/jmap/client')>(),
 	loadSession: (...a: unknown[]) => loadSession(...a),
 	emailSubmissionCancel: (...a: unknown[]) => emailSubmissionCancel(...a),
 	setMessageFocus: (...a: unknown[]) => setMessageFocus(...a),
@@ -72,8 +81,12 @@ function makeHost(over: Partial<Record<string, unknown>> = {}) {
 beforeEach(() => {
 	loadSession.mockReset().mockResolvedValue(undefined);
 	emailSubmissionCancel.mockReset().mockResolvedValue(undefined);
-	emailSet.mockReset().mockResolvedValue({ created: {} });
-	emailSubmissionSet.mockReset().mockResolvedValue({ created: {} });
+	emailSet.mockReset().mockImplementation(async (_, updates) => ({
+		kind: 'online', response: { updated: Object.fromEntries(Object.keys(updates ?? {}).map((id) => [id, null])) },
+	}));
+	emailSubmissionSet.mockReset().mockResolvedValue({
+		kind: 'online', response: { created: { 'sub-1': { id: 'sent' } } },
+	});
 	applyQuickStep.mockReset().mockResolvedValue(undefined);
 	setMessageFocus.mockReset().mockResolvedValue(undefined);
 });
@@ -236,7 +249,7 @@ describe('EmailActionStore.dispatch — toggleTag', () => {
 		// Hold A's emailSet open until B has been dispatched.
 		let releaseA!: () => void;
 		emailSet.mockImplementationOnce(
-			() => new Promise((resolve) => { releaseA = () => resolve({} as never); }),
+			() => new Promise((resolve) => { releaseA = () => resolve({ kind: 'online', response: { updated: { e1: null } } }); }),
 		);
 
 		const a = store.dispatch({ type: 'toggleTag', email: target, tagId: 'tag-a' });
@@ -333,7 +346,7 @@ describe('EmailActionStore.dispatch — recall', () => {
 
 describe('EmailActionStore.dispatch — sendReply', () => {
 	it('creates a reply draft and submits it with a 5s undo window, returning the submission id', async () => {
-		emailSet.mockResolvedValueOnce({ created: { 'reply-1': { id: 'eReply' } } });
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'eReply' } } } });
 		const target = em('e1', { subject: 'Hi', from: [{ email: 'alice@example.com' }] });
 		const host = makeHost({ selectedEmail: target });
 		const store = new EmailActionStore(host as never);
@@ -354,15 +367,25 @@ describe('EmailActionStore.dispatch — sendReply', () => {
 		expect(res).toEqual({ reply: { submissionId: 'eReply', offline: false } });
 	});
 
-	it('reports an offline queue without submitting', async () => {
-		emailSet.mockResolvedValueOnce({ offline: true });
+	it('distinguishes an admitted pending submission from an online Cancel window', async () => {
+		const target = em('e1');
+		const store = new EmailActionStore(makeHost({ selectedEmail: target }));
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'draft' } } } });
+		emailSubmissionSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'submission' });
+		const result = await store.dispatch({ type: 'sendReply', email: target, text: 'keep', selfEmail: 'me@x' });
+		expect(result).toEqual({ reply: { submissionId: null, offline: true, queued: 'submission' } });
+		expect(emailSet).toHaveBeenCalledTimes(1);
+	});
+
+	it('reports a durable draft-only queue without submitting', async () => {
+		emailSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'create' });
 		const target = em('e1', { from: [{ email: 'alice@example.com' }] });
 		const host = makeHost({ selectedEmail: target });
 		const store = new EmailActionStore(host as never);
 
 		const res = await store.dispatch({ type: 'sendReply', email: target, text: 'hi', selfEmail: 'me@x' });
 		expect(emailSubmissionSet).not.toHaveBeenCalled();
-		expect(res).toEqual({ reply: { submissionId: null, offline: true } });
+		expect(res).toEqual({ reply: { submissionId: null, offline: true, queued: 'create' } });
 	});
 });
 
@@ -426,7 +449,7 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		expect(emailSet).toHaveBeenCalledWith(null, {
 			e1: { mailboxIds: { inbox: true } },
 			e2: { mailboxIds: { archive: true } },
-		}, null, 'shared-1');
+		}, null, 'shared-1', { current: expect.any(Function) });
 		await store.undo({ emailId: 'empty' });
 		emailSet.mockRejectedValueOnce(new Error('offline'));
 		await expect(store.undo({ emailId: 'e3', prevMailboxIds: { inbox: true } })).resolves.toBeUndefined();
@@ -475,7 +498,7 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 	it('marks shared access revoked when a shared-context mutation fails', async () => {
 		const host = makeHost({ accountOverride: 'shared-1' });
 		const store = new EmailActionStore(host as never);
-		emailSet.mockRejectedValueOnce(new Error('forbidden'));
+		emailSet.mockRejectedValueOnce(new JmapMethodError('forbidden'));
 		await expect(store.dispatch({ type: 'archive', email: em('e1') })).rejects.toThrow('forbidden');
 		expect(host.accessRevoked).toBe(true);
 	});
@@ -494,7 +517,7 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 	it('builds reply fallbacks and rejects an Email/set response without an id', async () => {
 		const host = makeHost({ mailboxes: [] });
 		const store = new EmailActionStore(host as never);
-		emailSet.mockResolvedValueOnce({ created: { 'reply-1': { id: 'r1' } } });
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'r1' } } } });
 		await store.dispatch({ type: 'sendReply', email: em('e1', { subject: 'Re: Existing' }), text: 'ok', selfEmail: '' });
 		const msg = emailSet.mock.calls[0][0]['reply-1'];
 		expect(msg).toMatchObject({ mailboxIds: {}, from: undefined, to: [], subject: 'Re: Existing' });
@@ -502,7 +525,7 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 			mailFrom: { email: 'unknown@unknown' }, rcptTo: [],
 		});
 
-		emailSet.mockResolvedValueOnce({ created: {} });
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: {} } });
 		await expect(store.dispatch({ type: 'sendReply', email: em('e2'), text: 'x', selfEmail: 'me@x.test' })).rejects.toThrow(/create reply/i);
 	});
 
@@ -518,5 +541,133 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		await store.dispatch({ type: 'cancelScheduled', emailId: 'e2' });
 		expect(emailSubmissionCancel).toHaveBeenLastCalledWith('e2', 'shared-1');
 		expect(host.loadEmails).toHaveBeenCalled();
+	});
+});
+
+describe('#756 personal writes and ownership changes', () => {
+	it.each([
+		{ offline: true },
+		{ kind: 'unknown' },
+		{ kind: 'online', response: { updated: { wrong: null } } },
+		{ kind: 'online', response: { notUpdated: { e1: { type: 'forbidden' } } } },
+	])('retains optimistic state if a read is not accepted (%j)', async (result) => {
+		const target = em('e1', { keywords: { $seen: false } });
+		const host = makeHost({ selectedEmail: target });
+		emailSet.mockResolvedValueOnce(result);
+		await expect(new EmailActionStore(host).dispatch({ type: 'setRead', email: target, read: true })).rejects.toThrow();
+		expect(target.keywords?.$seen).toBe(false);
+		expect(host.refreshMailboxes).not.toHaveBeenCalled();
+	});
+
+	it.each(['archive', 'trash', 'blockSender', 'notSpam'] as const)('keeps the selection on a failed %s', async (type) => {
+		const target = em('e1');
+		const host = makeHost({ selectedEmail: target });
+		emailSet.mockRejectedValueOnce(new Error('unavailable'));
+		await expect(new EmailActionStore(host).dispatch({ type, email: target })).rejects.toThrow();
+		expect(host.selectedEmail).toBe(target);
+		expect(host.loadEmails).not.toHaveBeenCalled();
+	});
+
+	it('returns pending without archive success, refresh or Undo', async () => {
+		const target = em('e1');
+		const host = makeHost({ selectedEmail: target });
+		emailSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'edit' });
+		await expect(new EmailActionStore(host).dispatch({ type: 'archive', email: target })).resolves.toEqual({ pending: true });
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(target);
+	});
+
+	it('does not infer shared revocation from local text or execute a shared Quick Step', async () => {
+		const host = makeHost({ accountOverride: 'shared-1' });
+		const store = new EmailActionStore(host);
+		emailSet.mockRejectedValueOnce(new Error('forbidden'));
+		await expect(store.dispatch({ type: 'archive', email: em('e1') })).rejects.toThrow();
+		await expect(store.dispatch({ type: 'applyQuickStep', id: '1', email: em('e1') })).rejects.toThrow();
+		expect(host.accessRevoked).toBe(false);
+		expect(applyQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('does not rebind the Undo patch to a different login', async () => {
+		const host = makeHost();
+		const store = new EmailActionStore(host);
+		const snap = asSnap(await store.dispatch({ type: 'archive', email: em('e1') }))!;
+		login++;
+		await store.undo(snap);
+		expect(emailSet).toHaveBeenCalledTimes(1);
+	});
+
+	it('stops after creation if the account changes, even on a matching response', async () => {
+		const host = makeHost();
+		emailSet.mockImplementationOnce(async () => {
+			host.accountOverride = 'next';
+			return { kind: 'online', response: { created: { 'reply-1': { id: 'created' } } } };
+		});
+		await expect(new EmailActionStore(host).dispatch({ type: 'sendReply', email: em('e1'), text: 'keep', selfEmail: 'me@x' })).rejects.toThrow();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ offline: true }, { kind: 'unknown' },
+		{ kind: 'online', response: { notCreated: { 'sub-1': { type: 'overQuota' } } } },
+		{ kind: 'online', response: { created: { wrong: { id: 'sent' } } } },
+	])('refuses a false inline submission outcome (%j)', async (result) => {
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'stage' } } } });
+		emailSubmissionSet.mockResolvedValueOnce(result);
+		await expect(new EmailActionStore(makeHost()).dispatch({ type: 'sendReply', email: em('e1'), text: 'x', selfEmail: 'me@x' })).rejects.toThrow();
+	});
+});
+
+describe('#756 grants and delayed work', () => {
+	it('does not send a second queued tag toggle after a login change', async () => {
+		const target = em('e1');
+		const store = new EmailActionStore(makeHost());
+		let finish!: () => void;
+		emailSet.mockImplementationOnce(() => new Promise((resolve) => {
+			finish = () => resolve({ kind: 'online', response: { updated: { e1: null } } });
+		}));
+		const tag = (tagId: string) => store.dispatch({ type: 'toggleTag', email: target, tagId });
+		const results = Promise.allSettled([tag('first'), tag('second')]);
+		await vi.waitFor(() => expect(emailSet).toHaveBeenCalledTimes(1));
+		login++;
+		finish();
+		expect((await results).map((r) => r.status)).toEqual(['rejected', 'rejected']);
+		expect(emailSet).toHaveBeenCalledTimes(1);
+	});
+
+	it('aborts a stale block operation after discovery without a shared revocation', async () => {
+		const host = makeHost({ accountOverride: 'shared' });
+		loadSession.mockImplementationOnce(async () => { login++; });
+		await expect(new EmailActionStore(host).dispatch({ type: 'blockSender', email: em('a') })).rejects.toThrow();
+		expect(host.accessRevoked).toBe(false);
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+	});
+
+	it('does not refresh after a stale Quick Step or accept a partial mute', async () => {
+		const target = em('e1', { threadId: 'group' });
+		const thread = { emails: [target, em('e2')], expanded: false, muted: false };
+		const host = makeHost({ threads: new Map([['group', thread]]) });
+		const store = new EmailActionStore(host);
+		applyQuickStep.mockImplementationOnce(async () => { login++; });
+		await expect(store.dispatch({ type: 'applyQuickStep', email: target, id: 'step' })).rejects.toThrow();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		emailSet.mockResolvedValueOnce({ kind: 'online', response: { updated: { e1: null } } });
+		await expect(store.dispatch({ type: 'mute', email: target })).rejects.toThrow();
+		expect(thread.muted).toBe(false);
+		expect(host.mutating.size).toBe(0);
+	});
+
+	it('returns held review separately and refuses Cancel after replacement', async () => {
+		emailSet.mockResolvedValue({ kind: 'online', response: { created: { 'reply-1': { id: 'reply' } } } });
+		emailSubmissionSet.mockResolvedValueOnce({
+			kind: 'online', response: { created: { 'sub-1': { id: 'held', heldForApproval: true } } },
+		});
+		const store = new EmailActionStore(makeHost());
+		const reply = () => store.dispatch({ type: 'sendReply', email: em('e1'), text: 'body', selfEmail: 'me@x' });
+		await expect(reply()).resolves.toEqual({ reply: { submissionId: null, held: true, offline: false } });
+		await expect(reply()).resolves.toEqual({ reply: { submissionId: 'reply', offline: false } });
+		login++;
+		await store.cancelReply('reply');
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
 	});
 });

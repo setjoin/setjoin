@@ -6,6 +6,8 @@
 	import RichTextEditor from './RichTextEditor.svelte';
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
+	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { beginSend, MailWriteIssue, sendBlocked, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
@@ -68,6 +70,13 @@
 
 	// -- Core fields --
 	let sending = $state(false);
+	const mountedLogin = captureMailLogin();
+	let closed = false;
+	let revision = 0;
+	let closeTimer: ReturnType<typeof setTimeout> | null = null;
+	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
+	let operationKey = $derived(JSON.stringify(['compose', compose.sharedAccountId, session?.opts.draftId ?? session?.id]));
+	let writeBlocked = $derived(sending || compose.draftSaving || !!compose.pendingDelivery || sendBlocked(operationKey));
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
 	let sent = $state(false);
@@ -554,6 +563,11 @@
 	}
 
 	function handleDialogKeydown(e: KeyboardEvent) {
+		if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && !e.repeat) {
+			e.preventDefault();
+			void handleSend();
+			return;
+		}
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			if (session) composeStore.close(session.id);
@@ -576,6 +590,9 @@
 	}
 
 	onDestroy(() => {
+		closed = true;
+		cancelTicket = null;
+		if (closeTimer) clearTimeout(closeTimer);
 		if (draftTimer) clearTimeout(draftTimer);
 		compose.teardown(); // clears the store-owned GAL + mailtips debounce timers
 		if (undoInterval) clearInterval(undoInterval); // else the undo-send countdown ticks on after unmount
@@ -771,7 +788,41 @@
 	// moved to ComposeStore (A6 slice 1). Body-reading methods take the editor handle
 	// as a parameter — the store never owns the `bind:this` editor ref.
 
+	function captureEditor() {
+		const id = session?.id;
+		const account = compose.sharedAccountId;
+		const edit = revision;
+		const grant = sharedAccounts.find((a) => a.id === account);
+		const permission = grant?.grants.join(',');
+		return () => !closed && mountedLogin() && id !== undefined && session?.id === id &&
+			$composeStore.sessions.some((entry) => entry.id === id) && edit === revision &&
+			(!account || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
+	}
+
+	function edited() {
+		revision++;
+		compose.noteEdit();
+		clearUndoInterval();
+		cancelTicket = null;
+		undoSendEmailId = null;
+		if (closeTimer) clearTimeout(closeTimer);
+		sent = false;
+	}
+
+	async function saveDraft(current = captureEditor()) {
+		if (writeBlocked || !current()) return;
+		const finish = beginSend(operationKey);
+		if (!finish) return;
+		try {
+			await compose.saveDraft(editorRef, userEmail, current);
+		} finally {
+			finish(compose.pendingDelivery === 'unknown' ? 'unknown' : 'failed');
+		}
+	}
+
 	async function handleSend() {
+		if (writeBlocked || compose.uploading || compose.sharedDraftReadOnly ||
+			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
 		const validationResult = validate({
@@ -796,14 +847,24 @@
 			return;
 		}
 
+		const current = captureEditor();
+		if (!current()) { error = t('compose.send_failed'); return; }
+		const finish = beginSend(operationKey);
+		if (!finish) return;
+		const account = compose.sharedAccountId;
+		const from = compose.fromEmail;
+		let outcome: ReplyOutcome = 'failed';
 		sending = true;
+		if (draftTimer) clearTimeout(draftTimer);
 		try {
-			// The JMAP orchestration (create the email, submit it, record recipients,
-			// clear the edited-draft id) lives in the store; this handler keeps the
-			// view concerns around it — validation (above), and the toast/undo-timer/
-			// close (below). A submission S/MIME marker surfaces as a
-			// SubmissionMarkerError the catch localizes (never the raw description).
-			const { emailId, held } = await compose.createAndSubmit(editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds);
+			const result = await compose.createAndSubmit(editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds, current);
+			if ('queued' in result) {
+				outcome = 'queued';
+				return;
+			}
+			if (!current()) return;
+			const { emailId, held } = result;
+			outcome = held ? 'held' : 'accepted';
 
 			// Held for external-send approval: the message is parked as an approval_request,
 			// not queued/sent — so there is nothing to undo. Show a distinct "held" toast,
@@ -837,25 +898,46 @@
 			const toastMsg = parts.length ? `${base} · ${parts.join(' · ')}` : base;
 			const actionLabel = wasScheduled ? t('compose.undo') : t('compose.cancel');
 
+			// resetForm clears the From selection. Keep the accepted identity and
+			// mailbox on the original Cancel gesture, even if another editor opens.
+			const afterReset = captureEditor();
+			const grant = sharedAccounts.find((entry) => entry.id === account);
+			const valid = () => afterReset() && (!account || (!!grant && sharedAccounts.includes(grant)));
+			const ticket = { id: emailId, account, from, current: valid };
+			cancelTicket = ticket;
 			undoSendEmailId = emailId;
 			undoCountdown = onSendUndoWindowSeconds;
 			undoInterval = setInterval(() => {
+				if (!valid() || cancelTicket !== ticket) {
+					clearUndoInterval();
+					return;
+				}
 				undoCountdown--;
 				if (undoCountdown <= 0) {
 					clearUndoInterval();
 					undoSendEmailId = null;
 					sent = true;
-					setTimeout(() => { sent = false; if (session) composeStore.close(session.id); }, 1500);
+					closeTimer = setTimeout(() => {
+						if (!valid() || cancelTicket !== ticket) return;
+						sent = false;
+						if (session) composeStore.close(session.id);
+					}, 1500);
 				}
 			}, 1000);
 
-			showToast(toastMsg, { actionLabel, onAction: undoSend, durationMs: onSendUndoWindowSeconds * 1000 });
+			showToast(toastMsg, { actionLabel, onAction: () => undoSend(ticket), durationMs: onSendUndoWindowSeconds * 1000 });
 		} catch (e) {
-			// A submission S/MIME marker is localized here (never the raw description);
-			// a flow error (drafts-missing / offline / create-failed) shows its message.
-			error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e) : (e as Error).message;
+			if (e instanceof MailWriteIssue && (e.reason === 'unknown' || e.reason === 'draft')) {
+				outcome = e.reason;
+				return;
+			}
+			if (!current()) return;
+			error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e)
+				: e instanceof MailWriteIssue && e.reason === 'unavailable' ? t('mail.write_offline')
+				: t('compose.send_failed');
 		} finally {
-			sending = false;
+			finish(outcome);
+			if (!closed) sending = false;
 		}
 	}
 
@@ -891,25 +973,21 @@
 		if (undoInterval) { clearInterval(undoInterval); undoInterval = null; }
 	}
 
-	async function undoSend() {
-		if (!undoSendEmailId) return;
+	async function undoSend(ticket = cancelTicket) {
+		if (!ticket || ticket !== cancelTicket || !undoSendEmailId || !ticket.current()) return;
 		clearUndoInterval();
-		const emailId = undoSendEmailId;
-		const sharedAccountId = compose.sharedAccountId;
-		const fromEmail = compose.fromEmail;
+		cancelTicket = null;
 		undoSendEmailId = null;
 		try {
-			await emailSubmissionCancel(emailId, sharedAccountId);
-			compose.editingDraftId = emailId;
-			// #13: preserve the shared-mailbox context the cancelled send was sent
-			// from, so the restored draft reopens as the same identity.
+			await emailSubmissionCancel(ticket.id, ticket.account);
+			if (!ticket.current()) return;
 			composeStore.open(
-				sharedAccountId
-					? { draftId: emailId, restored: true, accountId: sharedAccountId, from: fromEmail }
-					: { draftId: emailId, restored: true },
+				ticket.account
+					? { draftId: ticket.id, restored: true, accountId: ticket.account, from: ticket.from }
+					: { draftId: ticket.id, restored: true },
 			);
-		} catch (e) {
-			error = 'Failed to cancel send: ' + (e as Error).message;
+		} catch {
+			if (ticket.current()) error = t('mail.cancel_failed');
 		}
 	}
 
@@ -917,6 +995,8 @@
 	// userEmail as params. Callers: handleUpdate's debounce + the retry button.
 
 	function resetForm() {
+		edited();
+		if (draftTimer) clearTimeout(draftTimer);
 		compose.resetOwnedState();
 		mailboxError = ''; draftLoadError = ''; replyContextFailed = false;
 		showMore = false; scheduleMode = 'now';
@@ -928,13 +1008,16 @@
 	function handleEditorReady(ed: Editor) { tipTapEditor = ed; }
 
 	function handleUpdate(html: string, text: string) {
+		if (undoSendEmailId && !text.trim()) return;
+		edited();
 		compose.bodyHtml = html; compose.bodyText = text;
 		// WAVE-5 #2: drop any inline-image row whose <img> the user deleted from the
 		// body directly (backspace) — otherwise it would survive invisibly, still
 		// eating the shared attachment budget (and, if still uploading, the gate).
 		compose.pruneOrphanedInlineImages(html);
 		if (draftTimer) clearTimeout(draftTimer);
-		draftTimer = setTimeout(() => compose.saveDraft(editorRef, userEmail), 5000);
+		const current = captureEditor();
+		draftTimer = setTimeout(() => { void saveDraft(current); }, 5000);
 	}
 
 	// WAVE-5 #2: bridges RichTextEditor's (store-agnostic) inline-image props to
@@ -1092,6 +1175,7 @@
 		aria-label={t('compose.title')}
 		tabindex="-1"
 		onkeydown={handleDialogKeydown}
+		oninput={(e) => { if (e.target instanceof HTMLInputElement) edited(); }}
 		onpaste={handlePaste}
 	>
 		<div class="sj-compose-header">
@@ -1399,7 +1483,7 @@
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!compose.to.trim() || sending || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={!compose.to.trim() || writeBlocked || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
@@ -1459,8 +1543,13 @@
 					</span>
 					<span class="send-bar-spacer"></span>
 					<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
-					{#if compose.draftSaveError}
-						<span class="draft-save-error" role="button" tabindex="0" onclick={() => compose.saveDraft(editorRef, userEmail)} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); compose.saveDraft(editorRef, userEmail); } }}>
+					{#if compose.pendingDelivery}
+						<span role="status" class="send-upload-gate">
+							{compose.pendingDelivery === 'queued' ? t('mail.submission_queued')
+								: compose.pendingDelivery === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
+						</span>
+					{:else if compose.draftSaveError}
+						<span class="draft-save-error" role="button" tabindex="0" onclick={() => saveDraft()} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
 					<IconButton label={t('compose.discard')} onclick={discard} variant="ghost" size="sm">
@@ -1471,7 +1560,7 @@
 				{#if undoSendEmailId}
 					<div class="undo-toast">
 						<span>{t('compose.willSendIn', { n: String(undoCountdown) })}</span>
-						<button class="undo-btn" onclick={undoSend}>{t('compose.undo')}</button>
+						<button class="undo-btn" onclick={() => undoSend()}>{t('compose.undo')}</button>
 					</div>
 				{/if}
 			</div>

@@ -43,7 +43,9 @@
 import { get } from 'svelte/store';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
-import { galSearch, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
+import { captureMailLogin } from '$lib/offline/personalSession';
+import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current } from './mailWrite';
+import { isJmapMethodError, galSearch, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
 import { suggestRecipients, removeRecipient, recordSend } from '$lib/utils/contactRanking';
@@ -392,99 +394,144 @@ export class ComposeStore {
 		return sub;
 	}
 
-	// createAndSubmit: the JMAP orchestration of a send — create the email (destroying
-	// the edited draft), then submit it (buildSubmission does the envelope/schedule/
-	// tags/S-MIME). Returns { emailId, held } — held=true when the send was parked for
-	// external-send approval (the view shows a "held" toast and skips the undo timer).
-	// Throws a SubmissionMarkerError on a submission notCreated marker (the view localizes
-	// .code) or a plain Error on a flow failure (drafts-missing / offline / create-failed).
-	// On success records the recipients for autocomplete + clears editingDraftId. The view
-	// keeps validation and the undo-timer/toast/close orchestration around this call.
+	#closed = false;
+	#activeWrite: symbol | null = null;
+	#editRevision = 0;
+	#draftSavedTimer: ReturnType<typeof setTimeout> | null = null;
+	pendingStageId = $state<string | null>(null);
+	pendingDelivery = $state<'unknown' | 'draft' | 'queued' | null>(null);
+
+	noteEdit() {
+		this.#editRevision++;
+		this.draftSaved = false;
+	}
+
+	// A cached draft ID is not authority to destroy it. Bind the operation to
+	// its original login, editor contents, grant and revision-aware shared draft.
+	#captureWrite(allowed: Current) {
+		const login = captureMailLogin();
+		const account = this.sharedAccountId;
+		const folder = this.getDraftsId();
+		const fingerprint = () => JSON.stringify([
+			this.#hydrationGeneration, this.#editRevision, this.#hydrationFingerprint(),
+			this.fromEmail, this.sendTags, this.plainTextOnly, this.smimeSign,
+			this.smimeEncrypt, this.attachments,
+		]);
+		const original = fingerprint();
+		const ticket = Symbol();
+		let draft = this.editingDraftId;
+		let shared = this.sharedDraftSession;
+		const current = () => !this.#closed && login() && allowed() && !this.sharedDraftReadOnly &&
+			this.sharedAccountId === account && (!folder || this.getDraftsId() === folder) &&
+			this.editingDraftId === draft &&
+			this.sharedDraftSession === shared && original === fingerprint();
+		requireCurrent(current);
+		const setDraft = (id: string, session: MailDraftSession | null) => {
+			requireCurrent(current);
+			this.editingDraftId = draft = id;
+			this.sharedDraftSession = session;
+			shared = this.sharedDraftSession;
+		};
+		this.#activeWrite = ticket;
+		return { current, account, draft, shared, ticket, setDraft };
+	}
+
+	// Cleanup is best effort and strictly online. A lost first receipt must
+	// never turn a later retry into an unexpected permanent deletion.
+	async #cleanup(id: string, account: string | null, current: Current, steps: 1 | 2) {
+		try {
+			for (let step = 0; step < steps && current(); step++) {
+				const result = await emailSet(null, null, [id], account, { onlineOnly: true, current });
+				if (result.kind !== 'online' || result.response.notDestroyed?.[id] ||
+					!result.response.destroyed?.includes(id)) return;
+				checkAccount(result.response, account);
+			}
+		} catch {
+			/* Preserve the original submission outcome. */
+		}
+	}
+
 	async createAndSubmit(
 		editor: EditorHandle | null,
 		userEmail: string,
 		scheduleMode: string,
-		undoWindowSeconds: number
-	): Promise<{ emailId: string; held: boolean }> {
-		await loadSession();
-		const draftsId = this.getDraftsId();
-		if (!draftsId) throw new Error('Drafts folder not found');
-
-		const msg = this.buildMsg(editor, userEmail);
-		// The edited draft is destroyed only AFTER the submission succeeds.
-		// Bundling the destroy into the create meant a failed submission (e.g.
-		// over the daily quota) had already destroyed the user's draft, left the
-		// staged message orphaned, and — with editingDraftId still pointing at
-		// the destroyed row — every retry staged another orphan.
-		let emailId: string;
-		let stagedForCleanup = false;
-		if (this.sharedAccountId && this.sharedDraftSession) {
-			this.sharedDraftSession = await mailDraftReplace({
-				accountId: this.sharedAccountId,
-				session: this.sharedDraftSession,
-				draft: msg
-			});
-			emailId = this.sharedDraftSession.messageId;
-			this.editingDraftId = emailId;
-		} else {
-			const emailResult = await emailSet({ 'email-1': msg }, null, null, this.sharedAccountId);
-			if ('offline' in emailResult) throw new Error('Cannot send while offline');
-			const createdId = emailResult.created?.['email-1']?.id;
-			if (!createdId) {
-				const notCreated = emailResult.notCreated?.['email-1'];
-				throw new Error(notCreated?.description || 'Failed to create email');
-			}
-			emailId = createdId;
-			stagedForCleanup = true;
-		}
-
-		const subCreate = { 'sub-1': this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds) };
-		let held = false;
+		undoWindowSeconds: number,
+		allowed: Current = () => true,
+	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
+		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
+		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
+		let staged: string | null = null;
 		try {
-			const subResult = await emailSubmissionSet(subCreate, this.sharedAccountId);
-			if (!('offline' in subResult)) {
-				const subNotCreated = (subResult as { notCreated?: Record<string, { type?: string; description?: string; addresses?: string[] }> }).notCreated;
-				if (subNotCreated?.['sub-1']) {
-					const entry = subNotCreated['sub-1'];
-					throw new SubmissionMarkerError(entry.type, entry.addresses);
-				}
-				// Held for external-send approval: the message is parked as an approval_request
-				// (no queued/undo send exists), so the view must NOT arm the undo-send timer.
-				held = (subResult as { created?: Record<string, { heldForApproval?: boolean }> })
-					.created?.['sub-1']?.heldForApproval === true;
+			await loadSession();
+			requireCurrent(current);
+			if (!this.getDraftsId()) throw new Error('Drafts folder not found');
+			const msg = this.buildMsg(editor, userEmail);
+			let emailId: string;
+			if (account && shared) {
+				const next = await mailDraftReplace({ accountId: account, session: shared, draft: msg });
+				setDraft(next.messageId, next);
+				emailId = next.messageId;
+			} else {
+				const created = await emailSet({ 'email-1': msg }, null, null, account, { current });
+				requireCurrent(current);
+				if (created.kind === 'queued' && created.operation === 'create') throw new MailWriteIssue('draft');
+				if (!created.kind) throw new MailWriteIssue('unavailable');
+				if (created.kind !== 'online') throw new MailWriteIssue('unknown');
+				checkAccount(created.response, account);
+				emailId = createdItem(created.response, 'email-1', 'Failed to create email').id;
+				if (emailId === draft) throw new MailWriteIssue('unknown');
+				staged = emailId;
 			}
-		} catch (e) {
-			// The submission failed — clean up the staged message so a retry
-			// doesn't accumulate orphaned rows. Email/set destroy is trash-first
-			// (Gmail-style; jmap_email_set_destroy), and a failed send's staging
-			// row is garbage, not user content — destroy twice to purge it past
-			// Trash. Best-effort: the compose stays open with content either way.
-			if (stagedForCleanup) {
-				try {
-					await emailSet(null, null, [emailId], this.sharedAccountId);
-					await emailSet(null, null, [emailId], this.sharedAccountId);
-				} catch {
-					/* staging cleanup is best-effort */
-				}
-			}
-			throw e;
-		}
 
-		if (this.editingDraftId && !this.sharedDraftSession) {
+			const submission = this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds);
+			let held = false;
 			try {
-				await emailSet(null, null, [this.editingDraftId], this.sharedAccountId);
-			} catch {
-				/* draft cleanup is best-effort — the next explicit save overwrites it */
+				requireCurrent(current);
+				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, { current });
+				if (sent.kind === 'unknown' || (sent.kind === 'queued' && !current())) throw new MailWriteIssue('unknown');
+				requireCurrent(current);
+				if (sent.kind === 'queued' && sent.operation === 'submission') {
+					this.pendingStageId = emailId;
+					this.pendingDelivery = 'queued';
+					return { emailId, queued: true };
+				}
+				if (!sent.kind) throw new MailWriteIssue('unavailable');
+				if (sent.kind !== 'online') throw new MailWriteIssue('unknown');
+				checkAccount(sent.response, account);
+				const rejection = sent.response.notCreated?.['sub-1'];
+				if (rejection && (Object.keys(sent.response.created ?? {}).length ||
+					Object.keys(sent.response.notCreated ?? {}).length !== 1)) throw new MailWriteIssue('unknown');
+				if (rejection && (typeof rejection.type !== 'string' || !rejection.type)) throw new MailWriteIssue('unknown');
+				if (rejection) throw new SubmissionMarkerError(rejection.type, rejection.addresses);
+				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission');
+				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
+				held = receipt.heldForApproval === true;
+			} catch (error) {
+				if (staged && (error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
+					await this.#cleanup(staged, account, current, 2);
+				}
+				throw error;
 			}
+
+			if (draft && !shared) await this.#cleanup(draft, account, current, 1);
+			requireCurrent(current);
+			this.editingDraftId = null;
+			this.sharedDraftSession = null;
+			this.sharedDraftReadOnly = false;
+			this.sharedDraftConflict = false;
+			for (const addr of msg.to as EmailAddress[]) recordSend(addr.email, addr.name);
+			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordSend(addr.email, addr.name);
+			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordSend(addr.email, addr.name);
+			return { emailId, held };
+		} catch (error) {
+			if (current() && error instanceof MailWriteIssue && (error.reason === 'unknown' || error.reason === 'draft')) {
+				this.pendingDelivery = error.reason;
+				this.pendingStageId = staged;
+			}
+			throw error;
+		} finally {
+			if (this.#activeWrite === ticket) this.#activeWrite = null;
 		}
-		this.editingDraftId = null;
-		this.sharedDraftSession = null;
-		this.sharedDraftReadOnly = false;
-		this.sharedDraftConflict = false;
-		for (const addr of msg.to as EmailAddress[]) recordSend(addr.email, addr.name);
-		if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordSend(addr.email, addr.name);
-		if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordSend(addr.email, addr.name);
-		return { emailId, held };
 	}
 
 	// ── GAL / recipient autocomplete + mailtips (slice 4) ─────────────────────
@@ -891,6 +938,9 @@ export class ComposeStore {
 	 * DOM, focus, toast/undo timers, menus, window close and responsive layout. */
 	resetOwnedState() {
 		this.#hydrationGeneration += 1;
+		this.pendingDelivery = null;
+		this.pendingStageId = null;
+		this.draftSaved = false;
 		for (const attachment of [...this.attachments]) {
 			if (attachment.uploadId) this.cancelUpload(attachment.uploadId);
 			else this.#revokeInlinePreview(attachment);
@@ -1002,64 +1052,71 @@ export class ComposeStore {
 	// handle (to read the current body) + userEmail (the from-fallback, a component
 	// $derived off the auth store) as params, so the store stays decoupled from the
 	// editor ref and the auth store. Banners are just state the view reads.
-	async saveDraft(editor: EditorHandle | null, userEmail = '') {
-		const bodyTextVal = this.getBodyText(editor);
-		if (!this.subject && !bodyTextVal && !this.to) return;
-		if (this.draftSaving || this.sharedDraftReadOnly) return;
+	async saveDraft(editor: EditorHandle | null, userEmail = '', allowed: Current = () => true) {
+		if (!this.subject && !this.getBodyText(editor) && !this.to) return;
+		if (this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
+			this.sharedDraftReadOnly || !allowed()) return;
+		const { current, account, ticket, draft, shared, setDraft } = this.#captureWrite(allowed);
 		this.draftSaving = true;
+		this.draftSaved = this.draftSaveError = false;
+		if (this.#draftSaveErrorTimer) clearTimeout(this.#draftSaveErrorTimer);
+		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
 			await loadSession();
-			const draftsId = this.getDraftsId();
-			if (!draftsId) return;
+			requireCurrent(current);
+			if (!this.getDraftsId()) throw new MailWriteIssue('unavailable');
 			const msg = this.buildMsg(editor, userEmail);
-			if (this.sharedAccountId && this.sharedDraftsEnabled && this.sharedDraftSession) {
-				const session = await mailDraftReplace({
-					accountId: this.sharedAccountId,
-					session: this.sharedDraftSession,
-					draft: msg
-				});
-				this.sharedDraftSession = session;
-				this.editingDraftId = session.messageId;
+			if (account && this.sharedDraftsEnabled && shared) {
+				const next = await mailDraftReplace({ accountId: account, session: shared, draft: msg });
+				setDraft(next.messageId, next);
 			} else {
-				const destroyIds = this.editingDraftId ? [this.editingDraftId] : null;
-				const result = await emailSet({ 'draft-1': msg }, null, destroyIds, this.sharedAccountId);
-				if (!('offline' in result) && result.created?.['draft-1']?.id) {
-					const id = result.created['draft-1'].id;
-					this.editingDraftId = id;
-					if (this.sharedAccountId && this.sharedDraftsEnabled) {
-						const [created] = await emailGet([id], ['id', 'receivedAt'], undefined, this.sharedAccountId);
-						if (!created?.receivedAt) throw new Error('Shared draft identity unavailable');
-						this.sharedDraftSession = await mailDraftOpen({
-							accountId: this.sharedAccountId,
-							messageId: id,
-							receivedAt: created.receivedAt,
-							finalSenderAddress: this.fromEmail || userEmail,
-						});
-					}
+				// Never queue a destroy-before-create replacement. Only a proven
+				// replacement may trigger separate cleanup of the captured old ID.
+				const result = await emailSet({ 'draft-1': msg }, null, null, account, { onlineOnly: true, current });
+				requireCurrent(current);
+				if (result.kind === 'unknown') throw new MailWriteIssue('unknown');
+				if (result.kind !== 'online') throw new MailWriteIssue('unavailable');
+				checkAccount(result.response, account);
+				const id = createdItem(result.response, 'draft-1', 'Failed to save draft').id;
+				let session: MailDraftSession | null = null;
+				if (account && this.sharedDraftsEnabled) {
+					const [created] = await emailGet([id], ['id', 'receivedAt'], undefined, account);
+					requireCurrent(current);
+					if (!created?.receivedAt || created.id !== id) throw new MailWriteIssue('unknown');
+					session = await mailDraftOpen({
+						accountId: account, messageId: id, receivedAt: created.receivedAt,
+						finalSenderAddress: this.fromEmail || userEmail,
+					});
 				}
+				setDraft(id, session);
+				if (draft && draft !== id) await this.#cleanup(draft, account, current, 1);
 			}
+			requireCurrent(current);
 			this.sharedDraftConflict = false;
 			this.draftSaved = true;
-			setTimeout(() => (this.draftSaved = false), 2000);
-		} catch (e) {
-			console.error('Draft save failed', e);
-			if (this.sharedAccountId && this.sharedDraftsEnabled && this.sharedDraftSession) {
+			this.#draftSavedTimer = setTimeout(() => { if (current()) this.draftSaved = false; }, 2000);
+		} catch (error) {
+			if (!current()) return;
+			if (error instanceof MailWriteIssue && error.reason === 'unknown') this.pendingDelivery = 'unknown';
+			if (account && this.sharedDraftsEnabled && shared) {
 				this.sharedDraftReadOnly = true;
 				this.sharedDraftConflict = true;
 			}
 			this.draftSaveError = true;
-			if (this.#draftSaveErrorTimer) clearTimeout(this.#draftSaveErrorTimer);
-			this.#draftSaveErrorTimer = setTimeout(() => {
-				this.draftSaveError = false;
-			}, 3000);
+			this.#draftSaveErrorTimer = setTimeout(() => { if (current()) this.draftSaveError = false; }, 3000);
 		} finally {
-			this.draftSaving = false;
+			if (this.#activeWrite === ticket) {
+				this.#activeWrite = null;
+				this.draftSaving = false;
+			}
 		}
 	}
 
 	// Clear the autocomplete/mailtips debounce timers — the component's onDestroy
 	// calls this so they never fire after unmount.
 	teardown() {
+		this.#closed = true;
+		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		for (const a of this.attachments) this.#revokeInlinePreview(a);
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);

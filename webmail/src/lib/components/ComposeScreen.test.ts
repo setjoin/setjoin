@@ -38,9 +38,12 @@ const getDelegatedAccountsMock = vi.hoisted(
 	() => vi.fn<() => Promise<DelegatedAccount[]>>(async () => []),
 );
 
+function writeResult(response: object) {
+	return 'kind' in response || 'offline' in response ? response : { kind: 'online', response };
+}
 vi.mock('$lib/jmap/offline-client', () => ({
-	emailSet: (...args: unknown[]) => emailSetMock(...(args as Parameters<typeof emailSetMock>)),
-	emailSubmissionSet: (...args: unknown[]) => emailSubmissionSetMock(...(args as [Record<string, unknown>])),
+	emailSet: (...args: unknown[]) => emailSetMock(...(args as Parameters<typeof emailSetMock>)).then(writeResult),
+	emailSubmissionSet: (...args: unknown[]) => emailSubmissionSetMock(...(args as [Record<string, unknown>])).then(writeResult),
 }));
 
 vi.mock('$lib/jmap/client', async (orig) => {
@@ -822,7 +825,7 @@ describe('ComposeScreen', () => {
 		it('preserves draft and focus while using the existing announcement on submission failure', async () => {
 			const resetSpy = vi.spyOn(ComposeStore.prototype, 'resetOwnedState');
 			emailSetMock.mockClear();
-			emailSubmissionSetMock.mockRejectedValueOnce(new Error('send failed'));
+			emailSubmissionSetMock.mockRejectedValueOnce(new Error('private failure detail'));
 			openCompose({ to: 'keep@example.test', subject: 'keep send' });
 			render(ComposeScreen);
 			await waitFor(() => expect(mailboxGet).toHaveBeenCalled());
@@ -831,7 +834,8 @@ describe('ComposeScreen', () => {
 			await tick();
 			subject.focus();
 			(screen.getByText('Send').closest('button') as HTMLButtonElement).click();
-			await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('send failed'));
+			await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+			expect(screen.getByRole('alert')).not.toHaveTextContent('private failure detail');
 
 			expect(resetSpy).not.toHaveBeenCalled();
 			expect(subject).toHaveValue('keep send');
@@ -855,6 +859,24 @@ describe('ComposeScreen', () => {
 			await waitFor(() => expect(resetSpy).toHaveBeenCalledTimes(1));
 			expect(resetSpy).toHaveBeenCalledTimes(1);
 			resetSpy.mockRestore();
+		});
+
+		it.each([
+			{ kind: 'queued', offline: true, operation: 'submission' },
+			{ kind: 'unknown' },
+		] as const)('keeps the editor and disables repeat delivery on $kind', async (outcome) => {
+			emailSubmissionSetMock.mockClear().mockResolvedValueOnce(outcome as never);
+			openCompose({ to: 'recipient@example.test', subject: 'retain' });
+			render(ComposeScreen);
+			await waitFor(() => expect(mailboxGet).toHaveBeenCalled());
+			const send = screen.getByText('Send').closest('button')!;
+			await fireEvent.click(send);
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1));
+			await waitFor(() => expect(send).toBeDisabled());
+			expect(screen.getByLabelText('Subject')).toHaveValue('retain');
+			expect(document.querySelector('.undo-toast')).toBeNull();
+			await fireEvent.click(send);
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1);
 		});
 
 		it('resets owned state exactly once on explicit discard', async () => {
