@@ -10,7 +10,7 @@ export TEST_DB_DSN="${TEST_DB_DSN:-$DB_DSN}"
 export REQUIRE_DB=1
 
 (
-  cd "$ROOT/server"
+  cd "${ROOT:?}/server" || exit 1
   cargo test --locked -p setjoin-backup --lib
   cargo test --locked -p setjoin-mailctl --test suite_serial_mailctl -- backup
   cargo test --locked -p setjoin-mailctl --test direct_db

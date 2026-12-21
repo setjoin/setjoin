@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 # Test the public installer rendering path and, with a built setjoind, native HTTP.
 set -euo pipefail
 
@@ -45,8 +46,10 @@ done
   NONINTERACTIVE=1
   info() { :; }
   die() { fail "$@"; }
+  # shellcheck source=install.sh
   source <(sed -n '/^get_env_from() {/,/^get_env() /p; /^gen_or_keep() {/,/^}$/p' "$INSTALL")
   render_keys() {
+    # shellcheck source=install.sh
     source <(sed -n '/^gen_or_keep JWT_SECRET /,/^validate_approval_link_secret /p' "$INSTALL")
     [[ "$APPROVAL_LINK_SECRET" =~ ^[0-9a-f]{64}$ && "$APPROVAL_LINK_SECRET" != "$JWT_SECRET" ]] || fail "approval key generation"
     printf 'JWT_SECRET=%s\nAPPROVAL_LINK_SECRET=%s\n' "$JWT_SECRET" "$APPROVAL_LINK_SECRET" >"$CONFIG_ENV"

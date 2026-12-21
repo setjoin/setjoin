@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The bootstrap verifier and its schema 1 release pins are provisioned outside
 # the package. Never copy a package keyring over the host's approved roots.
+# This public check rejects unexpected arguments. The installer always passes none.
+# shellcheck disable=SC2120
 verify_release_roots() {
   if [[ $# != 0 || -v SETJOIN_RELEASE_TRUST_ROOTS ]]; then
     echo 'release roots cannot be overridden' >&2

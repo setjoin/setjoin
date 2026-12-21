@@ -5,7 +5,7 @@
 # "connection refused" 200 lines into pg_prove.
 #
 # It checks, in order:
-#   1. Toolchain binaries:  go, node, npm, psql, pg_prove  (+ optional: weed)
+#   1. Toolchain binaries:  cargo, node, npm, psql, pg_prove  (+ optional: weed)
 #   2. The DIRECT Postgres (DB_DIRECT_DSN / 127.0.0.1:5432) — the connection the
 #      test suite and LISTEN/NOTIFY use.
 #   3. The PgBouncer pool (DB_DSN) — checked only if it differs from the direct
@@ -13,7 +13,7 @@
 #      a real deploy points DB_DSN at :6432).
 #   4. The mailserver_test database exists AND has the V001 baseline loaded
 #      (MAX(version) ≥ 1) — hint: bash scripts/load-test-schema.sh.
-#   5. SeaweedFS / S3 — OPTIONAL for the test+build path (the pgTAP + Go suites
+#   5. SeaweedFS / S3 — OPTIONAL for the test+build path (the pgTAP + Rust suites
 #      don't need it); checked only when S3_ENDPOINT is set, and a failure is a
 #      WARNING, not fatal.
 #
@@ -25,8 +25,6 @@
 #   bash scripts/deploy/preflight.sh --tools   # toolchain binaries only (no services)
 # ──────────────────────────────────────────────────────────────────────────
 set -uo pipefail
-
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # ── Connection defaults (match scripts/test.sh + reload-reducers.sh) ─────────
 DB_HOST="${DB_HOST:-127.0.0.1}"

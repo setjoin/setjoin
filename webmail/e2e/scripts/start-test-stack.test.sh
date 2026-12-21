@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 # SEC-TEMP-HYGIENE: start-test-stack.sh proves the predictable INSTANCE_DIR is
 # ours before writing or executing anything from it. Negative arms: a
 # world-writable or foreign-owned pre-created dir and a symlinked dir fail
@@ -48,7 +49,7 @@ run_host_fixture() (
   local AUTH_PORT=12345 GATEWAY_PORT=12346 S3_PORT=12347
   local SMTP_INBOUND_PORT=12348 SMTP_SUBMISSION_PORT=12349 IMAP_PORT=12350
   local GATEWAY_WEBSITE_DIR="$sandbox/site" CONTROL_SOCKET="$sandbox/control.sock"
-  local GATEWAY_LIVEKIT_API_KEY= GATEWAY_LIVEKIT_API_SECRET= GATEWAY_LIVEKIT_URL=
+  local GATEWAY_LIVEKIT_API_KEY='' GATEWAY_LIVEKIT_API_SECRET='' GATEWAY_LIVEKIT_URL=''
   export DB_OWNER_DSN=owner DB_DIRECT_OWNER_DSN=owner PGPASSWORD=owner
   export JWT_SECRET=ambient SM2_PRIVATE_KEY_FILE=ambient APPROVAL_LINK_SECRET=ambient
   cat >"$GATEWAY_BIN" <<'HOST'
@@ -70,6 +71,7 @@ fi
 HOST
   chmod +x "$GATEWAY_BIN"
   export EXPECTED_SELECTION="$selection"
+  # shellcheck source=start-test-stack.sh
   source <(sed -n '/^run_host() {/,/^}/p' "$SCRIPT")
   run_host "$selection"
 )
