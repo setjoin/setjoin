@@ -710,6 +710,125 @@ describe('personal offline mutations', () => {
 		expect(db._issues).toHaveLength(0);
 	});
 
+	// RFC 8620 §3.6.2 permits partial effects on serverPartialFail. Setjoin
+	// additionally encodes an unknown commit as serverFail in the gateway's
+	// http/submission.rs and http/mod.rs. Neither justifies a second send.
+	const uncertain = [
+		'serverPartialFail', 'urn:ietf:params:jmap:error:serverPartialFail',
+		'serverFail', 'urn:ietf:params:jmap:error:serverFail',
+		'newMethodFailure', 'urn:other:forbidden', 'rateLimit ', '', ' ',
+	];
+
+	it.each(uncertain)('leaves a method-level %j submission awaiting its original receipt', async (type) => {
+		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
+		const original = db._actionQueue[0];
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSubmissionSet).mockRejectedValue(new online.JmapMethodError(type, 'forbidden'));
+		await offline.replayPendingActions();
+		await offline.replayPendingActions();
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toEqual([{ ...original, status: 'awaiting_receipt' }]);
+		expect(db._issues).toHaveLength(0);
+		expect(lifecycle.notifyIssueChange).not.toHaveBeenCalled();
+	});
+
+	it.each(uncertain)('reports foreground create and submission as unknown for %j', async (type) => {
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		const failure = new online.JmapMethodError(type, 'invalidArguments');
+		vi.mocked(online.emailSet).mockRejectedValueOnce(failure);
+		vi.mocked(online.emailSubmissionSet).mockRejectedValueOnce(failure);
+		await expect(offline.emailSet({ draft: { subject: 'retain' } }, null, null)).resolves.toEqual({ kind: 'unknown' });
+		await expect(offline.emailSubmissionSet({ send: { emailId: 'draft' } })).resolves.toEqual({ kind: 'unknown' });
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(0);
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it.each([
+		['forbidden', 'forbidden'],
+		['urn:ietf:params:jmap:error:forbidden', 'forbidden'],
+		['urn:ietf:params:jmap:error:stateMismatch', 'stateMismatch'],
+		['invalidArguments', 'rejected'],
+		['urn:ietf:params:jmap:error:accountNotFound', 'rejected'],
+	])('preserves the definite method rejection %s independent of prose', async (type, reason) => {
+		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		const denial = new online.JmapMethodError(type, 'serverPartialFail');
+		vi.mocked(online.emailSubmissionSet).mockRejectedValue(denial);
+		await offline.replayPendingActions();
+		expect(db._actionQueue).toHaveLength(0);
+		expect(db._issues).toHaveLength(1);
+		expect(db._issues[0].error).toBe(reason);
+		await expect(offline.emailSubmissionSet({ send: { emailId: 'draft' } })).rejects.toBe(denial);
+	});
+
+	it.each(['rateLimit', 'urn:ietf:params:jmap:error:rateLimit', 'urn:ietf:params:jmap:error:serverUnavailable'])(
+		'charges a single bounded attempt for the definite refusal %s',
+		async (type) => {
+			await offline.emailSet({ draft: { subject: 'synthetic' } }, null, null);
+			vi.mocked(network.isOnline).mockReturnValue(true);
+			vi.mocked(online.emailSet).mockRejectedValue(new online.JmapMethodError(type));
+			await offline.replayPendingActions();
+			expect(db._actionQueue[0]).toMatchObject({ status: 'pending', attempts: 1, last_error: 'transport' });
+			expect(online.emailSet).toHaveBeenCalledOnce();
+			expect(db._issues).toHaveLength(0);
+		},
+	);
+
+	it('separates a correlated notCreated refusal from a method-level ambiguous failure', async () => {
+		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSubmissionSet).mockResolvedValue({
+			accountId: '71', notCreated: { send: { type: 'serverFail', description: 'synthetic detail' } },
+		});
+		await offline.replayPendingActions();
+		expect(db._actionQueue).toHaveLength(0);
+		expect(db._issues).toHaveLength(1);
+		expect(db._issues[0].error).toBe('rejected');
+	});
+
+	// The supported Email/set reducer returns an own ID-keyed null for an
+	// update (sql/reducers/jmap_email.sql). Only Email/changes uses ID arrays.
+	it.each([
+		{ accountId: '71', updated: ['a'] },
+		{ accountId: '71', updated: { a: { id: 'other' } } },
+		{ accountId: '71', updated: Object.create({ a: null }) },
+		Object.create({ accountId: '71', updated: { a: null } }),
+	])('does not acknowledge a malformed or inherited update receipt %#', async (response) => {
+		await offline.emailSet(null, { a: { keywords: { $seen: true } } }, null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValueOnce(response);
+		await offline.replayPendingActions();
+		expect(db._actionQueue[0]).toMatchObject({ status: 'awaiting_receipt', attempts: 0 });
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it.each(['offline publication', 'revoked waiting authority'])('does not arm startup from %s', async (phase) => {
+		const { jmapSession } = await import('$lib/stores/session');
+		await offline.emailSet(null, null, ['deferred']);
+		admission.set(null);
+		const link = vi.mocked(network.isOnline);
+		link.mockReturnValue(phase !== 'offline publication');
+		vi.mocked(lifecycle.verifyPersonalLease).mockClear();
+		jmapSession.set({} as JmapSession);
+		if (phase === 'revoked waiting authority') {
+			(lifecycle.mailAuthorityRevision as Writable<number>).update(n => n + 1);
+		}
+		link.mockReturnValue(true);
+		admission.set(owner);
+		if (phase === 'revoked waiting authority') jmapSession.set({} as JmapSession);
+		expect(lifecycle.verifyPersonalLease).not.toHaveBeenCalled();
+		expect(online.loadSession).not.toHaveBeenCalled();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		expect(db._actionQueue[0].status).toBe('pending');
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', destroyed: ['deferred'] });
+		vi.mocked(network.onNetworkChange).mock.calls[0][0](true);
+		await vi.waitFor(() => expect(db._actionQueue).toHaveLength(0));
+		expect(online.loadSession).toHaveBeenCalledTimes(1);
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+	});
+
 	it('preserves an indeterminate result across another drain and never repeats the submission', async () => {
 		await offline.emailSubmissionSet({ 'send-1': { emailId: 'draft-7' } });
 		const original = JSON.parse(db._actionQueue[0].payload);

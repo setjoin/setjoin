@@ -218,6 +218,27 @@ describe('jmap client', () => {
 			await expect(emailSet(null, { a: {} }, null, '71', () => true)).rejects.toThrow('Unconfirmed mail response');
 		});
 
+		it('preserves the gateway Email/set updated object with an exact null entry', async () => {
+			// server/crates/domains/jmap/src/http/reply.rs and http/set.rs both
+			// use this same acknowledgement for a seen flag update.
+			const response = { accountId: '71', oldState: '9', newState: '10', updated: { '12': null }, notUpdated: {} };
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+				ok: true, status: 200, json: async () => ({ methodResponses: [['Email/set', response, '0']] }),
+			}));
+			await expect(emailSet(null, { '12': { keywords: { $seen: true } } }, null, '71', () => true))
+				.resolves.toEqual(response);
+		});
+
+		it('retains the gateway error type even when its descriptive detail suggests a different failure', async () => {
+			const type = 'urn:ietf:params:jmap:error:serverFail';
+			const error = { type, status: 500, detail: 'commit outcome unknown' };
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+				ok: true, status: 200, json: async () => ({ methodResponses: [['error', error, '0']] }),
+			}));
+			await expect(emailSet(null, { '12': { keywords: { $seen: true } } }, null, '71', () => true))
+				.rejects.toMatchObject({ name: 'JmapMethodError', jmapType: type });
+		});
+
 		it('preserves the method-level rejection tied to a live request', async () => {
 			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
 				ok: true, status: 200, json: async () => ({ methodResponses: [['error', { type: 'forbidden' }, '0']] })
