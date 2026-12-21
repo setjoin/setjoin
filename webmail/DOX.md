@@ -1020,7 +1020,17 @@ including Resolve in offline status. A current member, enrolled HTTPS gateway,
 fresh personal primary, active device policy and unlocked managed mail store
 must agree. A new login or a scope change invalidates earlier handles. A
 lock pauses access. A stale completion cannot publish an earlier count,
-subject, confirmation or automatic retry.
+subject, confirmation, live announcement or automatic retry. Drop issue
+feedback on a lock or authority change even while the Inbox is unmounted.
+Recheck the same view after a read or mutation. Navigating to a delegated
+mailbox and back starts a new personal view.
+
+These checks run in the renderer. The native transaction has no login
+generation predicate. JavaScript cannot cancel IPC that has already been
+submitted. The personal lease issuer waits for outstanding protected
+operations to settle before admitting the next profile. An interrupted
+commit needs reconciliation from trusted storage. Never infer rollback
+from a missing response.
 
 Only new verified personal operations carry `_sjOwner`. The value binds the
 enrolled origin, user ID and primary mailbox inside SQLCipher. Never send it
@@ -1040,8 +1050,46 @@ response cannot revoke a successor's authority.
 
 Credential renewal belongs to the initiating login and credential revision.
 Ignore a late reply, including one still reading its body during logout.
-Changing the sender retires pending Undo callbacks. Capture the updated
-editor revision once per subject edit before scheduling autosave.
+Only a valid preflight interrupted before dispatch can replace a paired
+capability request once. A malformed origin or changed bridge invalidates
+authority even during credential rotation. A dispatched request needs a new
+explicit refresh event. Check the exact enrolled HTTPS origin and `/jmap`
+path without rewriting the port or normalizing path segments.
+
+##### Device cleanup and sign-in
+
+[Device cleanup](src/lib/offline/wipe.ts) checks the app and canonical
+device ID before retiring the login. Only an omitted ID means all devices.
+Hold coordinator fences across native cleanup. Recheck the original bridge,
+database, method and targeted device after waiting for hooks. A second
+sign-out cannot cancel an already matched clear. A fresh login, including
+the same member signing in again, retires the earlier cleanup rights. Do
+not restore the old profile from an outstanding authentication probe.
+
+Acknowledge only a confirmed clear on the matched device while the original
+session can initiate the request. The signed keepalive can finish across
+its own logout. Refusal cannot renew credentials, replay the request or
+start a login challenge. Failed cleanup remains unacknowledged and the
+server retains its denial. [Session tests](src/lib/offline/wipeSession.test.ts)
+and [layout tests](src/routes/layout-mail-controls.test.ts) exercise these
+transitions with synthetic accounts.
+
+##### Draft and message ownership
+
+[Write tracking](src/lib/stores/mailWrite.ts) associates the editor, original
+draft, replacement and staged message with the same outstanding operation.
+Keep only identifiers, status and the login check. Closing and reopening a
+draft must not resubmit a queued or uncertain operation. A draft or pending
+write stays in its original mailbox. An authorized alias in that mailbox
+remains selectable. Changing the sender retires pending Undo callbacks.
+Capture the updated editor revision once per subject edit before scheduling
+autosave.
+
+Inline reply preparation belongs to the selected message. After submission,
+settle the result under the original mailbox and grant. Selecting another
+message in the same mailbox does not invalidate the accepted reply's Cancel
+action. A changed mailbox, revoked grant or new login does. Show a pending
+change once. Never show a success toast or offer Undo for a queued edit.
 
 ##### Online navigation before enrollment
 
@@ -1064,6 +1112,14 @@ consumer. A guest, an impersonated session or an offline-only login cannot
 use it. No personal grant, inspector, attachment or manual control follows
 from this metadata registration. A failed full-shell pairing cannot enter it.
 
+[Metadata discovery](src/lib/offline/metadataDiscovery.ts) validates the
+policy and personal primary without issuing a lease. Retiring this policy
+invalidates the old proof and listener synchronously. The authenticated
+device and chat controls remain active for that login. A new admission
+requires fresh discovery. Cleanup cannot probe a revoked store or replace
+a completed checkpoint with a cancellation error. An outstanding lease is
+reclaimed on expiry.
+
 Only work on an already open store is eligible. Recheck authority at each
 database and JMAP boundary. On revocation, credential change or a new caps
 request, detach the previous adapter immediately. A failed reload cannot
@@ -1080,6 +1136,15 @@ or transfer it to one scoped issue. Preserve an uncertain claim across
 restart and exclude it from automatic replay. Pending and claimed edits
 protect the message during inbound sync, including a concurrent deletion
 at page commit. Existing mandatory retention and wipe still apply.
+
+Validate the method, call ID, mailbox and per-item outcomes before accepting
+a receipt. Contradictory or partial results require reconciliation. A
+method-level `serverPartialFail` can include applied changes. Setjoin may
+also report `serverFail` when submission commit is uncertain. Neither
+authorizes a repeated send or deletion of a staged draft. A definite
+item-level refusal remains separate. Native inbound sync consumes each
+validated temporary ID mapping once and guards ordinary deletions and
+their checkpoint together.
 
 Retry and confirmed Discard use a verified handle, the original payload
 bytes and conditional DML in one bounded native transaction. Retry queues a
@@ -1113,7 +1178,7 @@ existing controls. Never run an older unscoped reader on a marked queue.
 - `biometric.ts` — vault unlock/lock/idle-relock (offline #1a Task 17c). `isBiometricEnrolled()`, `unlockMail()` → `'ok'|'failed'|'cancelled'` (dispatches `vault.unlockBiometric()` when enrolled, else OS-keystore `vault.open()`), `lockMail()`, `installIdleRelock(minutes, onRelock)` → disposer. All inert on plain browser (`isOfflineAvailable()` guard). Tests: `biometric.test.ts`.
 - `window.ts` — single-sourced offline-window enum (#1a §7, consolidated in #1b): `OfflineWindow` (`7d|30d|90d|180d|365d|all`), `OFFLINE_WINDOWS`, `DEFAULT_OFFLINE_WINDOW` (`30d`), plus `windowDays`/`cutoffMillis`/`windowLabelKey`/`isOfflineWindow`. Bounds the native cache only (browser = online-only). The MAM-cap clamp lives in `caps.ts` `cappedWindow` (the single source); the old `effectiveWindowDays` was removed.
 - `leader.ts`, `reconcile.ts`, `search.ts` — `withSyncOwnership` (Web Locks); conflict helpers (`newTempId`/`resolveId`/`recordSyncIssue`/`listSyncIssues`/`clearSyncIssue`); `searchOffline` (FTS5). Each has a colocated `*.test.ts`.
-- `wipe.ts` handles targeted `offline.wipe` control events. It fences the coordinator, wipes the encrypted store, acknowledges the matching device and logs out. The native-only caps listener closes admission during authenticated JMAP discovery on mount, `capsChanged` and reconnect, then publishes the refreshed `effectiveCapabilities.offline` for the same primary mailbox.
+- `wipe.ts` handles [targeted cleanup](#device-cleanup-and-sign-in) and keeps the original device and session bound through acknowledgment and logout. The native-only caps listener closes admission during authenticated JMAP discovery on mount, `capsChanged` and reconnect, then publishes the refreshed `effectiveCapabilities.offline` for the same primary mailbox.
 - **Storage-UI libs (offline #1b):**
   - `sizeFit.ts` — pure size helpers: `bytesForWindow(estimate, window)`, `fitWindowToSpace(estimate, freeBytes)` (largest window that fits), `formatBytes(n)`; `SizeBucket`/`SizeEstimate` types. Tested.
   - `storeFacade.ts` — the #1b → #1a coupling seam onto the offline-core `'mail'` store: re-exports `isOfflineAvailable` (from `store.ts`) + `getCacheSizeBytes`/`getFreeSpaceBytes`/`clearOfflineCache`/`syncNow`. On-disk + free bytes come FROM THE NATIVE BRIDGE (`db.sizeBytes('mail')`/`db.freeBytes()`), never `navigator.storage.estimate()` (the deleted IndexedDB-quota path). Plain browser → safe stubs (false/0/no-op); `syncNow` dynamic-imports `sync.ts` so #1b builds standalone before #1a merges.

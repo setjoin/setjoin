@@ -47,6 +47,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [User settings and live personal rule previews](DOX.md#user-settings)
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
+    - [Personal sync issues](DOX.md#personal-sync-issues-and-retries-756), [device cleanup](DOX.md#device-cleanup-and-sign-in) and [draft ownership](DOX.md#draft-and-message-ownership)
 - [5. Work Guidance](DOX.md#5-work-guidance)
   - [Architecture review (2026-06-19) — decisions & deferred candidates](DOX.md#architecture-review-2026-06-19--decisions--deferred-candidates)
 - [6. Verification](DOX.md#6-verification)
