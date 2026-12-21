@@ -9,14 +9,17 @@ import type { PersonalIssue, PersonalLease, PersonalQueue } from './personalQueu
 import { parseOfflineCaps } from './caps';
 import { parsePreviewProjection } from './e5AdminPreview';
 import { MAIL_SCHEMA_VERSION } from './migrations';
+import { metadataHostCurrent, metadataOnlyHost } from './metadataBridge';
 
 const MAIL = 'urn:ietf:params:jmap:mail';
 const login = writable(0);
+const metadataCredentials = writable(0);
 const revoked = writable(0);
 const leaseStore = writable<PersonalLease | null>(null);
 const issues = writable(0);
 const issueView = writable<number | null>(0);
 export const mailLoginGeneration = readonly(login);
+export const metadataCredentialRevision = readonly(metadataCredentials);
 export const mailAuthorityRevision = readonly(revoked);
 export const personalLease = readonly(leaseStore);
 export const issueRevision = readonly(issues);
@@ -41,6 +44,9 @@ let policyGeneration = 0;
 let viewGeneration = 0;
 let personalView = true;
 let member: Member | null = null;
+// This identity can validate a same-origin cursor discovery only. It is
+// never a Member grant and never participates in the personal lease issuer.
+let metadataIdentity: Readonly<Member & { declared: boolean }> | null = null;
 let grant: Grant | null = null;
 let registration: Registration | null = null;
 let currentLease: PersonalLease | null = null;
@@ -61,6 +67,7 @@ export function captureMailRequest(): () => boolean {
 
 export function rotateMailCredentials(): void {
 	credentials++;
+	if (metadataOnlyHost) metadataCredentials.set(credentials);
 }
 
 export function notifyIssueChange(): void {
@@ -89,28 +96,52 @@ export function suspendMailPolicy(): void {
 	pause();
 }
 
-export function revokeMailPolicy(): void {
+function clearMailPolicy(): void {
 	policyGeneration++;
 	suspendMailPolicy();
 	revoked.update(n => n + 1);
 }
 
+export function revokeMailPolicy(): void {
+	if (metadataIdentity) endMailLogin();
+	else clearMailPolicy();
+}
+
 export function endMailLogin(): void {
 	generation++;
 	member = null;
+	metadataIdentity = null;
 	registration = null;
-	revokeMailPolicy();
+	clearMailPolicy();
 	login.set(generation);
 }
 
 export function updateMailIdentity(profile: Profile, online: boolean, impersonating: boolean): void {
 	const id = profile.userId;
-	const valid = online && !impersonating && profile.accountType === 'member' &&
+	const eligible = online && !impersonating &&
 		profile.hasMailbox === true && typeof id === 'number' && Number.isSafeInteger(id) && id > 0 &&
 		typeof profile.email === 'string' && profile.email.trim().length > 0;
+	if (metadataOnlyHost) {
+		const declared = profile.accountType === 'member';
+		const valid = eligible && (declared || profile.accountType === undefined) && metadataHostCurrent();
+		if (valid && metadataIdentity?.userId === id && metadataIdentity.email === profile.email &&
+			metadataIdentity.declared === declared) return;
+		if (metadataIdentity || valid) endMailLogin();
+		if (valid) metadataIdentity = Object.freeze({ userId: id, email: profile.email, declared });
+		return;
+	}
+	const valid = eligible && profile.accountType === 'member';
 	if (valid && member?.userId === id && member.email === profile.email) return;
 	if (member || valid) endMailLogin();
 	if (valid) member = { userId: id, email: profile.email };
+}
+
+/** Compare discovery evidence without exposing a principal or an enrollment. */
+export function captureMetadataMember(): ((username?: unknown) => boolean) | null {
+	const actor = metadataIdentity;
+	if (!actor || !metadataHostCurrent()) return null;
+	return username => actor === metadataIdentity && metadataHostCurrent() &&
+		(username === undefined || username === actor.email);
 }
 
 export function hasMailMember(): boolean {

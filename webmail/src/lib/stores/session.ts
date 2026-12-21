@@ -1,14 +1,52 @@
-import { writable, derived, get } from 'svelte/store';
+import { writable, derived, get, readonly, type Readable, type Writable } from 'svelte/store';
 import { httpRequest } from '$lib/http';
 import { hasCapability, isNative } from '$lib/native';
 import {
-	captureMailLogin, captureMailRequest, hasMailMember, mailLoginGeneration, pairedDiscovery
+	captureMailLogin, captureMailRequest, captureMetadataMember, hasMailMember,
+	mailLoginGeneration, metadataCredentialRevision, pairedDiscovery
 } from '$lib/offline/personalSession';
+import { metadataOnlyHost } from '$lib/offline/metadataBridge';
+import { parsePreviewProjection, type E5PreviewProjection } from '$lib/offline/e5AdminPreview';
 import { explicitlyEnabledApps } from '$lib/types/jmap';
 import type { AppId, EffectiveCapabilities, JmapSession } from '$lib/types/jmap';
 import { APP_ORDER, APP_PATHS } from '$lib/nav/navConfig';
 
-export const jmapSession = writable<JmapSession | null>(null);
+const uiSession = writable<JmapSession | null>(null);
+
+export type MetadataSession = Readonly<{
+	session: JmapSession;
+	mailboxId: string;
+	policy: E5PreviewProjection;
+	current: () => boolean;
+}>;
+
+const metadata = writable<MetadataSession | null>(null);
+export const metadataSession: Readable<MetadataSession | null> = readonly(metadata);
+let published: MetadataSession | null = null;
+let sessionRevision = 0;
+let stopCredentials: (() => void) | undefined;
+
+function invalidateMetadata() {
+	if (!published) return;
+	published = null;
+	stopCredentials?.();
+	stopCredentials = undefined;
+	metadata.set(null);
+}
+
+// Writes from settings, logout or another consumer may retire a ticket but
+// cannot recreate one, even when re-publishing the original object.
+function replaceSession(next: JmapSession | null) {
+	sessionRevision++;
+	invalidateMetadata();
+	uiSession.set(next);
+}
+
+export const jmapSession: Writable<JmapSession | null> = metadataOnlyHost ? {
+	subscribe: uiSession.subscribe,
+	set: replaceSession,
+	update: updater => replaceSession(updater(get(uiSession)))
+} : uiSession;
 
 // Strict fail-closed app entitlements (ARCH-041): only apps explicitly
 // asserted true by the server's effectiveCapabilities.apps map are enabled.
@@ -24,6 +62,7 @@ export const sessionResolved = writable<boolean>(false);
 let discoveryRequest = 0;
 mailLoginGeneration.subscribe(() => {
 	discoveryRequest++;
+	invalidateMetadata();
 	jmapSession.set(null);
 	sessionResolved.set(false);
 });
@@ -68,15 +107,91 @@ export const firstEnabledApp = derived(effectiveCaps, ($c): string => {
 
 export const sodMode = derived(jmapSession, ($s): boolean => $s?.dengbao?.sodMode ?? false);
 
+const MAIL = 'urn:ietf:params:jmap:mail';
+const MAX_DAYS = 100_000_000;
+
+function personalPrimary(session: JmapSession): string | null {
+	const id = session.primaryAccounts?.[MAIL];
+	if (typeof id !== 'string' || id.length > 19 || !/^[1-9][0-9]*$/.test(id) ||
+		BigInt(id) > 9223372036854775807n || !Object.hasOwn(session, 'primaryAccounts') ||
+		!Object.hasOwn(session.primaryAccounts, MAIL) || !Object.hasOwn(session, 'accounts') ||
+		!session.accounts || !Object.hasOwn(session.accounts, id) ||
+		session.accounts[id]?.isPersonal !== true || !Object.hasOwn(session.accounts[id], 'isPersonal')) return null;
+	return id;
+}
+
+// Only the response returned by this module's authenticated request reaches
+// this function. Reject aliases rather than normalizing an untrusted endpoint.
+function metadataProof(
+	session: JmapSession, member: (username?: unknown) => boolean, latest: () => boolean
+): MetadataSession | null {
+	const { apiUrl, username, primaryAccounts, accounts, isGuest, effectiveCapabilities: caps } = session;
+	const origin = location.origin;
+	if (apiUrl !== '/jmap' && !(location.protocol === 'https:' && apiUrl === origin + '/jmap')) return null;
+	const hasUsername = Object.hasOwn(session, 'username');
+	if (hasUsername && typeof username !== 'string') return null;
+	const primary = personalPrimary(session);
+	if (!primary || !member(username) || (isGuest !== undefined && isGuest !== false) ||
+		caps?.apps?.mail !== true || !Object.hasOwn(caps.apps, 'mail')) return null;
+	const raw = caps.offline;
+	const policy = parsePreviewProjection(raw);
+	if (!policy?.allowed || policy.approvalState !== 'approved' ||
+		!Number.isSafeInteger(policy.maxOfflineDays) || policy.maxOfflineDays <= 0 ||
+		policy.maxOfflineDays > MAX_DAYS ||
+		!Number.isFinite(new Date(Date.now() - policy.maxOfflineDays * 86_400_000).getTime())) return null;
+	const mailboxId = primary;
+	const account = accounts[mailboxId];
+	const apps = caps.apps;
+	const policyBytes = JSON.stringify(raw);
+	Object.freeze(policy.requested);
+	Object.freeze(policy.effective);
+	for (const source of Object.values(policy.sources)) Object.freeze(source);
+	Object.freeze(policy.sources);
+	Object.freeze(policy);
+
+	function current(): boolean {
+		if (published !== proof) return false;
+		try {
+			if (latest() && get(jmapSession) === session && member(session.username) &&
+				location.origin === origin && session.apiUrl === apiUrl && session.username === username &&
+				session.isGuest === isGuest && Object.hasOwn(session, 'username') === hasUsername &&
+				session.primaryAccounts === primaryAccounts && session.accounts === accounts &&
+				accounts[mailboxId] === account && personalPrimary(session) === mailboxId &&
+				session.effectiveCapabilities === caps && caps?.apps === apps && apps.mail === true &&
+				session.effectiveCapabilities?.offline === raw && JSON.stringify(raw) === policyBytes) return true;
+		} catch {
+			// A malformed or replaced projection must never be reused.
+		}
+		if (published === proof) invalidateMetadata();
+		return false;
+	}
+	const proof: MetadataSession = Object.freeze({ session, mailboxId, policy, current });
+	return proof;
+}
+
 export async function loadSessionStore(): Promise<void> {
 	await discoverSession(true);
 }
 
-async function discoverSession(replaceRotatedRequest: boolean): Promise<void> {
+export async function refreshMetadataSession(live: () => boolean): Promise<void> {
+	if (!metadataOnlyHost || !live()) return;
+	if (!captureMetadataMember()) {
+		invalidateMetadata();
+		return;
+	}
+	await discoverSession(true, live);
+}
+
+async function discoverSession(replaceRotatedRequest: boolean, live: () => boolean = () => true): Promise<void> {
 	const ticket = ++discoveryRequest;
 	const sameLogin = captureMailLogin();
 	const sameRequest = captureMailRequest();
-	const current = () => sameRequest() && ticket === discoveryRequest;
+	const member = metadataOnlyHost ? captureMetadataMember() : null;
+	const expectedSession = sessionRevision;
+	const eligible = () => ticket === discoveryRequest && sameLogin() && live() &&
+		(!member || (member() && expectedSession === sessionRevision));
+	const current = () => sameRequest() && eligible();
+	invalidateMetadata();
 	try {
 		// loginRedirect:null so a 401 throws (caught below) instead of redirecting —
 		// this is a fire-and-forget capability load; on any failure the FALLBACK_CAPS
@@ -92,8 +207,26 @@ async function discoverSession(replaceRotatedRequest: boolean): Promise<void> {
 			const res = await httpRequest('/.well-known/jmap', { loginRedirect: null });
 			return await res.json() as JmapSession;
 		};
-		// A shell without mail storage still needs ordinary online discovery.
-		// Only a paired discovery can issue authority to the mail cache.
+		// Only the initial metadata-only bridge takes this path. No pairing,
+		// foreground controls or access to the personal queue is conferred.
+		if (member) {
+			if (!current()) return;
+			const res = await httpRequest('/.well-known/jmap', {
+				loginRedirect: null, cache: 'no-store', stillCurrent: current
+			});
+			if (!current() || !res.ok) return;
+			const session = await res.json() as JmapSession;
+			if (!current() || !session || typeof session !== 'object' || Array.isArray(session)) return;
+			const proof = metadataProof(session, member, current);
+			if (!current()) return;
+			uiSession.set(session);
+			if (proof && current() && get(jmapSession) === session) {
+				stopCredentials = metadataCredentialRevision.subscribe(invalidateMetadata);
+				published = proof;
+				metadata.set(proof);
+			}
+			return;
+		}
 		const session = hasMailMember() && isNative() && hasCapability('mailDb')
 			? await pairedDiscovery(load, current)
 			: await load();
@@ -105,11 +238,11 @@ async function discoverSession(replaceRotatedRequest: boolean): Promise<void> {
 		// admin-layout redirect gate either way (never strand on a caps failure).
 		if (current()) {
 			sessionResolved.set(true);
-		} else if (replaceRotatedRequest && ticket === discoveryRequest && sameLogin() &&
-			hasMailMember() && !get(jmapSession)) {
-			// Login can rotate credentials during the first protected discovery.
-			// Replacing just this obsolete fetch does not create a new login.
-			await discoverSession(false);
+		} else if (replaceRotatedRequest && !sameRequest() && eligible() &&
+			(member || (hasMailMember() && !get(jmapSession)))) {
+			// A reconnect can rotate credentials while older UI data is still
+			// visible. Replace the obsolete request once, never revive old proof.
+			await discoverSession(false, live);
 		}
 	}
 }
