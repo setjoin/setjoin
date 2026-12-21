@@ -3,6 +3,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type { Writable } from 'svelte/store';
+import type { JmapSession } from '$lib/types/jmap';
 import type { PersonalLease } from '$lib/offline/personalQueue';
 
 // b1r2-011 r3: the REAL JmapMethodError class rides along (importActual) so the
@@ -34,6 +35,7 @@ vi.mock('$lib/offline/personalSession', async () => {
 	const personalLease = writable<PersonalLease | null>(lease);
 	return {
 		personalLease, mailLoginGeneration, mailAuthorityRevision,
+		isDisplayOnlySession: vi.fn((_session: JmapSession | null) => false),
 		captureMailLogin() {
 			const generation = get(mailLoginGeneration);
 			return () => get(mailLoginGeneration) === generation;
@@ -775,6 +777,158 @@ describe('personal offline mutations', () => {
 		});
 		await offline.replayPendingActions();
 		expect(db._actionQueue[0]).toMatchObject({ status: 'awaiting_receipt', attempts: 0 });
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it('keeps online writes working but never accesses the local queue from a display-only login', async () => {
+		const { jmapSession } = await import('$lib/stores/session');
+		vi.mocked(lifecycle.isDisplayOnlySession).mockReturnValue(true);
+		jmapSession.set({} as JmapSession);
+		// Even a visible synthetic lease and an open bridge do not authorize
+		// an offline write. Explicit overrides must respect this boundary too.
+		const stores = await import('$lib/offline/store');
+		const access = vi.spyOn(stores, 'getStore');
+		try {
+			for (const account of [null, 'shared']) {
+				await expect(offline.emailSet(null, { m: {} }, null, account)).rejects.toThrow('unavailable');
+				await expect(offline.emailSubmissionSet({ send: { emailId: 'm' } }, account)).rejects.toThrow('unavailable');
+			}
+			vi.mocked(network.isOnline).mockReturnValue(true);
+			const response = { accountId: 'shared', updated: { m: null } };
+			vi.mocked(online.emailSet).mockResolvedValueOnce(response);
+			await expect(offline.emailSet(null, { m: {} }, null, 'shared')).resolves.toEqual({ kind: 'online', response });
+			expect(online.emailSet).toHaveBeenCalledTimes(1);
+			expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+			expect(access).not.toHaveBeenCalled();
+			expect(db.isOpen).not.toHaveBeenCalled();
+			expect(db.transactionBatch).not.toHaveBeenCalled();
+			expect(db._actionQueue).toHaveLength(0);
+		} finally {
+			access.mockRestore();
+		}
+	});
+
+	it.each(['display-only', 'paired again'])('does not resume a delegated enqueue after becoming %s', async (mode) => {
+		const { jmapSession } = await import('$lib/stores/session');
+		const displayOnly = vi.mocked(lifecycle.isDisplayOnlySession);
+		db.isOpen.mockImplementationOnce(async () => {
+			displayOnly.mockReturnValue(true);
+			jmapSession.set({} as JmapSession);
+			if (mode === 'paired again') {
+				displayOnly.mockReturnValue(false);
+				jmapSession.set({} as JmapSession);
+			}
+			return true;
+		});
+		await expect(offline.emailSet(null, null, ['delegated'], 'shared')).rejects.toThrow('unavailable');
+		expect(db.isOpen).toHaveBeenCalledOnce();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
+	// #756. A visible app session alone cannot start or defer queue replay.
+	it.each(['initial', 'waiting'] as const)('leaves no replay intent from a display-only session (%s)', async (phase) => {
+		const { jmapSession } = await import('$lib/stores/session');
+		const displayOnly = vi.mocked(lifecycle.isDisplayOnlySession);
+		const reconnect = vi.mocked(network.onNetworkChange).mock.calls[0][0];
+		await offline.emailSet(null, null, ['personal']);
+		await offline.emailSet(null, null, ['delegated'], 'shared');
+		const original = db._actionQueue;
+		admission.set(null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(lifecycle.verifyPersonalLease).mockClear();
+		db.isOpen.mockClear();
+		db.query.mockClear();
+		db.transactionBatch.mockClear();
+		if (phase === 'waiting') jmapSession.set({} as JmapSession);
+
+		// Model the same presentation across external copies and a null publication.
+		displayOnly.mockReturnValue(true);
+		jmapSession.set({} as JmapSession);
+		reconnect(true);
+		jmapSession.update((session) => session && { ...session });
+		jmapSession.set(null);
+		await offline.replayPendingActions();
+		admission.set(owner);
+		reconnect(true);
+		await offline.replayPendingActions();
+		expect(lifecycle.verifyPersonalLease).not.toHaveBeenCalled();
+		expect(online.loadSession).not.toHaveBeenCalled();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		expect(db.isOpen).not.toHaveBeenCalled();
+		expect(db.query).not.toHaveBeenCalled();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(db._actionQueue).toEqual(original);
+
+		// A registration is allowed to complete a genuine waiting request, but
+		// cannot revive a reconnect from a display-only session.
+		admission.set(null);
+		displayOnly.mockReturnValue(false);
+		admission.set(owner);
+		expect(lifecycle.verifyPersonalLease).not.toHaveBeenCalled();
+		vi.mocked(online.emailSet)
+			.mockResolvedValueOnce({ accountId: '71', destroyed: ['personal'] })
+			.mockResolvedValueOnce({ accountId: 'shared', destroyed: ['delegated'] });
+		jmapSession.set({} as JmapSession);
+		await vi.waitFor(() => expect(db._actionQueue).toHaveLength(0));
+		jmapSession.set({} as JmapSession);
+		admission.set(owner);
+		expect(online.loadSession).toHaveBeenCalledTimes(1);
+		expect(online.emailSet).toHaveBeenCalledTimes(2);
+		expect(online.emailSet).toHaveBeenNthCalledWith(1, null, null, ['personal'], '71', expect.any(Function));
+		expect(online.emailSet).toHaveBeenNthCalledWith(2, null, null, ['delegated'], 'shared', expect.any(Function));
+	});
+
+	it('retires in-flight discovery even if the same lease is visible before its reply', async () => {
+		const { jmapSession } = await import('$lib/stores/session');
+		const displayOnly = vi.mocked(lifecycle.isDisplayOnlySession);
+		await offline.emailSet(null, null, ['pending']);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		let finishOld!: () => void;
+		let finishFresh!: () => void;
+		vi.mocked(online.loadSession)
+			.mockImplementationOnce(() => new Promise((resolve) => {
+				finishOld = () => resolve({ primary: '71' } as never);
+			}))
+			.mockImplementationOnce(() => new Promise((resolve) => {
+				finishFresh = () => resolve({ primary: '71' } as never);
+			}));
+		db.query.mockClear();
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', destroyed: ['pending'] });
+		const first = offline.replayPendingActions();
+		await vi.waitFor(() => expect(online.loadSession).toHaveBeenCalledTimes(1));
+		displayOnly.mockReturnValue(true);
+		jmapSession.set({} as JmapSession);
+		displayOnly.mockReturnValue(false);
+		jmapSession.set({} as JmapSession);
+		expect(online.emailSet).not.toHaveBeenCalled();
+		finishOld();
+		await first;
+		await vi.waitFor(() => expect(online.loadSession).toHaveBeenCalledTimes(2));
+		expect(db.query).not.toHaveBeenCalled();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		finishFresh();
+		await vi.waitFor(() => expect(db._actionQueue).toHaveLength(0));
+		expect(online.loadSession).toHaveBeenCalledTimes(2);
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['personal', 'legacy'])('leaves in-flight %s work unsettled after presentation changes', async (kind) => {
+		const { jmapSession } = await import('$lib/stores/session');
+		await offline.emailSet(null, null, ['first'], kind === 'personal' ? null : 'shared');
+		await offline.emailSet(null, null, ['next'], 'shared');
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockImplementationOnce(async () => {
+			vi.mocked(lifecycle.isDisplayOnlySession).mockReturnValue(true);
+			jmapSession.set({} as JmapSession);
+			return { accountId: kind === 'personal' ? '71' : 'shared', destroyed: ['first'] };
+		});
+		await offline.replayPendingActions();
+		await offline.replayPendingActions();
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue.map((row) => row.status)).toEqual([
+			kind === 'personal' ? 'awaiting_receipt' : 'pending', 'pending',
+		]);
 		expect(db._issues).toHaveLength(0);
 	});
 

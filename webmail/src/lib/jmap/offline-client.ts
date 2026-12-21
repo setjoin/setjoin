@@ -3,7 +3,7 @@
 // transaction. Explicit overrides and unmarked records keep separate routing.
 import { get } from 'svelte/store';
 import {
-	acceptsPersonalDiscovery, beginPersonalOperation, captureMailLogin, mailAuthorityRevision,
+	acceptsPersonalDiscovery, beginPersonalOperation, captureMailLogin, isDisplayOnlySession, mailAuthorityRevision,
 	mailLoginGeneration, notifyIssueChange, personalLease, verifyPersonalLease,
 } from '$lib/offline/personalSession';
 import {
@@ -192,26 +192,33 @@ function active(store: OfflineStore, lease: PersonalLease, current: () => boolea
 	return current() && get(personalLease) === lease && getStore() === store && lease.isCurrent();
 }
 
+// A delayed store-open result must not revive work across a presentation-only
+// interval, even when the user pairs again without changing the login.
+let displayRevision = 0;
+
 async function queue(
 	commands: QueuedMail[], acct: string | null | undefined, current: () => boolean,
 	operation: 'edit' | 'create' | 'submission',
 ): Promise<MailWriteResult> {
+	const revision = displayRevision;
+	const allowed = () => current() && revision === displayRevision && !isDisplayOnlySession(get(jmapSession));
+	if (!allowed()) unavailable();
 	const store = getStore();
 	if (!store) {
 		if (typeof window !== 'undefined' && window.setjoinNative) unavailable();
 		return { offline: true };
 	}
-	if (!current() || !commands.length) unavailable();
+	if (!commands.length) unavailable();
 	if (acct != null) {
 		// Explicit overrides stay separate from personal ownership. Never promote
 		// them to a verified personal record based on an ID match alone.
 		if (!acct || !await store.isOpen()) unavailable();
 		for (const action of commands) {
-			if (!current() || getStore() !== store) unavailable();
+			if (!allowed() || getStore() !== store) unavailable();
 			const id = typeof action.payload.id === 'string' ? action.payload.id : '';
 			await store.enqueueOptimisticEdit(id, {}, action);
 		}
-		return current() && getStore() === store ? { kind: 'queued', operation, offline: true } : { kind: 'unknown' };
+		return allowed() && getStore() === store ? { kind: 'queued', operation, offline: true } : { kind: 'unknown' };
 	}
 
 	const lease = get(personalLease);
@@ -219,10 +226,10 @@ async function queue(
 	const finish = beginPersonalOperation(lease);
 	if (!finish) unavailable();
 	try {
-		if (!await verifyPersonalLease(lease) || !active(store, lease, current)) unavailable();
+		if (!await verifyPersonalLease(lease) || !active(store, lease, allowed)) unavailable();
 		const result = await store.personalQueue.enqueue(lease, commands);
 		if (result === 'stale') unavailable();
-		return result === 'committed' && active(store, lease, current)
+		return result === 'committed' && active(store, lease, allowed)
 			? { kind: 'queued', operation, offline: true }
 			: { kind: 'unknown' };
 	} finally {
@@ -390,7 +397,8 @@ async function replayBatch(
 	store: OfflineStore, adapter: PersonalQueue, lease: PersonalLease, admitted: () => void,
 ): Promise<void> {
 	const owner = captureMailLogin();
-	const current = () => active(store, lease, owner) && dispatchable(lease);
+	const current = () => runningLease === lease && !isDisplayOnlySession(get(jmapSession)) &&
+		active(store, lease, owner) && dispatchable(lease);
 	const end = beginPersonalOperation(lease);
 	if (!end) return;
 	try {
@@ -429,7 +437,19 @@ let requested = false;
 let running: Promise<void> | undefined;
 let runningLease: PersonalLease | undefined;
 
+// A presentation-only login cannot grant replay. Cancel its outstanding
+// handoff and invalidate the old flight even if the same lease reappears
+// before its network request settles. Never spend the bootstrap here.
+function stopForDisplayOnly(session = get(jmapSession)): boolean {
+	if (!isDisplayOnlySession(session)) return false;
+	displayRevision++;
+	requested = false;
+	runningLease = undefined;
+	return true;
+}
+
 function resumeDrain(): Promise<void> {
+	if (stopForDisplayOnly()) return Promise.resolve();
 	if (running) return running;
 	const lease = get(personalLease);
 	if (!requested || !lease || !dispatchable(lease)) return Promise.resolve();
@@ -440,15 +460,16 @@ function resumeDrain(): Promise<void> {
 		requested = false;
 		startup = 'consumed';
 	}).finally(() => {
+		const retired = runningLease !== lease;
 		running = undefined;
 		runningLease = undefined;
-		if (requested && get(personalLease) !== lease) resumeWhenReady();
+		if (requested && (retired || get(personalLease) !== lease)) resumeWhenReady();
 	});
 	return running;
 }
 
 export function replayPendingActions(): Promise<void> {
-	if (!canSend()) return Promise.resolve();
+	if (stopForDisplayOnly() || !canSend()) return Promise.resolve();
 	if (!running || runningLease !== get(personalLease)) requested = true;
 	return resumeDrain();
 }
@@ -475,12 +496,16 @@ if (typeof window !== 'undefined') {
 		startup = 'new';
 	});
 	mailAuthorityRevision.subscribe(() => {
+		if (stopForDisplayOnly()) return;
+		if (startup === 'waiting' && requested) startup = 'consumed';
 		requested = false;
-		if (startup === 'waiting') startup = 'consumed';
 	});
 	personalLease.subscribe(resumeWhenReady);
 	jmapSession.subscribe((session) => {
-		if (!session || startup !== 'new' || !canSend()) return;
+		if (stopForDisplayOnly(session) || !session || !canSend()) return;
+		// A cancelled waiting request can be replaced only by a fresh UI
+		// publication. An already consumed bootstrap stays consumed.
+		if (startup === 'consumed' || (startup === 'waiting' && requested)) return;
 		startup = 'waiting';
 		drainPendingActions();
 	});
