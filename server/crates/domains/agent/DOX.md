@@ -79,6 +79,37 @@ draft fields. An unchanged plain draft staged before V322 can still be sent.
 An older unbound reply requires fresh confirmation. See the
 [SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
 
+## Grant review evidence
+
+[The classifier](src/recommendations.rs) evaluates one trusted in-memory snapshot
+for [#770](https://github.com/setjoin/setjoin/issues/770). No runtime path calls it.
+It has no grant update, storage, transport or authorization role. Use the entire
+stored grant when reporting unused scopes. PolicyGate still computes the live
+intersection on each request.
+
+Supply complete audit and decision history covering the inclusive 14 days
+through the observation time, with at most 4,096 input events before filtering
+or deduplication. The caller must prove attribution and partition coverage.
+A missing scope-addition time, truncated history, conflicting event IDs,
+unknown scope, foreign row, newer scope addition or inactive grant suppresses
+the whole result. Absolute and idle expiry follow the
+[approval reducer](../../../../sql/reducers/agent_pending_action_claim_and_execute.sql).
+An identical repeated record counts once within its source.
+
+Successful calls and calls requiring confirmation show use. Flag no unused
+scopes when none of the stored scopes has observed use. Count confirmed
+scope-specific BZ330 denials and human rejections separately, including known
+scopes no longer granted. Counts confer no authority. The
+[tests](src/recommendations/tests.rs) cover lifetime, tenant, ordering,
+retry and completeness boundaries with fixed inputs.
+
+The current audit table and grant projection lack the full attribution and
+scope-change history this requires. Keep results off the agent surface.
+Any future human HTTP view needs current authorization. Administrative reads
+also need reach, sensitive-read and audit-policy checks. Narrowing would
+require a versioned snapshot, a dedicated step-up and a reducer that rechecks
+a nonempty strict subset at commit. No such path is enabled here.
+
 ## Security Invariants
 
 1. Zero `AppPool`, `WorkerPool`, `ScopedExecutor`, `::mint`, or raw pool imports — all DB I/O runs through `TxFactory` with sealed `UserPrincipal` / `AgentPrincipal` / `MailboxPrincipal` (`ReadCapability` / `SubmitCapability` / `MutateCapability` / `CalendarCapability`).
