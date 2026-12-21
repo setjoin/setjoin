@@ -174,6 +174,19 @@ describe('personal mailbox admission', () => {
 		expect(get(mailAuthorityRevision)).toBeGreaterThan(revision);
 	});
 
+	it('withdraws local authority when replay discovery denies the active mailbox', async () => {
+		const lease = await admitted();
+		const revoked = discovery();
+		revoked.effectiveCapabilities!.apps.mail = false;
+		expect(acceptsPersonalDiscovery(lease, revoked)).toBe(false);
+		expect(lease.isCurrent()).toBe(false);
+		expect(get(personalLease)).toBeNull();
+		expect(beginPersonalOperation(lease)).toBeNull();
+		const successor = await admitted();
+		expect(acceptsPersonalDiscovery(lease, revoked)).toBe(false);
+		expect(successor.isCurrent()).toBe(true);
+	});
+
 	it('preserves the new registration when an older listener is disposed', async () => {
 		const old = await admitted();
 		const staleDisposer = dispose!;

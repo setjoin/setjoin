@@ -659,6 +659,47 @@ describe('personal offline mutations', () => {
 		expect(db._actionQueue[0]).toMatchObject({ status: 'pending', attempts: 0 });
 	});
 
+	it('respects Work Offline when the physical link remains up, including during a replay request', async () => {
+		const { offline: state } = await import('$lib/offline/state.svelte');
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		state.setWorkOffline(true);
+		try {
+			await expect(offline.emailSet(null, { m: {} }, null)).resolves.toMatchObject({ kind: 'queued' });
+			await expect(offline.emailSubmissionSet({ send: { emailId: 'draft' } })).resolves.toMatchObject({ kind: 'queued' });
+			await offline.replayPendingActions();
+			expect(online.loadSession).not.toHaveBeenCalled();
+			expect(online.emailSet).not.toHaveBeenCalled();
+			expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+			expect(db._actionQueue.map(row => row.status)).toEqual(['pending', 'pending']);
+		} finally {
+			state.setWorkOffline(false);
+		}
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', updated: { m: null } });
+		vi.mocked(online.emailSubmissionSet).mockResolvedValue({ accountId: '71', created: {
+			send: { id: 's', emailId: 'draft', heldForApproval: true }
+		} });
+		await offline.replayPendingActions();
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
+	it.each([
+		{ id: 's', emailId: 'another-draft' },
+		{ id: 's', emailId: 'draft', heldForApproval: 'yes' },
+		{ id: '  ', emailId: 'draft' },
+	])('preserves a submission with a contradictory receipt, case %#', async receipt => {
+		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSubmissionSet).mockResolvedValue({ accountId: '71', created: { send: receipt } });
+		await offline.replayPendingActions();
+		await offline.replayPendingActions();
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(1);
+		expect(db._actionQueue[0]).toMatchObject({ status: 'awaiting_receipt', attempts: 0 });
+		expect(db._issues).toHaveLength(0);
+	});
+
 	it('preserves an indeterminate result across another drain and never repeats the submission', async () => {
 		await offline.emailSubmissionSet({ 'send-1': { emailId: 'draft-7' } });
 		const original = JSON.parse(db._actionQueue[0].payload);

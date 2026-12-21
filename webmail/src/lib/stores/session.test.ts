@@ -1,6 +1,6 @@
 import { get } from 'svelte/store';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { endMailLogin, rotateMailCredentials, updateMailIdentity } from '../offline/personalSession';
+import { endMailLogin, personalLease, rotateMailCredentials, updateMailIdentity } from '../offline/personalSession';
 import {
 	jmapSession,
 	effectiveCaps,
@@ -20,6 +20,27 @@ beforeEach(() => {
 });
 
 describe('effectiveCaps', () => {
+	it('keeps ordinary authenticated discovery in an online-only desktop without a mail database', async () => {
+		vi.stubGlobal('setjoinNative', { version: 2, capabilities: ['notify'] });
+		updateMailIdentity({
+			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
+		}, true, false);
+		try {
+			vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
+				username: 'member@example.test', state: 'online-only',
+				effectiveCapabilities: { apps: { mail: true }, features: {} }
+			}));
+			await loadSessionStore();
+			expect(get(jmapSession)?.state).toBe('online-only');
+			expect(get(effectiveCaps).enabledApps).toEqual(['mail']);
+			expect(get(sessionResolved)).toBe(true);
+			expect(get(personalLease)).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+			endMailLogin();
+		}
+	});
+
 	it('does not strand first browser discovery on a same-login rotation', async () => {
 		updateMailIdentity({
 			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
