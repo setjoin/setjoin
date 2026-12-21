@@ -1,92 +1,93 @@
--- pgTAP: check_app_entitlement reducer test (B8.4)
--- Asserts single-app effective access query.
--- ADR-003: check_app_entitlement(p_mailbox_id, app) takes a MAILBOX id and
--- resolves the owning user via account_scope() before reading user_app_entitlements
--- (keyed by users.id). mk_account() gives DIVERGENT ids (was coincident 7610/7610),
--- so the entitlement row must be seeded against the real owning user_id — a stray
--- user_id = p_mailbox_id confusion would read the wrong row and fail.
+-- #756. Exercise the mailbox resolver as the runtime caller, with disjoint IDs.
 BEGIN;
-SELECT plan(8);
+SELECT plan(21);
 
--- Two accounts; divergent user/mailbox ids by construction.
-CREATE TEMP TABLE _a AS
-  SELECT mk_account('b84chk') AS mb, mk_account('b84chk2') AS mb_other;
-CREATE TEMP TABLE _u AS
-  SELECT (SELECT user_id FROM mailboxes WHERE id = (SELECT mb FROM _a))       AS uid,
-         (SELECT user_id FROM mailboxes WHERE id = (SELECT mb_other FROM _a)) AS uid_other;
+SELECT mk_account('b84chk') AS ma, mk_account('b84chk2') AS mb,
+       mk_shared_mailbox('b84shared') AS ms \gset
+SELECT user_id AS ua FROM public.mailboxes WHERE id = :ma \gset
+SELECT user_id AS ub FROM public.mailboxes WHERE id = :mb \gset
+SELECT ok(:ma <> :ua AND :mb <> :ub AND :ma <> :mb AND :ua <> :ub,
+  'fixture accounts have distinct users and mailboxes');
 
--- 1. Calendar allowed by default (no entitlement row, toggle on)
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'calendar'),
-  TRUE,
-  'calendar allowed by default (no row, toggle on)'
-);
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'ua';
+SET LOCAL app.current_mailbox_id = :'ma';
+SELECT ok(current_user = 'setjoin_app' AND row_security_active('public.mailboxes'::regclass),
+  'the runtime role reads mailbox scope under RLS');
+SELECT is((effective_capabilities(:ma) #>> '{apps,calendar}')::boolean, TRUE,
+  'calendar allowed by default (no row, toggle on)');
+SELECT throws_ok(format('SELECT effective_capabilities(%s)', :mb), 'BZ001', NULL,
+  'the first user cannot read the second mailbox');
+RESET ROLE;
 
--- 2. Insert a blocked row (keyed by the OWNING user id); calendar now false
 INSERT INTO user_app_entitlements (user_id, app, enabled)
-VALUES ((SELECT uid FROM _u), 'calendar', FALSE);
+VALUES (:ua, 'calendar', FALSE), (:ub, 'contacts', FALSE);
 
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'calendar'),
-  FALSE,
-  'calendar blocked by per-user entitlement row'
-);
+SET LOCAL ROLE setjoin_app;
+SELECT is((effective_capabilities(:ma) #>> '{apps,calendar}')::boolean, FALSE,
+  'calendar blocked by per-user entitlement row');
+SELECT is((effective_capabilities(:ma) #>> '{apps,contacts}')::boolean, TRUE,
+  'other user block does not affect this account');
+SET LOCAL app.current_user_id = :'ub';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT is((effective_capabilities(:mb) #>> '{apps,contacts}')::boolean, FALSE,
+  'the second user sees their own block');
+SELECT throws_ok(format('SELECT effective_capabilities(%s)', :ma), 'BZ001', NULL,
+  'the second user cannot read the first mailbox');
+RESET ROLE;
 
--- 3. Function is account-scoped: the other user blocked for contacts must not
---    affect this account.
-INSERT INTO user_app_entitlements (user_id, app, enabled)
-VALUES ((SELECT uid_other FROM _u), 'contacts', FALSE);
-
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'contacts'),
-  TRUE,
-  'other user block does not affect this account'
-);
-
--- 4. Re-enable calendar and verify it returns true
-UPDATE user_app_entitlements
-SET enabled = TRUE
-WHERE user_id = (SELECT uid FROM _u) AND app = 'calendar';
-
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'calendar'),
-  TRUE,
-  'calendar re-enabled after update returns true'
-);
-
--- 5/6. chat mirrors feature.chat (default ON in V311).
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'chat'),
-  TRUE,
-  'chat is true while feature.chat is seeded ON'
-);
+UPDATE user_app_entitlements SET enabled = TRUE WHERE user_id = :ua AND app = 'calendar';
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'ua';
+SET LOCAL app.current_mailbox_id = :'ma';
+SELECT is((effective_capabilities(:ma) #>> '{apps,calendar}')::boolean, TRUE,
+  'calendar re-enabled after update returns true');
+SELECT is((effective_capabilities(:ma) #>> '{apps,chat}')::boolean, TRUE,
+  'chat is true while feature.chat is seeded ON');
+RESET ROLE;
 
 UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.chat';
-
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'chat'),
-  FALSE,
-  'chat flips false when feature.chat is disabled'
-);
-
+SET LOCAL ROLE setjoin_app;
+SELECT is((effective_capabilities(:ma) #>> '{apps,chat}')::boolean, FALSE,
+  'chat flips false when feature.chat is disabled');
+RESET ROLE;
 UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat';
 
--- 7/8. meet mirrors feature.meet (V125 seeds it OFF, same posture as drive/chat).
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'meet'),
-  FALSE,
-  'meet is false while feature.meet is seeded OFF'
-);
-
+SET LOCAL ROLE setjoin_app;
+SELECT is((effective_capabilities(:ma) #>> '{apps,meet}')::boolean, FALSE,
+  'meet is false while feature.meet is seeded OFF');
+RESET ROLE;
 UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.meet';
+SET LOCAL ROLE setjoin_app;
+SELECT is((effective_capabilities(:ma) #>> '{apps,meet}')::boolean, TRUE,
+  'meet flips true when feature.meet is enabled');
+SELECT throws_ok('SELECT effective_capabilities(-1::bigint)', 'BZ001', NULL,
+  'a missing mailbox is unavailable');
+SELECT throws_ok('SELECT effective_capabilities(NULL::bigint)', 'BZ001', NULL,
+  'a null mailbox is unavailable');
+SET LOCAL app.current_user_id = '';
+SET LOCAL app.current_mailbox_id = '';
+SELECT throws_ok(format('SELECT effective_capabilities(%s)', :ma), 'BZ001', NULL,
+  'an unscoped app connection cannot read a real mailbox');
+SET LOCAL app.current_user_id = :'ua';
+SET LOCAL app.current_mailbox_id = :'ms';
+SELECT is((SELECT user_id FROM account_scope(:ms)), NULL::bigint,
+  'the shared mailbox has no owning user');
+SELECT is(effective_capabilities(:ms) -> 'apps',
+  '{"mail":false,"calendar":false,"contacts":false,"tasks":false,
+    "drive":false,"chat":false,"meet":false,"approvals":false}'::jsonb,
+  'a shared mailbox never inherits the authenticated member app grants');
+SELECT is(check_user_app_entitlement(NULL::bigint, 'mail'), FALSE,
+  'a null user has no grants');
+RESET ROLE;
 
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'meet'),
-  TRUE,
-  'meet flips true when feature.meet is enabled'
-);
-
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.meet';
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(current_user = 'setjoin_worker' AND
+          has_function_privilege(current_user, 'public.is_guest_account(bigint)', 'EXECUTE'),
+  'the worker definer may invoke its guest check');
+SELECT is(check_user_app_entitlement(:ua, 'calendar'), TRUE,
+  'the worker observes the explicit member grant');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;
