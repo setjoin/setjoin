@@ -1431,7 +1431,7 @@ policy.
 Use the owner below for implementation contracts and the nearest `AGENTS.md` for work instructions.
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
-  - `bins/setjoind` owns subsystem selection, socket activation, listener admission, ordered dispatch and drain. See the [host contract](bins/setjoind/DOX.md).
+  - `bins/setjoind` owns subsystem selection, socket activation, listener admission, ordered dispatch and drain. See the [host contract](bins/setjoind/DOX.md) and [HTTP listener ownership checks](bins/setjoind/DOX.md#verification).
   - `crates/http-adapters` (`setjoin-http-adapters`) binds HTTP, JMAP, DAV and streaming capabilities to the host. See the [HTTP contract](crates/http-adapters/DOX.md).
   - `crates/admin-adapters` (`setjoin-admin-adapters`) binds account, directory, platform and [Agent requests](crates/admin-adapters/DOX.md#agent-requests) to HTTP. See the [administration contract](crates/admin-adapters/DOX.md).
   - `crates/worker-adapters` (`setjoin-worker-adapters`) binds claim leases, stores, clients and supervised jobs. See the [worker contract](crates/worker-adapters/DOX.md).
