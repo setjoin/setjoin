@@ -113,6 +113,10 @@ describe('SyncIssuesInspector', () => {
 		expect(retry).toHaveBeenCalledOnce();
 		expect(discard).not.toHaveBeenCalled();
 		expect(store.enqueueOptimisticEdit).not.toHaveBeenCalled();
+		view.unmount();
+		endMailLogin();
+		expect(offline.liveMessage).toBe('');
+		expect(offline.issueOwner).toBeNull();
 	});
 
 	it.each(['retry', 'discard'] as const)(

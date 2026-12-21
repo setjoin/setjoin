@@ -26,8 +26,7 @@
 	let dialogTicket = 0;
 	let readTicket = 0;
 	const MAX_ROWS = 50;
-	const scope = $derived(open && $personalIssueView !== null && offline.controlsActive && offline.lockState === 'unlocked' &&
-		$personalLease?.isCurrent() ? $personalLease : null);
+	const scope = $derived(open ? offline.visibleIssueLease($personalLease, $personalIssueView) : null);
 
 	$effect(() => {
 		const lease = scope;
@@ -96,7 +95,7 @@
 			const outcome = await resolvePersonalIssue(lease, row, action, () => current() && issues.includes(row));
 			if (current()) {
 				if (outcome === 'committed') {
-					if (action === 'retry') offline.announce('offline.live.issue_queued');
+					if (action === 'retry') offline.announceIssueQueued(lease);
 				} else {
 					feedback = t(outcome === 'unknown' ? 'offline.conflict.uncertain' : 'offline.conflict.changed');
 				}

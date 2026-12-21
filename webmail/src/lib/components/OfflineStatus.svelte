@@ -19,8 +19,7 @@
 	let openedFor = $state.raw<PersonalLease | null>(null);
 	let openedView = $state<number | null>(null);
 	const busy = $derived(offline.syncPhase === 'provisioning' || offline.syncPhase === 'syncing');
-	const issueLease = $derived($personalIssueView !== null && offline.controlsActive && offline.lockState === 'unlocked' &&
-		$personalLease?.isCurrent() ? $personalLease : null);
+	const issueLease = $derived(offline.visibleIssueLease($personalLease, $personalIssueView));
 
 	function openIssues() {
 		if (!issueLease?.isCurrent()) return;

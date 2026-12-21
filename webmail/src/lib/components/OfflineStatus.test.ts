@@ -184,6 +184,29 @@ describe('OfflineStatus', () => {
 		expect(requestSync).not.toHaveBeenCalled();
 	});
 
+	it.each(['featureEnabled', 'capsAllowed'] as const)('forgets the count when %s is withdrawn without a mounted badge', async flag => {
+		await openMailbox([issue(6, 'Approved')]);
+		const view = render(OfflineStatus);
+		await view.findByTestId('sync-issues-badge');
+		view.unmount();
+		offline[flag] = false;
+		expect(offline.issueOwner).toBeNull();
+		expect(offline.syncIssueCount).toBe(0);
+		expect(offline.liveMessage).toBe('');
+	});
+
+	it('retires issue state without consuming an unrelated polite announcement', async () => {
+		await openMailbox([issue(7, 'Private')]);
+		const view = render(OfflineStatus);
+		await view.findByTestId('sync-issues-badge');
+		view.unmount();
+		offline.notifyAutoMerged(3);
+		revokeMailPolicy();
+		expect(offline.issueOwner).toBeNull();
+		expect(offline.liveMessage).toBe('offline.live.automerged_plural');
+		expect(offline.liveParams).toEqual({ n: 3 });
+	});
+
 	// #756 and ARCH-032: navigation destroys the component before authority
 	// changes. Re-enter only after admission so mounting cannot mask stale text.
 	it.each([
