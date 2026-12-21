@@ -1494,7 +1494,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk and console operations.
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
-- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue, personal preview and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
+- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue, personal preview and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md) and [offline personal rule diagnostics](crates/domains/rules/DOX.md#personal-rule-diagnostics).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).

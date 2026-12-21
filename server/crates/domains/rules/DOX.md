@@ -57,6 +57,31 @@ notification or audit mutation is part of the personal preview.
 See [SQL protection](../../../../sql/DOX.md#policy-replay-and-protection)
 and the [two-account HTTP test](../../../bins/setjoind/tests/rule_replay.rs).
 
+## Personal rule diagnostics
+
+The [health](src/health.rs) and [hygiene](src/hygiene.rs) modules evaluate
+already scoped evidence in memory for #804 and #768. The crate tests supply
+the evidence. No route, worker, storage or feature switch invokes either
+module. The post-GA work still needs authoritative history, persistent
+dismissals and explicit human confirmation for every change.
+
+Health orders enabled personal server rules by priority then ID. A high
+regret finding requires three rescues and at least one rescue per ten
+matches. A dead rule needs a verified 60 days of continuous enablement and
+zero matches. A shadow finding proves that a successful earlier stop covers
+a later rule using stable equality conditions joined by AND. Other operators
+and the mutable protected signal supply no proof. Dismissed rules still stop
+later rules.
+
+Triage counts three distinct messages filed the same way within 14 days
+for one List-ID or sender. Probe the triggering List-ID, address and domain
+in that order when present. A suggestion requires a matching 90-day replay
+with at least one hit and zero HURT collisions. An invalid result stops
+fallback. Low engagement requires five distinct list or bulk messages
+within 30 days. Any open, read, reply, Safe Sender, contact, VIP or matching
+opt-out excludes the group. Provide complete history and normalized sender
+keys from one mailbox snapshot.
+
 ## Admin policy replay
 
 `POST /api/admin/rules/replay` accepts unsaved conditions and actions with a
