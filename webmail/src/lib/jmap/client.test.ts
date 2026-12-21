@@ -30,6 +30,7 @@ import {
 	contactGroupSet,
 	contactGroupExpand,
 	emailSet,
+	emailSubmissionSet,
 	taskSet,
 	emailSubmissionCancel,
 	emailRecover,
@@ -204,6 +205,95 @@ describe('jmap client', () => {
 			await jmapCall([]);
 			const opts = mockFetch.mock.calls[0][1];
 			expect(opts.signal).toBeInstanceOf(AbortSignal);
+		});
+	});
+
+	describe.each([
+		{
+			method: 'Email/set',
+			write: (account: string | null, current: () => boolean) =>
+				emailSet(null, { a: { keywords: { $seen: true } } }, null, account, current),
+			receipt: { updated: { a: null } },
+		},
+		{
+			method: 'EmailSubmission/set',
+			write: (account: string | null, current: () => boolean) =>
+				emailSubmissionSet({ send: { emailId: 'a' } }, account, current),
+			receipt: { created: { send: { id: 's', emailId: 'a' } } },
+		},
+	])('guarded $method lifetime and account', ({ method, write, receipt }) => {
+		const reply = (name: string, args: object) => ({
+			ok: true, status: 200, json: async () => ({ methodResponses: [[name, args, '0']] }),
+		});
+
+		it('does not start device proof for an already obsolete write', async () => {
+			const getId = vi.fn(async () => '7');
+			const deviceProof = vi.fn(async () => null);
+			vi.stubGlobal('window', { location: { href: '' }, setjoinNative: {
+				version: 2, capabilities: ['deviceProof'], deviceProof, secureStore: { get: getId },
+			} });
+			await expect(write('71', () => false)).rejects.toThrow();
+			expect(getId).not.toHaveBeenCalled();
+			expect(deviceProof).not.toHaveBeenCalled();
+			expect(fetch).not.toHaveBeenCalled();
+		});
+
+		it.each([false, true])('publishes device denial only for the initiating login (retired: %s)', async (retired) => {
+			let current = true;
+			deviceBlock.set({ blocked: false });
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+				ok: false, status: 403, headers: new Headers({ 'X-CA-Correlation-Id': 'case' }),
+				clone: () => ({ json: async () => { current = !retired; return { code: 'BZ095' }; } }),
+			}));
+			try {
+				await expect(write('71', () => current)).rejects.toThrow();
+				expect(get(deviceBlock)).toEqual(retired ? { blocked: false } : { blocked: true, ref: 'case' });
+			} finally {
+				deviceBlock.set({ blocked: false });
+			}
+		});
+
+		it('does not read a response body for an obsolete login', async () => {
+			let current = true;
+			const json = vi.fn(async () => ({ methodResponses: [[method, receipt, '0']] }));
+			vi.stubGlobal('fetch', vi.fn(async () => {
+				current = false;
+				return { ok: true, status: 200, json };
+			}));
+			await expect(write('71', () => current)).rejects.toThrow('Unconfirmed mail response');
+			expect(json).not.toHaveBeenCalled();
+		});
+
+		it.each(['', '   '])('keeps a blank method error type unconfirmed (%j)', async (type) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(reply('error', { type })));
+			await expect(write('71', () => true)).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('refuses both a success and a definitive denial for a different mailbox', async () => {
+			vi.stubGlobal('fetch', vi.fn()
+				.mockResolvedValueOnce(reply(method, { ...receipt, accountId: '72' }))
+				.mockResolvedValueOnce(reply('error', { type: 'forbidden', accountId: '72' })));
+			await expect(write('71', () => true)).rejects.toThrow('Unconfirmed mail response');
+			await expect(write('71', () => true)).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('correlates the reply to the original primary even across a session refresh', async () => {
+			const discovery = (id: string) => ({
+				ok: true, status: 200, json: async () => ({ primaryAccounts: { 'urn:ietf:params:jmap:mail': id } }),
+			});
+			const original = { accountId: '71', ...receipt };
+			const send = vi.fn()
+				.mockResolvedValueOnce(discovery('71'))
+				.mockImplementationOnce(async () => {
+					await loadSession();
+					return reply(method, original);
+				})
+				.mockResolvedValueOnce(discovery('72'));
+			vi.stubGlobal('fetch', send);
+			await loadSession();
+			await expect(write(null, () => true)).resolves.toEqual(original);
+			expect(JSON.parse(send.mock.calls[1][1].body).methodCalls[0][1].accountId).toBe('71');
+			expect(await getAccountId()).toBe('72');
 		});
 	});
 

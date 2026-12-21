@@ -183,7 +183,9 @@ async function onlineWrite(
 		const response = await send();
 		return current() && response ? { kind: 'online', response } : { kind: 'unknown' };
 	} catch (error) {
-		if (current() && error instanceof JmapMethodError) throw error;
+		// Compose may clean up the staged draft after a definitive rejection.
+		// Keep ambiguous sends and creates out of that destructive path.
+		if (current() && error instanceof JmapMethodError && rejected(error.jmapType) !== null) throw error;
 		return { kind: 'unknown' };
 	}
 }

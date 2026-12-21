@@ -3,21 +3,48 @@ import type { QueuedMail } from '$lib/offline/personalQueue';
 
 type Disposition = 'ack' | 'transport' | 'stateMismatch' | 'rejected' | 'forbidden';
 
+const ERROR_URN = 'urn:ietf:params:jmap:error:';
+
+/** Only a known method refusal proves the write did not commit. */
 export function rejected(type: unknown): Disposition | null {
-	if (typeof type !== 'string' || !type) return null;
-	if (type === 'stateMismatch') return 'stateMismatch';
-	if (type === 'forbidden') return 'forbidden';
-	// Only a definite refusal can be retried automatically. A broken connection,
-	// an unrecognized envelope or a missing receipt may follow a real commit.
-	if (type === 'serverUnavailable' || type === 'rateLimit') return 'transport';
-	return 'rejected';
+	if (typeof type !== 'string') return null;
+	const code = type.startsWith(ERROR_URN) ? type.slice(ERROR_URN.length) : type;
+	switch (code) {
+		case 'stateMismatch':
+		case 'forbidden':
+			return code;
+		case 'serverUnavailable':
+		case 'rateLimit':
+			return 'transport';
+		case 'accountNotFound':
+		case 'accountNotSupportedByMethod':
+		case 'accountReadOnly':
+		case 'unknownMethod':
+		case 'invalidArguments':
+		case 'invalidResultReference':
+		case 'notFound':
+		case 'requestTooLarge':
+			return 'rejected';
+		default:
+			// RFC 8620 §3.6.2 permits partial effects for serverPartialFail.
+			// Setjoin also emits serverFail on unknown commit in the gateway's
+			// http/submission.rs and http/mod.rs. Never guess from the detail.
+			return null;
+	}
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
 }
 
 /** One claimed action has exactly one outcome, under the expected primary. */
 export function classifyReceipt(
 	action: QueuedMail, response: JmapMethodResponse, primary: string, resolved: string,
 ): Disposition | null {
-	if (!response || response.accountId !== primary || response.type !== undefined) return null;
+	if (!record(response) || !Object.hasOwn(response, 'accountId') ||
+		response.accountId !== primary || response.type !== undefined) return null;
 	const mode = action.type === 'emailSetDestroy' ? 'destroyed'
 		: action.type === 'emailSetUpdate' ? 'updated' : 'created';
 	const negative = mode === 'created' ? 'notCreated' : mode === 'updated' ? 'notUpdated' : 'notDestroyed';
@@ -32,20 +59,21 @@ export function classifyReceipt(
 			outcome = 'ack';
 			continue;
 		}
-		if (typeof map !== 'object' || Array.isArray(map)) return null;
+		if (!record(map)) return null;
 		const keys = Object.keys(map);
 		if (!keys.length) continue;
 		if (outcome || keys.length !== 1 || keys[0] !== resolved) return null;
 		const value: unknown = (map as Record<string, unknown>)[resolved];
 		if (key === negative) {
-			if (typeof value !== 'object' || value === null || !('type' in value)) return null;
-			outcome = rejected(value.type);
-			if (!outcome) return null;
+			// An exact notCreated/notUpdated/notDestroyed entry is itself a
+			// negative receipt, even when its reason is unknown to this client.
+			if (!record(value) || !Object.hasOwn(value, 'type') ||
+				typeof value.type !== 'string' || !value.type.trim()) return null;
+			outcome = rejected(value.type) ?? 'rejected';
 		} else if (mode === 'updated' && key === 'updated' && value === null) {
 			outcome = 'ack';
 		} else if (mode === 'created' && key === 'created' &&
-			value && typeof value === 'object' && !Array.isArray(value) &&
-			'id' in value && typeof value.id === 'string' && value.id.trim()) {
+			record(value) && Object.hasOwn(value, 'id') && typeof value.id === 'string' && value.id.trim()) {
 			if (action.type === 'emailSubmissionSet') {
 				const submission = action.payload.sub as Record<string, unknown>;
 				if ('emailId' in value && value.emailId !== submission.emailId) return null;
