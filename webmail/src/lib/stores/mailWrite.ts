@@ -61,21 +61,29 @@ function requireReceipt(
 	}
 
 	const accepted = Object.keys(response[operation] ?? {});
-	const refused = Object.keys(response[negative] ?? {});
-	if (refused.length) {
-		if (accepted.length || ids.length !== 1 || refused.length !== 1 || refused[0] !== ids[0]) throw unknown();
-		const rejection: Rejection | undefined = response[negative]?.[ids[0]];
-		if (!record(rejection) || typeof rejection.type !== 'string' || !rejection.type.trim() ||
-			(rejection.description != null && typeof rejection.description !== 'string') ||
-			(rejection.addresses != null && (!Array.isArray(rejection.addresses) ||
-				!rejection.addresses.every((address) => typeof address === 'string')))) throw unknown();
+	const refusals = response[negative];
+	const refused = Object.keys(refusals ?? {});
+	const requested = new Set(ids);
+	const complete = (keys: string[]) => keys.length === ids.length && keys.every(id => requested.has(id));
+	if (refusals && refused.length) {
+		// A whole-thread denial must cover every requested item with one
+		// reason. Never infer it from the first denied message in a batch.
+		if (accepted.length || !complete(refused)) throw unknown();
+		const rejection = refusals[ids[0]];
+		for (const id of ids) {
+			const item: Rejection = refusals[id];
+			if (!record(item) || !Object.hasOwn(item, 'type') ||
+				typeof item.type !== 'string' || !item.type.trim() || item.type !== rejection.type ||
+				(item.description != null && typeof item.description !== 'string') ||
+				(item.addresses != null && (!Array.isArray(item.addresses) ||
+					!item.addresses.every(address => typeof address === 'string')))) throw unknown();
+		}
 		if (onRejected) throw onRejected(rejection);
 		const message = operation === 'created' ? rejection.description || failure : undefined;
 		throw new MailWriteIssue('rejected', message, rejection.type);
 	}
 
-	const requested = new Set(ids);
-	if (accepted.length !== ids.length || !accepted.every((id) => requested.has(id))) throw unknown();
+	if (!complete(accepted)) throw unknown();
 	if (operation === 'updated' && !accepted.every((id) => response.updated?.[id] === null)) throw unknown();
 }
 
