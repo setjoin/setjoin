@@ -32,6 +32,89 @@ describe('SyncIssuesInspector', () => {
 		expect(store.listSyncIssues).not.toHaveBeenCalled();
 	});
 
+	it('dismisses only the top dialog on Escape and restores focus without writing', async () => {
+		const { retry, discard, store } = await openMailbox([issue(7, 'Draft')]);
+		const opener = document.body.appendChild(document.createElement('button'));
+		try {
+			opener.focus();
+			const view = render(Inspector, { open: true });
+			const inspector = await view.findByRole('dialog');
+			await fireEvent.click(await view.findByTestId('issue-discard-7'));
+			const confirm = await view.findByTestId('issue-discard-confirm');
+			confirm.focus();
+			expect(view.getAllByRole('dialog')).toHaveLength(2);
+
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(view.queryByTestId('issue-discard-confirm')).toBeNull();
+			expect(view.getByRole('dialog')).toBe(inspector);
+			expect(inspector.contains(document.activeElement)).toBe(true);
+			expect(view.getByText('Draft')).toBeTruthy();
+
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(view.queryByRole('dialog')).toBeNull();
+			expect(document.activeElement).toBe(opener);
+			expect(retry).not.toHaveBeenCalled();
+			expect(discard).not.toHaveBeenCalled();
+			expect(store.clearSyncIssue).not.toHaveBeenCalled();
+		} finally {
+			opener.remove();
+		}
+	});
+
+	it('ignores a late scan from a closed dialog after reopening with the same issue ID', async () => {
+		const latest = issue(12, 'Reopened draft');
+		const { list, discard, retry } = await openMailbox([latest]);
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof list>>>();
+		list.mockReturnValueOnce(first.promise);
+		const view = render(Inspector, { open: true });
+		await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+		await fireEvent.click(view.getByRole('button', { name: /^close$/i }));
+		expect(view.queryByRole('dialog')).toBeNull();
+
+		await view.rerender({ open: false });
+		await view.rerender({ open: true });
+		await view.findByText('Reopened draft');
+		expect(list).toHaveBeenCalledTimes(2);
+		first.resolve({ rows: [issue(12, 'Earlier draft')], incomplete: true });
+		await first.promise;
+		await tick();
+		expect(view.queryByText('Earlier draft')).toBeNull();
+		expect(view.queryByRole('alert')).toBeNull();
+		expect(view.getByTestId('issue-subject-12').textContent).toBe('Reopened draft');
+		list.mockResolvedValueOnce({ rows: [], incomplete: false });
+		await fireEvent.click(view.getByTestId('issue-discard-12'));
+		await fireEvent.click(await view.findByTestId('issue-discard-confirm'));
+		await view.findByText(/in sync/i);
+		expect(discard).toHaveBeenCalledOnce();
+		expect(discard.mock.calls[0][1]).toBe(latest);
+		expect(retry).not.toHaveBeenCalled();
+	});
+
+	it('shows a busy Retry and keeps the queued notice when the last issue clears', async () => {
+		const { list, retry, discard, store } = await openMailbox([issue(8, 'Last change')]);
+		const pending = Promise.withResolvers<'committed'>();
+		retry.mockReturnValueOnce(pending.promise);
+		const view = render(Inspector, { open: true });
+		const button = await view.findByRole('button', { name: /^retry$/i });
+		list.mockResolvedValue({ rows: [], incomplete: false });
+		await fireEvent.click(button);
+		await vi.waitFor(() => expect(retry).toHaveBeenCalledOnce());
+		expect(view.getByRole('status', { name: /^retry$/i })).toBeTruthy();
+		expect(view.queryByTestId('issue-discard-8')).toBeNull();
+		expect(offline.liveMessage).not.toBe('offline.live.issue_queued');
+
+		pending.resolve('committed');
+		await view.findByText(/queued for the next sync/i);
+		expect(list).toHaveBeenCalledTimes(2);
+		expect(view.queryByRole('listitem')).toBeNull();
+		expect(view.queryByRole('status')).toBeNull();
+		expect(view.queryByText(/in sync|synced|delivered/i)).toBeNull();
+		expect(offline.liveMessage).toBe('offline.live.issue_queued');
+		expect(retry).toHaveBeenCalledOnce();
+		expect(discard).not.toHaveBeenCalled();
+		expect(store.enqueueOptimisticEdit).not.toHaveBeenCalled();
+	});
+
 	it('cancels without writing, then discards the original handle once on confirmation', async () => {
 		const row = issue(7, 'Old', 'rejected');
 		const { lease, list, discard, retry, store } = await openMailbox([row]);
