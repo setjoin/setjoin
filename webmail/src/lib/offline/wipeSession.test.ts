@@ -4,10 +4,11 @@ import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { setImmediate as drainMicrotasks } from 'node:timers/promises';
 
+const proof = vi.hoisted(() => vi.fn<() => import('$lib/auth/dpop').DpopKey | null>(() => null));
 vi.mock('$lib/auth/dpop', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/auth/dpop')>(),
 	getOrCreateDpopKey: async () => ({ jwk: {} }),
-	peekDpopKeySync: () => null
+	peekDpopKeySync: proof
 }));
 
 const member = {
@@ -85,7 +86,7 @@ async function signedIn(metadataOnly = false) {
 	return { auth, ui, account, probe, caps, leave, refresh, change, wipe, release, logout, postAck, match, before };
 }
 
-beforeEach(() => { vi.resetModules(); });
+beforeEach(() => { vi.resetModules(); proof.mockReset(); });
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('authenticated device wipe', () => {
@@ -158,6 +159,28 @@ describe('authenticated device wipe', () => {
 		expect(f.wipe).toHaveBeenCalledTimes(step === 'IPC' ? 1 : 0);
 		expect(f.postAck).not.toHaveBeenCalled();
 		expect(f.logout).not.toHaveBeenCalled();
+	});
+
+	it.each(['logout', 'refresh'])('does not dispatch an old %s whose proof finishes after a new login', async action => {
+		const f = await signedIn();
+		const started = Promise.withResolvers<void>();
+		const signing = Promise.withResolvers<string>();
+		const sign = vi.fn(async (_method: string, target: string) => {
+			if (!target.endsWith('/auth/' + action)) return 'current-proof';
+			started.resolve();
+			return signing.promise;
+		});
+		proof.mockReturnValue({ jwk: {}, sign });
+		const pending = action === 'logout' ? f.auth.logout() : f.auth.refreshSession();
+		await started.promise;
+		await f.auth.login('next@example.test', 'fixture');
+		signing.resolve('retired-proof');
+		await pending;
+		expect(f.leave).not.toHaveBeenCalled();
+		expect(f.refresh).not.toHaveBeenCalled();
+		expect(f.probe).toHaveBeenCalledTimes(2);
+		expect(get(f.auth.user)?.userId).toBe(22);
+		expect(get(f.auth.authenticated)).toBe(true);
 	});
 
 	it('does not let an older logout reset a successful foreground sign-in', async () => {
