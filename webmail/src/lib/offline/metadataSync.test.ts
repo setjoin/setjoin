@@ -180,6 +180,31 @@ describe('cost-aware cache on a metadata-only desktop', () => {
 		expect(f.coordinator.getAttachedScopes()).toHaveLength(1);
 	});
 
+	it('retires the original cache listener across same-tick policy loss and readmission', async () => {
+		const f = await setup('member');
+		const off = f.mount();
+		await f.publish();
+		const prior = get(f.session.metadataSession)!;
+		const live = f.accounts.captureMailLogin();
+		f.accounts.revokeMailPolicy();
+		expect(f.coordinator.getAttachedScopes()).toEqual([]);
+		expect(get(f.session.metadataSession)).toBeNull();
+		f.accounts.updateMailIdentity(f.user, true, false);
+		expect(live()).toBe(true);
+		expect(prior.current()).toBe(false);
+		f.emit('caps');
+		f.emit('reconnect');
+		await f.coordinator.flush();
+		expect(f.request).toHaveBeenCalledOnce();
+		expect(f.registered).toHaveBeenCalledOnce();
+		off();
+		f.mount();
+		await f.publish();
+		expect(f.request).toHaveBeenCalledTimes(2);
+		expect(f.registered).toHaveBeenCalledTimes(2);
+		expect(get(f.session.metadataSession)).not.toBe(prior);
+	});
+
 	it('preserves the coordinator purge without reviving the revoked proof on remount', async () => {
 		const f = await setup('member');
 		const stop = f.mount();

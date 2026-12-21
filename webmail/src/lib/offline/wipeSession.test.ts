@@ -1,0 +1,222 @@
+// #756. Exercise the real auth and WebSocket consumers. Only the native
+// device, clock-independent HTTP outcomes and credentials are synthetic.
+import { get } from 'svelte/store';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { setImmediate as drainMicrotasks } from 'node:timers/promises';
+
+vi.mock('$lib/auth/dpop', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/auth/dpop')>(),
+	getOrCreateDpopKey: async () => ({ jwk: {} }),
+	peekDpopKeySync: () => null
+}));
+
+const member = {
+	email: 'member@example.test', user_id: 18, has_mailbox: true,
+	account_type: 'member', is_admin: false, impersonating: false
+};
+
+function discovery() {
+	return {
+		apiUrl: '/jmap', username: member.email, primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' },
+		accounts: { '42': { isPersonal: true } },
+		effectiveCapabilities: {
+			apps: { mail: true }, features: {},
+			offline: {
+				allowed: true, approvalState: 'approved', maxOfflineDays: 30,
+				syncQoS: {
+					schemaVersion: 1, backgroundAllowed: true,
+					requested: { backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'never' },
+					effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' }
+				}
+			}
+		}
+	};
+}
+
+async function signedIn(metadataOnly = false) {
+	let user = member;
+	const probe = vi.fn(async () => Response.json(user));
+	const caps = vi.fn(async () => Response.json(discovery()));
+	const leave = vi.fn(async () => new Response(null, { status: 204 }));
+	const refresh = vi.fn(async () => Response.json({}));
+	const change = vi.fn(async () => Response.json({ ok: true }));
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+		const url = input instanceof Request ? input.url : String(input);
+		if (url.endsWith('/auth/me')) return probe();
+		if (url.endsWith('/auth/logout')) return leave();
+		if (url.endsWith('/auth/refresh')) return refresh();
+		if (url.endsWith('/auth/change-password')) return change();
+		if (url.endsWith('/.well-known/jmap')) return caps();
+		if (url.endsWith('/auth/login') || url.endsWith('/impersonate')) {
+			user = { ...member, user_id: 22, email: 'next@example.test', impersonating: url.endsWith('/impersonate') };
+			return Response.json({ target_email: user.email });
+		}
+		throw new Error('Unexpected fixture request');
+	});
+	const wipe = vi.fn(async () => {});
+	vi.stubGlobal('location', new URL('https://mail.example.test/inbox'));
+	vi.stubGlobal('setjoinNative', {
+		version: 2, capabilities: metadataOnly ? ['mailDb', 'secureStore'] : ['secureStore'],
+		secureStore: { get: async () => '7' }, networkCost: async () => 'unmetered',
+		db: { wipe, isOpen: vi.fn(), query: vi.fn(), migrateStore: vi.fn(), transactionBatch: vi.fn() }
+	});
+	const auth = await import('$lib/stores/auth');
+	const ui = await import('$lib/stores/session');
+	const account = await import('./personalSession');
+	const { installWipeHandler } = await import('./wipe');
+	const { __handleRawMessage } = await import('$lib/jmap/websocket');
+	await expect(auth.checkAuth()).resolves.toBe(true);
+	await vi.waitFor(() => expect(get(ui.jmapSession)).not.toBeNull());
+	const before = Promise.withResolvers<void>();
+	const release = vi.fn();
+	const beforeWipe = vi.fn(async () => { await before.promise; return release; });
+	const postAck = vi.fn(async () => {});
+	const logout = vi.fn();
+	const dispose = installWipeHandler({ beforeWipe, logout, postAck, clearOfflineCache: wipe });
+	onTestFinished(() => {
+		dispose();
+		before.resolve();
+		auth.reset();
+	});
+	const match = async () => {
+		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 7 }));
+		await vi.waitFor(() => expect(beforeWipe).toHaveBeenCalledOnce());
+	};
+	return { auth, ui, account, probe, caps, leave, refresh, change, wipe, release, logout, postAck, match, before };
+}
+
+beforeEach(() => { vi.resetModules(); });
+afterEach(() => { vi.unstubAllGlobals(); });
+
+describe('authenticated device wipe', () => {
+	it.each(['success', '401', 'network failure'])('rejects a pre-wipe probe completing with %s', async mode => {
+		const f = await signedIn();
+		const delayed = Promise.withResolvers<Response>();
+		f.probe.mockReturnValueOnce(delayed.promise);
+		const pending = f.auth.checkAuth();
+		await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(2));
+		await f.match();
+		if (mode === 'network failure') delayed.reject(new Error('unavailable'));
+		else delayed.resolve(mode === '401' ? new Response(null, { status: 401 }) : Response.json(member));
+		await expect(pending).resolves.toBe(false);
+		expect(f.account.hasMailMember()).toBe(false);
+		expect(get(f.ui.jmapSession)).toBeNull();
+		await expect(f.auth.checkAuth()).resolves.toBe(false);
+		await f.auth.refreshSession();
+		expect(f.refresh).not.toHaveBeenCalled();
+		expect(f.probe).toHaveBeenCalledTimes(2);
+		expect(f.caps).toHaveBeenCalledOnce();
+		f.before.resolve();
+		await vi.waitFor(() => expect(f.release).toHaveBeenCalledOnce());
+		expect(f.wipe).toHaveBeenCalledExactlyOnceWith('mail');
+		expect(f.postAck).toHaveBeenCalledExactlyOnceWith(7);
+		expect(f.logout).toHaveBeenCalledOnce();
+	});
+
+	it('finishes a matched clear across an independent logout without trying to sign back in', async () => {
+		const f = await signedIn();
+		await f.match();
+		await f.auth.logout();
+		expect(get(f.auth.authenticated)).toBe(false);
+		await expect(f.auth.checkAuth()).resolves.toBe(false);
+		expect(f.probe).toHaveBeenCalledOnce();
+		f.before.resolve();
+		await vi.waitFor(() => expect(f.release).toHaveBeenCalledOnce());
+		expect(f.wipe).toHaveBeenCalledExactlyOnceWith('mail');
+		expect(f.postAck).not.toHaveBeenCalled();
+		expect(f.logout).not.toHaveBeenCalled();
+		await expect(f.auth.checkAuth()).resolves.toBe(true);
+		expect(f.probe).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['sign-in', 'hook'], ['impersonation', 'hook'],
+		['sign-in', 'IPC'], ['impersonation', 'IPC']
+	])('admits a new %s independently of the former user’s delayed %s', async (action, step) => {
+		const f = await signedIn();
+		const clear = Promise.withResolvers<void>();
+		if (step === 'IPC') f.wipe.mockReturnValueOnce(clear.promise);
+		await f.match();
+		if (step === 'IPC') {
+			f.before.resolve();
+			await vi.waitFor(() => expect(f.wipe).toHaveBeenCalledOnce());
+		}
+		await f.auth.logout();
+		if (action === 'sign-in') await f.auth.login('next@example.test', 'fixture');
+		else await f.auth.impersonateUser(22);
+		const admitted = get(f.auth.user);
+		const same = f.account.captureMailLogin();
+		f.before.resolve();
+		clear.resolve();
+		await vi.waitFor(() => expect(f.release).toHaveBeenCalledOnce());
+		expect(admitted?.userId).toBe(22);
+		expect(get(f.auth.authenticated)).toBe(true);
+		expect(get(f.auth.user)).toBe(admitted);
+		expect(get(f.auth.impersonating)).toBe(action === 'impersonation');
+		expect(same()).toBe(true);
+		expect(f.probe).toHaveBeenCalledTimes(2);
+		expect(f.wipe).toHaveBeenCalledTimes(step === 'IPC' ? 1 : 0);
+		expect(f.postAck).not.toHaveBeenCalled();
+		expect(f.logout).not.toHaveBeenCalled();
+	});
+
+	it('does not let an older logout reset a successful foreground sign-in', async () => {
+		const f = await signedIn();
+		const late = Promise.withResolvers<Response>();
+		f.leave.mockReturnValueOnce(late.promise);
+		const pending = f.auth.logout();
+		await vi.waitFor(() => expect(f.leave).toHaveBeenCalledOnce());
+		await f.auth.login('next@example.test', 'fixture');
+		const actor = get(f.auth.user);
+		late.resolve(new Response(null, { status: 204 }));
+		await pending;
+		expect(actor?.userId).toBe(22);
+		expect(get(f.auth.user)).toBe(actor);
+		expect(get(f.auth.authenticated)).toBe(true);
+		expect(get(f.auth.authResolution).state).toBe('authenticated');
+		expect(f.account.hasMailMember()).toBe(true);
+	});
+
+	it('ignores a credential-change callback that outlived the initiating login', async () => {
+		const f = await signedIn();
+		const late = Promise.withResolvers<Response>();
+		f.change.mockReturnValueOnce(late.promise);
+		const pending = f.auth.changePassword('prior-fixture', 'new-fixture');
+		await vi.waitFor(() => expect(f.change).toHaveBeenCalledOnce());
+		await f.auth.logout();
+		late.resolve(Response.json({ ok: true }));
+		await pending;
+		expect(f.probe).toHaveBeenCalledOnce();
+		expect(get(f.auth.authenticated)).toBe(false);
+	});
+
+	it('preserves the control session and a pending auth check when metadata policy retires', async () => {
+		const f = await signedIn(true);
+		const stillHere = f.account.captureMailLogin();
+		const proof = get(f.ui.metadataSession)!;
+		expect(proof.current()).toBe(true);
+		const delayed = Promise.withResolvers<Response>();
+		f.probe.mockReturnValueOnce(delayed.promise);
+		const next = f.auth.checkAuth();
+		await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(2));
+		f.account.revokeMailPolicy();
+		expect(get(f.ui.metadataSession)).toBeNull();
+		expect(f.account.captureMetadataMember()).toBeNull();
+		expect(proof.current()).toBe(false);
+		const valid = stillHere();
+		delayed.resolve(Response.json(member));
+		await expect(next).resolves.toBe(true);
+		await drainMicrotasks();
+		expect(valid).toBe(true);
+		expect(stillHere()).toBe(true);
+		expect(get(f.auth.authResolution).state).toBe('authenticated');
+		expect(get(f.auth.authInitializing)).toBe(false);
+		expect(f.caps).toHaveBeenCalledTimes(2);
+		expect(get(f.ui.metadataSession)?.current()).toBe(true);
+		expect(get(f.ui.metadataSession)).not.toBe(proof);
+		await f.match();
+		f.before.resolve();
+		await vi.waitFor(() => expect(f.logout).toHaveBeenCalledOnce());
+		expect(f.wipe).toHaveBeenCalledOnce();
+	});
+});

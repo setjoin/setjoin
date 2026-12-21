@@ -195,6 +195,27 @@ describe('personal mailbox admission', () => {
 		expect(lease.isCurrent()).toBe(false);
 	});
 
+	it.each(['guest', 'offline', 'impersonation', 'no mailbox', 'unclassified'])(
+		'retains the control login on a continuing %s check only', mode => {
+			const profile = {
+				...member, hasMailbox: mode !== 'no mailbox',
+				accountType: mode === 'guest' ? 'guest' as const : mode === 'unclassified' ? undefined : member.accountType
+			};
+			const update = () => updateMailIdentity({ ...profile }, mode !== 'offline', mode === 'impersonation');
+			update();
+			const original = captureMailLogin();
+			update();
+			expect(original()).toBe(true);
+			expect(get(personalLease)).toBeNull();
+			endMailLogin();
+			const retired = captureMailLogin();
+			update();
+			expect(original()).toBe(false);
+			expect(retired()).toBe(false);
+			expect(get(personalLease)).toBeNull();
+		}
+	);
+
 	it('does not reuse an open lease after the native database handle changes', async () => {
 		const lease = await admitted();
 		const native = window.setjoinNative!;
