@@ -57,9 +57,7 @@ class ExplainAuditUnitTests(unittest.TestCase):
         # V001 trg_message_tags_primary_sync puts the primary tag in folder_id.
         # The agent audit index instead starts with user_id.
         start, end = "2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z"
-        cases = self.mod.build_probes(
-            start, end, mailbox_id=41, tag_id=127, user_id=83
-        )
+        cases = self.mod.build_probes(start, end, mailbox_id=41, tag_id=127, user_id=83)
         by_table = {probe.table: probe.query_sql for probe in cases}
         self.assertEqual(len(cases), len(EXPECTED_PARTITIONED_TABLES))
         folder = by_table["messages"]
@@ -195,12 +193,17 @@ class ExplainAuditUnitTests(unittest.TestCase):
         perms = re.findall(r"(?m)^      ([\w-]+): (read|write|none)$", header)
         self.assertCountEqual(perms, [("contents", "read"), ("packages", "read")])
         self.assertIn("LANE_JOB_TAG: weekly-explain", header)
-        checkout, = (step for step in steps if "uses: actions/checkout@" in step)
+        (checkout,) = (step for step in steps if "uses: actions/checkout@" in step)
         self.assertIn("persist-credentials: false", checkout)
-        setup, = (step for step in steps if "uses: ./.github/actions/lane-setup" in step)
+        (setup,) = (
+            step for step in steps if "uses: ./.github/actions/lane-setup" in step
+        )
         self.assertIn("postgres: 'true'", setup)
-        run, = (step for step in steps if "bash scripts/load-test-schema.sh" in step)
+        (run,) = (step for step in steps if "bash scripts/load-test-schema.sh" in step)
         self.assertLess(steps.index(setup), steps.index(run))
+        (checks,) = (step for step in steps if "explain-audit.py --self-test" in step)
+        self.assertIn('--rows-per-table "$EXPLAIN_ROWS"', checks)
+        self.assertLess(steps.index(checks), steps.index(setup))
         self.assertIn("DB_HOST=127.0.0.1", run)
         self.assertIn('DB_PORT="$LANE_PG_PORT"', run)
         self.assertIn("DB_NAME=mailserver_e2e_explain_audit", run)
@@ -208,20 +211,24 @@ class ExplainAuditUnitTests(unittest.TestCase):
         self.assertNotIn("--dsn", run)
         self.assertNotIn("postgres:17", job)
         self.assertNotIn("$REPORT_DIR/dbload.log", run)
-        cleanup, = (step for step in steps if "docker rm " in step)
+        (cleanup,) = (step for step in steps if "docker rm " in step)
         self.assertIn("if: always()", cleanup)
         self.assertIn("LANE_PG_CONTAINER", cleanup)
         self.assertIn("setjoin-lane-pg-", cleanup)
         self.assertIn("setjoin-lane-run", cleanup)
         self.assertLess(cleanup.index("inspect"), cleanup.index("docker stop"))
         self.assertLess(cleanup.index("docker stop"), cleanup.index("docker rm "))
-        upload, = (step for step in steps if "uses: actions/upload-artifact@" in step)
+        (upload,) = (step for step in steps if "uses: actions/upload-artifact@" in step)
         self.assertIn("if: always()", upload)
         self.assertIn("if-no-files-found: error", upload)
         self.assertIn("retention-days: 14", upload)
         paths = upload.split("path: |\n", 1)[1]
         self.assertCountEqual(
-            [line.strip() for line in paths.splitlines() if line.startswith("            ")],
+            [
+                line.strip()
+                for line in paths.splitlines()
+                if line.startswith("            ")
+            ],
             [
                 "${{ runner.temp }}/explain-reports/explain-audit.json",
                 "${{ runner.temp }}/explain-reports/explain-audit.md",
