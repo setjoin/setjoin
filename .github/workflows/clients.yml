@@ -15,6 +15,8 @@ on:
       - 'webmail/src/lib/offline/**'
       - 'server/crates/domains/platform/testdata/toggle/registry-v275.json'
       - 'scripts/guards/check-clients-licenses.sh'
+      - 'scripts/server-rust-lane-tools.sh'
+      - 'server/deny.toml'
       - 'scripts/guards/check-native-contract-conformance.sh'
       - 'scripts/guards/native-contract-conformance.mjs'
       - 'scripts/guards/check-mam-lifecycle-conformance.sh'
@@ -32,6 +34,8 @@ on:
       - 'webmail/src/lib/offline/**'
       - 'server/crates/domains/platform/testdata/toggle/registry-v275.json'
       - 'scripts/guards/check-clients-licenses.sh'
+      - 'scripts/server-rust-lane-tools.sh'
+      - 'server/deny.toml'
       - 'scripts/guards/check-native-contract-conformance.sh'
       - 'scripts/guards/native-contract-conformance.mjs'
       - 'scripts/guards/check-mam-lifecycle-conformance.sh'
@@ -137,9 +141,16 @@ jobs:
         run: |
           npm ci
           npx svelte-kit sync
+      - name: Install the repository-pinned client policy tool
+        run: |
+          set -euo pipefail
+          export LANE_BIN_DIR="$RUNNER_TEMP/setjoin-client-tools"
+          bash scripts/server-rust-lane-tools.sh --cargo-deny-only
+          echo "$LANE_BIN_DIR" >> "$GITHUB_PATH"
       - name: Run client conformance & supply-chain guards
         run: |
           bash scripts/guards/check-native-contract-conformance.sh
           bash scripts/guards/check-mam-lifecycle-conformance.sh
           bash scripts/guards/check-cargo-supply-chain.sh
-          bash scripts/guards/check-clients-licenses.sh
+          bash scripts/guards/check-clients-licenses.sh --self-test
+          bash scripts/guards/check-clients-licenses.sh --require-tools

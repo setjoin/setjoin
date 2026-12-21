@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # CONTRACT: future-code-test-gates
-# Guard-the-guards check for the first testing-policy slice. It prevents the
-# Webmail coverage command from drifting back to plain Vitest locally or in CI,
-# and keeps policy/registry changes inside the workflow path filter.
+# Guard the Webmail, client policy and server test gates and their CI wiring.
 source "$(dirname "$0")/../_base.sh"
 set -euo pipefail
 
@@ -11,6 +9,7 @@ VERIFY_ALL="${TEST_GATE_VERIFY_ALL:-$ROOT/scripts/verify-all.sh}"
 ONBOARDING="${TEST_GATE_ONBOARDING:-$ROOT/scripts/dev/e2e-onboarding.sh}"
 PLAYWRIGHT_RUNNER="${TEST_GATE_PLAYWRIGHT_RUNNER:-$ROOT/scripts/ci/playwright-supported.sh}"
 WORKFLOW="${TEST_GATE_WORKFLOW:-$ROOT/.github/workflows/webmail.yml}"
+CLIENTS_WORKFLOW="${TEST_GATE_CLIENTS_WORKFLOW:-$ROOT/.github/workflows/clients.yml}"
 PACKAGE_JSON="${TEST_GATE_PACKAGE:-$ROOT/webmail/package.json}"
 VITE_CONFIG="${TEST_GATE_VITE:-$ROOT/webmail/vite.config.js}"
 PLAYWRIGHT_CONFIG="${TEST_GATE_PLAYWRIGHT:-$ROOT/webmail/playwright.config.ts}"
@@ -43,15 +42,64 @@ require_job_literal() {
     echo "test-gate-wiring: missing $label: $file" >&2
     return 1
   fi
-  if ! awk -v header="  ${job}:" -v literal="$literal" '
+  if ! awk -v header="  ${job}:" -v literal="$literal" -v command_step="${5:-}" '
     $0 == header { in_job = 1; next }
     in_job && $0 ~ /^  [[:alnum:]_-]+:$/ { exit }
+    in_job && command_step == "command-step" {
+      if (/^      - /) { step++; run = ($2 == "run:" && $3 ~ /^[|]/) }
+      if (/^        [^[:space:]#]/) run = ($1 == "run:" && $2 ~ /^[|]/)
+      if (!step || !run || !sub(/^          +/, "")) next
+      sub(/[[:space:]]+#.*$/, "")
+      sub(/[[:space:]]+$/, "")
+      if ($0 == literal) { found = 1; print step; exit }
+      next
+    }
     in_job && $0 !~ /^[[:space:]]*#/ && index($0, literal) { found = 1 }
     END { exit(found ? 0 : 1) }
   ' "$file"; then
     echo "test-gate-wiring: $label is missing required wiring in job $job: $literal" >&2
     return 1
   fi
+}
+
+# #797: GITHUB_PATH takes effect only in subsequent steps of the same job.
+# Require actual commands, not a mention in a step name or an optional scan.
+client_commands=(
+  'bash scripts/server-rust-lane-tools.sh --cargo-deny-only'
+  'echo "$LANE_BIN_DIR" >> "$GITHUB_PATH"'
+  'bash scripts/guards/check-clients-licenses.sh --self-test'
+  'bash scripts/guards/check-clients-licenses.sh --require-tools'
+)
+client_inputs=('scripts/server-rust-lane-tools.sh' 'server/deny.toml')
+
+require_clients_policy() {
+  local workflow="$1" event path required step
+  local -a steps=()
+  for required in "${client_commands[@]}"; do
+    step="$(require_job_literal "$workflow" clients-guards "$required" 'client licence policy' command-step)" || return 1
+    steps+=("$step")
+  done
+  if ((steps[0] != steps[1] || steps[1] >= steps[2] || steps[2] != steps[3])); then
+    echo 'test-gate-wiring: clients-guards must prepare cargo-deny and PATH in a step before both licence checks' >&2
+    return 1
+  fi
+  for event in push pull_request; do
+    for path in "${client_inputs[@]}"; do
+      if ! awk -v event="  $event:" -v path="$path" '
+        /^[^[:space:]#]/ { triggers = ($1 == "on:") }
+        /^  [^[:space:]#]/ { selected = ($0 == event); paths = 0 }
+        /^    [^[:space:]#]/ { paths = ($1 == "paths:") }
+        triggers && selected && paths && $1 == "-" {
+          gsub(/["\047]/, "", $2)
+          if ($2 == path) found = 1
+        }
+        END { exit(found ? 0 : 1) }
+      ' "$workflow"; then
+        echo "test-gate-wiring: clients $event paths missing $path" >&2
+        return 1
+      fi
+    done
+  done
 }
 
 forbid_unittest_skip_in_dir() {
@@ -85,6 +133,7 @@ forbid_silent_selftest_skip() {
 
 run_check() {
   local failed=0
+  require_clients_policy "$CLIENTS_WORKFLOW" || failed=1
   require_literal "$TEST_SH" 'npm run test:coverage' 'scripts/test.sh' || failed=1
   require_literal "$TEST_SH" 'run-guards.sh' 'scripts/test.sh structural guard manifest' || failed=1
   require_literal "$RUN_GUARDS" 'for g in "$ROOT"/scripts/guards/check-*.sh' 'run-guards filesystem manifest' || failed=1
@@ -176,6 +225,40 @@ if [[ "${1:-}" == "--self-test" ]]; then
   run_check >/dev/null
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
+  for required in "${client_commands[@]}"; do
+    # Retain the literal in a different job. Downgrade strict mode in place.
+    awk -v required="$required" '
+      index($0, required) { if (sub(/ --require-tools/, "")) print; next }
+      { print }
+      END { print "  other-job:\n    steps:\n      - name: Moved\n        run: |\n          " required }
+    ' "$CLIENTS_WORKFLOW" >"$tmp/clients.yml"
+    if require_clients_policy "$tmp/clients.yml" >/dev/null 2>&1; then
+      echo "test-gate-wiring self-test: accepted moved client command $required" >&2
+      exit 1
+    fi
+  done
+  # All four commands still exist in the right job, but PATH is exported too late.
+  awk -v publish="${client_commands[1]}" -v scan="${client_commands[2]}" '
+    index($0, publish) { delayed = $0; next }
+    index($0, scan) { print delayed }
+    { print }
+  ' "$CLIENTS_WORKFLOW" >"$tmp/clients.yml"
+  if require_clients_policy "$tmp/clients.yml" >/dev/null 2>&1; then
+    echo 'test-gate-wiring self-test: accepted late client PATH export' >&2
+    exit 1
+  fi
+  for event in push pull_request; do
+    for path in "${client_inputs[@]}"; do
+      awk -v event="  $event:" -v path="$path" '
+        /^  [^[:space:]#]/ { selected = ($0 == event) }
+        !(selected && index($0, path))
+      ' "$CLIENTS_WORKFLOW" >"$tmp/clients.yml"
+      if require_clients_policy "$tmp/clients.yml" >/dev/null 2>&1; then
+        echo "test-gate-wiring self-test: accepted missing clients $event path $path" >&2
+        exit 1
+      fi
+    done
+  done
   printf '#!/usr/bin/env bash\nnpm test\n' >"$tmp/test.sh"
   original_test_sh="$TEST_SH"
   TEST_SH="$tmp/test.sh"
