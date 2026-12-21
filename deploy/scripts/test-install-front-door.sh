@@ -7,14 +7,27 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 INSTALL="$ROOT/deploy/scripts/install.sh"
 SETJOIND_BIN="${1:-${SETJOIND_BIN:-}}"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/gofree-t13-front-door.XXXXXX")"
-pids=()
+helper_pid=
+cancelled=0
+stop_helper() {
+  if [[ -n $helper_pid ]] && jobs -pr | grep -Fxq -- "$helper_pid"; then
+    kill -TERM -- "$helper_pid" 2>/dev/null || true
+  fi
+}
+cancel() {
+  cancelled=$1
+  stop_helper
+}
 cleanup() {
-  local pid
-  for pid in "${pids[@]}"; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
-  rm -rf "$tmp"
+  local status=$?
+  trap '' INT TERM
+  if [[ -n $helper_pid ]]; then
+    stop_helper
+    wait "$helper_pid" || status=1
+  fi
+  rm -rf -- "$tmp" || status=1
+  if ((cancelled)); then status=$cancelled; fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -221,17 +234,21 @@ INSTALL_DIR="$FX/opt" SETJOINCTL_ALLOW_NON_ROOT=1 FRONT_DOOR_LOG="$tmp/systemctl
 grep -qx 'restart setjoind' "$tmp/systemctl.log" || fail "restart did not preserve socket handover"
 if grep -q '\.socket$' "$tmp/systemctl.log"; then fail "restart interrupted sockets"; fi
 if [ -n "$SETJOIND_BIN" ]; then
-  [ -x "$SETJOIND_BIN" ] || fail "server is not executable"
-  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-  env -i PATH="$PATH" GATEWAY_LISTEN="127.0.0.1:$port" GATEWAY_TRUSTED_PROXIES="$(config_env_value "$gw_env" GATEWAY_TRUSTED_PROXIES)" \
-    WORM_MODE= LLVM_PROFILE_FILE="$tmp/door-%p.profraw" "$SETJOIND_BIN" --subsystems=http >"$tmp/server.log" 2>&1 &
-  pids+=("$!")
-  for _ in $(seq 1 100); do
-    curl -fs --max-time 2 "http://127.0.0.1:$port/_gateway/healthz" >/dev/null && break
-    sleep 0.1
-  done
-  [ "$(curl -fs --max-time 2 "http://127.0.0.1:$port/_gateway/healthz")" = ok ] || fail "health failed"
-  [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/not-a-route")" = 404 ] || fail "unknown path forwarded"
+  [[ $(uname -s) == Linux ]] || fail "native HTTP check requires Linux procfs"
+  SETJOIND_BIN="$(realpath -e -- "$SETJOIND_BIN")" || fail "missing server binary"
+  [[ -f $SETJOIND_BIN && -x $SETJOIND_BIN ]] || fail "server is not an executable file"
+  proxies="$(config_env_value "$gw_env" GATEWAY_TRUSTED_PROXIES)"
+  trap 'cancel 130' INT
+  trap 'cancel 143' TERM
+  env -i PATH="$PATH" GATEWAY_TRUSTED_PROXIES="$proxies" WORM_MODE= LLVM_PROFILE_FILE="$tmp/door-%p.profraw" \
+    python3 -B "$ROOT/scripts/deploy/test-install-http.py" --binary="$SETJOIND_BIN" &
+  helper_pid=$!
+  # A signal may have arrived between launching the helper and recording $!.
+  if ((cancelled)); then exit "$cancelled"; fi
+  wait "$helper_pid"
+  helper_pid=
+  trap - INT TERM
+  if ((cancelled)); then exit "$cancelled"; fi
 fi
 if [ "${REQUIRE_SYSTEMD:-0}" = 1 ]; then
   [ -n "$SETJOIND_BIN" ] || fail "REQUIRE_SYSTEMD=1 needs setjoind"
