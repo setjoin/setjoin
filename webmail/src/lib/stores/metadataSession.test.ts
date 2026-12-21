@@ -202,6 +202,56 @@ describe('same-origin cursor discovery', () => {
 });
 
 describe('metadata-only lifecycle', () => {
+	// #756: a synchronous UI observer can replace a delivered response, but
+	// only a current authenticated discovery may publish cache authority.
+	it('finishes readiness when a subscriber replaces the session without transferring proof', async () => {
+		const { jmapSession, metadataSession, sessionResolved, loadSessionStore } = await start();
+		request.mockResolvedValueOnce(reply(discovery()));
+		let replacement: JmapSession | null = null;
+		const stop = jmapSession.subscribe(session => {
+			if (!session || replacement) return;
+			replacement = { ...session, state: 'replacement' };
+			jmapSession.set(replacement);
+		});
+		try {
+			await loadSessionStore();
+			expect(replacement).not.toBeNull();
+			expect(get(jmapSession)).toBe(replacement);
+			expect(get(metadataSession)).toBeNull();
+			expect(request).toHaveBeenCalledOnce();
+			expect(get(sessionResolved)).toBe(true);
+		} finally {
+			stop();
+		}
+	});
+
+	it('does not rediscover or complete the old request when credentials rotate during publication', async () => {
+		const { auth, jmapSession, metadataSession, sessionResolved, loadSessionStore } = await start();
+		const first = discovery();
+		const next = discovery();
+		request.mockResolvedValueOnce(reply(first)).mockResolvedValueOnce(reply(next));
+		let rotated = false;
+		const stop = jmapSession.subscribe(session => {
+			if (!session || rotated) return;
+			rotated = true;
+			auth.rotateMailCredentials();
+		});
+		try {
+			await loadSessionStore();
+			expect(rotated).toBe(true);
+			expect(request).toHaveBeenCalledOnce();
+			expect(get(jmapSession)).toBe(first);
+			expect(get(metadataSession)).toBeNull();
+			expect(get(sessionResolved)).toBe(false);
+		} finally {
+			stop();
+		}
+		await loadSessionStore();
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(get(metadataSession)?.session).toBe(next);
+		expect(get(sessionResolved)).toBe(true);
+	});
+
 	it('expires metadata immediately on mailbox loss, guest, account change, impersonation, wipe and logout', async () => {
 		const { auth, metadataSession, loadSessionStore } = await start();
 		for (const change of [

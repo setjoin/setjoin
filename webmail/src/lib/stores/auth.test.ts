@@ -470,6 +470,24 @@ describe('auth store', () => {
 	});
 
 	describe('logout', () => {
+		it('rejects checkAuth without a new identity request while logout is pending', async () => {
+			const pending = Promise.withResolvers<Response>();
+			const wire = vi.fn().mockReturnValueOnce(pending.promise)
+				.mockResolvedValue(Response.json({ is_admin: false, has_mailbox: true }));
+			vi.stubGlobal('fetch', wire);
+			const leaving = logout();
+			try {
+				await vi.waitFor(() => expect(wire).toHaveBeenCalledOnce());
+				await expect(checkAuth()).resolves.toBe(false);
+				expect(wire).toHaveBeenCalledOnce();
+				expect(hasMailMember()).toBe(false);
+			} finally {
+				pending.resolve(new Response(null, { status: 204 }));
+				await leaving;
+			}
+			expect(get(authResolution).state).toBe('anonymous');
+		});
+
 		it('revokes the personal login immediately, before the logout response', async () => {
 			const pending = Promise.withResolvers<Response>();
 			vi.stubGlobal('fetch', vi.fn().mockReturnValue(pending.promise));
