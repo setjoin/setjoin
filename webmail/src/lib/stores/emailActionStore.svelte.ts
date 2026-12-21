@@ -11,7 +11,7 @@
 // reaches it through the small `ActionHost` interface so the two stores stay
 // decoupled and the action store is unit-testable against a plain host object.
 
-import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { SvelteMap } from 'svelte/reactivity';
 import type { Email, Mailbox } from '$lib/types/jmap';
 import { httpRequest } from '$lib/http';
 import { captureMailLogin } from '$lib/offline/personalSession';
@@ -55,7 +55,7 @@ export interface ActionHost {
 
 /** The typed reading-pane / message-list mutation union. */
 export type EmailAction =
-	| { type: 'archive'; email: Email }
+	| { type: 'archive'; email: Email; threadId?: string }
 	| { type: 'trash'; email: Email }
 	| { type: 'snooze'; email: Email; date: Date }
 	| { type: 'mute'; email: Email }
@@ -68,7 +68,7 @@ export type EmailAction =
 	| { type: 'notSpam'; email: Email }
 	| { type: 'applyQuickStep'; email: Email; id: string }
 	| { type: 'recall'; email: Email }
-	| { type: 'sendReply'; email: Email; text: string; selfEmail: string }
+	| { type: 'sendReply'; email: Email; text: string; selfEmail: string; paneCurrent?: Current }
 	| { type: 'cancelScheduled'; emailId: string };
 
 /**
@@ -131,8 +131,7 @@ async function edit({ current, account }: Scope, update: Record<string, unknown>
 export class EmailActionStore {
 	#undoScopes = new WeakMap<Snapshot, Scope>();
 	#usedUndo = new WeakSet<Snapshot>();
-	#usedCancel = new SvelteSet<string>();
-	#replyScopes = new SvelteMap<string, Scope>();
+	#initialMailbox: Current;
 	#active = new SvelteMap<string, Current>();
 	#host: ActionHost;
 
@@ -141,6 +140,9 @@ export class EmailActionStore {
 
 	constructor(host: ActionHost) {
 		this.#host = host;
+		const login = captureMailLogin();
+		const account = host.accountOverride;
+		this.#initialMailbox = () => login() && host.accountOverride === account;
 	}
 
 	private get host(): ActionHost {
@@ -177,9 +179,6 @@ export class EmailActionStore {
 			const result = await this.perform(action, scope);
 			requireCurrent(scope.current);
 			if (result && 'emailId' in result) this.#undoScopes.set(result, scope);
-			if (result && 'reply' in result && result.reply.submissionId) {
-				this.#replyScopes.set(result.reply.submissionId, scope);
-			}
 			return result;
 		} catch (e) {
 			if (scope.account && scope.current() && sharedWriteDenied(e)) {
@@ -194,7 +193,7 @@ export class EmailActionStore {
 	private async perform(action: EmailAction, scope: Scope): Promise<DispatchResult> {
 		switch (action.type) {
 			case 'archive':
-				return await this.archive(scope, action.email);
+				return await this.archive(scope, action.email, action.threadId);
 			case 'trash':
 				return await this.trash(scope, action.email);
 			case 'snooze':
@@ -220,14 +219,14 @@ export class EmailActionStore {
 			case 'recall':
 				return { recall: await this.recall(scope, action.email) };
 			case 'sendReply':
-				return { reply: await this.sendReply(scope, action.email, action.text, action.selfEmail) };
+				return { reply: await this.sendReply(scope, action) };
 			case 'cancelScheduled':
 				return await this.cancelScheduled(scope, action.emailId);
 		}
 	}
 
 	/** Replay the inverse JMAP patch for a captured snapshot (the toast's Undo). */
-	async undo(snap: Snapshot): Promise<void> {
+	async undo(snap: Snapshot, onError?: (error: unknown) => void): Promise<void | PendingEdit> {
 		try {
 			if (this.#usedUndo.has(snap)) return;
 			this.#usedUndo.add(snap);
@@ -239,22 +238,22 @@ export class EmailActionStore {
 			} else if (snap.prevMailboxIds) {
 				update[snap.emailId] = { mailboxIds: snap.prevMailboxIds };
 			}
-			if (Object.keys(update).length && await edit(scope, update)) return;
+			if (Object.keys(update).length && await edit(scope, update)) {
+				if (scope.current()) return pendingEdit;
+				return;
+			}
 			requireCurrent(scope.current);
 			await this.host.loadEmails();
-		} catch {
-			/* best effort — the next reload reconciles */
+		} catch (error) {
+			if (this.#undoScopes.get(snap)?.current()) onError?.(error);
 		}
 	}
 
-	/** Cancel a previously submitted inline reply (the "Cancel" toast action). */
-	async cancelReply(submissionId: string): Promise<void> {
+	// The toast owns its one-shot guard and the original mailbox predicate.
+	// Direct calls without a toast remain limited to the store's initial scope.
+	async cancelReply(submissionId: string, allowed: Current = this.#initialMailbox): Promise<void> {
 		try {
-			if (this.#usedCancel.has(submissionId)) return;
-			this.#usedCancel.add(submissionId);
-			const scope = this.#replyScopes.get(submissionId) ?? this.capture(() => true);
-			requireCurrent(scope.current);
-			this.#replyScopes.delete(submissionId);
+			const scope = this.capture(allowed);
 			await emailSubmissionCancel(submissionId, scope.account);
 		} catch {
 			/* best effort */
@@ -263,17 +262,31 @@ export class EmailActionStore {
 
 	// ── Individual mutations ──
 
-	private async archive(scope: Scope, email: Email): Promise<Snapshot | PendingEdit> {
-		const prevMailboxIds = { ...(email.mailboxIds ?? {}) };
-		const filtered = stripLocationTags(prevMailboxIds, this.host.mailboxes);
-		await loadSession();
-		requireCurrent(scope.current);
-		if (await edit(scope, { [email.id]: { mailboxIds: filtered } })) return pendingEdit;
-		requireCurrent(scope.current);
-		this.clearIfSelected(email.id);
-		await this.host.loadEmails();
-		requireCurrent(scope.current);
-		return { emailId: email.id, prevMailboxIds };
+	private async archive(scope: Scope, email: Email, threadId?: string): Promise<Snapshot | PendingEdit | null> {
+		const locks = this.host.mutating;
+		const messages = threadId ? this.host.threads.get(threadId)?.emails : [email];
+		if (!messages?.length || (threadId && locks.has(threadId))) return null;
+		const update: Record<string, { mailboxIds: Record<string, boolean> }> = {};
+		const previous: Record<string, Record<string, boolean>> = {};
+		for (const message of messages) {
+			previous[message.id] = { ...message.mailboxIds };
+			update[message.id] = { mailboxIds: stripLocationTags(previous[message.id], this.host.mailboxes) };
+		}
+		if (threadId) locks.add(threadId);
+		try {
+			await loadSession();
+			if (await edit(scope, update)) return pendingEdit;
+			requireCurrent(scope.current);
+			const selected = this.host.selectedEmail;
+			if (selected && Object.hasOwn(update, selected.id)) this.clearIfSelected(selected.id);
+			await this.host.loadEmails();
+			requireCurrent(scope.current);
+			return threadId
+				? { emailId: email.id, threadPatch: previous }
+				: { emailId: email.id, prevMailboxIds: previous[email.id] };
+		} finally {
+			if (threadId) locks.delete(threadId);
+		}
 	}
 
 	private async trash(scope: Scope, email: Email): Promise<Snapshot | PendingEdit> {
@@ -536,7 +549,11 @@ export class EmailActionStore {
 		return { ok: res.ok, status: res.status, recalledCount };
 	}
 
-	private async sendReply(scope: Scope, email: Email, text: string, selfEmail: string): Promise<ReplyResult> {
+	private async sendReply(scope: Scope, action: Extract<EmailAction, { type: 'sendReply' }>): Promise<ReplyResult> {
+		const { email, text, selfEmail, paneCurrent } = action;
+		// A closed pane may not initiate a new submission. Once submitted,
+		// settle the original mailbox's receipt independently of selection.
+		const preparing = () => scope.current() && (paneCurrent?.() ?? true);
 		const toAddr = email.from?.[0]?.email || '';
 		const draftsMb = this.host.mailboxes.find((m) => m.role === 'drafts');
 		const subject = email.subject?.startsWith('Re:')
@@ -544,7 +561,7 @@ export class EmailActionStore {
 			: 'Re: ' + (email.subject || '');
 
 		await loadSession();
-		requireCurrent(scope.current);
+		requireCurrent(preparing);
 		const msg: Partial<Email> & Record<string, unknown> = {
 			mailboxIds: draftsMb ? { [draftsMb.id]: true } : {},
 			...(selfEmail ? { from: [{ email: selfEmail }] } : {}),
@@ -554,8 +571,8 @@ export class EmailActionStore {
 			bodyValues: { text: { value: text, partId: 'text' } },
 			textBody: [{ partId: 'text', type: 'text/plain' }],
 		};
-		const created = await emailSet({ 'reply-1': msg }, null, null, scope.account, { current: scope.current });
-		requireCurrent(scope.current);
+		const created = await emailSet({ 'reply-1': msg }, null, null, scope.account, { current: preparing });
+		requireCurrent(preparing);
 		if (created.kind === 'queued' && created.operation === 'create') {
 			return { submissionId: null, offline: true, queued: 'create' };
 		}
@@ -573,6 +590,7 @@ export class EmailActionStore {
 				onSendUndoWindowSeconds: 5,
 			},
 		}, scope.account, { current: scope.current });
+		if (submitted.kind === 'unknown') throw new MailWriteIssue('unknown');
 		requireCurrent(scope.current);
 		if (submitted.kind === 'queued' && submitted.operation === 'submission') {
 			return { submissionId: null, offline: true, queued: 'submission' };

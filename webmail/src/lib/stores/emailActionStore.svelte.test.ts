@@ -504,6 +504,26 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		expect(host.accessRevoked).toBe(true);
 	});
 
+	// setjoind's jmap_batch_delegate.rs returns the registered JMAP problem
+	// URN. An extension with similar wording does not prove a revoked grant.
+	it.each([
+		{ type: 'urn:ietf:params:jmap:error:forbidden', revoked: true },
+		{ type: 'urn:ietf:params:jmap:error:accountNotFound', revoked: true },
+		{ type: 'urn:other:error:forbidden', revoked: false },
+		{ type: 'urn:other:error:accountNotFound', revoked: false },
+		{ type: 'urn:ietf:params:jmap:error:forbiddenExtension', revoked: false },
+		{ type: 'urn:ietf:params:jmap:error:accountNotFound.extra', revoked: false },
+	])('checks the exact shared denial identity for $type', async ({ type, revoked }) => {
+		const target = em('e1');
+		const host = makeHost({ accountOverride: 'shared-1', selectedEmail: target });
+		const error = new JmapMethodError(type, 'forbidden');
+		emailSet.mockRejectedValueOnce(error);
+		await expect(new EmailActionStore(host).dispatch({ type: 'archive', email: target })).rejects.toBe(error);
+		expect(host.accessRevoked).toBe(revoked);
+		expect(host.selectedEmail).toBe(target);
+		expect(host.loadEmails).not.toHaveBeenCalled();
+	});
+
 	it('returns recall verdicts for non-ok, malformed, and empty responses', async () => {
 		const store = new EmailActionStore(makeHost() as never);
 		const fetchMock = vi.fn()

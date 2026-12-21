@@ -16,18 +16,16 @@
 	} from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import type { ComposeOpts } from '$lib/stores/compose';
-	import { emailSet } from '$lib/jmap/offline-client';
 	import { createTask } from '$lib/stores/tasks';
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
-	import { stripLocationTags } from '$lib/stores/tagHelpers';
 	import { selectionFromUrl, replyAllRecipients, resendPrefill } from '$lib/stores/inboxModel';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
 	import { captureMailLogin } from '$lib/offline/personalSession';
-	import { confirmedEdit, MailWriteIssue, requireCurrent, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
+	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import { EmailActionStore, sharedWriteDenied, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
@@ -489,10 +487,19 @@
 	// dispatch() performs the JMAP mutation and returns a Snapshot; the page owns
 	// the toast copy and, on Undo, replays the inverse patch via actionStore.undo.
 	function showUndoToast(message: string, snap: Snapshot) {
+		const current = workspace();
 		showToast(message, {
 			actionLabel: 'Undo',
-			onAction: () => actionStore.undo(snap),
+			onAction: async () => {
+				if (!current()) return;
+				const result = await actionStore.undo(snap, reportWriteFailure);
+				if (result && current()) showToast(t('mail.write_queued'));
+			},
 		});
+	}
+
+	function silentWrite(error: unknown) {
+		return error instanceof MailWriteIssue && (error.reason === 'stale' || error.reason === 'busy');
 	}
 
 	function reportWriteFailure(error: unknown) {
@@ -501,7 +508,7 @@
 			return;
 		}
 		if (error instanceof MailWriteIssue) {
-			if (error.reason === 'stale' || error.reason === 'busy') return;
+			if (silentWrite(error)) return;
 			if (error.reason === 'unknown') { store.error = t('mail.write_unknown'); return; }
 			if (error.reason === 'unavailable') { store.error = t('mail.write_offline'); return; }
 		}
@@ -521,7 +528,7 @@
 			}
 			accepted?.(result, current);
 		} catch (error) {
-			if (!current()) return;
+			if (!current() || silentWrite(error)) return;
 			if (action.type === 'recall') showToast(t('compose.recallFailed'));
 			else reportWriteFailure(error);
 		}
@@ -771,94 +778,62 @@
 	}
 
 	async function archiveThread(threadId: string) {
-		if (!guardMutate()) return;
-		const thread = store.threads.get(threadId);
-		if (!thread?.emails.length || store.mutating.has(threadId)) return;
-		const current = workspace();
-		const account = store.accountOverride;
-		if (!current()) return;
-		const update: Record<string, { mailboxIds: Record<string, boolean> }> = {};
-		const revert: typeof update = {};
-		for (const email of thread.emails) {
-			revert[email.id] = { mailboxIds: { ...email.mailboxIds } };
-			update[email.id] = { mailboxIds: stripLocationTags(email.mailboxIds || {}, store.mailboxes) };
-		}
-		async function apply(patch: typeof update) {
-			requireCurrent(current);
-			const result = await emailSet(null, patch, null, account, { current });
-			requireCurrent(current);
-			if (confirmedEdit(result, Object.keys(patch), account)) {
-				showToast(t('mail.write_queued'));
-				return false;
-			}
-			return true;
-		}
-		const locks = store.mutating;
-		locks.add(threadId);
-		try {
-			await loadSession();
-			if (!await apply(update) || !current()) return;
-			if (store.selectedEmail && update[store.selectedEmail.id]) store.selectedEmail = null;
-			await loadEmails();
-			if (!current()) return;
-			let used = false;
-			showToast('Conversation archived', {
-				actionLabel: 'Undo',
-				onAction: async () => {
-					if (used || !current()) return;
-					used = true;
-					try {
-						if (await apply(revert) && current()) await loadEmails();
-					} catch (error) {
-						if (current()) reportWriteFailure(error);
-					}
-				},
-			});
-		} catch (error) {
-			if (current()) reportWriteFailure(error);
-		} finally {
-			locks.delete(threadId);
-		}
+		const email = store.threads.get(threadId)?.emails[0];
+		if (!email) return;
+		await mutate({ type: 'archive', email, threadId }, undoable('Conversation archived'));
 	}
 
 	async function sendReply(text: string): Promise<ReplyOutcome> {
 		const email = store.selectedEmail;
 		const epoch = paneEpoch;
 		const owner = workspace(true);
-		const current = () => owner() && epoch === paneEpoch && store.selectedEmail?.id === email?.id;
-		if (!email || !text.trim() || !current()) return 'failed';
+		const paneCurrent = () => epoch === paneEpoch && store.selectedEmail?.id === email?.id;
+		const visible = () => owner() && paneCurrent();
+		if (!email || !text.trim() || !visible()) return 'failed';
 		try {
-			const result = await actionStore.dispatch({ type: 'sendReply', email, text, selfEmail: $user?.email || '' }, current);
-			if (!current()) return 'unknown';
+			const result = await actionStore.dispatch({
+				type: 'sendReply', email, text, selfEmail: $user?.email || '', paneCurrent,
+			}, owner);
 			if (!result || !('reply' in result)) return 'failed';
 			const reply = result.reply;
 			if (reply.queued === 'submission') {
-				showToast(t('mail.submission_queued'));
+				if (visible()) showToast(t('mail.submission_queued'));
 				return 'queued';
 			}
 			if (reply.queued === 'create') {
-				showToast(t('mail.draft_queued'));
+				if (visible()) showToast(t('mail.draft_queued'));
 				return 'draft';
 			}
 			if (reply.held) {
-				showToast(t('compose.messageHeld'));
+				if (visible()) showToast(t('compose.messageHeld'));
 				return 'held';
 			}
 			const submissionId = reply.submissionId;
 			if (!submissionId) return 'failed';
+			if (!visible()) return 'accepted';
+
+			// The Cancel action follows this accepted submission, not the row
+			// selected later. Releasing the toast also releases its closure.
+			let used = false;
 			showToast('Sending in 5s…', {
 				actionLabel: 'Cancel',
-				onAction: async () => { if (current()) await actionStore.cancelReply(submissionId); },
+				durationMs: 5000,
+				onAction: async () => {
+					if (used || !owner()) return;
+					used = true;
+					await actionStore.cancelReply(submissionId, owner);
+				},
 			});
 			return 'accepted';
 		} catch (error) {
-			if (!current()) return 'unknown';
 			if (error instanceof MailWriteIssue && error.reason === 'unknown') {
-				showToast(t('mail.write_unknown'));
+				if (visible()) showToast(t('mail.write_unknown'));
 				return 'unknown';
 			}
-			showToast(error instanceof MailWriteIssue && error.reason === 'unavailable'
-				? t('mail.write_offline') : t('mail.reply_failed'));
+			if (visible() && !silentWrite(error)) {
+				showToast(error instanceof MailWriteIssue && error.reason === 'unavailable'
+					? t('mail.write_offline') : t('mail.reply_failed'));
+			}
 			return 'failed';
 		}
 	}
@@ -880,28 +855,13 @@
 	// Move a row between the Focused and Other piles (V078). Optimistic + reload lives
 	// in the action store; the gateway also learns a per-sender override.
 	async function moveFocus(email: Email, focused: boolean) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		try {
-			await actionStore.dispatch({ type: 'focus', email, focused });
-			showToast(focused ? 'Moved to Focused' : 'Moved to Other');
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		await mutate({ type: 'focus', email, focused },
+			() => showToast(focused ? 'Moved to Focused' : 'Moved to Other'));
 	}
 
 	// Not-Spam (reading pane, Spam/Junk view): move the open message back to Inbox.
 	async function notSpam() {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		if (!store.selectedEmail) return;
-		try {
-			await actionStore.dispatch({ type: 'notSpam', email: store.selectedEmail });
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (store.selectedEmail) await mutate({ type: 'notSpam', email: store.selectedEmail });
 	}
 
 	// Cast a vote (X-Mailserver-Voting): a vote is just a reply to the sender carrying
