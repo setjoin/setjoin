@@ -1,10 +1,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, waitFor } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
+import { tick } from 'svelte';
+import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { setLocale } from '$lib/i18n';
 import { clearToasts, toasts } from '$lib/components/ui/toasts.svelte';
+import { beginMailTeardown, endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
+import type { WipeDeps } from '$lib/offline/wipe';
+import { RemindersStore } from '$lib/stores/reminders.svelte';
 
 const mockLogout = vi.fn<() => Promise<void>>();
+const watchWipe = vi.hoisted(() => vi.fn((_deps: WipeDeps) => vi.fn()));
+
+vi.mock('$lib/offline/wipe', async original => ({
+	...await original<typeof import('$lib/offline/wipe')>(),
+	installWipeHandler: watchWipe
+}));
 
 vi.mock('$lib/stores/auth', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/stores/auth')>();
@@ -14,7 +26,7 @@ vi.mock('$lib/stores/auth', async (importOriginal) => {
 	};
 });
 
-import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import Layout from './+layout.svelte';
 
 const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
@@ -61,5 +73,95 @@ describe('Layout doLogout error feedback (#693)', () => {
 			const alert = await findByRole('alert');
 			expect(alert).toHaveTextContent('无法退出登录。请重试。');
 		});
+	});
+});
+
+// #756. A matched cleanup can finish after teardown, but the old UI must
+// never navigate or clear impersonation for the authenticated successor.
+describe('Layout logout callback ownership', () => {
+	function signIn(id: number, acting: boolean) {
+		const account = {
+			userId: id, email: 'member-' + id + '@example.test', accountType: 'member' as const,
+			isAdmin: false, hasMailbox: true
+		};
+		updateMailIdentity(account, true, acting);
+		authResolution.set({ state: 'authenticated', attempt: id, user: account });
+		user.set(account);
+		authenticated.set(true);
+		impersonating.set(acting);
+		authInitializing.set(false);
+	}
+
+	beforeEach(() => {
+		clearToasts();
+		setLocale('en');
+		mockLogout.mockReset();
+		watchWipe.mockClear();
+		vi.mocked(goto).mockClear();
+		vi.spyOn(RemindersStore.prototype, 'load').mockResolvedValue(undefined);
+		mockPage.url.pathname = '/inbox';
+		mockPage.url.searchParams = new URLSearchParams();
+		mockPage.url.hash = '';
+	});
+
+	afterEach(() => {
+		endMailLogin();
+		authenticated.set(false);
+		user.set(null);
+		impersonating.set(false);
+		authResolution.set({ state: 'anonymous', attempt: 3, status: 401 });
+		clearToasts();
+		vi.restoreAllMocks();
+	});
+
+	it.each([
+		['sign out', 'current'], ['sign out', 'replaced'], ['sign out', 'late error'],
+		['device wipe', 'current'], ['device wipe', 'replaced'],
+		['impersonation exit', 'current'], ['impersonation exit', 'replaced']
+	] as const)('handles %s for a %s owner', async (entry, outcome) => {
+		const acting = entry === 'impersonation exit';
+		signIn(17, acting);
+		const response = Promise.withResolvers<void>();
+		mockLogout.mockImplementationOnce(() => {
+			const leaving = beginMailTeardown();
+			return response.promise.finally(leaving.release);
+		});
+		const view = render(Layout);
+		await tick();
+		if (entry === 'device wipe') {
+			expect(watchWipe).toHaveBeenCalledOnce();
+			const { logout } = watchWipe.mock.calls[0][0];
+			// The security-lane owner has already matched its target and retired
+			// the old access by the time it calls the layout's logout callback.
+			endMailLogin();
+			await tick();
+			logout();
+		} else if (acting) {
+			await fireEvent.click(view.getByRole('button', { name: 'Exit' }));
+		} else {
+			await fireEvent.click(view.getByLabelText('Sign out'));
+		}
+		expect(mockLogout).toHaveBeenCalledOnce();
+		const pending = mockLogout.mock.results[0].value as Promise<void>;
+		if (outcome !== 'current') signIn(18, acting);
+		await tick();
+		expect(goto).not.toHaveBeenCalled();
+		if (outcome === 'late error') response.reject(new Error('sign out unavailable'));
+		else response.resolve();
+		await pending.catch(() => undefined);
+		await tick();
+
+		if (outcome === 'current') {
+			const destination = entry === 'device wipe' ? '/security-event?reason=remote-wipe' : '/';
+			expect(goto).toHaveBeenCalledExactlyOnceWith(destination);
+			expect(get(impersonating)).toBe(false);
+		} else {
+			expect(goto).not.toHaveBeenCalled();
+			expect(get(user)?.userId).toBe(18);
+			expect(get(impersonating)).toBe(acting);
+			if (acting) expect(view.getByRole('button', { name: 'Exit' })).toBeVisible();
+		}
+		expect(toasts.some(item => item.variant === 'danger')).toBe(false);
+		expect(view.queryByText('Could not sign out. Please try again.')).toBeNull();
 	});
 });
