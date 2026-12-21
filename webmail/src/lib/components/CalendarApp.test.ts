@@ -194,6 +194,7 @@ describe('CalendarApp', () => {
 		it('uses the chosen target once and displays the returned counts', async () => {
 			const read = Promise.withResolvers<string>();
 			const result = Promise.withResolvers<{ imported: number; skipped: number }>();
+			const refresh = Promise.withResolvers<void>();
 			vi.mocked(importEvents).mockReturnValueOnce(result.promise);
 			const { dialog, input, target, strategy, submit, form } = await prepareImport(() => read.promise);
 			try {
@@ -207,13 +208,18 @@ describe('CalendarApp', () => {
 				await waitFor(() => expect(importEvents).toHaveBeenCalledWith(home.id, 'calendar data', 'rename'));
 				expect(submit).toBeDisabled();
 				await fireEvent.submit(form);
+				vi.mocked(calendarEvents.load).mockReturnValueOnce(refresh.promise);
 				result.resolve({ imported: 3, skipped: 1 });
 				expect(await dialog.findByText('3 imported, 1 skipped.')).toBeVisible();
+				expect(submit).toBeDisabled();
+				await fireEvent.submit(form);
+				refresh.resolve();
+				await waitFor(() => expect(submit).toBeEnabled());
 				expect(importEvents).toHaveBeenCalledOnce();
-				expect(submit).toBeEnabled();
 			} finally {
 				read.resolve('calendar data');
 				result.resolve({ imported: 3, skipped: 1 });
+				refresh.resolve();
 			}
 		});
 
