@@ -5,6 +5,7 @@ import type { JmapMethodResponse } from '$lib/types/jmap';
 
 export type Current = () => boolean;
 export type ReplyOutcome = 'accepted' | 'held' | 'queued' | 'draft' | 'unknown' | 'failed';
+export type DraftOutcome = 'saved' | 'skipped' | 'unknown' | 'failed';
 export const pendingEdit = { pending: true } as const;
 export type PendingEdit = typeof pendingEdit;
 
@@ -131,7 +132,7 @@ export function beginSend(key: string, aliases: readonly string[] = [], state: '
 		keys.add(id);
 		active.set(id, ticket);
 	};
-	const finish = (outcome: ReplyOutcome | 'saved') => {
+	const finish = (outcome: ReplyOutcome | DraftOutcome) => {
 		// Publish one immutable result so even a reopened editor observes it.
 		// Draft-only quick replies have no server draft to guard on reopen.
 		const pending: Ticket | null = current() &&

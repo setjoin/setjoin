@@ -44,7 +44,7 @@ import { get } from 'svelte/store';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
 import { captureMailLogin } from '$lib/offline/personalSession';
-import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current } from './mailWrite';
+import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
 import { isJmapMethodError, galSearch, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
@@ -476,13 +476,17 @@ export class ComposeStore {
 				emailId = next.messageId;
 			} else {
 				const created = await emailSet({ 'email-1': msg }, null, null, account, { current });
-				requireCurrent(current);
-				if (created.kind === 'queued' && created.operation === 'create') throw new MailWriteIssue('draft');
+				// A late ambiguous receipt must still block a retry. Verify the
+				// receipt first, then recheck the editor before any side effects.
+				if (created.kind === 'queued' && created.operation === 'create') {
+					throw new MailWriteIssue(current() ? 'draft' : 'unknown');
+				}
 				if (!created.kind) throw new MailWriteIssue('unavailable');
 				if (created.kind !== 'online') throw new MailWriteIssue('unknown');
 				checkAccount(created.response, account);
 				emailId = createdItem(created.response, 'email-1', 'Failed to create email').id;
 				if (emailId === draft) throw new MailWriteIssue('unknown');
+				requireCurrent(current);
 				staged = emailId;
 			}
 
@@ -493,9 +497,8 @@ export class ComposeStore {
 			try {
 				requireCurrent(current);
 				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, { current });
-				if (sent.kind === 'unknown' || (sent.kind === 'queued' && !current())) throw new MailWriteIssue('unknown');
-				requireCurrent(current);
 				if (sent.kind === 'queued' && sent.operation === 'submission') {
+					if (!current()) throw new MailWriteIssue('unknown');
 					this.pendingStageId = emailId;
 					this.pendingDelivery = 'queued';
 					return { emailId, queued: true };
@@ -506,9 +509,10 @@ export class ComposeStore {
 				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission',
 					entry => new SubmissionMarkerError(entry.type, entry.addresses));
 				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
+				requireCurrent(current);
 				held = receipt.heldForApproval === true;
 			} catch (error) {
-				if (staged && (error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
+				if (staged && current() && (error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
 					await this.#cleanup(staged, account, current, 2);
 				}
 				throw error;
@@ -1058,10 +1062,10 @@ export class ComposeStore {
 		userEmail = '',
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
-	) {
-		if (!this.subject && !this.getBodyText(editor) && !this.to) return;
+	): Promise<DraftOutcome> {
+		if (!this.subject && !this.getBodyText(editor) && !this.to) return 'skipped';
 		if (this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
-			this.sharedDraftReadOnly || !allowed()) return;
+			this.sharedDraftReadOnly || !allowed()) return 'skipped';
 		const { current, account, ticket, draft, shared, setDraft } = this.#captureWrite(allowed);
 		this.draftSaving = true;
 		this.draftSaved = this.draftSaveError = false;
@@ -1080,11 +1084,11 @@ export class ComposeStore {
 				// Never queue a destroy-before-create replacement. Only a proven
 				// replacement may trigger separate cleanup of the captured old ID.
 				const result = await emailSet({ 'draft-1': msg }, null, null, account, { onlineOnly: true, current });
-				requireCurrent(current);
 				if (result.kind === 'unknown') throw new MailWriteIssue('unknown');
 				if (result.kind !== 'online') throw new MailWriteIssue('unavailable');
 				checkAccount(result.response, account);
 				const id = createdItem(result.response, 'draft-1', 'Failed to save draft').id;
+				requireCurrent(current);
 				trackDraft?.(id);
 				let session: MailDraftSession | null = null;
 				if (account && this.sharedDraftsEnabled) {
@@ -1103,15 +1107,20 @@ export class ComposeStore {
 			this.sharedDraftConflict = false;
 			this.draftSaved = true;
 			this.#draftSavedTimer = setTimeout(() => { if (current()) this.draftSaved = false; }, 2000);
+			return 'saved';
 		} catch (error) {
-			if (!current()) return;
-			if (error instanceof MailWriteIssue && error.reason === 'unknown') this.pendingDelivery = 'unknown';
+			// Settle the original ticket even if this revision can no longer
+			// update the editor or its banners.
+			const outcome = error instanceof MailWriteIssue && error.reason === 'unknown' ? 'unknown' : 'failed';
+			if (!current()) return outcome;
+			if (outcome === 'unknown') this.pendingDelivery = 'unknown';
 			if (account && this.sharedDraftsEnabled && shared) {
 				this.sharedDraftReadOnly = true;
 				this.sharedDraftConflict = true;
 			}
 			this.draftSaveError = true;
 			this.#draftSaveErrorTimer = setTimeout(() => { if (current()) this.draftSaveError = false; }, 3000);
+			return outcome;
 		} finally {
 			if (this.#activeWrite === ticket) {
 				this.#activeWrite = null;

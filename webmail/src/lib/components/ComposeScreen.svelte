@@ -7,7 +7,7 @@
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
 	import { captureMailLogin } from '$lib/offline/personalSession';
-	import { beginSend, MailWriteIssue, sendState, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
+	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
@@ -169,12 +169,24 @@
 	const sharedAliasToken = (accountId: string, email: string) =>
 		`s:${accountId}:alias:${encodeURIComponent(email)}`;
 
-	function handleFromSelectChange() {
+	function canSelectAccount(account: string | null) {
+		return account === compose.sharedAccountId ||
+			(!compose.editingDraftId && !compose.sharedDraftSession && !writeBlocked);
+	}
+
+	function handleFromSelectChange(select: HTMLSelectElement) {
+		const v = select.value;
+		// A sender alias may change within a mailbox. Never transfer a draft
+		// ID, lease or outstanding operation to another mailbox via From.
+		if (!v || !canSelectAccount(v.startsWith('s:') ? v.split(':')[1] : null)) {
+			select.value = fromSelectValue;
+			return;
+		}
+		fromSelectValue = v;
 		// An explicit sender change also retires the prior Undo and delayed
 		// close, even when the user immediately switches back to the same From.
 		edited();
 		compose.invalidateHydration();
-		const v = fromSelectValue;
 		if (v === 'own') {
 			compose.fromEmail = userEmail;
 			compose.sharedAccountId = null;
@@ -843,10 +855,11 @@
 		if (writeBlocked || !current()) return;
 		const write = beginWrite('saving');
 		if (!write) return;
+		let outcome: DraftOutcome = 'failed';
 		try {
-			await compose.saveDraft(editorRef, userEmail, current, write.trackDraft);
+			outcome = await compose.saveDraft(editorRef, userEmail, current, write.trackDraft);
 		} finally {
-			write.finish(compose.pendingDelivery === 'unknown' ? 'unknown' : compose.draftSaved ? 'saved' : 'failed');
+			write.finish(outcome);
 		}
 	}
 
@@ -1035,6 +1048,7 @@
 		showMore = false; scheduleMode = 'now';
 		showSignatureMenu = false; showTemplateMenu = false; attachmentWarningShown = false;
 		fromSelectValue = 'own';
+		compose.fromEmail = userEmail;
 		editorRef?.clearContent();
 	}
 
@@ -1288,24 +1302,25 @@
 
 				<div class="cp-field">
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>
-					<select id={`${uid}-from`} class="cp-input cp-input--select" bind:value={fromSelectValue} onchange={handleFromSelectChange}>
-						<option value="own">{userEmail}</option>
+					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue}
+						onchange={(event) => handleFromSelectChange(event.currentTarget)}>
+						<option value="own" disabled={!canSelectAccount(null)}>{userEmail}</option>
 						{#each delegates as d, i (`${d.email}-${i}`)}
-							<option value={'d:' + d.email}>{d.name ? `${d.name} <${d.email}>` : d.email}</option>
+							<option value={'d:' + d.email} disabled={!canSelectAccount(null)}>{d.name ? `${d.name} <${d.email}>` : d.email}</option>
 						{/each}
 						{#each aliases as a, i (`${a.email}-${i}`)}
-							<option value={'a:' + a.email}>{a.email}</option>
+							<option value={'a:' + a.email} disabled={!canSelectAccount(null)}>{a.email}</option>
 						{/each}
 						<!-- #13 shared-mailbox use-surface: send-as / on-behalf-of rows for
 						     every MAIL-delegated mailbox with a send grant. -->
 						{#each sendAsShared as acct (acct.id)}
-							<option value={'s:' + acct.id + ':as'}>{acct.name}</option>
+							<option value={'s:' + acct.id + ':as'} disabled={!canSelectAccount(acct.id)}>{acct.name}</option>
 							{#each acct.sendAsAliases as alias, i (`${alias}-${i}`)}
-								<option value={sharedAliasToken(acct.id, alias)}>{alias}</option>
+								<option value={sharedAliasToken(acct.id, alias)} disabled={!canSelectAccount(acct.id)}>{alias}</option>
 							{/each}
 						{/each}
 						{#each onBehalfShared as acct (acct.id)}
-							<option value={'s:' + acct.id + ':onbehalf'}>{t('compose.on_behalf_of', { name: acct.name })}</option>
+							<option value={'s:' + acct.id + ':onbehalf'} disabled={!canSelectAccount(acct.id)}>{t('compose.on_behalf_of', { name: acct.name })}</option>
 						{/each}
 					</select>
 					<svg class="cp-select-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
