@@ -6,7 +6,8 @@ import {
 	discoverDesktopSession, mailLoginGeneration, metadataCredentialRevision
 } from '$lib/offline/personalSession';
 import { metadataOnlyHost } from '$lib/offline/metadataBridge';
-import { parsePreviewProjection, type E5PreviewProjection } from '$lib/offline/e5AdminPreview';
+import type { E5PreviewProjection } from '$lib/offline/e5AdminPreview';
+import { projectMetadataDiscovery } from '$lib/offline/metadataDiscovery';
 import { explicitlyEnabledApps } from '$lib/types/jmap';
 import type { AppId, EffectiveCapabilities, JmapSession } from '$lib/types/jmap';
 import { APP_ORDER, APP_PATHS } from '$lib/nav/navConfig';
@@ -107,58 +108,20 @@ export const firstEnabledApp = derived(effectiveCaps, ($c): string => {
 
 export const sodMode = derived(jmapSession, ($s): boolean => $s?.dengbao?.sodMode ?? false);
 
-const MAIL = 'urn:ietf:params:jmap:mail';
-const MAX_DAYS = 100_000_000;
-
-function personalPrimary(session: JmapSession): string | null {
-	const id = session.primaryAccounts?.[MAIL];
-	if (typeof id !== 'string' || id.length > 19 || !/^[1-9][0-9]*$/.test(id) ||
-		BigInt(id) > 9223372036854775807n || !Object.hasOwn(session, 'primaryAccounts') ||
-		!Object.hasOwn(session.primaryAccounts, MAIL) || !Object.hasOwn(session, 'accounts') ||
-		!session.accounts || !Object.hasOwn(session.accounts, id) ||
-		session.accounts[id]?.isPersonal !== true || !Object.hasOwn(session.accounts[id], 'isPersonal')) return null;
-	return id;
-}
-
-// Only the response returned by this module's authenticated request reaches
-// this function. Reject aliases rather than normalizing an untrusted endpoint.
 function metadataProof(
 	session: JmapSession, member: (username?: unknown) => boolean, latest: () => boolean
 ): MetadataSession | null {
-	const { apiUrl, username, primaryAccounts, accounts, isGuest, effectiveCapabilities: caps } = session;
+	if (!member(session.username)) return null;
 	const origin = location.origin;
-	if (apiUrl !== '/jmap' && !(location.protocol === 'https:' && apiUrl === origin + '/jmap')) return null;
-	const hasUsername = Object.hasOwn(session, 'username');
-	if (hasUsername && typeof username !== 'string') return null;
-	const primary = personalPrimary(session);
-	if (!primary || !member(username) || (isGuest !== undefined && isGuest !== false) ||
-		caps?.apps?.mail !== true || !Object.hasOwn(caps.apps, 'mail')) return null;
-	const raw = caps.offline;
-	const policy = parsePreviewProjection(raw);
-	if (!policy?.allowed || policy.approvalState !== 'approved' ||
-		!Number.isSafeInteger(policy.maxOfflineDays) || policy.maxOfflineDays <= 0 ||
-		policy.maxOfflineDays > MAX_DAYS ||
-		!Number.isFinite(new Date(Date.now() - policy.maxOfflineDays * 86_400_000).getTime())) return null;
-	const mailboxId = primary;
-	const account = accounts[mailboxId];
-	const apps = caps.apps;
-	const policyBytes = JSON.stringify(raw);
-	Object.freeze(policy.requested);
-	Object.freeze(policy.effective);
-	for (const source of Object.values(policy.sources)) Object.freeze(source);
-	Object.freeze(policy.sources);
-	Object.freeze(policy);
+	const projection = projectMetadataDiscovery(session, location, Date.now());
+	if (!projection) return null;
+	const { mailboxId, policy, intact } = projection;
 
 	function current(): boolean {
 		if (published !== proof) return false;
 		try {
 			if (latest() && get(jmapSession) === session && member(session.username) &&
-				location.origin === origin && session.apiUrl === apiUrl && session.username === username &&
-				session.isGuest === isGuest && Object.hasOwn(session, 'username') === hasUsername &&
-				session.primaryAccounts === primaryAccounts && session.accounts === accounts &&
-				accounts[mailboxId] === account && personalPrimary(session) === mailboxId &&
-				session.effectiveCapabilities === caps && caps?.apps === apps && apps.mail === true &&
-				session.effectiveCapabilities?.offline === raw && JSON.stringify(raw) === policyBytes) return true;
+				location.origin === origin && intact()) return true;
 		} catch {
 			// A malformed or replaced projection must never be reused.
 		}
@@ -244,11 +207,12 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			if (!current() || !session || typeof session !== 'object' || Array.isArray(session)) return;
 			const proof = metadataProof(session, member, current);
 			if (!current()) return;
+			didPublish = true;
 			uiSession.set(session);
 			if (proof && current() && get(jmapSession) === session) {
 				stopCredentials = metadataCredentialRevision.subscribe(invalidateMetadata);
 				published = proof;
-				metadata.set(proof);
+				if (proof.current()) metadata.set(proof);
 			}
 			return;
 		}
