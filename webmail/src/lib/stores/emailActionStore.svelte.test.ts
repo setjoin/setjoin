@@ -504,6 +504,27 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		expect(host.accessRevoked).toBe(true);
 	});
 
+	it.each([
+		['forbidden', 'forbidden', true],
+		['accountNotFound', 'accountNotFound', true],
+		['notFound', 'notFound', false],
+		['forbidden', 'notFound', false]
+	] as const)('handles a complete thread refusal (%s, %s) under the original grant', async (first, second, revoked) => {
+		const email = em('e1', { threadId: 'thread' });
+		const host = makeHost({ accountOverride: 'shared-1', selectedEmail: email });
+		host.threads.set('thread', { emails: [email, em('e2', { threadId: 'thread' })] });
+		emailSet.mockResolvedValueOnce({
+			kind: 'online', response: { accountId: 'shared-1', notUpdated: { e1: { type: first }, e2: { type: second } } }
+		});
+		await expect(new EmailActionStore(host).dispatch({
+			type: 'archive', email, threadId: 'thread'
+		})).rejects.toMatchObject({ reason: first === second ? 'rejected' : 'unknown' });
+		expect(host.accessRevoked).toBe(revoked);
+		expect(host.selectedEmail).toBe(email);
+		expect(host.mutating.size).toBe(0);
+		expect(host.loadEmails).not.toHaveBeenCalled();
+	});
+
 	// setjoind's jmap_batch_delegate.rs returns the registered JMAP problem
 	// URN. An extension with similar wording does not prove a revoked grant.
 	it.each([

@@ -70,7 +70,23 @@ describe('mail write receipts', () => {
 		expect(issue(() => create({ created: {}, notCreated: { a: denied } }))).toMatchObject(expected);
 	});
 
+	// JMAP Set returns a result per key. A thread is refused as a whole
+	// only when every requested operation has the same definite outcome.
+	it.each(['forbidden', 'accountNotFound', 'notFound'])('preserves every matching refusal of type %s', type => {
+		const notUpdated = { a: { type }, b: { type, description: 'private context' } };
+		for (const ids of [['a', 'b'], ['b', 'a']]) {
+			const failure = issue(() => edit({ notUpdated, updated: {} }, ids));
+			expect(failure).toMatchObject({ reason: 'rejected', code: type });
+			expect(failure.message).not.toContain('private context');
+		}
+	});
+
 	it.each([
+		{ notUpdated: { a: denied, b: { type: 'notFound' } } },
+		{ notUpdated: { a: denied, b: { ...denied, description: [] } } },
+		{ notUpdated: { a: denied, b: { ...denied, addresses: [1] } } },
+		{ notUpdated: { a: denied, b: { type: ' ' } } },
+		{ notUpdated: { a: denied, other: denied } },
 		{ updated: { a: null }, notUpdated: { a: denied } },
 		{ updated: { b: null }, notUpdated: { a: denied } },
 		{ notUpdated: { a: denied } },
