@@ -256,9 +256,12 @@ without blocking pull requests or `merge_group`:
 4. **Synthetic-volume PostgreSQL `EXPLAIN` audit (`scripts/ci/explain-audit.py`):**
    seeds synthetic rows (`ANALYZE`) into a disposable PostgreSQL 17 database and
    verifies partition pruning and index usage (zero unexpected `Seq Scan`) across
-   all 7 partitioned tables (`messages`, `audit_log`, `auth_attempts`,
-   `mailbox_audit_log`, `message_tags`, `message_trace`, `login_events`), backed
-   by deterministic unit tests in `scripts/ci/test-explain-audit.py`.
+   all eight partitioned tables (`messages`, `message_tags`, `audit_log`,
+   `agent_audit_log`, `mailbox_audit_log`, `auth_attempts`, `message_trace` and
+   `login_events`). Each probe must match a fixture in the current UTC month.
+   Missing or duplicate probes and unrecognized parents fail the report.
+   [Runner requirements](../../.github/CI-RUNNERS.md#weekly-database-plans)
+   and `scripts/ci/test-explain-audit.py` cover setup and negative controls.
 
 Repository files can define and exercise checks, but required-check settings on
 the hosting platform are an external administrative action and must be verified

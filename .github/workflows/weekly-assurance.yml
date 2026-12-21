@@ -384,10 +384,14 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      packages: read
     env:
       EXPLAIN_ROWS: ${{ inputs.explain_rows || '5000' }}
+      LANE_JOB_TAG: weekly-explain
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -399,59 +403,78 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq postgresql-client
           }
-          python3 scripts/ci/explain-audit.py --self-test
+          python3 scripts/ci/explain-audit.py --self-test --rows-per-table "$EXPLAIN_ROWS"
+      - uses: ./.github/actions/lane-setup
+        with:
+          postgres: 'true'
       - name: Run synthetic-volume PostgreSQL EXPLAIN audit
         run: |
           set -euo pipefail
-          REPORT_DIR="${{ runner.temp }}/explain-reports"
+          : "${LANE_PG_PORT:?Missing lane port}" "${PGPASSWORD:?Missing lane authentication}"
+          REPORT_DIR="$RUNNER_TEMP/explain-reports"
+          DB_LOG="$RUNNER_TEMP/dbload.log"
           mkdir -p "$REPORT_DIR"
-          PG_PORT=25433
-          PG_CONT="setjoin-weekly-explain-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          PG_PW="$(openssl rand -hex 24)"
-          echo "::add-mask::$PG_PW"
-
-          cleanup() {
-            docker rm -f "$PG_CONT" >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-
-          export POSTGRES_PASSWORD="$PG_PW"
-          docker run -d --name "$PG_CONT" \
-            -e POSTGRES_USER=postgres \
-            -e POSTGRES_PASSWORD \
-            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
-            -e POSTGRES_INITDB_ARGS='--auth-host=scram-sha-256' \
-            -p "127.0.0.1:${PG_PORT}:5432" \
-            postgres:17 \
-            -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
-
-          for _ in $(seq 1 30); do
-            docker exec "$PG_CONT" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
-            sleep 1
-          done
-
-          export PGPASSWORD="$PG_PW"
           export DB_HOST=127.0.0.1
-          export DB_PORT="$PG_PORT"
+          export DB_PORT="$LANE_PG_PORT"
           export DB_USER=postgres
+          export PGUSER=postgres
           export DB_NAME=mailserver_e2e_explain_audit
-          bash scripts/load-test-schema.sh > "$REPORT_DIR/dbload.log" 2>&1
+          if ! bash scripts/load-test-schema.sh > "$DB_LOG" 2>&1; then
+            if grep -Fq 'extension "pgtap" is not available' "$DB_LOG"; then
+              echo "::error::PostgreSQL schema loading failed because pgTAP is unavailable."
+            else
+              echo "::error::PostgreSQL schema loading failed."
+            fi
+            exit 1
+          fi
 
-          AUDIT_DSN="postgres://postgres:${PG_PW}@127.0.0.1:${PG_PORT}/mailserver_e2e_explain_audit?sslmode=disable"
+          export TEST_DB_DSN="postgres://${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=disable"
           python3 scripts/ci/explain-audit.py \
-            --dsn "$AUDIT_DSN" \
             --rows-per-table "$EXPLAIN_ROWS" \
             --json-out "$REPORT_DIR/explain-audit.json" \
-            --summary-out "$REPORT_DIR/explain-audit.md"
+            --summary-out "$REPORT_DIR/explain-audit.md" > "$RUNNER_TEMP/explain-audit.log" 2>&1 || {
+              status=$?
+              echo "::error::PostgreSQL EXPLAIN audit failed."
+              exit "$status"
+            }
+          test -s "$REPORT_DIR/explain-audit.json"
+          test -s "$REPORT_DIR/explain-audit.md"
+      - name: Remove this run's PostgreSQL container
+        if: always()
+        run: |
+          set -euo pipefail
+          [[ -n "${LANE_PG_CONTAINER:-}" ]] || exit 0
+          expected="setjoin-lane-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-weekly-explain"
+          if [[ "$LANE_PG_CONTAINER" != "$expected" ]]; then
+            echo "::error::Unexpected PostgreSQL container name. Refusing cleanup."
+            exit 1
+          fi
+          container_id="$(docker container ls -a --no-trunc --filter "name=^/${expected}$" --format '{{.ID}}')"
+          [[ -n "$container_id" ]] || exit 0
+          [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]
+          owner="$(docker container inspect --format '{{.Name}} {{ index .Config.Labels "setjoin-lane-run" }}' "$container_id")"
+          if [[ "$owner" != "/${expected} ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" ]]; then
+            echo "::error::PostgreSQL container ownership mismatch. Refusing cleanup."
+            exit 1
+          fi
+          docker stop "$container_id" >/dev/null
+          docker rm "$container_id" >/dev/null
       - name: Write step summary
         if: always()
         run: |
-          cat "${{ runner.temp }}/explain-reports/explain-audit.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || \
+          summary="$RUNNER_TEMP/explain-reports/explain-audit.md"
+          if [[ -s "$summary" ]]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
             echo "### Synthetic-Volume PostgreSQL EXPLAIN Audit: setup failed before summary." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload EXPLAIN audit reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: weekly-assurance-explain-reports
-          path: ${{ runner.temp }}/explain-reports
+          path: |
+            ${{ runner.temp }}/explain-reports/explain-audit.json
+            ${{ runner.temp }}/explain-reports/explain-audit.md
+          if-no-files-found: error
           retention-days: 14
