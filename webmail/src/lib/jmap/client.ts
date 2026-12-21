@@ -161,8 +161,14 @@ export function usingFor(methods: string[]): string[] {
   return [...caps];
 }
 
-function requireCurrentRead(current?: () => boolean): void {
-  if (current && !current()) throw new DOMException("Operation expired", "AbortError");
+function requireCurrent(current?: () => boolean, method?: JmapMethodCall[0]): void {
+  if (!current || current()) return;
+  if (method === "Email/set" || method === "EmailSubmission/set") {
+    // A stale write may already have committed. Keep the caller's existing
+    // unconfirmed-result path and never turn it into a method rejection.
+    throw new Error("Unconfirmed mail response");
+  }
+  throw new DOMException("Operation expired", "AbortError");
 }
 
 export async function jmapCall(
@@ -171,12 +177,9 @@ export async function jmapCall(
   signal?: AbortSignal,
   stillCurrent?: () => boolean,
 ): Promise<JmapResponse> {
-  // Only the three opt-in metadata reads have a cursor to protect. Preserve
-  // the existing stale-receipt handling of writes and ordinary JMAP calls.
-  const readGuard = stillCurrent && methodCalls.length === 1 &&
-    ["Email/query", "Email/changes", "Email/get"].includes(methodCalls[0][0])
-    ? stillCurrent : undefined;
-  requireCurrentRead(readGuard);
+  const method = methodCalls.length === 1 ? methodCalls[0][0] : undefined;
+  const checkCurrent = () => requireCurrent(stillCurrent, method);
+  checkCurrent();
   const using = capabilities || usingFor(methodCalls.map((c) => c[0]));
   const headers = new Headers({ "Content-Type": "application/json" });
   // ponytail: guard before await to skip the microtask when capability is absent —
@@ -184,7 +187,7 @@ export async function jmapCall(
   // with test-controlled mock-fetch resolvers.
   if (hasCapability("deviceProof")) {
     await attachDeviceProofHeaders(headers);
-    requireCurrentRead(readGuard);
+    checkCurrent();
   }
   const res = await httpRequest(API_URL, {
     method: "POST",
@@ -197,25 +200,27 @@ export async function jmapCall(
     // set the deviceBlock store so +layout.svelte navigates to /blocked, keeping
     // the user in the SPA rather than showing a broken inbox.
     onError: async (r) => {
+      checkCurrent();
       if (r.status === 403) {
+        let blocked = false;
         try {
-          const body = await r.clone().json();
-          if (body?.code === "BZ095" && (!readGuard || readGuard())) {
-            const ref = r.headers.get("X-CA-Correlation-Id") ?? undefined;
-            deviceBlock.set({ blocked: true, ref });
-            throw new Error("device_blocked");
-          }
-        } catch (e) {
-          if ((e as Error).message === "device_blocked") throw e;
-          // JSON parse failed — fall through to generic error
+          blocked = (await r.clone().json())?.code === "BZ095";
+        } catch {
+          // A non-JSON denial keeps the generic JMAP error.
+        }
+        checkCurrent();
+        if (blocked) {
+          const ref = r.headers.get("X-CA-Correlation-Id") ?? undefined;
+          deviceBlock.set({ blocked: true, ref });
+          throw new Error("device_blocked");
         }
       }
       return "JMAP error: " + r.status;
     },
   });
-  requireCurrentRead(readGuard);
+  checkCurrent();
   const body = await res.json();
-  requireCurrentRead(readGuard);
+  checkCurrent();
   return parseJmapResponse(body);
 }
 
@@ -473,7 +478,7 @@ function mailPageResponse(
   if (!context.stillCurrent) {
     return applyMailReadErrorPolicy(entry[1], context.errorPolicy);
   }
-  requireCurrentRead(context.stillCurrent);
+  requireCurrent(context.stillCurrent);
   if (data.methodResponses.length !== 1 || !entry || entry[2] !== "0") {
     throw new Error("Unconfirmed mail response");
   }
@@ -677,15 +682,20 @@ export async function searchSnippetGet(
 // Replays and guarded compose operations must correlate their receipt before
 // the caller can turn it into an acknowledgment or an irreversible cleanup.
 function writeResponse(
-  data: JmapResponse, expected: string, stillCurrent?: () => boolean,
+  data: JmapResponse, expected: string, account: string | null, stillCurrent?: () => boolean,
 ): JmapMethodResponse {
   const [entry] = data.methodResponses;
   if (stillCurrent) {
     const name: string | undefined = entry?.[0];
+    const response = entry?.[1];
     if (
       !stillCurrent() || data.methodResponses.length !== 1 || !entry ||
       (name !== expected && name !== "error") || entry[2] !== "0" ||
-      (name === "error") !== (typeof entry[1].type === "string")
+      !response || Array.isArray(response) ||
+      (response.accountId !== undefined && response.accountId !== account) ||
+      (name === "error"
+        ? typeof response.type !== "string" || !response.type.trim()
+        : response.type !== undefined)
     ) throw new Error("Unconfirmed mail response");
   }
   return assertOk(entry[1]);
@@ -698,14 +708,15 @@ export async function emailSet(
   acct?: string | null,
   stillCurrent?: () => boolean,
 ): Promise<JmapMethodResponse> {
+  const account = mailAccount(acct);
   const data = await jmapCall([
     [
       "Email/set",
-      { accountId: mailAccount(acct), create, update, destroy },
+      { accountId: account, create, update, destroy },
       "0",
     ],
   ], undefined, undefined, stillCurrent);
-  return writeResponse(data, "Email/set", stillCurrent);
+  return writeResponse(data, "Email/set", account, stillCurrent);
 }
 
 export async function identityGet(): Promise<Identity[]> {
@@ -1343,10 +1354,11 @@ export async function emailSubmissionSet(
   acct?: string | null,
   stillCurrent?: () => boolean,
 ): Promise<JmapMethodResponse> {
+  const account = mailAccount(acct);
   const data = await jmapCall([
-    ["EmailSubmission/set", { accountId: mailAccount(acct), create }, "0"],
+    ["EmailSubmission/set", { accountId: account, create }, "0"],
   ], undefined, undefined, stillCurrent);
-  return writeResponse(data, "EmailSubmission/set", stillCurrent);
+  return writeResponse(data, "EmailSubmission/set", account, stillCurrent);
 }
 
 // Undo-window cancel: the gateway returns a method-level error envelope when the
