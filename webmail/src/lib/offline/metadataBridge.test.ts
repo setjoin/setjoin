@@ -130,6 +130,49 @@ describe('metadata-only host selection', () => {
 });
 
 describe('closed stores and ownership changes', () => {
+	// The #756 bridge contract binds both the authorized function and its
+	// receiver. Method discovery and dispatch must not be separate lookups.
+	it('uses the authorized query on its original receiver even with a volatile accessor', async () => {
+		const host = install();
+		const { createMetadataAccess } = await import('./metadataBridge');
+		const original = host.db.query;
+		const substitute = vi.fn(async (_app: string, _sql: string): Promise<unknown[]> => []);
+		let advertised = original;
+		const access = createMetadataAccess(() => {
+			// Every authority check sees the original entry. A fresh lookup
+			// outside the check would obtain a different implementation.
+			advertised = original;
+			return true;
+		});
+		Object.defineProperty(host.db, 'query', {
+			get() {
+				const entry = advertised;
+				advertised = substitute;
+				return entry;
+			}
+		});
+		const job = await access.jobs.readJob(identity.jobId);
+		expect(substitute).not.toHaveBeenCalled();
+		expect(original).toHaveBeenCalledOnce();
+		expect(original.mock.contexts[0]).toBe(host.db);
+		expect(job?.checkpoint?.cursor).toBe('days:30:delta:state:10');
+	});
+
+	it('refuses a query replacement while the open check is pending', async () => {
+		const host = install();
+		const { createMetadataAccess } = await import('./metadataBridge');
+		const access = createMetadataAccess(() => true);
+		const original = host.db.query;
+		const ready = Promise.withResolvers<boolean>();
+		host.db.isOpen.mockReturnValueOnce(ready.promise);
+		const read = access.jobs.readJob(identity.jobId);
+		await vi.waitFor(() => expect(host.db.isOpen).toHaveBeenCalled());
+		host.db.query = vi.fn(async (_app: string, _sql: string): Promise<unknown[]> => []);
+		ready.resolve(true);
+		await expect(read).rejects.toThrow();
+		expect(original).not.toHaveBeenCalled();
+		expect(host.db.query).not.toHaveBeenCalled();
+	});
 	it('never opens, probes crypto, observes cost or writes when initially closed', async () => {
 		const host = install();
 		const open = vi.fn();
