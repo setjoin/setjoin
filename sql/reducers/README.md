@@ -552,9 +552,8 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `effective_capabilities` | effective_capabilities.sql | Compute per-account effective app entitlements + feature flags for `/jmap/session`. Seven apps use `check_user_app_entitlement`. Approvals reflects personal requests and pending assignments for members. | `p_mailbox_id BIGINT` | none — STABLE, no notify |
+| `effective_capabilities` | effective_capabilities.sql | Compute per-account effective app entitlements + feature flags for `/jmap/session`. Resolve the owning user through `account_scope` for seven calls to `check_user_app_entitlement`. Invisible mailboxes raise `BZ001`. The device overload adds offline policy. Approvals reflects personal requests and pending assignments for members. | `p_mailbox_id BIGINT` | none — STABLE, no notify |
 | `check_user_app_entitlement` | check_user_app_entitlement.sql | User-id entitlement authority for members and mailbox-less guests. Effective access is the app toggle intersected with an explicit row; absent member rows allow, absent guest rows deny, unknown/missing users deny. Worker-owned SECURITY DEFINER with pinned search path. | `p_user_id BIGINT, p_app TEXT` | none — STABLE, no notify |
-| `check_app_entitlement` | check_app_entitlement.sql | Mailbox-keyed compatibility wrapper: resolves the owner through `account_scope()` and delegates to `check_user_app_entitlement`; missing mailboxes deny. | `p_mailbox_id BIGINT, p_app TEXT` | none — STABLE, no notify |
 | `set_app_entitlement` | set_app_entitlement.sql | Admin CRUD for member entitlements with one audit row per call. Missing users raise BZ033; guest targets raise BZ226 because guest rows are profile-derived. | `p_target_user_id BIGINT, p_app TEXT, p_enabled BOOLEAN, p_admin_user_id BIGINT` | Inserts admin_audit_log |
 
 ### Newsletter Bundles (B5.2)

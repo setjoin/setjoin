@@ -46,7 +46,6 @@ SELECT is(
 CREATE TEMP TABLE _auth_worker_manifest(signature regprocedure PRIMARY KEY);
 INSERT INTO _auth_worker_manifest VALUES
   ('check_user_app_entitlement(bigint,text)'::regprocedure),
-  ('check_app_entitlement(bigint,text)'::regprocedure),
   ('guest_active_preview(bigint,bigint,text)'::regprocedure);
 
 SELECT is(

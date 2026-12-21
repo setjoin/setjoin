@@ -12,6 +12,7 @@ pub mod grants;
 pub mod mail;
 pub mod mcp;
 pub mod oauth;
+pub mod recommendations;
 pub mod sql;
 
 pub use setjoin_edge_contract::generated::{
