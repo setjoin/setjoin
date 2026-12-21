@@ -110,7 +110,9 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 			return rows[0]?.id ?? null;
 		},
 		async attachments(id, signal) {
-			const { list } = await emailGetWithState([id], ['id', 'attachments'], signal, readOptions);
+			const { list } = await emailGetWithState([id], ['id', 'attachments'], signal, {
+				accountId, errorPolicy: 'throw',
+			});
 			return list[0]?.attachments ?? [];
 		},
 	});

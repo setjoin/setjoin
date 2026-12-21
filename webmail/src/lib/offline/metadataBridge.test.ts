@@ -116,7 +116,11 @@ describe('metadata-only host selection', () => {
 			expect(app).toBe('mail');
 			expect(statements).toHaveLength(1);
 			expect(statements[0].sql).toContain('SET checkpoint_version');
-			expect(statements[0].params).toEqual([1, checkpoint.cursor, identity.jobId, '42', 1, 'page', 5000, 1000]);
+			// The receipt must bind both the update target and the owner of the live lease.
+			expect(statements[0].sql).toContain('WHERE job_id = ? AND EXISTS');
+			expect(statements[0].params).toEqual([
+				1, checkpoint.cursor, identity.jobId, identity.jobId, '42', 1, 'page', 5000, 1000,
+			]);
 			expect(fence).toHaveBeenCalled();
 			expect(fetch).not.toHaveBeenCalled();
 			expect(host.deviceProof).not.toHaveBeenCalled();
