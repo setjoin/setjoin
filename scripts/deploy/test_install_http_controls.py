@@ -267,7 +267,7 @@ def check_shell(binary):
         ):
             cmd = ["bash", script, bad]
             result = subprocess.run(
-                cmd, cwd=root, env=env, capture_output=True, timeout=20
+                cmd, cwd=root, env=env, capture_output=True, timeout=20, check=False
             )
             assert result.returncode != 0 and reason in result.stderr
         for sig in (signal.SIGINT, signal.SIGTERM):
