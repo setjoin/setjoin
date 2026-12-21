@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { fireEvent, render } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { readFileSync } from 'node:fs';
 
 // Mock isOfflineAvailable so the offline singleton's readonly nativeAvailable = true
@@ -20,11 +21,17 @@ vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
 
 import OfflineStatus from './OfflineStatus.svelte';
 import { offline } from '$lib/offline/state.svelte';
+import { e5ui } from '$lib/offline/e5ui.svelte';
+import { requestSync } from '$lib/offline/sync';
 import { issue, openMailbox } from './SyncIssuesInspector.test-utils';
-import { endMailLogin, notifyIssueChange, setPersonalIssueView } from '$lib/offline/personalSession';
+import {
+	endMailLogin, notifyIssueChange, personalLease, revokeMailPolicy, setPersonalIssueView
+} from '$lib/offline/personalSession';
 
 beforeEach(() => {
 	vi.restoreAllMocks(); // clean up any spies from the previous test
+	e5ui.__resetForTests();
+	vi.mocked(requestSync).mockClear();
 	offline.featureEnabled = false;
 	offline.capsAllowed = false;
 	offline.workOffline = false;
@@ -37,6 +44,14 @@ beforeEach(() => {
 });
 
 function activate() { offline.featureEnabled = true; offline.capsAllowed = true; }
+
+function requireResolution() {
+	e5ui.setCacheActive(true);
+	e5ui.setStatusAxes({
+		freshness: 'stale', cached: true, blockingIssue: 'actionRequired',
+		blockingReason: 'unknown', networkCost: 'unmetered'
+	});
+}
 
 describe('OfflineStatus', () => {
 	it('is inert when caps are absent (default-OFF by construction)', () => {
@@ -112,6 +127,105 @@ describe('OfflineStatus', () => {
 		activate();
 		offline.syncIssueCount = 3;
 		expect(render(OfflineStatus).queryByTestId('sync-issues-badge')).toBeNull();
+	});
+
+	it('retries only the authorized local read after an unavailable issue scan', async () => {
+		const { list, retry, discard } = await openMailbox([issue(4, 'Recovered')]);
+		list.mockRejectedValueOnce(new Error('private storage detail'));
+		const view = render(OfflineStatus);
+		const button = await view.findByRole('button', { name: /load sync issues.*retry sync/i });
+		expect(view.queryByText(/private storage detail/)).toBeNull();
+		expect(view.queryByTestId('sync-issues-badge')).toBeNull();
+		await fireEvent.click(button);
+		await view.findByTestId('sync-issues-badge');
+		expect(view.queryByText(/load sync issues/i)).toBeNull();
+		expect(list).toHaveBeenCalledTimes(2);
+		expect(retry).not.toHaveBeenCalled();
+		expect(discard).not.toHaveBeenCalled();
+		expect(requestSync).not.toHaveBeenCalled();
+	});
+
+	it('reports an incomplete scan and opens only the verified rows', async () => {
+		const { list } = await openMailbox();
+		list.mockResolvedValue({ rows: [issue(5, 'Visible draft')], incomplete: true });
+		const view = render(OfflineStatus);
+		const notice = await view.findByRole('button', { name: /some sync issues could not be checked/i });
+		expect(view.getByTestId('sync-issues-badge')).toHaveAccessibleName('1 sync issue needs attention');
+		await fireEvent.click(notice);
+		const dialog = await view.findByRole('dialog');
+		expect(dialog.contains(await view.findByText('Visible draft'))).toBe(true);
+		expect(view.getAllByRole('listitem')).toHaveLength(1);
+		expect(view.queryByText(/everything.*in sync/i)).toBeNull();
+		expect(requestSync).not.toHaveBeenCalled();
+	});
+
+	it('offers E5 Resolve only to the current lease and clears the polite announcement on lock', async () => {
+		activate();
+		requireResolution();
+		const view = render(OfflineStatus);
+		expect(view.getByTestId('e5-status')).toBeTruthy();
+		expect(view.queryByTestId('e5-status-action')).toBeNull();
+		const { list } = await openMailbox([issue(8, 'Admitted draft')]);
+		const resolve = await view.findByRole('button', { name: /^resolve$/i });
+		await view.findByTestId('sync-issues-badge');
+		const live = view.getByTestId('offline-live');
+		expect(live.textContent).toMatch(/waiting in sync issues/i);
+		await fireEvent.click(resolve);
+		await view.findByText('Admitted draft');
+		offline.setLockState('locked');
+		await tick();
+		expect(view.queryByTestId('e5-status-action')).toBeNull();
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(live.textContent).toBe('');
+		const reads = list.mock.calls.length;
+		resolve.click();
+		await tick();
+		expect(list).toHaveBeenCalledTimes(reads);
+		expect(requestSync).not.toHaveBeenCalled();
+	});
+
+	// #756 and ARCH-032: navigation destroys the component before authority
+	// changes. Re-enter only after admission so mounting cannot mask stale text.
+	it.each([
+		['queued', 'lock'], ['queued', 'revocation'], ['queued', 'new login'],
+		['blocked', 'lock'], ['blocked', 'revocation'], ['blocked', 'new login']
+	] as const)('drops %s feedback across %s while the status surface is absent', async (message, boundary) => {
+		const previous = await openMailbox([issue(9, 'Earlier draft')]);
+		const first = render(OfflineStatus);
+		const badge = await first.findByTestId('sync-issues-badge');
+		const live = first.getByTestId('offline-live');
+		expect(live.textContent).toMatch(/waiting in sync issues/i);
+		if (message === 'queued') {
+			await fireEvent.click(badge);
+			const button = await first.findByRole('button', { name: /^retry$/i });
+			previous.list.mockResolvedValue({ rows: [], incomplete: false });
+			await fireEvent.click(button);
+			await vi.waitFor(() => expect(live.textContent).toMatch(/queued for the next sync/i));
+			expect(previous.retry).toHaveBeenCalledOnce();
+		}
+		first.unmount();
+		previous.list.mockResolvedValue({ rows: [], incomplete: false });
+		if (boundary === 'lock') {
+			offline.setLockState('locked');
+			offline.setLockState('unlocked');
+		} else if (boundary === 'revocation') {
+			revokeMailPolicy();
+			await previous.readmit();
+		} else {
+			endMailLogin();
+			await openMailbox([], 20);
+		}
+		await vi.waitFor(() => expect(get(personalLease)?.isCurrent()).toBe(true));
+		expect(previous.lease.isCurrent()).toBe(false);
+		const second = render(OfflineStatus);
+		await vi.waitFor(() => expect(offline.issueOwner).toBe(get(personalLease)));
+		expect(second.getByTestId('offline-live').textContent).toBe('');
+		expect(second.queryByTestId('sync-issues-badge')).toBeNull();
+		requireResolution();
+		await fireEvent.click(await second.findByRole('button', { name: /^resolve$/i }));
+		await second.findByText(/everything.*in sync/i);
+		expect(second.queryByText(/queued for the next sync|waiting in sync issues|Earlier draft/i)).toBeNull();
+		expect(previous.discard).not.toHaveBeenCalled();
 	});
 
 	it('drops the personal dialog on shared navigation without disrupting the primary sync lease', async () => {

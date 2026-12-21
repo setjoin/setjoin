@@ -115,6 +115,61 @@ describe('SyncIssuesInspector', () => {
 		expect(store.enqueueOptimisticEdit).not.toHaveBeenCalled();
 	});
 
+	it.each(['retry', 'discard'] as const)(
+		'does not repeat a pending %s after close and reopen, then accepts the current row',
+		async action => {
+			const original = issue(11, 'Original change');
+			const { list, retry, discard } = await openMailbox([original]);
+			const attempt = action === 'retry' ? retry : discard;
+			const pending = Promise.withResolvers<'committed'>();
+			attempt.mockReturnValueOnce(pending.promise);
+			const view = render(Inspector, { open: true });
+			await view.findByText('Original change');
+			if (action === 'retry') {
+				await fireEvent.click(view.getByRole('button', { name: /^retry$/i }));
+			} else {
+				await fireEvent.click(view.getByTestId('issue-discard-11'));
+				await fireEvent.click(await view.findByTestId('issue-discard-confirm'));
+			}
+			await vi.waitFor(() => expect(attempt).toHaveBeenCalledOnce());
+			expect(attempt.mock.calls[0][1]).toBe(original);
+			await fireEvent.click(view.getByRole('button', { name: /^close$/i }));
+			expect(view.queryByRole('dialog')).toBeNull();
+
+			// The same row can have a new projection while the original write
+			// is still pending. Neither action may launch a competing write.
+			list.mockResolvedValue({ rows: [issue(11, 'Reopened change')], incomplete: false });
+			await view.rerender({ open: false });
+			await view.rerender({ open: true });
+			await view.findByText('Reopened change');
+			const again = view.getByRole('button', { name: /^retry$/i });
+			const remove = view.getByTestId('issue-discard-11');
+			expect(again).toBeDisabled();
+			expect(remove).toBeDisabled();
+			again.click();
+			remove.click();
+			await tick();
+			expect(view.queryByTestId('issue-discard-confirm')).toBeNull();
+			expect(retry.mock.calls.length + discard.mock.calls.length).toBe(1);
+
+			const current = issue(12, 'Current change');
+			list.mockResolvedValue({ rows: [current], incomplete: false });
+			pending.resolve('committed');
+			await view.findByText('Current change');
+			expect(view.queryByText(/Original change|Reopened change|queued for the next sync/i)).toBeNull();
+			expect(offline.liveMessage).not.toBe('offline.live.issue_queued');
+			expect(view.queryByRole('alert')).toBeNull();
+			expect(retry.mock.calls.length + discard.mock.calls.length).toBe(1);
+
+			list.mockResolvedValue({ rows: [], incomplete: false });
+			await fireEvent.click(view.getByTestId('issue-discard-12'));
+			await fireEvent.click(await view.findByTestId('issue-discard-confirm'));
+			await view.findByText(/everything.*in sync/i);
+			expect(discard.mock.calls.at(-1)?.[1]).toBe(current);
+			expect(retry.mock.calls.length + discard.mock.calls.length).toBe(2);
+		}
+	);
+
 	it('cancels without writing, then discards the original handle once on confirmation', async () => {
 		const row = issue(7, 'Old', 'rejected');
 		const { lease, list, discard, retry, store } = await openMailbox([row]);

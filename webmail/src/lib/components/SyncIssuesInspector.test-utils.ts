@@ -14,15 +14,16 @@ export function issue(id: number, subject?: string, kind: PersonalIssue['kind'] 
 	return Object.freeze({ id, at: id, actionType: 'emailSetUpdate', kind, subject });
 }
 
-export async function openMailbox(rows: PersonalIssue[] = []) {
+export async function openMailbox(rows: PersonalIssue[] = [], userId = 19) {
 	const origin = 'https://mail.example.test';
-	const email = 'member@example.test';
+	const email = 'member-' + userId + '@example.test';
+	const mailboxId = String(userId + 23);
 	const prefs = { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' };
 	const session = {
 		username: email, apiUrl: origin + '/jmap', state: 'fixture', capabilities: {},
 		downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
-		primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' },
-		accounts: { '42': { isPersonal: true, name: email, accountCapabilities: {} } },
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': mailboxId },
+		accounts: { [mailboxId]: { isPersonal: true, name: email, accountCapabilities: {} } },
 		effectiveCapabilities: { apps: { mail: true }, features: {}, offline: {
 			allowed: true, approvalState: 'approved', maxOfflineDays: 30, wipeOnLogout: 'never',
 			requireApproval: false, syncQoS: { schemaVersion: 1, backgroundAllowed: false,
@@ -47,6 +48,7 @@ export async function openMailbox(rows: PersonalIssue[] = []) {
 	});
 	onTestFinished(() => {
 		endMailLogin();
+		offline.resetIssueCount();
 		vi.mocked(getStore).mockReturnValue(null);
 		offline.capsAllowed = false;
 		offline.featureEnabled = false;
@@ -54,18 +56,20 @@ export async function openMailbox(rows: PersonalIssue[] = []) {
 		vi.unstubAllGlobals();
 	});
 	offline.setLockState('unlocked');
-	offline.liveMessage = '';
-	updateMailIdentity({ userId: 19, email, accountType: 'member', hasMailbox: true }, true, false);
-	const proof = await pairedDiscovery(async () => session, captureMailRequest());
-	if (!proof || !publishMailPolicy(proof, session)) throw new Error('Synthetic discovery failed');
-	offline.featureEnabled = true;
-	offline.capsAllowed = true;
-	const dispose = registerPersonalMailbox(session, store, () => getStore() === store && offline.controlsActive);
-	onTestFinished(dispose);
-	const lease = await vi.waitFor(() => {
-		const admitted = get(personalLease);
-		if (!admitted) throw new Error('Waiting for personal mailbox');
-		return admitted;
-	});
-	return { lease, list, retry, discard, store, open };
+	updateMailIdentity({ userId, email, accountType: 'member', hasMailbox: true }, true, false);
+	async function readmit() {
+		const proof = await pairedDiscovery(async () => ({ ...session }), captureMailRequest());
+		if (!proof || !publishMailPolicy(proof, session)) throw new Error('Synthetic discovery failed');
+		offline.featureEnabled = true;
+		offline.capsAllowed = true;
+		const dispose = registerPersonalMailbox(session, store, () => getStore() === store && offline.controlsActive);
+		onTestFinished(dispose);
+		return vi.waitFor(() => {
+			const admitted = get(personalLease);
+			if (!admitted) throw new Error('Waiting for personal mailbox');
+			return admitted;
+		});
+	}
+	const lease = await readmit();
+	return { lease, list, retry, discard, store, open, readmit };
 }
