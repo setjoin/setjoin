@@ -263,7 +263,6 @@ describe('metadata-only lifecycle', () => {
 			() => auth.updateMailIdentity(profile, true, true),
 			() => auth.updateMailIdentity({ ...profile, email: '' }, true, false),
 			() => auth.updateMailIdentity({ ...profile, userId: Number.MAX_SAFE_INTEGER + 1 }, true, false),
-			() => auth.revokeMailPolicy(),
 			() => auth.endMailLogin()
 		]) {
 			auth.updateMailIdentity(profile, true, false);
@@ -278,6 +277,38 @@ describe('metadata-only lifecycle', () => {
 			expect(get(metadataSession)).toBeNull();
 			expect(get(auth.personalLease)).toBeNull();
 		}
+	});
+
+	it('retires only cache authority on policy withdrawal, including in-flight reads', async () => {
+		const { auth, metadataSession, loadSessionStore, jmapSession, refreshMetadataSession } = await start();
+		request.mockResolvedValueOnce(reply(discovery()));
+		await loadSessionStore();
+		const first = get(metadataSession)!;
+		const login = auth.captureMailLogin();
+		const original = auth.captureMetadataMember()!;
+		const pending = Promise.withResolvers<Response>();
+		request.mockReturnValueOnce(pending.promise);
+		const reading = refreshMetadataSession(login);
+		const current = request.mock.calls[1][1]!.stillCurrent!;
+		expect(current()).toBe(true);
+		auth.revokeMailPolicy();
+		expect(login()).toBe(true);
+		expect(original()).toBe(false);
+		expect(current()).toBe(false);
+		expect(auth.captureMetadataMember()).toBeNull();
+		expect(first.current()).toBe(false);
+		expect(get(metadataSession)).toBeNull();
+		expect(get(auth.personalLease)).toBeNull();
+		auth.updateMailIdentity(profile, true, false);
+		const late = reply(discovery());
+		const decode = vi.spyOn(late, 'json');
+		pending.resolve(late);
+		await reading;
+		expect(decode).not.toHaveBeenCalled();
+		expect(get(metadataSession)).toBeNull();
+		expect(get(jmapSession)).toBe(first.session);
+		expect(login()).toBe(true);
+		expect(original()).toBe(false);
 	});
 
 	it.each(['initial', 'capsChanged', 'reconnect'])('replaces one interrupted %s discovery even with retained UI state', async event => {
