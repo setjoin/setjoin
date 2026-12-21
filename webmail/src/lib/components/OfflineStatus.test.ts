@@ -21,7 +21,7 @@ vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
 import OfflineStatus from './OfflineStatus.svelte';
 import { offline } from '$lib/offline/state.svelte';
 import { issue, openMailbox } from './SyncIssuesInspector.test-utils';
-import { endMailLogin, notifyIssueChange } from '$lib/offline/personalSession';
+import { endMailLogin, notifyIssueChange, setPersonalIssueView } from '$lib/offline/personalSession';
 
 beforeEach(() => {
 	vi.restoreAllMocks(); // clean up any spies from the previous test
@@ -112,6 +112,32 @@ describe('OfflineStatus', () => {
 		activate();
 		offline.syncIssueCount = 3;
 		expect(render(OfflineStatus).queryByTestId('sync-issues-badge')).toBeNull();
+	});
+
+	it('drops the personal dialog on shared navigation without disrupting the primary sync lease', async () => {
+		const { lease, list, discard } = await openMailbox([issue(5, 'Personal only')]);
+		const { findByTestId, queryByTestId, queryByRole } = render(OfflineStatus);
+		(await findByTestId('sync-issues-badge')).click();
+		(await findByTestId('issue-discard-5')).click();
+		const oldConfirm = await findByTestId('issue-discard-confirm');
+		try {
+			setPersonalIssueView(false);
+			oldConfirm.click();
+			notifyIssueChange();
+			await tick();
+			expect(lease.isCurrent()).toBe(true);
+			expect(queryByTestId('sync-issues-badge')).toBeNull();
+			expect(queryByRole('dialog')).toBeNull();
+			expect(discard).not.toHaveBeenCalled();
+			const reads = list.mock.calls.length;
+			notifyIssueChange();
+			await tick();
+			expect(list).toHaveBeenCalledTimes(reads);
+		} finally {
+			setPersonalIssueView(true);
+		}
+		await findByTestId('sync-issues-badge');
+		expect(queryByRole('dialog')).toBeNull();
 	});
 
 	it('closes the inspector on lock and reads again after re-admission', async () => {

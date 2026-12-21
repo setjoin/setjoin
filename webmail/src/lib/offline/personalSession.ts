@@ -15,10 +15,12 @@ const login = writable(0);
 const revoked = writable(0);
 const leaseStore = writable<PersonalLease | null>(null);
 const issues = writable(0);
+const issueView = writable<number | null>(0);
 export const mailLoginGeneration = readonly(login);
 export const mailAuthorityRevision = readonly(revoked);
 export const personalLease = readonly(leaseStore);
 export const issueRevision = readonly(issues);
+export const personalIssueView = readonly(issueView);
 
 type Member = { userId: number; email: string };
 type Profile = { email: string; userId?: number; hasMailbox: boolean; accountType?: 'member' | 'guest' };
@@ -35,6 +37,9 @@ const discoveries = new WeakMap<JmapSession, Proof>();
 let generation = 0;
 let credentials = 0;
 let readGeneration = 0;
+let policyGeneration = 0;
+let viewGeneration = 0;
+let personalView = true;
 let member: Member | null = null;
 let grant: Grant | null = null;
 let registration: Registration | null = null;
@@ -62,6 +67,15 @@ export function notifyIssueChange(): void {
 	issues.update(n => n + 1);
 }
 
+// Delegated navigation invalidates only personal UI handles. Background
+// synchronization still needs the primary lease to protect pending edits.
+export function setPersonalIssueView(visible: boolean): void {
+	if (personalView === visible) return;
+	personalView = visible;
+	viewGeneration++;
+	issueView.set(visible ? viewGeneration : null);
+}
+
 function pause() {
 	readGeneration++;
 	if (currentLease) {
@@ -76,6 +90,7 @@ export function suspendMailPolicy(): void {
 }
 
 export function revokeMailPolicy(): void {
+	policyGeneration++;
 	suspendMailPolicy();
 	revoked.update(n => n + 1);
 }
@@ -151,6 +166,7 @@ export async function pairedDiscovery(
 ): Promise<JmapSession | null> {
 	const actor = member;
 	if (!actor || !current()) return null;
+	const permission = policyGeneration;
 	const native = getNative();
 	const { db, vault, attachmentTransfer } = native;
 	const paired = () => nativeReady(native) && native.db === db && native.vault === vault &&
@@ -165,16 +181,31 @@ export async function pairedDiscovery(
 			if (!current() || actor !== member) return null;
 			const mailboxId = personalAccount(response, actor, origin);
 			if (after === origin && paired() && mailboxId) {
-				if (grant && (grant.origin !== origin || grant.mailboxId !== mailboxId ||
-					!grant.paired() || !hasPolicy(response))) revokeMailPolicy();
-				discoveries.set(response, { current, grant: { ...actor, origin, mailboxId, native, paired } });
+				if (!hasPolicy(response) || (grant && (grant.origin !== origin ||
+					grant.mailboxId !== mailboxId || !grant.paired()))) revokeMailPolicy();
+				// Caps can arrive before the initial session. A newer denial
+				// invalidates that early grant even within the same login.
+				discoveries.set(response, {
+					current: () => current() && permission === policyGeneration,
+					grant: { ...actor, origin, mailboxId, native, paired }
+				});
 				return response;
+			}
+			if (after !== null) {
+				// A different verified origin or invalid principal revokes admission.
+				revokeMailPolicy();
+				return null;
 			}
 		}
 	} catch {
 		// A failed check provides no affirmative evidence and no raw diagnostics.
 	}
-	if (current() && actor === member) revokeMailPolicy();
+	if (current() && actor === member) {
+		// Unavailable evidence closes reads. It is not a definitive revocation
+		// and must not consume a bootstrap intent waiting on this same login.
+		policyGeneration++;
+		suspendMailPolicy();
+	}
 	return null;
 }
 
@@ -298,12 +329,14 @@ export function acceptsPersonalDiscovery(lease: PersonalLease, session: JmapSess
 async function withIssueQueue<T>(
 	lease: PersonalLease, visible: () => boolean, use: (queue: PersonalQueue) => Promise<T>
 ): Promise<T> {
+	if (!personalView) throw new Error('Personal mailbox unavailable');
+	const view = viewGeneration;
 	const release = beginPersonalOperation(lease);
 	if (!release) throw new Error('Personal mailbox unavailable');
 	try {
 		const queue = registration?.store.personalQueue;
 		if (!queue || !visible() || !(await verifyPersonalLease(lease)) ||
-			!visible() || !lease.isCurrent() || registration?.store.personalQueue !== queue) {
+			!visible() || view !== viewGeneration || !lease.isCurrent() || registration?.store.personalQueue !== queue) {
 			throw new Error('Personal mailbox changed');
 		}
 		const outcome = await use(queue);

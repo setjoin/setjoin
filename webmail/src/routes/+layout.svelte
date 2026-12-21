@@ -47,7 +47,7 @@
   } from '$lib/onboarding/host';
   import { installWipeHandler, installCapsHandler } from '$lib/offline/wipe';
   import { registerOfflineMail } from '$lib/offline/boot';
-  import { hasMailMember, mailLoginGeneration } from '$lib/offline/personalSession';
+  import { hasMailMember, mailLoginGeneration, setPersonalIssueView } from '$lib/offline/personalSession';
   import { setPushSessionReady } from '$lib/jmap/websocket';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
   import { createAgentPendingSyncAdapter } from '$lib/sync/webmail/adapters/agentPending';
@@ -154,6 +154,10 @@
       ? `${$mailLoginGeneration}:${$user.userId}`
       : null
   );
+  $effect.pre(() => {
+    const delegated = page.url.pathname === '/inbox' && page.url.searchParams?.get('mbx') != null;
+    setPersonalIssueView(!delegated);
+  });
   $effect(() => {
     if (!offlineMember || !hasMailMember()) return;
     return installCapsHandler();
@@ -168,8 +172,9 @@
   // session-scoped `offline.wipe` control handler (reinstalled cleanly across SPA
   // logout → re-login), evict ANY cached inactive Chat channel on `scope_revoked`,
   // and apply device-targeted wipes.
+  const syncLogin = $derived($authenticated ? $mailLoginGeneration : null);
   $effect(() => {
-    if (!$authenticated) return;
+    if (syncLogin === null) return;
     const coord = getWebmailSyncCoordinator(guestSession ? 'guest' : 'member');
     const offRevoke = coord.onScopeRevoked((event) => {
       if (event.scopeKind !== 'channel') return;

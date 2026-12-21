@@ -1,6 +1,6 @@
 import { get } from 'svelte/store';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { endMailLogin, rotateMailCredentials } from '../offline/personalSession';
+import { endMailLogin, rotateMailCredentials, updateMailIdentity } from '../offline/personalSession';
 import {
 	jmapSession,
 	effectiveCaps,
@@ -20,6 +20,24 @@ beforeEach(() => {
 });
 
 describe('effectiveCaps', () => {
+	it('does not strand first browser discovery on a same-login rotation', async () => {
+		updateMailIdentity({
+			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
+		}, true, false);
+		try {
+			const pending = Promise.withResolvers<Response>();
+			vi.mocked(httpRequest).mockReturnValueOnce(pending.promise)
+				.mockResolvedValueOnce(Response.json({ state: 'current' }));
+			const loading = loadSessionStore();
+			rotateMailCredentials();
+			pending.resolve(Response.json({ state: 'obsolete' }));
+			await loading;
+			expect(get(jmapSession)?.state).toBe('current');
+			expect(get(sessionResolved)).toBe(true);
+		} finally {
+			endMailLogin();
+		}
+	});
 	it.each([['logout', endMailLogin], ['rotation', rotateMailCredentials]] as const)('ignores stale discovery and completion after %s', async (_, invalidate) => {
 		const pending = Promise.withResolvers<Response>();
 		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise);

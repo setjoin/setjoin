@@ -2,7 +2,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { offline } from '$lib/offline/state.svelte';
-	import { issueRevision, notifyIssueChange, personalLease } from '$lib/offline/personalSession';
+	import { issueRevision, notifyIssueChange, personalIssueView, personalLease } from '$lib/offline/personalSession';
 	import type { PersonalLease } from '$lib/offline/personalQueue';
 	import { requestSync } from '$lib/offline/sync';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
@@ -17,19 +17,22 @@
 
 	let inspectorOpen = $state(false);
 	let openedFor = $state.raw<PersonalLease | null>(null);
+	let openedView = $state<number | null>(null);
 	const busy = $derived(offline.syncPhase === 'provisioning' || offline.syncPhase === 'syncing');
-	const issueLease = $derived(offline.controlsActive && offline.lockState === 'unlocked' &&
+	const issueLease = $derived($personalIssueView !== null && offline.controlsActive && offline.lockState === 'unlocked' &&
 		$personalLease?.isCurrent() ? $personalLease : null);
 
 	function openIssues() {
 		if (!issueLease?.isCurrent()) return;
 		openedFor = issueLease;
+		openedView = $personalIssueView;
 		inspectorOpen = true;
 	}
 
 	$effect(() => {
 		const lease = issueLease;
 		const revision = $issueRevision;
+		const view = $personalIssueView;
 		if (!lease) {
 			inspectorOpen = false;
 			openedFor = null;
@@ -39,7 +42,8 @@
 		if (busy) return;
 		let visible = true;
 		untrack(() => {
-			void offline.refreshIssueCount(lease, () => visible && revision === $issueRevision && !busy);
+			void offline.refreshIssueCount(lease, () => visible && view === $personalIssueView &&
+				revision === $issueRevision && !busy);
 		});
 		return () => { visible = false; };
 	});
@@ -275,7 +279,7 @@
 		{/if}
 	</div>
 
-	{#if issueLease && openedFor === issueLease}
+	{#if issueLease && openedFor === issueLease && openedView === $personalIssueView}
 		<SyncIssuesInspector bind:open={inspectorOpen} />
 	{/if}
 

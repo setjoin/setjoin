@@ -152,6 +152,28 @@ describe('personal mailbox admission', () => {
 		expect(open).not.toHaveBeenCalled();
 	});
 
+	it('does not let an early caps response undo a more recent mail denial', async () => {
+		const early = await pairedDiscovery(async () => discovery(), captureMailRequest());
+		const denied = discovery();
+		denied.effectiveCapabilities!.apps.mail = false;
+		const current = await pairedDiscovery(async () => denied, captureMailRequest());
+		expect(publishMailPolicy(early!, current!)).toBe(false);
+		expect(get(personalLease)).toBeNull();
+		const fresh = await pairedDiscovery(async () => discovery(), captureMailRequest());
+		expect(publishMailPolicy(fresh!, current!)).toBe(true);
+	});
+
+	it('distinguishes transient missing pairing from an authenticated policy rejection', async () => {
+		const revision = get(mailAuthorityRevision);
+		context.mockRejectedValueOnce(new Error('not ready'));
+		expect(await start()).toBe(false);
+		expect(get(mailAuthorityRevision)).toBe(revision);
+		const denied = discovery();
+		denied.effectiveCapabilities!.apps.mail = false;
+		expect(await start(denied)).toBe(false);
+		expect(get(mailAuthorityRevision)).toBeGreaterThan(revision);
+	});
+
 	it('preserves the new registration when an older listener is disposed', async () => {
 		const old = await admitted();
 		const staleDisposer = dispose!;

@@ -3,7 +3,7 @@
 	import { t } from '$lib/i18n';
 	import { untrack } from 'svelte';
 	import {
-		issueRevision, notifyIssueChange, personalLease, readPersonalIssues, resolvePersonalIssue
+		issueRevision, notifyIssueChange, personalIssueView, personalLease, readPersonalIssues, resolvePersonalIssue
 	} from '$lib/offline/personalSession';
 	import type { PersonalIssue, PersonalLease } from '$lib/offline/personalQueue';
 	import { offline } from '$lib/offline/state.svelte';
@@ -26,7 +26,7 @@
 	let dialogTicket = 0;
 	let readTicket = 0;
 	const MAX_ROWS = 50;
-	const scope = $derived(open && offline.controlsActive && offline.lockState === 'unlocked' &&
+	const scope = $derived(open && $personalIssueView !== null && offline.controlsActive && offline.lockState === 'unlocked' &&
 		$personalLease?.isCurrent() ? $personalLease : null);
 
 	$effect(() => {
@@ -52,8 +52,9 @@
 
 	async function loadIssues(lease: PersonalLease, revision: number) {
 		const request = ++readTicket;
+		const view = $personalIssueView;
 		const current = () => request === readTicket && revision === $issueRevision &&
-			open && scope === lease && lease.isCurrent();
+			view === $personalIssueView && open && scope === lease && lease.isCurrent();
 		issues = [];
 		confirming = null;
 		loadState = 'loading';
@@ -85,7 +86,9 @@
 		if (!lease || changing || !issues.includes(row) ||
 			(action === 'retry' ? confirming !== null : confirming !== row)) return;
 		const ticket = dialogTicket;
-		const current = () => ticket === dialogTicket && open && scope === lease && lease.isCurrent();
+		const view = $personalIssueView;
+		const current = () => ticket === dialogTicket && view === $personalIssueView &&
+			open && scope === lease && lease.isCurrent();
 		changing = row;
 		confirming = null;
 		feedback = null;

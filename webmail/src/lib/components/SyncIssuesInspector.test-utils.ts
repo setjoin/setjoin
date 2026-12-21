@@ -45,9 +45,7 @@ export async function openMailbox(rows: PersonalIssue[] = []) {
 		vault: { version: 2, isUnlocked: async () => true },
 		attachmentTransfer: { context: async () => ({ origin }) }
 	});
-	let dispose: (() => void) | undefined;
 	onTestFinished(() => {
-		dispose?.();
 		endMailLogin();
 		vi.mocked(getStore).mockReturnValue(null);
 		offline.capsAllowed = false;
@@ -62,7 +60,8 @@ export async function openMailbox(rows: PersonalIssue[] = []) {
 	if (!proof || !publishMailPolicy(proof, session)) throw new Error('Synthetic discovery failed');
 	offline.featureEnabled = true;
 	offline.capsAllowed = true;
-	dispose = registerPersonalMailbox(session, store, () => getStore() === store && offline.controlsActive);
+	const dispose = registerPersonalMailbox(session, store, () => getStore() === store && offline.controlsActive);
+	onTestFinished(dispose);
 	const lease = await vi.waitFor(() => {
 		const admitted = get(personalLease);
 		if (!admitted) throw new Error('Waiting for personal mailbox');

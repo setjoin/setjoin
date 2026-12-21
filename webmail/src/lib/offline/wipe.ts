@@ -15,7 +15,7 @@ import { isOfflineAvailable } from './store';
 import { get } from 'svelte/store';
 import { parseOfflineCaps } from './caps';
 import {
-	captureMailLogin, captureMailRequest, endMailLogin, pairedDiscovery,
+	captureMailLogin, captureMailRequest, endMailLogin, mailAuthorityRevision, pairedDiscovery,
 	publishMailPolicy, revokeMailPolicy, suspendMailPolicy
 } from './personalSession';
 import { offline } from './state.svelte';
@@ -230,6 +230,12 @@ export function installCapsHandler(deps?: {
 	const sameLogin = captureMailLogin();
 	let generation = 0;
 	let waiting: { response: JmapSession; current: () => boolean } | null = null;
+	const stopAuthority = mailAuthorityRevision.subscribe(() => {
+		if (capsOwner !== owner) return;
+		waiting = null;
+		offline.capsAllowed = false;
+		offline.watermarkEnabled = false;
+	});
 
 	function applyWhenReady(session: JmapSession | null) {
 		if (!session || !waiting) return;
@@ -285,6 +291,7 @@ export function installCapsHandler(deps?: {
 		stopCaps();
 		stopReconnect();
 		stopSession();
+		stopAuthority();
 		if (capsOwner !== owner) return;
 		capsOwner = undefined;
 		offline.capsAllowed = false;

@@ -1,7 +1,9 @@
-import { writable, derived } from 'svelte/store';
+import { writable, derived, get } from 'svelte/store';
 import { httpRequest } from '$lib/http';
 import { isNative } from '$lib/native';
-import { captureMailRequest, hasMailMember, mailLoginGeneration, pairedDiscovery } from '$lib/offline/personalSession';
+import {
+	captureMailLogin, captureMailRequest, hasMailMember, mailLoginGeneration, pairedDiscovery
+} from '$lib/offline/personalSession';
 import { explicitlyEnabledApps } from '$lib/types/jmap';
 import type { AppId, EffectiveCapabilities, JmapSession } from '$lib/types/jmap';
 import { APP_ORDER, APP_PATHS } from '$lib/nav/navConfig';
@@ -67,7 +69,12 @@ export const firstEnabledApp = derived(effectiveCaps, ($c): string => {
 export const sodMode = derived(jmapSession, ($s): boolean => $s?.dengbao?.sodMode ?? false);
 
 export async function loadSessionStore(): Promise<void> {
+	await discoverSession(true);
+}
+
+async function discoverSession(replaceRotatedRequest: boolean): Promise<void> {
 	const ticket = ++discoveryRequest;
+	const sameLogin = captureMailLogin();
 	const sameRequest = captureMailRequest();
 	const current = () => sameRequest() && ticket === discoveryRequest;
 	try {
@@ -94,6 +101,13 @@ export async function loadSessionStore(): Promise<void> {
 	} finally {
 		// Capabilities are now resolved (loaded or known-failed) — release the
 		// admin-layout redirect gate either way (never strand on a caps failure).
-		if (current()) sessionResolved.set(true);
+		if (current()) {
+			sessionResolved.set(true);
+		} else if (replaceRotatedRequest && ticket === discoveryRequest && sameLogin() &&
+			hasMailMember() && !get(jmapSession)) {
+			// Login can rotate credentials during the first protected discovery.
+			// Replacing just this obsolete fetch does not create a new login.
+			await discoverSession(false);
+		}
 	}
 }

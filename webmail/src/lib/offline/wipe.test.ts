@@ -40,6 +40,24 @@ async function flush() {
 }
 
 describe('offline.wipe self-wipe (offline-core mail store target)', () => {
+	it('rejects a stale handler after a member switch and accepts the next login’s targeted wipe', async () => {
+		const wipe = nativeBridge(1);
+		const oldLogout = vi.fn();
+		const newLogout = vi.fn();
+		const payload = JSON.stringify({ type: 'offline.wipe', deviceId: 1 });
+		const removeOld = installWipeHandler({ logout: oldLogout });
+		__handleRawMessage(payload);
+		endMailLogin();
+		await flush();
+		expect(wipe).not.toHaveBeenCalled();
+		expect(oldLogout).not.toHaveBeenCalled();
+		removeOld();
+		const removeNew = installWipeHandler({ logout: newLogout });
+		__handleRawMessage(payload);
+		await vi.waitFor(() => expect(newLogout).toHaveBeenCalledOnce());
+		expect(wipe).toHaveBeenCalledOnce();
+		removeNew();
+	});
 	it('wipes + logs out when the push targets THIS device (deviceId matches own device_id)', async () => {
 		const wipe = nativeBridge(1);
 		const logout = vi.fn();
