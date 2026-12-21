@@ -133,7 +133,7 @@ describe('native outbox wiring', () => {
 	});
 
 	it('ATOMICITY: if the native batch fails, no partial state (wired path rolls back)', async () => {
-		// Insert a message row so the cache UPDATE has something to act on.
+		// The personal path must never clear or modify an unrelated cache patch.
 		const { getStore } = await import('$lib/offline/store');
 		const store = getStore()!;
 		await store.init();
@@ -142,16 +142,40 @@ describe('native outbox wiring', () => {
 			cacheState: 'full', syncedAt: 0, from: '', to: '', cc: '', bcc: '',
 			subject: 'S', preview: 'p', tagIds: []
 		});
-		// Capture the real exec impl, then intercept to throw on the action_queue INSERT.
+		// Fail the second INSERT after observing the first inside the transaction.
+		// The DB proves rollback. The caller cannot distinguish this rejected IPC
+		// from a commit with a lost receipt, so it must not report a queued edit.
 		const realImpl = db.exec.getMockImplementation()!;
+		let writes = 0;
+		db.transactionBatch.mockClear();
 		db.exec.mockImplementation(async (appKey: string, sql: string, params?: SQLInputValue[]) => {
-			if (/INSERT INTO action_queue/i.test(sql)) throw new Error('simulated crash before COMMIT');
+			if (/INSERT INTO action_queue/i.test(sql) && ++writes === 2) {
+				expect(db._actionQueue).toHaveLength(1);
+				throw new Error('simulated crash before COMMIT');
+			}
 			return realImpl(appKey, sql, params);
 		});
-		// The personal path (emailSet → transactionBatch → ROLLBACK) should throw.
-		await expect(offlineClient.emailSet(null, { 'msg-a': { flags: ['$seen'] } }, null)).rejects.toThrow();
-		// No partial state: action_queue is empty (ROLLBACK).
+		const result = await offlineClient.emailSet(null, { 'msg-a': { flags: ['$seen'] }, 'msg-b': {} }, null);
+		expect(result).toEqual({ kind: 'unknown' });
+		expect(writes).toBe(2);
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		await expect(db.transactionBatch.mock.results[0].value).rejects.toThrow('simulated crash before COMMIT');
 		expect(db._actionQueue).toHaveLength(0);
+		expect(await store.getMessage('msg-a')).toMatchObject({ flags: [], subject: 'S' });
+	});
+
+	it('preserves the committed batch without retrying when its receipt is lost', async () => {
+		const batch = db.transactionBatch.getMockImplementation()!;
+		db.transactionBatch.mockImplementationOnce(async (app, entries) => {
+			await batch(app, entries);
+			throw new Error('no receipt after COMMIT');
+		});
+		const result = await offlineClient.emailSubmissionSet({ send: { emailId: 'draft' } });
+		expect(result).toEqual({ kind: 'unknown' });
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(1);
+		expect(db._actionQueue[0]).toMatchObject({ type: 'emailSubmissionSet', status: 'pending', attempts: 0 });
+		expect(client.emailSubmissionSet).not.toHaveBeenCalled();
 	});
 
 	it('rewrites a temp-id to the server id before replaying an update', async () => {

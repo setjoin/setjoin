@@ -448,7 +448,7 @@ export function replayPendingActions(): Promise<void> {
 
 function reportDrainFailure() {
 	// The request may have failed after a write. Never log mail or retry here.
-	logger.error('Offline mail reconciliation did not finish');
+	logger.error('Offline mail reconciliation did not finish', 'unavailable');
 }
 
 function resumeWhenReady() {
