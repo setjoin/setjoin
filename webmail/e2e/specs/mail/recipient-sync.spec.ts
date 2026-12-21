@@ -43,11 +43,26 @@ function inboxRow(page: Page, mail: Delivery) {
   };
 }
 
-async function observeCall(page: Page, method: 'Email/set' | 'Email/changes', accountId: string) {
+async function observeCall(
+  page: Page, mail: Delivery,
+  expected: { method: 'Email/set'; seen: boolean } | { method: 'Email/changes'; sinceState: string },
+) {
+  const { accountId } = mail;
+  const { method } = expected;
   const response = await page.waitForResponse((res) => {
     if (new URL(res.url()).pathname !== '/jmap' || res.request().method() !== 'POST') return false;
-    const { methodCalls } = res.request().postDataJSON();
-    return methodCalls?.length === 1 && methodCalls[0][0] === method;
+    let calls: unknown;
+    try {
+      calls = res.request().postDataJSON()?.methodCalls;
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(calls) || calls.length !== 1 || !Array.isArray(calls[0]) || calls[0].length !== 3) return false;
+    const [name, args, tag] = calls[0];
+    if (name !== method || args?.accountId !== accountId || typeof tag !== 'string') return false;
+    if (expected.method === 'Email/changes') return args.sinceState === expected.sinceState;
+    return args.update?.[mail.id]?.keywords?.$seen === expected.seen &&
+      !Array.isArray(args.update) && Object.keys(args.update).length === 1;
   }, { timeout: 10_000 });
   expect(response.status()).toBe(200);
   const [[, args, tag]] = response.request().postDataJSON().methodCalls;
@@ -63,11 +78,16 @@ async function observeSocket(page: Page) {
   const attached: number[] = [];
   let connections = 0;
   let closeFirst: () => Promise<void>;
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let phase: 'held' | 'released' | 'closing' = 'held';
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
   await page.routeWebSocket('**/jmap/ws', async (client) => {
     const generation = ++connections;
     if (generation === 2) await gate;
+    if (phase === 'closing' || generation > 2) {
+      await client.close();
+      return;
+    }
     const server = client.connectToServer();
     server.onMessage((data) => {
       client.send(data);
@@ -85,7 +105,16 @@ async function observeSocket(page: Page) {
     }
   });
   return {
-    release,
+    release() {
+      if (phase !== 'held') throw new Error('Replacement socket already released');
+      phase = 'released';
+      resume();
+    },
+    stop() {
+      const held = phase === 'held';
+      phase = 'closing';
+      if (held) resume();
+    },
     async connected(generation: 1 | 2) {
       await expect.poll(() => attached).toEqual(generation === 1 ? [1] : [1, 2]);
       expect(connections).toBe(generation);
@@ -119,7 +148,7 @@ async function exerciseReceipt(
     }
   }
   async function changeRead(seen: boolean, action: () => Promise<void>) {
-    const [{ args, result }] = await Promise.all([observeCall(writer, 'Email/set', mail.accountId), action()]);
+    const [{ args, result }] = await Promise.all([observeCall(writer, mail, { method: 'Email/set', seen }), action()]);
     expect(Object.keys(args.update)).toEqual([mail.id]);
     expect(args.update[mail.id].keywords.$seen).toBe(seen);
     expect(result.updated).toEqual({ [mail.id]: null });
@@ -155,7 +184,7 @@ async function exerciseReceipt(
   const read = await changeRead(true, () => a.toggle('Mark read'));
   await expect(b.subject).toHaveAttribute('data-unread', 'true');
   socket.expectGap();
-  const changes = observeCall(observer, 'Email/changes', mail.accountId);
+  const changes = observeCall(observer, mail, { method: 'Email/changes', sinceState: reset.state });
   socket.release();
   const { args, result } = await changes;
   expect(args.sinceState).toBe(reset.state);
@@ -214,7 +243,7 @@ test.describe('Recipient mail @user-parallel', () => {
     } catch (error) {
       errors.push(error);
     } finally {
-      socket?.release();
+      socket?.stop();
       try {
         await context.close();
       } catch (error) {
