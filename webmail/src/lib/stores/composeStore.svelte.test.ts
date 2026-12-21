@@ -613,7 +613,7 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		vi.mocked(emailSet).mockResolvedValueOnce({ offline: true } as never);
 		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toThrow(/offline/i);
 
-		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: {}, notCreated: { 'email-1': { description: 'mailbox quota' } } } } as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: {}, notCreated: { 'email-1': { type: 'overQuota', description: 'mailbox quota' } } } });
 		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toThrow('mailbox quota');
 		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: {}, notCreated: {} } } as never);
 		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toThrow(/Failed to create email/i);
@@ -652,6 +652,25 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).resolves.toEqual({ emailId: 'new-email', held: false });
 		expect(c.editingDraftId).toBeNull();
 		expect(emailSet).toHaveBeenLastCalledWith(null, null, ['old-draft'], null, guarded);
+	});
+
+	// A conflicting response cannot authorize the two-stage cleanup.
+	it.each([
+		{ notCreated: { 'sub-1': { type: 'overQuota', description: '' } }, updated: { other: null } },
+		{ notCreated: { 'sub-1': { type: '  ', description: '' } } },
+		{ notCreated: { 'sub-1': { type: 'forbidden', description: '' } }, destroyed: ['other'] }
+	])('preserves the staged draft on an ambiguous submission rejection, case %#', async response => {
+		const c = new ComposeStore();
+		c.to = 'a@x.test';
+		c.mailboxes = MAILBOXES;
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online', response: { created: { 'email-1': { id: 'stage' } } }
+		});
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({ kind: 'online', response });
+		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 5)).rejects.toMatchObject({ reason: 'unknown' });
+		expect(emailSet).toHaveBeenCalledOnce();
+		expect(c.pendingStageId).toBe('stage');
+		expect(recordSend).not.toHaveBeenCalled();
 	});
 
 	// #756. Creating a draft and accepting its submission are distinct receipts.

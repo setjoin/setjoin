@@ -22,7 +22,7 @@ export function requireCurrent(current: Current): void {
 	if (!current()) throw new MailWriteIssue('stale');
 }
 
-function record(value: unknown): value is Record<string, unknown> {
+function record(value: unknown): value is object {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null;
@@ -73,7 +73,8 @@ function requireReceipt(
 		throw new MailWriteIssue('rejected', message, rejection.type);
 	}
 
-	if (accepted.length !== ids.length || !accepted.every((id) => ids.includes(id))) throw unknown();
+	const requested = new Set(ids);
+	if (accepted.length !== ids.length || !accepted.every((id) => requested.has(id))) throw unknown();
 	if (operation === 'updated' && !accepted.every((id) => response.updated?.[id] === null)) throw unknown();
 }
 
