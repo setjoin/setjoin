@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import CalendarApp from './CalendarApp.svelte';
 import {
+	calendars,
+	loadCalendars,
+	loadIdentities,
 	createEvent,
 	findFreeSlots,
 	openSharedCalendar,
@@ -114,6 +117,7 @@ describe('CalendarApp', () => {
 		vi.clearAllMocks();
 		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
+		calendars.set([{ id: 'cal1', name: 'Personal', color: '#4A90D9' }]);
 		selectedDate.set(new Date('2026-06-15'));
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
@@ -123,6 +127,38 @@ describe('CalendarApp', () => {
 				features: {}
 			}
 		} as never);
+	});
+
+	it('keeps Import inert until the mounted view has a writable calendar', async () => {
+		const pending = Promise.withResolvers<void>();
+		vi.mocked(loadCalendars).mockReturnValueOnce(pending.promise);
+		const readOnly = { id: 'feed', name: 'Feed', isReadOnly: true };
+		// A previously displayed calendar must not unlock a new view before its load.
+		const { unmount } = render(CalendarApp);
+		const open = screen.getByRole('button', { name: 'Import' });
+		try {
+			expect(loadCalendars).toHaveBeenCalledOnce();
+			expect(open).toBeDisabled();
+			await fireEvent.click(open);
+			expect(screen.queryByRole('dialog', { name: 'Import calendar (.ics)' })).toBeNull();
+
+			calendars.set([readOnly]);
+			pending.resolve();
+			await waitFor(() => expect(loadIdentities).toHaveBeenCalledOnce());
+			expect(open).toBeDisabled();
+
+			calendars.set([readOnly, { id: 'work', name: 'Work' }, { id: 'home', name: 'Home' }]);
+			await waitFor(() => expect(open).toBeEnabled());
+			await fireEvent.click(open);
+			const target = screen.getByRole('combobox', { name: 'Into calendar' });
+			expect(target).toHaveValue('work');
+			expect(screen.queryByRole('option', { name: 'Feed' })).toBeNull();
+			await fireEvent.change(target, { target: { value: 'home' } });
+			expect(target).toHaveValue('home');
+		} finally {
+			pending.resolve();
+			unmount();
+		}
 	});
 
 	it('renders the calendar-app root element', () => {
