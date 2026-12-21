@@ -24,7 +24,13 @@ BEGIN
            IS DISTINCT FROM 'setjoin.schema.v1.771'
        OR (SELECT pg_catalog.array_agg(version ORDER BY version)
              FROM public.schema_migrations) IS DISTINCT FROM ARRAY[1, 2]
-       OR pg_catalog.to_regprocedure('public.apply_worker_ownership(regprocedure)') IS NULL THEN
+       OR NOT EXISTS (
+           SELECT 1 FROM pg_catalog.pg_proc
+            WHERE pronamespace = 'public'::regnamespace
+              AND proname = 'apply_worker_ownership' AND prokind = 'f'
+              AND pronargs = 1 AND proargtypes[0] = 'regprocedure'::regtype
+              AND prorettype = 'void'::regtype AND NOT proretset
+       ) THEN
         RAISE EXCEPTION 'V003 requires the standard V002 prefix';
     END IF;
 
