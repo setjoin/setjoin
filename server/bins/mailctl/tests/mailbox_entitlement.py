@@ -48,11 +48,8 @@ def verify_step(dsn, before, applied):
     assert after["evidence"] == before["evidence"]
 
 
-def probe(dsn, setup="", failure=None):
-    """Use a real caller transaction, including rollback after successful DDL."""
-    migration = Path(__file__).resolve().parents[4] / "sql/dbschema" / V003
-    body = migration.read_text(encoding="utf-8")
-    result = subprocess.run(
+def _psql(dsn, script, *, timeout):
+    return subprocess.run(
         [
             "psql",
             clean_dsn(dsn),
@@ -63,7 +60,46 @@ def probe(dsn, setup="", failure=None):
             "VERBOSITY=verbose",
         ],
         env=pg_env(dsn),
-        input=f"""BEGIN;
+        input=script,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def concurrent_read(owner):
+    """The ledger lock must not stall either read on a separate connection."""
+    result = _psql(
+        owner,
+        """BEGIN READ ONLY;
+SET LOCAL statement_timeout = '2s';
+SET LOCAL lock_timeout = '500ms';
+SET LOCAL search_path = pg_catalog, public;
+SELECT public.check_user_app_entitlement(-1::bigint, 'mail');
+DO $read$
+BEGIN
+    PERFORM public.effective_capabilities(-1::bigint);
+    RAISE EXCEPTION 'missing mailbox unexpectedly resolved';
+EXCEPTION WHEN SQLSTATE 'BZ001' THEN
+    NULL;
+END;
+$read$;
+ROLLBACK;
+""",
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "f"
+
+
+def probe(dsn, setup="", failure=None):
+    """Use a real caller transaction, including rollback after successful DDL."""
+    migration = Path(__file__).resolve().parents[4] / "sql/dbschema" / V003
+    body = migration.read_text(encoding="utf-8")
+    result = _psql(
+        dsn,
+        f"""BEGIN;
 SET LOCAL lock_timeout = '7s';
 SET LOCAL search_path = '';
 {setup}
@@ -73,10 +109,7 @@ SELECT current_setting('lock_timeout'),
        array_agg(version ORDER BY version) FROM public.schema_migrations;
 ROLLBACK;
 """,
-        text=True,
-        capture_output=True,
         timeout=12,
-        check=False,
     )
     if failure is None:
         assert result.returncode == 0, result.stderr

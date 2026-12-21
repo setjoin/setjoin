@@ -334,11 +334,19 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
-    successes = {"schema-apply", "schema-yes"}
     if len(CATALOG) > 1:
-        assert successes.issubset(case["name"] for case in behind)
+        cases = {case["name"]: case for case in behind}
+        assert len(cases) == len(behind)
+        rollback = cases.pop("schema-rollback")
+        assert rollback["schema_fault"]
+        apply = cases.pop("schema-apply")
+        yes = cases.pop("schema-yes")
+        # Pin the failing step to the same predecessor as its successful retry.
+        # Each success consumes one preimage, irrespective of inventory order.
+        paths = ((True, [*cases.values(), rollback], apply), (False, [], yes))
     else:
         assert not behind
+        paths = ()
     with (
         tempfile.TemporaryDirectory(prefix="gofree-mctl3-upgrade-") as tmp,
         migration_owner(dsn) as owner,
@@ -364,22 +372,24 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 "SELECT 'locked';",
             ):
                 mailbox.probe(owner, "SET LOCAL lock_timeout = '150ms';", "55P03")
-                assert sql(owner, "SELECT check_user_app_entitlement(-1,'mail')") == "f"
+                mailbox.concurrent_read(owner)
             check_catalog(dsn, CATALOG[:2])
-        rebuild = not product or len(CATALOG) != 3
-        for case in sorted(behind, key=lambda c: c["name"] in successes):
-            if rebuild:
+        product_v003 = product and len(CATALOG) == 3
+        for with_wrapper, checks, success in paths:
+            if not (product_v003 and with_wrapper):
                 load_owned_catalog(dsn, CATALOG[:-1])
-            check_catalog(dsn, CATALOG[:-1])
-            if product and len(CATALOG) == 3:
-                before = mailbox.snapshot(dsn)
-                expected = 5 if case["name"] == "schema-yes" else 6
-                assert len(before["routines"]) == expected
-            exercise(case, owner)
-            rebuild = case["name"] in successes
-            if product and len(CATALOG) == 3:
-                mailbox.verify_step(dsn, before, rebuild)
-            check_catalog(dsn, CATALOG if rebuild else CATALOG[:-1])
+            for case in [*checks, success]:
+                check_catalog(dsn, CATALOG[:-1])
+                if product_v003:
+                    before = mailbox.snapshot(dsn)
+                    names = [row[0] for row in before["routines"]]
+                    assert names.count("check_app_entitlement") == int(with_wrapper)
+                    assert len(names) == 5 + int(with_wrapper)
+                exercise(case, owner)
+                applied = case is success
+                if product_v003:
+                    mailbox.verify_step(dsn, before, applied)
+                check_catalog(dsn, CATALOG if applied else CATALOG[:-1])
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
         stamps = (
