@@ -109,40 +109,97 @@ function clearMailPolicy(): void {
 	revoked.update(n => n + 1);
 }
 
+type ControlIdentity = Readonly<Profile & { online: boolean; impersonating: boolean }>;
+let principal: ControlIdentity | null = null;
+let owner = { pending: 0 };
+let metadataRevision = 0;
+const controls = writable<number | null>(null);
+const cache = writable<number | null>(null);
+// A control subscription is not a mailbox grant. Its owner can be a guest,
+// an impersonation session, or a member without a mailbox.
+export const controlLogin = readonly(controls);
+export const metadataAdmission = readonly(cache);
+
+export function captureMailOwner(): () => boolean {
+	const original = owner;
+	return () => owner === original;
+}
+
+export function mailTeardownPending(): boolean {
+	return owner.pending > 0;
+}
+
+/** Retain only cleanup rights across a repeated logout, never across a sign-in. */
+export function beginMailTeardown() {
+	const original = owner;
+	const next = generation + 1;
+	const sameOwner = captureMailOwner();
+	original.pending++;
+	endMailLogin();
+	let finished = false;
+	return {
+		sameOwner,
+		current: () => sameOwner() && generation === next,
+		release() {
+			if (finished) return;
+			finished = true;
+			original.pending--;
+		}
+	};
+}
+
+export function startFreshMailLogin(): void {
+	owner = { pending: 0 };
+	endMailLogin();
+}
+
+function retireMetadata() {
+	metadataIdentity = null;
+	cache.set(null);
+}
+
 export function revokeMailPolicy(): void {
 	pairing.deniedOrRevoked = true;
-	if (metadataIdentity) endMailLogin();
-	else clearMailPolicy();
+	retireMetadata();
+	clearMailPolicy();
 }
 
 export function endMailLogin(): void {
 	generation++;
+	principal = null;
 	pairing = loginHistory();
 	member = null;
-	metadataIdentity = null;
 	registration = null;
+	controls.set(null);
+	retireMetadata();
 	clearMailPolicy();
 	login.set(generation);
 }
 
 export function updateMailIdentity(profile: Profile, online: boolean, impersonating: boolean): void {
-	const id = profile.userId;
-	const eligible = online && !impersonating &&
-		profile.hasMailbox === true && typeof id === 'number' && Number.isSafeInteger(id) && id > 0 &&
-		typeof profile.email === 'string' && profile.email.trim().length > 0;
-	if (metadataOnlyHost) {
-		const declared = profile.accountType === 'member';
-		const valid = eligible && (declared || profile.accountType === undefined) && metadataHostCurrent();
-		if (valid && metadataIdentity?.userId === id && metadataIdentity.email === profile.email &&
-			metadataIdentity.declared === declared) return;
-		if (metadataIdentity || valid) endMailLogin();
-		if (valid) metadataIdentity = Object.freeze({ userId: id, email: profile.email, declared });
-		return;
+	const { userId, email, accountType, hasMailbox } = profile;
+	const continuing = principal && principal.userId === userId && principal.email === email &&
+		principal.accountType === accountType && principal.hasMailbox === hasMailbox &&
+		principal.online === online && principal.impersonating === impersonating;
+	if (!continuing) {
+		startFreshMailLogin();
+		principal = { userId, email, accountType, hasMailbox, online, impersonating };
 	}
-	const valid = eligible && profile.accountType === 'member';
-	if (valid && member?.userId === id && member.email === profile.email) return;
-	if (member || valid) endMailLogin();
-	if (valid) member = { userId: id, email: profile.email };
+	const eligible = online && !impersonating && hasMailbox === true &&
+		typeof userId === 'number' && Number.isSafeInteger(userId) && userId > 0 &&
+		typeof email === 'string' && email.trim().length > 0;
+	if (metadataOnlyHost) {
+		const declared = accountType === 'member';
+		if (eligible && (declared || accountType === undefined) && metadataHostCurrent()) {
+			if (!metadataIdentity) {
+				metadataIdentity = Object.freeze({ userId, email, declared });
+				cache.set(++metadataRevision);
+			}
+		} else retireMetadata();
+	} else if (!continuing && eligible && accountType === 'member') {
+		member = { userId, email };
+	}
+	if (principal) controls.set(generation);
 }
 
 /** Compare discovery evidence without exposing a principal or an enrollment. */

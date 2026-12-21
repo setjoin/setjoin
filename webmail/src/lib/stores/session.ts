@@ -3,7 +3,7 @@ import { httpRequest } from '$lib/http';
 import { hasCapability, isNative } from '$lib/native';
 import {
 	captureMailLogin, captureMailRequest, captureMetadataMember, hasMailMember,
-	discoverDesktopSession, mailLoginGeneration, metadataCredentialRevision
+	discoverDesktopSession, mailLoginGeneration, metadataAdmission, metadataCredentialRevision
 } from '$lib/offline/personalSession';
 import { metadataOnlyHost } from '$lib/offline/metadataBridge';
 import type { E5PreviewProjection } from '$lib/offline/e5AdminPreview';
@@ -61,6 +61,7 @@ export const appsCapsStrict = writable<boolean>(true);
 export const sessionResolved = writable<boolean>(false);
 
 let discoveryRequest = 0;
+if (metadataOnlyHost) metadataAdmission.subscribe(invalidateMetadata);
 mailLoginGeneration.subscribe(() => {
 	discoveryRequest++;
 	invalidateMetadata();

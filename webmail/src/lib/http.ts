@@ -293,6 +293,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 				// every legitimate cookie-session possession begin/finish into a
 				// 401. Token-less pages (pre-login) keep the header shape minus
 				// ath; the gateway-side verifier tolerates its absence.
+				requireCurrent();
 				const token = accessTokenForProofs();
 				headers.set('DPoP', await dpop.sign(method, htu, token ?? undefined));
 				proofSigned = true;
@@ -335,6 +336,11 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		};
 
 		let res = await sendOnce();
+		// The signed wipe receipt is terminal. Logout already owns the UI.
+		// A refusal may neither reacquire credentials nor prompt a new login.
+		if (!res.ok && input === '/api/offline/wipe-ack' && init.method === 'POST' && init.keepalive) {
+			throw attachTransportMeta(new Error('Wipe acknowledgment refused'), res);
+		}
 
 		// Per-tab DPoP admission recovery (r3): the session cookie is shared
 		// across tabs but the ath source is per-tab — a freshly opened tab has
@@ -374,6 +380,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			// session endpoint answered "no session") leaves the original 401
 			// to the normal handling below: there the session is genuinely
 			// dead, so the redirect is correct.
+			requireCurrent();
 			let recovered: boolean;
 			try {
 				// Native retries re-read the current HttpOnly cookie digest from main.
@@ -414,6 +421,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			throw attachTransportMeta(new Error(unauthorizedMessage), res);
 		}
 		if (res.status === 403) {
+			requireCurrent();
 			// Parse remediation hint from the body without consuming res (clone preserves it
 			// for the !res.ok fallback / onError path when there's no remediation action).
 			let remediation: string | undefined;
@@ -424,6 +432,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 				if (typeof body.remediation_tou_id === 'number') remediationTouId = body.remediation_tou_id;
 			} catch { /* non-JSON 403 or mock without .clone() — fall through */ }
 
+			requireCurrent();
 			if (remediation === 'terms') {
 				// Signal the layout to mount TermsAcceptance; do NOT just throw.
 				touRemediation.set({ pending: true, touId: remediationTouId });
@@ -441,6 +450,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 					if (Array.isArray(rb.signals)) signals = rb.signals as string[];
 					if (typeof rb.correlation_id === 'string') correlationId = rb.correlation_id;
 				} catch { /* non-JSON body — signals/correlationId stay undefined */ }
+				requireCurrent();
 				riskRemediation.set({ pending: true, signals, correlationId });
 				throw attachTransportMeta(
 					new Error(translateWithFallback('errors.risk_reauth_required', 'Risk re-auth required')),

@@ -7,7 +7,7 @@ import { subscribeControl, subscribeReconnect } from '$lib/jmap/websocket';
 import { metadataSession, refreshMetadataSession, type MetadataSession } from '$lib/stores/session';
 import { createMetadataAccess, metadataHostCurrent } from './metadataBridge';
 import { mailSyncClient, permitsCacheWork } from './boot';
-import { captureMailLogin } from './personalSession';
+import { captureMailLogin, captureMetadataMember } from './personalSession';
 import { offline } from './state.svelte';
 import { getStore } from './store';
 
@@ -78,8 +78,10 @@ function attach(coordinator: SyncCoordinator, proof: MetadataSession, live: () =
 export function installMetadataSync(coordinator: SyncCoordinator): () => void {
 	if (!metadataHostCurrent()) return () => {};
 	const owner = captureMailLogin();
+	const member = captureMetadataMember();
+	if (!member) return () => {};
 	let active = true;
-	const live = () => active && owner() && metadataHostCurrent();
+	const live = () => active && owner() && member();
 	let detach: (() => void) | undefined;
 	const stop = metadataSession.subscribe(proof => {
 		detach?.();

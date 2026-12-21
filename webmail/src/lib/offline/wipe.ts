@@ -15,7 +15,7 @@ import { isOfflineAvailable } from './store';
 import { get } from 'svelte/store';
 import { parseOfflineCaps } from './caps';
 import {
-	captureMailLogin, captureMailRequest, endMailLogin, mailAuthorityRevision, pairedDiscovery,
+	beginMailTeardown, captureMailLogin, captureMailRequest, mailAuthorityRevision, pairedDiscovery,
 	publishMailPolicy, revokeMailPolicy, suspendMailPolicy
 } from './personalSession';
 import { offline } from './state.svelte';
@@ -44,156 +44,113 @@ function parseWipeAppKey(raw: unknown): NativeDbAppKey | null {
 	return (NATIVE_DB_APP_KEYS as readonly string[]).includes(raw) ? (raw as NativeDbAppKey) : null;
 }
 
-// ownDeviceId reads this device's canonical devices.id from the native secure
-// store under 'device_id' (shared readOwnDeviceId — the CA-2 identity the
-// native shell provisions at enrollment and presents as X-Device-ID, see
-// native/deviceId.ts), verified server-side against devices.hmac_secret. This
-// is the ONLY id the client knows about itself, so it is what offline.wipe
-// payloads target it by.
-// Returns undefined for a plain browser (no bridge / no id) or on a read error —
-// callers treat undefined as "not the target" for a targeted wipe (fail closed).
-async function ownDeviceId(): Promise<number | undefined> {
-	const raw = await readOwnDeviceId();
-	if (raw === null) return undefined;
-	const n = Number(raw);
-	return Number.isFinite(n) ? n : undefined;
+// Match the canonical secure-store value exactly. A malformed targeted
+// event is never the device-independent event with an omitted deviceId.
+function captureWipeTarget(app: NativeDbAppKey, override?: WipeDeps['clearOfflineCache']) {
+	const native = isNative() ? getNative() : null;
+	const db = native?.db;
+	const wipe = db?.wipe;
+	const secure = native?.secureStore;
+	const read = secure?.get;
+	const capabilities = native?.capabilities;
+	const supported = () => hasCapability('mailDb') || (app === 'drive' && hasCapability('drive'));
+	const canClear = !!native && !!db && typeof wipe === 'function' && supported();
+	const clear = override ? () => override(app) :
+		canClear ? () => wipe.call(db, app) : null;
+	function bound(): boolean {
+		try {
+			if (!native) return !isNative();
+			return getNative() === native && native.db === db && db?.wipe === wipe &&
+				native.secureStore === secure && secure?.get === read && native.capabilities === capabilities &&
+				(!canClear || supported());
+		} catch {
+			return false;
+		}
+	}
+	return { bound, clear };
 }
 
-// installWipeHandler subscribes to the server's offline.wipe control push and,
-// on receipt, drops the offline-core 'mail' store (window.setjoinNative.db.wipe('mail')
-// — offline-core deletes the 'mail' store file + destroys its key, the key being
-// held via guard-core) then acks the server and logs out. The wipe and ack are
-// best-effort: even if they reject (or there is no native bridge — a plain
-// online-only browser has no offline store), we STILL log out. The DURABLE
-// guarantee is the server withholding the cache seed on the next session (#2a F4),
-// so the cache is unreadable regardless.
-//
-// TARGETING (SECURITY): the push fans out on the user's shared tag:{mailbox}
-// channel to every connected session. A payload carrying a specific `deviceId`
-// is an admin single-device wipe and fires ONLY on the device whose own
-// `device_id` matches — a sibling session no-ops (no wipe, no ack, no logout).
-// A payload with no `deviceId` is the explicit all-my-devices wipe and fires
-// everywhere (a plain browser then logs out too). See ownDeviceId (fail closed).
-//
-// The logout passed in MUST navigate to /security-event?reason=remote-wipe (not
-// the plain login form) — the bootstrap composes this; installWipeHandler does not
-// assume the destination (DESIGN: honest-recovery-path requirement, brief §DESIGN).
-//
-// Returns an unsubscribe function.
+// Abort admitted writes before calling the bridge. Keep every acquired
+// coordinator fence until the clear settles, including on rejection.
+async function acquireWipeFences(hooks: PreWipeHook[]) {
+	const settled = await Promise.allSettled(hooks.map(hook => Promise.resolve().then(() => hook())));
+	return () => {
+		for (const item of settled) {
+			if (item.status !== 'fulfilled' || typeof item.value !== 'function') continue;
+			try { item.value(); } catch { /* Release the remaining fences independently. */ }
+		}
+	};
+}
+
+async function acknowledge(deps: WipeDeps, id: number, current: () => boolean) {
+	if (deps.postAck) return deps.postAck(id);
+	await httpRequest('/api/offline/wipe-ack', {
+		method: 'POST', keepalive: true, loginRedirect: null, stillCurrent: current,
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ device_id: id }),
+	});
+}
+
+// A targeted wipe must survive a second sign-out while a hook drains.
+// An actual new login, a different device, or a replaced database never
+// inherits this clearance. An already submitted IPC cannot be recalled.
 export function installWipeHandler(deps: WipeDeps): () => void {
-	// ponytail: default clear = direct bridge call (brief §Reconcile note: do NOT
-	// go through the store facade; the wipe handler owns session teardown
-	// independently).
-	const clear =
-		deps.clearOfflineCache ??
-		(async (appKey: NativeDbAppKey) => {
-			if (!isNative()) return;
-			const native = getNative();
-			if (!native.db) return;
-			if (appKey === 'mail' && hasCapability('mailDb')) {
-				await native.db.wipe('mail');
-			} else if (appKey === 'drive' && (hasCapability('drive') || hasCapability('mailDb'))) {
-				await native.db.wipe('drive');
-			}
-			// plain browser or missing capability: no offline store → nothing to clear.
-		});
-
-	// ponytail: default ack = keepalive POST so the request survives the navigation
-	// that follows logout. Best-effort: errors are logged but never block logout.
-	const ack =
-		deps.postAck ??
-		((deviceId: number) =>
-			httpRequest('/api/offline/wipe-ack', {
-				method: 'POST',
-				keepalive: true,
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ device_id: deviceId }),
-				loginRedirect: null,
-			}).then(() => {}));
-
 	const sameLogin = captureMailLogin();
+	let installed = true;
 	async function handleWipe(payload: Record<string, unknown>): Promise<void> {
-		if (!sameLogin()) return;
-		const deviceId = typeof payload.deviceId === 'number' ? payload.deviceId : undefined;
-		const appKey = parseWipeAppKey(payload.appKey);
-		if (appKey === null) {
-			console.warn('offline wipe: ignoring payload with invalid appKey', payload.appKey);
-			return;
-		}
+		if (!installed || !sameLogin()) return;
+		const app = parseWipeAppKey(payload.appKey);
+		if (app === null) return;
+		const targeted = Object.hasOwn(payload, 'deviceId');
+		const id = payload.deviceId;
+		if (targeted && (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) return;
+		const target = captureWipeTarget(app, deps.clearOfflineCache);
+		const device = targeted ? String(id) : null;
+		if (device !== null && await readOwnDeviceId() !== device) return;
+		if (!installed || !sameLogin() || !target.bound()) return;
 
-		// Targeting (SECURITY): an admin wipe of ONE device carries that device's
-		// canonical devices.id (server pushes user_devices.device_id). The push fans
-		// out on the user's shared tag:{mbox} channel to EVERY connected session, so
-		// each recipient must fire only if its own devices.id matches. A payload with
-		// NO deviceId is the explicit all-my-devices
-		// wipe and fires everywhere. Fail CLOSED: a device that can't read its own
-		// id no-ops on a targeted wipe (the real target has its id and wipes) — never
-		// over-wipe a sibling.
-		if (deviceId !== undefined && (await ownDeviceId()) !== deviceId) {
-			return;
-		}
-
-		if (!sameLogin()) return;
-		endMailLogin();
-		const stillWiping = captureMailLogin();
-
-		// Security lane: acquire wipe admission fences and abort in-flight
-		// SyncCoordinator work before wiping SQLCipher
-		// storage, holding fences closed across the entire clear() call so late
-		// writes or newly-admitted wakeups can never race db.wipe.
-		const releases: PreWipeRelease[] = [];
+		const ending = beginMailTeardown();
 		try {
-			const registeredHooks = getPreWipeHooks();
-			if (deps.beforeWipe || registeredHooks.length > 0) {
-				const hookPromises: Array<Promise<PreWipeRelease | void>> = [];
-				if (deps.beforeWipe) {
-					hookPromises.push(Promise.resolve().then(() => deps.beforeWipe!()));
-				}
-				for (const hook of registeredHooks) {
-					hookPromises.push(Promise.resolve().then(() => hook()));
-				}
-				const settled = await Promise.allSettled(hookPromises);
-				for (const item of settled) {
-					if (item.status === 'fulfilled' && typeof item.value === 'function') {
-						releases.push(item.value);
-					}
-				}
-
-			}
-
-			if (!stillWiping()) return;
+			const hooks = [...getPreWipeHooks()];
+			if (deps.beforeWipe) hooks.unshift(deps.beforeWipe);
+			const release = hooks.length ? await acquireWipeFences(hooks) : undefined;
+			let cleared = false;
 			try {
-				await clear(appKey);
-			} catch (e) {
-				console.error('offline wipe: native cache clear failed (continuing to logout)', e);
-			}
-		} finally {
-			for (const release of releases) {
-				try {
-					release();
-				} catch {
-					// isolate fence-release errors
+				if (!ending.sameOwner()) return;
+				const stillTarget = target.bound() &&
+					(!release || device === null || await readOwnDeviceId() === device);
+				if (stillTarget && ending.sameOwner() && target.bound() && target.clear) {
+					await target.clear();
+					cleared = true;
 				}
+			} catch {
+				// The server retains the durable denial. Never mark a failed
+				// native clear as acknowledged or log raw bridge diagnostics.
+				console.error('offline wipe: native cache clear failed (continuing to logout)');
+			} finally {
+				release?.();
 			}
-		}
 
-		// ponytail: fire-and-forget — logout must not block on ack, and keepalive
-		// ensures the POST survives the navigation. Errors are logged only.
-		if (!stillWiping()) return;
-		if (deviceId != null) {
-			void ack(deviceId).catch((e) =>
-				console.error('offline wipe: server ack failed (wipe_acked_at not set)', e)
-			);
+			// A separate logout may have removed the credentials during cleanup.
+			// The initiating logout below must not cancel its own signed keepalive.
+			if (!ending.current()) return;
+			if (cleared && targeted && typeof id === 'number' && target.bound()) {
+				void acknowledge(deps, id, () => ending.sameOwner() && target.bound())
+					.catch(error => console.error('offline wipe: server ack failed (wipe_acked_at not set)', error));
+			}
+			if (ending.current()) deps.logout();
+		} finally {
+			ending.release();
 		}
-
-		deps.logout();
 	}
 
-	return subscribeControl('offline.wipe', (payload) => {
-		void handleWipe(payload).catch((e) => {
-			console.error('offline wipe: handler failed', e);
-		});
+	const unsubscribe = subscribeControl('offline.wipe', payload => {
+		void handleWipe(payload).catch(error => console.error('offline wipe: handler failed', error));
 	});
+	return () => {
+		installed = false;
+		unsubscribe();
+	};
 }
 
 let capsOwner: symbol | undefined;
