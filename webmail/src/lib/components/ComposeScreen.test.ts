@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
+import type { MailWriteResult } from '$lib/jmap/offline-client';
+import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { JmapMethodResponse } from '$lib/types/jmap';
@@ -29,7 +32,7 @@ const emailSetMock = vi.fn(async (
 	return { created: { 'email-1': { id: 'eid-1' } }, notCreated: {} };
 });
 const emailSubmissionSetMock = vi.fn(
-	async (create: Record<string, unknown>): Promise<JmapMethodResponse | { offline: true }> => {
+	async (create: Record<string, unknown>): Promise<JmapMethodResponse | MailWriteResult> => {
 		void create;
 		return { created: { 'sub-1': { id: 'sid-1' } } };
 	}
@@ -247,6 +250,158 @@ describe('ComposeScreen', () => {
 			vi.useRealTimers();
 			emailSetMock.mockImplementation(original);
 		}
+	});
+
+	describe('personal draft re-entry across submission', () => {
+		const member = { email: 'alice@test.local', userId: 19, accountType: 'member', hasMailbox: true } as const;
+		const originalSet = emailSetMock.getMockImplementation()!;
+		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;
+		let receipt: ReturnType<typeof deferred<MailWriteResult>>;
+		let unmount: (() => void) | undefined;
+
+		beforeEach(() => {
+			endMailLogin();
+			updateMailIdentity(member, true, false);
+			clearToasts();
+			receipt = deferred<MailWriteResult>();
+			emailSubmissionSetMock.mockClear().mockReturnValueOnce(receipt.promise);
+			let saves = 0;
+			let stages = 0;
+			emailSetMock.mockClear().mockImplementation(async (create, _update, destroy): Promise<JmapMethodResponse> => {
+				if (destroy) return { destroyed: destroy };
+				if (create?.['draft-1']) return { created: { 'draft-1': { id: 'saved-' + ++saves } } };
+				if (create?.['email-1']) return { created: { 'email-1': { id: 'stage-' + ++stages } } };
+				throw new Error('Unexpected compose write');
+			});
+		});
+
+		afterEach(() => {
+			unmount?.();
+			unmount = undefined;
+			closeCompose();
+			endMailLogin();
+			receipt.resolve({ kind: 'unknown' });
+			vi.useRealTimers();
+			emailSetMock.mockReset().mockImplementation(originalSet);
+			emailSubmissionSetMock.mockReset().mockImplementation(originalSubmit);
+			clearToasts();
+		});
+
+		const subject = () => screen.getByLabelText('Subject');
+		const send = () => screen.getByRole('button', { name: /^Send(?:ing\.\.\.)?$/ });
+		async function advance(ms = 0) {
+			await vi.advanceTimersByTimeAsync(ms);
+			await tick();
+		}
+
+		async function mount(draftId?: string) {
+			if (draftId) {
+				vi.mocked(emailGet).mockResolvedValueOnce([draftEmail(draftId, 'Reopened', '')]);
+				openCompose({ draftId });
+			} else {
+				openCompose({ to: 'recipient@example.test' });
+			}
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByRole('option', { name: member.email });
+			if (draftId) await waitFor(() => expect(subject()).toHaveValue('Reopened'));
+			await tick();
+			vi.useFakeTimers();
+		}
+
+		async function reopen(draftId: string, nextLogin = false) {
+			await fireEvent.click(screen.getByLabelText('Close'));
+			expect(screen.queryByTestId('compose-screen')).toBeNull();
+			unmount?.();
+			unmount = undefined;
+			vi.useRealTimers();
+			if (nextLogin) {
+				endMailLogin();
+				updateMailIdentity(member, true, false);
+			}
+			await mount(draftId);
+			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(draftId);
+		}
+
+		async function pendingSend() {
+			await mount();
+			await fireEvent.input(subject(), { target: { value: 'Autosaved' } });
+			await advance(5000);
+			expect(screen.getByText('Draft saved')).toBeVisible();
+			const saved = composeStore.collectLiveSnapshots()[0].editingDraftId;
+			expect(saved).toBe('saved-1');
+			await fireEvent.click(send());
+			await advance();
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			const { emailId: staged } = emailSubmissionSetMock.mock.calls[0][0]['sub-1'] as { emailId: string };
+			expect(staged).toBe('stage-1');
+			return { saved: saved!, staged };
+		}
+
+		it.each([
+			['saved', 'pending', 'compose.sending'],
+			['staged', 'pending', 'compose.sending'],
+			['saved', 'unknown', 'mail.write_unknown'],
+			['staged', 'unknown', 'mail.write_unknown'],
+			['saved', 'queued', 'mail.submission_queued'],
+			['staged', 'queued', 'mail.submission_queued'],
+		] as const)('blocks save and repeat send on the %s ID while %s', async (id, state, message) => {
+			const ids = await pendingSend();
+			if (state !== 'pending') {
+				receipt.resolve(state === 'unknown'
+					? { kind: 'unknown' } : { kind: 'queued', operation: 'submission', offline: true });
+				await advance();
+			}
+			await reopen(ids[id]);
+			await fireEvent.input(subject(), { target: { value: 'Preserve my edit' } });
+			await advance(5000);
+			await fireEvent.keyDown(subject(), { key: 'Enter', ctrlKey: true });
+			send().click();
+			await advance();
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			expect(send()).toBeDisabled();
+			expect(screen.getAllByText(t(message))[0]).toBeVisible();
+			expect(subject()).toHaveValue('Preserve my edit');
+			expect(document.querySelector('.undo-toast')).toBeNull();
+
+			if (state === 'pending') {
+				receipt.resolve({ kind: 'unknown' });
+				await advance();
+				expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+				expect(send()).toBeDisabled();
+				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			}
+		});
+
+		it('keeps edits and explains an unconfirmed result after the revision changes', async () => {
+			await pendingSend();
+			await fireEvent.input(subject(), { target: { value: 'Newer text' } });
+			receipt.resolve({ kind: 'unknown' });
+			await advance(5000);
+			expect(subject()).toHaveValue('Newer text');
+			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+			expect(screen.queryByText(t('mail.submission_queued'))).toBeNull();
+			expect(send()).toBeDisabled();
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			expect(document.querySelector('.undo-toast')).toBeNull();
+		});
+
+		it.each(['different draft', 'new login'])('allows a fresh save and send for a %s', async (mode) => {
+			const ids = await pendingSend();
+			receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+			await advance();
+			await reopen(mode === 'new login' ? ids.saved : 'unrelated', mode === 'new login');
+			expect(send()).toBeEnabled();
+			await fireEvent.input(subject(), { target: { value: 'Fresh change' } });
+			await advance(5000);
+			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe('saved-2');
+			await fireEvent.click(send());
+			await advance();
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).toMatchObject({ emailId: 'stage-2' });
+		});
 	});
 
 	it('renders nothing when composeStore is closed', () => {
