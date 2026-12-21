@@ -25,6 +25,8 @@ vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
 
 import OfflineStatus from './OfflineStatus.svelte';
 import { offline } from '$lib/offline/state.svelte';
+import { getStore, type SyncIssue } from '$lib/offline/store';
+import { listSyncIssues } from '$lib/offline/reconcile';
 
 beforeEach(() => {
 	vi.restoreAllMocks(); // clean up any spies from the previous test
@@ -96,6 +98,34 @@ describe('OfflineStatus', () => {
 		offline.syncIssueCount = 2;
 		await rerender({});
 		expect(getByTestId('sync-issues-badge')).toBeTruthy();
+	});
+
+	it('counts issues from an open native store and shows both drafts in the inspector', async () => {
+		const issues: SyncIssue[] = [
+			{
+				id: 11, kind: 'stale', actionType: 'emailSetUpdate', error: 'stateMismatch',
+				payload: { id: 'a', acct: 'mail', subject: 'First draft' },
+			},
+			{
+				id: 12, kind: 'rejected', actionType: 'emailSetUpdate', error: 'forbidden',
+				payload: { id: 'b', acct: 'mail', subject: 'Second draft' },
+			},
+		];
+		vi.mocked(listSyncIssues).mockResolvedValue(issues);
+		vi.mocked(getStore, { partial: true }).mockReturnValue({ isOpen: async () => true, listSyncIssues });
+		try {
+			activate();
+			const { findByTestId, findByRole, findByText, getByText } = render(OfflineStatus);
+			const badge = await findByTestId('sync-issues-badge');
+			expect(badge.contains(getByText('2'))).toBe(true);
+			badge.click();
+			const inspector = await findByRole('dialog');
+			expect(inspector.contains(await findByText('First draft'))).toBe(true);
+			expect(inspector.contains(await findByText('Second draft'))).toBe(true);
+		} finally {
+			vi.mocked(getStore).mockReturnValue(null);
+			vi.mocked(listSyncIssues).mockResolvedValue([]);
+		}
 	});
 
 	it('shows a lock indicator when offline + locked', () => {
