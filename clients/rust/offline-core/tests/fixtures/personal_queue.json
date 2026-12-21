@@ -1,0 +1,127 @@
+{
+  "queries": {
+    "pending": "SELECT CASE WHEN typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 THEN id END AS id, CASE WHEN typeof(type)='text' THEN hex(type) END AS type, CASE WHEN typeof(payload)='text' THEN hex(payload) END AS payload, CASE WHEN typeof(status)='text' THEN hex(status) END AS status, CASE WHEN typeof(attempts)='integer' AND attempts BETWEEN 0 AND 3 THEN attempts END AS attempts, CASE WHEN typeof(last_error)='text' THEN hex(last_error) END AS last_error, CASE WHEN typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 THEN created_at END AS created_at FROM action_queue ORDER BY created_at, id",
+    "issues": "SELECT CASE WHEN typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 THEN id END AS id, CASE WHEN typeof(kind)='text' THEN hex(kind) END AS kind, CASE WHEN typeof(action_type)='text' THEN hex(action_type) END AS action_type, CASE WHEN typeof(payload)='text' THEN hex(payload) END AS payload, CASE WHEN typeof(error)='text' THEN hex(error) END AS error, CASE WHEN typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 THEN created_at END AS created_at FROM sync_issues ORDER BY created_at DESC, id DESC"
+  },
+  "batches": {
+    "enqueue": [
+      {
+        "sql": "INSERT INTO action_queue (type,payload,status,attempts,last_error,created_at) VALUES (?,?,'pending',0,'',?)",
+        "params": [
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          100
+        ]
+      }
+    ],
+    "claim": [
+      {
+        "sql": "UPDATE action_queue SET status='awaiting_receipt' WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(type)='text' AND type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(status)='text' AND status = ? COLLATE BINARY AND typeof(attempts)='integer' AND attempts BETWEEN 0 AND 3 AND attempts = ? AND typeof(last_error)='text' AND last_error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ? AND status='pending' AND attempts<3",
+        "params": [
+          1,
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "pending",
+          0,
+          "",
+          100
+        ]
+      }
+    ],
+    "ack": [
+      {
+        "sql": "DELETE FROM action_queue WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(type)='text' AND type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(status)='text' AND status = ? COLLATE BINARY AND typeof(attempts)='integer' AND attempts BETWEEN 0 AND 3 AND attempts = ? AND typeof(last_error)='text' AND last_error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ? AND status='awaiting_receipt' AND attempts<3",
+        "params": [
+          1,
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "awaiting_receipt",
+          0,
+          "",
+          100
+        ]
+      }
+    ],
+    "transport": [
+      {
+        "sql": "UPDATE action_queue SET attempts=attempts+1, last_error='transport', status=CASE WHEN attempts=2 THEN 'failed' ELSE 'pending' END WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(type)='text' AND type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(status)='text' AND status = ? COLLATE BINARY AND typeof(attempts)='integer' AND attempts BETWEEN 0 AND 3 AND attempts = ? AND typeof(last_error)='text' AND last_error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ? AND status='awaiting_receipt' AND attempts<3",
+        "params": [
+          1,
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "awaiting_receipt",
+          0,
+          "",
+          100
+        ]
+      }
+    ],
+    "failure": [
+      {
+        "sql": "INSERT INTO sync_issues (kind,action_type,payload,error,created_at) SELECT ?,type,payload,?,? FROM action_queue WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(type)='text' AND type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(status)='text' AND status = ? COLLATE BINARY AND typeof(attempts)='integer' AND attempts BETWEEN 0 AND 3 AND attempts = ? AND typeof(last_error)='text' AND last_error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ? AND status='awaiting_receipt' AND attempts<3",
+        "params": [
+          "stale",
+          "stateMismatch",
+          100,
+          1,
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "awaiting_receipt",
+          0,
+          "",
+          100
+        ]
+      },
+      {
+        "sql": "DELETE FROM action_queue WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(type)='text' AND type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(status)='text' AND status = ? COLLATE BINARY AND typeof(attempts)='integer' AND attempts BETWEEN 0 AND 3 AND attempts = ? AND typeof(last_error)='text' AND last_error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ? AND status='awaiting_receipt' AND attempts<3 AND changes()=1",
+        "params": [
+          1,
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "awaiting_receipt",
+          0,
+          "",
+          100
+        ]
+      }
+    ],
+    "retry": [
+      {
+        "sql": "INSERT INTO action_queue (type,payload,status,attempts,last_error,created_at) SELECT action_type,payload,'pending',0,'',? FROM sync_issues WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(kind)='text' AND kind = ? COLLATE BINARY AND typeof(action_type)='text' AND action_type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(error)='text' AND error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ?",
+        "params": [
+          100,
+          1,
+          "stale",
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "stateMismatch",
+          100
+        ]
+      },
+      {
+        "sql": "DELETE FROM sync_issues WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(kind)='text' AND kind = ? COLLATE BINARY AND typeof(action_type)='text' AND action_type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(error)='text' AND error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ? AND changes()=1",
+        "params": [
+          1,
+          "stale",
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "stateMismatch",
+          100
+        ]
+      }
+    ],
+    "discard": [
+      {
+        "sql": "DELETE FROM sync_issues WHERE typeof(id)='integer' AND id BETWEEN 1 AND 9007199254740991 AND id = ? AND typeof(kind)='text' AND kind = ? COLLATE BINARY AND typeof(action_type)='text' AND action_type = ? COLLATE BINARY AND typeof(payload)='text' AND payload = ? COLLATE BINARY AND typeof(error)='text' AND error = ? COLLATE BINARY AND typeof(created_at)='integer' AND created_at BETWEEN 0 AND 9007199254740991 AND created_at = ?",
+        "params": [
+          1,
+          "stale",
+          "emailSetUpdate",
+          "{\"id\":\"tmp_draft\",\"patch\":{\"subject\":\"项目 🚲\"},\"acct\":null,\"_sjOwner\":{\"v\":1,\"origin\":\"https://mail.example.test\",\"userId\":7,\"mailboxId\":\"11\"}}",
+          "stateMismatch",
+          100
+        ]
+      }
+    ]
+  }
+}

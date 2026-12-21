@@ -8,6 +8,7 @@ import {
 import { fetchCryptoProfile } from "./profile";
 import { applyMailMigrations } from "./migrations";
 import { executeBatch } from "./nativeBatch";
+import { assertQueueInput, makeQueueStorage } from "./personalQueue";
 import { RestoreAtomicityUnavailableError } from "./storeErrors";
 import { createNativeMailPageCommit } from "./mailPagePersistence";
 
@@ -302,56 +303,7 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
       ]);
     },
 
-    // F2: message ids that have an un-acked op in the outbound action_queue.
-    // The sync engine reads this set before applying an inbound server delta —
-    // if the id is pending, the engine holds the delta until the op acks.
-    async pendingMessageIds() {
-      const rows = await db.query<{ payload: string }>(
-        A,
-        `SELECT payload FROM action_queue WHERE status = 'pending'`,
-      );
-      const ids = new Set<string>();
-      for (const r of rows) {
-        try {
-          const p = JSON.parse(r.payload);
-          if (p?.id) ids.add(p.id as string);
-        } catch {
-          /* malformed payload — skip */
-        }
-      }
-      return ids;
-    },
-
-    async listPendingOps() {
-      const rows = await db.query<{
-        id: number;
-        type: string;
-        payload: string;
-      }>(
-        A,
-        `SELECT id, type, payload FROM action_queue WHERE status = 'pending' ORDER BY created_at`,
-        [],
-      );
-      return rows.map((r) => ({
-        id: r.id,
-        type: r.type,
-        payload: JSON.parse(r.payload || "{}") as Record<string, unknown>,
-      }));
-    },
-
-    async ackOp(id: number) {
-      await db.exec(A, `DELETE FROM action_queue WHERE id = ?`, [id]);
-    },
-
-    async failOp(id: number, error: string) {
-      // Mirror the IndexedDB retry logic: stay 'pending' until 3 attempts, then 'failed'.
-      await db.exec(
-        A,
-        `UPDATE action_queue SET attempts = attempts + 1, last_error = ?,
-				 status = CASE WHEN attempts + 1 >= 3 THEN 'failed' ELSE 'pending' END WHERE id = ?`,
-        [error, id],
-      );
-    },
+    ...makeQueueStorage(db),
 
     // ponytail: SQLCipher transactional outbox — THE native offline outbox.
     // F5 transactional outbox: the optimistic per-field cache edit AND its
@@ -362,6 +314,7 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
     // only for shells without the batch entry until the native flip. Rolls
     // back on any failure so the two writes are all-or-nothing.
     async enqueueOptimisticEdit(id, patch, action) {
+      assertQueueInput(action);
       if (db.transactionBatch) {
         const sets: string[] = [];
         const params: unknown[] = [];
@@ -650,37 +603,12 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
     },
 
     async recordSyncIssue(i: Omit<SyncIssue, "id" | "at">) {
+      assertQueueInput(i.payload);
       await db.exec(
         A,
         `INSERT INTO sync_issues (kind, action_type, payload, error, created_at) VALUES (?,?,?,?,?)`,
         [i.kind, i.actionType, JSON.stringify(i.payload), i.error, Date.now()],
       );
-    },
-
-    async listSyncIssues() {
-      const rows = await db.query<{
-        id: number;
-        kind: "stale" | "rejected";
-        action_type: string;
-        payload: string;
-        error: string;
-        created_at: number;
-      }>(
-        A,
-        `SELECT id, kind, action_type, payload, error, created_at FROM sync_issues ORDER BY created_at DESC`,
-      );
-      return rows.map((r) => ({
-        id: r.id,
-        kind: r.kind,
-        actionType: r.action_type,
-        payload: JSON.parse(r.payload || "{}"),
-        error: r.error,
-        at: r.created_at,
-      }));
-    },
-
-    async clearSyncIssue(id: number) {
-      await db.exec(A, `DELETE FROM sync_issues WHERE id = ?`, [id]);
     },
 
     async wipe() {

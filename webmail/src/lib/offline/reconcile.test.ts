@@ -16,7 +16,13 @@ function fakeDb() {
 		}),
 		query: vi.fn(async (_appKey: string, sql: string, p: unknown[] = []) => {
 			if (/FROM meta_mail WHERE key/i.test(sql)) { const v = meta.get(p[0] as string); return v === undefined ? [] : [{ value: v }]; }
-			if (/FROM sync_issues/i.test(sql)) return issues.map((i) => ({ ...i }));
+			if (/FROM sync_issues/i.test(sql)) {
+				const hex = (value: unknown) => Buffer.from(String(value)).toString('hex').toUpperCase();
+				return issues.map((i) => ({
+					...i, kind: hex(i.kind), action_type: hex(i.action_type),
+					payload: hex(i.payload), error: hex(i.error)
+				}));
+			}
 			return [];
 		}),
 	};

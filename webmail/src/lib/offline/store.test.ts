@@ -19,7 +19,13 @@ function fakeDb() {
 	// message_tags: message_id -> Set<tag_id>
 	const messageTags = new Map<string, Set<string>>();
 	// action_queue: id -> { type, payload, status, attempts }
-	const actionQueue: Array<{ id: number; type: string; payload: string; status: string; attempts: number }> = [];
+	const actionQueue: Array<{
+		id: number; type: string; payload: string; status: string;
+		attempts: number; last_error: string; created_at: number;
+	}> = [];
+	const matches = (row: typeof actionQueue[number], values: unknown[]) =>
+		JSON.stringify([row.id,row.type,row.payload,row.status,row.attempts,row.last_error,row.created_at]) ===
+		JSON.stringify(values);
 	let aqSeq = 1;
 	// Parse "SET col = ?, col2 = ?" from an UPDATE statement and apply to row.
 	// Also parses "version = version + 1" (increment) and "dirty_fields = ?".
@@ -80,14 +86,21 @@ function fakeDb() {
 			} else if (/INSERT.*INTO action_queue/i.test(sql)) {
 				// action_queue INSERT — used in F5 transactional outbox test
 				// The test may mock this to throw; if not intercepted, store it
-				actionQueue.push({ id: aqSeq++, type: params[0] as string, payload: params[1] as string, status: 'pending', attempts: 0 });
-			} else if (/DELETE FROM action_queue WHERE id/i.test(sql)) {
-				const idx = actionQueue.findIndex((r) => r.id === (params[0] as number));
-				if (idx !== -1) actionQueue.splice(idx, 1);
+				actionQueue.push({
+					id: aqSeq++, type: params[0] as string, payload: params[1] as string,
+					status: 'pending', attempts: 0, last_error: '', created_at: params[3] as number
+				});
+			} else if (/DELETE FROM action_queue WHERE/i.test(sql)) {
+				const idx = actionQueue.findIndex((r) => matches(r,params));
+				if (idx === -1) return 0;
+				actionQueue.splice(idx, 1);
 			} else if (/UPDATE action_queue SET/i.test(sql)) {
 				// failOp: increment attempts, flip to 'failed' at ≥3
-				const row = actionQueue.find((r) => r.id === (params[params.length - 1] as number));
-				if (row) { row.attempts += 1; row.status = row.attempts >= 3 ? 'failed' : 'pending'; }
+				const row = actionQueue.find((r) => matches(r,params.slice(1)));
+				if (!row) return 0;
+				row.attempts += 1;
+				row.last_error = String(params[0]);
+				row.status = row.attempts >= 3 ? 'failed' : 'pending';
 			} else if (/INSERT.*INTO meta_mail/i.test(sql)) {
 				meta.set(params[0] as string, params[1] as string);
 			} else if (/DELETE FROM messages WHERE received_at <\s*\?/i.test(sql)) {
@@ -139,8 +152,12 @@ function fakeDb() {
 				}
 			}
 			// pendingMessageIds + listPendingOps: action_queue pending (return full rows)
-			if (/FROM action_queue WHERE status\s*=\s*'pending'/i.test(sql)) {
-				return actionQueue.filter((r) => r.status === 'pending');
+			if (/FROM action_queue ORDER BY created_at, id/i.test(sql)) {
+				const hex = (value: string) => Buffer.from(value).toString('hex').toUpperCase();
+				return actionQueue.map((r) => ({
+					...r, type: hex(r.type), payload: hex(r.payload),
+					status: hex(r.status), last_error: hex(r.last_error)
+				}));
 			}
 			// r4: NO catch-all. An unrecognized statement must fail loudly so this
 			// suite catches any SQL the store issues that the fake (and the real
@@ -160,6 +177,24 @@ describe('offline store interface', () => {
 		delete (window as never as { setjoinNative?: unknown }).setjoinNative;
 		// Reset the module-level cached singleton — re-import forces it
 		vi.resetModules();
+	});
+
+	it('confines adapters and their handles to the current bridge instance', async () => {
+		const shell = window as unknown as { setjoinNative?: object };
+		const first = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
+		shell.setjoinNative = first;
+		const { getStore } = await import('./store');
+		const original = getStore();
+		expect(original).not.toBeNull();
+		expect(getStore()).toBe(original);
+		shell.setjoinNative = { ...first, db: fakeDb() };
+		expect(getStore()).not.toBe(original);
+		const replacement = getStore();
+		delete shell.setjoinNative;
+		expect(getStore()).toBeNull();
+		shell.setjoinNative = first;
+		expect(getStore()).not.toBe(replacement);
+		expect(getStore()).not.toBe(original);
 	});
 
 	it('isOfflineAvailable is false with no native db bridge', async () => {
@@ -236,7 +271,7 @@ describe('offline store interface', () => {
 		expect((await store.pendingMessageIds()).size).toBe(0);
 		// Enqueue an optimistic edit — puts an action_queue row with payload.id = 'pm1'.
 		await store.upsertMessage({ id: 'pm1', threadId: 't', receivedAt: 1, flags: [], hasAttachment: false, cacheState: 'full', syncedAt: 0, from: '', to: '', cc: '', bcc: '', subject: 'S', preview: 'p', tagIds: [] });
-		await store.enqueueOptimisticEdit('pm1', { flags: ['$seen'] }, { type: 'emailSetUpdate', payload: { id: 'pm1' } });
+		await store.enqueueOptimisticEdit('pm1', { flags: ['$seen'] }, { type: 'emailSetUpdate', payload: { id: 'pm1', patch: {} } });
 		const pending = await store.pendingMessageIds();
 		expect(pending.has('pm1')).toBe(true);
 	});
@@ -247,22 +282,22 @@ describe('offline store interface', () => {
 		const store = gs()!;
 		await store.init();
 		await store.upsertMessage({ id: 'q1', threadId: 't', receivedAt: 1, flags: [], hasAttachment: false, cacheState: 'full', syncedAt: 0, from: '', to: '', cc: '', bcc: '', subject: 'S', preview: '', tagIds: [] });
-		await store.enqueueOptimisticEdit('q1', {}, { type: 'emailSetUpdate', payload: { id: 'q1' } });
+		await store.enqueueOptimisticEdit('q1', {}, { type: 'emailSetUpdate', payload: { id: 'q1', patch: {} } });
 		const ops = await store.listPendingOps();
 		expect(ops).toHaveLength(1);
 		expect(ops[0].type).toBe('emailSetUpdate');
 		expect((ops[0].payload as { id: string }).id).toBe('q1');
 		// ackOp removes the op
-		await store.ackOp(ops[0].id);
+		await store.ackOp(ops[0].id, ops[0]);
 		expect(await store.listPendingOps()).toHaveLength(0);
 		// failOp increments attempts and keeps 'pending' until ≥3
-		await store.enqueueOptimisticEdit('q1', {}, { type: 'emailSetUpdate', payload: { id: 'q1' } });
+		await store.enqueueOptimisticEdit('q1', {}, { type: 'emailSetUpdate', payload: { id: 'q1', patch: {} } });
 		const op2 = (await store.listPendingOps())[0];
-		await store.failOp(op2.id, 'transient');
-		await store.failOp(op2.id, 'transient');
+		await store.failOp(op2.id, 'transient', op2);
+		await store.failOp(op2.id, 'transient', (await store.listPendingOps())[0]);
 		// 2 attempts — still pending
 		expect(await store.listPendingOps()).toHaveLength(1);
-		await store.failOp(op2.id, 'transient');
+		await store.failOp(op2.id, 'transient', (await store.listPendingOps())[0]);
 		// 3 attempts — dropped to 'failed', no longer in pending list
 		expect(await store.listPendingOps()).toHaveLength(0);
 	});
