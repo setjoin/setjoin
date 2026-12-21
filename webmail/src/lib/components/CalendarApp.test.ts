@@ -118,6 +118,7 @@ vi.mock('$lib/stores/calendarSubscriptions.svelte', () => ({
 describe('CalendarApp', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		vi.mocked(importEvents).mockReset();
 		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
 		calendars.set([{ id: 'cal1', name: 'Personal', color: '#4A90D9' }]);
@@ -216,6 +217,20 @@ describe('CalendarApp', () => {
 			}
 		});
 
+		it('keeps the chosen calendar available for a user retry after a failed read', async () => {
+			const read = vi.fn().mockRejectedValueOnce(new Error('File read failed')).mockResolvedValueOnce('data');
+			const { dialog, target, submit } = await prepareImport(read);
+			await fireEvent.click(submit);
+			expect(await dialog.findByText('File read failed')).toBeVisible();
+			expect(importEvents).not.toHaveBeenCalled();
+			expect(target).toHaveValue(home.id);
+			vi.mocked(importEvents).mockResolvedValueOnce({ imported: 1, skipped: 0 });
+			await fireEvent.click(submit);
+			expect(await dialog.findByText('1 imported, 0 skipped.')).toBeVisible();
+			expect(importEvents).toHaveBeenCalledOnce();
+			expect(importEvents).toHaveBeenCalledWith(home.id, 'data', 'rename');
+		});
+
 		it('rejects form submission if the chosen calendar has become read-only', async () => {
 			const read = vi.fn(async () => 'calendar data');
 			const { dialog, submit, form } = await prepareImport(read);
@@ -235,7 +250,7 @@ describe('CalendarApp', () => {
 				await fireEvent.click(submit);
 				expect(read).toHaveBeenCalledOnce();
 				if (end === 'removed') calendars.set([work]);
-				if (end === 'closed') await fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+				if (end === 'closed') await fireEvent.click(dialog.getByText('Close', { exact: true }));
 				if (end === 'unmounted') unmount();
 				pending.resolve('calendar data');
 				await pending.promise;
