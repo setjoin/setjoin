@@ -1,7 +1,7 @@
 //! #767. Real login, JMAP writes and committed delivery effects across two tenants.
 use crate::{
     host_fixture as common,
-    rules_session::{connect, start_server, Session},
+    rules_session::{connect, finish_rule_case, start_server, Session},
 };
 use futures_util::FutureExt;
 use serde_json::{json, Value};
@@ -10,7 +10,6 @@ use setjoin_contracts::ids::MailboxId;
 use setjoin_edge_contract::{RuleConditionProgram, RunOn};
 use setjoin_rules::health::{diagnose, Finding, PersonalRule};
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
 use tokio_postgres::Client;
 
 async fn archive_rule(db: &Client, a: &Account) -> String {
@@ -278,51 +277,4 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
     .await;
 
     finish_rule_case(exercise, child, &db, &[&a, &b], Some(&a)).await;
-}
-
-// Both rule fixtures exercise the real host. Keep cleanup on the test task and
-// resume the original assertion failure only after every owned resource is handled.
-pub(super) async fn finish_rule_case(
-    exercise: std::thread::Result<()>,
-    child: Option<common::OwnedChild>,
-    db: &Client,
-    accounts: &[&Account],
-    queued_owner: Option<&Account>,
-) {
-    let mut failed = Vec::new();
-    if let Some(mut child) = child {
-        let stopped = std::panic::catch_unwind(AssertUnwindSafe(move || {
-            child.send_sigterm();
-            assert!(child.wait_exit(Duration::from_secs(15)).unwrap().success());
-        }));
-        if stopped.is_err() {
-            failed.push("host shutdown");
-        }
-    }
-    if let Some(a) = queued_owner {
-        let deleted = AssertUnwindSafe(db.execute(
-            "DELETE FROM outbound_queue WHERE mailbox_id=$1",
-            &[&a.mailbox],
-        ))
-        .catch_unwind()
-        .await;
-        if !matches!(deleted, Ok(Ok(_))) {
-            failed.push("outbound queue");
-        }
-    }
-    for account in accounts {
-        let removed = AssertUnwindSafe(fixture::remove(db, account))
-            .catch_unwind()
-            .await;
-        if !matches!(removed, Ok(Ok(()))) {
-            failed.push("account removal");
-        }
-    }
-    if let Err(panic) = exercise {
-        if !failed.is_empty() {
-            eprintln!("additional rule test cleanup failures {failed:?}");
-        }
-        std::panic::resume_unwind(panic);
-    }
-    assert!(failed.is_empty(), "rule test cleanup failures {failed:?}");
 }

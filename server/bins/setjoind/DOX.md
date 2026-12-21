@@ -71,8 +71,8 @@ checks all eight protocols on retained descriptors across a restart.
 
 `in_process_boot` checks cancellation before and during startup, immediate shutdown signals, and socket release after failed TLS preflight. HTTP, a cooperative task, a stalled task and the worker supervisor share one shortened drain deadline. A subscription succeeds during worker settlement and fails after the host returns. Rebinding the ports before the test exits catches detached listeners.
 
-In `suite_misc`, `rule_replay` and `rule_rescue` share the `rules_session`
-HTTP and login fixture. The personal preview case checks divergent
+In `suite_misc`, `rule_replay` and `rule_rescue` share the
+[`rules_session`](tests/rules_session.rs) fixture for HTTP, login and cleanup. The personal preview case checks divergent
 actor and mailbox IDs, FORCE RLS between two owners, overlapping signals,
 a blocked read with recovery and the saved exception. It compares mail,
 rules, trace, audit and JMAP state around successful and failed previews.

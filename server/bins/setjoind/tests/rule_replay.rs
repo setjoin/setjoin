@@ -1,8 +1,7 @@
 //! #766. Real login, live personal drafts and durable narrowed programs.
 use crate::{
     host_fixture as common,
-    rule_rescue::finish_rule_case,
-    rules_session::{connect, start_server, Session},
+    rules_session::{connect, finish_rule_case, start_server, Session},
 };
 use futures_util::FutureExt;
 use reqwest::Method;
@@ -286,7 +285,30 @@ async fn header_candidates_match_saved_delivery_on_the_same_messages() {
     let dsn = common::test_db_dsn();
     let db = connect(&dsn).await;
     let worker = connect(&common::worker_db_dsn()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = None;
     let a = fixture::account(&db, "headers846").await.unwrap();
+    let exercise = AssertUnwindSafe(exercise_headers(
+        &db,
+        &worker,
+        &a,
+        &dsn,
+        tmp.path(),
+        &mut child,
+    ))
+    .catch_unwind()
+    .await;
+    finish_rule_case(exercise, child, &db, &[&a], None).await;
+}
+
+async fn exercise_headers(
+    db: &Client,
+    worker: &Client,
+    a: &Account,
+    owner_database: &str,
+    directory: &std::path::Path,
+    child: &mut Option<common::OwnedChild>,
+) {
     let email: String = db
         .query_one(
             "SELECT email FROM mailboxes WHERE id=$1 AND user_id=$2",
@@ -296,9 +318,12 @@ async fn header_candidates_match_saved_delivery_on_the_same_messages() {
         .unwrap()
         .get(0);
     let password = "HeaderPreview846!";
-    assert_eq!(common::seed_test_user(&dsn, &email, password).await, a.user);
-    let tmp = tempfile::tempdir().unwrap();
-    let (child, addr) = start_server(tmp.path(), &common::app_db_dsn(), None);
+    assert_eq!(
+        common::seed_test_user(owner_database, &email, password).await,
+        a.user
+    );
+    let (server, addr) = start_server(directory, &common::app_db_dsn(), None);
+    *child = Some(server);
     let owner = Session::login(addr, &email, password).await;
 
     let list = json!({
@@ -352,10 +377,9 @@ async fn header_candidates_match_saved_delivery_on_the_same_messages() {
             .get(0);
         ids.push(id);
     }
-    let exercise = AssertUnwindSafe(async {
-        let effects = db
-            .query_one(
-                r#"SELECT array_agg(id ORDER BY id) FILTER (WHERE is_flagged),
+    let effects = db
+        .query_one(
+            r#"SELECT array_agg(id ORDER BY id) FILTER (WHERE is_flagged),
                     array_agg(id ORDER BY id) FILTER (WHERE is_read),
                     array_agg(id ORDER BY id), array_agg(received_at ORDER BY id),
                     array_agg(list_id ORDER BY id), array_agg(from_addr ORDER BY id),
@@ -363,36 +387,29 @@ async fn header_candidates_match_saved_delivery_on_the_same_messages() {
                         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') ORDER BY id),
                     statement_timestamp()
              FROM public.messages WHERE mailbox_id=$1 AND id=ANY($2)"#,
-                &[&a.mailbox, &ids],
-            )
-            .await
-            .unwrap();
-        let before = counts(&db, &a).await;
-        for (draft, saved, expected) in [
-            (&list, effects.get::<_, Vec<i64>>(0), [ids[0], ids[1]]),
-            (&recipient, effects.get::<_, Vec<i64>>(1), [ids[0], ids[2]]),
-        ] {
-            assert_eq!(saved, expected);
-            let preview = owner.preview(draft).await;
-            assert_eq!(preview["matchCount"], 2);
-            let mut matches: Vec<_> = preview["sampleMatches"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|m| m["messageId"].as_i64().unwrap())
-                .collect();
-            matches.sort_unstable();
-            assert_eq!(matches, saved);
-        }
-        assert_triage_previews(&owner, &a, &ids, &effects).await;
-        assert!(
-            before == counts(&db, &a).await,
-            "preview changed the mailbox"
-        );
-    })
-    .catch_unwind()
-    .await;
-    finish_rule_case(exercise, Some(child), &db, &[&a], None).await;
+            &[&a.mailbox, &ids],
+        )
+        .await
+        .unwrap();
+    let before = counts(db, a).await;
+    for (draft, saved, expected) in [
+        (&list, effects.get::<_, Vec<i64>>(0), [ids[0], ids[1]]),
+        (&recipient, effects.get::<_, Vec<i64>>(1), [ids[0], ids[2]]),
+    ] {
+        assert_eq!(saved, expected);
+        let preview = owner.preview(draft).await;
+        assert_eq!(preview["matchCount"], 2);
+        let mut matches: Vec<_> = preview["sampleMatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["messageId"].as_i64().unwrap())
+            .collect();
+        matches.sort_unstable();
+        assert_eq!(matches, saved);
+    }
+    assert_triage_previews(&owner, a, &ids, &effects).await;
+    assert!(before == counts(db, a).await, "preview changed the mailbox");
 }
 
 // Only the manual Archive clicks are synthetic. The delivery identities and
