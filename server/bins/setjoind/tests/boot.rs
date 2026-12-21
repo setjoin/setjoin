@@ -332,7 +332,7 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let result = async {
+        let result: std::io::Result<_> = async {
             let pid = child
                 .id()
                 .ok_or_else(|| std::io::Error::other("missing gateway PID"))?;
@@ -357,9 +357,15 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
             Ok((response, rejected))
         }
         .await;
-        child.kill().await?;
-        child.wait().await?;
-        result
+        // kill().await also reaps the child. Keep the startup error when
+        // the probe and teardown both fail.
+        let stopped = child.kill().await;
+        if result.is_err() && stopped.is_err() {
+            eprintln!("gateway cleanup also failed");
+        }
+        let response = result?;
+        stopped?;
+        Ok(response)
     }
     .await;
     s3_stop.store(true, std::sync::atomic::Ordering::Release);

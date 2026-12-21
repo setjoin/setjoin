@@ -40,8 +40,9 @@ retain historical names ending in `_recorded` or `_oracle`.
 In the [boot](tests/boot.rs) and [mail worker](tests/mail_workers_startup.rs)
 process tests, let the child bind `127.0.0.1:0`. The
 [HTTP probe](tests/common/host_fixture.rs) reads the bound address from
-that child's stderr. On Linux it checks the child's listening socket in
-`/proc` before and after connecting, then sends a request on that stream.
+that child's stderr. The probe requires Linux procfs and fails if it
+cannot confirm socket ownership. It checks the child's listening socket
+before and after connecting, then sends a request on that stream.
 The negative control supplies the parent process's S3 address. The probe
 must reject it before sending any request, even though that peer can also
 answer HTTP 200.
