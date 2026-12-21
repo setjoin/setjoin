@@ -64,12 +64,20 @@ SELECT is(check_user_app_entitlement((SELECT member_id FROM _ids), 'mail'), TRUE
   'guest program toggle does not change member absent-row access');
 UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.guest_accounts';
 
-SELECT is(check_app_entitlement((SELECT mailbox_id FROM _member), 'calendar'), FALSE,
-  'mailbox compatibility wrapper delegates explicit deny');
+SELECT member_id AS member_uid FROM _ids \gset
+SELECT mailbox_id AS member_mb FROM _member \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'member_uid';
+SET LOCAL app.current_mailbox_id = :'member_mb';
+SELECT is((effective_capabilities(:member_mb) #>> '{apps,calendar}')::boolean, FALSE,
+  'the member mailbox resolver honors the explicit deny');
+RESET ROLE;
 DELETE FROM user_app_entitlements
  WHERE user_id = (SELECT member_id FROM _ids) AND app = 'calendar';
-SELECT is(check_app_entitlement((SELECT mailbox_id FROM _member), 'calendar'), TRUE,
-  'mailbox compatibility wrapper preserves member absent-row allow');
+SET LOCAL ROLE setjoin_app;
+SELECT is((effective_capabilities(:member_mb) #>> '{apps,calendar}')::boolean, TRUE,
+  'the member mailbox resolver allows calendar after removal of the override');
+RESET ROLE;
 
 SELECT throws_ok(format(
   'SELECT set_app_entitlement(%s, %L, true, %s)',
