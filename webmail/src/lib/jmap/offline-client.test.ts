@@ -737,6 +737,22 @@ describe('personal offline mutations', () => {
 		expect(db._issues).toHaveLength(0);
 	});
 
+	it('preserves a rejected submission as a scoped issue with only a finite diagnostic', async () => {
+		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
+		const original = db._actionQueue[0].payload;
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSubmissionSet).mockResolvedValue({
+			accountId: '71', notCreated: { send: { type: 'invalidProperties', description: 'sensitive detail' } }
+		});
+		await offline.replayPendingActions();
+		await offline.replayPendingActions();
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(0);
+		expect(db._issues).toHaveLength(1);
+		expect(db._issues[0]).toMatchObject({ kind: 'rejected', error: 'rejected', payload: original });
+		expect(lifecycle.notifyIssueChange).toHaveBeenCalledTimes(1);
+	});
+
 	it('turns a matching per-item rejection into exactly one scoped issue without echoing server descriptions', async () => {
 		await offline.emailSet(null, { a: { subject: 'hello' } }, null);
 		vi.mocked(online.emailSet).mockResolvedValue({

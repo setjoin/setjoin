@@ -1038,6 +1038,11 @@ but cannot receive a personal lease. A fresh replay response that denies
 the current mailbox withdraws its local authority immediately. An obsolete
 response cannot revoke a successor's authority.
 
+Credential renewal belongs to the initiating login and credential revision.
+Ignore a late reply, including one still reading its body during logout.
+Changing the sender retires pending Undo callbacks. Capture the updated
+editor revision once per subject edit before scheduling autosave.
+
 A successful claim changes one exact pending row to `awaiting_receipt`
 before dispatch. Only the claim winner can issue that operation. A
 correlated reply can acknowledge it, charge a definite transient failure

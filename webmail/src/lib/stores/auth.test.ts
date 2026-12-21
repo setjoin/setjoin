@@ -478,6 +478,12 @@ describe('auth store', () => {
 			const request = logout();
 			expect(valid()).toBe(false);
 			expect(get(jmapSession)).toBeNull();
+			const generation = get(authGeneration);
+			await refreshSession();
+			expect(get(authGeneration)).toBe(generation);
+			expect(vi.mocked(fetch).mock.calls.some(([input]) =>
+				(input instanceof Request ? input.url : String(input)).endsWith('/auth/refresh')
+			)).toBe(false);
 			pending.resolve(new Response(null, { status: 204 }));
 			await request;
 		});
