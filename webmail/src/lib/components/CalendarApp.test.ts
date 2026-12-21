@@ -119,6 +119,7 @@ describe('CalendarApp', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		vi.mocked(importEvents).mockReset();
+		vi.mocked(loadCalendars).mockReset();
 		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
 		calendars.set([{ id: 'cal1', name: 'Personal', color: '#4A90D9' }]);
@@ -190,6 +191,69 @@ describe('CalendarApp', () => {
 				form: input.closest('form')!
 			};
 		}
+
+		it.each(['initial', 'latest'])('gates import on the newest overlapping list when %s resolves first', async (first) => {
+			const initial = Promise.withResolvers<void>();
+			const latest = Promise.withResolvers<void>();
+			vi.mocked(loadCalendars).mockReturnValueOnce(initial.promise).mockReturnValueOnce(latest.promise);
+			render(CalendarApp);
+			const open = screen.getByRole('button', { name: 'Import' });
+			try {
+				await fireEvent.click(screen.getByRole('button', { name: 'Subscribe to calendar' }));
+				await fireEvent.input(screen.getByLabelText('Calendar URL'), { target: { value: 'webcal://example.test/work.ics' } });
+				await fireEvent.click(screen.getByRole('button', { name: 'Subscribe' }));
+				await waitFor(() => expect(loadCalendars).toHaveBeenCalledTimes(2));
+				if (first === 'initial') {
+					initial.resolve();
+					await waitFor(() => expect(loadIdentities).toHaveBeenCalledOnce());
+					expect(open).toBeDisabled();
+				}
+				calendars.set([work]);
+				latest.resolve();
+				await waitFor(() => expect(open).toBeEnabled());
+				if (first === 'latest') {
+					initial.resolve();
+					await waitFor(() => expect(loadIdentities).toHaveBeenCalledOnce());
+				}
+				await fireEvent.click(open);
+				expect(screen.getByLabelText('Into calendar')).toHaveValue(work.id);
+			} finally {
+				initial.resolve();
+				latest.resolve();
+			}
+		});
+
+		it.each(['closed', 'unmounted'])('settles an already sent import once when %s', async (end) => {
+			const result = Promise.withResolvers<{ imported: number; skipped: number }>();
+			vi.mocked(importEvents).mockReturnValueOnce(result.promise);
+			const { dialog, submit, unmount } = await prepareImport(async () => 'calendar data');
+			try {
+				await fireEvent.click(submit);
+				await waitFor(() => expect(importEvents).toHaveBeenCalledOnce());
+				vi.mocked(calendarEvents.load).mockClear();
+				if (end === 'closed') {
+					await fireEvent.click(dialog.getByText('Close', { exact: true }));
+					expect(screen.getByRole('button', { name: 'Import' })).toBeDisabled();
+				} else {
+					unmount();
+				}
+				result.resolve({ imported: 1, skipped: 0 });
+				await result.promise;
+				await tick();
+				if (end === 'closed') {
+					const open = screen.getByRole('button', { name: 'Import' });
+					await waitFor(() => expect(open).toBeEnabled());
+					expect(calendarEvents.load).toHaveBeenCalledOnce();
+					await fireEvent.click(open);
+					expect(screen.queryByText('1 imported, 0 skipped.')).toBeNull();
+				} else {
+					expect(calendarEvents.load).not.toHaveBeenCalled();
+				}
+				expect(importEvents).toHaveBeenCalledOnce();
+			} finally {
+				result.resolve({ imported: 1, skipped: 0 });
+			}
+		});
 
 		it('uses the chosen target once and displays the returned counts', async () => {
 			const read = Promise.withResolvers<string>();
