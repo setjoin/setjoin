@@ -82,6 +82,7 @@ export function createMetadataAccess(current: () => boolean): {
 } {
 	if (!startup || !metadataHostCurrent()) unavailable();
 	const original = startup;
+	const queryMail = original.query.bind(original.db);
 
 	function check(fence?: Fence) {
 		fence?.();
@@ -118,7 +119,7 @@ export function createMetadataAccess(current: () => boolean): {
 			},
 			query<T>(app: string, sql: string, params?: unknown[]) {
 				if (app !== 'mail' || !/^\s*SELECT\b/i.test(sql)) return denied();
-				return whileOpen(() => original.db.query<T>('mail', sql, params), fence);
+				return whileOpen(() => queryMail<T>('mail', sql, params), fence);
 			},
 			transactionBatch(app, statements, budget) {
 				if (app !== 'mail') return denied();

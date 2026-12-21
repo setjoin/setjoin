@@ -15,6 +15,8 @@ export interface OfflineMailSyncAdapterOptions {
 	maxOfflineDays: number;
 	/** Already-open metadata stores must never run the ordinary open fallback. */
 	initIfOpen?(assertCurrent: () => void): Promise<boolean>;
+	/** Device or session authority may expire before the coordinator detaches. */
+	canReleaseLease?(): boolean;
 	mayMaintain?(): boolean;
 	maySync(userInitiated: boolean): boolean | Promise<boolean>;
 	onMessagesCommitted?(hasAttachments: boolean): void;
@@ -37,6 +39,19 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 	const cutoff = () => Date.now() - maxOfflineDays * 86_400_000;
 	const delta = createSyncDeltaStep(client, { retentionCutoff: cutoff });
 	const windowPrefix = 'days:' + maxOfflineDays + ':';
+
+	async function releaseIfCurrent(ctx: SyncStepContext, owner: string) {
+		const current = () => !ctx.signal.aborted && ctx.fence.isCommitAllowed() &&
+			(options.canReleaseLease?.() ?? true);
+		if (!current()) return;
+		try {
+			if (await store.isOpen() && current()) await jobs.releaseLease(jobId, owner);
+		} catch (error) {
+			// A revocation during either await can reject the guarded bridge.
+			// Preserve the step outcome and let the expired lease be reclaimed.
+			if (current()) throw error;
+		}
+	}
 
 	async function run(ctx: SyncStepContext, resync = false): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
@@ -137,8 +152,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 			if (ctx.fence.isCommitAllowed()) options.onFailure?.(error);
 			throw error;
 		} finally {
-			// A revoke wipes the database. A lease release must never reopen that store.
-			if (await store.isOpen()) await jobs.releaseLease(jobId, owner);
+			await releaseIfCurrent(ctx, owner);
 		}
 	}
 

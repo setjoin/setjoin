@@ -25,6 +25,7 @@ function attach(coordinator: SyncCoordinator, proof: MetadataSession, live: () =
 	const ready = async () => online() && await store.isOpen() && online();
 	const adapter = createOfflineMailSyncAdapter({
 		mailboxScopeId: proof.mailboxId, store, jobs, initIfOpen,
+		canReleaseLease: current,
 		maxOfflineDays: proof.policy.maxOfflineDays,
 		async maySync(userInitiated) {
 			if (!await ready()) return false;

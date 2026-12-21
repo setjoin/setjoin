@@ -6,7 +6,7 @@ import { createOfflineMailSyncAdapter } from './adapters/offlineMail';
 
 // ARCH-032: a revoked step must not issue new storage calls. A rejected
 // cleanup can neither replace the original cancellation nor undo a checkpoint.
-function mailboxStep() {
+function mailboxStep(canReleaseLease?: () => boolean) {
 	const store = createMemoryOfflineStore();
 	const jobs = createMemoryJobPersistence();
 	const controller = new AbortController();
@@ -24,7 +24,7 @@ function mailboxStep() {
 	const emailGet = vi.fn(async () => ({ list: [], state: '31' }));
 	const adapter = createOfflineMailSyncAdapter({
 		mailboxScopeId: '42', store, jobs, maxOfflineDays: 30,
-		initIfOpen: async () => true, maySync: () => true,
+		initIfOpen: async () => true, maySync: () => true, canReleaseLease,
 		onCommitted: committed, onFailure: failed,
 		client: {
 			emailGet, emailQuery: async () => ({ ids: [] }),
@@ -84,6 +84,17 @@ describe('mail page lease cleanup', () => {
 		if (outcome === 'open') probe.resolve(true);
 		else probe.reject(new Error('metadata no longer available'));
 		await expect(result).resolves.toMatchObject(checkpoint);
+		expect(f.release).not.toHaveBeenCalled();
+		expect((await f.job())?.checkpoint?.cursor).toBe(checkpoint.cursor);
+	});
+
+	it('stops before the store probe if metadata authority alone expires', async () => {
+		let active = true;
+		const f = mailboxStep(() => active);
+		f.committed.mockImplementationOnce(() => { active = false; });
+		await expect(f.step()).resolves.toMatchObject(checkpoint);
+		expect(f.controller.signal.aborted).toBe(false);
+		expect(f.isOpen).not.toHaveBeenCalled();
 		expect(f.release).not.toHaveBeenCalled();
 		expect((await f.job())?.checkpoint?.cursor).toBe(checkpoint.cursor);
 	});
