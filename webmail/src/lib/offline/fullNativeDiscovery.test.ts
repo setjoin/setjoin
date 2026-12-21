@@ -349,3 +349,83 @@ describe('full native credential-rotation ordering', () => {
 		expect(get(auth.personalLease)).toBeNull();
 	});
 });
+
+// #756. Only the latest listener may replace a valid pre-wire preflight.
+// Rotation cannot hide an invalid enrollment or supersede a refusal.
+describe('capability refresh at the paired host', () => {
+	it.each(['invalid', 'foreign', 'drift', 'revoked', 'unavailable', 'twice'])(
+		'never dispatches a stale %s preflight', async cause => {
+			const { auth, ui, offline, context, db, caps, install } = await start();
+			const first = Promise.withResolvers<{ origin: string }>();
+			const second = Promise.withResolvers<{ origin: string }>();
+			context.mockReturnValueOnce(first.promise);
+			if (cause === 'twice') context.mockReturnValueOnce(second.promise);
+			const revision = get(auth.mailAuthorityRevision);
+			install();
+			expect(context).toHaveBeenCalledOnce();
+			if (cause === 'revoked') auth.revokeMailPolicy();
+			if (cause === 'drift') db.isOpen = vi.fn(async () => true);
+			auth.rotateMailCredentials();
+			if (cause === 'unavailable') first.reject(new Error('unavailable'));
+			else first.resolve({ origin: cause === 'foreign' ? 'https://other.example.test' :
+				cause === 'invalid' ? origin + '/path' : origin });
+			await drainMicrotasks();
+			if (cause === 'twice') {
+				expect(context).toHaveBeenCalledTimes(2);
+				auth.rotateMailCredentials();
+				second.resolve({ origin });
+				await drainMicrotasks();
+			}
+			expect(context).toHaveBeenCalledTimes(cause === 'twice' ? 2 : 1);
+			expect(caps).not.toHaveBeenCalled();
+			expect(offline.capsAllowed || offline.watermarkEnabled).toBe(false);
+			if (cause !== 'unavailable' && cause !== 'twice') {
+				expect(get(auth.mailAuthorityRevision)).toBeGreaterThan(revision);
+				context.mockRejectedValue(new Error('unavailable'));
+				await ui.loadSessionStore();
+				expect(request).not.toHaveBeenCalled();
+				expect(get(ui.jmapSession)).toBeNull();
+			}
+		}
+	);
+
+	it('revokes a production caps request before a stale response can be decoded', async () => {
+		const { ui, offline, auth } = await start();
+		const { installCapsHandler } = await import('./wipe');
+		ui.jmapSession.set(session('ui'));
+		const gate = Promise.withResolvers<Response>();
+		request.mockReturnValueOnce(gate.promise);
+		onTestFinished(installCapsHandler());
+		await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+		const options = request.mock.calls[0][1] as { stillCurrent?: () => boolean };
+		const activeBefore = options.stillCurrent?.();
+		auth.revokeMailPolicy();
+		const res = reply(session('caps'));
+		const json = vi.spyOn(res, 'json');
+		gate.resolve(res);
+		await drainMicrotasks();
+		expect(activeBefore).toBe(true);
+		expect(options.stillCurrent?.()).toBe(false);
+		expect(json).not.toHaveBeenCalled();
+		expect(offline.capsAllowed || offline.watermarkEnabled).toBe(false);
+		expect(get(ui.jmapSession)?.state).toBe('ui');
+	});
+
+	it.each(['invalid', 'foreign', 'drift'])('invalidates a %s postflight before checking rotation', async cause => {
+		const { auth, offline, db, context, caps, install } = await start();
+		const gate = Promise.withResolvers<{ origin: string }>();
+		context.mockResolvedValueOnce({ origin }).mockReturnValueOnce(gate.promise);
+		const revision = get(auth.mailAuthorityRevision);
+		install();
+		await vi.waitFor(() => expect(context).toHaveBeenCalledTimes(2));
+		auth.rotateMailCredentials();
+		if (cause === 'drift') db.isOpen = vi.fn(async () => true);
+		gate.resolve({ origin: cause === 'invalid' ? origin + '/path' :
+			cause === 'foreign' ? 'https://other.example.test' : origin });
+		await drainMicrotasks();
+		expect(get(auth.mailAuthorityRevision)).toBeGreaterThan(revision);
+		expect(context).toHaveBeenCalledTimes(2);
+		expect(caps).toHaveBeenCalledOnce();
+		expect(offline.capsAllowed || offline.watermarkEnabled).toBe(false);
+	});
+});

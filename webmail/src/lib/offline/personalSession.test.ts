@@ -8,7 +8,7 @@ import {
 	acceptsPersonalDiscovery, beginPersonalOperation, captureMailLogin, captureMailRequest,
 	endMailLogin, mailAuthorityRevision, mailLoginGeneration, pairedDiscovery, personalLease,
 	publishMailPolicy, registerPersonalMailbox, rotateMailCredentials, setMailLock,
-	updateMailIdentity, verifyPersonalLease
+	readPersonalIssues, resolvePersonalIssue, setPersonalIssueView, updateMailIdentity, verifyPersonalLease
 } from './personalSession';
 
 const origin = 'https://mail.example.test';
@@ -63,15 +63,15 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-async function start(session = discovery()) {
+async function start(session = discovery(), target = store) {
 	const res = await pairedDiscovery(async () => session, captureMailRequest());
 	if (!res || !publishMailPolicy(res, session)) return false;
-	dispose = registerPersonalMailbox(session, store, () => true);
+	dispose = registerPersonalMailbox(session, target, () => true);
 	return true;
 }
 
-async function admitted() {
-	expect(await start()).toBe(true);
+async function admitted(target = store) {
+	expect(await start(discovery(), target)).toBe(true);
 	await vi.waitFor(() => expect(get(personalLease)).not.toBeNull());
 	return get(personalLease)!;
 }
@@ -99,6 +99,16 @@ describe('personal mailbox admission', () => {
 		['member mismatch', (s: JmapSession) => { s.username = 'other@example.test'; }],
 		['HTTP', (s: JmapSession) => { s.apiUrl = 'http://mail.example.test/jmap'; }],
 		['origin mismatch', (s: JmapSession) => { s.apiUrl = origin + ':444/jmap'; }],
+		['default port alias', (s: JmapSession) => { s.apiUrl = origin + ':443/jmap'; }],
+		['normalized path', (s: JmapSession) => { s.apiUrl = origin + '/folder/../jmap'; }],
+		['inherited personal flag', (s: JmapSession) => {
+			s.accounts['42'] = Object.create(s.accounts['42']);
+		}],
+		['inherited primary', (s: JmapSession) => {
+			const prior = s.primaryAccounts;
+			Reflect.deleteProperty(s, 'primaryAccounts');
+			Object.setPrototypeOf(s, { primaryAccounts: prior });
+		}],
 		['invalid path', (s: JmapSession) => { s.apiUrl = origin + '/jmap?account=1'; }],
 		['contacts alone', (s: JmapSession) => { s.effectiveCapabilities!.apps = { contacts: true }; }],
 		['no device policy', (s: JmapSession) => { s.effectiveCapabilities!.offline = undefined; }]
@@ -133,6 +143,56 @@ describe('personal mailbox admission', () => {
 		expect(current()).toBe(true);
 		expect(get(mailAuthorityRevision)).toBe(revision);
 		expect(await verifyPersonalLease(lease)).toBe(true);
+	});
+
+	it.each(['read', 'retry', 'discard', 'closed'] as const)('suppresses a late %s result after leaving the personal view', async operation => {
+		const gate = Promise.withResolvers<void>();
+		const row = { id: 12, actionType: 'emailSetUpdate', kind: 'stale' as const, at: 55 };
+		const use = vi.fn(() => gate.promise);
+		const resolve = async () => { await use(); return 'committed' as const; };
+		const queue = {
+			...store.personalQueue!, retry: resolve, discard: resolve,
+			async issues() { await use(); return { rows: [row], incomplete: false }; }
+		};
+		const lease = await admitted({ ...store, personalQueue: queue });
+		let visible = true;
+		const pending = operation === 'retry' || operation === 'discard'
+			? resolvePersonalIssue(lease, row, operation, () => visible)
+			: readPersonalIssues(lease, () => visible);
+		await vi.waitFor(() => expect(use).toHaveBeenCalledOnce());
+		if (operation === 'closed') visible = false;
+		else {
+			setPersonalIssueView(false);
+			setPersonalIssueView(true);
+		}
+		gate.resolve();
+		await expect(pending).rejects.toThrow('Personal mailbox changed');
+		expect(lease.isCurrent()).toBe(true);
+		expect(use).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		['before load', 'foreign'], ['before load', 'drift'],
+		['after load', 'invalid'], ['after load', 'foreign'], ['after load', 'drift']
+	])('revokes %s pairing evidence for %s even when credentials rotate', async (stage, fault) => {
+		const lease = await admitted();
+		const revision = get(mailAuthorityRevision);
+		const response = Promise.withResolvers<{ origin: string }>();
+		const load = vi.fn(async () => discovery());
+		if (stage === 'after load') context.mockResolvedValueOnce({ origin });
+		const blocked = vi.fn(() => response.promise);
+		context.mockImplementationOnce(blocked);
+		const pending = pairedDiscovery(load, captureMailRequest());
+		await vi.waitFor(() => expect(blocked).toHaveBeenCalledOnce());
+		rotateMailCredentials();
+		if (fault === 'drift') window.setjoinNative!.db = { ...window.setjoinNative!.db! };
+		response.resolve({ origin: fault === 'invalid' ? origin + '/sub' :
+			fault === 'foreign' ? 'https://other.example.test' : origin });
+		await expect(pending).resolves.toBeNull();
+		expect(load).toHaveBeenCalledTimes(stage === 'after load' ? 1 : 0);
+		expect(get(mailAuthorityRevision)).toBeGreaterThan(revision);
+		expect(get(personalLease)).toBeNull();
+		expect(lease.isCurrent()).toBe(false);
 	});
 
 	it('does not reuse an open lease after the native database handle changes', async () => {
