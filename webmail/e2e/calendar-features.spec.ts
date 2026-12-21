@@ -158,9 +158,44 @@ test.describe('Calendar features smoke @user', () => {
     const dialog = page.getByRole('dialog', { name: 'Import calendar (.ics)' });
     await expect(dialog).toBeVisible({ timeout: 10000 });
 
+    const target = dialog.getByRole('combobox', { name: 'Into calendar' });
+    await expect(target).toHaveValue(/\S+/);
+    const calendarId = await target.inputValue();
     await dialog.locator('#ics-import-file').setInputFiles(SAMPLE_ICS);
-    await dialog.getByRole('button', { name: 'Import', exact: true }).click();
 
-    await expect(dialog.getByText(/imported/)).toBeVisible({ timeout: 10000 });
+    const [ack] = await Promise.all([
+      page.waitForResponse((response) =>
+        new URL(response.url()).pathname === '/jmap' &&
+        response.request().method() === 'POST' &&
+        response.request().postData()?.includes('"CalendarEvent/import"') === true,
+      { timeout: 10000 }),
+      dialog.getByRole('button', { name: 'Import', exact: true }).click(),
+    ]);
+    expect(ack.status()).toBe(200);
+    const { methodCalls } = ack.request().postDataJSON();
+    expect(methodCalls).toHaveLength(1);
+    const [[method, args, callId]] = methodCalls;
+    expect(method).toBe('CalendarEvent/import');
+    expect(args.calendarId).toBe(calendarId);
+    expect(args.strategy).toBe('skip');
+    expect(args.accountId).toMatch(/\S+/);
+    expect(callId).toMatch(/\S+/);
+
+    const { methodResponses } = await ack.json();
+    expect(methodResponses).toHaveLength(1);
+    const [[responseMethod, result, responseId]] = methodResponses;
+    expect(responseMethod).toBe(method);
+    expect(responseId).toBe(callId);
+    expect(result.accountId).toBe(args.accountId);
+    expect(result.errors).toEqual({});
+    expect(result).not.toHaveProperty('parseErrors');
+    for (const count of [result.imported, result.skipped]) {
+      expect(Number.isSafeInteger(count)).toBe(true);
+      expect(count).toBeGreaterThanOrEqual(0);
+    }
+    // The four fixture UIDs can already exist on a repeated run against the same stack.
+    expect(result.imported + result.skipped).toBe(4);
+    const summary = `${result.imported} imported, ${result.skipped} skipped.`;
+    await expect(dialog.getByText(summary, { exact: true })).toBeVisible({ timeout: 10000 });
   });
 });

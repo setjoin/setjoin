@@ -180,6 +180,17 @@ mailboxes retain their manual refresh contract.
 - `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
 - `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
 
+## Calendar import receipts
+
+The serial [calendar smoke test](calendar-features.spec.ts) waits for a writable
+target before submitting [sample.ics](fixtures/sample.ics). It starts listening
+for the `CalendarEvent/import` response before clicking. The destination and
+skip strategy must match the request, and the reply must match the account and
+call ID. The four event UIDs can already exist on a reused stack. Imported and
+skipped counts must account for all four, with no errors. The dialog must show
+the exact counts. [Component tests](../src/lib/components/CalendarApp.test.ts)
+hold list loading and file reading open to exercise early clicks and cancellation.
+
 ## The rules that keep the suite deterministic
 
 `rule-replay.spec.ts` delivers eight messages to the current `@user-parallel`

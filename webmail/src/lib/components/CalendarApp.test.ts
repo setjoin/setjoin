@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import CalendarApp from './CalendarApp.svelte';
 import {
+	calendars,
+	importEvents,
+	loadCalendars,
+	loadIdentities,
 	createEvent,
 	findFreeSlots,
 	openSharedCalendar,
@@ -37,6 +42,7 @@ vi.mock('$lib/stores/calendar', () => ({
 	identities: mockStore([]),
 	sharedOwners: mockStore([]),
 	loadCalendars: vi.fn(),
+	importEvents: vi.fn(),
 	createEvent: vi.fn(),
 	updateEvent: vi.fn(),
 	deleteEvent: vi.fn(),
@@ -112,8 +118,11 @@ vi.mock('$lib/stores/calendarSubscriptions.svelte', () => ({
 describe('CalendarApp', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		vi.mocked(importEvents).mockReset();
+		vi.mocked(loadCalendars).mockReset();
 		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
+		calendars.set([{ id: 'cal1', name: 'Personal', color: '#4A90D9' }]);
 		selectedDate.set(new Date('2026-06-15'));
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
@@ -123,6 +132,208 @@ describe('CalendarApp', () => {
 				features: {}
 			}
 		} as never);
+	});
+
+	it('keeps Import inert until the mounted view has a writable calendar', async () => {
+		const pending = Promise.withResolvers<void>();
+		vi.mocked(loadCalendars).mockReturnValueOnce(pending.promise);
+		const readOnly = { id: 'feed', name: 'Feed', isReadOnly: true };
+		// A previously displayed calendar must not unlock a new view before its load.
+		const { unmount } = render(CalendarApp);
+		const open = screen.getByRole('button', { name: 'Import' });
+		try {
+			expect(loadCalendars).toHaveBeenCalledOnce();
+			expect(open).toBeDisabled();
+			await fireEvent.click(open);
+			expect(screen.queryByRole('dialog', { name: 'Import calendar (.ics)' })).toBeNull();
+
+			calendars.set([readOnly]);
+			pending.resolve();
+			await waitFor(() => expect(loadIdentities).toHaveBeenCalledOnce());
+			expect(open).toBeDisabled();
+
+			calendars.set([readOnly, { id: 'work', name: 'Work' }, { id: 'home', name: 'Home' }]);
+			await waitFor(() => expect(open).toBeEnabled());
+			await fireEvent.click(open);
+			const target = screen.getByRole('combobox', { name: 'Into calendar' });
+			expect(target).toHaveValue('work');
+			expect(screen.queryByRole('option', { name: 'Feed' })).toBeNull();
+			await fireEvent.change(target, { target: { value: 'home' } });
+			expect(target).toHaveValue('home');
+		} finally {
+			pending.resolve();
+			unmount();
+		}
+	});
+
+	describe('ICS import', () => {
+		const work = { id: 'work', name: 'Work' };
+		const home = { id: 'home', name: 'Home' };
+
+		async function prepareImport(read: () => Promise<string>) {
+			calendars.set([work, home]);
+			const view = render(CalendarApp);
+			const open = screen.getByRole('button', { name: 'Import' });
+			await waitFor(() => expect(open).toBeEnabled());
+			await fireEvent.click(open);
+			const dialog = within(screen.getByRole('dialog', { name: 'Import calendar (.ics)' }));
+			const file = new File(['calendar data'], 'sample.ics');
+			Object.defineProperty(file, 'text', { value: read });
+			const input = dialog.getByLabelText('ICS file');
+			await fireEvent.change(input, { target: { files: [file] } });
+			const target = dialog.getByLabelText('Into calendar');
+			await fireEvent.change(target, { target: { value: home.id } });
+			const strategy = dialog.getByLabelText('On conflict');
+			await fireEvent.change(strategy, { target: { value: 'rename' } });
+			return {
+				...view, dialog, input, target, strategy,
+				submit: dialog.getByRole('button', { name: 'Import' }),
+				form: input.closest('form')!
+			};
+		}
+
+		it.each(['initial', 'latest'])('gates import on the newest overlapping list when %s resolves first', async (first) => {
+			const initial = Promise.withResolvers<void>();
+			const latest = Promise.withResolvers<void>();
+			vi.mocked(loadCalendars).mockReturnValueOnce(initial.promise).mockReturnValueOnce(latest.promise);
+			render(CalendarApp);
+			const open = screen.getByRole('button', { name: 'Import' });
+			try {
+				await fireEvent.click(screen.getByRole('button', { name: 'Subscribe to calendar' }));
+				await fireEvent.input(screen.getByLabelText('Calendar URL'), { target: { value: 'webcal://example.test/work.ics' } });
+				await fireEvent.click(screen.getByRole('button', { name: 'Subscribe' }));
+				await waitFor(() => expect(loadCalendars).toHaveBeenCalledTimes(2));
+				if (first === 'initial') {
+					initial.resolve();
+					await waitFor(() => expect(loadIdentities).toHaveBeenCalledOnce());
+					expect(open).toBeDisabled();
+				}
+				calendars.set([work]);
+				latest.resolve();
+				await waitFor(() => expect(open).toBeEnabled());
+				if (first === 'latest') {
+					initial.resolve();
+					await waitFor(() => expect(loadIdentities).toHaveBeenCalledOnce());
+				}
+				await fireEvent.click(open);
+				expect(screen.getByLabelText('Into calendar')).toHaveValue(work.id);
+			} finally {
+				initial.resolve();
+				latest.resolve();
+			}
+		});
+
+		it.each(['closed', 'unmounted'])('settles an already sent import once when %s', async (end) => {
+			const result = Promise.withResolvers<{ imported: number; skipped: number }>();
+			vi.mocked(importEvents).mockReturnValueOnce(result.promise);
+			const { dialog, submit, unmount } = await prepareImport(async () => 'calendar data');
+			try {
+				await fireEvent.click(submit);
+				await waitFor(() => expect(importEvents).toHaveBeenCalledOnce());
+				vi.mocked(calendarEvents.load).mockClear();
+				if (end === 'closed') {
+					await fireEvent.click(dialog.getByText('Close', { exact: true }));
+					expect(screen.getByRole('button', { name: 'Import' })).toBeDisabled();
+				} else {
+					unmount();
+				}
+				result.resolve({ imported: 1, skipped: 0 });
+				await result.promise;
+				await tick();
+				if (end === 'closed') {
+					const open = screen.getByRole('button', { name: 'Import' });
+					await waitFor(() => expect(open).toBeEnabled());
+					expect(calendarEvents.load).toHaveBeenCalledOnce();
+					await fireEvent.click(open);
+					expect(screen.queryByText('1 imported, 0 skipped.')).toBeNull();
+				} else {
+					expect(calendarEvents.load).not.toHaveBeenCalled();
+				}
+				expect(importEvents).toHaveBeenCalledOnce();
+			} finally {
+				result.resolve({ imported: 1, skipped: 0 });
+			}
+		});
+
+		it('uses the chosen target once and displays the returned counts', async () => {
+			const read = Promise.withResolvers<string>();
+			const result = Promise.withResolvers<{ imported: number; skipped: number }>();
+			const refresh = Promise.withResolvers<void>();
+			vi.mocked(importEvents).mockReturnValueOnce(result.promise);
+			const { dialog, input, target, strategy, submit, form } = await prepareImport(() => read.promise);
+			try {
+				calendars.set([home, work]);
+				await fireEvent.click(submit);
+				expect(target).toBeDisabled();
+				expect(strategy).toBeDisabled();
+				expect(input).toBeDisabled();
+				await fireEvent.submit(form);
+				read.resolve('calendar data');
+				await waitFor(() => expect(importEvents).toHaveBeenCalledWith(home.id, 'calendar data', 'rename'));
+				expect(submit).toBeDisabled();
+				await fireEvent.submit(form);
+				vi.mocked(calendarEvents.load).mockReturnValueOnce(refresh.promise);
+				result.resolve({ imported: 3, skipped: 1 });
+				expect(await dialog.findByText('3 imported, 1 skipped.')).toBeVisible();
+				expect(submit).toBeDisabled();
+				await fireEvent.submit(form);
+				refresh.resolve();
+				await waitFor(() => expect(submit).toBeEnabled());
+				expect(importEvents).toHaveBeenCalledOnce();
+			} finally {
+				read.resolve('calendar data');
+				result.resolve({ imported: 3, skipped: 1 });
+				refresh.resolve();
+			}
+		});
+
+		it('keeps the chosen calendar available for a user retry after a failed read', async () => {
+			const read = vi.fn().mockRejectedValueOnce(new Error('File read failed')).mockResolvedValueOnce('data');
+			const { dialog, target, submit } = await prepareImport(read);
+			await fireEvent.click(submit);
+			expect(await dialog.findByText('File read failed')).toBeVisible();
+			expect(importEvents).not.toHaveBeenCalled();
+			expect(target).toHaveValue(home.id);
+			vi.mocked(importEvents).mockResolvedValueOnce({ imported: 1, skipped: 0 });
+			await fireEvent.click(submit);
+			expect(await dialog.findByText('1 imported, 0 skipped.')).toBeVisible();
+			expect(importEvents).toHaveBeenCalledOnce();
+			expect(importEvents).toHaveBeenCalledWith(home.id, 'data', 'rename');
+		});
+
+		it('rejects form submission if the chosen calendar has become read-only', async () => {
+			const read = vi.fn(async () => 'calendar data');
+			const { dialog, submit, form } = await prepareImport(read);
+			calendars.set([work, { ...home, isReadOnly: true }]);
+			await waitFor(() => expect(submit).toBeDisabled());
+			await fireEvent.submit(form);
+			expect(dialog.getByText('Choose a calendar to import into.')).toBeVisible();
+			expect(read).not.toHaveBeenCalled();
+			expect(importEvents).not.toHaveBeenCalled();
+		});
+
+		it.each(['removed', 'closed', 'unmounted'])('does not submit after the file read if %s', async (end) => {
+			const pending = Promise.withResolvers<string>();
+			const read = vi.fn(() => pending.promise);
+			const { dialog, submit, unmount } = await prepareImport(read);
+			try {
+				await fireEvent.click(submit);
+				expect(read).toHaveBeenCalledOnce();
+				if (end === 'removed') calendars.set([work]);
+				if (end === 'closed') await fireEvent.click(dialog.getByText('Close', { exact: true }));
+				if (end === 'unmounted') unmount();
+				pending.resolve('calendar data');
+				await pending.promise;
+				await tick();
+				if (end === 'removed') {
+					expect(dialog.getByText('Choose a calendar to import into.')).toBeVisible();
+					expect(submit).toBeDisabled();
+				}
+				expect(importEvents).not.toHaveBeenCalled();
+			} finally {
+				pending.resolve('calendar data');
+			}
+		});
 	});
 
 	it('renders the calendar-app root element', () => {

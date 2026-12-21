@@ -253,6 +253,8 @@
 	let schedulingEndDate = $state('');
 
 	let mounted = $state(false);
+	let calendarListReady = $state(false);
+	let calendarListSeq = 0;
 	let calendarTasks = $state<Task[]>([]);
 	let loadedTaskRangeKey = '';
 	let refreshError = $state('');
@@ -260,9 +262,17 @@
 	let refreshSeq = 0;
 	let offCalendarSync: (() => void) | null = null;
 
+	// A cached list or an out-of-order completion must not unlock import.
+	async function refreshCalendarList() {
+		const seq = ++calendarListSeq;
+		calendarListReady = false;
+		await loadCalendars();
+		if (alive && seq === calendarListSeq) calendarListReady = true;
+	}
+
 	onMount(async () => {
 		try {
-			await loadCalendars();
+			await refreshCalendarList();
 			if (!alive) return;
 			await loadIdentities();
 			if (!alive) return;
@@ -1054,8 +1064,14 @@
 	// Only writable calendars can receive an import.
 	let writableCalendars = $derived($calendars.filter((c) => !c.isReadOnly));
 
+	let canOpenImport = $derived(calendarListReady && writableCalendars.length > 0 && !importing);
+	let importTargetReady = $derived(
+		calendarListReady && !!importCalendarId && writableCalendars.some((c) => c.id === importCalendarId)
+	);
+
 	function openImportDialog() {
-		importCalendarId = writableCalendars[0]?.id || '';
+		if (!canOpenImport) return;
+		importCalendarId = writableCalendars[0].id;
 		importStrategy = 'skip';
 		importError = '';
 		importResult = '';
@@ -1063,22 +1079,32 @@
 	}
 
 	async function runImport() {
-		if (importing) return;
+		if (!alive || !showImportDialog || importing) return;
 		const file = importFileEl?.files?.[0];
 		if (!file) { importError = t('calendar.import.no_file'); return; }
-		if (!importCalendarId) { importError = t('calendar.import.no_calendar'); return; }
+		if (!importTargetReady) { importError = t('calendar.import.no_calendar'); return; }
+		const calendarId = importCalendarId;
+		const strategy = importStrategy;
 		importError = '';
 		importResult = '';
 		importing = true;
 		try {
 			const text = await file.text();
-			const res = await importEvents(importCalendarId, text, importStrategy);
-			importResult = t('calendar.import.done', { imported: String(res.imported), skipped: String(res.skipped) });
+			if (!alive || !showImportDialog) return;
+			if (!importTargetReady || importCalendarId !== calendarId) {
+				importError = t('calendar.import.no_calendar');
+				return;
+			}
+			const res = await importEvents(calendarId, text, strategy);
+			if (!alive) return;
+			if (showImportDialog) {
+				importResult = t('calendar.import.done', { imported: String(res.imported), skipped: String(res.skipped) });
+			}
 			await refreshEvents();
 		} catch (e) {
-			importError = parseError(e).message;
+			if (alive && showImportDialog) importError = parseError(e).message;
 		} finally {
-			importing = false;
+			if (alive) importing = false;
 		}
 	}
 
@@ -1097,7 +1123,7 @@
 		subscribing = true;
 		try {
 			await calendarSubscriptions.subscribe(url, subscribeName.trim() || undefined);
-			await loadCalendars(); // the new read-only calendar itself
+			await refreshCalendarList(); // the new read-only calendar itself
 			showSubscribeDialog = false;
 		} catch (e) {
 			subscribeError = parseError(e).message;
@@ -1120,7 +1146,7 @@
 		try {
 			await calendarSubscriptions.unsubscribe(target.id);
 			pendingUnsubscribe = null;
-			await loadCalendars();
+			await refreshCalendarList();
 		} catch (e) {
 			error = parseError(e).message;
 			pendingUnsubscribe = null;
@@ -1311,7 +1337,7 @@
 			<Button variant="primary" size="md" onclick={() => openCreateModal(null, null)}>New event</Button>
 			<Button variant="secondary" size="sm" onclick={openSchedulingModal}>Find a time</Button>
 			<Button variant="secondary" size="sm" onclick={() => { openSharedError = ''; showOpenSharedDialog = true; }}>{t('calendar.open_shared.title')}</Button>
-			<Button variant="secondary" size="sm" onclick={openImportDialog}>{t('calendar.import')}</Button>
+			<Button variant="secondary" size="sm" disabled={!canOpenImport} onclick={openImportDialog}>{t('calendar.import')}</Button>
 			<Button variant="secondary" size="sm" onclick={openSubscribeDialog}>{t('calendar.subscribe.button')}</Button>
 			<Button variant="secondary" size="sm" onclick={printCurrentView}>{t('calendar.print')}</Button>
 		</div>
@@ -1984,16 +2010,16 @@
 	<form onsubmit={(e) => { e.preventDefault(); runImport(); }}>
 		<div class="form-group">
 			<label class="field-sublabel" for="ics-import-file">{t('calendar.import.file')}</label>
-			<input id="ics-import-file" type="file" accept=".ics" bind:this={importFileEl} />
+			<input id="ics-import-file" type="file" accept=".ics" disabled={importing} bind:this={importFileEl} />
 		</div>
 		{#if writableCalendars.length > 0}
 			<div class="form-group">
-				<Select label={t('calendar.import.into')} bind:value={importCalendarId}
+				<Select label={t('calendar.import.into')} disabled={importing} bind:value={importCalendarId}
 					options={writableCalendars.map((c) => ({ value: c.id, label: c.name }))} />
 			</div>
 		{/if}
 		<div class="form-group">
-			<Select label={t('calendar.import.strategy')} bind:value={importStrategy} options={[
+			<Select label={t('calendar.import.strategy')} disabled={importing} bind:value={importStrategy} options={[
 				{ value: 'skip', label: t('calendar.import.skip') },
 				{ value: 'rename', label: t('calendar.import.rename') },
 				{ value: 'overwrite', label: t('calendar.import.overwrite') }
@@ -2007,7 +2033,7 @@
 		{/if}
 	</form>
 	{#snippet footer()}
-		<Button type="button" variant="primary" size="md" disabled={importing} onclick={runImport}>
+		<Button type="button" variant="primary" size="md" disabled={importing || !importTargetReady} onclick={runImport}>
 			{importing ? '…' : t('calendar.import.run')}
 		</Button>
 		<Button type="button" variant="secondary" size="md" onclick={() => (showImportDialog = false)}>{t('common.close')}</Button>
