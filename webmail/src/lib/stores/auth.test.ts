@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { get } from 'svelte/store';
-import { captureMailLogin, hasMailMember } from '../offline/personalSession';
+import { captureMailLogin, captureMailRequest, hasMailMember } from '../offline/personalSession';
 const disconnectMock = vi.hoisted(() => vi.fn());
 const rotationObservers = vi.hoisted(() => new Set<() => void>());
 vi.mock('$lib/jmap/websocket', () => ({ disconnect: disconnectMock }));
@@ -14,6 +14,7 @@ import {
 	logout,
 	changePassword,
 	checkAuth,
+	refreshSession,
 	authGeneration,
 	authResolution,
 	ForcePasswordChangeError,
@@ -248,6 +249,89 @@ describe('auth store', () => {
 			expect(teardown).toHaveBeenCalledOnce();
 			expect(get(user)?.userId).toBe(2);
 			unregister();
+		});
+	});
+
+	// #756 and Webmail DOX "Auth-session teardown": a refresh may replace
+	// credentials only for the still-current login and credential generation.
+	describe('refreshSession', () => {
+		async function signedIn() {
+			let member = 17;
+			let state = 0;
+			const refresh = vi.fn<() => Promise<Response>>();
+			const probe = vi.fn(() => Response.json({
+				email: 'fixture-' + member + '@example.test', user_id: member,
+				account_type: 'member', has_mailbox: true, is_admin: false
+			}));
+			vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url.endsWith('/auth/refresh')) return refresh();
+				if (url.endsWith('/auth/logout')) return new Response(null, { status: 204 });
+				if (url.endsWith('/auth/me')) return probe();
+				if (url.endsWith('/.well-known/jmap')) return Response.json({ state: String(++state) });
+				throw new Error('Unexpected refresh fixture request');
+			});
+			await expect(checkAuth()).resolves.toBe(true);
+			await vi.waitFor(() => expect(get(jmapSession)?.state).toBe('1'));
+			vi.mocked(rememberAccessTokenForProofs).mockClear();
+			return { refresh, probe, switchMember: () => { member++; } };
+		}
+
+		it('rotates credentials and reloads capabilities without replacing the current member', async () => {
+			const { refresh, probe } = await signedIn();
+			const login = captureMailLogin();
+			const request = captureMailRequest();
+			const before = get(authGeneration);
+			refresh.mockResolvedValueOnce(Response.json({ access_token: 'fixture-current' }));
+			await refreshSession();
+			await vi.waitFor(() => expect(get(jmapSession)?.state).toBe('2'));
+			expect(refresh).toHaveBeenCalledOnce();
+			expect(probe).toHaveBeenCalledTimes(2);
+			expect(vi.mocked(rememberAccessTokenForProofs).mock.calls[0]?.[0] === 'fixture-current').toBe(true);
+			expect(vi.mocked(rememberAccessTokenForProofs).mock.invocationCallOrder[0])
+				.toBeLessThan(probe.mock.invocationCallOrder[1]);
+			expect(get(authGeneration)).toBe(before + 1);
+			expect(request()).toBe(false);
+			expect(login()).toBe(true);
+			expect(hasMailMember()).toBe(true);
+		});
+
+		it.each(['logout', 'member switch', 'newer rotation'])('ignores a response body arriving after %s', async change => {
+			const { refresh, probe, switchMember } = await signedIn();
+			const body = Promise.withResolvers<Record<string, string>>();
+			const response = Response.json({});
+			const read = vi.spyOn(response, 'json').mockReturnValueOnce(body.promise);
+			refresh.mockResolvedValueOnce(response);
+			const pending = refreshSession();
+			await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+			if (change === 'logout') await logout();
+			else if (change === 'member switch') {
+				switchMember();
+				await checkAuth();
+			} else {
+				refresh.mockResolvedValueOnce(Response.json({ access_token: 'fixture-newer' }));
+				await refreshSession();
+			}
+			const generation = get(authGeneration);
+			const checks = probe.mock.calls.length;
+			const writes = vi.mocked(rememberAccessTokenForProofs).mock.calls.length;
+			const identity = get(user);
+			body.resolve({ access_token: 'fixture-obsolete' });
+			await pending;
+			expect(vi.mocked(rememberAccessTokenForProofs).mock.calls.length).toBe(writes);
+			expect(get(authGeneration)).toBe(generation);
+			expect(probe).toHaveBeenCalledTimes(checks);
+			expect(get(user) === identity).toBe(true);
+			expect(get(authenticated)).toBe(change !== 'logout');
+		});
+
+		it('keeps the existing authentication probe after a current refresh transport failure', async () => {
+			const { refresh, probe } = await signedIn();
+			refresh.mockRejectedValueOnce(new TypeError('network unavailable'));
+			await refreshSession();
+			expect(probe).toHaveBeenCalledTimes(2);
+			expect(rememberAccessTokenForProofs).not.toHaveBeenCalled();
+			expect(hasMailMember()).toBe(true);
 		});
 	});
 
