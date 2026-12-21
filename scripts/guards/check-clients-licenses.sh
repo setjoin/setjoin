@@ -7,9 +7,9 @@
 #    (webpki-roots / webpki-root-certs), [licenses.private] ignore must be
 #    true, and every first-party client crate must set publish = false so
 #    cargo-deny skips it as private (Setjoin's own licence is the root LICENSE).
-# 2. cargo-deny 0.19.0 (when installed): `cargo deny check licenses sources`
-#    on both manifests with clients/deny.toml. Without cargo-deny this prints
-#    `CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found)` and exits 0.
+# 2. Check the locked clients workspace against clients/deny.toml.
+#    --require-tools fails without Python tomllib or the pinned cargo-deny.
+#    Without arguments, report missing optional local tools as before.
 #
 # --self-test: the drift check must go red on a deny.toml whose allow-list
 # lost an entry and on one with private.ignore = false.
@@ -69,6 +69,62 @@ sys.exit(1 if errors else 0)
 PY
 }
 
+# Exercise the CLI rather than the local PATH. A successful drift check never
+# substitutes for the actual Cargo policy command in the hosted job.
+strict_mode_cases() (
+  local dir="$1" guard="${BASH_SOURCE[0]}"
+  export CARGO_BIN="$dir/cargo"
+  cat >"$CARGO_BIN" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == "deny --version" ]]; then
+  echo "cargo-deny ${TEST_DENY_VERSION:-0.19.0}"
+  exit 0
+fi
+[[ $# == 9 && $1 == deny && $2 == --manifest-path && $3 == "$TEST_CLIENT_MANIFEST" &&
+  $4 == --locked && $5 == check && $6 == --config && $7 == "$TEST_CLIENT_POLICY" &&
+  $8 == licenses && $9 == sources ]] || exit 4
+echo "checked exact policy"
+exit "${TEST_DENY_RESULT:-0}"
+SH
+  chmod 0755 "$CARGO_BIN"
+  export TEST_CLIENT_MANIFEST="$ROOT/clients/Cargo.toml" TEST_CLIENT_POLICY="$CLIENT_DENY"
+  if ! bash "$guard" --require-tools >"$dir/report" 2>&1 ||
+    ! grep -Fxq 'checked exact policy' "$dir/report" ||
+    grep -Fq 'CLIENTS-LICENSES-SKIP' "$dir/report"; then
+    echo "self-test: FAIL — strict mode did not check the locked manifest" >&2
+    return 1
+  fi
+  if TEST_DENY_RESULT=1 bash "$guard" --require-tools >"$dir/report" 2>&1 ||
+    ! grep -Fxq 'checked exact policy' "$dir/report"; then
+    echo "self-test: FAIL — strict mode lost a policy failure" >&2
+    return 1
+  fi
+  if TEST_DENY_VERSION=0.19.01 bash "$guard" --require-tools >"$dir/report" 2>&1 ||
+    grep -Fq 'checked exact policy' "$dir/report"; then
+    echo "self-test: FAIL — a different tool version was used" >&2
+    return 1
+  fi
+  if CARGO_BIN="$dir/missing" bash "$guard" --require-tools >"$dir/report" 2>&1 ||
+    ! grep -Fq 'cargo-deny 0.19.0' "$dir/report"; then
+    echo "self-test: FAIL — missing cargo-deny was not diagnosed" >&2
+    return 1
+  fi
+  if ! CARGO_BIN="$dir/missing" bash "$guard" >"$dir/report" 2>&1 ||
+    ! grep -Fq 'CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found)' "$dir/report"; then
+    echo "self-test: FAIL — local optional-tool behavior changed" >&2
+    return 1
+  fi
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$dir/python3"
+  chmod 0755 "$dir/python3"
+  if PATH="$dir:$PATH" bash "$guard" --require-tools >"$dir/report" 2>&1 ||
+    ! grep -Fq 'tomllib' "$dir/report" || grep -Fq 'checked exact policy' "$dir/report"; then
+    echo "self-test: FAIL — missing tomllib did not stop the policy run" >&2
+    return 1
+  fi
+  echo "self-test: PASS (strict checks and local compatibility)"
+)
+
 selftest() {
   if ! have_tomllib; then
     echo "CLIENTS-LICENSES-SKIP (reason=python-without-tomllib) — self-test NOT run"
@@ -93,6 +149,7 @@ selftest() {
       st_rc=1
     fi
   done
+  strict_mode_cases "$st_tmp" || st_rc=1
   rm -rf "$st_tmp"
   if [ "$st_rc" -eq 0 ]; then
     echo "self-test: PASS (real policy green, 2 injected violations fired)"
@@ -100,30 +157,46 @@ selftest() {
   return "$st_rc"
 }
 
+usage() {
+  echo "usage: $0 [--self-test | --require-tools]" >&2
+  exit 2
+}
+
+(($# <= 1)) || usage
+required=0
 case "${1:-}" in
+  --require-tools) required=1 ;;
   --self-test)
     selftest
     exit $?
     ;;
   "") ;;
-  *)
-    echo "usage: $0 [--self-test]" >&2
-    exit 2
-    ;;
+  *) usage ;;
 esac
 
 rc=0
 if have_tomllib; then
   policy_check "$CLIENT_DENY" || rc=1
+elif ((required)); then
+  echo "clients-licenses: install Python 3.11+ with tomllib for the policy check" >&2
+  exit 1
 else
   echo "CLIENTS-LICENSES-SKIP (reason=python-without-tomllib) — policy drift check NOT run"
 fi
 
 CARGO_BIN="${CARGO_BIN:-cargo}"
-if ! command -v "$CARGO_BIN" >/dev/null 2>&1 || ! "$CARGO_BIN" deny --version >/dev/null 2>&1; then
-  echo "CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found) — clients cargo-deny licences/sources NOT run"
-  exit "$rc"
+if ! version="$("$CARGO_BIN" deny --version 2>/dev/null)"; then
+  if ((!required)); then
+    echo "CLIENTS-LICENSES-SKIP (reason=cargo-deny-not-found) — clients cargo-deny licences/sources NOT run"
+    exit "$rc"
+  fi
+  version=
 fi
+if ((required)) && [[ "$version" != "cargo-deny 0.19.0" ]]; then
+  echo "clients-licenses: install cargo-deny 0.19.0 using scripts/server-rust-lane-tools.sh --cargo-deny-only and add its directory to PATH" >&2
+  exit 1
+fi
+if ((required)); then echo "$version"; fi
 for manifest in "${MANIFESTS[@]}"; do
   echo "cargo deny (licenses, sources): ${manifest#"$ROOT"/}"
   "$CARGO_BIN" deny --manifest-path "$manifest" --locked check --config "$CLIENT_DENY" licenses sources || rc=1

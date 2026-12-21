@@ -11,6 +11,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+import mailbox_entitlement as mailbox
 from backup_support import (
     clean_dsn,
     pg_env,
@@ -43,8 +44,12 @@ def require_fixture(dsn):
         )
 
 
-@contextlib.contextmanager
 def advisory_lock(dsn, number):
+    return held_lock(dsn, f"SELECT 'locked' FROM pg_advisory_lock(21322,{number});")
+
+
+@contextlib.contextmanager
+def held_lock(dsn, command):
     with subprocess.Popen(
         ["psql", clean_dsn(dsn), "-XwqAt", "-v", "ON_ERROR_STOP=1"],
         env=pg_env(dsn),
@@ -53,10 +58,7 @@ def advisory_lock(dsn, number):
         text=True,
     ) as lock:
         try:
-            lock.stdin.write(
-                "SET statement_timeout='60s'; "
-                f"SELECT 'locked' FROM pg_advisory_lock(21322,{number});\n"
-            )
+            lock.stdin.write(f"SET statement_timeout='60s'; {command}\n")
             lock.stdin.flush()
             assert lock.stdout.readline().strip() == "locked"
             yield
@@ -135,7 +137,7 @@ def migration_owner(dsn):
                 sql(dsn, "ALTER ROLE setjoin_owner NOLOGIN PASSWORD NULL")
 
 
-def load_owned_catalog(dsn, catalog):
+def load_owned_catalog(dsn, catalog, *, v002_wrapper=False):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
     # forward SQL. Cluster-global roles were provisioned by the test loader.
@@ -157,6 +159,8 @@ def load_owned_catalog(dsn, catalog):
     load(stdin=local)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
+    if v002_wrapper:
+        mailbox.bootstrap(dsn)
     # Reproduce the fresh install grant phase before the full reducer replay.
     load(stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
@@ -172,6 +176,8 @@ def load_owned_catalog(dsn, catalog):
         stdout=subprocess.DEVNULL,
         check=True,
     )
+    if v002_wrapper:
+        load("--single-transaction", "--file", str(mailbox.PREDECESSOR))
     load(stdin=local)
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
@@ -321,14 +327,26 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     """Check, cancel and fail on one predecessor. Each successful apply consumes it."""
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)
+    product = mailbox.product(CATALOG)
+    if product:
+        fresh = mailbox.snapshot(dsn)["routines"]
+        assert len(fresh) == 5 and all(r[0] != "check_app_entitlement" for r in fresh)
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
-    successes = {"schema-apply", "schema-yes"}
     if len(CATALOG) > 1:
-        assert successes.issubset(case["name"] for case in behind)
+        cases = {case["name"]: case for case in behind}
+        assert len(cases) == len(behind)
+        rollback = cases.pop("schema-rollback")
+        assert rollback["schema_fault"]
+        apply = cases.pop("schema-apply")
+        yes = cases.pop("schema-yes")
+        # Pin the failing step to the same predecessor as its successful retry.
+        # Each success consumes one preimage, irrespective of inventory order.
+        paths = ((True, [*cases.values(), rollback], apply), (False, [], yes))
     else:
         assert not behind
+        paths = ()
     with (
         tempfile.TemporaryDirectory(prefix="gofree-mctl3-upgrade-") as tmp,
         migration_owner(dsn) as owner,
@@ -340,14 +358,38 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             # real no-op and refusal paths on a fresh, installer-owned database.
             load_owned_catalog(dsn, CATALOG)
             check_catalog(dsn, CATALOG)
-        rebuild = True
-        for case in sorted(behind, key=lambda c: c["name"] in successes):
-            if rebuild:
+        # The ordinary loader replays today's reducers. Restore the exact V002
+        # wrapper for rollback and first apply, then rebuild without it.
+        if product:
+            load_owned_catalog(dsn, CATALOG[:2], v002_wrapper=True)
+            check_catalog(dsn, CATALOG[:2])
+            mailbox.installed(dsn, owner)
+            with advisory_lock(dsn, 21840):
+                mailbox.probe(owner, failure="V003 operator lock")
+            with held_lock(
+                dsn,
+                "BEGIN; LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE; "
+                "SELECT 'locked';",
+            ):
+                mailbox.probe(owner, "SET LOCAL lock_timeout = '150ms';", "55P03")
+                mailbox.concurrent_read(owner)
+            check_catalog(dsn, CATALOG[:2])
+        product_v003 = product and len(CATALOG) == 3
+        for with_wrapper, checks, success in paths:
+            if not (product_v003 and with_wrapper):
                 load_owned_catalog(dsn, CATALOG[:-1])
-            check_catalog(dsn, CATALOG[:-1])
-            exercise(case, owner)
-            rebuild = case["name"] in successes
-            check_catalog(dsn, CATALOG if rebuild else CATALOG[:-1])
+            for case in [*checks, success]:
+                check_catalog(dsn, CATALOG[:-1])
+                if product_v003:
+                    before = mailbox.snapshot(dsn)
+                    names = [row[0] for row in before["routines"]]
+                    assert names.count("check_app_entitlement") == int(with_wrapper)
+                    assert len(names) == 5 + int(with_wrapper)
+                exercise(case, owner)
+                applied = case is success
+                if product_v003:
+                    mailbox.verify_step(dsn, before, applied)
+                check_catalog(dsn, CATALOG if applied else CATALOG[:-1])
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
         stamps = (

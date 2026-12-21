@@ -1,6 +1,8 @@
 //! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
 pub mod authority;
+pub mod health;
+pub mod hygiene;
 pub mod input;
 pub mod sql;
 macro_rules! encode_or_rollback {

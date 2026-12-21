@@ -370,6 +370,23 @@ tests and `python3 scripts/deploy/test-systemd-render.py` for isolated
 template rendering. Run `python3 scripts/deploy/test-package-server-release.py`
 against the assembled commit because templates come from Git.
 
+`bash deploy/scripts/test-install-front-door.sh` exercises installer rendering.
+Supply a built `setjoind` path or set `SETJOIND_BIN` to run its standalone
+HTTP check. This live path requires Linux with readable procfs and fails on
+unsupported hosts. The child binds an ephemeral loopback port. The
+[observer](../scripts/deploy/test-install-http.py) verifies that the same
+child owns the listening socket before sending each request. It requires
+`/_gateway/healthz` to return 200 with `ok` and a newline, and `/not-a-route`
+to return 404. Discovery and both replies share a 14-second deadline.
+The test then requests graceful shutdown and reaps its child.
+The installed socket still requires a configured nonzero port.
+
+Run `python3 -B scripts/deploy/test-install-http.py --self-test` for listener
+ownership, response and timeout controls, and
+`python3 -B scripts/deploy/test_install_http_controls.py --check-shell /path/to/setjoind`
+for caller cancellation and cleanup. Reserve `REQUIRE_SYSTEMD=1` for the
+separate systemd guest check.
+
 On a disposable Linux guest with root, systemd, Python 3, Bash, the checkout
 and a built server, run the following from the checkout. The HTTP, HTTPS,
 SMTP and federation tests create private fixture directories under

@@ -17,6 +17,15 @@ conformance guards on `clients/**` and shared contract changes (pull_request, pu
 `guards` job runs the structural guards previously covered by the retired Xinchuang
 workflow (#142). Run individual guards locally.
 
+## Client dependency checks
+
+The [Clients workflow](workflows/clients.yml) prepares cargo-deny 0.19.0
+in a job-local directory using the repository checksum. The next step
+runs the [client licence guard](../scripts/guards/check-clients-licenses.sh)
+with `--self-test` and `--require-tools`. Missing Python `tomllib`, an
+unexpected cargo-deny version or a rejected licence or source fails CI.
+Changes to the installer or the shared server allow-list also trigger the job.
+
 ## First Core GA server builds
 
 [Server qualification](../docs/design/release-maturity-and-first-ga-boundary.md#server-platform-profiles)
@@ -39,6 +48,23 @@ checks. It does not grant a platform support claim.
   separately. No job holds signing material.
 - Fork pull requests get a read-only token and no secrets; jobs that run on
   `pull_request` must not need secrets.
+
+## Weekly database plans
+
+The PostgreSQL job of [Weekly Assurance](workflows/weekly-assurance.yml)
+uses the [lane service](actions/lane-setup/action.yml) and its pinned
+PostgreSQL 17 image with pgTAP. Package access is read-only. The job
+loads a new disposable test database on the runner loopback interface.
+Its cleanup verifies the run, attempt and container label before stopping
+and removing the recorded database container.
+
+The [audit](../scripts/ci/explain-audit.py) requests 5,000 synthetic rows
+per table by default. Manual inputs accept 1 to 50,000. A very small
+sample can legitimately fail the index checks. With `--skip-seed`, the
+count is the requested size and the caller supplies a prepared test
+database. Every lookup must find data. Keep the existing UTC month bounds,
+expected partition and index checks. Only the JSON and Markdown reports
+are uploaded for 14 days. A failed setup supplies no passing evidence.
 
 ## Log hygiene
 

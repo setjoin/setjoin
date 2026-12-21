@@ -2,8 +2,14 @@
 # Install the pinned tools the server-rust parallel lane needs into a job-owned
 # directory (default $HOME/.cache/setjoin-server-rust-lane/bin, override LANE_BIN_DIR):
 # cargo-nextest, cargo-deny, and pebble (all sha256-verified prebuilt binaries,
-# zero Go toolchain required). Idempotent; prints the bin dir.
+# zero Go toolchain required). Idempotent. Prints the bin directory.
+# Clients CI needs only cargo-deny. Keep its checksum and installer here.
 set -euo pipefail
+
+if (($# > 1)) || [[ $# == 1 && ${1:-} != --cargo-deny-only ]]; then
+  echo "usage: $0 [--cargo-deny-only]" >&2
+  exit 2
+fi
 
 NEXTEST_VERSION=0.9.150
 NEXTEST_SHA256=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f
@@ -26,12 +32,12 @@ fetch_tar() { # URL SHA256 DEST_DIR [tar args...]
   rm -f "$tmp"
 }
 
-if ! "$BIN/cargo-nextest" nextest --version 2>/dev/null | grep -q "cargo-nextest $NEXTEST_VERSION "; then
+if [[ $# == 0 ]] && ! "$BIN/cargo-nextest" nextest --version 2>/dev/null | grep -q "cargo-nextest $NEXTEST_VERSION "; then
   fetch_tar "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz" \
     "$NEXTEST_SHA256" "$BIN"
 fi
 
-if ! "$BIN/cargo-deny" --version 2>/dev/null | grep -q "cargo-deny $DENY_VERSION"; then
+if ! "$BIN/cargo-deny" --version 2>/dev/null | grep -Fxq "cargo-deny $DENY_VERSION"; then
   tmpd="$(mktemp -d)"
   fetch_tar "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl.tar.gz" \
     "$DENY_SHA256" "$tmpd" --strip-components=1
@@ -39,7 +45,7 @@ if ! "$BIN/cargo-deny" --version 2>/dev/null | grep -q "cargo-deny $DENY_VERSION
   rm -rf "$tmpd"
 fi
 
-if [ ! -x "$BIN/pebble" ]; then
+if [[ $# == 0 && ! -x "$BIN/pebble" ]]; then
   case "$(uname -m)" in
     x86_64|amd64) pebble_arch=amd64; pebble_sha="$PEBBLE_SHA256_AMD64" ;;
     aarch64|arm64) pebble_arch=arm64; pebble_sha="$PEBBLE_SHA256_ARM64" ;;

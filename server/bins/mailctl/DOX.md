@@ -114,6 +114,15 @@ runs the applicable inputs in `direct_cases.py`. The baseline runs 116 inputs.
 The forward rehearsal runs the five transition inputs with the V002/V003 fixture.
 The self-test rejects altered database effects, stdout, stderr and exit status.
 
+The ordinary direct database test also runs the [V003 product checks](tests/mailbox_entitlement.py).
+It restores the [V002 mailbox wrapper](tests/v002_mailbox_entitlement.sql)
+only in the disposable predecessor. It checks role-specific execution rights,
+catalog drift, stored callers and lock conflicts. A fault at ledger insertion
+must restore the original routine and grants. The next apply removes the
+wrapper without replacing the supported resolver. A second predecessor
+already lacks the wrapper. Keep these checks separate from the isolated
+fixture migrations. See the [entitlement contract](../../../sql/DOX.md#app-entitlements-b8).
+
 SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
 The 32-byte token appears as lowercase hex only on stdout. Check both printed
 copies, the cost-10 bcrypt verifier, the SHA-256 lookup, source, policy and

@@ -108,10 +108,14 @@ admin -c "DROP DATABASE IF EXISTS \"$BASE\" WITH (FORCE)" -c "CREATE DATABASE \"
 
 BASE_DSN="$(dsn "$PGU" "$SUPER_PW" "$BASE")"
 export TEST_DB_DSN="$BASE_DSN" DB_DSN="$BASE_DSN" DB_DIRECT_DSN="$BASE_DSN"
-DB_APP_DSN="$(dsn setjoin_app "$ENCODED_APP_PW" "$BASE")"
-DB_WORKER_DSN="$(dsn setjoin_worker "$ENCODED_WORKER_PW" "$BASE")"
+app_connection="$(dsn setjoin_app "$ENCODED_APP_PW" "$BASE")"
+worker_connection="$(dsn setjoin_worker "$ENCODED_WORKER_PW" "$BASE")"
 LANE_ADMIN_DSN="$(dsn "$PGU" "$SUPER_PW" postgres)"
-export DB_APP_DSN DB_WORKER_DSN LANE_ADMIN_DSN
+# Keep every command substitution fallible and the role exports independently visible.
+export DB_APP_DSN="$app_connection"
+export DB_WORKER_DSN="$worker_connection"
+export LANE_ADMIN_DSN
+unset app_connection worker_connection
 export REQUIRE_DB=1
 export LANE_TEMPLATE_DB="$TPL" LANE_BASE_DB="$BASE" LANE_DB_PREFIX="$PREFIX"
 export GOFREE_AIRGAP_FIXTURE_ROOT="${GOFREE_AIRGAP_FIXTURE_ROOT:-/dev/shm}"

@@ -40,8 +40,9 @@ retain historical names ending in `_recorded` or `_oracle`.
 In the [boot](tests/boot.rs) and [mail worker](tests/mail_workers_startup.rs)
 process tests, let the child bind `127.0.0.1:0`. The
 [HTTP probe](tests/common/host_fixture.rs) reads the bound address from
-that child's stderr. On Linux it checks the child's listening socket in
-`/proc` before and after connecting, then sends a request on that stream.
+that child's stderr. The probe requires Linux procfs and fails if it
+cannot confirm socket ownership. It checks the child's listening socket
+before and after connecting, then sends a request on that stream.
 The negative control supplies the parent process's S3 address. The probe
 must reject it before sending any request, even though that peer can also
 answer HTTP 200.
@@ -71,11 +72,24 @@ checks all eight protocols on retained descriptors across a restart.
 
 `in_process_boot` checks cancellation before and during startup, immediate shutdown signals, and socket release after failed TLS preflight. HTTP, a cooperative task, a stalled task and the worker supervisor share one shortened drain deadline. A subscription succeeds during worker settlement and fails after the host returns. Rebinding the ports before the test exits catches detached listeners.
 
-In `suite_misc`, `rule_replay` and `rule_rescue` share the `rules_session`
-HTTP and login fixture. The personal preview case checks divergent
+In `suite_misc`, `rule_replay` and `rule_rescue` share the
+[`rules_session`](tests/rules_session.rs) fixture for HTTP, login and cleanup. The personal preview case checks divergent
 actor and mailbox IDs, FORCE RLS between two owners, overlapping signals,
 a blocked read with recovery and the saved exception. It compares mail,
 rules, trace, audit and JMAP state around successful and failed previews.
+
+The [header case](tests/rule_replay.rs) combines synthetic manual filing
+events with five committed deliveries. It submits one generated archive
+draft per list through the owner’s preview session. It checks the message
+IDs and receipt times, two marked collisions for one list and three safe
+hits for the other. The fixture binds each request separately. The response
+carries no evaluation timestamp or shared snapshot identifier.
+
+The [rescue case](tests/rule_rescue.rs) feeds committed match and rescue
+counters into [personal rule diagnostics](../../crates/domains/rules/DOX.md#personal-rule-diagnostics).
+Two independent app-role transactions verify active FORCE RLS and reciprocal
+rule visibility. Both cases stop the host and clean up owned records before
+propagating assertion failures from these checks.
 
 `rule_rescue` starts the HTTP and auth subsystems against real app and worker credentials. It checks two mailboxes, simultaneous Inbox returns, expired evidence, a submitted reply and scoped sender replay. `workers_standalone` requires a finished sweep and cleanup of expired evidence in an idle mailbox.
 
