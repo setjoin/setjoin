@@ -143,6 +143,35 @@ keeps its own LiveKit fixture.
 
 alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `user-parallel` workers), passwords and `WORKER_USERS` / `workerAuthFile` in `fixtures/test-data.ts`. The seed also carries the active, enabled, mailbox-less `e2e-drive-guest@external.test` identity used only to prove that employee directory search does not disclose guest principals. alice has 3 numbered inbound messages (`E2E seeded message 1..3` — 1 belongs to email-to-task, 2 to labels-apply, 3 to inbox-read's exact count), one HTML message, and `E2E pile probe` (focused-other's pile-move fixture). Do not repurpose another spec's message; seed your own (via the `deliver()` reducer in seed.sql) or create data through the UI/API with `Date.now()`-unique names.
 
+### Recipient mail and read synchronization
+
+[Recipient mail](specs/mail/recipient-sync.spec.ts) uses one isolated
+`@user-parallel` mailbox on the marked disposable stack. The complete runner
+defaults to three workers. Four worker identities are available. This test
+rejects a worker count that would reuse an identity concurrently.
+
+The [fixture](specs/mail/recipient-mail.ts) delivers a fixed binary attachment
+through authenticated JMAP. It checks the distinct Inbox and Sent IDs against
+the [local delivery contract](../../sql/tests/local_delivery_attachments.pg)
+and removes Sent before opening the conversation. Both clients use the exact
+Inbox ID and unique subject. The second client signs in independently with
+service workers blocked. Its pages and popups use a separate error guard.
+
+An empty-string `$seen` must return `invalidArguments` without advancing the
+mail state. The [existing oracle](../../server/bins/setjoind/tests/jmap_mail.rs)
+defines this rejection. Opening the Inbox copy must mark it read online and
+its download must match all nine input bytes. After resetting both clients to
+unread, the test holds the observer's replacement socket until the next read
+commits. The observer must report that ID in `Email/changes` and show it as read
+without a document reload. Cleanup removes only verified fixture messages
+through the two-step JMAP destroy path and checks that the IDs are absent.
+
+The two cases disable retries. For [#8](https://github.com/setjoin/setjoin/issues/8)
+compare first attempts on two fresh stacks. The comparison controls reject
+a Sent ID, a single changed byte and stale online or reconnected rows.
+These synthetic observations cover ordinary personal Webmail. Shared
+mailboxes retain their manual refresh contract.
+
 ### Approval workflows
 
 `fixtures/seed.sql` creates a static moderated group and a recipient under `moderation.test`. Both mailboxes are hidden and have no login. The seed refreshes the moderator reference to `admin@test.local`. Each `fixtures/approvals.ts` arrangement calls `group_moderation_hold` with a fresh message reference and sender. Look up state by the captured request, assigned user and recipient. Keep terminal requests, delivery evidence and audits in the disposable database. Avoid cleanup by subject or queue-wide counts.

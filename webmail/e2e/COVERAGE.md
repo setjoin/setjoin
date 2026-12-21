@@ -21,7 +21,7 @@ Cartesian product.
 | Phase           | Authority exercised                               | Main contracts                                                                                     |
 | --------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `main`          | Seeded gateway, authserver, PostgreSQL, SeaweedFS | Serial user/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health |
-| `user-parallel` | Seeded gateway, authserver, PostgreSQL (4 workers)| Worker-isolated (`e2e-w0`..`e2e-w3`) stateless/self-seeding user CRUD & network resilience         |
+| `user-parallel` | Disposable stack, three workers by default | Four isolated worker identities (`e2e-w0`..`e2e-w3`), self-seeding CRUD and network resilience |
 | `ca`            | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
 | `csp`           | Production static build                           | Hash-only script CSP and bootability                                                               |
 | `onboarding`    | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
@@ -46,6 +46,11 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 [Offline nightly review](DOX.md#offline-nightly-review) recomputes the qualifying streak from retained first attempts. Only a human administrator can promote the workflow.
 
 ## Feature-option ownership
+
+[Recipient mail](DOX.md#recipient-mail-and-read-synchronization) covers
+the Inbox attachment bytes, invalid read rejection, and automatic read
+convergence between two independent contexts online and after a missed push.
+The comparison controls run separately from the live browser journey.
 
 | Surface           | Dimensions pinned by specs                                                                                                                                                                                                                                                                                             |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

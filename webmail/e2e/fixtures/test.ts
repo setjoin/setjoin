@@ -50,7 +50,7 @@ function isExplicitEmptyStorageState(state: unknown): boolean {
 
 const attachedPagesByGuard = new WeakMap<ErrorGuard, WeakSet<Page>>();
 
-function attachErrorGuardToPage(targetPage: Page, guard: ErrorGuard): void {
+export function attachErrorGuardToPage(targetPage: Page, guard: ErrorGuard): void {
 	let attached = attachedPagesByGuard.get(guard);
 	if (!attached) {
 		attached = new WeakSet<Page>();
