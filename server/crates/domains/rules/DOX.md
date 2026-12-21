@@ -60,9 +60,11 @@ and the [two-account HTTP test](../../../bins/setjoind/tests/rule_replay.rs).
 ## Personal rule diagnostics
 
 The [health](src/health.rs) and [hygiene](src/hygiene.rs) modules evaluate
-already scoped evidence in memory for #804 and #768. The crate tests supply
-the evidence. No route, worker, storage or feature switch invokes either
-module. The post-GA work still needs authoritative history, persistent
+already scoped evidence in memory for #804 and #768. Crate tests cover
+thresholds and ordering. The [setjoind tests](../../../bins/setjoind/DOX.md#verification)
+also check committed rescue counts and individual HTTP previews using
+synthetic manual filing events. No route, worker, storage or feature switch
+invokes either module. The post-GA work still needs authoritative history, persistent
 dismissals and explicit human confirmation for every change.
 
 Health orders enabled personal server rules by priority then ID. A high

@@ -77,6 +77,19 @@ actor and mailbox IDs, FORCE RLS between two owners, overlapping signals,
 a blocked read with recovery and the saved exception. It compares mail,
 rules, trace, audit and JMAP state around successful and failed previews.
 
+The [header case](tests/rule_replay.rs) combines synthetic manual filing
+events with five committed deliveries. It submits one generated archive
+draft per list through the owner’s preview session. It checks the message
+IDs and receipt times, two marked collisions for one list and three safe
+hits for the other. The fixture binds each request separately. The response
+carries no evaluation timestamp or shared snapshot identifier.
+
+The [rescue case](tests/rule_rescue.rs) feeds committed match and rescue
+counters into [personal rule diagnostics](../../crates/domains/rules/DOX.md#personal-rule-diagnostics).
+Two independent app-role transactions verify active FORCE RLS and reciprocal
+rule visibility. Both cases stop the host and clean up owned records before
+propagating assertion failures from these checks.
+
 `rule_rescue` starts the HTTP and auth subsystems against real app and worker credentials. It checks two mailboxes, simultaneous Inbox returns, expired evidence, a submitted reply and scoped sender replay. `workers_standalone` requires a finished sweep and cleanup of expired evidence in an idle mailbox.
 
 The [Agent adapter](../../crates/admin-adapters/DOX.md#agent-requests)

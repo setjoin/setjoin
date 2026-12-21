@@ -1,14 +1,19 @@
 //! #766. Real login, live personal drafts and durable narrowed programs.
 use crate::{
     host_fixture as common,
+    rule_rescue::finish_rule_case,
     rules_session::{connect, start_server, Session},
 };
+use futures_util::FutureExt;
 use reqwest::Method;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::{self, Account};
-use setjoin_edge_contract::{ProblemDetails, RuleReplayResult};
-use std::time::{Duration, Instant};
-use tokio_postgres::Client;
+use setjoin_contracts::ids::{MailboxId, MessageId};
+use setjoin_edge_contract::{ProblemDetails, RuleProtectionReason, RuleReplayResult};
+use setjoin_rules::hygiene::{triage, Dismissals, ManualEvent, Message, Organization, Replay};
+use std::panic::AssertUnwindSafe;
+use std::time::{Duration, Instant, SystemTime};
+use tokio_postgres::{Client, Row};
 
 const PREVIEW: &str = "/api/settings/rules/replay";
 
@@ -293,7 +298,7 @@ async fn header_candidates_match_saved_delivery_on_the_same_messages() {
     let password = "HeaderPreview846!";
     assert_eq!(common::seed_test_user(&dsn, &email, password).await, a.user);
     let tmp = tempfile::tempdir().unwrap();
-    let (mut child, addr) = start_server(tmp.path(), &common::app_db_dsn(), None);
+    let (child, addr) = start_server(tmp.path(), &common::app_db_dsn(), None);
     let owner = Session::login(addr, &email, password).await;
 
     let list = json!({
@@ -347,37 +352,191 @@ async fn header_candidates_match_saved_delivery_on_the_same_messages() {
             .get(0);
         ids.push(id);
     }
-    let effects = db
-        .query_one(
-            "SELECT array_agg(id ORDER BY id) FILTER (WHERE is_flagged),
-                    array_agg(id ORDER BY id) FILTER (WHERE is_read)
-             FROM public.messages WHERE mailbox_id=$1 AND id=ANY($2)",
-            &[&a.mailbox, &ids],
-        )
-        .await
-        .unwrap();
-    let before = counts(&db, &a).await;
-    for (draft, saved, expected) in [
-        (&list, effects.get::<_, Vec<i64>>(0), [ids[0], ids[1]]),
-        (&recipient, effects.get::<_, Vec<i64>>(1), [ids[0], ids[2]]),
-    ] {
-        assert_eq!(saved, expected);
-        let preview = owner.preview(draft).await;
-        assert_eq!(preview["matchCount"], 2);
-        let mut matches: Vec<_> = preview["sampleMatches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m["messageId"].as_i64().unwrap())
-            .collect();
-        matches.sort_unstable();
-        assert_eq!(matches, saved);
-    }
+    let exercise = AssertUnwindSafe(async {
+        let effects = db
+            .query_one(
+                r#"SELECT array_agg(id ORDER BY id) FILTER (WHERE is_flagged),
+                    array_agg(id ORDER BY id) FILTER (WHERE is_read),
+                    array_agg(id ORDER BY id), array_agg(received_at ORDER BY id),
+                    array_agg(list_id ORDER BY id), array_agg(from_addr ORDER BY id),
+                    array_agg(to_char(received_at AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') ORDER BY id),
+                    statement_timestamp()
+             FROM public.messages WHERE mailbox_id=$1 AND id=ANY($2)"#,
+                &[&a.mailbox, &ids],
+            )
+            .await
+            .unwrap();
+        let before = counts(&db, &a).await;
+        for (draft, saved, expected) in [
+            (&list, effects.get::<_, Vec<i64>>(0), [ids[0], ids[1]]),
+            (&recipient, effects.get::<_, Vec<i64>>(1), [ids[0], ids[2]]),
+        ] {
+            assert_eq!(saved, expected);
+            let preview = owner.preview(draft).await;
+            assert_eq!(preview["matchCount"], 2);
+            let mut matches: Vec<_> = preview["sampleMatches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["messageId"].as_i64().unwrap())
+                .collect();
+            matches.sort_unstable();
+            assert_eq!(matches, saved);
+        }
+        assert_triage_previews(&owner, &a, &ids, &effects).await;
+        assert!(
+            before == counts(&db, &a).await,
+            "preview changed the mailbox"
+        );
+    })
+    .catch_unwind()
+    .await;
+    finish_rule_case(exercise, Some(child), &db, &[&a], None).await;
+}
+
+// Only the manual Archive clicks are synthetic. The delivery identities and
+// protection signals below come from the same five persisted messages as #846.
+async fn assert_triage_previews(owner: &Session, account: &Account, ids: &[i64], effects: &Row) {
+    let mailbox = MailboxId::new(account.mailbox).unwrap();
+    assert!(account.user > 0 && account.user != account.mailbox);
+    let delivered: Vec<i64> = effects.get(2);
+    let received: Vec<SystemTime> = effects.get(3);
+    let lists: Vec<String> = effects.get(4);
+    let senders: Vec<String> = effects.get(5);
+    let wire_times: Vec<String> = effects.get(6);
+    let as_of: SystemTime = effects.get(7);
+    assert_eq!(ids.len(), 5);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(delivered == ids);
+    assert_eq!(received.len(), 5);
+    assert!(received.iter().all(|&at| at <= as_of));
     assert!(
-        before == counts(&db, &a).await,
-        "preview changed the mailbox"
+        lists
+            == [
+                "news.example",
+                "news.example",
+                "other.example",
+                "other.example",
+                "other.example"
+            ]
     );
-    child.send_sigterm();
-    assert!(child.wait_exit(Duration::from_secs(15)).unwrap().success());
-    fixture::remove(&db, &a).await.unwrap();
+    assert_eq!(senders.len(), 5);
+    assert!(senders.iter().all(|s| s == "news@example.test"));
+    assert_eq!(wire_times.len(), 5);
+
+    let event = |index: usize| ManualEvent {
+        message: Message {
+            mailbox,
+            id: MessageId::new(delivered[index]).unwrap(),
+            received_at: received[index],
+            list_id: Some(&lists[index]),
+            from_addr: &senders[index],
+        },
+        at: as_of,
+        action: Organization::Archive,
+    };
+    let dismissals = Dismissals::new();
+    // The protected list has only two messages. A third with the same
+    // sender qualifies the trigger without manufacturing another List-ID hit.
+    for (trigger, history, list, positions, protected) in [
+        (4, [2, 3], "other.example", &[2_usize, 3, 4][..], false),
+        (1, [0, 2], "news.example", &[0_usize, 1][..], true),
+    ] {
+        let trigger = event(trigger);
+        let history = history.map(event);
+        assert!(triage(
+            as_of,
+            trigger,
+            &[history[0], history[0], trigger],
+            &dismissals
+        )
+        .is_none());
+        let probes = triage(as_of, trigger, &history, &dismissals).unwrap();
+        let input = &probes.inputs()[0];
+        let body = serde_json::to_value(input).unwrap();
+        assert!(
+            body == json!({
+                "conditions": {"field":"list_id","op":"equals","value":list},
+                "actions": [{"type":"archive"}]
+            })
+        );
+        let result: RuleReplayResult = serde_json::from_value(owner.preview(&body).await).unwrap();
+        assert_eq!(
+            result.total_scanned, 7,
+            "two fixture messages and five deliveries"
+        );
+        let expected: Vec<_> = positions
+            .iter()
+            .map(|&i| (ids[i], wire_times[i].as_str()))
+            .collect();
+        let mut samples: Vec<_> = result
+            .sample_matches
+            .iter()
+            .map(|m| {
+                assert!(m.from_addr == "news@example.test");
+                (m.message_id, m.received_at.as_str())
+            })
+            .collect();
+        samples.sort_unstable();
+        assert!(samples == expected);
+        assert_eq!(result.match_count, if protected { 2 } else { 3 });
+        assert_eq!(result.hurt_count, if protected { 2 } else { 0 });
+        if protected {
+            let mut collisions: Vec<_> = result
+                .hurt_matches
+                .iter()
+                .map(|m| {
+                    assert!(m.from_addr == "news@example.test");
+                    assert!(m.reasons == [RuleProtectionReason::Marked]);
+                    (m.message_id, m.received_at.as_str())
+                })
+                .collect();
+            collisions.sort_unstable();
+            assert!(collisions == expected);
+            assert!(
+                serde_json::to_value(&result.suggested_exception).unwrap()
+                    == json!({
+                        "operator":"NOT", "conditions":[{"field":"protected","op":"is_true"}]
+                    })
+            );
+        } else {
+            assert!(result.hurt_matches.is_empty());
+            assert!(result.suggested_exception.is_none());
+        }
+
+        // Bind one response to the request just made. The wire does not
+        // attest a mailbox, evaluation timestamp or shared replay snapshot.
+        let report = Replay {
+            mailbox,
+            as_of,
+            days: 90,
+            input,
+            result: &result,
+        };
+        if protected {
+            assert!(probes.suggestion(&[report]).is_none());
+        } else {
+            assert!(probes.suggestion(&[report]) == Some(input));
+            let mut changed = input.clone();
+            changed.actions[0].r#type = "flag".into();
+            // The distinct actor number is solely an invalid in-memory binding.
+            for invalid in [
+                Replay {
+                    mailbox: MailboxId::new(account.user).unwrap(),
+                    ..report
+                },
+                Replay {
+                    as_of: as_of.checked_sub(Duration::from_secs(1)).unwrap(),
+                    ..report
+                },
+                Replay {
+                    input: &changed,
+                    ..report
+                },
+            ] {
+                assert!(probes.suggestion(&[invalid]).is_none());
+            }
+        }
+    }
 }
