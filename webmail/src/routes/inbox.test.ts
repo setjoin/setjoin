@@ -76,7 +76,11 @@ const defaultMailboxes = [
 /**
  * Set up a controllable fetch mock for inbox tests.
  */
-function setupInboxTest(emails: any[] = [testEmail()], grants?: string[]) {
+function setupInboxTest(
+	emails: any[] = [testEmail()],
+	grants?: string[],
+	submissionResponse: Record<string, unknown> = { created: { 'sub-1': { id: 'accepted' } } },
+) {
 	const discovery = grants ? {
 		...sessionResponse,
 		accounts: {
@@ -90,6 +94,7 @@ function setupInboxTest(emails: any[] = [testEmail()], grants?: string[]) {
 	let emailSetResolve: ((v: Response) => void) | null = null;
 	let emailSetPromise: Promise<Response> | null = null;
 	const emailSetRequests: { body: any }[] = [];
+	const cancellations: { accountId: string; emailId: string }[] = [];
 
 	function createEmailSetPromise() {
 		emailSetPromise = new Promise<Response>((resolve) => {
@@ -137,7 +142,11 @@ function setupInboxTest(emails: any[] = [testEmail()], grants?: string[]) {
 						}, callId]);
 						break;
 					case 'EmailSubmission/set':
-						responses.push([name, { created: { 'sub-1': { id: 'accepted' } } }, callId]);
+						responses.push([name, submissionResponse, callId]);
+						break;
+					case 'EmailSubmission/cancel':
+						cancellations.push(_args);
+						responses.push([name, {}, callId]);
 						break;
 					case 'Email/get':
 						responses.push([name, { list: emails, state: 's1' }, callId]);
@@ -163,6 +172,7 @@ function setupInboxTest(emails: any[] = [testEmail()], grants?: string[]) {
 	return {
 		mockFetch,
 		emailSetRequests,
+		cancellations,
 		resolveEmailSet: (data?: any) => {
 			emailSetResolve!({
 				ok: true,
@@ -408,6 +418,50 @@ describe('Inbox Page - Coordinator', () => {
 			}
 		});
 		expect(submissionCall).toBeTruthy();
+		await sendToast!.onAction!();
+		await sendToast!.onAction!();
+		expect(harness.cancellations).toEqual([{ accountId: 'a1', emailId: 'reply-1' }]);
+	});
+
+	it('preserves edits during inline submission and ignores Cancel after switching mailboxes', async () => {
+		clearToasts();
+		const harness = setupInboxTest([testEmail({ id: 'source', keywords: { $seen: true } })], ['full_access']);
+		const { container } = await renderAsUser(InboxPage);
+		await fireEvent.click(await screen.findByText('Test Email'));
+		const input = container.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
+		await fireEvent.input(input, { target: { value: 'First reply' } });
+		await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		const created = harness.emailSetRequests[0].body.methodCalls[0][1].create['reply-1'];
+		expect(created.bodyValues.text.value).toBe('First reply');
+		await fireEvent.input(input, { target: { value: 'Following up' } });
+		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(toasts.some((item) => item.actionLabel === 'Cancel')).toBe(true));
+		expect(input.value).toBe('Following up');
+		const cancel = toasts.find((item) => item.actionLabel === 'Cancel')!.onAction!;
+		mailbox('shared');
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		await cancel();
+		expect(harness.cancellations).toEqual([]);
+	});
+
+	it.each([
+		{ status: 'held', response: { created: { 'sub-1': { id: 'hold', heldForApproval: true } } }, copy: /Held for approval/, retained: '' },
+		{ status: 'refused', response: { notCreated: { 'sub-1': { type: 'overQuota', description: 'internal detail' } } }, copy: /Could not submit the reply/, retained: 'Keep my reply' },
+	])('offers no Cancel action for a $status inline reply', async ({ status, response, copy, retained }) => {
+		clearToasts();
+		const harness = setupInboxTest([testEmail({ id: status, keywords: { $seen: true } })], undefined, response);
+		const { container } = await renderAsUser(InboxPage);
+		await fireEvent.click(await screen.findByText('Test Email'));
+		const input = container.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
+		await fireEvent.input(input, { target: { value: 'Keep my reply' } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(toasts.some((item) => copy.test(item.message))).toBe(true));
+		expect(input.value).toBe(retained);
+		expect(toasts.some((item) => item.actionLabel === 'Cancel' || item.message.includes('internal detail'))).toBe(false);
+		expect(harness.cancellations).toEqual([]);
 	});
 
 	it.each(['full_access', 'send_as'])('preserves the %s boundary for thread archive and Undo', async (grant) => {
