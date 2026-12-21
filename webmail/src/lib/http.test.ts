@@ -810,6 +810,68 @@ describe('httpRequest 401 draft recovery & session_expired redirect (A5 #697)', 
 		sessionStorage.clear();
 	});
 
+	// #756 and #697. A terminal reply belongs to the caller that issued the
+	// request, including when the last network attempt was an admission replay.
+	it.each(['current', 'logout', 'successor', 'cancelled', 'after replay'])(
+		'binds guarded JMAP recovery and navigation to the initiating session (%s)', async mode => {
+			const { jmapCall } = await import('$lib/jmap/client');
+			const { captureMailLogin, endMailLogin, updateMailIdentity } = await import('$lib/offline/personalSession');
+			const id = composeStore.open({ subject: 'Draft' })!;
+			const read = vi.fn(() => ({
+				to: '', cc: '', bcc: '', from: 'owner@example.test', accountId: null, replyToAddr: '',
+				subject: 'Current draft', body: '<p>Local edit</p>', priority: 'normal' as const,
+				sensitivity: 'normal' as const, categories: [], scheduledAt: '', readReceipt: false,
+				useVoting: false, voteOptions: [], voteResponse: '', editingDraftId: null
+			}));
+			const unregister = composeStore.registerSnapshotReader(id, read);
+			const trap = trapLoginRedirect();
+			const controller = new AbortController();
+			const terminal = Promise.withResolvers<Response>();
+			const wire = vi.fn(() => terminal.promise);
+			if (mode === 'after replay') {
+				const sign = vi.fn(async () => 'sample');
+				vi.mocked(peekDpopKeySync).mockReturnValue({ jwk: {}, sign });
+				vi.mocked(recoverAccessTokenForProofs).mockResolvedValue('test-only');
+				wire.mockResolvedValueOnce(Response.json({ code: 'dpop_admission' }, { status: 401 }));
+			}
+			vi.stubGlobal('fetch', wire);
+			try {
+				const current = captureMailLogin();
+				const request = jmapCall([['Email/set', { accountId: '42', update: {} }, '0']],
+					undefined, controller.signal, current);
+				const calls = mode === 'after replay' ? 2 : 1;
+				await vi.waitFor(() => expect(wire).toHaveBeenCalledTimes(calls));
+				if (mode === 'cancelled') controller.abort();
+				else if (mode !== 'current') endMailLogin();
+				if (mode === 'successor' || mode === 'after replay') {
+					updateMailIdentity({
+						email: 'next@example.test', userId: 17, accountType: 'member', hasMailbox: true
+					}, true, false);
+				}
+				terminal.resolve(new Response(null, { status: 401 }));
+				const error = await request.catch(reason => reason);
+				expect(wire).toHaveBeenCalledTimes(calls);
+				if (mode === 'current') {
+					expect(error).toMatchObject({ status: 401 });
+					expect(trap.redirects).toEqual(['/?reason=session_expired']);
+					expect(read).toHaveBeenCalledOnce();
+					expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toContain('Current draft');
+				} else {
+					expect(trap.redirects).toEqual([]);
+					expect(read).not.toHaveBeenCalled();
+					expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+					expect(error).toMatchObject({ name: 'AbortError' });
+				}
+			} finally {
+				terminal.resolve(new Response(null, { status: 401 }));
+				unregister();
+				trap.restore();
+				vi.unstubAllGlobals();
+				endMailLogin();
+			}
+		}
+	);
+
 	it('terminal 401 snapshots live non-empty drafts and redirects to /?reason=session_expired', async () => {
 		const id = composeStore.open({ subject: 'initial' })!;
 		const unreg = composeStore.registerSnapshotReader(id, () => ({
