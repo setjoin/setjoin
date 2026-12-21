@@ -2,7 +2,7 @@
 """Synthetic-volume PostgreSQL EXPLAIN audit for partitioned tables (#716).
 
 Seeds synthetic volume into a disposable PostgreSQL database, runs ANALYZE on
-all 7 partitioned tables, executes production-shape EXPLAIN (FORMAT JSON) probes,
+all eight partitioned tables, executes production-shape EXPLAIN (FORMAT JSON) probes,
 and flags unexpected sequential scans or unpruned partition scans.
 """
 
@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 PARTITIONED_TABLES = (
     "messages",
+    "agent_audit_log",
     "audit_log",
     "auth_attempts",
     "mailbox_audit_log",
@@ -55,7 +57,7 @@ def build_probes(
     tag_id: int = 1,
     user_id: int = 1,
 ) -> tuple[ExplainProbe, ...]:
-    """Build production-shape EXPLAIN probes across all 7 partitioned tables."""
+    """Build production-shape EXPLAIN probes across all eight partitioned tables."""
     return (
         ExplainProbe(
             name="messages_mailbox_folder_recent",
@@ -65,7 +67,8 @@ def build_probes(
                 "SELECT id, subject, received_at "
                 "FROM public.messages "
                 f"WHERE mailbox_id = {mailbox_id} "
-                "AND folder_id = 0 "
+                # V001 synchronizes folder_id with the primary message tag.
+                f"AND folder_id = {tag_id} "
                 f"AND received_at >= '{win_start}'::timestamptz "
                 f"AND received_at < '{win_end}'::timestamptz "
                 "ORDER BY received_at DESC LIMIT 50"
@@ -95,6 +98,19 @@ def build_probes(
                 f"AND occurred_at >= '{win_start}'::timestamptz "
                 f"AND occurred_at < '{win_end}'::timestamptz "
                 "ORDER BY occurred_at DESC LIMIT 50"
+            ),
+        ),
+        ExplainProbe(
+            name="agent_audit_log_user_recent",
+            table="agent_audit_log",
+            partition_key="occurred_at",
+            query_sql=(
+                "SELECT id, tool_or_action, outcome, occurred_at "
+                "FROM public.agent_audit_log "
+                f"WHERE user_id = {user_id} "
+                f"AND occurred_at >= '{win_start}'::timestamptz "
+                f"AND occurred_at < '{win_end}'::timestamptz "
+                "ORDER BY occurred_at DESC, id DESC LIMIT 50"
             ),
         ),
         ExplainProbe(
@@ -314,8 +330,22 @@ def run_psql(dsn: str, sql: str) -> str:
 
 
 def seed_synthetic_volume(dsn: str, rows_per_table: int, month_start: datetime) -> None:
-    """Create current+next monthly partitions and seed synthetic volume across all 7 tables."""
+    """Create current+next monthly partitions and seed synthetic volume across all eight tables."""
     win_start = month_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The first sample must exercise audit-001 even when sequence assignment
+    # did not follow the source rows' order. All identities are local fixtures.
+    users = """WITH usr AS (
+  SELECT u.id AS user_id, row_number() OVER (ORDER BY u.email COLLATE "C", u.id) AS rn
+  FROM public.users u
+  WHERE u.email LIKE 'audit-%@explain-audit.test'
+),
+usr_cnt AS (SELECT count(*) AS cnt FROM usr)"""
+    mailboxes = """WITH mb AS (
+  SELECT m.id AS mailbox_id, row_number() OVER (ORDER BY m.email COLLATE "C", m.id) AS rn
+  FROM public.mailboxes m
+  WHERE m.email LIKE 'audit-%@explain-audit.test'
+),
+mb_cnt AS (SELECT count(*) AS cnt FROM mb)"""
     sql = f"""
 SELECT create_monthly_partitions(1);
 
@@ -352,12 +382,7 @@ JOIN public.domains d ON d.id = m.domain_id
 WHERE d.name = 'explain-audit.test'
 ON CONFLICT DO NOTHING;
 
-WITH mb AS (
-  SELECT m.id AS mailbox_id, row_number() OVER (ORDER BY m.id) AS rn
-  FROM public.mailboxes m
-  WHERE m.email LIKE 'audit-%@explain-audit.test'
-),
-mb_cnt AS (SELECT count(*) AS cnt FROM mb),
+{mailboxes},
 ins_msg AS (
   INSERT INTO public.messages (
     mailbox_id, folder_id, message_id, subject, from_addr,
@@ -368,7 +393,7 @@ ins_msg AS (
     (g % 5)::bigint,
     format('<audit-msg-%s@explain-audit.test>', g),
     format('Synthetic Subject %s', g),
-    format('sender-%s@explain-audit.test', lpad(((g % 100) + 1)::text, 3, '0')),
+    format('sender-%s@explain-audit.test', lpad((((g - 1) % 100) + 1)::text, 3, '0')),
     '["audit-001@explain-audit.test"]'::jsonb,
     '[]'::jsonb,
     '[]'::jsonb,
@@ -393,12 +418,7 @@ FROM ins_msg
 JOIN tg ON tg.mailbox_id = ins_msg.mailbox_id
 ON CONFLICT DO NOTHING;
 
-WITH mb AS (
-  SELECT m.id AS mailbox_id, row_number() OVER (ORDER BY m.id) AS rn
-  FROM public.mailboxes m
-  WHERE m.email LIKE 'audit-%@explain-audit.test'
-),
-mb_cnt AS (SELECT count(*) AS cnt FROM mb)
+{mailboxes}
 INSERT INTO public.mailbox_audit_log (mailbox_id, action, occurred_at)
 SELECT
   mb.mailbox_id,
@@ -408,12 +428,18 @@ FROM generate_series(1, {rows_per_table}) AS g
 CROSS JOIN mb_cnt
 JOIN mb ON mb.rn = ((g - 1) % mb_cnt.cnt) + 1;
 
-WITH usr AS (
-  SELECT u.id AS user_id, row_number() OVER (ORDER BY u.id) AS rn
-  FROM public.users u
-  WHERE u.email LIKE 'audit-%@explain-audit.test'
-),
-usr_cnt AS (SELECT count(*) AS cnt FROM usr)
+{users}
+INSERT INTO public.agent_audit_log (user_id, tool_or_action, outcome, occurred_at)
+SELECT
+  usr.user_id,
+  'synthetic.plan',
+  'ok',
+  '{win_start}'::timestamptz + make_interval(secs => (g * 13) % 2000000)
+FROM generate_series(1, {rows_per_table}) AS g
+CROSS JOIN usr_cnt
+JOIN usr ON usr.rn = ((g - 1) % usr_cnt.cnt) + 1;
+
+{users}
 INSERT INTO public.audit_log (user_id, source_ip, event_type, occurred_at)
 SELECT
   usr.user_id,
@@ -424,12 +450,7 @@ FROM generate_series(1, {rows_per_table}) AS g
 CROSS JOIN usr_cnt
 JOIN usr ON usr.rn = ((g - 1) % usr_cnt.cnt) + 1;
 
-WITH usr AS (
-  SELECT u.id AS user_id, row_number() OVER (ORDER BY u.id) AS rn
-  FROM public.users u
-  WHERE u.email LIKE 'audit-%@explain-audit.test'
-),
-usr_cnt AS (SELECT count(*) AS cnt FROM usr)
+{users}
 INSERT INTO public.login_events (user_id, source_ip, success, occurred_at)
 SELECT
   usr.user_id,
@@ -442,8 +463,8 @@ JOIN usr ON usr.rn = ((g - 1) % usr_cnt.cnt) + 1;
 
 INSERT INTO public.auth_attempts (source_ip, target_username, protocol, outcome, occurred_at)
 SELECT
-  ('198.51.100.' || ((g % 100) + 1)::text)::inet,
-  format('audit-%s@explain-audit.test', lpad(((g % 100) + 1)::text, 3, '0')),
+  ('198.51.100.' || (((g - 1) % 100) + 1)::text)::inet,
+  format('audit-%s@explain-audit.test', lpad((((g - 1) % 100) + 1)::text, 3, '0')),
   'http',
   CASE WHEN g % 3 = 0 THEN 'failure' ELSE 'success' END,
   '{win_start}'::timestamptz + make_interval(secs => (g * 31) % 2000000)
@@ -453,8 +474,8 @@ INSERT INTO public.message_trace (message_id, event, from_addr, rcpt_addr, occur
 SELECT
   format('<trace-%s@explain-audit.test>', g),
   'delivered',
-  format('sender-%s@explain-audit.test', lpad(((g % 100) + 1)::text, 3, '0')),
-  format('rcpt-%s@explain-audit.test', lpad(((g % 100) + 1)::text, 3, '0')),
+  format('sender-%s@explain-audit.test', lpad((((g - 1) % 100) + 1)::text, 3, '0')),
+  format('rcpt-%s@explain-audit.test', lpad((((g - 1) % 100) + 1)::text, 3, '0')),
   '{win_start}'::timestamptz + make_interval(secs => (g * 37) % 2000000)
 FROM generate_series(1, {rows_per_table}) AS g;
 
@@ -465,6 +486,7 @@ ANALYZE public.tags;
 ANALYZE public.messages;
 ANALYZE public.message_tags;
 ANALYZE public.mailbox_audit_log;
+ANALYZE public.agent_audit_log;
 ANALYZE public.audit_log;
 ANALYZE public.auth_attempts;
 ANALYZE public.message_trace;
@@ -512,7 +534,6 @@ def run_audit(dsn: str, rows_per_table: int, skip_seed: bool) -> dict[str, Any]:
 
     mailbox_id, tag_id, user_id = resolve_seed_ids(dsn)
     live_tables = set(list_live_partitioned_tables(dsn))
-    uncovered = sorted(live_tables - set(PARTITIONED_TABLES))
 
     ym = month_start.strftime("%Y_%m")
     win_start = month_start.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -525,14 +546,29 @@ def run_audit(dsn: str, rows_per_table: int, skip_seed: bool) -> dict[str, Any]:
         user_id=user_id,
     )
 
+    declared = set(PARTITIONED_TABLES)
+    counts = Counter(probe.table for probe in probes)
+    uncovered = sorted(
+        table
+        for table in live_tables | declared | counts.keys()
+        if table not in live_tables or table not in declared or counts[table] != 1
+    )
+
     probe_results: list[dict[str, Any]] = []
     for probe in probes:
+        if probe.table not in live_tables:
+            continue  # Already recorded as uncovered. Preserve the other plans.
         expected_partition = f"{probe.table}_{ym}"
         raw_plan = run_psql(dsn, f"EXPLAIN (FORMAT JSON) {probe.query_sql};")
-        plan_doc = json.loads(raw_plan)
-        probe_results.append(
-            evaluate_probe(probe.name, probe.table, expected_partition, plan_doc)
+        result = evaluate_probe(
+            probe.name, probe.table, expected_partition, json.loads(raw_plan)
         )
+        # An index scan alone can look healthy on a predicate that matches
+        # no fixture. Check that same bounded SELECT without returning a row.
+        if run_psql(dsn, f"SELECT EXISTS ({probe.query_sql});") != "t":
+            result["findings"].append("EMPTY_SAMPLE")
+            result["status"] = "FAIL"
+        probe_results.append(result)
 
     any_failed = bool(uncovered) or any(r["status"] != "PASS" for r in probe_results)
     return {
@@ -542,6 +578,13 @@ def run_audit(dsn: str, rows_per_table: int, skip_seed: bool) -> dict[str, Any]:
         "uncovered_partitioned_tables": uncovered,
         "probes": probe_results,
     }
+
+
+def sample_size(value: str) -> int:
+    rows = int(value)
+    if not 1 <= rows <= 50_000:
+        raise argparse.ArgumentTypeError("expected 1 to 50000 rows per table")
+    return rows
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -555,9 +598,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--rows-per-table",
-        type=int,
+        type=sample_size,
         default=5000,
-        help="Synthetic rows to seed per partitioned table (default: 5000)",
+        help="Synthetic rows per partitioned table (1 to 50000, default 5000)",
     )
     parser.add_argument(
         "--skip-seed",
