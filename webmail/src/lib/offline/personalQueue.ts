@@ -159,15 +159,21 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 		if ('status' in source && (action === 'claim' ? source.status !== 'pending'
 			: source.status !== 'awaiting_receipt')) return 'stale';
 		busy.add(id);
-		versions.delete(id);
-		evidence.delete(handle);
 		try {
 			ticket.check();
 			if ('kind' in source) {
-				if (action === 'discard') return await commit(ticket, sql.discard(source));
-				sql.reserve(source.type, source.raw);
-				return await commit(ticket, sql.retry(source, timestamp()));
+				// Admission can reject a large Retry while a single Discard still
+				// fits. Keep the handle until commit returns a receipt or unknown.
+				if (action === 'retry') sql.reserve(source.type, source.raw);
+				const statements = action === 'discard'
+					? sql.discard(source) : sql.retry(source, timestamp());
+				const result = await commit(ticket, statements);
+				versions.delete(id);
+				evidence.delete(handle);
+				return result;
 			}
+			versions.delete(id);
+			evidence.delete(handle);
 			if (action === 'retry' || action === 'discard') return 'stale';
 			if (action !== 'claim') return await commit(ticket, settlement(source, action));
 			const result = await commit(ticket, sql.claim(source));

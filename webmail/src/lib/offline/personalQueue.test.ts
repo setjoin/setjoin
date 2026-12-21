@@ -125,6 +125,17 @@ describe('registered mail queue statement parity', () => {
 		expect(await failed.api.retry(failed.lease,issue)).toBe('stale');
 	});
 
+	it('keeps the issue actionable when admission fails before submitting IPC', async () => {
+		const { api, db, lease } = setup();
+		const handle = (await api.issues(lease)).rows[0];
+		db.isOpen.mockResolvedValueOnce(false);
+		await expect(api.retry(lease, handle)).rejects.toThrow('Mail queue unavailable');
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(await api.discard(lease, handle)).toBe('committed');
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		expect(db.transactionBatch.mock.calls[0][1]).toEqual(fixture.batches.discard);
+	});
+
 	it('requires the claim receipt AND an exact readback, never a second dispatch', async () => {
 		for (const count of [0,1,2]) {
 			const { db, api, lease } = setup();
@@ -296,5 +307,9 @@ describe('full current and future transaction budget',()=>{
 		expect(Array.from(handle.subject!)).toHaveLength(256);
 		await expect(api.retry(lease,handle)).rejects.toThrow();
 		expect(db.transactionBatch).not.toHaveBeenCalled();
+		// A confirmed single-row Discard can still fit after Retry failed preflight.
+		expect(await api.discard(lease, handle)).toBe('committed');
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		expect(db.transactionBatch.mock.calls[0][1][0].sql).toBe(fixture.batches.discard[0].sql);
 	});
 });
