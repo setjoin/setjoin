@@ -6,7 +6,7 @@
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
-  import { onMount, setContext } from 'svelte';
+  import { onMount, setContext, untrack } from 'svelte';
   import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
@@ -47,6 +47,12 @@
   } from '$lib/onboarding/host';
   import { installWipeHandler, installCapsHandler } from '$lib/offline/wipe';
   import { registerOfflineMail } from '$lib/offline/boot';
+  import { metadataOnlyHost } from '$lib/offline/metadataBridge';
+  import { installMetadataSync } from '$lib/offline/metadataSync';
+  import {
+    captureMailOwner, captureMetadataMember, controlLogin, hasMailMember,
+    metadataAdmission, setPersonalIssueView
+  } from '$lib/offline/personalSession';
   import { setPushSessionReady } from '$lib/jmap/websocket';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
   import { createAgentPendingSyncAdapter } from '$lib/sync/webmail/adapters/agentPending';
@@ -148,13 +154,35 @@
   // API namespace cut-over was fixed, allowed the SPA fallback's 200 HTML to
   // masquerade as a successful response. The effect follows session changes
   // and tears the listener down automatically on logout.
+  const offlineMember = $derived(
+    !metadataOnlyHost && $authenticated && $controlLogin !== null && !$impersonating && !guestSession &&
+      $user?.accountType === 'member' && $user.hasMailbox
+      ? `${$controlLogin}:${$user.userId}`
+      : null
+  );
+  $effect.pre(() => {
+    const delegated = page.url.pathname === '/inbox' && page.url.searchParams?.get('mbx') != null;
+    setPersonalIssueView(!delegated);
+  });
+  // A metadata-only shell has no personal issue, attachment or manual controls.
+  // Bind one listener per authenticated login, independent of UI session refresh.
+  const cacheLogin = $derived(
+    metadataOnlyHost && $authenticated && $authResolution.state === 'authenticated' &&
+    $controlLogin !== null && $metadataAdmission !== null && !guestSession && captureMetadataMember()
+      ? $metadataAdmission
+      : null
+  );
   $effect(() => {
-    if (!$authenticated) return;
+    if (cacheLogin === null) return;
+    return untrack(() => installMetadataSync(getWebmailSyncCoordinator('member')));
+  });
+  $effect(() => {
+    if (!offlineMember || !hasMailMember()) return;
     return installCapsHandler();
   });
 
   $effect(() => {
-    if (!$authenticated || guestSession) return;
+    if (!offlineMember || !hasMailMember()) return;
     return registerOfflineMail(getWebmailSyncCoordinator('member'), $jmapSession);
   });
 
@@ -162,8 +190,9 @@
   // session-scoped `offline.wipe` control handler (reinstalled cleanly across SPA
   // logout → re-login), evict ANY cached inactive Chat channel on `scope_revoked`,
   // and apply device-targeted wipes.
+  const syncLogin = $derived($authenticated ? $controlLogin : null);
   $effect(() => {
-    if (!$authenticated) return;
+    if (syncLogin === null) return;
     const coord = getWebmailSyncCoordinator(guestSession ? 'guest' : 'member');
     const offRevoke = coord.onScopeRevoked((event) => {
       if (event.scopeKind !== 'channel') return;
@@ -179,7 +208,10 @@
             // Fire auth logout (clears tokens/cookies) then navigate to the security-event
             // screen. Errors are ignored — we navigate regardless so the user is never
             // left in a limbo half-auth state.
-            void logout().finally(() => goto('/security-event?reason=remote-wipe'));
+            const sameOwner = captureMailOwner();
+            void logout().finally(() => {
+              if (sameOwner()) return goto('/security-event?reason=remote-wipe');
+            });
           },
         });
     return () => {
@@ -466,11 +498,12 @@
   async function doLogout() {
     if (loggingOut) return;
     loggingOut = true;
+    const sameOwner = captureMailOwner();
     try {
       await logout();
-      goto('/');
+      if (sameOwner()) goto('/');
     } catch {
-      showToast(t('apps.logout_error'), { variant: 'danger' });
+      if (sameOwner()) showToast(t('apps.logout_error'), { variant: 'danger' });
     } finally {
       loggingOut = false;
     }
@@ -590,7 +623,11 @@
   {#if $impersonating}
     <div class="sj-impersonation-banner" role="alert">
       <span>{t('shell.impersonation_banner', { email: $user?.email ?? '' })}</span>
-      <button class="sj-impersonation-exit" onclick={async () => { await logout(); impersonating.set(false); goto('/'); }}>
+      <button class="sj-impersonation-exit" onclick={async () => {
+        const sameOwner = captureMailOwner();
+        await logout();
+        if (sameOwner()) { impersonating.set(false); goto('/'); }
+      }}>
         {t('shell.impersonation_exit')}
       </button>
     </div>

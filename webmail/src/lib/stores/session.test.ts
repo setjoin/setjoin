@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { endMailLogin, personalLease, rotateMailCredentials, updateMailIdentity } from '../offline/personalSession';
 import {
 	jmapSession,
 	effectiveCaps,
@@ -14,11 +15,74 @@ import { httpRequest } from '$lib/http';
 import type { AppId } from '$lib/types/jmap';
 
 beforeEach(() => {
+	vi.mocked(httpRequest).mockReset();
 	jmapSession.set(null);
 	sessionResolved.set(false);
 });
 
 describe('effectiveCaps', () => {
+	it('keeps ordinary authenticated discovery in an online-only desktop without a mail database', async () => {
+		vi.stubGlobal('setjoinNative', { version: 2, capabilities: ['notify'] });
+		updateMailIdentity({
+			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
+		}, true, false);
+		try {
+			vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
+				username: 'member@example.test', state: 'online-only',
+				effectiveCapabilities: { apps: { mail: true }, features: {} }
+			}));
+			await loadSessionStore();
+			expect(get(jmapSession)?.state).toBe('online-only');
+			expect(get(effectiveCaps).enabledApps).toEqual(['mail']);
+			expect(get(sessionResolved)).toBe(true);
+			expect(get(personalLease)).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+			endMailLogin();
+		}
+	});
+
+	it('does not strand first browser discovery on a same-login rotation', async () => {
+		updateMailIdentity({
+			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
+		}, true, false);
+		try {
+			const pending = Promise.withResolvers<Response>();
+			vi.mocked(httpRequest).mockReturnValueOnce(pending.promise)
+				.mockResolvedValueOnce(Response.json({ state: 'current' }));
+			const loading = loadSessionStore();
+			rotateMailCredentials();
+			pending.resolve(Response.json({ state: 'obsolete' }));
+			await loading;
+			expect(get(jmapSession)?.state).toBe('current');
+			expect(get(sessionResolved)).toBe(true);
+		} finally {
+			endMailLogin();
+		}
+	});
+	it.each([['logout', endMailLogin], ['rotation', rotateMailCredentials]] as const)('ignores stale discovery and completion after %s', async (_, invalidate) => {
+		const pending = Promise.withResolvers<Response>();
+		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise);
+		const loading = loadSessionStore();
+		invalidate();
+		pending.resolve(Response.json({ state: 'obsolete' }));
+		await loading;
+		expect(get(jmapSession)).toBeNull();
+		expect(get(sessionResolved)).toBe(false);
+	});
+
+	it('never publishes an older response over a more recent discovery', async () => {
+		const pending = Promise.withResolvers<Response>();
+		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(Response.json({ state: 'new' }));
+		const first = loadSessionStore();
+		await loadSessionStore();
+		pending.resolve(Response.json({ state: 'old' }));
+		await first;
+		expect(get(jmapSession)?.state).toBe('new');
+		expect(get(sessionResolved)).toBe(true);
+	});
+
 	it('fails closed (enabledApps=[], all flags false) when jmapSession is null', () => {
 		jmapSession.set(null);
 		const caps = get(effectiveCaps);

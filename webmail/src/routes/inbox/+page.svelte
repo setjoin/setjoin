@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, getContext } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { user } from '$lib/stores/auth';
@@ -15,17 +16,17 @@
 	} from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import type { ComposeOpts } from '$lib/stores/compose';
-	import { emailSet } from '$lib/jmap/offline-client';
 	import { createTask } from '$lib/stores/tasks';
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
-	import { stripLocationTags } from '$lib/stores/tagHelpers';
 	import { selectionFromUrl, replyAllRecipients, resendPrefill } from '$lib/stores/inboxModel';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
-	import { EmailActionStore, type Snapshot } from '$lib/stores/emailActionStore.svelte';
+	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
+	import { EmailActionStore, sharedWriteDenied, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
@@ -117,7 +118,7 @@
 	// (with the context's permission label as feedback) unless the current
 	// context can mutate. Personal contexts always pass.
 	function guardMutate(): boolean {
-		if (sharedCanMutate) return true;
+		if (sharedCanMutate && !store.accessRevoked && store.accountOverride === mbxParam) return true;
 		store.error = t('inbox.shared.perm_read');
 		return false;
 	}
@@ -177,12 +178,29 @@
 		}
 	}
 
+	let workspaceEpoch = 0;
+	let paneEpoch = 0;
+
+	function workspace(send = false) {
+		const login = captureMailLogin();
+		const epoch = workspaceEpoch;
+		const account = store.accountOverride;
+		const grants = sharedGrants.join(',');
+		return () => login() && epoch === workspaceEpoch && !store.accessRevoked &&
+			account === store.accountOverride && account === mbxParam &&
+			(account === null || (currentShared?.id === account && grants === sharedGrants.join(',') &&
+				(send ? !sharedReadOnly : sharedCanMutate)));
+	}
+
 	/** Switch the store's accountOverride + reload for a context change (initial
 	 *  mount, a sidebar shared-mailbox click, or "back to my mail"). Views outside
 	 *  the shared 4 (Inbox/Drafts/Sent/Trash) collapse to Inbox — the personal-only
 	 *  views (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail) don't exist
 	 *  in shared context. */
 	async function switchContext(mbx: string | null) {
+		workspaceEpoch++;
+		store.applyingQuickStep = null;
+		store.mutating = new SvelteSet<string>();
 		store.accountOverride = mbx;
 		store.accessRevoked = false;
 		store.selectedEmail = null;
@@ -396,6 +414,7 @@
 	}
 
 	async function openEmail(email: Email) {
+		paneEpoch++;
 		store.selectedEmail = email; // instant: list item carries metadata + preview
 		store.threadEmails = []; // clear the previous conversation; pane falls back to [selectedEmail] until loadThread
 		try {
@@ -414,6 +433,7 @@
 	}
 
 	function closeReadingPane() {
+		paneEpoch++;
 		store.selectedEmail = null;
 		store.threadEmails = [];
 		try {
@@ -467,103 +487,89 @@
 	// dispatch() performs the JMAP mutation and returns a Snapshot; the page owns
 	// the toast copy and, on Undo, replays the inverse patch via actionStore.undo.
 	function showUndoToast(message: string, snap: Snapshot) {
+		const current = workspace();
 		showToast(message, {
 			actionLabel: 'Undo',
-			onAction: () => actionStore.undo(snap),
+			onAction: async () => {
+				if (!current()) return;
+				const result = await actionStore.undo(snap, reportWriteFailure);
+				if (result && current()) showToast(t('mail.write_queued'));
+			},
 		});
 	}
 
-	async function archiveEmail(email?: Email) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
+	function silentWrite(error: unknown) {
+		return error instanceof MailWriteIssue && (error.reason === 'stale' || error.reason === 'busy');
+	}
 
-		const target = email ?? store.selectedEmail;
-		if (!target) return;
-		try {
-			const snap = (await actionStore.dispatch({ type: 'archive', email: target })) as Snapshot;
-			showUndoToast('Conversation archived', snap);
-		} catch (e) {
-			store.error = parseError(e).message;
+	function reportWriteFailure(error: unknown) {
+		if (store.accountOverride && sharedWriteDenied(error)) {
+			store.accessRevoked = true;
+			return;
 		}
+		if (error instanceof MailWriteIssue) {
+			if (silentWrite(error)) return;
+			if (error.reason === 'unknown') { store.error = t('mail.write_unknown'); return; }
+			if (error.reason === 'unavailable') { store.error = t('mail.write_offline'); return; }
+		}
+		store.error = t('mail.write_failed');
+	}
+
+	async function mutate(action: EmailAction, accepted?: (result: DispatchResult, current: Current) => void) {
+		if (!guardMutate()) return;
+		const current = workspace();
+		if (!current()) return;
+		try {
+			const result = await actionStore.dispatch(action, current);
+			if (!current()) return;
+			if (result && 'pending' in result) {
+				showToast(t('mail.write_queued'));
+				return;
+			}
+			accepted?.(result, current);
+		} catch (error) {
+			if (!current() || silentWrite(error)) return;
+			if (action.type === 'recall') showToast(t('compose.recallFailed'));
+			else reportWriteFailure(error);
+		}
+	}
+
+	function undoable(message: string) {
+		return (result: DispatchResult) => {
+			if (result && 'emailId' in result) showUndoToast(message, result);
+		};
+	}
+
+	async function archiveEmail(email?: Email) {
+		const target = email ?? store.selectedEmail;
+		if (target) await mutate({ type: 'archive', email: target }, undoable('Conversation archived'));
 	}
 
 	async function trashEmail(email?: Email) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		const target = email ?? store.selectedEmail;
-		if (!target) return;
-		try {
-			const snap = (await actionStore.dispatch({ type: 'trash', email: target })) as Snapshot;
-			showUndoToast('Conversation moved to Trash', snap);
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (target) await mutate({ type: 'trash', email: target }, undoable('Conversation moved to Trash'));
 	}
 
 	async function starEmail(email?: Email) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		const target = email ?? store.selectedEmail;
-		if (!target) return;
-		try {
-			await actionStore.dispatch({ type: 'star', email: target });
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (target) await mutate({ type: 'star', email: target });
 	}
 
-	// `email` defaults to the open (reading-pane) message — the reading-pane
-	// Snooze button calls this with just a date. Swipe-snooze (MailRow tray)
-	// passes its own row's email, since that row need not be selected/open.
 	async function snoozeEmail(date: Date, email?: Email) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		const target = email ?? store.selectedEmail;
-		if (!target) return;
-		const presetLabel = date.toLocaleString();
-		try {
-			const snap = (await actionStore.dispatch({
-				type: 'snooze',
-				email: target,
-				date,
-			})) as Snapshot;
-			showUndoToast(`Snoozed until ${presetLabel}`, snap);
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (target) await mutate({ type: 'snooze', email: target, date }, undoable(`Snoozed until ${date.toLocaleString()}`));
 	}
 
 	async function muteEmail() {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
+		if (store.selectedEmail) await muteMessage(store.selectedEmail);
+	}
 
-		if (!store.selectedEmail) return;
-		try {
-			const snap = (await actionStore.dispatch({ type: 'mute', email: store.selectedEmail })) as Snapshot | null;
-			if (snap) showUndoToast('Conversation muted — replies skip your inbox', snap);
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+	async function muteMessage(email: Email) {
+		await mutate({ type: 'mute', email }, undoable('Conversation muted — replies skip your inbox'));
 	}
 
 	async function toggleTag(tagId: string) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		if (!store.selectedEmail) return;
-		try {
-			const snap = (await actionStore.dispatch({
-				type: 'toggleTag',
-				email: store.selectedEmail,
-				tagId,
-			})) as Snapshot | null;
-			if (snap) showUndoToast('Tag removed', snap);
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (store.selectedEmail) await mutate({ type: 'toggleTag', email: store.selectedEmail, tagId }, undoable('Tag removed'));
 	}
 
 	async function createTag(name: string, color?: string) {
@@ -607,16 +613,13 @@
 
 	// ── Scheduled-send cancel (B2) ──
 	async function cancelScheduledEmail(emailId: string) {
-		try {
-			await actionStore.dispatch({ type: 'cancelScheduled', emailId });
+		if (store.mutating.has(emailId)) return;
+		await mutate({ type: 'cancelScheduled', emailId }, (_, current) => {
 			showToast('Scheduled send cancelled', {
 				actionLabel: 'Undo',
-				// Undo is not possible for cancellation (submission is gone); reload only.
-				onAction: () => loadEmails(),
+				onAction: async () => { if (current()) await loadEmails(); },
 			});
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		});
 	}
 
 	// ── Compose actions ──
@@ -660,39 +663,22 @@
 
 	// Mark read / unread (A2). Optimistic via the action store; refreshes counts.
 	async function setRead(read: boolean, email?: Email) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
-		const isSelected = store.selectedEmail?.id === target.id;
-		try {
-			await actionStore.dispatch({ type: 'setRead', email: target, read });
-			if (isSelected && store.selectedEmail) store.selectedEmail = { ...store.selectedEmail };
-		} catch (e) {
-			if (isSelected && store.selectedEmail) store.selectedEmail = { ...store.selectedEmail };
-			store.error = parseError(e).message;
-		}
+		await mutate({ type: 'setRead', email: target, read }, () => {
+			if (store.selectedEmail === target) store.selectedEmail = { ...target };
+		});
 	}
 
-	// Flag for follow-up with due + reminder (A2). A6's scan fires the reminder.
 	async function setFollowUp(sel: FollowUpSelection) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		if (!store.selectedEmail) return;
-		try {
-			await actionStore.dispatch({
-				type: 'followUp',
-				email: store.selectedEmail,
-				dueAt: sel.dueAt,
-				reminderAt: sel.reminderAt,
-			});
-			store.selectedEmail = { ...store.selectedEmail };
+		const target = store.selectedEmail;
+		if (!target) return;
+		await mutate({
+			type: 'followUp', email: target, dueAt: sel.dueAt, reminderAt: sel.reminderAt,
+		}, () => {
+			if (store.selectedEmail === target) store.selectedEmail = { ...target };
 			showToast(t('triage.followup.flagged_due', { date: sel.dueAt.toLocaleString() }));
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		});
 	}
 
 	// Email → task: create a task titled with the subject, linked back to the message.
@@ -716,36 +702,21 @@
 	// Apply a Quick Step macro to the selected message (A2). Plain confirmation
 	// toast (no undo) — a macro runs multiple actions, so a partial revert misleads.
 	async function applyQuickStepTo(id: string) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		if (!store.selectedEmail || store.applyingQuickStep) return;
+		if (!guardMutate() || inSharedContext || !store.selectedEmail || store.applyingQuickStep) return;
+		const current = workspace();
+		if (!current()) return;
 		store.applyingQuickStep = id;
 		try {
-			await actionStore.dispatch({ type: 'applyQuickStep', email: store.selectedEmail, id });
-			showToast(t('triage.quick_step_applied'));
-		} catch (e) {
-			store.error = parseError(e).message;
+			await mutate({ type: 'applyQuickStep', email: store.selectedEmail, id },
+				() => showToast(t('triage.quick_step_applied')));
 		} finally {
-			store.applyingQuickStep = null;
+			if (current() && store.applyingQuickStep === id) store.applyingQuickStep = null;
 		}
 	}
 
-	// One-click block sender (A2): move the current message to Spam so the sender's
-	// future mail is also trained as junk, with an Undo. The hard server-side spam
-	// learning happens in the move reducer; this is a single triage action (not a rule).
 	async function blockSender(email?: Email) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		const target = email ?? store.selectedEmail;
-		if (!target) return;
-		try {
-			const snap = (await actionStore.dispatch({ type: 'blockSender', email: target })) as Snapshot | null;
-			if (snap) showUndoToast(t('triage.sender_blocked'), snap);
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (target) await mutate({ type: 'blockSender', email: target }, undoable(t('triage.sender_blocked')));
 	}
 
 	// One-click "Create rule from this message" (#4): deep-link into the rules
@@ -786,25 +757,13 @@
 	// Recall a sent message from local recipients' mailboxes (within the recall window).
 	// Backed by the existing POST /messages/{id}/recall handler (5-minute window).
 	async function recallEmail() {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		if (!store.selectedEmail) return;
-		try {
-			const res = (await actionStore.dispatch({ type: 'recall', email: store.selectedEmail })) as {
-				recall: { ok: boolean; status: number; recalledCount: number };
-			} | null;
-			const r = res?.recall;
-			if (r?.ok) {
-				showToast(t('compose.recallDone', { n: String(r.recalledCount) }));
-			} else if (r?.status === 410) {
-				showToast(t('compose.recallExpired'));
-			} else {
-				showToast(t('compose.recallFailed'));
-			}
-		} catch {
-			showToast(t('compose.recallFailed'));
-		}
+		await mutate({ type: 'recall', email: store.selectedEmail }, (result) => {
+			const r = result && 'recall' in result ? result.recall : null;
+			if (r?.ok) showToast(t('compose.recallDone', { n: String(r.recalledCount) }));
+			else if (r?.status === 410) showToast(t('compose.recallExpired'));
+			else showToast(t('compose.recallFailed'));
+		});
 	}
 
 	// ── Thread actions ──
@@ -814,76 +773,68 @@
 	}
 
 	async function muteThread(threadId: string) {
-		// Delegate to the single mute implementation in the action store (archives +
-		// adds the Muted tag + offers Undo). Any email of the thread identifies it.
-		const t = store.threads.get(threadId);
-		if (!t || !t.emails.length) return;
-		try {
-			const snap = (await actionStore.dispatch({ type: 'mute', email: t.emails[0] })) as Snapshot | null;
-			if (snap) showUndoToast('Conversation muted — replies skip your inbox', snap);
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		const first = store.threads.get(threadId)?.emails[0];
+		if (first) await muteMessage(first);
 	}
 
 	async function archiveThread(threadId: string) {
-		const t = store.threads.get(threadId);
-		if (!t || store.mutating.has(threadId)) return;
-		store.mutating.add(threadId);
-		try {
-			await loadSession();
-			const update: Record<string, { mailboxIds: Record<string, boolean> }> = {};
-			for (const e of t.emails) {
-				update[e.id] = { mailboxIds: stripLocationTags(e.mailboxIds || {}, store.mailboxes) };
-			}
-			await emailSet(null, update, null);
-			if (store.selectedEmail && update[store.selectedEmail.id]) store.selectedEmail = null;
-			await loadEmails();
-
-			showToast('Conversation archived', {
-				actionLabel: 'Undo',
-				onAction: async () => {
-					try {
-						const revert: Record<string, { mailboxIds: Record<string, boolean> }> = {};
-						for (const e of t.emails) {
-							revert[e.id] = { mailboxIds: e.mailboxIds || {} };
-						}
-						await emailSet(null, revert, null);
-						await loadEmails();
-					} catch { /* best effort */ }
-				},
-			});
-		} catch (e) {
-			store.error = parseError(e).message;
-		} finally {
-			store.mutating.delete(threadId);
-		}
+		const email = store.threads.get(threadId)?.emails[0];
+		if (!email) return;
+		await mutate({ type: 'archive', email, threadId }, undoable('Conversation archived'));
 	}
 
-	/** Quick inline reply send (kit §8): submit directly with a 5s Cancel window. */
-	async function sendReply(text: string) {
-		if (!store.selectedEmail || !text.trim()) return;
+	async function sendReply(text: string): Promise<ReplyOutcome> {
+		const email = store.selectedEmail;
+		const epoch = paneEpoch;
+		const owner = workspace(true);
+		const paneCurrent = () => epoch === paneEpoch && store.selectedEmail?.id === email?.id;
+		const visible = () => owner() && paneCurrent();
+		if (!email || !text.trim() || !visible()) return 'failed';
 		try {
-			const res = (await actionStore.dispatch({
-				type: 'sendReply',
-				email: store.selectedEmail,
-				text,
-				selfEmail: $user?.email || '',
-			})) as { reply: { submissionId: string | null; offline: boolean } } | null;
-			const reply = res?.reply;
-			if (reply?.offline) {
-				showToast('Reply queued — will send when back online');
-				return;
+			const result = await actionStore.dispatch({
+				type: 'sendReply', email, text, selfEmail: $user?.email || '', paneCurrent,
+			}, owner);
+			if (!result || !('reply' in result)) return 'failed';
+			const reply = result.reply;
+			if (reply.queued === 'submission') {
+				if (visible()) showToast(t('mail.submission_queued'));
+				return 'queued';
 			}
-			if (reply?.submissionId) {
-				const submissionId = reply.submissionId;
-				showToast('Sending in 5s…', {
-					actionLabel: 'Cancel',
-					onAction: () => actionStore.cancelReply(submissionId),
-				});
+			if (reply.queued === 'create') {
+				if (visible()) showToast(t('mail.draft_queued'));
+				return 'draft';
 			}
-		} catch (e) {
-			store.error = parseError(e).message;
+			if (reply.held) {
+				if (visible()) showToast(t('compose.messageHeld'));
+				return 'held';
+			}
+			const submissionId = reply.submissionId;
+			if (!submissionId) return 'failed';
+			if (!visible()) return 'accepted';
+
+			// The Cancel action follows this accepted submission, not the row
+			// selected later. Releasing the toast also releases its closure.
+			let used = false;
+			showToast('Sending in 5s…', {
+				actionLabel: 'Cancel',
+				durationMs: 5000,
+				onAction: async () => {
+					if (used || !owner()) return;
+					used = true;
+					await actionStore.cancelReply(submissionId, owner);
+				},
+			});
+			return 'accepted';
+		} catch (error) {
+			if (error instanceof MailWriteIssue && error.reason === 'unknown') {
+				if (visible()) showToast(t('mail.write_unknown'));
+				return 'unknown';
+			}
+			if (visible() && !silentWrite(error)) {
+				showToast(error instanceof MailWriteIssue && error.reason === 'unavailable'
+					? t('mail.write_offline') : t('mail.reply_failed'));
+			}
+			return 'failed';
 		}
 	}
 
@@ -904,28 +855,13 @@
 	// Move a row between the Focused and Other piles (V078). Optimistic + reload lives
 	// in the action store; the gateway also learns a per-sender override.
 	async function moveFocus(email: Email, focused: boolean) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		try {
-			await actionStore.dispatch({ type: 'focus', email, focused });
-			showToast(focused ? 'Moved to Focused' : 'Moved to Other');
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		await mutate({ type: 'focus', email, focused },
+			() => showToast(focused ? 'Moved to Focused' : 'Moved to Other'));
 	}
 
 	// Not-Spam (reading pane, Spam/Junk view): move the open message back to Inbox.
 	async function notSpam() {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
-		if (!store.selectedEmail) return;
-		try {
-			await actionStore.dispatch({ type: 'notSpam', email: store.selectedEmail });
-		} catch (e) {
-			store.error = parseError(e).message;
-		}
+		if (store.selectedEmail) await mutate({ type: 'notSpam', email: store.selectedEmail });
 	}
 
 	// Cast a vote (X-Mailserver-Voting): a vote is just a reply to the sender carrying
@@ -1142,6 +1078,7 @@
 	});
 
 	onDestroy(() => {
+		workspaceEpoch++;
 		tourHost?.setInboxReadiness('inactive');
 		store.teardown();
 	});

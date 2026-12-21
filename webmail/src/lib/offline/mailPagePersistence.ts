@@ -49,23 +49,39 @@ function jobPredicate(identity: MailPageIdentity) {
 	};
 }
 
+// F2 must still hold if a local write or claim arrives AFTER the staging read.
+// Match the raw and resolved ID in this transaction, not a different login's cache.
+function freeOfOutbox(ids: readonly string[]) {
+	const key = `json_extract(CASE WHEN json_valid(q.payload) THEN q.payload ELSE '{}' END, '$.id')`;
+	const list = ids.map(() => '?').join(', ');
+	return {
+		sql: `NOT EXISTS (SELECT 1 FROM action_queue q
+			LEFT JOIN meta_mail m ON substr(${key},1,4) = 'tmp_' AND m.key = 'idmap:' || ${key}
+			WHERE q.status IN ('pending','awaiting_receipt')
+			AND (${key} IN (${list}) OR m.value IN (${list})))`,
+		params: [...ids, ...ids],
+	};
+}
+
 /** SQL and serialized parameter bytes, including every repeated fence, are admitted together. */
 export function mailPageStatements(
 	operations: readonly StagedOp[], identity: MailPageIdentity, checkpoint: SyncCheckpoint,
 ): NativeBatchStatement[] {
-	const fence = jobPredicate(identity);
+	const job = jobPredicate(identity);
+	const deletions = operations.flatMap(op => op.kind === 'delete' && op.expiredBefore === undefined ? [op.id] : []);
+	// Keep a concurrent delete behind the checkpoint as a unit. Policy-driven
+	// expiration still has its independent age check and must remain available.
+	const barrier = deletions.length ? freeOfOutbox(deletions) : null;
+	const fence = barrier ? { sql: `${job.sql} AND ${barrier.sql}`, params: [...job.params, ...barrier.params] } : job;
 	const statements: NativeBatchStatement[] = [];
 	for (const op of operations) {
 		const id = op.kind === 'upsert' ? op.message.id : op.id;
-		// Match the existing F2 parsed-payload convention, including malformed payload refusal.
-		const available = `${fence.sql} AND NOT EXISTS (SELECT 1 FROM action_queue
-			WHERE status = 'pending' AND json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.id') = ?)`;
-		const availableParams = [...fence.params, id];
 		if (op.kind === 'delete') {
+			// The page fence already covers every ordinary deletion, including this ID.
 			// An absent snapshot must not delete a row created meanwhile, even at watermark zero.
-			const safe = op.expiredBefore !== undefined ? `${fence.sql} AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND received_at < ?)` : `${available} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?${
+			const safe = op.expiredBefore !== undefined ? `${fence.sql} AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND received_at < ?)` : `${fence.sql} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?${
 				op.expectedVersion == null ? '' : ` AND (dirty_fields != '[]' OR version > ?)`})`;
-			const params = op.expiredBefore !== undefined ? [...fence.params, id, op.expiredBefore] : [...availableParams, id, ...(op.expectedVersion == null ? [] : [op.expectedVersion])];
+			const params = op.expiredBefore !== undefined ? [...fence.params, id, op.expiredBefore] : [...fence.params, id, ...(op.expectedVersion == null ? [] : [op.expectedVersion])];
 			// The message predicate stays stable until the last delete. These four tables
 			// have no schema triggers or foreign-key effects that can change the job fence.
 			for (const [table, column] of [['message_tags', 'message_id'], ['bodies', 'id'], ['messages_fts', 'id'], ['messages', 'id']]) {
@@ -73,6 +89,9 @@ export function mailPageStatements(
 			}
 			continue;
 		}
+		const clear = freeOfOutbox([id]);
+		const available = `${fence.sql} AND ${clear.sql}`;
+		const availableParams = [...fence.params, ...clear.params];
 		if (op.kind === 'upsert') {
 			const m = op.message;
 			const keys = Object.keys(COLUMNS) as (keyof StoredMessage)[];

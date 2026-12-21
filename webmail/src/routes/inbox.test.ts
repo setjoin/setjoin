@@ -3,6 +3,23 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
 import InboxPage from './inbox/+page.svelte';
+import { page } from '$app/stores';
+import { tick } from 'svelte';
+import * as jmap from '$lib/jmap/client';
+import * as writes from '$lib/jmap/offline-client';
+import * as inboxModel from '$lib/stores/inboxModel';
+import { EmailActionStore } from '$lib/stores/emailActionStore.svelte';
+
+vi.mock('$app/stores', async (original) => {
+	const { writable } = await import('svelte/store');
+	return { ...await original<typeof import('$app/stores')>(), page: writable({ url: new URL('https://local.test/inbox') }) };
+});
+
+function mailbox(account?: string) {
+	const url = new URL('/inbox', 'https://local.test');
+	if (account) url.searchParams.set('mbx', account);
+	(page as unknown as { set(value: { url: URL }): void }).set({ url });
+}
 
 // Mock websocket to noop
 vi.mock('$lib/jmap/websocket', () => ({
@@ -63,10 +80,26 @@ const defaultMailboxes = [
 /**
  * Set up a controllable fetch mock for inbox tests.
  */
-function setupInboxTest(emails: any[] = [testEmail()]) {
+function setupInboxTest(
+	emails: any[] = [testEmail()],
+	grants?: string[],
+	submissionResponse: Record<string, unknown> = { created: { 'sub-1': { id: 'accepted' } } },
+	extraFolders: { id: string; name: string; role?: string }[] = [],
+) {
+	const discovery = grants ? {
+		...sessionResponse,
+		accounts: {
+			...sessionResponse.accounts,
+			shared: {
+				name: 'shared@example.test',
+				accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: grants } },
+			},
+		},
+	} : sessionResponse;
 	let emailSetResolve: ((v: Response) => void) | null = null;
 	let emailSetPromise: Promise<Response> | null = null;
 	const emailSetRequests: { body: any }[] = [];
+	const cancellations: { accountId: string; emailId: string }[] = [];
 
 	function createEmailSetPromise() {
 		emailSetPromise = new Promise<Response>((resolve) => {
@@ -92,7 +125,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 			return {
 				ok: true,
 				status: 200,
-				json: async () => sessionResponse,
+				json: async () => discovery,
 				text: async () => '',
 			};
 		}
@@ -104,7 +137,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 				const [name, _args, callId] = mc;
 				switch (name) {
 					case 'Mailbox/get':
-						responses.push([name, { list: defaultMailboxes, state: 's1' }, callId]);
+						responses.push([name, { list: [...defaultMailboxes, ...extraFolders], state: 's1' }, callId]);
 						break;
 					case 'Email/query':
 						responses.push([name, {
@@ -113,9 +146,18 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 							position: emails.length,
 						}, callId]);
 						break;
-					case 'Email/get':
-						responses.push([name, { list: emails, state: 's1' }, callId]);
+					case 'EmailSubmission/set':
+						responses.push([name, submissionResponse, callId]);
 						break;
+					case 'EmailSubmission/cancel':
+						cancellations.push(_args);
+						responses.push([name, {}, callId]);
+						break;
+					case 'Email/get': {
+						const list = Array.isArray(_args.ids) ? emails.filter((email) => _args.ids.includes(email.id)) : emails;
+						responses.push([name, { list, state: 's1' }, callId]);
+						break;
+					}
 					default:
 						responses.push([name, {}, callId]);
 				}
@@ -137,6 +179,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 	return {
 		mockFetch,
 		emailSetRequests,
+		cancellations,
 		resolveEmailSet: (data?: any) => {
 			emailSetResolve!({
 				ok: true,
@@ -146,7 +189,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 						'Email/set',
 						{
 							created: data?.created || {},
-							updated: data?.updated || ['e1'],
+							updated: data?.updated ?? (data?.created ? {} : { e1: null }),
 							destroyed: data?.destroyed || [],
 							notCreated: {},
 							notUpdated: {},
@@ -172,6 +215,7 @@ function setupInboxTest(emails: any[] = [testEmail()]) {
 
 describe('Inbox Page - Coordinator', () => {
 	beforeEach(() => {
+		mailbox();
 		resetStores();
 	});
 
@@ -360,7 +404,7 @@ describe('Inbox Page - Coordinator', () => {
 		await waitFor(() => expect(harness.emailSetRequests.length).toBeGreaterThan(0));
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'reply-1' } } });
 
-		// kit §8: in-flight send shows "Sending in 5s…" with a Cancel action,
+		// kit $8: in-flight send shows "Sending in 5s…" with a Cancel action,
 		// NOT the old "Reply opened in composer" compose hand-off.
 		await waitFor(() => {
 			expect(toasts.some((tt) => /Sending in 5s/i.test(tt.message))).toBe(true);
@@ -381,6 +425,82 @@ describe('Inbox Page - Coordinator', () => {
 			}
 		});
 		expect(submissionCall).toBeTruthy();
+		await sendToast!.onAction!();
+		await sendToast!.onAction!();
+		expect(harness.cancellations).toEqual([{ accountId: 'a1', emailId: 'reply-1' }]);
+	});
+
+	it('preserves edits during inline submission and ignores Cancel after switching mailboxes', async () => {
+		clearToasts();
+		const harness = setupInboxTest([testEmail({ id: 'source', keywords: { $seen: true } })], ['full_access']);
+		const { container } = await renderAsUser(InboxPage);
+		await fireEvent.click(await screen.findByText('Test Email'));
+		const input = container.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
+		await fireEvent.input(input, { target: { value: 'First reply' } });
+		await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		const created = harness.emailSetRequests[0].body.methodCalls[0][1].create['reply-1'];
+		expect(created.bodyValues.text.value).toBe('First reply');
+		await fireEvent.input(input, { target: { value: 'Following up' } });
+		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(toasts.some((item) => item.actionLabel === 'Cancel')).toBe(true));
+		expect(input.value).toBe('Following up');
+		const cancel = toasts.find((item) => item.actionLabel === 'Cancel')!.onAction!;
+		mailbox('shared');
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		await cancel();
+		expect(harness.cancellations).toEqual([]);
+	});
+
+	it.each([
+		{ status: 'held', response: { created: { 'sub-1': { id: 'hold', heldForApproval: true } } }, copy: /Held for approval/, retained: '' },
+		{ status: 'refused', response: { notCreated: { 'sub-1': { type: 'overQuota', description: 'internal detail' } } }, copy: /Could not submit the reply/, retained: 'Keep my reply' },
+	])('offers no Cancel action for a $status inline reply', async ({ status, response, copy, retained }) => {
+		clearToasts();
+		const harness = setupInboxTest([testEmail({ id: status, keywords: { $seen: true } })], undefined, response);
+		const { container } = await renderAsUser(InboxPage);
+		await fireEvent.click(await screen.findByText('Test Email'));
+		const input = container.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
+		await fireEvent.input(input, { target: { value: 'Keep my reply' } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(toasts.some((item) => copy.test(item.message))).toBe(true));
+		expect(input.value).toBe(retained);
+		expect(toasts.some((item) => item.actionLabel === 'Cancel' || item.message.includes('internal detail'))).toBe(false);
+		expect(harness.cancellations).toEqual([]);
+	});
+
+	it.each(['full_access', 'send_as'])('preserves the %s boundary for thread archive and Undo', async (grant) => {
+		clearToasts();
+		mailbox('shared');
+		const messages = [testEmail(), testEmail({ id: 'e2', subject: 'Second' })];
+		const harness = setupInboxTest(messages, [grant]);
+		await renderAsUser(InboxPage);
+		await waitFor(() => expect(document.body.textContent).toContain('shared@example.test'));
+		const button = await screen.findByRole('button', { name: 'Archive thread' });
+		await fireEvent.click(button);
+		if (grant === 'send_as') {
+			await tick();
+			expect(harness.emailSetRequests).toHaveLength(0);
+			expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(false);
+			return;
+		}
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		const args = () => harness.emailSetRequests.at(-1)!.body.methodCalls[0][1];
+		expect(args().accountId).toBe('shared');
+		expect(Object.keys(args().update).sort()).toEqual(['e1', 'e2']);
+		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
+		await waitFor(() => expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(true));
+		const undo = toasts.find((item) => item.message === 'Conversation archived')!.onAction!;
+		const done = undo();
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(2));
+		expect(args().accountId).toBe('shared');
+		expect(args().update.e1.mailboxIds).toEqual({ mb1: true });
+		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
+		await done;
+		await undo();
+		expect(harness.emailSetRequests).toHaveLength(2);
 	});
 
 	it('Flat tab renders one row per email; Threaded tab groups them', async () => {
@@ -468,5 +588,257 @@ describe('Inbox Page - Coordinator', () => {
 		expect(emailSetMethod).toBeTruthy();
 		// The update map must be keyed by the snoozed email's id ('e1').
 		expect(Object.keys(emailSetMethod[1].update ?? {})).toContain('e1');
+	});
+});
+
+// #756. Exercise the real InboxPage, ReadingPane and dispatch pipeline. Stub
+// only the network or the offline writer's public result at each boundary.
+describe('Inbox action receipts and lifetimes', () => {
+	beforeEach(() => {
+		mailbox();
+		resetStores();
+		clearToasts();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+		clearToasts();
+	});
+
+	function deferred<T>() {
+		let resolve!: (result: T) => void;
+		const promise = new Promise<T>((done) => { resolve = done; });
+		return { promise, resolve };
+	}
+
+	// Wait for the page's own dispatch calls, including negative outcomes.
+	// The spy delegates to the production implementation without altering it.
+	function observeActions() {
+		const calls = vi.spyOn(EmailActionStore.prototype, 'dispatch');
+		return async () => {
+			expect(calls).toHaveBeenCalled();
+			await Promise.allSettled(calls.mock.results.map((result) => result.value));
+			await tick();
+		};
+	}
+
+	async function inbox(id: string, mode: 'spam' | 'thread' | 'sent' | 'pair' | 'inbox' = 'inbox', grant?: string) {
+		if (mode === 'spam') {
+			// Spam has no fixed sidebar entry. Supply just the selected folder
+			// through the public view resolver, leaving grants and actions live.
+			const resolve = inboxModel.resolveViewMailbox;
+			vi.spyOn(inboxModel, 'resolveViewMailbox').mockImplementation((view, boxes) =>
+				view === 'inbox' ? boxes.find((box) => box.role === 'spam') ?? null : resolve(view, boxes));
+		}
+		if (grant) mailbox('shared');
+		const messages = [testEmail({ id, keywords: { $seen: true } })];
+		if (mode === 'thread' || mode === 'pair') {
+			messages.push(testEmail({
+				id: 'second', subject: 'Other message', threadId: mode === 'thread' ? 't1' : 't2', keywords: { $seen: true },
+			}));
+		}
+		const harness = setupInboxTest(messages, [grant ?? 'full_access'], undefined, [
+			{ id: 'other', name: 'Other' }, { id: 'sent', name: 'Sent', role: 'sent' }, { id: 'junk', name: 'Spam', role: 'spam' },
+		]);
+		const view = await renderAsUser(InboxPage);
+		if (grant) await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		if (mode === 'sent') await fireEvent.click(await screen.findByText('Sent'));
+		return { ...harness, ...view };
+	}
+
+	async function open(subject = 'Test Email') {
+		await fireEvent.click(await screen.findByRole('button', { name: new RegExp('message from .*' + subject) }));
+		await screen.findByRole('heading', { name: subject });
+	}
+
+	async function reply(text: string) {
+		await open();
+		const input = document.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
+		await fireEvent.input(input, { target: { value: text } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+		return input;
+	}
+
+	it('keeps Cancel bound to an accepted reply after selecting another message in the same mailbox', async () => {
+		const view = await inbox('accepted', 'pair');
+		await reply('Send this');
+		await waitFor(() => expect(view.emailSetRequests).toHaveLength(1));
+		view.resolveEmailSet({ created: { 'reply-1': { id: 'first-reply' } } });
+		await waitFor(() => expect(toasts.some((item) => item.actionLabel === 'Cancel')).toBe(true));
+		const cancel = toasts.find((item) => item.actionLabel === 'Cancel')!.onAction!;
+		await open('Other message');
+		await cancel();
+		await cancel();
+		expect(view.cancellations).toEqual([{ accountId: 'a1', emailId: 'first-reply' }]);
+	});
+
+	it.each(['before submission', 'refused', 'unknown'])('closes and reopens the same reply across %s', async (phase) => {
+		await inbox('reopen-' + phase);
+		const settled = observeActions();
+		const wait = deferred<writes.MailWriteResult>();
+		const draft = { kind: 'online' as const, response: { created: { 'reply-1': { id: 'stage' } } } };
+		const create = vi.spyOn(writes, 'emailSet').mockReturnValueOnce(phase === 'before submission' ? wait.promise : Promise.resolve(draft));
+		const submit = vi.spyOn(writes, 'emailSubmissionSet').mockReturnValueOnce(wait.promise);
+		await reply('old reply');
+		await waitFor(() => expect(phase === 'before submission' ? create : submit).toHaveBeenCalledOnce());
+		await fireEvent.click(screen.getByRole('button', { name: /^Back$/ }));
+		await open();
+		const input = document.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
+		expect(input.value).toBe('');
+		await fireEvent.input(input, { target: { value: 'new reply' } });
+		const send = screen.getByRole('button', { name: /^Send$/ });
+		const schedule = screen.getByRole('button', { name: 'Schedule send' });
+		expect(send).toBeDisabled();
+		expect(schedule).toBeDisabled();
+		if (phase === 'before submission') wait.resolve(draft);
+		else if (phase === 'unknown') wait.resolve({ kind: 'unknown' });
+		else wait.resolve({ kind: 'online', response: {
+			notCreated: { 'sub-1': { type: 'overQuota', description: 'private detail' } },
+		} });
+		await settled();
+		expect(submit).toHaveBeenCalledTimes(phase === 'before submission' ? 0 : 1);
+		expect(input.value).toBe('new reply');
+		expect(toasts.some((item) => item.actionLabel === 'Cancel' || item.message.includes('private detail'))).toBe(false);
+		for (const button of [send, schedule]) {
+			if (phase === 'unknown') expect(button).toBeDisabled();
+			else await waitFor(() => expect(button).toBeEnabled());
+		}
+	});
+
+	it.each([
+		{ phase: 'draft', outcome: { kind: 'queued', offline: true, operation: 'create' }, notice: 'Draft queued on this device. Sending has not started.' },
+		{ phase: 'submission', outcome: { kind: 'queued', offline: true, operation: 'submission' }, notice: 'Message queued on this device. Delivery is pending.' },
+		{ phase: 'browser', outcome: { offline: true }, notice: 'This action is unavailable offline.' },
+		{ phase: 'uncertain', outcome: { kind: 'unknown' }, notice: 'The result is unconfirmed. Check the mailbox before trying again.' },
+	] as const)('reports the $phase inline outcome without a sent or Cancel notice', async ({ phase, outcome, notice }) => {
+		await inbox('reply-' + phase);
+		const submitted = phase === 'submission' || phase === 'uncertain';
+		vi.spyOn(writes, 'emailSet').mockResolvedValueOnce(submitted
+			? { kind: 'online', response: { created: { 'reply-1': { id: 'created' } } } } : outcome);
+		const submit = vi.spyOn(writes, 'emailSubmissionSet').mockResolvedValueOnce(outcome);
+		const input = await reply('Typed reply');
+		await waitFor(() => expect(toasts.some((item) => item.message === notice)).toBe(true));
+		expect(submit).toHaveBeenCalledTimes(submitted ? 1 : 0);
+		expect(input.value).toBe(phase === 'submission' ? '' : 'Typed reply');
+		expect(toasts.some((item) => item.actionLabel === 'Cancel' || /Sending in/.test(item.message))).toBe(false);
+	});
+
+	const edits = [
+		{ state: 'queued', result: { kind: 'queued', offline: true, operation: 'edit' }, message: 'Change queued on this device.' },
+		{ state: 'browser', result: { offline: true }, message: 'This action is unavailable offline.' },
+		{ state: 'unknown', result: { kind: 'unknown' }, message: 'The result is unconfirmed. Check the mailbox before trying again.' },
+	] as const;
+
+	for (const mode of ['thread', 'spam'] as const) {
+		it.each(edits)(mode + ' displays $state without claiming success', async ({ state, result, message }) => {
+			const { container } = await inbox(mode + '-' + state, mode);
+			if (mode === 'spam') await open();
+			const write = vi.spyOn(writes, 'emailSet').mockResolvedValueOnce(result);
+			await fireEvent.click(await screen.findByRole('button', { name: mode === 'spam' ? 'Not Spam' : 'Archive thread' }));
+			await waitFor(() => expect(write).toHaveBeenCalledOnce());
+			if (state === 'queued') await waitFor(() => expect(toasts.some((t) => t.message === message)).toBe(true));
+			else await waitFor(() => expect(container.querySelector('.sj-inbox-error')).toHaveTextContent(message));
+			expect(toasts.some((t) => t.actionLabel === 'Undo' || t.message === 'Conversation archived')).toBe(false);
+		});
+
+		it(mode + ' shows only the shared access removal on a confirmed denial', async () => {
+			const { container } = await inbox('shared-' + mode, mode, 'full_access');
+			if (mode === 'spam') await open();
+			const write = vi.spyOn(writes, 'emailSet').mockRejectedValueOnce(new jmap.JmapMethodError('forbidden', 'private detail'));
+			await fireEvent.click(await screen.findByRole('button', { name: mode === 'spam' ? 'Not Spam' : 'Archive thread' }));
+			await screen.findByText('You no longer have access to this mailbox');
+			expect(write.mock.calls[0][3]).toBe('shared');
+			expect(container.querySelector('.sj-inbox-error')).toBeNull();
+			expect(container.textContent).not.toContain('private detail');
+		});
+	}
+
+	for (const action of ['focus', 'spam'] as const) {
+		async function pendingMove() {
+			const view = await inbox('moving', action === 'spam' ? 'spam' : 'inbox');
+			if (action === 'spam') await open();
+			const settled = observeActions();
+			const wait = deferred<void>();
+			const move = action === 'focus'
+				? vi.spyOn(jmap, 'setMessageFocus').mockReturnValueOnce(wait.promise)
+				: vi.spyOn(writes, 'emailSet').mockImplementationOnce(async () => {
+					await wait.promise;
+					return { kind: 'online' as const, response: { updated: { moving: null } } };
+				});
+			const button = await screen.findByRole('button', { name: action === 'focus' ? 'Move to Other' : 'Not Spam' });
+			await fireEvent.click(button);
+			await waitFor(() => expect(move).toHaveBeenCalledOnce());
+			return { ...view, button, move, finish: async () => { wait.resolve(); await settled(); } };
+		}
+
+		it(action + ' ignores duplicate activation without an error banner', async () => {
+			const { container, button, move, finish } = await pendingMove();
+			await fireEvent.click(button);
+			await tick();
+			const error = container.querySelector('.sj-inbox-error')?.textContent;
+			await finish();
+			expect(move).toHaveBeenCalledOnce();
+			expect(error).toBeUndefined();
+			expect(container.querySelector('.sj-inbox-error')).toBeNull();
+			if (action === 'focus') expect(toasts.filter((item) => item.message === 'Moved to Other')).toHaveLength(1);
+		});
+
+		it(action + ' suppresses stale completion after a mailbox switch', async () => {
+			const { container, finish } = await pendingMove();
+			mailbox('shared');
+			await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+			await finish();
+			expect(container.querySelector('.sj-inbox-error')).toBeNull();
+			expect(toasts.some((item) => item.message.startsWith('Moved to'))).toBe(false);
+		});
+
+		it(action + ' does not reload or publish after the inbox has unmounted', async () => {
+			const { unmount, mockFetch, finish } = await pendingMove();
+			unmount();
+			mockFetch.mockClear();
+			await finish();
+			expect(mockFetch.mock.calls.some(([, init]) => String(init?.body).includes('Email/query'))).toBe(false);
+			expect(toasts.some((item) => item.message.startsWith('Moved to'))).toBe(false);
+		});
+
+		it(action + ' honors the shared mutation grant even when the user can send', async () => {
+			await inbox('read-only', action === 'spam' ? 'spam' : 'inbox', 'send_as');
+			if (action === 'spam') await open();
+			const move = vi.spyOn(jmap, 'setMessageFocus');
+			const edit = vi.spyOn(writes, 'emailSet');
+			await fireEvent.click(await screen.findByRole('button', { name: action === 'focus' ? 'Move to Other' : 'Not Spam' }));
+			expect(move).not.toHaveBeenCalled();
+			expect(edit).not.toHaveBeenCalled();
+			expect(toasts.some((item) => item.message.startsWith('Moved to'))).toBe(false);
+		});
+	}
+
+	it('reports an offline Focus change without exposing the raw failure or a success notification', async () => {
+		const { container } = await inbox('no-link');
+		vi.spyOn(jmap, 'setMessageFocus').mockRejectedValueOnce(new Error('internal transport detail'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Move to Other' }));
+		await waitFor(() => expect(container.querySelector('.sj-inbox-error')).toHaveTextContent('Could not save the change.'));
+		expect(container.textContent).not.toContain('internal transport detail');
+		expect(toasts.some((item) => item.message.startsWith('Moved to'))).toBe(false);
+	});
+
+	it('does not announce failed Recall for a duplicate activation while the first is pending', async () => {
+		const { mockFetch } = await inbox('recall', 'sent');
+		await open();
+		const settled = observeActions();
+		const pending = deferred<Response>();
+		const recall = vi.fn(() => pending.promise);
+		vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+			String(input).endsWith('/recall') ? recall() : mockFetch(input, init));
+		const button = await screen.findByRole('button', { name: 'Recall' });
+		await fireEvent.click(button);
+		await waitFor(() => expect(recall).toHaveBeenCalledOnce());
+		await fireEvent.click(button);
+		pending.resolve(new Response(JSON.stringify({ recalled_count: 1 }), { status: 200 }));
+		await settled();
+		expect(recall).toHaveBeenCalledTimes(1);
+		expect(toasts.some((item) => item.message === 'Recalled from 1 mailbox(es).')).toBe(true);
+		expect(toasts.some((item) => item.message === 'Could not recall this message.')).toBe(false);
 	});
 });

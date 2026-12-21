@@ -208,6 +208,11 @@ function isCannotCalculateChanges(error: unknown): boolean {
 	return /cannotCalculateChanges/i.test(message);
 }
 
+/** Yield the current checkpoint while a queued or claimed edit owns this row. */
+export class UnsettledMailRemoval extends Error {
+	constructor() { super('Unsettled mail operation'); }
+}
+
 export interface DeltaStepFactoryOptions {
 	retentionCutoff?: () => number;
 	/**
@@ -335,12 +340,13 @@ export function createSyncDeltaStep(
 		// Reserve the longest checkpoint of this page. Applying a prefix only removes IDs.
 		store.reservePageCheckpoint?.({ version: checkpoint?.version ?? 1,
 			cursor: encodeDeltaPageCursor({ state: newState, hasMoreChanges, pending: fetchIds, destroyed: destroyedIds }) });
+		const pending = await pendingMessageIds(store);
+		if (destroyedIds.some((id) => pending.has(id))) throw new UnsettledMailRemoval();
 		if (fetchIds.length > 0) {
 			// The byte budget was already verified positive at the top of the
 			// call, so the fetch below cannot run on an exhausted allowance
 			// (E4-I r6 Astra correction); the per-record ceiling still bounds
 			// what the page may apply.
-			const pending = await pendingMessageIds(store);
 			const got = await client.emailGet({ ids: fetchIds.slice(0, limit), properties: METADATA_PROPS }, { signal });
 			let appliedIndex = 0;
 			for (const email of got.list) {

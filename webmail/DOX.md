@@ -895,7 +895,7 @@ gateway.
 **JMAP client (`src/lib/jmap/`):**
 
 - `client.ts`: `jmapCall`, `loadSession`, `mailboxGet`, `emailQuery`, `emailGet`, `searchSnippetGet(filter, ids)` (`SearchSnippet/get` — per-match `{emailId, subject, preview}` where subject/preview are ParadeDB BM25 HTML with `<mark>` highlights; default core+mail caps, same as `emailGet`), `threadGet`, `calendarEventGet`, `contactQuery`, `galSearch`, `uploadBlob` (one-shot hash+PUT, e.g. avatar upload — internally `sha256Hex(file)` + `putBlob(blobId, file)`; **`sha256Hex`/`putBlob` are exported separately (WAVE-5 #3)** so compose's upload UI can surface the two phases: the whole-file digest as an indeterminate "preparing" state, the `PUT /api/blobs/{sha}` as a real-progress "uploading" state via `XMLHttpRequest` — `fetch` can't report upload progress and has no native abort-via-signal for the request body — `putBlob` takes `{onProgress, signal}`), `emailSubmissionCancel`, `emailSubmissionGet`, `setMessageFocus(id, focused)` (Focused/Other split, V078 — `POST /messages/{id}/focus` via `httpRequest`, mirrors recall; the gateway also learns a per-sender override), `getAccountId`, `findFreeSlots`, `identities` load, `assistComplete(messages, locale?)` (B4 `POST /assist/complete` with `credentials: 'include'`; returns `data.content`, throws parsed `detail` on non-2xx). **Contact groups (A4):** `contactGroupGet(ids?)`, `contactGroupQuery(filter?)`, `contactGroupSet(create, update, destroy, members?)`, `contactGroupExpand(groupId)` — thin `ContactGroup/{get,query,set,expand}` wrappers (`CONTACT_CAPS`); `ContactGroup`/`ContactGroupMember`/`ExpandedRecipient` types in `$lib/types/jmap.ts`. **Find & merge duplicates:** `contactFindDuplicates()` (`ContactCard/findDuplicates`, `{accountId}`) returns `DuplicateCluster[]` (`{email, contactIds: string[]}`) — the reducer returns a **bare array** (not a `{list}` envelope) with `contactIds` as JSON numbers, which the client stringifies; `contactMerge(keepId, dropId)` (`ContactCard/merge`) unions drop into keep, `assertOk`-guarded. **Calendar ICS import:** `calendarEventImport(calendarId, ics, strategy)` (`CalendarEvent/import`, `CAL_CAPS`) → `{imported, skipped}`; `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`, `REMINDER_CAPS`) back the reminders window.
-- `offline-client.ts`: `emailSet`, `emailSubmissionSet` — IndexedDB-queued offline wrappers.
+- [Offline-aware mail writes](src/lib/jmap/offline-client.ts) distinguish online replies, confirmed SQLCipher queue writes, unavailable browser storage and uncertain outcomes. See [personal sync issues](#personal-sync-issues-and-retries-756).
 - Automatic Inbox and PIM refreshes run on the shared SyncCoordinator. The native mail-cache adapter consumes bounded pages and the device's direct discovery policy. Startup, focus and reconnect apply background policy. Explicit Resync may run under the effective network ceiling when background sync is disabled. Each checkpoint records its retention window. Retention removes expired cached rows in bounded transactions on later wakes and excludes old deltas.
 - `quicksteps.ts` (A2): `listQuickSteps()`, `saveQuickStep({id?,name,icon,actions})`, `deleteQuickStep(id)`, `applyQuickStep(id, messageId)` — thin `QuickStep/{get,set,apply}` wrappers; resolve `accountId` via `getAccountId()`; surface the gateway's method-level error envelope (name "error" `{type, description}`) as a thrown `Error`. The action allowlist (move_to/categorize/flag/mark_read/forward_to) + message ownership are enforced server-side in the reducer.
 - `websocket.ts`: **always-on, self-arming multi-listener push hub** — `subscribe(types, cb) => unsubscribe` over one process-global socket (`disconnect()` is explicit teardown only, e.g. logout; NOT ref-counted). The first `subscribe()` opens the socket (call-order irrelevant); each incoming `StateChange` is fanned out to every registered listener whose declared dataTypes intersect the changed type-map, each inside its own try/catch (a throwing listener never aborts the fan-out). The producer emits a JMAP-correct, accountId-keyed `StateChange` (`changed: { <accountId>: { Email, Mailbox, Calendar, Contact, Task, … } }`); the hub **unwraps one level** via `unwrapTypeMap` so listeners receive the per-account **type map** (`changes.Email`, `changes.Calendar`, `changes.Contact`, `changes.Task`) — reading type keys off the accountId wrapper is the historical dead-push bug (guarded by `websocket.test.ts`). Advertised `dataTypes` are the **union** of every live listener's types (re-advertised on reconnect); advisory only (the gateway pushes all state regardless). **Reconnect resync (#222) & jittered backoff (#389):** `subscribe(types, cb, { onReconnect })` — `onReconnect` fires (error-isolated) on every socket RE-open after a drop, never on the first open (`disconnect()` resets it so a fresh login is a first connect); StateChanges pushed while the socket was down are lost, so state-caching listeners resync from their last known state there (`Email/changes`). Reconnects use `$lib/ws/backoff.ts`'s `ReconnectBackoff` (full random jitter, 1s base, 60s cap, 15s stability-gated attempt reset) via `createWebSocketHub`; `disconnect()` clears `ws`, `listeners`, `controlHandlers`, `atTypeHandlers`, `reconnectListeners`, and `attachedScopes` before closing so explicit teardown never schedules a zombie retry or leaks handlers across identity switches. **Dynamic scope attach/detach (#555):** `setAttachedScopes(scopes)` diffs against the live scope set (capped at 512 via `sync/core/validate.ts`), sends `ScopeAttach`/`ScopeDetach` frames, and re-sends the live union on every (re)connect; `subscribeReconnect(handler)` delivers transport-level reconnect notifications independent of JMAP `dataTypes`. **Control-channel (offline #2b): `subscribeControl(type, handler) => unsubscribe`** — separate subscription table for raw control payloads (`'offline.wipe'`, `'capsChanged'`); `__handleRawMessage(raw)` (exported for tests) parses incoming WS frames and dispatches to control subscribers when the JSON `"type"` field is a known control type, otherwise to the JMAP state hub. Control payloads bypass the accountId-unwrap path and are delivered verbatim. Consumers: `inbox/+page.svelte` via `wipe.ts` `installWipeHandler`/`installCapsChangedHandler`. Consumers: `inbox/+page.svelte` (`subscribe(['Email','Mailbox'])`), `CalendarApp.svelte` (`subscribe(['Calendar'])` → `changes.Calendar || changes.CalendarEvent`), `ContactsApp.svelte` (`subscribe(['Contact'])` → `refreshContacts`), `TasksApp.svelte` (`subscribe(['Task'])` → `refreshTasks`) — each unsubscribes in `onDestroy` (D2) and wires `onReconnect` catch-up. **`@type`-keyed pushes (non-StateChange server frames, `{"@type":<T>,"event":{...}}`): `subscribeType(atType, handler) => unsubscribe`** hands the raw envelope; **`subscribeEvent<T>(atType, handler) => unsubscribe`** (arch review #A2) is the typed sibling that unwraps `payload.event` ONCE at the hub before fan-out, dropping a missing/non-object `event` there instead of at each consumer — this is the seam a raw-envelope-cast-as-event bug shipped through once (`MeetApp.svelte`'s `MeetEvent` handler). Member ChatApp sessions and every other WebSocket consumer use `subscribeEvent`, not the raw `subscribeType`: `MeetChatPanel.svelte`/member `ChatApp.svelte` (`ChatEvent`), `MeetApp.svelte` (`MeetEvent`), Drive consumers (`DriveWatch`/`DriveAlarm`). Mailbox-less guest ChatApp/MeetApp/MeetChatPanel sessions share ONE ref-counted read-only `EventSource` (`src/lib/chat/guestEventSource.ts`) listening to `'chat'`, `'meet'`, `'sync_wakeup'`, and `'scope_revoked'` with deterministic late-subscriber `onOpen` catch-up and full-jitter reconnect backoff (#389/#555).
@@ -1012,6 +1012,155 @@ gateway.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Personal sync issues and retries (#756)
+
+Use [the current personal session](src/lib/offline/personalSession.ts) and
+[the native queue](src/lib/offline/personalQueue.ts) for every issue view,
+including Resolve in offline status. A current member, enrolled HTTPS gateway,
+fresh personal primary, active device policy and unlocked managed mail store
+must agree. A new login or a scope change invalidates earlier handles. A
+lock pauses access. A stale completion cannot publish an earlier count,
+subject, confirmation, live announcement or automatic retry. Drop issue
+feedback on a lock or authority change even while the Inbox is unmounted.
+Recheck the same view after a read or mutation. Navigating to a delegated
+mailbox and back starts a new personal view.
+
+These checks run in the renderer. The native transaction has no login
+generation predicate. JavaScript cannot cancel IPC that has already been
+submitted. The personal lease issuer waits for outstanding protected
+operations to settle before admitting the next profile. An interrupted
+commit needs reconciliation from trusted storage. Never infer rollback
+from a missing response.
+
+Only new verified personal operations carry `_sjOwner`. The value binds the
+enrolled origin, user ID and primary mailbox inside SQLCipher. Never send it
+over JMAP. Preserve historical rows, including a primary override of null,
+without assigning them to the current login. Explicit delegated operations
+remain separate. Plain browsers cannot queue changes. A browser-offline
+result means no local write. A submitted message, a local draft, a queued
+submission and a hold for approval require different feedback.
+
+Work Offline pauses these mail writes and replay even on a connected link.
+Turning it off does not create an extra replay request. The next authorized
+reconnect can drain pending work. A new login clears the previous manual
+choice. An online desktop without a mail database retains ordinary discovery
+but cannot receive a personal lease. A fresh replay response that denies
+the current mailbox withdraws its local authority immediately. An obsolete
+response cannot revoke a successor's authority.
+
+Credential renewal belongs to the initiating login and credential revision.
+Ignore a late reply, including one still reading its body during logout.
+Only a valid preflight interrupted before dispatch can replace a paired
+capability request once. A malformed origin or changed bridge invalidates
+authority even during credential rotation. A dispatched request needs a new
+explicit refresh event. Check the exact enrolled HTTPS origin and `/jmap`
+path without rewriting the port or normalizing path segments.
+
+##### Device cleanup and sign-in
+
+[Device cleanup](src/lib/offline/wipe.ts) checks the app and canonical
+device ID before retiring the login. Only an omitted ID means all devices.
+Hold coordinator fences across native cleanup. Recheck the original bridge,
+database, method and targeted device after waiting for hooks. A second
+sign-out cannot cancel an already matched clear. A fresh login, including
+the same member signing in again, retires the earlier cleanup rights. Do
+not restore the old profile from an outstanding authentication probe.
+
+Acknowledge only a confirmed clear on the matched device while the original
+session can initiate the request. The signed keepalive can finish across
+its own logout. Refusal cannot renew credentials, replay the request or
+start a login challenge. Failed cleanup remains unacknowledged and the
+server retains its denial. [Session tests](src/lib/offline/wipeSession.test.ts)
+and [layout tests](src/routes/layout-mail-controls.test.ts) exercise these
+transitions with synthetic accounts.
+
+##### Draft and message ownership
+
+[Write tracking](src/lib/stores/mailWrite.ts) associates the editor, original
+draft, replacement and staged message with the same outstanding operation.
+Keep only identifiers, status and the login check. Closing and reopening a
+draft must not resubmit a queued or uncertain operation. A draft or pending
+write stays in its original mailbox. An authorized alias in that mailbox
+remains selectable. Changing the sender retires pending Undo callbacks.
+Capture the updated editor revision once per subject edit before scheduling
+autosave.
+
+Inline reply preparation belongs to the selected message. After submission,
+settle the result under the original mailbox and grant. Selecting another
+message in the same mailbox does not invalidate the accepted reply's Cancel
+action. A changed mailbox, revoked grant or new login does. Show a pending
+change once. Never show a success toast or offer Undo for a queued edit.
+
+##### Online navigation before enrollment
+
+An authenticated member in a full hosted desktop shell can use the ordinary
+online app list before pairing. Only an unavailable initial context and a
+fresh, same-origin, identity-matched server response allow this view.
+It cannot grant offline policy, trigger replay or unlock personal records.
+An invalid or foreign pairing, a request already attempted, a previously
+paired login or a packaged file URL cannot use that path. A new authenticated
+discovery with verified enrollment is required for personal access.
+
+##### Metadata-only cache synchronization
+
+[Metadata sync](src/lib/offline/metadataSync.ts) owns the existing primary
+mailbox cursor on v2 shells that start with a mail database and no vault or
+attachment interfaces. A fresh same-origin discovery must match the current
+authenticated user, personal primary and approved retention and network
+policy. The online profile may omit its account class for this limited
+consumer. A guest, an impersonated session or an offline-only login cannot
+use it. No personal grant, inspector, attachment or manual control follows
+from this metadata registration. A failed full-shell pairing cannot enter it.
+
+[Metadata discovery](src/lib/offline/metadataDiscovery.ts) validates the
+policy and personal primary without issuing a lease. Retiring this policy
+invalidates the old proof and listener synchronously. The authenticated
+device and chat controls remain active for that login. A new admission
+requires fresh discovery. Cleanup cannot probe a revoked store or replace
+a completed checkpoint with a cancellation error. An outstanding lease is
+reclaimed on expiry.
+
+Only work on an already open store is eligible. Recheck authority at each
+database and JMAP boundary. On revocation, credential change or a new caps
+request, detach the previous adapter immediately. A failed reload cannot
+reuse a retained UI session. Preserve coordinator-owned purge and the existing
+retention window. The unchanged [browser cursor test](e2e/offline-policy.spec.ts)
+uses a synthetic bridge. It does not establish device enrollment.
+
+##### Personal queue receipts
+
+A successful claim changes one exact pending row to `awaiting_receipt`
+before dispatch. Only the claim winner can issue that operation. A
+correlated reply can acknowledge it, charge a definite transient failure
+or transfer it to one scoped issue. Preserve an uncertain claim across
+restart and exclude it from automatic replay. Pending and claimed edits
+protect the message during inbound sync, including a concurrent deletion
+at page commit. Existing mandatory retention and wipe still apply.
+
+Validate the method, call ID, mailbox and per-item outcomes before accepting
+a receipt. Contradictory or partial results require reconciliation. A
+method-level `serverPartialFail` can include applied changes. Setjoin may
+also report `serverFail` when submission commit is uncertain. Neither
+authorizes a repeated send or deletion of a staged draft. A definite
+item-level refusal remains separate. Native inbound sync consumes each
+validated temporary ID mapping once and guards ordinary deletions and
+their checkpoint together.
+
+Retry and confirmed Discard use a verified handle, the original payload
+bytes and conditional DML in one bounded native transaction. Retry queues a
+change. It does not trigger a network request. Unsupported, old, corrupt or
+foreign issues stay out of the inspector. No claim of successful recovery
+can be made from a failed list or interrupted commit.
+
+[Webmail tests](src/lib/jmap/offline-client.test.ts) exercise the dispatcher
+with synthetic authorization and a SQLite fixture. The
+[registered SQLCipher tests](../clients/rust/offline-core/tests/personal_queue.rs)
+verify the same statements against the managed mail store. Release still
+requires real Electron enrollment, OS keyring, device admission and write
+transport evidence, a live Inbox and SyncCoordinator journey, and a safe
+client rollback policy for marked records. Keep the feature under its
+existing controls. Never run an older unscoped reader on a marked queue.
+
 **Offline mail store (`src/lib/offline/`)** (offline #1a Task 8):
 
 - `work-contract.ts` defines durable job, bounded metadata page, checkpoint and status types. `src/lib/sync/core` owns scheduling and cancellation.
@@ -1029,7 +1178,7 @@ gateway.
 - `biometric.ts` — vault unlock/lock/idle-relock (offline #1a Task 17c). `isBiometricEnrolled()`, `unlockMail()` → `'ok'|'failed'|'cancelled'` (dispatches `vault.unlockBiometric()` when enrolled, else OS-keystore `vault.open()`), `lockMail()`, `installIdleRelock(minutes, onRelock)` → disposer. All inert on plain browser (`isOfflineAvailable()` guard). Tests: `biometric.test.ts`.
 - `window.ts` — single-sourced offline-window enum (#1a §7, consolidated in #1b): `OfflineWindow` (`7d|30d|90d|180d|365d|all`), `OFFLINE_WINDOWS`, `DEFAULT_OFFLINE_WINDOW` (`30d`), plus `windowDays`/`cutoffMillis`/`windowLabelKey`/`isOfflineWindow`. Bounds the native cache only (browser = online-only). The MAM-cap clamp lives in `caps.ts` `cappedWindow` (the single source); the old `effectiveWindowDays` was removed.
 - `leader.ts`, `reconcile.ts`, `search.ts` — `withSyncOwnership` (Web Locks); conflict helpers (`newTempId`/`resolveId`/`recordSyncIssue`/`listSyncIssues`/`clearSyncIssue`); `searchOffline` (FTS5). Each has a colocated `*.test.ts`.
-- `wipe.ts` handles targeted `offline.wipe` control events. It fences the coordinator, wipes the encrypted store, acknowledges the matching device and logs out. The native-only caps listener closes admission during authenticated JMAP discovery on mount, `capsChanged` and reconnect, then publishes the refreshed `effectiveCapabilities.offline` for the same primary mailbox.
+- `wipe.ts` handles [targeted cleanup](#device-cleanup-and-sign-in) and keeps the original device and session bound through acknowledgment and logout. The native-only caps listener closes admission during authenticated JMAP discovery on mount, `capsChanged` and reconnect, then publishes the refreshed `effectiveCapabilities.offline` for the same primary mailbox.
 - **Storage-UI libs (offline #1b):**
   - `sizeFit.ts` — pure size helpers: `bytesForWindow(estimate, window)`, `fitWindowToSpace(estimate, freeBytes)` (largest window that fits), `formatBytes(n)`; `SizeBucket`/`SizeEstimate` types. Tested.
   - `storeFacade.ts` — the #1b → #1a coupling seam onto the offline-core `'mail'` store: re-exports `isOfflineAvailable` (from `store.ts`) + `getCacheSizeBytes`/`getFreeSpaceBytes`/`clearOfflineCache`/`syncNow`. On-disk + free bytes come FROM THE NATIVE BRIDGE (`db.sizeBytes('mail')`/`db.freeBytes()`), never `navigator.storage.estimate()` (the deleted IndexedDB-quota path). Plain browser → safe stubs (false/0/no-op); `syncNow` dynamic-imports `sync.ts` so #1b builds standalone before #1a merges.
@@ -1037,7 +1186,7 @@ gateway.
 - **Offline UI components** (`src/lib/components/`):
   - `OfflineStatus.svelte` — topbar Work-Offline toggle + sync-phase pill (provisioning/syncing/stale/error/idle); sync-issues badge that opens SyncIssuesInspector; lock indicator; quiet auto-merge toast via `showToast`. Mounted in `routes/inbox/+page.svelte` topbar. Tests: `OfflineStatus.test.ts`.
   - `BiometricUnlock.svelte` — locked-inbox gate (replaces mail pane body when `offline.needsUnlock`). Handles enrollment card (first-time), biometric / OS-keystore unlock arc, idle-relock reassurance copy, `failed`/`cancelled` states. Tests: `BiometricUnlock.test.ts`.
-  - `SyncIssuesInspector.svelte` — Dialog-hosted genuine-conflict list (auto-merged flag/keyword/mailbox changes from F1 never appear here; only whole-body/draft conflicts). Per-issue retry/discard; discard behind a confirm Dialog. Empty state explains auto-merge. Tests: `SyncIssuesInspector.test.ts`.
+  - [SyncIssuesInspector](src/lib/components/SyncIssuesInspector.svelte) shows eligible personal conflicts. Only one action can own a row at a time. Discard requires explicit confirmation. See [component tests](src/lib/components/SyncIssuesInspector.test.ts).
   - **`WatermarkOverlay.svelte` (offline #2b)** — tiled text watermark overlay (user email × date). Mounted as an absolute overlay inside `ReadingPane`; gated on `isNative() && caps.offline.watermark`. `aria-hidden=true`, `pointer-events:none`, `user-select:none` — purely decorative, invisible to AT and screen-capture tools (DLP deterrent only; not a security control). Tests: `WatermarkOverlay.test.ts`.
 - **Lock arc + idle-relock wiring** (`routes/inbox/+page.svelte`, offline #1a Task 19): `$effect` installs `installIdleRelock(15, ...)` when `offline.controlsActive`; onRelock calls `lockMail()` + `offline.setLockState('locked')` + `offline.announce('offline.live.relocked')`; disposer returned from `$effect` tears it down on destroy. `BiometricUnlock` is the gate — the full mail body (MailSidebar/MessageList/ReadingPane) renders only when `!offline.needsUnlock`. Gate is purely presentational; the JMAP client is unaffected.
 - **Read-path wiring** (`src/lib/stores/inboxStore.svelte.ts`, offline #1a Task 19): `InboxStore.loadEmails()` routes through `loadList`/`searchList` (from `$lib/offline/readpath`) when `offline.effectiveOffline` and the view is inbox with no tag filter; maps `ListRow[]` to minimal `Email[]` for the list (full body fetched on open). The scheduled/Snoozed views remain online-only in #1a. The online standard path is unchanged.

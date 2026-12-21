@@ -324,17 +324,17 @@ export function createStagedStore(underlying: OfflineStore, admit?: (operations:
 		async enqueueOptimisticEdit(id, patch, action) {
 			return underlying.enqueueOptimisticEdit(id, patch, action);
 		},
-		async pendingMessageIds() {
-			return underlying.pendingMessageIds();
+		async pendingMessageIds(lease) {
+			return underlying.pendingMessageIds(lease);
 		},
 		async listPendingOps() {
 			return underlying.listPendingOps();
 		},
-		async ackOp(id) {
-			return underlying.ackOp(id);
+		async ackOp(id, expected) {
+			return underlying.ackOp(id, expected);
 		},
-		async failOp(id, error) {
-			return underlying.failOp(id, error);
+		async failOp(id, error, expected) {
+			return underlying.failOp(id, error, expected);
 		},
 		async searchBody(query, limit) {
 			return underlying.searchBody(query, limit);

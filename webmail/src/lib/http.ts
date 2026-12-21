@@ -90,6 +90,8 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	 * Use for expected non-2xx responses (e.g. 404 meaning "not found" is valid).
 	 */
 	allowStatuses?: number[];
+	/** Revalidate the caller before dispatch, recovery and session-wide UI effects. */
+	stillCurrent?: () => boolean;
 }
 
 function responseProblemDetail(body: Record<string, unknown>, status: number, fallback?: string): string {
@@ -228,6 +230,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		forbiddenMessage,
 		onError,
 		allowStatuses,
+		stillCurrent,
 		credentials,
 		...init
 	} = opts;
@@ -257,13 +260,20 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		// than reusing the refused proof.
 		const nativeRead = typeof location !== 'undefined' && location.protocol === 'file:' && isNativeMailReadPath(input);
 		let proofSigned = false;
-		const wireFetch = (headers: HeadersInit | undefined): Promise<Response> =>
-			fetch(input, {
+		const requireCurrent = () => {
+			if (externalSignal?.aborted || (stillCurrent && !stillCurrent())) {
+				throw new DOMException('Operation expired', 'AbortError');
+			}
+		};
+		const wireFetch = (headers: HeadersInit | undefined): Promise<Response> => {
+			requireCurrent();
+			return fetch(input, {
 				...init,
 				headers,
 				credentials: credentials ?? 'include',
 				signal: effectiveSignal
 			});
+		};
 		const signedFetch = (dpop: NonNullable<Awaited<ReturnType<typeof peekDpopKey>>>): Promise<Response> =>
 			// The only async hop left on a proof-signing send. Deliberately an
 			// async IIFE rather than an async sendOnce — see the ponytail note at
@@ -285,6 +295,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 				// every legitimate cookie-session possession begin/finish into a
 				// 401. Token-less pages (pre-login) keep the header shape minus
 				// ath; the gateway-side verifier tolerates its absence.
+				requireCurrent();
 				const token = accessTokenForProofs();
 				headers.set('DPoP', await dpop.sign(method, htu, token ?? undefined));
 				proofSigned = true;
@@ -308,6 +319,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 					if (!transfer.mailRead) throw new Error('native mail transport unavailable');
 					const headers = new Headers(init.headers);
 					if (proof) { headers.set('DPoP', proof); proofSigned = true; }
+					requireCurrent();
 					const reply = await transfer.mailRead(id, origin, {
 						path: input, method, headers: Object.fromEntries(headers), body: typeof init.body === 'string' ? init.body : undefined,
 					});
@@ -326,6 +338,11 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		};
 
 		let res = await sendOnce();
+		// The signed wipe receipt is terminal. Logout already owns the UI.
+		// A refusal may neither reacquire credentials nor prompt a new login.
+		if (!res.ok && input === '/api/offline/wipe-ack' && init.method === 'POST' && init.keepalive) {
+			throw attachTransportMeta(new Error('Wipe acknowledgment refused'), res);
+		}
 
 		// Per-tab DPoP admission recovery (r3): the session cookie is shared
 		// across tabs but the ath source is per-tab — a freshly opened tab has
@@ -365,6 +382,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			// session endpoint answered "no session") leaves the original 401
 			// to the normal handling below: there the session is genuinely
 			// dead, so the redirect is correct.
+			requireCurrent();
 			let recovered: boolean;
 			try {
 				// Native retries re-read the current HttpOnly cookie digest from main.
@@ -398,6 +416,8 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		if (!res.ok && allowStatuses?.includes(res.status)) return res;
 
 		if (res.status === 401) {
+			// A request can outlive logout or be cancelled during the final attempt.
+			requireCurrent();
 			if (loginRedirect !== null && typeof window !== 'undefined') {
 				captureDraftSnapshotBeforeRedirect();
 				window.location.href = loginRedirect;
@@ -405,6 +425,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			throw attachTransportMeta(new Error(unauthorizedMessage), res);
 		}
 		if (res.status === 403) {
+			requireCurrent();
 			// Parse remediation hint from the body without consuming res (clone preserves it
 			// for the !res.ok fallback / onError path when there's no remediation action).
 			let remediation: string | undefined;
@@ -415,6 +436,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 				if (typeof body.remediation_tou_id === 'number') remediationTouId = body.remediation_tou_id;
 			} catch { /* non-JSON 403 or mock without .clone() — fall through */ }
 
+			requireCurrent();
 			if (remediation === 'terms') {
 				// Signal the layout to mount TermsAcceptance; do NOT just throw.
 				touRemediation.set({ pending: true, touId: remediationTouId });
@@ -432,6 +454,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 					if (Array.isArray(rb.signals)) signals = rb.signals as string[];
 					if (typeof rb.correlation_id === 'string') correlationId = rb.correlation_id;
 				} catch { /* non-JSON body — signals/correlationId stay undefined */ }
+				requireCurrent();
 				riskRemediation.set({ pending: true, signals, correlationId });
 				throw attachTransportMeta(
 					new Error(translateWithFallback('errors.risk_reauth_required', 'Risk re-auth required')),

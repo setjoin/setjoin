@@ -9,10 +9,11 @@ import { emailChanges, emailGetWithState, emailQuery, JmapMethodError } from '$l
 import type { JmapSession } from '$lib/types/jmap';
 import type { SyncCoordinator } from '$lib/sync/core/coordinator';
 import { createAttachmentPrefetchAdapter } from '$lib/sync/webmail/adapters/attachmentPrefetch';
-import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
+import { createOfflineMailSyncAdapter, type OfflineMailSyncAdapterOptions } from '$lib/sync/webmail/adapters/offlineMail';
 import { createDurableJobPersistence, durableJobPersistenceAvailable } from './jobStore';
 import { getStore } from './store';
 import { offline } from './state.svelte';
+import { captureMailLogin, refreshPersonalMailbox, registerPersonalMailbox } from './personalSession';
 import { parsePreviewProjection, type E5PreviewProjection } from './e5AdminPreview';
 
 export type NetworkCost = 'metered' | 'unmetered' | 'unknown';
@@ -21,6 +22,34 @@ export function permitsCacheWork(policy: E5PreviewProjection | null, cost: Netwo
 	if (!policy?.allowed || (!policy.backgroundAllowed && !(userInitiated && work === 'metadata')) || policy.maxOfflineDays <= 0) return false;
 	const limit = work === 'metadata' ? policy.effective.automaticNetwork : policy.effective.attachmentPrefetch;
 	return limit === 'any' || limit === 'always' || (limit === 'unmetered' && cost === 'unmetered');
+}
+
+// The regular and metadata-only adapters share the same typed JMAP reads.
+// The latter must still own its open store at dispatch and after the reply.
+export function mailSyncClient(
+	accountId: string, guard?: { current(): boolean; ready(): Promise<boolean> },
+): OfflineMailSyncAdapterOptions['client'] {
+	const options = { accountId, errorPolicy: 'throw' as const, ...(guard && { stillCurrent: guard.current }) };
+	async function read<T>(operation: () => Promise<T>): Promise<T> {
+		if (guard && (!await guard.ready() || !guard.current())) throw new Error('Mail cache unavailable');
+		const value = await operation();
+		if (guard && !guard.current()) throw new Error('Mail cache changed');
+		return value;
+	}
+	return {
+		emailGet: (args, cancellation) => read(() =>
+			emailGetWithState(args.ids, args.properties, cancellation?.signal, options)),
+		emailQuery: (filter, sort, limit, position, cancellation) => read(() =>
+			emailQuery(filter, sort, limit, position, cancellation?.signal, options)),
+		async emailChanges(args, cancellation) {
+			try {
+				return await read(() => emailChanges(args.sinceState, args.maxChanges, cancellation?.signal, options));
+			} catch (e) {
+				if (e instanceof JmapMethodError) throw Object.assign(new Error(e.message), { type: e.jmapType });
+				throw e;
+			}
+		},
+	};
 }
 
 let manualRefresh: (() => Promise<boolean>) | undefined;
@@ -34,43 +63,39 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 	const store = getStore();
 	const accountId = session?.primaryAccounts?.['urn:ietf:params:jmap:mail'];
 	const policy = parsePreviewProjection(session?.effectiveCapabilities?.offline);
-	if (!accountId || !native.db || !store || !policy || !durableJobPersistenceAvailable(native.db)) return;
+	if (!session || !accountId || !native.db || !store || !policy || !durableJobPersistenceAvailable(native.db)) return;
+	const sameLogin = captureMailLogin();
 	let valid = true;
 	let completed = 0;
-	const active = () => valid && get(jmapSession)?.effectiveCapabilities?.offline === session?.effectiveCapabilities?.offline;
+	const active = () => valid && sameLogin() && get(jmapSession) === session;
 	const currentPolicy = () => active() && offline.capsAllowed && !offline.workOffline && navigator.onLine ? policy : null;
 	const mayRun = async (work: 'metadata' | 'attachment', userInitiated = false) => {
 		if (!currentPolicy()?.allowed) return false;
 		const cost = await native.networkCost?.().catch(() => 'unknown' as const) ?? 'unknown';
 		return permitsCacheWork(currentPolicy(), cost, work, userInitiated);
 	};
-	const readOptions = { accountId, errorPolicy: 'throw' as const };
 	const adapter = createOfflineMailSyncAdapter({
 		mailboxScopeId: accountId, store, jobs: createDurableJobPersistence(native.db),
 		maxOfflineDays: policy.maxOfflineDays,
-		onSyncing() { offline.setSyncPhase('syncing'); },
+		onSyncing() { if (active()) offline.setSyncPhase('syncing'); },
 		onCommitted(done, complete) {
+			if (!active()) return;
 			offline.setSyncProgress(done, done);
-			if (complete) { completed++; offline.setSyncPhase('idle'); }
+			if (complete) {
+				completed++;
+				offline.setSyncPhase('idle');
+				refreshPersonalMailbox();
+			}
 		},
-		onFailure(error) { offline.setSyncError(error instanceof Error ? error.message : String(error)); },
+		onFailure(error) {
+			if (active()) offline.setSyncError(error instanceof Error ? error.message : String(error));
+		},
 		onMessagesCommitted(hasAttachments) {
 			if (hasAttachments && prefetch) coordinator.trigger(prefetch.scope, { consumerId: prefetch.consumerId });
 		},
 		mayMaintain: () => active() && policy.allowed && offline.capsAllowed,
 		maySync: userInitiated => mayRun('metadata', userInitiated),
-		client: {
-			emailGet: (args, cancellation) => emailGetWithState(args.ids, args.properties, cancellation?.signal, readOptions),
-			emailQuery: (filter, sort, limit, position, cancellation) => emailQuery(filter, sort, limit, position, cancellation?.signal, readOptions),
-			async emailChanges(args, cancellation) {
-				try {
-					return await emailChanges(args.sinceState, args.maxChanges, cancellation?.signal, readOptions);
-				} catch (e) {
-					if (e instanceof JmapMethodError) throw Object.assign(new Error(e.message), { type: e.jmapType });
-					throw e;
-				}
-			},
-		},
+		client: mailSyncClient(accountId),
 	});
 	const db = native.db;
 	const prefetch = native.capabilities.includes('attachmentCache') && native.attachmentTransfer && native.attachmentCache && createAttachmentPrefetchAdapter({
@@ -85,7 +110,9 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 			return rows[0]?.id ?? null;
 		},
 		async attachments(id, signal) {
-			const { list } = await emailGetWithState([id], ['id', 'attachments'], signal, readOptions);
+			const { list } = await emailGetWithState([id], ['id', 'attachments'], signal, {
+				accountId, errorPolicy: 'throw',
+			});
 			return list[0]?.attachments ?? [];
 		},
 	});
@@ -97,6 +124,8 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 	};
 	offline.featureEnabled = policy.allowed;
 	e5ui.setCacheActive(policy.allowed);
+	const unregisterPersonal = untrack(() => registerPersonalMailbox(session, store, () =>
+		active() && getStore() === store && offline.controlsActive && offline.lockState === 'unlocked'));
 	const refresh = async () => {
 		const before = completed;
 		coordinator.trigger(adapter.scope, { consumerId: adapter.consumerId, userInitiated: true, clearStorageFull: true });
@@ -107,12 +136,15 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 	window.addEventListener('focus', trigger);
 	untrack(trigger);
 	return () => {
-		offline.featureEnabled = false;
-		e5ui.setCacheActive(false);
 		valid = false;
+		unregisterPersonal();
 		unregisterPrefetch?.();
 		unregister();
-		if (manualRefresh === refresh) manualRefresh = undefined;
+		if (manualRefresh === refresh) {
+			manualRefresh = undefined;
+			offline.featureEnabled = false;
+			e5ui.setCacheActive(false);
+		}
 		window.removeEventListener('focus', trigger);
 	};
 }

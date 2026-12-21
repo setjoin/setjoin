@@ -2,14 +2,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
+import type { emailSubmissionSet, MailWriteResult } from '$lib/jmap/offline-client';
+import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { JmapMethodResponse } from '$lib/types/jmap';
+import type { JmapMethodResponse, JmapResponse } from '$lib/types/jmap';
 import { composeStore } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
-import { recordSend, suggestRecipients } from '$lib/utils/contactRanking';
-import { assistComplete, emailGet, mailboxGet } from '$lib/jmap/client';
+import { getSendCount, recordSend, suggestRecipients } from '$lib/utils/contactRanking';
+import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, mailboxGet } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import { get } from 'svelte/store';
@@ -24,13 +27,12 @@ const emailSetMock = vi.fn(async (
 	_update?: Record<string, unknown> | null,
 	_destroy?: string[] | null,
 	_accountId?: string | null,
-) => {
+): Promise<JmapMethodResponse | MailWriteResult> => {
 	void create;
 	return { created: { 'email-1': { id: 'eid-1' } }, notCreated: {} };
 });
 const emailSubmissionSetMock = vi.fn(
-	async (create: Record<string, unknown>): Promise<JmapMethodResponse | { offline: true }> => {
-		void create;
+	async (..._args: Parameters<typeof emailSubmissionSet>): Promise<JmapMethodResponse | MailWriteResult> => {
 		return { created: { 'sub-1': { id: 'sid-1' } } };
 	}
 );
@@ -38,9 +40,12 @@ const getDelegatedAccountsMock = vi.hoisted(
 	() => vi.fn<() => Promise<DelegatedAccount[]>>(async () => []),
 );
 
+function writeResult(response: object) {
+	return 'kind' in response || 'offline' in response ? response : { kind: 'online', response };
+}
 vi.mock('$lib/jmap/offline-client', () => ({
-	emailSet: (...args: unknown[]) => emailSetMock(...(args as Parameters<typeof emailSetMock>)),
-	emailSubmissionSet: (...args: unknown[]) => emailSubmissionSetMock(...(args as [Record<string, unknown>])),
+	emailSet: (...args: unknown[]) => emailSetMock(...(args as Parameters<typeof emailSetMock>)).then(writeResult),
+	emailSubmissionSet: (...args: Parameters<typeof emailSubmissionSet>) => emailSubmissionSetMock(...args).then(writeResult),
 }));
 
 vi.mock('$lib/jmap/client', async (orig) => {
@@ -49,6 +54,10 @@ vi.mock('$lib/jmap/client', async (orig) => {
 		...actual,
 		loadSession: vi.fn(async () => ({})),
 		mailboxGet: vi.fn(async () => [{ id: 'drafts-mb', role: 'drafts', name: 'Drafts' }]),
+		jmapCall: vi.fn<typeof jmapCall>(async ([[method, , id]]): Promise<JmapResponse> => {
+			if (method !== 'EmailTemplate/list') throw new Error('Unexpected compose method: ' + method);
+			return { methodResponses: [[method, { list: [] }, id]] };
+		}),
 		emailGet: vi.fn(async () => []),
 		galSearch: vi.fn(async () => []),
 		uploadBlob: vi.fn(async () => ({ blobId: 'b1', size: 1 })),
@@ -126,7 +135,507 @@ describe('ComposeScreen', () => {
 	});
 
 	afterEach(() => {
+		// Different tests use the same synthetic server IDs in separate logins.
+		endMailLogin();
 		user.set(null);
+	});
+
+	describe('Send and Undo retain the initiating mailbox', () => {
+		beforeEach(() => {
+			clearToasts();
+			vi.mocked(emailSubmissionCancel).mockClear();
+			emailSubmissionSetMock.mockClear();
+			getDelegatedAccountsMock.mockResolvedValue([{
+				id: '9200', name: 'team@example.test', isReadOnly: false,
+				grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+			}]);
+		});
+
+		afterEach(() => clearToasts());
+
+		async function sentMessage(shared = false) {
+			openCompose({ to: 'recipient@example.test', subject: 'For approval' });
+			render(ComposeScreen);
+			const alias = await screen.findByRole('option', { name: 'sales@example.test' });
+			if (shared) {
+				await fireEvent.change(screen.getByLabelText('From'), { target: { value: (alias as HTMLOptionElement).value } });
+			}
+			await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+			const undo = await screen.findByRole('button', { name: /^Undo$/ });
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1);
+			const notification = toasts.find((toast) => toast.actionLabel === 'Cancel');
+			expect(notification?.onAction).toBeTypeOf('function');
+			return { undo, cancel: notification!.onAction! };
+		}
+
+		it.each([false, true])('restores the accepted draft exactly once (shared = %s)', async (shared) => {
+			const { undo, cancel } = await sentMessage(shared);
+			await fireEvent.click(undo);
+			await cancel();
+			await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
+			const restored = get(composeStore).sessions.find((item) => item.opts.restored);
+			expect(restored?.opts).toEqual(shared
+				? { draftId: 'eid-1', restored: true, accountId: '9200', from: 'sales@example.test' }
+				: { draftId: 'eid-1', restored: true });
+			expect(emailSubmissionCancel).toHaveBeenCalledTimes(1);
+			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', shared ? '9200' : null);
+		});
+
+		it.each(['subject', 'mailbox'])('does not reopen an old draft when the %s changes during Undo', async (field) => {
+			const pending = deferred<JmapMethodResponse>();
+			vi.mocked(emailSubmissionCancel).mockReturnValueOnce(pending.promise);
+			const { cancel } = await sentMessage();
+			const done = cancel();
+			expect(emailSubmissionCancel).toHaveBeenCalledWith('eid-1', null);
+			if (field === 'subject') {
+				await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'New message' } });
+			} else {
+				await fireEvent.change(screen.getByLabelText('From'), { target: { value: 's:9200:as' } });
+				expect(screen.getByLabelText('From')).toHaveValue('s:9200:as');
+			}
+			pending.resolve({});
+			await done;
+			await tick();
+			expect(get(composeStore).sessions).toHaveLength(1);
+			expect(get(composeStore).sessions[0].opts.restored).toBeUndefined();
+			if (field === 'subject') expect(screen.getByLabelText('Subject')).toHaveValue('New message');
+			else expect(screen.getByLabelText('From')).toHaveValue('s:9200:as');
+		});
+
+		it('reports refusal without reopening a draft or exposing the transport error', async () => {
+			vi.mocked(emailSubmissionCancel).mockRejectedValueOnce(new Error('internal failure detail'));
+			const { cancel } = await sentMessage();
+			await cancel();
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent('Could not cancel the message. Check its status.');
+			expect(alert).not.toHaveTextContent('internal failure detail');
+			expect(get(composeStore).sessions).toHaveLength(1);
+			expect(screen.queryByRole('button', { name: /^Undo$/ })).toBeNull();
+		});
+	});
+
+	it.each(['click', 'Enter'])('autosaves a subject change and retries a failed save with %s', async (action) => {
+		openCompose({ to: 'bob@test.local' });
+		render(ComposeScreen);
+		await waitFor(() => expect(screen.getByRole('option', { name: 'alice@test.local' })).toBeInTheDocument());
+		await tick();
+		const subject = screen.getByLabelText('Subject');
+		const original = emailSetMock.getMockImplementation()!;
+		const accepted = deferred<JmapMethodResponse>();
+		let attempts = 0;
+		emailSetMock.mockClear().mockImplementation(async () => {
+			if (++attempts === 1) throw new Error('save unavailable');
+			return accepted.promise;
+		});
+		vi.useFakeTimers();
+		try {
+			await fireEvent.input(subject, { target: { value: 'Keep this subject' } });
+			await vi.advanceTimersByTimeAsync(5000);
+			await tick();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(subject).toHaveValue('Keep this subject');
+			expect(screen.queryByText('Draft saved')).toBeNull();
+			const retry = screen.getByRole('button', { name: /Draft not saved/ });
+			if (action === 'Enter') await fireEvent.keyDown(retry, { key: 'Enter' });
+			else await fireEvent.click(retry);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			for (const [create, , destroy] of emailSetMock.mock.calls) {
+				expect(create?.['draft-1']).toMatchObject({ subject: 'Keep this subject' });
+				expect(destroy).toBeNull();
+			}
+			expect(screen.queryByText('Draft saved')).toBeNull();
+			accepted.resolve({ created: { 'draft-1': { id: 'saved-draft' } } });
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			expect(screen.getByText('Draft saved')).toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: /Draft not saved/ })).toBeNull();
+			expect(subject).toHaveValue('Keep this subject');
+		} finally {
+			vi.useRealTimers();
+			emailSetMock.mockImplementation(original);
+		}
+	});
+
+	describe('draft ownership across save and submission', () => {
+		const member = { email: 'alice@test.local', userId: 19, accountType: 'member', hasMailbox: true } as const;
+		const originalSet = emailSetMock.getMockImplementation()!;
+		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;
+		let receipt: ReturnType<typeof deferred<MailWriteResult>>;
+		let unmount: (() => void) | undefined;
+
+		beforeEach(() => {
+			endMailLogin();
+			updateMailIdentity(member, true, false);
+			clearToasts();
+			receipt = deferred<MailWriteResult>();
+			emailSubmissionSetMock.mockClear().mockReturnValueOnce(receipt.promise);
+			let saves = 0;
+			let stages = 0;
+			emailSetMock.mockClear().mockImplementation(async (create, _update, destroy): Promise<JmapMethodResponse> => {
+				if (destroy) return { destroyed: destroy };
+				if (create?.['draft-1']) return { created: { 'draft-1': { id: 'saved-' + ++saves } } };
+				if (create?.['email-1']) return { created: { 'email-1': { id: 'stage-' + ++stages } } };
+				throw new Error('Unexpected compose write');
+			});
+		});
+
+		afterEach(() => {
+			unmount?.();
+			unmount = undefined;
+			closeCompose();
+			receipt.resolve({ kind: 'unknown' });
+			vi.useRealTimers();
+			emailSetMock.mockReset().mockImplementation(originalSet);
+			emailSubmissionSetMock.mockReset().mockImplementation(originalSubmit);
+			vi.mocked(jmapCall).mockReset();
+			clearToasts();
+		});
+
+		const subject = () => screen.getByLabelText('Subject');
+		const send = () => screen.getByRole('button', { name: /^Send(?:ing\.\.\.)?$/ });
+		async function advance(ms = 0) {
+			await vi.advanceTimersByTimeAsync(ms);
+			await tick();
+		}
+
+		async function mount(draftId?: string) {
+			if (draftId) {
+				vi.mocked(emailGet).mockResolvedValueOnce([draftEmail(draftId, 'Reopened', '')]);
+				openCompose({ draftId });
+			} else {
+				openCompose({ to: 'recipient@example.test' });
+			}
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByRole('option', { name: member.email });
+			if (draftId) await waitFor(() => expect(subject()).toHaveValue('Reopened'));
+			await tick();
+			vi.useFakeTimers();
+		}
+
+		async function reopen(draftId: string, nextLogin = false) {
+			await fireEvent.click(screen.getByLabelText('Close'));
+			expect(screen.queryByTestId('compose-screen')).toBeNull();
+			unmount?.();
+			unmount = undefined;
+			vi.useRealTimers();
+			if (nextLogin) {
+				endMailLogin();
+				updateMailIdentity(member, true, false);
+			}
+			await mount(draftId);
+			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(draftId);
+		}
+
+		async function pendingSend() {
+			await mount();
+			await fireEvent.input(subject(), { target: { value: 'Autosaved' } });
+			await advance(5000);
+			expect(screen.getByText('Draft saved')).toBeVisible();
+			const saved = composeStore.collectLiveSnapshots()[0].editingDraftId;
+			expect(saved).toBe('saved-1');
+			await fireEvent.click(send());
+			await advance();
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			const { emailId: staged } = emailSubmissionSetMock.mock.calls[0][0]['sub-1'] as { emailId: string };
+			expect(staged).toBe('stage-1');
+			return { saved: saved!, staged };
+		}
+
+		describe('From selection', () => {
+			const from = () => screen.getByLabelText('From') as HTMLSelectElement;
+			const select = (value: string) => fireEvent.change(from(), { target: { value } });
+			const edit = (value: string) => fireEvent.input(subject(), { target: { value } });
+			const draftCalls = () => vi.mocked(jmapCall).mock.calls
+				.flatMap(([calls]) => calls).filter(([method]) => method.startsWith('MailDraft/'));
+
+			beforeEach(() => {
+				getDelegatedAccountsMock.mockResolvedValue([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+				}, {
+					id: '9300', name: 'support@example.test', isReadOnly: true,
+					grants: ['send_on_behalf'], sendAsAliases: [],
+				}]);
+			});
+
+			async function submitAs(account: string, sender: string) {
+				await edit('Confirm sender');
+				await fireEvent.click(send());
+				await advance();
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock.mock.calls[0][3]).toBe(account);
+				expect(lastEmailCreatePayload()?.from).toEqual([{ email: sender }]);
+				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+				const [create, submittedAccount] = emailSubmissionSetMock.mock.calls[0];
+				expect(submittedAccount).toBe(account);
+				expect(create['sub-1']).toMatchObject({ emailId: 'stage-1', envelope: { mailFrom: { email: sender } } });
+			}
+
+			it.each(['alias', 'on behalf'])('describes the actual %s sender before sending', async (mode) => {
+				await mount();
+				await advance();
+				const alias = mode === 'alias';
+				const name = alias ? 'sales@example.test' : 'support@example.test';
+				const label = alias ? name : t('compose.on_behalf_of', { name });
+				const option = screen.getByRole('option', { name: label }) as HTMLOptionElement;
+				await select(option.value);
+				const expected = alias ? t('compose.sendingAsShared', { name }) : t('compose.sendingOnBehalf', { name });
+				const incorrect = alias ? t('compose.sendingOnBehalf', { name: 'team@example.test' }) : t('compose.sendingAsShared', { name });
+				expect(screen.getByText(expected)).toBeVisible();
+				expect(screen.queryByText(incorrect)).toBeNull();
+				await submitAs(alias ? '9200' : '9300', alias ? name : member.email);
+			});
+
+			it.each([
+				['empty mailbox', 's::as'],
+				['unknown mailbox', 's:9999:as'],
+				['ungranted send as', 's:9300:as'],
+				['unavailable on behalf', 's:9200:onbehalf'],
+				['unknown mode', 's:9200:other'],
+				['removed shared alias', 's:9200:alias:' + encodeURIComponent('removed@example.test')],
+				['removed personal alias', 'a:removed@example.test'],
+				['removed delegate', 'd:removed@example.test'],
+			])('ignores a stale From option (%s) without redirecting a new message', async (_, stale) => {
+				await mount();
+				await advance();
+				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
+				await select(alias.value);
+				// A native select collapses absent values to ''. Preserve the obsolete
+				// option to exercise a change event after the grant list has changed.
+				from().add(new Option('Previous choice', stale));
+				await select(stale);
+				await advance(5000);
+				expect(emailSetMock).not.toHaveBeenCalled();
+				expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+				expect(draftCalls()).toHaveLength(0);
+				expect(from()).toHaveValue(alias.value);
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({
+					accountId: '9200', from: 'sales@example.test', editingDraftId: null,
+				});
+				await submitAs('9200', 'sales@example.test');
+			});
+
+			it('uses the personal sender and envelope for a new message after shared acceptance', async () => {
+				await mount();
+				await advance();
+				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
+				await select(alias.value);
+				await edit('Shared message');
+				await fireEvent.click(send());
+				await advance();
+				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
+				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'sales@example.test' }]);
+				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({
+					emailId: 'stage-1', envelope: { mailFrom: { email: 'sales@example.test' } },
+				});
+				receipt.resolve({ kind: 'online', response: { accountId: '9200', created: { 'sub-1': { id: 'accepted' } } } });
+				await advance();
+				expect(screen.getByRole('button', { name: /^Undo$/ })).toBeVisible();
+				expect(from()).toHaveValue('own');
+				await fireEvent.input(screen.getByLabelText(t('compose.to')), { target: { value: 'new@example.test' } });
+				await edit('Personal message');
+				await fireEvent.click(send());
+				await advance();
+				expect(emailSetMock.mock.calls.map(call => call[3])).toEqual(['9200', null]);
+				expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2);
+				expect(lastEmailCreatePayload()).toMatchObject({
+					from: [{ email: member.email }], subject: 'Personal message', to: [{ email: 'new@example.test' }],
+				});
+				expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).toMatchObject({
+					emailId: 'stage-2', envelope: { mailFrom: { email: member.email }, rcptTo: [{ email: 'new@example.test' }] },
+				});
+			});
+
+			it('never saves or cleans an existing personal draft in the shared mailbox', async () => {
+				await mount('personal-first');
+				await advance();
+				expect(screen.getByRole('option', { name: 'team@example.test' })).toBeInTheDocument();
+				await select('s:9200:as');
+				await edit('Keep this personal');
+				await advance(5000);
+				expect(emailSetMock.mock.calls.map(call => call[3])).toEqual([null, null]);
+				expect(emailSetMock.mock.calls[0][0]?.['draft-1']).toMatchObject({ subject: 'Keep this personal' });
+				expect(emailSetMock.mock.calls[1][2]).toEqual(['personal-first']);
+				expect(from()).toHaveValue('own');
+				expect(draftCalls()).toHaveLength(0);
+			});
+
+			it.each(['own', 'alias'])('keeps a shared lease in its mailbox when selecting %s', async (choice) => {
+				await mount();
+				await advance();
+				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
+				await select('s:9200:as');
+				expect(from()).toHaveValue('s:9200:as');
+				const session = {
+					id: 'shared-session', messageId: 'saved-1', receivedAt: '2030-01-01T00:00:00Z',
+					contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
+				};
+				const next = { ...session, messageId: 'saved-2', contentRevision: '2' };
+				vi.mocked(emailGet).mockResolvedValueOnce([{
+					id: session.messageId, receivedAt: session.receivedAt, mailboxIds: {},
+				}]);
+				vi.mocked(jmapCall).mockImplementation(async ([[method, , id]]): Promise<JmapResponse> => {
+					if (method === 'EmailTemplate/list') return { methodResponses: [[method, { list: [] }, id]] };
+					if (method === 'MailDraft/open') return { methodResponses: [[method, session, id]] };
+					if (method === 'MailDraft/replace') return { methodResponses: [[method, next, id]] };
+					throw new Error('Unexpected compose method: ' + method);
+				});
+				await edit('New shared draft');
+				await advance(5000);
+				expect(draftCalls()).toHaveLength(1);
+				expect(draftCalls()[0]).toMatchObject([
+					'MailDraft/open', { accountId: '9200', messageId: session.messageId }, expect.any(String),
+				]);
+				await select(choice === 'own' ? 'own' : alias.value);
+				await edit('Keep this shared');
+				await advance(5000);
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
+				expect(from()).toHaveValue(choice === 'own' ? 's:9200:as' : alias.value);
+				expect(draftCalls()).toHaveLength(2);
+				expect(draftCalls()[1]).toMatchObject([
+					'MailDraft/replace', {
+						accountId: '9200', id: session.id, expectedEpoch: '1', baseRevision: '1',
+						draft: { subject: 'Keep this shared', from: [{ email: choice === 'own' ? 'team@example.test' : 'sales@example.test' }] },
+					}, expect.any(String),
+				]);
+				expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(next.messageId);
+			});
+
+			it.each(['saving', 'sending'])('keeps a new personal message in one mailbox while %s', async (phase) => {
+				await mount();
+				await advance();
+				const save = deferred<JmapMethodResponse>();
+				await edit('Stay personal');
+				if (phase === 'saving') {
+					emailSetMock.mockReturnValueOnce(save.promise);
+					await advance(5000);
+				} else {
+					await fireEvent.click(send());
+					await advance();
+					expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+				}
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock.mock.calls[0][3]).toBeNull();
+				await select('s:9200:as');
+				save.resolve({ created: { 'draft-1': { id: 'saved-1' } } });
+				receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+				await advance();
+				expect(from()).toHaveValue('own');
+				if (phase === 'saving') expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe('saved-1');
+				else expect(screen.getByText(t('mail.submission_queued'))).toBeVisible();
+				await select('s:9200:as');
+				expect(from()).toHaveValue('own');
+				expect(emailSetMock).toHaveBeenCalledOnce();
+			});
+		});
+
+		it.each([
+			['saved', 'pending', 'compose.sending'],
+			['staged', 'pending', 'compose.sending'],
+			['saved', 'unknown', 'mail.write_unknown'],
+			['staged', 'unknown', 'mail.write_unknown'],
+			['saved', 'queued', 'mail.submission_queued'],
+			['staged', 'queued', 'mail.submission_queued'],
+		] as const)('blocks save and repeat send on the %s ID while %s', async (id, state, message) => {
+			const ids = await pendingSend();
+			if (state !== 'pending') {
+				receipt.resolve(state === 'unknown'
+					? { kind: 'unknown' } : { kind: 'queued', operation: 'submission', offline: true });
+				await advance();
+			}
+			await reopen(ids[id]);
+			await fireEvent.input(subject(), { target: { value: 'Preserve my edit' } });
+			await advance(5000);
+			await fireEvent.keyDown(subject(), { key: 'Enter', ctrlKey: true });
+			send().click();
+			await advance();
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			expect(send()).toBeDisabled();
+			expect(screen.getAllByText(t(message))[0]).toBeVisible();
+			expect(subject()).toHaveValue('Preserve my edit');
+			expect(document.querySelector('.undo-toast')).toBeNull();
+
+			if (state === 'pending') {
+				receipt.resolve({ kind: 'unknown' });
+				await advance();
+				expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+				expect(send()).toBeDisabled();
+				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			}
+		});
+
+		it.each([
+			{ kind: 'unknown' },
+			{ kind: 'online', response: {
+				created: { 'sub-1': { id: 'conflicting' } },
+				notCreated: { 'sub-1': { type: 'overQuota', description: '' } },
+			} },
+		] as const)('keeps edits and explains an unconfirmed $kind submission after the revision changes', async (result) => {
+			const { staged } = await pendingSend();
+			const ranked = getSendCount('recipient@example.test');
+			await fireEvent.input(subject(), { target: { value: 'Newer text' } });
+			receipt.resolve(result);
+			await advance(5000);
+			expect(subject()).toHaveValue('Newer text');
+			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+			expect(screen.queryByText(t('mail.submission_queued'))).toBeNull();
+			expect(send()).toBeDisabled();
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+			expect(document.querySelector('.undo-toast')).toBeNull();
+			expect(getSendCount('recipient@example.test')).toBe(ranked);
+			await reopen(staged);
+			expect(send()).toBeDisabled();
+			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+		});
+
+		it.each([
+			['draft-1', 'unknown'], ['draft-1', 'malformed'],
+			['email-1', 'unknown'], ['email-1', 'malformed'],
+		] as const)('preserves the prior draft after an edited %s receives a late %s result', async (key, result) => {
+			await mount('prior');
+			const create = deferred<MailWriteResult>();
+			emailSetMock.mockReturnValueOnce(create.promise);
+			await fireEvent.input(subject(), { target: { value: 'First version' } });
+			if (key === 'email-1') await fireEvent.click(send());
+			await advance(key === 'draft-1' ? 5000 : 0);
+			expect(emailSetMock).toHaveBeenCalledOnce();
+			expect(emailSetMock.mock.calls[0][0]?.[key]).toMatchObject({ subject: 'First version' });
+			await fireEvent.input(subject(), { target: { value: 'Newer draft' } });
+			create.resolve(result === 'unknown' ? { kind: 'unknown' } : {
+				kind: 'online', response: { created: { unexpected: { id: 'unrelated' } } },
+			});
+			await advance(5000);
+			expect(emailSetMock).toHaveBeenCalledOnce();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ editingDraftId: 'prior', subject: 'Newer draft' });
+			expect(send()).toBeDisabled();
+			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+			expect(screen.queryByText('Draft saved')).toBeNull();
+			expect(document.querySelector('.undo-toast')).toBeNull();
+			await reopen('prior');
+			expect(send()).toBeDisabled();
+			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
+		});
+
+		it.each(['different draft', 'new login'])('allows a fresh save and send for a %s', async (mode) => {
+			const ids = await pendingSend();
+			receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+			await advance();
+			await reopen(mode === 'new login' ? ids.saved : 'unrelated', mode === 'new login');
+			expect(send()).toBeEnabled();
+			await fireEvent.input(subject(), { target: { value: 'Fresh change' } });
+			await advance(5000);
+			expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe('saved-2');
+			await fireEvent.click(send());
+			await advance();
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).toMatchObject({ emailId: 'stage-2' });
+		});
 	});
 
 	it('renders nothing when composeStore is closed', () => {
@@ -822,7 +1331,7 @@ describe('ComposeScreen', () => {
 		it('preserves draft and focus while using the existing announcement on submission failure', async () => {
 			const resetSpy = vi.spyOn(ComposeStore.prototype, 'resetOwnedState');
 			emailSetMock.mockClear();
-			emailSubmissionSetMock.mockRejectedValueOnce(new Error('send failed'));
+			emailSubmissionSetMock.mockRejectedValueOnce(new Error('private failure detail'));
 			openCompose({ to: 'keep@example.test', subject: 'keep send' });
 			render(ComposeScreen);
 			await waitFor(() => expect(mailboxGet).toHaveBeenCalled());
@@ -831,7 +1340,8 @@ describe('ComposeScreen', () => {
 			await tick();
 			subject.focus();
 			(screen.getByText('Send').closest('button') as HTMLButtonElement).click();
-			await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('send failed'));
+			await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+			expect(screen.getByRole('alert')).not.toHaveTextContent('private failure detail');
 
 			expect(resetSpy).not.toHaveBeenCalled();
 			expect(subject).toHaveValue('keep send');
@@ -855,6 +1365,24 @@ describe('ComposeScreen', () => {
 			await waitFor(() => expect(resetSpy).toHaveBeenCalledTimes(1));
 			expect(resetSpy).toHaveBeenCalledTimes(1);
 			resetSpy.mockRestore();
+		});
+
+		it.each([
+			{ kind: 'queued', offline: true, operation: 'submission' },
+			{ kind: 'unknown' },
+		] as const)('keeps the editor and disables repeat delivery on $kind', async (outcome) => {
+			emailSubmissionSetMock.mockClear().mockResolvedValueOnce(outcome as never);
+			openCompose({ to: 'recipient@example.test', subject: 'retain' });
+			render(ComposeScreen);
+			await waitFor(() => expect(mailboxGet).toHaveBeenCalled());
+			const send = screen.getByText('Send').closest('button')!;
+			await fireEvent.click(send);
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1));
+			await waitFor(() => expect(send).toBeDisabled());
+			expect(screen.getByLabelText('Subject')).toHaveValue('retain');
+			expect(document.querySelector('.undo-toast')).toBeNull();
+			await fireEvent.click(send);
+			expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1);
 		});
 
 		it('resets owned state exactly once on explicit discard', async () => {

@@ -117,7 +117,7 @@ describe('windowed sync', () => {
 
 // ── incremental delta apply (offline #3 §8.5) ────────────────────────────────
 
-import { syncDelta } from './sync';
+import { pendingMessageIds, syncDelta } from './sync';
 
 function mockClient(pages: { newState: string; hasMoreChanges: boolean; created: string[]; updated: string[]; destroyed: string[] }[], getResult: { list: { id: string; subject?: string; receivedAt?: string; [k: string]: unknown }[]; state?: string }) {
 	let i = 0;
@@ -143,6 +143,28 @@ function storeStub(meta: Record<string, string> = { emailState: '3' }) {
 }
 
 describe('incremental delta apply (F1 per-field merge)', () => {
+	it('retains original and mapped IDs for adapters that only report raw pending IDs', async () => {
+		const store = storeStub({ 'idmap:tmp_a': '11' });
+		store.pendingMessageIds.mockResolvedValueOnce(new Set(['tmp_a', 'tmp_b', '12']));
+		expect(await pendingMessageIds(store as never)).toEqual(new Set(['tmp_a', 'tmp_b', '11', '12']));
+		expect(store.getMeta.mock.calls).toEqual([['idmap:tmp_a'], ['idmap:tmp_b']]);
+		expect(store.setMeta).not.toHaveBeenCalled();
+	});
+
+	it('holds an incoming deletion and its checkpoint until the pending edit settles', async () => {
+		const changes = { newState: '9', hasMoreChanges: false, created: [], updated: [], destroyed: ['10'] };
+		const store = storeStub();
+		const first = mockClient([changes], { list: [] });
+		store.pendingMessageIds.mockResolvedValueOnce(new Set(['10']));
+		await syncDelta(first as never, store as never);
+		expect(store.deleteMessage).not.toHaveBeenCalled();
+		expect(store._meta.emailState).toBe('3');
+		expect(first.emailChanges).toHaveBeenCalledTimes(1);
+		await syncDelta(mockClient([changes], { list: [] }) as never, store as never);
+		expect(store.deleteMessage).toHaveBeenCalledExactlyOnceWith('10');
+		expect(store._meta.emailState).toBe('9');
+	});
+
 	it('MERGES created/updated per-field (never whole-record), evicts destroyed, loops, stores newState', async () => {
 		const client = mockClient([
 			{ newState: '5', hasMoreChanges: true,  created: ['1'], updated: [], destroyed: ['9'] },

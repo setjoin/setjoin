@@ -1,7 +1,11 @@
 <svelte:options runes={true} />
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { beginSend, sendBlocked, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import {
 		IconButton,
+		showToast,
 		Tag,
 		Button,
 		Textarea,
@@ -56,7 +60,7 @@
 		onRemoveTag: (tagId: string) => void;
 		onAddTag: (tagId: string) => void;
 		onCreateTag: (name: string) => void;
-		onSendReply: (text: string) => void;
+		onSendReply: (text: string) => Promise<ReplyOutcome>;
 		onScheduleReply: (text: string) => void;
 		onNotSpam?: () => void;
 		onVoteResponse?: (option: string) => void;
@@ -275,6 +279,11 @@
 	let tagSearch = $state('');
 	let newTagName = $state('');
 	let replyText = $state('');
+	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id]));
+	let replyBusy = $derived(sendBlocked(replyKey));
+	let replyRevision = 0;
+	let closed = false;
+	onDestroy(() => { closed = true; });
 
 	// Smart-reply quick-response chips (#14): 1-tap short replies suggested from
 	// the message content via the existing assist provider. Cached per message so
@@ -314,7 +323,8 @@
 
 	// Reset suggestions when the open message changes (cache still keyed by id).
 	$effect(() => {
-		void email.id;
+		void replyKey;
+		replyText = '';
 		replySuggestions = [];
 	});
 
@@ -432,15 +442,41 @@
 		newTagName = '';
 	}
 
-	function handleSendReply() {
-		replySuggestions = [];
+	async function handleSendReply() {
 		const text = replyText.trim();
-		if (!text) return;
-		onSendReply(text);
-		replyText = '';
+		if (!text || composeDisabled || closed) return;
+		const key = replyKey;
+		const finish = beginSend(key);
+		if (!finish) return;
+		const current = captureMailLogin();
+		const revision = replyRevision;
+		replySuggestions = [];
+		let outcome: ReplyOutcome = 'failed';
+		try {
+			outcome = await onSendReply(text);
+			if (closed || !current() || key !== replyKey || revision !== replyRevision) return;
+			if (outcome === 'accepted' || outcome === 'held' || outcome === 'queued') replyText = '';
+		} catch {
+			if (!closed && current() && key === replyKey) showToast(t('mail.reply_failed'));
+		} finally {
+			finish(outcome);
+		}
+	}
+
+	// Textarea owns ordinary Enter. The shortcut and the button use one lock.
+	function replyShortcut(node: HTMLElement) {
+		const keydown = (event: KeyboardEvent) => {
+			if (!(event.target instanceof HTMLTextAreaElement) || event.isComposing || event.repeat ||
+				event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
+			event.preventDefault();
+			void handleSendReply();
+		};
+		node.addEventListener('keydown', keydown);
+		return { destroy: () => node.removeEventListener('keydown', keydown) };
 	}
 
 	function handleScheduleReply() {
+		if (composeDisabled || replyBusy) return;
 		replySuggestions = [];
 		onScheduleReply(replyText.trim());
 		replyText = '';
@@ -713,7 +749,7 @@
 		     caption when the caller only holds read-only access to this shared
 		     mailbox (see MessageCard for the per-card Reply/Reply-all/Forward
 		     buttons, gated the same way). -->
-		<div class="sj-reading-body__reply">
+		<div class="sj-reading-body__reply" use:replyShortcut>
 			{#if replySuggestions.length}
 				<div class="sj-reading-body__reply-chips">
 					{#each replySuggestions as suggestion (suggestion)}
@@ -721,7 +757,7 @@
 							type="button"
 							class="sj-reading-body__reply-chip"
 							aria-label={t('mail.reply_suggestion_use', { text: suggestion })}
-							onclick={() => (replyText = suggestion)}
+							onclick={() => { replyRevision++; replyText = suggestion; }}
 						>
 							{suggestion}
 						</button>
@@ -731,6 +767,7 @@
 			<Textarea
 				placeholder={replyPlaceholder}
 				bind:value={replyText}
+				oninput={() => { replyRevision++; }}
 				rows={3}
 				disabled={composeDisabled}
 				onfocus={loadReplySuggestions}
@@ -748,7 +785,7 @@
 					<IconButton
 						label={composeDisabled ? composeDisabledReason : 'Schedule send'}
 						size="sm"
-						disabled={composeDisabled}
+						disabled={composeDisabled || replyBusy}
 						onclick={handleScheduleReply}
 					>
 						<Icon name="CalendarClock" size={14} strokeWidth={1.75} />
@@ -758,7 +795,7 @@
 					<Button
 						size="sm"
 						variant="primary"
-						disabled={composeDisabled || !replyText.trim()}
+						disabled={composeDisabled || replyBusy || !replyText.trim()}
 						onclick={handleSendReply}
 						aria-label="Send"
 					>

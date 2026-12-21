@@ -1,0 +1,376 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NativeBatchStatement, OfflineDbBridge } from '$lib/native/types';
+import { makeNativeStore } from './store-native';
+import { assertQueueInput, type PersonalLease, type QueuedMail } from './personalQueue';
+
+const fixture = JSON.parse(readFileSync(resolve(
+	'../clients/rust/offline-core/tests/fixtures/personal_queue.json'
+), 'utf8')) as {
+	queries: { pending: string; issues: string };
+	batches: Record<string, NativeBatchStatement[]>;
+};
+const owner = { origin: 'https://mail.example.test', userId: 7, mailboxId: '11' };
+const action = { type: 'emailSetUpdate', payload: { id: 'tmp_draft', patch: { subject: '项目 🚲' }, acct: null } };
+const raw = JSON.stringify({ ...action.payload, _sjOwner: { v: 1, ...owner } });
+const text = (value: string) => Buffer.from(value).toString('hex').toUpperCase();
+const pending = {
+	id: 1, type: text(action.type), payload: text(raw), status: text('pending'),
+	attempts: 0, last_error: '', created_at: 100
+};
+const issue = {
+	id: 1, kind: text('stale'), action_type: text(action.type),
+	payload: text(raw), error: text('stateMismatch'), created_at: 100
+};
+
+function setup() {
+	let live = true;
+	const lease: PersonalLease = { ...owner, isCurrent: () => live };
+	const queue: Record<string, unknown>[] = [{ ...pending }];
+	const issues: Record<string, unknown>[] = [{ ...issue }];
+	const query = vi.fn(async (app: string, sql: string, params?: unknown[]) => {
+		expect(app).toBe('mail');
+		if (sql === fixture.queries.pending) return queue;
+		if (sql === fixture.queries.issues) return issues;
+		if (sql.includes('FROM meta_mail') && params?.[0] === 'idmap:tmp_draft') return [{value:'server-id'}];
+		throw new Error('unexpected query');
+	});
+	const transactionBatch = vi.fn(async (_app: string, statements: NativeBatchStatement[]) => {
+		if (statements[0].sql === fixture.batches.claim[0].sql) queue[0].status = text('awaiting_receipt');
+		return statements.length;
+	});
+	const db = { query, transactionBatch, isOpen: vi.fn(async () => true), exec: vi.fn(async () => 1) };
+	const store = makeNativeStore(db as unknown as OfflineDbBridge);
+	return { db, store, api: store.personalQueue!, lease, queue, issues, expire: () => {live = false;} };
+}
+
+const bytes = (statements: NativeBatchStatement[]) => statements.reduce((sum, s) =>
+	sum + Buffer.byteLength(s.sql) + Buffer.byteLength(JSON.stringify(s.params)), 0);
+
+beforeEach(() => {vi.spyOn(Date, 'now').mockReturnValue(100);});
+afterEach(() => {vi.restoreAllMocks();});
+
+describe('registered mail queue statement parity', () => {
+	it('binds every command to the actual SQLCipher fixture without a UI payload', async () => {
+		for (const outcome of ['ack', 'transport', 'stateMismatch'] as const) {
+			const { db, api, lease } = setup();
+			expect(await api.enqueue(lease, [action])).toBe('committed');
+			const row = (await api.pending(lease)).rows[0];
+			expect(row).toEqual({id:1, personal:true,...action});
+			const claimed = await api.claim(lease, row);
+			if (typeof claimed === 'string') throw new Error('claim expected');
+			expect(claimed).not.toBe(row);
+			expect(await api.settle(lease, claimed, outcome)).toBe('committed');
+			expect(await api.settle(lease, claimed, outcome)).toBe('stale');
+			expect(db.transactionBatch.mock.calls.map(([, statements]) => statements)).toEqual([
+				fixture.batches.enqueue,fixture.batches.claim,
+				fixture.batches[outcome === 'stateMismatch' ? 'failure' : outcome]
+			]);
+		}
+		for (const operation of ['retry','discard'] as const) {
+			const { db, api, lease } = setup();
+			const row = (await api.issues(lease)).rows[0];
+			expect(row.subject).toBe('项目 🚲');
+			expect(row).not.toHaveProperty('payload');
+			expect(row).not.toHaveProperty('_sjOwner');
+			expect(await api[operation](lease,row)).toBe('committed');
+			expect(db.transactionBatch.mock.calls[0][1]).toEqual(fixture.batches[operation]);
+			expect(db.exec).not.toHaveBeenCalled();
+		}
+	});
+
+	it('keeps duplicate clicks, forged handles and replacement leases out of IPC',async () => {
+		const { db, api, lease } = setup();
+		const first = (await api.issues(lease)).rows[0];
+		const second = (await api.issues(lease)).rows[0];
+		expect(Object.isFrozen(first)).toBe(true);
+		expect(await api.retry(lease,{...first})).toBe('stale');
+		expect(await api.retry({...lease},first)).toBe('stale');
+		const results = await Promise.all([api.retry(lease,first),api.discard(lease,second)]);
+		expect(results).toEqual(['committed','stale']);
+		expect(await api.retry(lease,second)).toBe('stale');
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+	});
+
+	it('isolates identical row numbers across accounts and retires absent rows', async () => {
+		const { db, api, lease, issues } = setup();
+		const alice = (await api.issues(lease)).rows[0];
+		const bob = { ...lease, userId: 8 };
+		issues[0].payload = text(JSON.stringify({
+			...action.payload, _sjOwner: { v: 1, ...owner, userId: 8 }
+		}));
+		const other = (await api.issues(bob)).rows[0];
+		expect(await Promise.all([api.retry(lease, alice), api.discard(bob, other)]))
+			.toEqual(['committed', 'committed']);
+		expect(db.transactionBatch).toHaveBeenCalledTimes(2);
+		const handle = (await api.issues(bob)).rows[0];
+		issues.length = 0;
+		expect((await api.issues(bob)).rows).toEqual([]);
+		expect(await api.retry(bob, handle)).toBe('stale');
+	});
+
+	it('validates after open and treats a lost post-write receipt as unknown',async () => {
+		const { db, api, lease, expire } = setup();
+		db.isOpen.mockImplementationOnce(async () => { expire(); return true; });
+		await expect(api.issues(lease)).rejects.toThrow();
+		expect(db.query).not.toHaveBeenCalled();
+		const other = setup();
+		other.db.transactionBatch.mockImplementationOnce(async () => {other.expire();return 1;});
+		expect(await other.api.enqueue(other.lease,[action])).toBe('unknown');
+		const failed = setup();
+		failed.db.transactionBatch.mockRejectedValueOnce(new Error('private bridge error'));
+		const issue = (await failed.api.issues(failed.lease)).rows[0];
+		expect(await failed.api.retry(failed.lease,issue)).toBe('unknown');
+		expect(await failed.api.retry(failed.lease,issue)).toBe('stale');
+	});
+
+	it('keeps the issue actionable when admission fails before submitting IPC', async () => {
+		const { api, db, lease } = setup();
+		const handle = (await api.issues(lease)).rows[0];
+		db.isOpen.mockResolvedValueOnce(false);
+		await expect(api.retry(lease, handle)).rejects.toThrow('Mail queue unavailable');
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(await api.discard(lease, handle)).toBe('committed');
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		expect(db.transactionBatch.mock.calls[0][1]).toEqual(fixture.batches.discard);
+	});
+
+	it('requires the claim receipt AND an exact readback, never a second dispatch', async () => {
+		for (const count of [0,1,2]) {
+			const { db, api, lease } = setup();
+			const row = (await api.pending(lease)).rows[0];
+			db.transactionBatch.mockResolvedValueOnce(count);
+			expect(await api.claim(lease,row)).toBe(count === 0 ? 'stale' : 'unknown');
+			expect(await api.claim(lease,row)).toBe('stale');
+			expect(await api.settle(lease,row,'ack')).toBe('stale');
+			expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		}
+		const { db, api, lease, queue } = setup();
+		const row = (await api.pending(lease)).rows[0];
+		queue[0].created_at = 101;
+		expect(await api.claim(lease,row)).toBe('unknown');
+		expect((await api.pending(lease)).unsettled).toBe(1);
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+	});
+
+	it('reports closed, unavailable and incomplete reads rather than empty success', async () => {
+		const { db, api, lease } = setup();
+		db.isOpen.mockResolvedValueOnce(false);
+		await expect(api.pending(lease)).rejects.toThrow();
+		expect(db.query).not.toHaveBeenCalled();
+		db.query.mockRejectedValueOnce(new Error('raw database error'));
+		await expect(api.issues(lease)).rejects.toThrow(/^Mail queue unavailable$/);
+		Reflect.deleteProperty(db,'transactionBatch');
+		await expect(api.enqueue(lease,[action])).rejects.toThrow();
+		expect(db.exec).not.toHaveBeenCalled();
+	});
+});
+
+describe('personal routing and reconciliation',()=>{
+	it('preserves all four payload shapes and never invents a submission key', async () => {
+		const { api, db, lease, queue } = setup();
+		const items: QueuedMail[] = [
+			action,
+			{ type: 'emailSetDestroy', payload: { id: 'msg-1', acct: null } },
+			{ type: 'emailSetCreate', payload: { key: 'one', msg: { subject: 'review' }, acct: null } },
+			{ type: 'emailSubmissionSet', payload: { key: 'send', sub: {}, idempotencyKey: 'once', acct: null } }
+		];
+		expect(await api.enqueue(lease, items)).toBe('committed');
+		const submitted = db.transactionBatch.mock.calls[0][1];
+		expect(submitted).toHaveLength(4);
+		queue.length = 0;
+		for (const [index, stmt] of submitted.entries()) {
+			const [type, body] = stmt.params as string[];
+			queue.push({ ...pending, id: index + 1, type: text(type), payload: text(body) });
+		}
+		expect((await api.pending(lease)).rows.map(({ type, payload }) => ({ type, payload })))
+			.toEqual(items);
+		const invalid = [
+			{ type: 'emailSubmissionSet', payload: { key: 'send', sub: {}, acct: null } },
+			{ type: 'emailSetCreate', payload: { key: '', msg: {}, acct: null } },
+			{ type: 'emailSetDestroy', payload: { id: 'msg-1', acct: 'acct-delegate' } },
+			{ type: 'emailSetUpdate', payload: { id: 'msg-1', patch: {}, acct: null, extra: true } },
+			{ type: 'other', payload: { acct: null } }
+		];
+		for (const item of invalid) await expect(api.enqueue(lease, [item])).rejects.toThrow();
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+	});
+
+	it('decodes an exact primary account without accepting explicit overrides at enqueue', async () => {
+		const { api, db, lease, queue, issues, store } = setup();
+		const payload = { ...action.payload, acct: owner.mailboxId };
+		const expected = { type: action.type, payload };
+		await expect(api.enqueue(lease, [expected])).rejects.toThrow();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+
+		const marked = (acct: string) => text(JSON.stringify({
+			...payload, acct, _sjOwner: { v: 1, ...owner }
+		}));
+		queue[0].payload = issues[0].payload = marked(owner.mailboxId);
+		queue.push({ ...pending, id: 2, payload: marked('12') });
+		issues.push({ ...issue, id: 2, payload: marked('12') });
+		const result = await api.pending(lease);
+		expect(result.rows).toEqual([{ ...expected, id: 1, personal: true }]);
+		expect(result.incomplete).toBe(true);
+		const visible = await api.issues(lease);
+		expect(visible.rows.map(row => row.id)).toEqual([1]);
+		expect(visible.incomplete).toBe(true);
+		expect(await store.listPendingOps()).toEqual([]);
+		const claim = await api.claim(lease, result.rows[0]);
+		if (typeof claim === 'string') throw new Error('expected a verified claim');
+		expect(claim.payload).toEqual(payload);
+		expect(claim.payload).not.toHaveProperty('_sjOwner');
+		expect(db.transactionBatch).toHaveBeenCalledOnce();
+	});
+
+	it('refuses malformed mapping results instead of certifying an incomplete F2 barrier', async () => {
+		const { db, store, lease, queue } = setup();
+		for (const response of [{ length: 0 }, { value: 'server-id' }, [{ value: 17 }]]) {
+			db.query.mockResolvedValueOnce(queue).mockResolvedValueOnce(response as unknown as typeof queue);
+			await expect(store.pendingMessageIds(lease)).rejects.toThrow('Mail queue unavailable');
+		}
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	it('distinguishes an absent mapping from a BLOB before the native bridge encodes it as text', async () => {
+		const { db, store, lease, queue } = setup();
+		const sqlite = new DatabaseSync(':memory:');
+		try {
+			sqlite.exec('CREATE TABLE meta_mail (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+			const put = sqlite.prepare('INSERT OR REPLACE INTO meta_mail VALUES (?, ?)');
+			db.query.mockImplementation(async (_app, sql, params) => {
+				if (sql === fixture.queries.pending) return queue;
+				// Match offline-core::store::rusqlite_to_json at the public query boundary.
+				return sqlite.prepare(sql).all(...(params as SQLInputValue[])).map(row => ({
+					...row, value: ArrayBuffer.isView(row.value)
+						? Buffer.from(row.value).toString('base64') : row.value
+				}));
+			});
+			expect(await store.pendingMessageIds(lease)).toEqual(new Set(['tmp_draft']));
+			put.run('idmap:tmp_draft', Buffer.from('server-id'));
+			await expect(store.pendingMessageIds(lease)).rejects.toThrow('Mail queue unavailable');
+			put.run('idmap:tmp_draft', 'server-id');
+			expect(await store.pendingMessageIds(lease)).toEqual(new Set(['tmp_draft', 'server-id']));
+		} finally {
+			sqlite.close();
+		}
+	});
+
+	it('distinguishes a valid unsettled claim from damaged or terminal receipts', async () => {
+		const { api, lease, queue } = setup();
+		queue[0] = { ...pending, attempts: 1, status: text('awaiting_receipt'), last_error: text('transport') };
+		queue.push({ ...pending, id: 2, attempts: 3, status: text('failed'), last_error: text('transport') });
+		expect(await api.pending(lease)).toEqual({ rows: [], incomplete: false, unsettled: 1 });
+		queue.push({ ...pending, id: 3, attempts: 1 }, { ...pending, id: 4, status: text('failed') },
+			{ ...pending, id: 5, last_error: text('transport') }, { ...pending, id: 6, attempts: 3 });
+		expect(await api.pending(lease)).toEqual({ rows: [], incomplete: true, unsettled: 1 });
+	});
+
+	it('accepts valid rows beside damage without disclosing corrupt or foreign data', async () => {
+		const { issues, queue, api, lease, store } = setup();
+		const foreign = JSON.stringify({...action.payload,_sjOwner:{v:1,...owner,origin:'https://other.example.test'}});
+		const unmarked = JSON.stringify(action.payload);
+		issues.push({...issue,id:2,payload:text(foreign)}, {...issue,id:3,payload:text(unmarked)});
+		expect(await api.issues(lease)).toMatchObject({incomplete:false,rows:[{id:1}]});
+		const invalid = ['80',text('null'),text(raw+' '),text(raw.replace('"acct":null','"acct":null,"acct":null')),
+			text(raw.replace('"v":1','"v":2')),text(raw.replace('"acct":null','"acct":"12"')),
+			text(raw.replace('"acct":null,','')),text(raw.replace('"id":','"prototype":'))];
+		for (const payload of invalid) {
+			issues.push({...issue,id:issues.length+1,payload});
+			queue.push({...pending,id:queue.length+1,payload});
+		}
+		issues.push({...issue,id:44,error:text('raw server details')}, {...issue,id:45,created_at:null});
+		expect(await api.issues(lease)).toMatchObject({incomplete:true,rows:[{id:1}]});
+		expect(await api.pending(lease)).toMatchObject({incomplete:true,rows:[{personal:true,id:1}]});
+		expect(await store.listPendingOps()).toEqual([]);
+	});
+	it('keeps explicit and missing-acct legacy disposition isolated; only the original object can settle',async()=>{
+		const { queue, db, lease, store, api } = setup();
+		queue.push({...pending,id:2,payload:text(JSON.stringify({...action.payload,id:'msg-1',acct:'acct-delegate'}))},
+			{...pending,id:3,payload:text(JSON.stringify({id:'old',patch:{}}))});
+		const mixed = await api.pending(lease);
+		expect(mixed.rows.map(r=>r.personal)).toEqual([true,false,false]);
+		const rows = await store.listPendingOps();
+		expect(rows.map(r=>r.id)).toEqual([2,3]);
+		await expect(store.ackOp(2,{...rows[0]})).rejects.toThrow();
+		await expect(store.failOp(1,'error',mixed.rows[0])).rejects.toThrow();
+		expect(db.exec).not.toHaveBeenCalled();
+		await store.ackOp(2,rows[0]);
+		expect(db.exec.mock.calls[0]).toEqual(['mail',expect.stringContaining('COLLATE BINARY'),
+			[2,action.type,JSON.stringify({...action.payload,id:'msg-1',acct:'acct-delegate'}),'pending',0,'',100]]);
+	});
+	it('retains temporary and resolved IDs across unsettled work and a second edit', async()=>{
+		const { queue, api, lease, store }=setup();
+		queue[0].status=text('awaiting_receipt');
+		queue.push({...pending,id:2},{...pending,id:3,status:text('failed'),attempts:3,last_error:text('transport')});
+		expect(await api.pending(lease)).toMatchObject({unsettled:1,incomplete:false,rows:[{id:2}]});
+		const expected = new Set(['tmp_draft','server-id']);
+		expect(await store.pendingMessageIds(lease)).toEqual(expected);
+		queue.splice(1,1);
+		expect(await store.pendingMessageIds(lease)).toEqual(expected);
+		await expect(store.pendingMessageIds()).rejects.toThrow();
+	});
+	it('rejects accessors, unsafe numbers, prototypes, cycles and nested or reserved markers',async()=>{
+		const { db, api, lease } = setup();
+		const access=vi.fn(()=>true);
+		const cycle: Record<string,unknown> = {};
+		cycle.value=cycle;
+		for(const invalid of [
+			cycle,new Date(),Object.create({acct:null}),Object.defineProperty({},'acct',{get:access}),
+			[undefined],NaN,Infinity,Number.MAX_SAFE_INTEGER+1,'\ud800',new Map(),
+			{constructor:{}},JSON.parse('{"__proto__":{}}'),{nested:{_sjOwner:{}}}
+		]){
+			expect(()=>assertQueueInput(invalid)).toThrow();
+			await expect(api.enqueue(lease,[action,{...action,payload:{...action.payload,patch:invalid}}])).rejects.toThrow();
+		}
+		expect(access).not.toHaveBeenCalled();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+});
+
+describe('full current and future transaction budget',()=>{
+	it('refuses 65 statements and one byte over without splitting or early IPC',async()=>{
+		const { db, api, lease } = setup();
+		const repeated=Array.from({length:64},()=>action);
+		await expect(api.enqueue(lease,[...repeated,action])).rejects.toThrow();
+		const exactBytes=1_048_576;
+		const slack=exactBytes-3*bytes(fixture.batches.enqueue);
+		const actions=(extra:number): QueuedMail[]=>[0,1,2].map(index=>({
+			...action,payload:{...action.payload,patch:{subject:action.payload.patch.subject+
+			'a'.repeat(Math.floor(slack/3)+(index===0?slack%3+extra:0))}}
+		}));
+		await expect(api.enqueue(lease,actions(1))).rejects.toThrow();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(await api.enqueue(lease,actions(0))).toBe('committed');
+		expect(bytes(db.transactionBatch.mock.calls[0][1])).toBe(exactBytes);
+		expect(await api.enqueue(lease,repeated)).toBe('committed');
+		expect(db.transactionBatch).toHaveBeenCalledTimes(2);
+	});
+	it('reserves two claimed statuses and two transport errors before enqueue and Retry',async()=>{
+		const {db,api,lease,issues}=setup();
+		const maximum=Number.MAX_SAFE_INTEGER;
+		const estimate=(payload:string,status:string,error:string)=>{
+			const q=[maximum,action.type,payload,status,2,error,maximum];
+			return bytes(fixture.batches.failure.map((s,i)=>({
+				sql:s.sql,params:i===0?['stale','stateMismatch',maximum,...q]:q
+			})));
+		};
+		const value='a'.repeat(Math.floor((1_048_576-estimate(raw,'pending',''))/2));
+		const big={...action,payload:{...action.payload,patch:{subject:action.payload.patch.subject+value}}};
+		const payload=JSON.stringify({...big.payload,_sjOwner:{v:1,...owner}});
+		expect(estimate(payload,'pending','')).toBeLessThanOrEqual(1_048_576);
+		expect(estimate(payload,'awaiting_receipt','transport')-estimate(payload,'pending','')).toBe(36);
+		await expect(api.enqueue(lease,[big])).rejects.toThrow();
+		issues[0].payload=text(payload);
+		const handle=(await api.issues(lease)).rows[0];
+		expect(Array.from(handle.subject!)).toHaveLength(256);
+		await expect(api.retry(lease,handle)).rejects.toThrow();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		// A confirmed single-row Discard can still fit after Retry failed preflight.
+		expect(await api.discard(lease, handle)).toBe('committed');
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		expect(db.transactionBatch.mock.calls[0][1][0].sql).toBe(fixture.batches.discard[0].sql);
+	});
+});

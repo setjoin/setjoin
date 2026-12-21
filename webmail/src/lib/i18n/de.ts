@@ -331,6 +331,17 @@ const de: Record<string, string> = {
   "inbox.group.older": "Älter",
 
   // ── Mail banners ──
+  "mail.write_failed": "Änderung konnte nicht gespeichert werden. Erneut versuchen.",
+  "mail.write_offline": "Diese Aktion ist offline nicht verfügbar.",
+  "mail.write_unknown":
+    "Das Ergebnis ist noch unbestätigt. Prüfen Sie vor einem neuen Versuch das Postfach.",
+  "mail.write_queued": "Die Änderung wartet auf diesem Gerät auf die Synchronisierung.",
+  "mail.submission_queued": "Die Nachricht wartet auf diesem Gerät auf den Versand.",
+  "mail.draft_queued":
+    "Der Entwurf wartet auf diesem Gerät auf die Synchronisierung. Der Versand hat noch nicht begonnen.",
+  "mail.reply_failed": "Die Antwort konnte nicht übermittelt werden.",
+  "mail.cancel_failed":
+    "Die Nachricht konnte nicht zurückgerufen werden. Prüfen Sie den Status.",
   "mail.banner.spoof_warning":
     "Der Anzeigename dieses Absenders stimmt mit einem internen Benutzer überein, aber die E-Mail stammt von außerhalb Ihrer Organisation.",
   "mail.banner.spoof_detail":
@@ -3181,6 +3192,17 @@ const de: Record<string, string> = {
   "offline.status.resync": "Jetzt synchronisieren",
   "offline.status.locked": "Offline-Mail ist gesperrt",
   "offline.status.aria": "Offline-Mail-Status",
+  "offline.live.issue_queued":
+    "Die Änderung wird bei der nächsten Synchronisierung erneut versucht.",
+  "offline.conflict.incomplete":
+    "Einige Synchronisierungsprobleme konnten nicht geprüft werden.",
+  "offline.conflict.uncertain":
+    "Das Ergebnis ist unklar. Prüfen Sie vor einem neuen Versuch die aktualisierte Liste.",
+  "offline.conflict.changed":
+    "Dieses Problem hat sich geändert. Prüfen Sie die aktualisierte Liste.",
+  "offline.conflict.write_error":
+    "Die Auswahl konnte nicht gespeichert werden. Versuchen Sie es erneut.",
+  "offline.conflict.action.emailSetCreate": "Nachricht erstellen",
   "offline.issues.badge_aria":
     "{n} Synchronisierungsproblem erfordert Aufmerksamkeit",
   "offline.issues.badge_aria_plural":

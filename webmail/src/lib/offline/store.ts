@@ -1,5 +1,6 @@
 import { BRIDGE_VERSION, type OfflineDbBridge } from '$lib/native/types';
 import { makeNativeStore } from './store-native';
+import type { LegacyOp, PersonalLease, PersonalQueue } from './personalQueue';
 import type { CommitMailPage } from './mailPagePersistence';
 import type { SyncCheckpoint } from './work-contract';
 
@@ -105,16 +106,16 @@ export interface OfflineStore {
 		patch: Partial<StoredMessage>,
 		action: { type: string; payload: unknown }
 	): Promise<void>;
-	/** F2: message ids with an un-acked op in the outbound action_queue. The sync
-	 *  engine holds deltas for these so optimistic edits aren't clobbered by an
-	 *  in-flight server response (Task 13/F2 seam). */
-	pendingMessageIds(): Promise<Set<string>>;
-	/** Replay: all pending ops in FIFO order (full action objects for the replay loop). */
-	listPendingOps(): Promise<Array<{ id: number; type: string; payload: Record<string, unknown> }>>;
-	/** Replay: remove an acknowledged op (DELETE from action_queue). */
-	ackOp(id: number): Promise<void>;
-	/** Replay: increment attempts; drops to 'failed' after 3 (mirrors IndexedDB retry logic). */
-	failOp(id: number, error: string): Promise<void>;
+	/** Managed mail only. New personal work cannot fall back to legacy writes. */
+	readonly personalQueue?: PersonalQueue;
+	/** F2 keeps pending and awaiting-receipt edits behind the inbound barrier,
+	 * including temporary IDs and their known mappings on this same store. */
+	pendingMessageIds(lease?: PersonalLease): Promise<Set<string>>;
+	/** Compatibility dispatcher only. Marked and ambiguous rows stay in storage. */
+	listPendingOps(): Promise<LegacyOp[]>;
+	/** The native adapter requires the exact unmarked object returned by the scan. */
+	ackOp(id: number, expected?: LegacyOp): Promise<void>;
+	failOp(id: number, error: string, expected?: LegacyOp): Promise<void>;
 	searchBody(query: string, limit?: number): Promise<string[]>;
 	getMeta(key: string): Promise<string | null>;
 	setMeta(key: string, value: string): Promise<void>;
@@ -124,25 +125,25 @@ export interface OfflineStore {
 	wipe(): Promise<void>;
 }
 
+// Handles and their original row evidence belong to one bridge instance.
+let cached: { db: OfflineDbBridge; store: OfflineStore } | undefined;
+
 function nativeDb(): OfflineDbBridge | null {
-	if (typeof window === 'undefined') return null;
-	const bridge = window.setjoinNative;
-	if (bridge?.version !== BRIDGE_VERSION || !bridge.capabilities?.includes('mailDb')) return null;
-	return bridge.db ?? null;
+	const bridge = typeof window !== 'undefined' ? window.setjoinNative : undefined;
+	const db = bridge?.version === BRIDGE_VERSION && bridge.capabilities?.includes('mailDb')
+		? bridge.db ?? null : null;
+	if (cached && cached.db !== db) cached = undefined;
+	return db;
 }
 
-/** Requires the current native mail bridge, including the managed store contract. Browser => false. */
+/** Requires the current native mail bridge. Plain browsers are online-only. */
 export function isOfflineAvailable(): boolean {
 	return nativeDb() !== null;
 }
 
-// ponytail: module-level singleton — one store per page lifetime (the appKey is fixed).
-// Reset path: wipe() + page reload (logout); vi.resetModules() resets it in tests.
-let cached: OfflineStore | null = null;
-
-/** The active store, or null on a plain browser (offline disabled). */
 export function getStore(): OfflineStore | null {
-	if (!isOfflineAvailable()) return null;
-	if (!cached) cached = makeNativeStore(nativeDb()!);
-	return cached;
+	const db = nativeDb();
+	if (!db) return null;
+	if (!cached) cached = { db, store: makeNativeStore(db) };
+	return cached.store;
 }

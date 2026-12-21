@@ -1,8 +1,121 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryOfflineStore } from '$lib/native/testing/backgroundWorkHarness';
 import { createMemoryJobPersistence } from '$lib/offline/jobStore';
-import { SyncCoordinator } from '../core/coordinator';
+import { SyncCoordinator, SyncFenceAbortedError } from '../core/coordinator';
 import { createOfflineMailSyncAdapter } from './adapters/offlineMail';
+
+// ARCH-032: a revoked step must not issue new storage calls. A rejected
+// cleanup can neither replace the original cancellation nor undo a checkpoint.
+function mailboxStep(canReleaseLease?: () => boolean) {
+	const store = createMemoryOfflineStore();
+	const jobs = createMemoryJobPersistence();
+	const controller = new AbortController();
+	const expired = new SyncFenceAbortedError();
+	let permitted = true;
+	const revoke = () => { permitted = false; };
+	const isCommitAllowed = () => permitted && !controller.signal.aborted;
+	const isOpen = vi.spyOn(store, 'isOpen').mockImplementation(async () => {
+		if (!isCommitAllowed()) throw new Error('metadata no longer available');
+		return true;
+	});
+	const release = vi.spyOn(jobs, 'releaseLease');
+	const committed = vi.fn();
+	const failed = vi.fn();
+	const emailGet = vi.fn(async () => ({ list: [], state: '31' }));
+	const adapter = createOfflineMailSyncAdapter({
+		mailboxScopeId: '42', store, jobs, maxOfflineDays: 30,
+		initIfOpen: async () => true, maySync: () => true, canReleaseLease,
+		onCommitted: committed, onFailure: failed,
+		client: {
+			emailGet, emailQuery: async () => ({ ids: [] }),
+			emailChanges: async () => ({ newState: '32', hasMoreChanges: false, created: [], updated: [], destroyed: [] })
+		}
+	});
+	const step = () => adapter.runDeltaStep({
+		scope: adapter.scope, trigger: 'reconnect', signal: controller.signal,
+		budget: { maxRecords: 64, maxBytes: 2 * 1024 * 1024, deadlineMonoMs: performance.now() + 5000 },
+		fence: {
+			sessionGeneration: 1, revocationEpoch: 0, isCommitAllowed,
+			assertCommitAllowed() { if (!isCommitAllowed()) throw expired; }
+		}
+	});
+	return { step, expired, controller, emailGet, revoke, isOpen, release, committed, failed,
+		job: () => jobs.readJob('sync-mail:42') };
+}
+
+describe('mail page lease cleanup', () => {
+	const checkpoint = { kind: 'deltaCatchup', cursor: 'days:30:delta:state:31' };
+
+	it.each(['abort', 'fence'])('preserves the original %s without probing a revoked store', async cause => {
+		const f = mailboxStep();
+		const aborted = new DOMException('interrupted', 'AbortError');
+		f.emailGet.mockImplementationOnce(async () => {
+			if (cause === 'abort') {
+				f.controller.abort(aborted);
+				throw aborted;
+			}
+			f.revoke();
+			return { list: [], state: '31' };
+		});
+		await expect(f.step()).rejects.toBe(cause === 'abort' ? aborted : f.expired);
+		expect(f.isOpen).not.toHaveBeenCalled();
+		expect(f.release).not.toHaveBeenCalled();
+		expect(f.failed).not.toHaveBeenCalled();
+		expect((await f.job())?.checkpoint).toBeNull();
+	});
+
+	it('preserves a real checkpoint if the commit notification revokes the consumer', async () => {
+		const f = mailboxStep();
+		f.committed.mockImplementationOnce(f.revoke);
+		await expect(f.step()).resolves.toMatchObject(checkpoint);
+		expect((await f.job())?.checkpoint?.cursor).toBe(checkpoint.cursor);
+		expect(f.isOpen).not.toHaveBeenCalled();
+		expect(f.release).not.toHaveBeenCalled();
+	});
+
+	it.each(['open', 'rejected'])('stops cleanup on revocation while an %s probe settles', async outcome => {
+		const f = mailboxStep();
+		const probe = Promise.withResolvers<boolean>();
+		f.isOpen.mockReturnValueOnce(probe.promise);
+		const result = f.step();
+		await vi.waitFor(() => expect(f.isOpen).toHaveBeenCalledOnce());
+		expect(f.committed).toHaveBeenCalledOnce();
+		f.revoke();
+		if (outcome === 'open') probe.resolve(true);
+		else probe.reject(new Error('metadata no longer available'));
+		await expect(result).resolves.toMatchObject(checkpoint);
+		expect(f.release).not.toHaveBeenCalled();
+		expect((await f.job())?.checkpoint?.cursor).toBe(checkpoint.cursor);
+	});
+
+	it('stops before the store probe if metadata authority alone expires', async () => {
+		let active = true;
+		const f = mailboxStep(() => active);
+		f.committed.mockImplementationOnce(() => { active = false; });
+		await expect(f.step()).resolves.toMatchObject(checkpoint);
+		expect(f.controller.signal.aborted).toBe(false);
+		expect(f.isOpen).not.toHaveBeenCalled();
+		expect(f.release).not.toHaveBeenCalled();
+		expect((await f.job())?.checkpoint?.cursor).toBe(checkpoint.cursor);
+	});
+
+	it('releases the active lease after a committed step', async () => {
+		const f = mailboxStep();
+		await expect(f.step()).resolves.toMatchObject(checkpoint);
+		expect(f.release).toHaveBeenCalledExactlyOnceWith('sync-mail:42', expect.any(String));
+		expect((await f.job())?.leaseOwner).toBeNull();
+	});
+
+	it.each(['open', 'release'])('surfaces a genuine %s failure while still authorized', async stage => {
+		const f = mailboxStep();
+		const failure = new Error('storage unavailable');
+		if (stage === 'open') f.isOpen.mockRejectedValueOnce(failure);
+		else f.release.mockRejectedValueOnce(failure);
+		await expect(f.step()).rejects.toBe(failure);
+		expect(f.release).toHaveBeenCalledTimes(stage === 'open' ? 0 : 1);
+		expect((await f.job())?.checkpoint?.cursor).toBe(checkpoint.cursor);
+	});
+});
 
 describe('native mailbox pages', () => {
 	it('does not acknowledge a wakeup before its real metadata page and checkpoint commit', async () => {

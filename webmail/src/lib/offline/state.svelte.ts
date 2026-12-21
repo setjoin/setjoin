@@ -5,8 +5,11 @@
 // Class upgraded from a plain $state object (Task 14) to add the full gate
 // (featureEnabled + capsAllowed + nativeAvailable), lock arc, aria-live channel,
 // and auto-merge quiet confirmation (UI-UX-PRO-MAX 2026-06-23).
+import { untrack } from 'svelte';
+import { get } from 'svelte/store';
 import { isOfflineAvailable } from './store';
-import { listSyncIssues } from './reconcile';
+import { personalIssueView, personalLease, readPersonalIssues, setMailLock } from './personalSession';
+import type { PersonalLease } from './personalQueue';
 
 export type LockState = 'unlocked' | 'locked' | 'unlocking' | 'failed' | 'cancelled';
 export type SyncPhase = 'idle' | 'provisioning' | 'syncing' | 'stale' | 'error';
@@ -21,16 +24,31 @@ type LiveKey =
 	| 'offline.live.unlock_failed'
 	| 'offline.live.relocked'
 	| 'offline.live.blocked'
+	| 'offline.live.issue_queued'
 	| 'offline.live.automerged'
 	| 'offline.live.automerged_plural';
 
 class OfflineState {
 	// --- Gate ---
-	featureEnabled = $state(false);
-	capsAllowed = $state(false); // caps.offline.allowed — absent (false) until #2a
+	#featureEnabled = $state(false);
+	#capsAllowed = $state(false);
+	get featureEnabled() { return this.#featureEnabled; }
+	set featureEnabled(value: boolean) {
+		this.#featureEnabled = value;
+		if (!value) untrack(() => this.resetIssueCount());
+	}
+	get capsAllowed() { return this.#capsAllowed; }
+	set capsAllowed(value: boolean) {
+		this.#capsAllowed = value;
+		if (!value) untrack(() => this.resetIssueCount());
+	}
 	workOffline = $state(false);
 	watermarkEnabled = $state(false); // caps.offline.watermark — MAM tiled overlay in native shell
 	syncIssueCount = $state(0);
+	issueScan = $state<'idle' | 'ready' | 'incomplete' | 'unavailable'>('idle');
+	issueOwner = $state.raw<PersonalLease | null>(null);
+	private issueTicket = 0;
+	private stopIssueWatch?: () => void;
 
 	// nativeAvailable: computed once at construction (module is fresh-imported per
 	// test via vi.resetModules(); no need to re-check window mid-session).
@@ -77,7 +95,10 @@ class OfflineState {
 
 	setWorkOffline(v: boolean) { this.workOffline = v; }
 
-	setLockState(s: LockState) { this.lockState = s; }
+	setLockState(s: LockState) {
+		this.lockState = s;
+		setMailLock(s !== 'unlocked');
+	}
 
 	setSyncPhase(p: SyncPhase) {
 		const wasSyncing = this.syncPhase === 'syncing' || this.syncPhase === 'provisioning';
@@ -113,10 +134,62 @@ class OfflineState {
 		);
 	}
 
-	async refreshIssueCount(): Promise<void> {
-		const prev = this.syncIssueCount;
-		this.syncIssueCount = (await listSyncIssues()).length;
-		if (this.syncIssueCount > prev) this.announce('offline.live.blocked');
+	// Both components pass reactive store values. Reading them only via get()
+	// here would miss changes to the active lease or delegated mailbox.
+	visibleIssueLease(lease: PersonalLease | null, view: number | null): PersonalLease | null {
+		return view !== null && this.controlsActive && this.lockState === 'unlocked' &&
+			lease?.isCurrent() ? lease : null;
+	}
+
+	// An issue notice can outlive the Inbox. Watch only for the lifetime of
+	// its owner and never keep a queued/blocked notice across an authority gap.
+	private bindIssueOwner(lease: PersonalLease): boolean {
+		const view = get(personalIssueView);
+		if (this.visibleIssueLease(get(personalLease), view) !== lease) return false;
+		if (this.issueOwner === lease) return true;
+		this.resetIssueCount();
+		this.issueOwner = lease;
+		const retire = () => untrack(() => {
+			if (this.issueOwner === lease) this.resetIssueCount();
+		});
+		const stopLease = personalLease.subscribe(next => { if (next !== lease) retire(); });
+		const stopView = personalIssueView.subscribe(next => { if (next !== view) retire(); });
+		this.stopIssueWatch = () => { stopLease(); stopView(); };
+		return true;
+	}
+
+	announceIssueQueued(lease: PersonalLease): void {
+		if (this.bindIssueOwner(lease)) this.announce('offline.live.issue_queued');
+	}
+
+	resetIssueCount(): void {
+		this.issueTicket++;
+		this.stopIssueWatch?.();
+		this.stopIssueWatch = undefined;
+		this.issueOwner = null;
+		this.syncIssueCount = 0;
+		this.issueScan = 'idle';
+		if (this.liveMessage === 'offline.live.blocked' || this.liveMessage === 'offline.live.issue_queued') {
+			this.liveMessage = '';
+			this.liveParams = undefined;
+		}
+	}
+
+	async refreshIssueCount(lease: PersonalLease, visible: () => boolean): Promise<void> {
+		const ticket = ++this.issueTicket;
+		const current = () => visible() && ticket === this.issueTicket && lease.isCurrent();
+		try {
+			const result = await readPersonalIssues(lease, current);
+			if (!current() || !this.bindIssueOwner(lease)) return;
+			const prior = this.syncIssueCount;
+			this.syncIssueCount = result.rows.length;
+			this.issueScan = result.incomplete ? 'incomplete' : 'ready';
+			if (this.syncIssueCount > prior) this.announce('offline.live.blocked');
+		} catch {
+			if (!current() || !this.bindIssueOwner(lease)) return;
+			this.syncIssueCount = 0;
+			this.issueScan = 'unavailable';
+		}
 	}
 }
 

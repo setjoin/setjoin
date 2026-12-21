@@ -1,10 +1,16 @@
 import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
+import { setImmediate as drainMicrotasks } from 'node:timers/promises';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { getOrCreateDpopKey, resetDpopKey } from '$lib/auth/dpop';
+import { get } from 'svelte/store';
+import { touRemediation } from '$lib/stores/touRemediation';
 import { DEFAULT_TIMEOUT_MS } from '$lib/http';
 import { installWipeHandler, installCapsHandler } from './wipe';
 import { __handleRawMessage } from '../jmap/websocket';
 import { offline } from './state.svelte';
+import { jmapSession } from '../stores/session';
+import type { JmapSession } from '../types/jmap';
+import { endMailLogin, rotateMailCredentials, updateMailIdentity } from './personalSession';
 
 beforeEach(() => {
 	delete (window as { setjoinNative?: unknown }).setjoinNative;
@@ -37,6 +43,24 @@ async function flush() {
 }
 
 describe('offline.wipe self-wipe (offline-core mail store target)', () => {
+	it('rejects a stale handler after a member switch and accepts the next login’s targeted wipe', async () => {
+		const wipe = nativeBridge(1);
+		const oldLogout = vi.fn();
+		const newLogout = vi.fn();
+		const payload = JSON.stringify({ type: 'offline.wipe', deviceId: 1 });
+		const removeOld = installWipeHandler({ logout: oldLogout });
+		__handleRawMessage(payload);
+		endMailLogin();
+		await flush();
+		expect(wipe).not.toHaveBeenCalled();
+		expect(oldLogout).not.toHaveBeenCalled();
+		removeOld();
+		const removeNew = installWipeHandler({ logout: newLogout });
+		__handleRawMessage(payload);
+		await vi.waitFor(() => expect(newLogout).toHaveBeenCalledOnce());
+		expect(wipe).toHaveBeenCalledOnce();
+		removeNew();
+	});
 	it('wipes + logs out when the push targets THIS device (deviceId matches own device_id)', async () => {
 		const wipe = nativeBridge(1);
 		const logout = vi.fn();
@@ -193,6 +217,99 @@ describe('offline.wipe self-wipe (offline-core mail store target)', () => {
 });
 
 describe('installCapsHandler: capsChanged → offline state', () => {
+	const origin = 'https://paired.example.test';
+	const profile = { userId: 11, email: 'personal@example.test', accountType: 'member', hasMailbox: true } as const;
+	const prefs = { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' };
+	function discovery(watermark?: boolean): JmapSession {
+		return {
+			state: 'synthetic', username: profile.email, apiUrl: origin + '/jmap',
+			downloadUrl: '', uploadUrl: '', eventSourceUrl: '', capabilities: {},
+			primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+			accounts: { '41': { name: profile.email, isPersonal: true, accountCapabilities: {} } },
+			effectiveCapabilities: { apps: { mail: true }, features: {}, offline: {
+				allowed: true, watermark, approvalState: 'approved', maxOfflineDays: 30,
+				wipeOnLogout: 'admin_default', requireApproval: false,
+				syncQoS: { schemaVersion: 1, backgroundAllowed: true,
+					requested: { ...prefs, backgroundSyncEnabled: true }, effective: prefs }
+			} }
+		};
+	}
+	function admit() {
+		vi.stubGlobal('location', new URL(origin));
+		vi.stubGlobal('setjoinNative', {
+			version: 2, capabilities: ['mailDb', 'vault', 'attachmentCache'],
+			vault: { version: 2 }, db: { transactionBatch: vi.fn(), migrateStore: vi.fn() },
+			attachmentTransfer: { context: async () => ({ origin }) }
+		});
+		updateMailIdentity(profile, true, false);
+		jmapSession.set(discovery());
+		onTestFinished(() => { endMailLogin(); vi.unstubAllGlobals(); });
+	}
+
+	it('does not apply delayed caps or a watermark to a replacement user', async () => {
+		admit();
+		const pending = Promise.withResolvers<Response>();
+		const load = vi.fn(() => pending.promise);
+		const dispose = installCapsHandler({ fetch: load });
+		await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+		updateMailIdentity({ ...profile, userId: 22 }, true, false);
+		pending.resolve(Response.json(discovery(true)));
+		await pending.promise;
+		await new Promise<void>(resolve => queueMicrotask(resolve));
+		expect(offline.capsAllowed).toBe(false);
+		expect(offline.watermarkEnabled).toBe(false);
+		dispose();
+	});
+
+	it('keeps a mismatched primary closed even when the response advertises an allowed policy', async () => {
+		admit();
+		const wrong = discovery(true);
+		wrong.primaryAccounts['urn:ietf:params:jmap:mail'] = '42';
+		const load = vi.fn(async () => Response.json(wrong));
+		const dispose = installCapsHandler({ fetch: load });
+		await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+		expect(offline.capsAllowed).toBe(false);
+		expect(offline.watermarkEnabled).toBe(false);
+		dispose();
+	});
+
+	it('replaces a valid paired preflight interrupted by rotation before the first request', async () => {
+		admit();
+		const first = Promise.withResolvers<{ origin: string }>();
+		const context = vi.fn(async () => ({ origin })).mockReturnValueOnce(first.promise);
+		Object.assign(window.setjoinNative!.attachmentTransfer!, { context });
+		const load = vi.fn(async () => Response.json(discovery(true)));
+		onTestFinished(installCapsHandler({ fetch: load }));
+		expect(context).toHaveBeenCalledOnce();
+		expect(load).not.toHaveBeenCalled();
+		rotateMailCredentials();
+		first.resolve({ origin });
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
+		expect(load).toHaveBeenCalledOnce();
+		expect(context).toHaveBeenCalledTimes(3);
+		expect(offline.watermarkEnabled).toBe(true);
+	});
+
+	it.each([200, 403])('does not replay a %s response after dispatch and credential rotation', async status => {
+		admit();
+		const pending = Promise.withResolvers<Response>();
+		const load = vi.fn(async () => Response.json(discovery(false))).mockReturnValueOnce(pending.promise);
+		onTestFinished(installCapsHandler({ fetch: load }));
+		await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+		rotateMailCredentials();
+		const response = Response.json(discovery(true), { status });
+		const read = vi.spyOn(response, 'json');
+		pending.resolve(response);
+		await drainMicrotasks();
+		expect(load).toHaveBeenCalledOnce();
+		expect(read).not.toHaveBeenCalled();
+		expect(offline.capsAllowed || offline.watermarkEnabled).toBe(false);
+		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(offline.watermarkEnabled).toBe(false);
+	});
+
 	it('does not probe caps in a plain browser without the native offline store', async () => {
 		const mockFetch = vi.fn();
 		const off = installCapsHandler({ fetch: mockFetch as unknown as typeof fetch });
@@ -202,19 +319,14 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 	});
 
 	it('bootstraps watermark + allowed from initial caps fetch on mount (not just on push)', async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			json: async () => ({ effectiveCapabilities: { offline: {
-				allowed: true, watermark: true, approvalState: 'approved',
-				maxOfflineDays: 30, wipeOnLogout: 'admin_default', requireApproval: false,
-			} } }),
-		});
+		admit();
+		const mockFetch = vi.fn().mockResolvedValue(Response.json(discovery(true)));
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		// No push fired — bootstrap fetch should have applied caps immediately.
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
 		expect(offline.watermarkEnabled).toBe(true);
 		expect(offline.capsAllowed).toBe(true);
 		expect(mockFetch).toHaveBeenCalledOnce(); // one call on mount, before any push
@@ -223,53 +335,199 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 	});
 
 	it('applies allowed + watermark from caps payload on capsChanged', async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			json: async () => ({ effectiveCapabilities: { offline: {
-				allowed: true, watermark: true, approvalState: 'approved',
-				maxOfflineDays: 30, wipeOnLogout: 'admin_default', requireApproval: false,
-			} } }),
-		});
+		admit();
+		const mockFetch = vi.fn().mockResolvedValue(Response.json(discovery(true)));
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
 		// flush the async subscribeControl handler
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
 		expect(offline.capsAllowed).toBe(true);
 		expect(offline.watermarkEnabled).toBe(true);
 		off();
 	});
 
 	it('sets watermarkEnabled false when watermark field absent', async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			json: async () => ({ effectiveCapabilities: { offline: {
-				allowed: true, approvalState: 'approved',
-				maxOfflineDays: 7, wipeOnLogout: 'never', requireApproval: false,
-			} } }),
-		});
+		admit();
+		const mockFetch = vi.fn().mockResolvedValue(Response.json(discovery()));
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
 		expect(offline.watermarkEnabled).toBe(false);
 		off();
 	});
 
 	it('ignores a non-ok response (best-effort, state unchanged)', async () => {
+		admit();
 		const mockFetch = vi.fn().mockResolvedValue({ ok: false });
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(mockFetch).toHaveBeenCalled());
 		expect(offline.capsAllowed).toBe(false);
 		expect(offline.watermarkEnabled).toBe(false);
 		off();
+	});
+});
+
+// #756. Only an explicit, verified target may reach native cleanup. Once
+// matched, teardown can retire credentials without releasing the wipe fence.
+describe('verified wipe ownership', () => {
+	const profile = { email: 'one@example.test', userId: 7, accountType: 'member', hasMailbox: true } as const;
+	const emit = (deviceId: unknown = 7) => __handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId }));
+	beforeEach(() => {
+		updateMailIdentity(profile, true, false);
+		onTestFinished(endMailLogin);
+	});
+
+	it.each(['7', null, 0, -7, 7.5, Number.MAX_SAFE_INTEGER + 1, {}, []].map(id => ({ id })))(
+		'does not expand an invalid target into an account wipe, case %#', async ({ id }) => {
+			const wipe = nativeBridge(typeof id === 'number' ? id : 7);
+			const logout = vi.fn();
+			const beforeWipe = vi.fn();
+			onTestFinished(installWipeHandler({ logout, beforeWipe }));
+			emit(id);
+			await drainMicrotasks();
+			expect(beforeWipe).not.toHaveBeenCalled();
+			expect(wipe).not.toHaveBeenCalled();
+			expect(logout).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each(['07', '+7', '7 ', ' 7', '0x7', '7.0', '7e0'])('rejects noncanonical device identity %s', async raw => {
+		const wipe = nativeBridge(7);
+		vi.spyOn(window.setjoinNative!.secureStore, 'get').mockResolvedValue(raw);
+		const logout = vi.fn();
+		onTestFinished(installWipeHandler({ logout }));
+		emit();
+		await drainMicrotasks();
+		expect(wipe).not.toHaveBeenCalled();
+		expect(logout).not.toHaveBeenCalled();
+	});
+
+	it('rejects a disposed listener during secure-store matching, without invalidating its replacement', async () => {
+		const wipe = nativeBridge(7);
+		const pending = Promise.withResolvers<string>();
+		vi.spyOn(window.setjoinNative!.secureStore, 'get').mockReturnValueOnce(pending.promise);
+		const logout = vi.fn();
+		const off = installWipeHandler({ logout });
+		emit();
+		off();
+		const replacement = vi.fn();
+		onTestFinished(installWipeHandler({ logout: replacement }));
+		pending.resolve('7');
+		await drainMicrotasks();
+		expect(logout).not.toHaveBeenCalled();
+		expect(wipe).not.toHaveBeenCalled();
+		emit();
+		await vi.waitFor(() => expect(replacement).toHaveBeenCalledOnce());
+		expect(wipe).toHaveBeenCalledExactlyOnceWith('mail');
+	});
+
+	it.each(['disposed', 'logout', 'same member', 'guest', 'impersonation', 'offline', 'no mailbox',
+		'bridge', 'device', 'method', 'capability'])('retains only the verified target after %s', async reason => {
+		const gate = Promise.withResolvers<void>();
+		const release = vi.fn();
+		const beforeWipe = vi.fn(async () => { await gate.promise; return release; });
+		const logout = vi.fn();
+		const postAck = vi.fn(async () => {});
+		const wipe = nativeBridge(7);
+		const initial = window.setjoinNative!;
+		const off = installWipeHandler({ logout, postAck, beforeWipe });
+		onTestFinished(off);
+		emit();
+		await vi.waitFor(() => expect(beforeWipe).toHaveBeenCalledOnce());
+		expect(wipe).not.toHaveBeenCalled();
+		expect(release).not.toHaveBeenCalled();
+		off();
+		const other = vi.fn();
+		if (reason === 'logout') {
+			endMailLogin();
+			endMailLogin();
+		} else if (reason === 'same member') updateMailIdentity(profile, true, false);
+		else if (reason === 'guest') updateMailIdentity({ ...profile, accountType: 'guest' }, true, false);
+		else if (reason === 'impersonation') updateMailIdentity(profile, true, true);
+		else if (reason === 'offline') updateMailIdentity(profile, false, false);
+		else if (reason === 'no mailbox') updateMailIdentity({ ...profile, hasMailbox: false }, true, false);
+		else if (reason === 'bridge') nativeBridge(7, other);
+		else if (reason === 'device') vi.spyOn(initial.secureStore, 'get').mockResolvedValue('8');
+		else if (reason === 'method') initial.db!.wipe = other;
+		else if (reason === 'capability') Object.assign(initial, { capabilities: ['secureStore'] });
+		const replacementLogout = vi.fn();
+		onTestFinished(installWipeHandler({ logout: replacementLogout }));
+		gate.resolve();
+		await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+		expect(other).not.toHaveBeenCalled();
+		expect(replacementLogout).not.toHaveBeenCalled();
+		const matched = reason === 'disposed' || reason === 'logout';
+		expect(wipe).toHaveBeenCalledTimes(matched ? 1 : 0);
+		if (matched) expect(wipe.mock.invocationCallOrder[0]).toBeLessThan(release.mock.invocationCallOrder[0]);
+		expect(postAck).toHaveBeenCalledTimes(reason === 'disposed' ? 1 : 0);
+		if (reason === 'disposed') expect(postAck).toHaveBeenCalledWith(7);
+		expect(logout).toHaveBeenCalledTimes(['disposed', 'bridge', 'device', 'method', 'capability'].includes(reason) ? 1 : 0);
+	});
+
+	it.each(['failed', 'no database', 'capability'])('does not acknowledge a clear with %s', async mode => {
+		const wipe = nativeBridge(7);
+		if (mode === 'failed') wipe.mockRejectedValueOnce(new Error('refused'));
+		if (mode === 'no database') delete window.setjoinNative!.db;
+		if (mode === 'capability') Object.assign(window.setjoinNative!, { capabilities: ['secureStore'] });
+		const logout = vi.fn();
+		const postAck = vi.fn(async () => {});
+		onTestFinished(installWipeHandler({ logout, postAck }));
+		emit();
+		await vi.waitFor(() => expect(logout).toHaveBeenCalledOnce());
+		expect(wipe).toHaveBeenCalledTimes(mode === 'failed' ? 1 : 0);
+		expect(postAck).not.toHaveBeenCalled();
+	});
+
+	it.each([false, true])('binds delayed keepalive signing across teardown, successor = %s', async successor => {
+		const key = await getOrCreateDpopKey();
+		onTestFinished(resetDpopKey);
+		const signing = Promise.withResolvers<string>();
+		const signer = vi.spyOn(key, 'sign').mockReturnValueOnce(signing.promise);
+		onTestFinished(() => signer.mockRestore());
+		const request = stubFetchRoutes([['/api/offline/wipe-ack', {}]]);
+		const wipe = nativeBridge(7);
+		const logout = vi.fn(endMailLogin);
+		onTestFinished(installWipeHandler({ logout }));
+		emit();
+		await vi.waitFor(() => expect(signer).toHaveBeenCalledOnce());
+		expect(logout).toHaveBeenCalledOnce();
+		expect(wipe).toHaveBeenCalledOnce();
+		if (successor) updateMailIdentity(profile, true, false);
+		signing.resolve('fixture-proof');
+		await drainMicrotasks();
+		expect(request).toHaveBeenCalledTimes(successor ? 0 : 1);
+		if (!successor) expect(new Headers(request.mock.calls[0][1]?.headers).get('DPoP')).toBe('fixture-proof');
+	});
+
+	it.each([401, 403])('never recovers credentials or presents remediation on a terminal %s', async status => {
+		await getOrCreateDpopKey();
+		onTestFinished(resetDpopKey);
+		nativeBridge(7);
+		const request = vi.fn(async () => Response.json(status === 401
+			? { code: 'dpop_admission' } : { remediation: 'terms', remediation_tou_id: 42 }, { status }));
+		vi.stubGlobal('fetch', request);
+		touRemediation.set({ pending: false });
+		onTestFinished(() => touRemediation.set({ pending: false }));
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		onTestFinished(() => error.mockRestore());
+		const logout = vi.fn(endMailLogin);
+		onTestFinished(installWipeHandler({ logout }));
+		emit();
+		await vi.waitFor(() => expect(error).toHaveBeenCalledWith(
+			'offline wipe: server ack failed (wipe_acked_at not set)', expect.objectContaining({ status })
+		));
+		expect(logout).toHaveBeenCalledOnce();
+		expect(request).toHaveBeenCalledOnce();
+		expect(get(touRemediation)).toEqual({ pending: false });
 	});
 });
