@@ -100,24 +100,48 @@ export function createdItem(
 	return item;
 }
 
-// An editor can unmount while its operation is still in flight. Retain only
-// the operation key and login ticket, never message text or recipients.
-const active = new SvelteMap<string, Current>();
+// A window, its draft and the staged message can all identify the same
+// outstanding operation. Never retain the editor, message text or recipients.
+type SendState = 'sending' | 'saving' | 'queued' | 'unknown' | 'draft';
+type Ticket = { current: Current; state: SendState };
+const active = new SvelteMap<string, Ticket>();
 
-export function sendBlocked(key: string): boolean {
-	return active.get(key)?.() === true;
+export function sendState(key: string): SendState | null {
+	const ticket = active.get(key);
+	return ticket?.current() ? ticket.state : null;
 }
 
-export function beginSend(key: string) {
-	for (const [id, valid] of active) if (!valid()) active.delete(id);
-	if (sendBlocked(key)) return null;
+export function sendBlocked(key: string): boolean {
+	return sendState(key) !== null;
+}
+
+export function beginSend(key: string, aliases: readonly string[] = [], state: 'sending' | 'saving' = 'sending') {
+	for (const [id, entry] of active) if (!entry.current()) active.delete(id);
+	const keys = new Set([key, ...aliases]);
+	for (const id of keys) if (sendBlocked(id)) return null;
 	const current = captureMailLogin();
 	if (!current()) return null;
-	active.set(key, current);
-	return (outcome: ReplyOutcome) => {
-		if (active.get(key) !== current) return;
-		// A queued or uncertain delivery cannot be retried by a second click
-		// or by reopening this same draft in the same login.
-		if (outcome !== 'queued' && outcome !== 'unknown') active.delete(key);
+	const ticket = { current, state };
+	for (const id of keys) active.set(id, ticket);
+
+	const addAlias = (id: string) => {
+		if (!current() || active.get(key) !== ticket) throw new MailWriteIssue('stale');
+		if (keys.has(id)) return;
+		if (sendBlocked(id)) throw new MailWriteIssue('busy');
+		keys.add(id);
+		active.set(id, ticket);
 	};
+	const finish = (outcome: ReplyOutcome | 'saved') => {
+		// Publish one immutable result so even a reopened editor observes it.
+		// Draft-only quick replies have no server draft to guard on reopen.
+		const pending: Ticket | null = current() &&
+			(outcome === 'queued' || outcome === 'unknown' || (outcome === 'draft' && keys.size > 1))
+			? { current, state: outcome } : null;
+		for (const id of keys) {
+			if (active.get(id) !== ticket) continue;
+			if (pending) active.set(id, pending);
+			else active.delete(id);
+		}
+	};
+	return Object.assign(finish, { addAlias });
 }

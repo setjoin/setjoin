@@ -12,7 +12,7 @@ import { composeStore } from '$lib/stores/compose';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 import { recordSend, suggestRecipients } from '$lib/utils/contactRanking';
-import { assistComplete, emailGet, emailSubmissionCancel, mailboxGet } from '$lib/jmap/client';
+import { assistComplete, emailGet, emailSubmissionCancel, jmapCall, mailboxGet } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import { get } from 'svelte/store';
@@ -55,6 +55,7 @@ vi.mock('$lib/jmap/client', async (orig) => {
 		...actual,
 		loadSession: vi.fn(async () => ({})),
 		mailboxGet: vi.fn(async () => [{ id: 'drafts-mb', role: 'drafts', name: 'Drafts' }]),
+		jmapCall: vi.fn(),
 		emailGet: vi.fn(async () => []),
 		galSearch: vi.fn(async () => []),
 		uploadBlob: vi.fn(async () => ({ blobId: 'b1', size: 1 })),
@@ -132,6 +133,8 @@ describe('ComposeScreen', () => {
 	});
 
 	afterEach(() => {
+		// Different tests use the same synthetic server IDs in separate logins.
+		endMailLogin();
 		user.set(null);
 	});
 
@@ -252,7 +255,7 @@ describe('ComposeScreen', () => {
 		}
 	});
 
-	describe('personal draft re-entry across submission', () => {
+	describe('draft ownership across save and submission', () => {
 		const member = { email: 'alice@test.local', userId: 19, accountType: 'member', hasMailbox: true } as const;
 		const originalSet = emailSetMock.getMockImplementation()!;
 		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;
@@ -279,11 +282,11 @@ describe('ComposeScreen', () => {
 			unmount?.();
 			unmount = undefined;
 			closeCompose();
-			endMailLogin();
 			receipt.resolve({ kind: 'unknown' });
 			vi.useRealTimers();
 			emailSetMock.mockReset().mockImplementation(originalSet);
 			emailSubmissionSetMock.mockReset().mockImplementation(originalSubmit);
+			vi.mocked(jmapCall).mockReset();
 			clearToasts();
 		});
 
@@ -337,6 +340,97 @@ describe('ComposeScreen', () => {
 			expect(staged).toBe('stage-1');
 			return { saved: saved!, staged };
 		}
+
+		describe('From selection', () => {
+			const from = () => screen.getByLabelText('From');
+			const select = (value: string) => fireEvent.change(from(), { target: { value } });
+			const edit = (value: string) => fireEvent.input(subject(), { target: { value } });
+
+			beforeEach(() => {
+				getDelegatedAccountsMock.mockResolvedValue([{
+					id: '9200', name: 'team@example.test', isReadOnly: false,
+					grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+				}]);
+			});
+
+			it('never saves or cleans an existing personal draft in the shared mailbox', async () => {
+				await mount('personal-first');
+				await advance();
+				expect(screen.getByRole('option', { name: 'team@example.test' })).toBeInTheDocument();
+				await select('s:9200:as');
+				await edit('Keep this personal');
+				await advance(5000);
+				expect(emailSetMock.mock.calls.map(call => call[3])).toEqual([null, null]);
+				expect(emailSetMock.mock.calls[0][0]?.['draft-1']).toMatchObject({ subject: 'Keep this personal' });
+				expect(emailSetMock.mock.calls[1][2]).toEqual(['personal-first']);
+				expect(from()).toHaveValue('own');
+				expect(jmapCall).not.toHaveBeenCalled();
+			});
+
+			it.each(['own', 'alias'])('keeps a shared lease in its mailbox when selecting %s', async (choice) => {
+				await mount();
+				await advance();
+				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
+				await select('s:9200:as');
+				expect(from()).toHaveValue('s:9200:as');
+				const session = {
+					id: 'shared-session', messageId: 'saved-1', receivedAt: '2030-01-01T00:00:00Z',
+					contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
+				};
+				const next = { ...session, messageId: 'saved-2', contentRevision: '2' };
+				vi.mocked(emailGet).mockResolvedValueOnce([{
+					id: session.messageId, receivedAt: session.receivedAt, mailboxIds: {},
+				}]);
+				vi.mocked(jmapCall)
+					.mockResolvedValueOnce({ methodResponses: [['MailDraft/open', session, 'open']] })
+					.mockResolvedValueOnce({ methodResponses: [['MailDraft/replace', next, 'replace']] });
+				await edit('New shared draft');
+				await advance(5000);
+				expect(vi.mocked(jmapCall).mock.calls[0][0][0]).toMatchObject([
+					'MailDraft/open', { accountId: '9200', messageId: session.messageId }, expect.any(String),
+				]);
+				await select(choice === 'own' ? 'own' : alias.value);
+				await edit('Keep this shared');
+				await advance(5000);
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
+				expect(from()).toHaveValue(choice === 'own' ? 's:9200:as' : alias.value);
+				expect(vi.mocked(jmapCall).mock.calls[1][0][0]).toMatchObject([
+					'MailDraft/replace', {
+						accountId: '9200', id: session.id, expectedEpoch: '1', baseRevision: '1',
+						draft: { subject: 'Keep this shared', from: [{ email: choice === 'own' ? 'team@example.test' : 'sales@example.test' }] },
+					}, expect.any(String),
+				]);
+				expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe(next.messageId);
+			});
+
+			it.each(['saving', 'sending'])('keeps a new personal message in one mailbox while %s', async (phase) => {
+				await mount();
+				await advance();
+				const save = deferred<JmapMethodResponse>();
+				await edit('Stay personal');
+				if (phase === 'saving') {
+					emailSetMock.mockReturnValueOnce(save.promise);
+					await advance(5000);
+				} else {
+					await fireEvent.click(send());
+					await advance();
+					expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+				}
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock.mock.calls[0][3]).toBeNull();
+				await select('s:9200:as');
+				save.resolve({ created: { 'draft-1': { id: 'saved-1' } } });
+				receipt.resolve({ kind: 'queued', operation: 'submission', offline: true });
+				await advance();
+				expect(from()).toHaveValue('own');
+				if (phase === 'saving') expect(composeStore.collectLiveSnapshots()[0].editingDraftId).toBe('saved-1');
+				else expect(screen.getByText(t('mail.submission_queued'))).toBeVisible();
+				await select('s:9200:as');
+				expect(from()).toHaveValue('own');
+				expect(emailSetMock).toHaveBeenCalledOnce();
+			});
+		});
 
 		it.each([
 			['saved', 'pending', 'compose.sending'],

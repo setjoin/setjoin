@@ -459,6 +459,7 @@ export class ComposeStore {
 		scheduleMode: string,
 		undoWindowSeconds: number,
 		allowed: Current = () => true,
+		trackDraft?: (id: string) => void,
 	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
 		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
 		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
@@ -485,6 +486,8 @@ export class ComposeStore {
 				staged = emailId;
 			}
 
+			// A second window can open this server ID while submission is in flight.
+			trackDraft?.(emailId);
 			const submission = this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds);
 			let held = false;
 			try {
@@ -500,12 +503,8 @@ export class ComposeStore {
 				if (!sent.kind) throw new MailWriteIssue('unavailable');
 				if (sent.kind !== 'online') throw new MailWriteIssue('unknown');
 				checkAccount(sent.response, account);
-				const rejection = sent.response.notCreated?.['sub-1'];
-				if (rejection && (Object.keys(sent.response.created ?? {}).length ||
-					Object.keys(sent.response.notCreated ?? {}).length !== 1)) throw new MailWriteIssue('unknown');
-				if (rejection && (typeof rejection.type !== 'string' || !rejection.type)) throw new MailWriteIssue('unknown');
-				if (rejection) throw new SubmissionMarkerError(rejection.type, rejection.addresses);
-				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission');
+				const receipt = createdItem(sent.response, 'sub-1', 'Unconfirmed submission',
+					entry => new SubmissionMarkerError(entry.type, entry.addresses));
 				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
 				held = receipt.heldForApproval === true;
 			} catch (error) {
@@ -1054,7 +1053,12 @@ export class ComposeStore {
 	// handle (to read the current body) + userEmail (the from-fallback, a component
 	// $derived off the auth store) as params, so the store stays decoupled from the
 	// editor ref and the auth store. Banners are just state the view reads.
-	async saveDraft(editor: EditorHandle | null, userEmail = '', allowed: Current = () => true) {
+	async saveDraft(
+		editor: EditorHandle | null,
+		userEmail = '',
+		allowed: Current = () => true,
+		trackDraft?: (id: string) => void,
+	) {
 		if (!this.subject && !this.getBodyText(editor) && !this.to) return;
 		if (this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
 			this.sharedDraftReadOnly || !allowed()) return;
@@ -1070,6 +1074,7 @@ export class ComposeStore {
 			const msg = this.buildMsg(editor, userEmail);
 			if (account && this.sharedDraftsEnabled && shared) {
 				const next = await mailDraftReplace({ accountId: account, session: shared, draft: msg });
+				trackDraft?.(next.messageId);
 				setDraft(next.messageId, next);
 			} else {
 				// Never queue a destroy-before-create replacement. Only a proven
@@ -1080,6 +1085,7 @@ export class ComposeStore {
 				if (result.kind !== 'online') throw new MailWriteIssue('unavailable');
 				checkAccount(result.response, account);
 				const id = createdItem(result.response, 'draft-1', 'Failed to save draft').id;
+				trackDraft?.(id);
 				let session: MailDraftSession | null = null;
 				if (account && this.sharedDraftsEnabled) {
 					const [created] = await emailGet([id], ['id', 'receivedAt'], undefined, account);

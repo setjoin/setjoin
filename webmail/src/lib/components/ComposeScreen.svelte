@@ -7,7 +7,7 @@
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
 	import { captureMailLogin } from '$lib/offline/personalSession';
-	import { beginSend, MailWriteIssue, sendBlocked, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
+	import { beginSend, MailWriteIssue, sendState, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
@@ -75,8 +75,26 @@
 	let revision = 0;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
-	let operationKey = $derived(JSON.stringify(['compose', compose.sharedAccountId, session?.opts.draftId ?? session?.id]));
-	let writeBlocked = $derived(sending || compose.draftSaving || !!compose.pendingDelivery || sendBlocked(operationKey));
+	// Keep the window identity stable through edits. Server IDs are scoped to
+	// their mailbox and can be opened independently in another compose window.
+	const draftKey = (account: string | null, id: string) => JSON.stringify(['compose-draft', account, id]);
+	let editorKey = $derived(JSON.stringify(['compose-editor', session?.id]));
+	let initialDraftKey = $state<string | null>(null);
+	let draftKeys = $derived.by(() => {
+		const keys = initialDraftKey ? [initialDraftKey] : [];
+		for (const id of [compose.editingDraftId, compose.sharedDraftSession?.messageId, compose.pendingStageId]) {
+			if (id) keys.push(draftKey(compose.sharedAccountId, id));
+		}
+		return keys;
+	});
+	let writeState = $derived.by(() => {
+		for (const key of [editorKey, ...draftKeys]) {
+			const state = sendState(key);
+			if (state) return state;
+		}
+		return compose.pendingDelivery;
+	});
+	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
 	let sent = $state(false);
@@ -408,6 +426,7 @@
 		compose.galError = false;
 		sent = false;
 		compose.editingDraftId = opts.draftId ?? null;
+		initialDraftKey = opts.draftId ? draftKey(sharedId, opts.draftId) : null;
 		showMore = false;
 		scheduleMode = 'now';
 		compose.sendTags = [];
@@ -813,14 +832,21 @@
 		sent = false;
 	}
 
+	function beginWrite(phase: 'saving' | 'sending') {
+		const account = compose.sharedAccountId;
+		const finish = beginSend(editorKey, draftKeys, phase);
+		if (!finish) return null;
+		return { finish, trackDraft: (id: string) => finish.addAlias(draftKey(account, id)) };
+	}
+
 	async function saveDraft(current = captureEditor()) {
 		if (writeBlocked || !current()) return;
-		const finish = beginSend(operationKey);
-		if (!finish) return;
+		const write = beginWrite('saving');
+		if (!write) return;
 		try {
-			await compose.saveDraft(editorRef, userEmail, current);
+			await compose.saveDraft(editorRef, userEmail, current, write.trackDraft);
 		} finally {
-			finish(compose.pendingDelivery === 'unknown' ? 'unknown' : 'failed');
+			write.finish(compose.pendingDelivery === 'unknown' ? 'unknown' : compose.draftSaved ? 'saved' : 'failed');
 		}
 	}
 
@@ -853,15 +879,17 @@
 
 		const current = captureEditor();
 		if (!current()) { error = t('compose.send_failed'); return; }
-		const finish = beginSend(operationKey);
-		if (!finish) return;
+		const write = beginWrite('sending');
+		if (!write) return;
 		const account = compose.sharedAccountId;
 		const from = compose.fromEmail;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
 		if (draftTimer) clearTimeout(draftTimer);
 		try {
-			const result = await compose.createAndSubmit(editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds, current);
+			const result = await compose.createAndSubmit(
+				editorRef, userEmail, scheduleMode, onSendUndoWindowSeconds, current, write.trackDraft,
+			);
 			if ('queued' in result) {
 				outcome = 'queued';
 				return;
@@ -940,7 +968,7 @@
 				: e instanceof MailWriteIssue && e.reason === 'unavailable' ? t('mail.write_offline')
 				: t('compose.send_failed');
 		} finally {
-			finish(outcome);
+			write.finish(outcome);
 			if (!closed) sending = false;
 		}
 	}
@@ -1002,6 +1030,7 @@
 		edited();
 		if (draftTimer) clearTimeout(draftTimer);
 		compose.resetOwnedState();
+		initialDraftKey = null;
 		mailboxError = ''; draftLoadError = ''; replyContextFailed = false;
 		showMore = false; scheduleMode = 'now';
 		showSignatureMenu = false; showTemplateMenu = false; attachmentWarningShown = false;
@@ -1220,7 +1249,7 @@
 					</div>
 				{/if}
 				{#if sent}<div class="compose-banner compose-banner--success">{t('compose.sent')}</div>{/if}
-				{#if compose.draftSaved}<div class="compose-banner compose-banner--draft">{t('compose.draftSaved')}</div>{/if}
+				{#if compose.draftSaved && !writeBlocked}<div class="compose-banner compose-banner--draft">{t('compose.draftSaved')}</div>{/if}
 				{#if compose.sharedDraftConflict}<div class="compose-banner compose-banner--error" role="alert">{t('compose.sharedDraftConflict')}</div>{/if}
 				{#if compose.sharedDraftSession}
 					<div class="compose-banner compose-banner--draft compose-shared-lease" role="status">
@@ -1501,7 +1530,7 @@
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
-						{sending ? t('compose.sending') : compose.scheduledAt ? t('compose.scheduleSend') : t('compose.send')}
+						{sending || writeState === 'sending' ? t('compose.sending') : compose.scheduledAt ? t('compose.scheduleSend') : t('compose.send')}
 					</Button>
 					{#if compose.uploading && compose.batchTotal > 0}
 						<span class="send-upload-gate" role="status">
@@ -1557,10 +1586,10 @@
 					</span>
 					<span class="send-bar-spacer"></span>
 					<span class="cp-undo-hint">{t('compose.undoHint', { n: String(onSendUndoWindowSeconds) })}</span>
-					{#if compose.pendingDelivery}
+					{#if writeState === 'queued' || writeState === 'draft' || writeState === 'unknown'}
 						<span role="status" class="send-upload-gate">
-							{compose.pendingDelivery === 'queued' ? t('mail.submission_queued')
-								: compose.pendingDelivery === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
+							{writeState === 'queued' ? t('mail.submission_queued')
+								: writeState === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
 						</span>
 					{:else if compose.draftSaveError}
 						<span class="draft-save-error" role="button" tabindex="0" onclick={() => saveDraft()} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); saveDraft(); } }}>
