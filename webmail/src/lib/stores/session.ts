@@ -1,6 +1,6 @@
 import { writable, derived, get } from 'svelte/store';
 import { httpRequest } from '$lib/http';
-import { isNative } from '$lib/native';
+import { hasCapability, isNative } from '$lib/native';
 import {
 	captureMailLogin, captureMailRequest, hasMailMember, mailLoginGeneration, pairedDiscovery
 } from '$lib/offline/personalSession';
@@ -92,7 +92,9 @@ async function discoverSession(replaceRotatedRequest: boolean): Promise<void> {
 			const res = await httpRequest('/.well-known/jmap', { loginRedirect: null });
 			return await res.json() as JmapSession;
 		};
-		const session = hasMailMember() && isNative()
+		// A shell without mail storage still needs ordinary online discovery.
+		// Only a paired discovery can issue authority to the mail cache.
+		const session = hasMailMember() && isNative() && hasCapability('mailDb')
 			? await pairedDiscovery(load, current)
 			: await load();
 		if (current() && session) jmapSession.set(session);

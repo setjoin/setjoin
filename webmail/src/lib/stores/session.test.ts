@@ -15,6 +15,7 @@ import { httpRequest } from '$lib/http';
 import type { AppId } from '$lib/types/jmap';
 
 beforeEach(() => {
+	vi.mocked(httpRequest).mockReset();
 	jmapSession.set(null);
 	sessionResolved.set(false);
 });

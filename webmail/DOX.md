@@ -1030,6 +1030,14 @@ remain separate. Plain browsers cannot queue changes. A browser-offline
 result means no local write. A submitted message, a local draft, a queued
 submission and a hold for approval require different feedback.
 
+Work Offline pauses these mail writes and replay even on a connected link.
+Turning it off does not create an extra replay request. The next authorized
+reconnect can drain pending work. A new login clears the previous manual
+choice. An online desktop without a mail database retains ordinary discovery
+but cannot receive a personal lease. A fresh replay response that denies
+the current mailbox withdraws its local authority immediately. An obsolete
+response cannot revoke a successor's authority.
+
 A successful claim changes one exact pending row to `awaiting_receipt`
 before dispatch. Only the claim winner can issue that operation. A
 correlated reply can acknowledge it, charge a definite transient failure

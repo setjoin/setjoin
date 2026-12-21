@@ -675,13 +675,21 @@ describe('personal offline mutations', () => {
 			state.setWorkOffline(false);
 		}
 		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', updated: { m: null } });
-		vi.mocked(online.emailSubmissionSet).mockResolvedValue({ accountId: '71', created: {
-			send: { id: 's', emailId: 'draft', heldForApproval: true }
-		} });
+		const held = { id: 's', emailId: 'draft', heldForApproval: true };
+		vi.mocked(online.emailSubmissionSet).mockResolvedValue({ accountId: '71', created: { send: held } });
 		await offline.replayPendingActions();
 		expect(online.emailSet).toHaveBeenCalledTimes(1);
 		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
 		expect(db._actionQueue).toHaveLength(0);
+	});
+
+	it('drops the prior login’s manual mode without starting a replay for its successor', async () => {
+		const { offline: state } = await import('$lib/offline/state.svelte');
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		state.setWorkOffline(true);
+		(lifecycle.mailLoginGeneration as Writable<number>).update(n => n + 1);
+		expect(state.workOffline).toBe(false);
+		expect(online.loadSession).not.toHaveBeenCalled();
 	});
 
 	it.each([

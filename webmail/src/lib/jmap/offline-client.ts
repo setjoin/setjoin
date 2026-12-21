@@ -11,6 +11,7 @@ import {
 } from '$lib/offline/personalQueue';
 import { classifyReceipt, rejected } from './offline-receipt';
 import { isOnline, onNetworkChange } from '$lib/offline/network';
+import { offline } from '$lib/offline/state.svelte';
 import {
 	emailSet as onlineEmailSet,
 	emailSubmissionSet as onlineEmailSubmissionSet,
@@ -165,9 +166,13 @@ function unavailable(): never {
 	throw new Error('Mail operation unavailable for this account');
 }
 
-function loginGuard(options: WriteOptions) {
+function canSend(): boolean {
+	return isOnline() && !offline.workOffline;
+}
+
+function loginGuard(options: WriteOptions, online: boolean) {
 	const login = captureMailLogin();
-	return () => login() && (options.current?.() ?? true);
+	return () => login() && (!online || canSend()) && (options.current?.() ?? true);
 }
 
 async function onlineWrite(
@@ -232,8 +237,9 @@ export async function emailSet(
 	acct?: string | null,
 	options: WriteOptions = {},
 ): Promise<MailWriteResult> {
-	const current = loginGuard(options);
-	if (isOnline()) {
+	const online = canSend();
+	const current = loginGuard(options, online);
+	if (online) {
 		return onlineWrite(current, () => onlineEmailSet(
 			create as Record<string, Partial<Email>> | null,
 			update as Record<string, Partial<Email>> | null, destroy, acct, current,
@@ -260,8 +266,9 @@ export async function emailSubmissionSet(
 	acct?: string | null,
 	options: WriteOptions = {},
 ): Promise<MailWriteResult> {
-	const current = loginGuard(options);
-	if (isOnline()) return onlineWrite(current, () => onlineEmailSubmissionSet(create, acct, current));
+	const online = canSend();
+	const current = loginGuard(options, online);
+	if (online) return onlineWrite(current, () => onlineEmailSubmissionSet(create, acct, current));
 	if (options.onlineOnly || !current()) unavailable();
 	assertQueueInput(create);
 	const commands = Object.entries(create).map(([key, sub]) => ({
@@ -375,7 +382,7 @@ async function dispatchPersonal(
 // The protected queue is dispatched only through the hosted HTTPS mail
 // transport. A packaged file: shell currently has a read-only mail bridge.
 function dispatchable(lease: PersonalLease): boolean {
-	return isOnline() && typeof location !== 'undefined' && location.protocol === 'https:' &&
+	return canSend() && typeof location !== 'undefined' && location.protocol === 'https:' &&
 		location.origin === lease.origin && lease.isCurrent();
 }
 
@@ -441,7 +448,7 @@ function resumeDrain(): Promise<void> {
 }
 
 export function replayPendingActions(): Promise<void> {
-	if (!isOnline()) return Promise.resolve();
+	if (!canSend()) return Promise.resolve();
 	if (!running || runningLease !== get(personalLease)) requested = true;
 	return resumeDrain();
 }
@@ -460,7 +467,10 @@ export function drainPendingActions(): void {
 }
 
 if (typeof window !== 'undefined') {
+	let observedLogin = false;
 	mailLoginGeneration.subscribe(() => {
+		if (observedLogin) offline.setWorkOffline(false);
+		observedLogin = true;
 		requested = false;
 		startup = 'new';
 	});
@@ -470,7 +480,7 @@ if (typeof window !== 'undefined') {
 	});
 	personalLease.subscribe(resumeWhenReady);
 	jmapSession.subscribe((session) => {
-		if (!session || startup !== 'new' || !isOnline()) return;
+		if (!session || startup !== 'new' || !canSend()) return;
 		startup = 'waiting';
 		drainPendingActions();
 	});

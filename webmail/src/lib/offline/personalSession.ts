@@ -322,8 +322,12 @@ export async function verifyPersonalLease(lease: PersonalLease): Promise<boolean
 }
 
 export function acceptsPersonalDiscovery(lease: PersonalLease, session: JmapSession): boolean {
-	return lease === currentLease && lease.isCurrent() && !!member &&
-		personalAccount(session, member, lease.origin) === lease.mailboxId && hasPolicy(session);
+	// A late answer for a superseded lease cannot affect its successor.
+	if (lease !== currentLease || !lease.isCurrent() || !member) return false;
+	if (personalAccount(session, member, lease.origin) === lease.mailboxId && hasPolicy(session)) return true;
+	// A fresh denial has the same authority as a capability-change push.
+	revokeMailPolicy();
+	return false;
 }
 
 async function withIssueQueue<T>(

@@ -44,7 +44,13 @@ export function classifyReceipt(
 		} else if (mode === 'updated' && key === 'updated' && value === null) {
 			outcome = 'ack';
 		} else if (mode === 'created' && key === 'created' &&
-			value && typeof value === 'object' && 'id' in value && typeof value.id === 'string' && value.id) {
+			value && typeof value === 'object' && !Array.isArray(value) &&
+			'id' in value && typeof value.id === 'string' && value.id.trim()) {
+			if (action.type === 'emailSubmissionSet') {
+				const submission = action.payload.sub as Record<string, unknown>;
+				if ('emailId' in value && value.emailId !== submission.emailId) return null;
+				if ('heldForApproval' in value && typeof value.heldForApproval !== 'boolean') return null;
+			}
 			outcome = 'ack';
 		} else {
 			return null;
