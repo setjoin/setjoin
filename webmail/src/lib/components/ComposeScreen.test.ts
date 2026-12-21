@@ -3,7 +3,7 @@ import { render, fireEvent, screen, waitFor, within } from '@testing-library/sve
 import { stubFetchRoutes } from '$lib/test-utils';
 import { tick } from 'svelte';
 import { t } from '$lib/i18n';
-import type { MailWriteResult } from '$lib/jmap/offline-client';
+import type { emailSubmissionSet, MailWriteResult } from '$lib/jmap/offline-client';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,8 +32,7 @@ const emailSetMock = vi.fn(async (
 	return { created: { 'email-1': { id: 'eid-1' } }, notCreated: {} };
 });
 const emailSubmissionSetMock = vi.fn(
-	async (create: Record<string, unknown>): Promise<JmapMethodResponse | MailWriteResult> => {
-		void create;
+	async (..._args: Parameters<typeof emailSubmissionSet>): Promise<JmapMethodResponse | MailWriteResult> => {
 		return { created: { 'sub-1': { id: 'sid-1' } } };
 	}
 );
@@ -46,7 +45,7 @@ function writeResult(response: object) {
 }
 vi.mock('$lib/jmap/offline-client', () => ({
 	emailSet: (...args: unknown[]) => emailSetMock(...(args as Parameters<typeof emailSetMock>)).then(writeResult),
-	emailSubmissionSet: (...args: unknown[]) => emailSubmissionSetMock(...(args as [Record<string, unknown>])).then(writeResult),
+	emailSubmissionSet: (...args: Parameters<typeof emailSubmissionSet>) => emailSubmissionSetMock(...args).then(writeResult),
 }));
 
 vi.mock('$lib/jmap/client', async (orig) => {
@@ -345,7 +344,7 @@ describe('ComposeScreen', () => {
 		}
 
 		describe('From selection', () => {
-			const from = () => screen.getByLabelText('From');
+			const from = () => screen.getByLabelText('From') as HTMLSelectElement;
 			const select = (value: string) => fireEvent.change(from(), { target: { value } });
 			const edit = (value: string) => fireEvent.input(subject(), { target: { value } });
 			const draftCalls = () => vi.mocked(jmapCall).mock.calls
@@ -355,7 +354,67 @@ describe('ComposeScreen', () => {
 				getDelegatedAccountsMock.mockResolvedValue([{
 					id: '9200', name: 'team@example.test', isReadOnly: false,
 					grants: ['full_access'], sendAsAliases: ['sales@example.test'],
+				}, {
+					id: '9300', name: 'support@example.test', isReadOnly: true,
+					grants: ['send_on_behalf'], sendAsAliases: [],
 				}]);
+			});
+
+			async function submitAs(account: string, sender: string) {
+				await edit('Confirm sender');
+				await fireEvent.click(send());
+				await advance();
+				expect(emailSetMock).toHaveBeenCalledOnce();
+				expect(emailSetMock.mock.calls[0][3]).toBe(account);
+				expect(lastEmailCreatePayload()?.from).toEqual([{ email: sender }]);
+				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
+				const [create, submittedAccount] = emailSubmissionSetMock.mock.calls[0];
+				expect(submittedAccount).toBe(account);
+				expect(create['sub-1']).toMatchObject({ emailId: 'stage-1', envelope: { mailFrom: { email: sender } } });
+			}
+
+			it.each(['alias', 'on behalf'])('describes the actual %s sender before sending', async (mode) => {
+				await mount();
+				await advance();
+				const alias = mode === 'alias';
+				const name = alias ? 'sales@example.test' : 'support@example.test';
+				const label = alias ? name : t('compose.on_behalf_of', { name });
+				const option = screen.getByRole('option', { name: label }) as HTMLOptionElement;
+				await select(option.value);
+				const expected = alias ? t('compose.sendingAsShared', { name }) : t('compose.sendingOnBehalf', { name });
+				const incorrect = alias ? t('compose.sendingOnBehalf', { name: 'team@example.test' }) : t('compose.sendingAsShared', { name });
+				expect(screen.getByText(expected)).toBeVisible();
+				expect(screen.queryByText(incorrect)).toBeNull();
+				await submitAs(alias ? '9200' : '9300', alias ? name : member.email);
+			});
+
+			it.each([
+				['empty mailbox', 's::as'],
+				['unknown mailbox', 's:9999:as'],
+				['ungranted send as', 's:9300:as'],
+				['unavailable on behalf', 's:9200:onbehalf'],
+				['unknown mode', 's:9200:other'],
+				['removed shared alias', 's:9200:alias:' + encodeURIComponent('removed@example.test')],
+				['removed personal alias', 'a:removed@example.test'],
+				['removed delegate', 'd:removed@example.test'],
+			])('ignores a stale From option (%s) without redirecting a new message', async (_, stale) => {
+				await mount();
+				await advance();
+				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
+				await select(alias.value);
+				// A native select collapses absent values to ''. Preserve the obsolete
+				// option to exercise a change event after the grant list has changed.
+				from().add(new Option('Previous choice', stale));
+				await select(stale);
+				await advance(5000);
+				expect(emailSetMock).not.toHaveBeenCalled();
+				expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+				expect(draftCalls()).toHaveLength(0);
+				expect(from()).toHaveValue(alias.value);
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({
+					accountId: '9200', from: 'sales@example.test', editingDraftId: null,
+				});
+				await submitAs('9200', 'sales@example.test');
 			});
 
 			it('uses the personal sender and envelope for a new message after shared acceptance', async () => {
