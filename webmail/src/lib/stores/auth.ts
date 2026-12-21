@@ -4,7 +4,7 @@ import { logger } from '$lib/logger';
 import { ProblemError, problemFromPayload, problemFromResponse } from '$lib/http';
 import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 import { loadSessionStore, jmapSession } from '$lib/stores/session';
-import { endMailLogin, rotateMailCredentials, updateMailIdentity } from '$lib/offline/personalSession';
+import { captureMailRequest, endMailLogin, rotateMailCredentials, updateMailIdentity } from '$lib/offline/personalSession';
 import type { ConsoleId } from '$lib/admin/consoles';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs, onRecoveredAccessTokenRotation } from '$lib/auth/dpop';
 import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/utils/base64url';
@@ -268,14 +268,20 @@ function applyProbe(probe: AuthProbe): boolean {
  * Re-mint the access token, then re-derive auth + live capabilities.
  */
 export async function refreshSession(): Promise<void> {
+	if (pendingLogouts) return;
+	const current = captureMailRequest();
 	await authRefreshEdge
 		.POST('/auth/refresh', { parseAs: 'stream' })
 		.then(async ({ response: res }) => {
-			if (res.ok) rememberSessionToken((await res.json().catch(() => null)) as Record<string, unknown> | null, true);
+			if (!res.ok || !current()) return;
+			// Reading the body can outlive this login or a newer credential rotation.
+			const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+			if (current()) rememberSessionToken(data, true);
 		})
 		.catch(() => {
 			/* non-fatal: fall through to checkAuth, which reloads from the current token */
 		});
+	if (!current()) return;
 	bumpAuthGeneration();
 	await checkAuth();
 }
