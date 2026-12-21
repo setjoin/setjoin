@@ -321,14 +321,17 @@ export async function checkAuth(): Promise<boolean> {
 	checkAuthController = controller;
 	authInitializing.set(true);
 	authResolution.set({ state: 'probing', attempt });
+	const latest = () => attempt === authAttempt && controller === checkAuthController;
+	const active = () => sameLogin() && !mailTeardownPending();
 	try {
 		const result = await doCheckAuth(attempt, AbortSignal.any([controller.signal, signal]));
-		if (attempt !== authAttempt || controller !== checkAuthController) return get(authenticated);
-		if (!sameLogin() || mailTeardownPending()) return false;
-		return applyProbe(result);
+		// A newer check may supersede this result only within the same login.
+		// The visible shell can still be signed in while logout is pending.
+		if (!active()) return false;
+		return latest() ? applyProbe(result) : get(authenticated);
 	} catch (err) {
-		if (attempt !== authAttempt || controller !== checkAuthController) return get(authenticated);
-		if (!sameLogin() || mailTeardownPending()) return false;
+		if (!active()) return false;
+		if (!latest()) return get(authenticated);
 		logger.error('checkAuth: network/error', err);
 		const cause: Extract<AuthResolution, { state: 'unavailable' }>['cause'] =
 			err instanceof DOMException && err.name === 'AbortError'
@@ -338,7 +341,7 @@ export async function checkAuth(): Promise<boolean> {
 					: 'server';
 		return applyProbe({ resolution: { state: 'unavailable', attempt, cause }, impersonating: false });
 	} finally {
-		if (attempt === authAttempt && controller === checkAuthController) {
+		if (latest()) {
 			checkAuthController = null;
 			authInitializing.set(false);
 		}

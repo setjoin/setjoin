@@ -179,9 +179,11 @@ export function endMailLogin(): void {
 	pairing = loginHistory();
 	member = null;
 	registration = null;
-	controls.set(null);
 	retireMetadata();
 	clearMailPolicy();
+	// Synchronous control listeners must already see withdrawn proofs and
+	// a closed personal lease, even before the next layout effect runs.
+	controls.set(null);
 	login.set(generation);
 	expired.abort();
 }

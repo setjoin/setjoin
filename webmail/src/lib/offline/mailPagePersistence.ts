@@ -71,8 +71,8 @@ export function mailPageStatements(
 	const deletions = operations.flatMap(op => op.kind === 'delete' && op.expiredBefore === undefined ? [op.id] : []);
 	// Keep a concurrent delete behind the checkpoint as a unit. Policy-driven
 	// expiration still has its independent age check and must remain available.
-	const safe = deletions.length ? freeOfOutbox(deletions) : null;
-	const fence = safe ? { sql: `${job.sql} AND ${safe.sql}`, params: [...job.params, ...safe.params] } : job;
+	const barrier = deletions.length ? freeOfOutbox(deletions) : null;
+	const fence = barrier ? { sql: `${job.sql} AND ${barrier.sql}`, params: [...job.params, ...barrier.params] } : job;
 	const statements: NativeBatchStatement[] = [];
 	for (const op of operations) {
 		const id = op.kind === 'upsert' ? op.message.id : op.id;
