@@ -327,12 +327,17 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 				if (!id.startsWith('tmp_')) continue;
 				ticket?.check();
 				try {
-					const rows = await db.query<{value:string}>('mail',
-						'SELECT value FROM meta_mail WHERE key = ?', ['idmap:' + id]);
+					// Keep a malformed row distinct from an absent mapping before
+					// the native bridge can encode a BLOB as a base64 string.
+					const rows = await db.query<{ value: unknown }>('mail',
+						`SELECT CASE WHEN typeof(value) = 'text' THEN value END AS value
+						 FROM (SELECT value FROM meta_mail WHERE key = ?)`, ['idmap:' + id]);
 					ticket?.check();
-					if (rows.length > 1 || (rows.length &&
-						(typeof rows[0].value !== 'string' || !rows[0].value.trim()))) unavailable();
-					if (rows.length) ids.add(rows[0].value);
+					if (!Array.isArray(rows) || rows.length > 1) unavailable();
+					if (!rows.length) continue;
+					const value = rows[0]?.value;
+					if (typeof value !== 'string' || !value.trim()) unavailable();
+					ids.add(value);
 				} catch {
 					unavailable();
 				}
