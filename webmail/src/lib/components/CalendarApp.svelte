@@ -1065,6 +1065,9 @@
 	let writableCalendars = $derived($calendars.filter((c) => !c.isReadOnly));
 
 	let canOpenImport = $derived(calendarListReady && writableCalendars.length > 0 && !importing);
+	let importTargetReady = $derived(
+		calendarListReady && !!importCalendarId && writableCalendars.some((c) => c.id === importCalendarId)
+	);
 
 	function openImportDialog() {
 		if (!canOpenImport) return;
@@ -1076,22 +1079,32 @@
 	}
 
 	async function runImport() {
-		if (importing) return;
+		if (!alive || !showImportDialog || importing) return;
 		const file = importFileEl?.files?.[0];
 		if (!file) { importError = t('calendar.import.no_file'); return; }
-		if (!importCalendarId) { importError = t('calendar.import.no_calendar'); return; }
+		if (!importTargetReady) { importError = t('calendar.import.no_calendar'); return; }
+		const calendarId = importCalendarId;
+		const strategy = importStrategy;
 		importError = '';
 		importResult = '';
 		importing = true;
 		try {
 			const text = await file.text();
-			const res = await importEvents(importCalendarId, text, importStrategy);
-			importResult = t('calendar.import.done', { imported: String(res.imported), skipped: String(res.skipped) });
+			if (!alive || !showImportDialog) return;
+			if (!importTargetReady || importCalendarId !== calendarId) {
+				importError = t('calendar.import.no_calendar');
+				return;
+			}
+			const res = await importEvents(calendarId, text, strategy);
+			if (!alive) return;
+			if (showImportDialog) {
+				importResult = t('calendar.import.done', { imported: String(res.imported), skipped: String(res.skipped) });
+			}
 			await refreshEvents();
 		} catch (e) {
-			importError = parseError(e).message;
+			if (alive && showImportDialog) importError = parseError(e).message;
 		} finally {
-			importing = false;
+			if (alive) importing = false;
 		}
 	}
 
@@ -1997,16 +2010,16 @@
 	<form onsubmit={(e) => { e.preventDefault(); runImport(); }}>
 		<div class="form-group">
 			<label class="field-sublabel" for="ics-import-file">{t('calendar.import.file')}</label>
-			<input id="ics-import-file" type="file" accept=".ics" bind:this={importFileEl} />
+			<input id="ics-import-file" type="file" accept=".ics" disabled={importing} bind:this={importFileEl} />
 		</div>
 		{#if writableCalendars.length > 0}
 			<div class="form-group">
-				<Select label={t('calendar.import.into')} bind:value={importCalendarId}
+				<Select label={t('calendar.import.into')} disabled={importing} bind:value={importCalendarId}
 					options={writableCalendars.map((c) => ({ value: c.id, label: c.name }))} />
 			</div>
 		{/if}
 		<div class="form-group">
-			<Select label={t('calendar.import.strategy')} bind:value={importStrategy} options={[
+			<Select label={t('calendar.import.strategy')} disabled={importing} bind:value={importStrategy} options={[
 				{ value: 'skip', label: t('calendar.import.skip') },
 				{ value: 'rename', label: t('calendar.import.rename') },
 				{ value: 'overwrite', label: t('calendar.import.overwrite') }
@@ -2020,7 +2033,7 @@
 		{/if}
 	</form>
 	{#snippet footer()}
-		<Button type="button" variant="primary" size="md" disabled={importing} onclick={runImport}>
+		<Button type="button" variant="primary" size="md" disabled={importing || !importTargetReady} onclick={runImport}>
 			{importing ? '…' : t('calendar.import.run')}
 		</Button>
 		<Button type="button" variant="secondary" size="md" onclick={() => (showImportDialog = false)}>{t('common.close')}</Button>
