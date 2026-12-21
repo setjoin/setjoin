@@ -90,7 +90,7 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	 * Use for expected non-2xx responses (e.g. 404 meaning "not found" is valid).
 	 */
 	allowStatuses?: number[];
-	/** Revalidate the original caller immediately before each actual send. */
+	/** Revalidate the caller before dispatch, recovery and session-wide UI effects. */
 	stillCurrent?: () => boolean;
 }
 
@@ -416,6 +416,8 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		if (!res.ok && allowStatuses?.includes(res.status)) return res;
 
 		if (res.status === 401) {
+			// A request can outlive logout or be cancelled during the final attempt.
+			requireCurrent();
 			if (loginRedirect !== null && typeof window !== 'undefined') {
 				captureDraftSnapshotBeforeRedirect();
 				window.location.href = loginRedirect;
