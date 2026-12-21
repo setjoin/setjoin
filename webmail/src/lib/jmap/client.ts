@@ -165,6 +165,7 @@ export async function jmapCall(
   methodCalls: JmapMethodCall[],
   capabilities?: string[],
   signal?: AbortSignal,
+  stillCurrent?: () => boolean,
 ): Promise<JmapResponse> {
   const using = capabilities || usingFor(methodCalls.map((c) => c[0]));
   const headers = new Headers({ "Content-Type": "application/json" });
@@ -176,6 +177,7 @@ export async function jmapCall(
   }
   const res = await httpRequest(API_URL, {
     method: "POST",
+    stillCurrent,
     signal,
     loginRedirect: "/?reason=session_expired",
     headers,
@@ -233,11 +235,14 @@ function parseJmapResponse(body: unknown): JmapResponse {
   return body as JmapResponse;
 }
 
-export async function loadSession(): Promise<JmapSession> {
+export async function loadSession(
+  options?: { fresh?: boolean; stillCurrent?: () => boolean },
+): Promise<JmapSession> {
   const generation = authGeneration;
   let loaded: JmapSession;
   try {
     const res = await httpRequest("/.well-known/jmap", {
+      ...(options?.fresh ? { cache: "no-store", stillCurrent: options.stillCurrent } : {}),
       loginRedirect: null,
       unauthorizedMessage: "Session load failed",
       onError: () => "Session load failed",
@@ -251,12 +256,15 @@ export async function loadSession(): Promise<JmapSession> {
     // already-loaded session — e.g. the service worker's first-install
     // clients.claim() aborts in-flight fetches (net::ERR_ABORTED), which
     // made the mutation racing it fail with a spurious "Network error".
-    if (session) return session;
+    if (!options?.fresh && session) return session;
     throw e;
   }
   if (generation !== authGeneration) {
     throw new JmapAuthGenerationError();
   }
+  // Replay validates this exact discovery response against its captured
+  // principal. Never let an unverified response replace the shared cache.
+  if (options?.fresh) return loaded;
   session = loaded;
   // BUG FIX (found building #13): `Object.keys(session.accounts)[0]` looked
   // like "the caller's own account" back when accounts had exactly one entry,
@@ -619,11 +627,29 @@ export async function searchSnippetGet(
   return (resp.list as SearchSnippet[]) ?? [];
 }
 
+// Replays and guarded compose operations must correlate their receipt before
+// the caller can turn it into an acknowledgment or an irreversible cleanup.
+function writeResponse(
+  data: JmapResponse, expected: string, stillCurrent?: () => boolean,
+): JmapMethodResponse {
+  const [entry] = data.methodResponses;
+  if (stillCurrent) {
+    const name: string | undefined = entry?.[0];
+    if (
+      !stillCurrent() || data.methodResponses.length !== 1 || !entry ||
+      (name !== expected && name !== "error") || entry[2] !== "0" ||
+      (name === "error") !== (typeof entry[1].type === "string")
+    ) throw new Error("Unconfirmed mail response");
+  }
+  return assertOk(entry[1]);
+}
+
 export async function emailSet(
   create: Record<string, Partial<Email>> | null,
   update: Record<string, Partial<Email>> | null,
   destroy: string[] | null,
   acct?: string | null,
+  stillCurrent?: () => boolean,
 ): Promise<JmapMethodResponse> {
   const data = await jmapCall([
     [
@@ -631,8 +657,8 @@ export async function emailSet(
       { accountId: mailAccount(acct), create, update, destroy },
       "0",
     ],
-  ]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  ], undefined, undefined, stillCurrent);
+  return writeResponse(data, "Email/set", stillCurrent);
 }
 
 export async function identityGet(): Promise<Identity[]> {
@@ -1268,11 +1294,12 @@ export async function taskAssignedSetStatus(
 export async function emailSubmissionSet(
   create: Record<string, unknown>,
   acct?: string | null,
+  stillCurrent?: () => boolean,
 ): Promise<JmapMethodResponse> {
   const data = await jmapCall([
     ["EmailSubmission/set", { accountId: mailAccount(acct), create }, "0"],
-  ]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  ], undefined, undefined, stillCurrent);
+  return writeResponse(data, "EmailSubmission/set", stillCurrent);
 }
 
 // Undo-window cancel: the gateway returns a method-level error envelope when the

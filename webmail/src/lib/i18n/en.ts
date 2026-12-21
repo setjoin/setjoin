@@ -325,6 +325,14 @@ const en: Record<string, string> = {
   "inbox.group.older": "Older",
 
   // ── Mail banners ──
+  "mail.write_failed": "Could not save the change. Try again.",
+  "mail.write_offline": "This action is unavailable offline.",
+  "mail.write_unknown": "The result is unconfirmed. Check the mailbox before trying again.",
+  "mail.write_queued": "Change queued on this device.",
+  "mail.submission_queued": "Message queued on this device. Delivery is pending.",
+  "mail.draft_queued": "Draft queued on this device. Sending has not started.",
+  "mail.reply_failed": "Could not submit the reply.",
+  "mail.cancel_failed": "Could not cancel the message. Check its status.",
   "mail.banner.spoof_warning":
     "This sender’s display name matches an internal user but the email is from outside your organization.",
   "mail.banner.spoof_detail":
@@ -3143,6 +3151,13 @@ const en: Record<string, string> = {
   "offline.status.resync": "Sync now",
   "offline.status.locked": "Offline mail is locked",
   "offline.status.aria": "Offline mail status",
+  "offline.live.issue_queued": "Change queued for the next sync.",
+  "offline.conflict.incomplete": "Some sync issues could not be checked.",
+  "offline.conflict.uncertain":
+    "The result could not be confirmed. Check the refreshed list before trying again.",
+  "offline.conflict.changed": "This issue changed. Check the updated list.",
+  "offline.conflict.write_error": "Could not save this choice. Please try again.",
+  "offline.conflict.action.emailSetCreate": "Create message",
   "offline.issues.badge_aria": "{n} sync issue needs attention",
   "offline.issues.badge_aria_plural": "{n} sync issues need attention",
   // Higher-signal badge label (F1 auto-merge made these rare; the badge now

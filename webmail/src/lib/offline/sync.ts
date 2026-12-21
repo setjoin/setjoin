@@ -1,7 +1,8 @@
 import { emailQuery, emailGet } from "$lib/jmap/client";
 import { withSyncOwnership } from "./leader";
 import { getStore, type StoredMessage, type OfflineStore } from "./store";
-import { resolveId } from "./reconcile";
+import { get } from "svelte/store";
+import { beginPersonalOperation, personalLease, verifyPersonalLease } from "./personalSession";
 import {
   cutoffMillis,
   type OfflineWindow,
@@ -73,10 +74,33 @@ export function toStored(e: Email): StoredMessage {
 export async function pendingMessageIds(
   store: OfflineStore,
 ): Promise<Set<string>> {
-  const raw = await store.pendingMessageIds();
-  const resolved = new Set<string>();
-  for (const id of raw) resolved.add(await resolveId(id));
-  return resolved;
+  const lease = get(personalLease);
+  const finish = lease && beginPersonalOperation(lease);
+  const requireCurrent = () => {
+    if (lease && (!finish || !lease.isCurrent() || get(personalLease) !== lease)) {
+      throw new Error("Mail scope changed");
+    }
+  };
+  try {
+    requireCurrent();
+    if (lease && !(await verifyPersonalLease(lease))) {
+      throw new Error("Mail store unavailable");
+    }
+    requireCurrent();
+    const raw = await store.pendingMessageIds(lease ?? undefined);
+    requireCurrent();
+    const resolved = new Set(raw);
+    // Resolve on the same handle. A new login must not supply the mapping.
+    for (const id of raw) {
+      if (!id.startsWith("tmp_")) continue;
+      const mapped = await store.getMeta("idmap:" + id);
+      requireCurrent();
+      if (mapped) resolved.add(mapped);
+    }
+    return resolved;
+  } finally {
+    finish?.();
+  }
 }
 
 // Columns whose auto-resolution we surface as a quiet "synced" confirmation
@@ -250,10 +274,11 @@ export async function syncDelta(
     for (;;) {
       const res = await client.emailChanges({ sinceState, maxChanges: 500 });
       const fetchIds = [...res.created, ...res.updated];
+      // A held deletion must remain in the server changes page. Return with the
+      // old checkpoint and let the next genuine sync trigger retry it.
+      const pending = await pendingMessageIds(store);
+      if (res.destroyed.some((id) => pending.has(id))) return;
       if (fetchIds.length) {
-        // F2 write-barrier: reads SQLCipher action_queue via the store interface —
-        // covers both native (real encrypted outbox) and browser (no-op stub).
-        const pending = await pendingMessageIds(store);
         const got = await client.emailGet({
           ids: fetchIds,
           properties: METADATA_PROPS,

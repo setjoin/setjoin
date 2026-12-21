@@ -203,7 +203,46 @@ describe('jmap client', () => {
 		});
 	});
 
+	describe('guarded mail replies', () => {
+		it.each([
+			[['Email/set', { updated: { a: null } }, 'other']],
+			[['Email/get', { updated: { a: null } }, '0']],
+			[['error', {}, '0']],
+			[['Email/set', {}, '0'], ['Email/set', {}, '0']]
+		].map(methodResponses => ({ methodResponses })))('refuses an unmatched reply %#', async body => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body }));
+			await expect(emailSet(null, { a: {} }, null, '71', () => true)).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('preserves the method-level rejection tied to a live request', async () => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+				ok: true, status: 200, json: async () => ({ methodResponses: [['error', { type: 'forbidden' }, '0']] })
+			}));
+			await expect(emailSet(null, { a: {} }, null, '71', () => true)).rejects.toBeInstanceOf(JmapMethodError);
+		});
+	});
+
 	describe('loadSession', () => {
+		it('requires a live response for offline replay even with a populated session cache', async () => {
+			const session = { primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }, accounts: { '71': {} } };
+			const send = vi.fn().mockResolvedValueOnce({ ok: true, status: 200, json: async () => session })
+				.mockRejectedValueOnce(new TypeError('offline'));
+			vi.stubGlobal('fetch', send);
+			await loadSession();
+			await expect(loadSession({ fresh: true })).rejects.toThrow();
+			expect(send.mock.calls[1][1].cache).toBe('no-store');
+		});
+
+		it('does not cache or infer a primary from a fresh discovery for a claimed operation', async () => {
+			const send = vi.fn()
+				.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ accounts: { primary: {} } }) })
+				.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ accounts: { delegated: {} } }) });
+			vi.stubGlobal('fetch', send);
+			await loadSession();
+			expect((await loadSession({ fresh: true })).accounts).toHaveProperty('delegated');
+			expect(await getAccountId()).toBe('primary');
+		});
+
 		it('throws on failure when no session has ever loaded', async () => {
 			const mockFetch = vi.fn().mockResolvedValue({
 				ok: false,

@@ -1,4 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+// @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://mail.test/"}
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import type { Writable } from 'svelte/store';
+import type { PersonalLease } from '$lib/offline/personalQueue';
 
 // b1r2-011 r3: the REAL JmapMethodError class rides along (importActual) so the
 // structured-classification tests below throw exactly what client.ts throws —
@@ -8,7 +13,7 @@ vi.mock('./client', async () => {
 	return {
 		emailSet: vi.fn(),
 		emailSubmissionSet: vi.fn(),
-		loadSession: vi.fn(),
+		loadSession: vi.fn(async () => ({ primary: '71' })),
 		JmapMethodError: actual.JmapMethodError
 	};
 });
@@ -21,93 +26,85 @@ vi.mock('$lib/offline/network', () => ({
 	onNetworkChange: vi.fn(() => () => {}),
 }));
 
-// Full in-memory fake of the SQLCipher bridge. Handles messages + action_queue +
-// meta_mail + sync_issues. BEGIN/COMMIT/ROLLBACK are no-ops (the fake is
-// synchronous so atomicity is trivially maintained — the tx intercept test below
-// overrides exec to simulate a mid-tx crash).
-function fakeDb() {
-	const messages = new Map<string, Record<string, unknown>>();
-	const meta = new Map<string, string>();
-	const issues: Record<string, unknown>[] = [];
-	const actionQueue: Array<{ id: number; type: string; payload: string; status: string; attempts: number }> = [];
-	let aqSeq = 1;
-	let issueSeq = 1;
-
+vi.mock('$lib/offline/personalSession', async () => {
+	const { get, writable } = await import('svelte/store');
+	const mailLoginGeneration = writable(1);
+	const mailAuthorityRevision = writable(0);
+	const lease = Object.freeze({ origin: 'https://mail.test', userId: 17, mailboxId: '71', isCurrent: () => true });
+	const personalLease = writable<PersonalLease | null>(lease);
 	return {
-		open: vi.fn(async (_a: string) => {}),
-		isOpen: vi.fn(async (_a: string) => true),
-		wipe: vi.fn(async (_a: string) => {
-			messages.clear(); meta.clear(); issues.length = 0; actionQueue.length = 0;
+		personalLease, mailLoginGeneration, mailAuthorityRevision,
+		captureMailLogin() {
+			const generation = get(mailLoginGeneration);
+			return () => get(mailLoginGeneration) === generation;
+		},
+		beginPersonalOperation: (owner: PersonalLease) => owner === get(personalLease) ? () => {} : null,
+		verifyPersonalLease: vi.fn(async (owner: PersonalLease) => owner === get(personalLease)),
+		acceptsPersonalDiscovery: vi.fn((owner: PersonalLease, session: { primary?: string }) =>
+			session?.primary === owner.mailboxId),
+		notifyIssueChange: vi.fn(),
+	};
+});
+
+// Exercise the production parameterized statements with a real SQLite engine.
+// The managed SQLCipher tests independently enforce the native authorizer and v3 schema.
+const databases = new Set<DatabaseSync>();
+afterEach(() => {
+	for (const handle of databases) handle.close();
+	databases.clear();
+});
+
+type StoredOp = { id: number; type: string; payload: string; status: string; attempts: number; last_error: string; created_at: number };
+function fakeDb() {
+	const database = new DatabaseSync(':memory:');
+	databases.add(database);
+	database.exec(`
+		CREATE TABLE messages(id TEXT PRIMARY KEY,thread_id,received_at,flags,has_attachment,cache_state,synced_at,
+			from_,to_,cc,bcc,subject,preview,version,dirty_fields);
+		CREATE TABLE messages_fts(id,subject,body,addrs);
+		CREATE TABLE message_tags(message_id,tag_id,received_at);
+		CREATE TABLE meta_mail(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+		CREATE TABLE action_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE sync_issues(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,action_type TEXT NOT NULL,
+			payload TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL DEFAULT 0);
+	`);
+	const exec = vi.fn(async (app: string, sql: string, params: SQLInputValue[] = []) => {
+		expect(app).toBe('mail');
+		return Number(database.prepare(sql).run(...params).changes);
+	});
+	return {
+		open: vi.fn(async () => {}),
+		isOpen: vi.fn(async () => true),
+		migrateStore: vi.fn(async (_app: string, version: number) => ({ version })),
+		exec,
+		query: vi.fn(async (app: string, sql: string, params: SQLInputValue[] = []) => {
+			expect(app).toBe('mail');
+			return database.prepare(sql).all(...params);
 		}),
-		migrateStore: vi.fn(async (_appKey: string, version: number) => ({ version })),
-		exec: vi.fn(async (_appKey: string, sql: string, params: unknown[] = []) => {
-			if (/^\s*CREATE/i.test(sql)) return 0;
-			if (/^\s*BEGIN\s*$/i.test(sql)) return 0;
-			if (/^\s*COMMIT\s*$/i.test(sql)) return 0;
-			if (/^\s*ROLLBACK\s*$/i.test(sql)) return 0;
-			if (/INSERT.*INTO action_queue/i.test(sql)) {
-				actionQueue.push({ id: aqSeq++, type: params[0] as string, payload: params[1] as string, status: 'pending', attempts: 0 });
-			} else if (/DELETE FROM action_queue WHERE id/i.test(sql)) {
-				const idx = actionQueue.findIndex((r) => r.id === params[0]);
-				if (idx !== -1) actionQueue.splice(idx, 1);
-			} else if (/UPDATE action_queue SET/i.test(sql)) {
-				// failOp: UPDATE action_queue SET attempts = attempts + 1, last_error = ?, status = CASE ... WHERE id = ?
-				const row = actionQueue.find((r) => r.id === params[params.length - 1]);
-				if (row) {
-					row.attempts += 1;
-					row.status = row.attempts >= 3 ? 'failed' : 'pending';
-				}
-			} else if (/INSERT.*INTO meta_mail/i.test(sql)) {
-				meta.set(params[0] as string, params[1] as string);
-			} else if (/INSERT.*INTO sync_issues/i.test(sql)) {
-				issues.push({ id: issueSeq++, kind: params[0], action_type: params[1], payload: params[2], error: params[3], created_at: params[4] });
-			} else if (/UPDATE messages SET/i.test(sql)) {
-				// enqueueOptimisticEdit cache UPDATE (patch={} → no-op; patch with fields → update row)
-				// The id is always the last param in the WHERE clause.
-				const id = params[params.length - 1] as string;
-				const row = messages.get(id);
-				if (row) {
-					// simple: mark version bump (sufficient for the tx intercept test)
-					row.version = ((row.version as number) ?? 0) + 1;
-				}
-			} else if (/INSERT OR REPLACE INTO messages\b/i.test(sql) && !/message_tags|fts/i.test(sql)) {
-				const [id, threadId, receivedAt, flags, hasAtt, cacheState, syncedAt, from_, to_, cc, bcc, subject, preview, version, dirtyFields] = params as never[];
-				messages.set(id as string, { id, thread_id: threadId, received_at: receivedAt, flags, has_attachment: hasAtt ? 1 : 0, cache_state: cacheState, synced_at: syncedAt, from_: from_, to_, cc, bcc, subject, preview, version: version ?? 0, dirty_fields: dirtyFields ?? '[]' });
-			} else if (/DELETE FROM message_tags WHERE message_id/i.test(sql)) {
-				/* no-op: tag tracking not needed here */
-			} else if (/INSERT.*INTO message_tags/i.test(sql)) {
-				/* no-op */
-			} else if (/INSERT.*messages_fts/i.test(sql)) {
-				/* no-op */
-			} else if (/DELETE FROM messages_fts WHERE id/i.test(sql)) {
-				/* no-op */
-			} else if (/DELETE FROM messages WHERE id\s*=\s*\?/i.test(sql)) {
-				messages.delete(params[0] as string);
+		transactionBatch: vi.fn(async (app: string, entries: { sql: string; params?: SQLInputValue[] }[]) => {
+			database.exec('BEGIN IMMEDIATE');
+			try {
+				let count = 0;
+				for (const row of entries) count += await exec(app, row.sql, row.params);
+				database.exec('COMMIT');
+				return count;
+			} catch (error) {
+				database.exec('ROLLBACK');
+				throw error;
 			}
-			return 1;
 		}),
-		query: vi.fn(async (_appKey: string, sql: string, params: unknown[] = []) => {
-			if (/FROM action_queue WHERE status\s*=\s*'pending'/i.test(sql)) {
-				// listPendingOps and pendingMessageIds both match; return full rows
-				return actionQueue.filter((r) => r.status === 'pending');
-			}
-			if (/SELECT value FROM meta_mail WHERE key/i.test(sql)) {
-				const v = meta.get(params[0] as string);
-				return v !== undefined ? [{ value: v }] : [];
-			}
-			if (/FROM sync_issues/i.test(sql)) {
-				return issues.map((i) => ({ ...i }));
-			}
-			if (/FROM messages WHERE id\s*=\s*\?/i.test(sql)) {
-				const m = messages.get(params[0] as string);
-				return m ? [{ ...m, dirty_fields: m.dirty_fields ?? '[]' }] : [];
-			}
-			return [];
-		}),
-		// expose for test assertions
-		_actionQueue: actionQueue,
-		_messages: messages,
-		_issues: issues,
+		get _actionQueue() {
+			return database.prepare('SELECT * FROM action_queue ORDER BY id').all() as StoredOp[];
+		},
+		get _issues() {
+			return database.prepare('SELECT * FROM sync_issues ORDER BY id').all();
+		},
+		seed(row: Pick<StoredOp, 'id' | 'type' | 'payload' | 'status' | 'attempts'>) {
+			database.prepare('INSERT INTO action_queue(id,type,payload,status,attempts,created_at) VALUES (?,?,?,?,?,10)')
+				.run(row.id, row.type, row.payload, row.status, row.attempts);
+		}
 	};
 }
 
@@ -127,7 +124,7 @@ describe('native outbox wiring', () => {
 		offlineClient = await import('./offline-client');
 	});
 
-	it('offline emailSet routes through enqueueOptimisticEdit (SQLCipher)', async () => {
+	it('offline emailSet puts a bound personal action in the managed queue', async () => {
 		await offlineClient.emailSet(null, { 'msg-1': { 'keywords/$seen': true } }, null);
 		// Action is in the SQLCipher action_queue
 		expect(db._actionQueue).toHaveLength(1);
@@ -135,7 +132,7 @@ describe('native outbox wiring', () => {
 		expect(JSON.parse(db._actionQueue[0].payload)).toMatchObject({ id: 'msg-1' });
 	});
 
-	it('ATOMICITY: if enqueueOptimisticEdit fails, no partial state (wired path rolls back)', async () => {
+	it('ATOMICITY: if the native batch fails, no partial state (wired path rolls back)', async () => {
 		// Insert a message row so the cache UPDATE has something to act on.
 		const { getStore } = await import('$lib/offline/store');
 		const store = getStore()!;
@@ -147,11 +144,11 @@ describe('native outbox wiring', () => {
 		});
 		// Capture the real exec impl, then intercept to throw on the action_queue INSERT.
 		const realImpl = db.exec.getMockImplementation()!;
-		db.exec.mockImplementation(async (appKey: string, sql: string, params?: unknown[]) => {
+		db.exec.mockImplementation(async (appKey: string, sql: string, params?: SQLInputValue[]) => {
 			if (/INSERT INTO action_queue/i.test(sql)) throw new Error('simulated crash before COMMIT');
 			return realImpl(appKey, sql, params);
 		});
-		// The wired path (emailSet → store.enqueueOptimisticEdit → ROLLBACK) should throw.
+		// The personal path (emailSet → transactionBatch → ROLLBACK) should throw.
 		await expect(offlineClient.emailSet(null, { 'msg-a': { flags: ['$seen'] } }, null)).rejects.toThrow();
 		// No partial state: action_queue is empty (ROLLBACK).
 		expect(db._actionQueue).toHaveLength(0);
@@ -162,17 +159,17 @@ describe('native outbox wiring', () => {
 		await reconcile.mapTempId(tmp, 'srv-77');
 		// Enqueue directly via the offline path (uses SQLCipher action_queue).
 		await offlineClient.emailSet(null, { [tmp]: { 'keywords/$seen': true } }, null);
-		vi.mocked(client.emailSet).mockResolvedValue({} as never);
+		vi.mocked(client.emailSet).mockResolvedValue({ accountId: '71', updated: { 'srv-77': null } });
 		// Make isOnline return true so replayPendingActions goes online.
 		const { isOnline } = await import('$lib/offline/network');
 		vi.mocked(isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
-		expect(client.emailSet).toHaveBeenCalledWith(null, { 'srv-77': { 'keywords/$seen': true } }, null, null);
+		expect(client.emailSet).toHaveBeenCalledWith(null, { 'srv-77': { 'keywords/$seen': true } }, null, '71', expect.any(Function));
 	});
 
 	it('routes a stale-state rejection to sync_issues (SQLCipher), not silent loss', async () => {
 		await offlineClient.emailSet(null, { 'msg-5': {} }, null);
-		vi.mocked(client.emailSet).mockRejectedValue(new Error('stateMismatch'));
+		vi.mocked(client.emailSet).mockRejectedValue(new client.JmapMethodError('stateMismatch'));
 		const { isOnline } = await import('$lib/offline/network');
 		vi.mocked(isOnline).mockReturnValue(true);
 
@@ -186,7 +183,7 @@ describe('native outbox wiring', () => {
 
 	it('replay reads from SQLCipher action_queue and drains it', async () => {
 		// Ensure client.emailSet resolves (not mocked to reject from prior test state).
-		vi.mocked(client.emailSet).mockResolvedValue({} as never);
+		vi.mocked(client.emailSet).mockResolvedValue({ accountId: '71', updated: { 'msg-x': null } });
 		await offlineClient.emailSet(null, { 'msg-x': {} }, null);
 		const { isOnline } = await import('$lib/offline/network');
 		vi.mocked(isOnline).mockReturnValue(true);
@@ -243,14 +240,15 @@ describe('b1r2-011 offline account persistence', () => {
 		vi.mocked(client.emailSubmissionSet).mockResolvedValue({} as never);
 		await offlineClient.emailSet({ 'k1': { subject: 'd' } }, null, null, 'acct-delegate');
 		await offlineClient.emailSubmissionSet({ 'k2': { identityId: 'i1' } }, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(client.emailSet).toHaveBeenCalledWith(
-			{ 'k1': { subject: 'd' } }, null, null, 'acct-delegate'
+			{ 'k1': { subject: 'd' } }, null, null, 'acct-delegate', expect.any(Function)
 		);
 		expect(client.emailSubmissionSet).toHaveBeenCalledWith(
 			expect.objectContaining({ 'k2': expect.objectContaining({ identityId: 'i1' }) }),
-			'acct-delegate'
+			'acct-delegate', expect.any(Function)
 		);
 		// Both acked out of the queue.
 		expect(db._actionQueue.filter((r) => r.status === 'pending')).toHaveLength(0);
@@ -259,11 +257,12 @@ describe('b1r2-011 offline account persistence', () => {
 	it('a pre-fix legacy queue row with no serialized account is NOT replayed against the primary and lands in sync_issues', async () => {
 		vi.mocked(client.emailSet).mockResolvedValue({} as never);
 		// Legacy fixture: pre-fix row shape (no acct key in the payload).
-		db._actionQueue.push({
+		db.seed({
 			id: 901, type: 'emailSetCreate',
 			payload: JSON.stringify({ key: 'k-legacy', msg: { subject: 'old' } }),
 			status: 'pending', attempts: 0
 		});
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		// Never issued against any account — non-executable at replay.
@@ -284,6 +283,7 @@ describe('b1r2-011 offline account persistence', () => {
 			notUpdated: { 'msg-9': { type: 'notFound', description: 'Email not found' } }
 		} as never);
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		// Recorded, not silently acked: kind/classification comes from the
@@ -304,6 +304,7 @@ describe('b1r2-011 offline account persistence', () => {
 			notDestroyed: { 'msg-7': { type: 'notFound' } }
 		} as never);
 		await offlineClient.emailSet(null, null, ['msg-7'], 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(1);
@@ -323,6 +324,7 @@ describe('b1r2-011 offline account persistence', () => {
 			new client.JmapMethodError('notFound', 'Message was deleted')
 		);
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(1);
@@ -339,6 +341,7 @@ describe('b1r2-011 offline account persistence', () => {
 			new client.JmapMethodError('forbidden', 'fixed:access denied')
 		);
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(1);
@@ -351,6 +354,7 @@ describe('b1r2-011 offline account persistence', () => {
 		// reads jmapType either way.
 		vi.mocked(client.emailSet).mockRejectedValue(new client.JmapMethodError('stateMismatch'));
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(1);
@@ -366,6 +370,7 @@ describe('b1r2-011 offline account persistence', () => {
 			new client.JmapMethodError('novelFutureType', 'something new')
 		);
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(0);
@@ -379,6 +384,7 @@ describe('b1r2-011 offline account persistence', () => {
 		// regex, which missed the spaced token and retried a permanent rejection).
 		vi.mocked(client.emailSet).mockRejectedValue(new Error('Email not found'));
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(1);
@@ -391,6 +397,7 @@ describe('b1r2-011 offline account persistence', () => {
 		// Transport prose carries no structured type token — must stay retryable.
 		vi.mocked(client.emailSet).mockRejectedValue(new Error('JMAP error: 500'));
 		await offlineClient.emailSet(null, { 'msg-9': {} }, null, 'acct-delegate');
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 
 		expect(db._issues).toHaveLength(0);
@@ -429,9 +436,10 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 		// Module init registered exactly one reconnect handler on the existing seam.
 		expect(onNetworkChange).toHaveBeenCalledTimes(1);
 		const onNetwork = vi.mocked(onNetworkChange).mock.calls[0][0];
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		onNetwork(true); // reconnect transition
 		await vi.waitFor(() => expect(client.emailSet).toHaveBeenCalled());
-		expect(client.emailSet).toHaveBeenCalledWith(null, { 'msg-r': {} }, null, 'acct-1');
+		expect(client.emailSet).toHaveBeenCalledWith(null, { 'msg-r': {} }, null, 'acct-1', expect.any(Function));
 		expect(db._actionQueue.filter((r) => r.status === 'pending')).toHaveLength(0);
 
 		// The offline transition never drains.
@@ -444,6 +452,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 		vi.mocked(client.loadSession).mockRejectedValue(new Error('JMAP error: 503'));
 		await offlineClient.emailSet(null, { 'msg-f': {} }, null, 'acct-1');
 		const onNetwork = vi.mocked(onNetworkChange).mock.calls[0][0];
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		// The trigger never surfaces the failure (no throw, no unhandled rejection).
 		expect(() => onNetwork(true)).not.toThrow();
 		await new Promise((resolve) => setTimeout(resolve, 0)); // flush the rejection path
@@ -488,12 +497,13 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 		const { onNetworkChange } = await import('$lib/offline/network');
 		let release!: () => void;
 		vi.mocked(client.loadSession).mockReturnValue(
-			new Promise<void>((resolve) => (release = resolve)) as never
+			new Promise((resolve) => { release = () => resolve({ primary: '71' }); }) as never
 		);
 		vi.mocked(client.emailSet).mockResolvedValue({} as never);
 		await offlineClient.emailSet(null, { 'msg-o': {} }, null, 'acct-1');
 
 		const onNetwork = vi.mocked(onNetworkChange).mock.calls[0][0];
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		onNetwork(true);
 		onNetwork(true); // second trigger while the first drain is mid-flight
 		release();
@@ -504,21 +514,271 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	it('a bootstrap trigger during an in-flight reconnect drain neither double-replays nor re-targets the op (identity fence)', async () => {
 		const { onNetworkChange, isOnline } = await import('$lib/offline/network');
 		const { jmapSession } = await import('$lib/stores/session');
-		vi.mocked(isOnline).mockReturnValue(true);
+		vi.mocked(isOnline).mockReturnValue(false);
 		let release!: () => void;
 		vi.mocked(client.loadSession).mockReturnValue(
-			new Promise<void>((resolve) => (release = resolve)) as never
+			new Promise((resolve) => { release = () => resolve({ primary: '71' }); }) as never
 		);
 		vi.mocked(client.emailSet).mockResolvedValue({} as never);
 		await offlineClient.emailSet(null, { 'msg-x': {} }, null, 'acct-delegate');
 
 		const onNetwork = vi.mocked(onNetworkChange).mock.calls[0][0];
+		vi.mocked((await import('$lib/offline/network')).isOnline).mockReturnValue(true);
 		onNetwork(true); // reconnect drain starts (gated inside loadSession)
 		jmapSession.set({} as never); // bootstrap trigger arrives mid-flight — guard must absorb it
 		release();
 		await vi.waitFor(() => expect(client.emailSet).toHaveBeenCalledTimes(1));
 		// The op replayed under the identity that queued it — the mid-flight
 		// session acquisition never re-targeted or duplicated it.
-		expect(client.emailSet).toHaveBeenCalledWith(null, { 'msg-x': {} }, null, 'acct-delegate');
+		expect(client.emailSet).toHaveBeenCalledWith(null, { 'msg-x': {} }, null, 'acct-delegate', expect.any(Function));
+	});
+});
+
+// #756: positively owned operations use the primary mailbox bound at enqueue.
+// Confirm wire identity and committed state independently of the decoder.
+describe('personal offline mutations', () => {
+	let offline: typeof import('./offline-client');
+	let online: typeof import('./client');
+	let lifecycle: typeof import('$lib/offline/personalSession');
+	let network: typeof import('$lib/offline/network');
+	let db: ReturnType<typeof fakeDb>;
+	let owner: PersonalLease;
+	let admission: Writable<PersonalLease | null>;
+
+	beforeEach(async () => {
+		vi.resetAllMocks();
+		vi.resetModules();
+		db = fakeDb();
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db };
+		lifecycle = await import('$lib/offline/personalSession');
+		network = await import('$lib/offline/network');
+		online = await import('./client');
+		offline = await import('./offline-client');
+		admission = lifecycle.personalLease as Writable<PersonalLease | null>;
+		owner = { origin: 'https://mail.test', userId: 17, mailboxId: '71', isCurrent: () => true };
+		admission.set(owner);
+		vi.mocked(network.isOnline).mockReturnValue(false);
+		vi.mocked(online.loadSession).mockResolvedValue({ primary: '71' } as never);
+	});
+
+	it('refuses a native personal gesture without a verified registration and never downgrades a lost admission', async () => {
+		admission.set(null);
+		await expect(offline.emailSet(null, { one: {} }, null)).rejects.toThrow();
+		await expect(offline.emailSubmissionSet({ s: { emailId: 'one' } })).rejects.toThrow();
+		expect(db.exec).not.toHaveBeenCalled();
+		admission.set(owner);
+		vi.mocked(lifecycle.verifyPersonalLease).mockImplementationOnce(async () => {
+			admission.set(null);
+			return true;
+		});
+		await expect(offline.emailSet(null, { one: {} }, null)).rejects.toThrow();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	it('distinguishes an uncommitted browser action, guarded online-only writes and a retained draft', async () => {
+		delete (window as unknown as { setjoinNative?: object }).setjoinNative;
+		await expect(offline.emailSet(null, { one: {} }, null)).resolves.toEqual({ offline: true });
+		await expect(offline.emailSet(null, null, ['prior'], null, { onlineOnly: true })).rejects.toThrow();
+		await expect(offline.emailSubmissionSet({ s: { emailId: 'two' } })).resolves.toEqual({ offline: true });
+		expect(db.exec).not.toHaveBeenCalled();
+	});
+
+	it('rejects supplied metadata before any write and queues the full gesture in order', async () => {
+		await expect(offline.emailSet(null, { one: { _sjOwner: {} } }, null)).rejects.toThrow();
+		await expect(offline.emailSubmissionSet({ key: { _sjOwner: {} } }, 'shared')).rejects.toThrow();
+		expect(db.exec).not.toHaveBeenCalled();
+		const result = await offline.emailSet(null, { a: { subject: 'A' }, b: { subject: 'B' } }, ['c']);
+		expect(result).toEqual({ kind: 'queued', offline: true, operation: 'edit' });
+		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue.map(r => JSON.parse(r.payload).id)).toEqual(['a', 'b', 'c']);
+		for (const row of db._actionQueue) {
+			expect(JSON.parse(row.payload)).toMatchObject({
+				acct: null, _sjOwner: { origin: 'https://mail.test', userId: 17, mailboxId: '71', v: 1 }
+			});
+		}
+	});
+
+	it('will not settle corrupted or mismatched claims through the legacy reader', async () => {
+		await offline.emailSet(null, { a: { subject: 'A' } }, null);
+		const raw = JSON.parse(db._actionQueue[0].payload);
+		for (const [index, payload] of [
+			'broken', JSON.stringify({ ...raw, _sjOwner: { ...raw._sjOwner, userId: 83 } }),
+			JSON.stringify({ ...raw, _sjOwner: null }),
+			JSON.stringify({ ...raw, _sjOwner: { ...raw._sjOwner, v: 10 } })
+		].entries()) {
+			db.seed({ id: index + 20, type: 'emailSetUpdate', payload, status: 'pending', attempts: 0 });
+		}
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', updated: { a: null } });
+		await offline.replayPendingActions();
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue.map(row => row.id)).toEqual([20, 21, 22, 23]);
+		expect(db._actionQueue.every(row => row.attempts === 0)).toBe(true);
+	});
+
+	it('requires fresh personal discovery and a current authority after resolving a temporary ID', async () => {
+		const { newTempId } = await import('$lib/offline/reconcile');
+		const id = newTempId();
+		await offline.emailSet(null, { [id]: { subject: 'Draft A' } }, null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.loadSession).mockResolvedValueOnce({ primary: 'another' } as never);
+		await offline.replayPendingActions();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		expect(db._actionQueue[0]).toMatchObject({ status: 'pending', attempts: 0 });
+		const { getStore } = await import('$lib/offline/store');
+		vi.spyOn(getStore()!, 'getMeta').mockImplementationOnce(async () => {
+			admission.set(null);
+			return 'other';
+		});
+		await offline.replayPendingActions();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		expect(db._actionQueue[0]).toMatchObject({ status: 'pending', attempts: 0 });
+	});
+
+	it('preserves an indeterminate result across another drain and never repeats the submission', async () => {
+		await offline.emailSubmissionSet({ 'send-1': { emailId: 'draft-7' } });
+		const original = JSON.parse(db._actionQueue[0].payload);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSubmissionSet).mockRejectedValue(new Error('response lost'));
+		await offline.replayPendingActions();
+		await offline.replayPendingActions();
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		const [body, account] = vi.mocked(online.emailSubmissionSet).mock.calls[0];
+		expect(account).toBe('71');
+		expect(body).toEqual({ 'send-1': { emailId: 'draft-7', idempotencyKey: original.idempotencyKey } });
+		expect(db._actionQueue[0]).toMatchObject({ status: 'awaiting_receipt', attempts: 0 });
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it.each([
+		{ accountId: 'other', updated: { a: null } },
+		{ accountId: '71', updated: { b: null } },
+		{ accountId: '71', updated: { a: null }, notUpdated: { a: { type: 'forbidden' } } },
+		{ accountId: '71', updated: {} }
+	])('will not acknowledge an unrelated or contradictory reply %#', async reply => {
+		await offline.emailSet(null, { a: { subject: 'hello' } }, null);
+		vi.mocked(online.emailSet).mockResolvedValue(reply as never);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		await offline.replayPendingActions();
+		expect(db._actionQueue[0]).toMatchObject({ status: 'awaiting_receipt', attempts: 0 });
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it('turns a matching per-item rejection into exactly one scoped issue without echoing server descriptions', async () => {
+		await offline.emailSet(null, { a: { subject: 'hello' } }, null);
+		vi.mocked(online.emailSet).mockResolvedValue({
+			accountId: '71', notUpdated: { a: { type: 'forbidden', description: 'untrusted-value' } }
+		});
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		await offline.replayPendingActions();
+		expect(db._actionQueue).toHaveLength(0);
+		expect(db._issues).toHaveLength(1);
+		expect(db._issues[0].error).toBe('forbidden');
+		expect(lifecycle.notifyIssueChange).toHaveBeenCalledTimes(1);
+	});
+
+	it('losing the lease during a remote action preserves the claim without settlement', async () => {
+		await offline.emailSet(null, null, ['a']);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockImplementationOnce(async () => {
+			admission.set(null);
+			return { accountId: '71', destroyed: ['a'] };
+		});
+		await offline.replayPendingActions();
+		expect(db._actionQueue[0]).toMatchObject({ status: 'awaiting_receipt', attempts: 0 });
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it('waits for personal admission after session publication and coalesces later publications', async () => {
+		const { jmapSession } = await import('$lib/stores/session');
+		await offline.emailSet(null, null, ['a']);
+		admission.set(null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', destroyed: ['a'] });
+		jmapSession.set({} as never);
+		await Promise.resolve();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		admission.set(owner);
+		await vi.waitFor(() => expect(db._actionQueue).toHaveLength(0));
+		jmapSession.set({} as never);
+		admission.set(owner);
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+	});
+
+	it('reports only confirmed online outcomes and keeps a lost result unknown', async () => {
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', updated: { a: null } });
+		await expect(offline.emailSet(null, { a: {} }, null)).resolves.toMatchObject({
+			kind: 'online', response: { updated: { a: null } }
+		});
+		await expect(offline.emailSet(null, { b: {} }, null, null, { current: () => false })).rejects.toThrow();
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
+		vi.mocked(online.emailSubmissionSet).mockRejectedValueOnce(new Error('response missing'));
+		await expect(offline.emailSubmissionSet({ s: { emailId: 'm' } })).resolves.toEqual({ kind: 'unknown' });
+		const denied = new online.JmapMethodError('forbidden');
+		vi.mocked(online.emailSubmissionSet).mockRejectedValueOnce(denied);
+		await expect(offline.emailSubmissionSet({ s: { emailId: 'm' } })).rejects.toBe(denied);
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
+	it('never queues destructive replacement before its successor is durable', async () => {
+		await expect(offline.emailSet({ draft: { subject: 'editing' } }, null, ['old'])).rejects.toThrow();
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
+	it('requires a claimed row for a definite retryable refusal and stops charging at three', async () => {
+		await offline.emailSet(null, { a: { subject: 'edit' } }, null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockRejectedValue(new online.JmapMethodError('serverUnavailable'));
+		for (const attempts of [1, 2, 3]) {
+			await offline.replayPendingActions();
+			expect(db._actionQueue[0]).toMatchObject({
+				attempts, status: attempts === 3 ? 'failed' : 'pending', last_error: 'transport'
+			});
+		}
+		await offline.replayPendingActions();
+		expect(online.emailSet).toHaveBeenCalledTimes(3);
+		expect(db._issues).toHaveLength(0);
+	});
+
+	it('routes a stale result to one issue without leaking the stored local marker', async () => {
+		await offline.emailSet({ draft: { subject: 'hello' } }, null, null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValue({
+			accountId: '71', notCreated: { draft: { type: 'stateMismatch', description: 'no echo' } }
+		});
+		await offline.replayPendingActions();
+		expect(online.emailSet).toHaveBeenCalledWith({ draft: { subject: 'hello' } }, null, null, '71', expect.any(Function));
+		expect(db._issues[0]).toMatchObject({ kind: 'stale', error: 'stateMismatch' });
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
+	it('confirms individual creation keys and keeps malformed create receipts unsettled', async () => {
+		await offline.emailSet({ a: { subject: 'one' }, b: { subject: 'two' } }, null, null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet)
+			.mockResolvedValueOnce({ accountId: '71', created: { a: { id: '100' } } })
+			.mockResolvedValueOnce({ accountId: '71', created: { b: { id: '' } } });
+		await offline.replayPendingActions();
+		expect(db._actionQueue).toHaveLength(1);
+		expect(JSON.parse(db._actionQueue[0].payload).key).toBe('b');
+		expect(db._actionQueue[0].status).toBe('awaiting_receipt');
+	});
+
+	it('does not implicitly sense a new login as a repeat of an older, waiting bootstrap', async () => {
+		const { jmapSession } = await import('$lib/stores/session');
+		await offline.emailSet(null, null, ['m']);
+		admission.set(null);
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		jmapSession.set({} as never);
+		const generation = lifecycle.mailLoginGeneration as Writable<number>;
+		generation.update(n => n + 1);
+		admission.set(owner);
+		await Promise.resolve();
+		expect(online.loadSession).not.toHaveBeenCalled();
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '71', destroyed: ['m'] });
+		jmapSession.set({} as never);
+		await vi.waitFor(() => expect(db._actionQueue).toHaveLength(0));
+		expect(online.emailSet).toHaveBeenCalledTimes(1);
 	});
 });

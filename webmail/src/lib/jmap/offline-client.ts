@@ -1,22 +1,15 @@
-// Offline-aware JMAP client wrapper.
-// Automatically queues actions when offline and replays them when back online.
-//
-// b1r2-011: every queued op serializes the originating account override
-// (payload.acct, null = primary); replay re-issues against that account. Pre-fix
-// queue rows without the key are quarantined to sync_issues, never defaulted to
-// the primary account.
-//
-// b1r2-011 round 2: replay inspects the per-item failure buckets of a RESOLVED
-// setResponse (notCreated/notUpdated/notDestroyed hold only failures, RFC 8620
-// §5.3) BEFORE acknowledging, and error classification is structured — the
-// closed JMAP error-type vocabulary in normalized token shape — never free
-// description prose (see classifyJmapError below).
-//
-// Native: offline writes route through the SQLCipher transactional outbox
-// (store-native.ts enqueueOptimisticEdit) — one atomic tx per op (BEGIN +
-// optional cache UPDATE + action_queue INSERT + COMMIT; rolls back on failure).
-// Browser: online-only by design; connectivity checks live in $lib/offline/network.
-
+// Offline-aware mail writes. A browser-offline sentinel does not queue data.
+// New personal commands require a current enrolled identity and one atomic
+// transaction. Explicit overrides and unmarked records keep separate routing.
+import { get } from 'svelte/store';
+import {
+	acceptsPersonalDiscovery, beginPersonalOperation, captureMailLogin, mailAuthorityRevision,
+	mailLoginGeneration, notifyIssueChange, personalLease, verifyPersonalLease,
+} from '$lib/offline/personalSession';
+import {
+	assertQueueInput, type PersonalLease, type PersonalQueue, type PendingMail, type QueuedMail,
+} from '$lib/offline/personalQueue';
+import { classifyReceipt, rejected } from './offline-receipt';
 import { isOnline, onNetworkChange } from '$lib/offline/network';
 import {
 	emailSet as onlineEmailSet,
@@ -24,13 +17,11 @@ import {
 	loadSession,
 	JmapMethodError
 } from './client';
-import { resolveId, recordSyncIssue, newIdempotencyKey } from '$lib/offline/reconcile';
-import { getStore } from '$lib/offline/store';
+import { isTempId, resolveId, recordSyncIssue, newIdempotencyKey } from '$lib/offline/reconcile';
+import { getStore, type OfflineStore } from '$lib/offline/store';
 import { jmapSession } from '$lib/stores/session';
 import { logger } from '$lib/logger';
 import type { JmapMethodResponse, Email } from '$lib/types/jmap';
-
-let replayInProgress = false;
 
 // ── b1r2-011: structured error classification (adjudication A1) ──────────────
 // The structured error type lives in the JMAP response. Per-item SetErrors
@@ -146,9 +137,10 @@ function issueKindForFailure(f: ItemFailure): IssueKind {
 // unsynced edit keeps barrier protection until the user resolves the issue.
 async function recordPerItemFailures(
 	action: { type: string; payload: Record<string, unknown> },
-	failures: ItemFailure[]
+	failures: ItemFailure[], current: () => boolean,
 ): Promise<void> {
 	for (const f of failures) {
+		if (!current()) return;
 		await recordSyncIssue({
 			kind: issueKindForFailure(f),
 			actionType: action.type,
@@ -158,171 +150,260 @@ async function recordPerItemFailures(
 	}
 }
 
+export type MailWriteResult =
+	| { kind: 'online'; response: JmapMethodResponse }
+	| { kind: 'queued'; offline: true; operation: 'edit' | 'create' | 'submission' }
+	| { kind?: undefined; offline: true }
+	| { kind: 'unknown' };
+
+interface WriteOptions {
+	onlineOnly?: boolean;
+	current?: () => boolean;
+}
+
+function unavailable(): never {
+	throw new Error('Mail operation unavailable for this account');
+}
+
+function loginGuard(options: WriteOptions) {
+	const login = captureMailLogin();
+	return () => login() && (options.current?.() ?? true);
+}
+
+async function onlineWrite(
+	current: () => boolean, send: () => Promise<JmapMethodResponse>,
+): Promise<MailWriteResult> {
+	if (!current()) unavailable();
+	try {
+		const response = await send();
+		return current() && response ? { kind: 'online', response } : { kind: 'unknown' };
+	} catch (error) {
+		if (current() && error instanceof JmapMethodError) throw error;
+		return { kind: 'unknown' };
+	}
+}
+
+function active(store: OfflineStore, lease: PersonalLease, current: () => boolean): boolean {
+	return current() && get(personalLease) === lease && getStore() === store && lease.isCurrent();
+}
+
+async function queue(
+	commands: QueuedMail[], acct: string | null | undefined, current: () => boolean,
+	operation: 'edit' | 'create' | 'submission',
+): Promise<MailWriteResult> {
+	const store = getStore();
+	if (!store) {
+		if (typeof window !== 'undefined' && window.setjoinNative) unavailable();
+		return { offline: true };
+	}
+	if (!current() || !commands.length) unavailable();
+	if (acct != null) {
+		// Explicit overrides stay separate from personal ownership. Never promote
+		// them to a verified personal record based on an ID match alone.
+		if (!acct || !await store.isOpen()) unavailable();
+		for (const action of commands) {
+			if (!current() || getStore() !== store) unavailable();
+			const id = typeof action.payload.id === 'string' ? action.payload.id : '';
+			await store.enqueueOptimisticEdit(id, {}, action);
+		}
+		return current() && getStore() === store ? { kind: 'queued', operation, offline: true } : { kind: 'unknown' };
+	}
+
+	const lease = get(personalLease);
+	if (!lease || !store.personalQueue) unavailable();
+	const finish = beginPersonalOperation(lease);
+	if (!finish) unavailable();
+	try {
+		if (!await verifyPersonalLease(lease) || !active(store, lease, current)) unavailable();
+		const result = await store.personalQueue.enqueue(lease, commands);
+		if (result === 'stale') unavailable();
+		return result === 'committed' && active(store, lease, current)
+			? { kind: 'queued', operation, offline: true }
+			: { kind: 'unknown' };
+	} finally {
+		finish();
+	}
+}
+
 export async function emailSet(
 	create: Record<string, unknown> | null,
 	update: Record<string, unknown> | null,
 	destroy: string[] | null,
-	acct?: string | null
-): Promise<JmapMethodResponse | { offline: true }> {
+	acct?: string | null,
+	options: WriteOptions = {},
+): Promise<MailWriteResult> {
+	const current = loginGuard(options);
 	if (isOnline()) {
-		return onlineEmailSet(
+		return onlineWrite(current, () => onlineEmailSet(
 			create as Record<string, Partial<Email>> | null,
-			update as Record<string, Partial<Email>> | null,
-			destroy,
-			acct
-		);
+			update as Record<string, Partial<Email>> | null, destroy, acct, current,
+		));
 	}
-	// Offline: route through the SQLCipher transactional outbox (native).
-	// ponytail: browser is online-only — no offline queue on browser (returns { offline: true }).
-	const store = getStore();
-	if (store) {
-		// b1r2-011: every fresh enqueue persists the originating account override, even
-	// when null (primary) — the key's PRESENCE distinguishes fresh rows from legacy
-	// pre-fix rows, which must never be defaulted to the primary account at replay.
-	if (update) {
-			for (const [id, patch] of Object.entries(update)) {
-				// patch={} → no cache UPDATE (no StoredMessage-level translation yet);
-				// the action_queue INSERT is still atomic in the same tx.
-				// ponytail: add jmapPatchToStoredMessage translation pre-#2b for full optimistic UI.
-				await store.enqueueOptimisticEdit(id, {}, { type: 'emailSetUpdate', payload: { id, patch, acct: acct ?? null } });
-			}
-		}
-		if (destroy) {
-			for (const id of destroy) {
-				await store.enqueueOptimisticEdit(id, {}, { type: 'emailSetDestroy', payload: { id, acct: acct ?? null } });
-			}
-		}
-		if (create) {
-			for (const [key, msg] of Object.entries(create)) {
-				await store.enqueueOptimisticEdit('', {}, { type: 'emailSetCreate', payload: { key, msg, acct: acct ?? null } });
-			}
-		}
+	if (options.onlineOnly || !current()) unavailable();
+	assertQueueInput({ create, update, destroy });
+	if (acct == null && create && destroy?.length) unavailable();
+	const actions: QueuedMail[] = [];
+	for (const [id, patch] of Object.entries(update ?? {})) {
+		actions.push({ type: 'emailSetUpdate', payload: { id, patch, acct: acct ?? null } });
 	}
-	return { offline: true };
+	for (const id of destroy ?? []) {
+		actions.push({ type: 'emailSetDestroy', payload: { id, acct: acct ?? null } });
+	}
+	for (const [key, msg] of Object.entries(create ?? {})) {
+		actions.push({ type: 'emailSetCreate', payload: { key, msg, acct: acct ?? null } });
+	}
+	return queue(actions, acct, current, create ? 'create' : 'edit');
 }
 
 export async function emailSubmissionSet(
 	create: Record<string, unknown>,
-	acct?: string | null
-): Promise<JmapMethodResponse | { offline: true }> {
-	if (isOnline()) {
-		return onlineEmailSubmissionSet(create, acct);
-	}
-	const store = getStore();
-	if (store) {
-		for (const [key, sub] of Object.entries(create)) {
-			await store.enqueueOptimisticEdit('', {}, {
-				type: 'emailSubmissionSet',
-				payload: { key, sub, idempotencyKey: newIdempotencyKey(), acct: acct ?? null }
-			});
-		}
-	}
-	return { offline: true };
+	acct?: string | null,
+	options: WriteOptions = {},
+): Promise<MailWriteResult> {
+	const current = loginGuard(options);
+	if (isOnline()) return onlineWrite(current, () => onlineEmailSubmissionSet(create, acct, current));
+	if (options.onlineOnly || !current()) unavailable();
+	assertQueueInput(create);
+	const commands = Object.entries(create).map(([key, sub]) => ({
+		type: 'emailSubmissionSet',
+		payload: { key, sub, idempotencyKey: newIdempotencyKey(), acct: acct ?? null }
+	}));
+	return queue(commands, acct, current, 'submission');
 }
 
-// Replay all pending actions when coming back online.
-// b1r2-011: queued ops carry the originating account override (payload.acct, null
-// = primary). Rows WITHOUT the key are legacy pre-fix entries — never defaulted to
-// the primary account (that repeats the defect); they are quarantined into
-// sync_issues as non-executable for explicit user re-confirmation or discard.
-export async function replayPendingActions(): Promise<void> {
-	if (replayInProgress) return;
-	const store = getStore();
-	if (!store) return; // browser: online-only, no SQLCipher queue to replay
-	replayInProgress = true;
+// The old dispatcher is only for unmarked work. It has no path from a
+// failed personal claim, and an issue never supplies its own authorization.
+async function replayLegacy(
+	store: OfflineStore, action: PendingMail, current: () => boolean,
+): Promise<void> {
+	if (!current() || action.personal || Object.hasOwn(action.payload, '_sjOwner')) return;
+	if (!Object.hasOwn(action.payload, 'acct')) {
+		await quarantineLegacyNoAccount(action);
+		if (current()) await store.ackOp(action.id, action);
+		return;
+	}
+	const { payload } = action;
+	const acct = payload.acct as string | null;
+	const id = typeof payload.id === 'string' ? await resolveId(payload.id) : '';
+	if (!current()) return;
+	let response: JmapMethodResponse;
 	try {
-		await loadSession();
-		const actions = await store.listPendingOps();
-		for (const action of actions) {
-			try {
-				if (!('acct' in action.payload)) {
-					// Legacy pre-fix row: non-executable, never against the primary account.
-					await quarantineLegacyNoAccount(action);
-					await store.ackOp(action.id); // out of queue; user re-confirms or discards
-					continue;
-				}
-				const acct = action.payload.acct as string | null;
-				switch (action.type) {
-					case 'emailSetUpdate': {
-						const id = await resolveId(action.payload.id as string);
-						const resp = await onlineEmailSet(null, { [id]: action.payload.patch as Partial<Email> }, null, acct);
-						const failures = perItemFailures(resp);
-						if (failures.length > 0) {
-							// b1r2-011: per-item failure → sync issue; NO clearDirty.
-							await recordPerItemFailures(action, failures);
-							break;
-						}
-						await store.clearDirty(id); // F1: op acked → lift the per-field barrier
-						break;
-					}
-					case 'emailSetDestroy': {
-						const id = await resolveId(action.payload.id as string);
-						const resp = await onlineEmailSet(null, null, [id], acct);
-						const failures = perItemFailures(resp);
-						if (failures.length > 0) {
-							await recordPerItemFailures(action, failures);
-							break;
-						}
-						await store.clearDirty(id); // F1: op acked
-						break;
-					}
-					case 'emailSetCreate': {
-						const resp = await onlineEmailSet(
-							{ [action.payload.key as string]: action.payload.msg as Partial<Email> },
-							null,
-							null,
-							acct
-						);
-						const failures = perItemFailures(resp);
-						if (failures.length > 0) await recordPerItemFailures(action, failures);
-						break;
-					}
-					case 'emailSubmissionSet': {
-						const resp = await onlineEmailSubmissionSet({
-							[action.payload.key as string]: {
-								...(action.payload.sub as Record<string, unknown>),
-								idempotencyKey: (action.payload.idempotencyKey as string) ?? newIdempotencyKey()
-							}
-						}, acct);
-						const failures = perItemFailures(resp);
-						if (failures.length > 0) await recordPerItemFailures(action, failures);
-						break;
-					}
-				}
-				await store.ackOp(action.id);
-			} catch (err) {
-				const msg = (err as Error).message;
-				// b1r2-011 r3: classify on the STRUCTURED error type, not description
-				// prose — a method-level notFound with an innocent description
-				// ("Message was deleted") is a permanent rejection via
-				// JmapMethodError.jmapType, and a description that OMITS the token
-				// (forbidden → 'fixed:access denied') still classifies from its
-				// type. Transport errors (no structured type) fall back to the
-				// closed-vocabulary token match; unknown text stays transient.
-				const kind = classifyJmapError(err);
-				if (kind) {
-					// Stale/rejected: record in sync_issues so user can resolve; drain from queue.
-					await recordSyncIssue({
-						kind,
-						actionType: action.type,
-						payload: action.payload,
-						error: msg
-					});
-					await store.ackOp(action.id); // out of queue; user resolves via sync_issues
-				} else {
-					await store.failOp(action.id, msg); // transient: retry (≤3 per action_queue.attempts)
-				}
-			}
+		switch (action.type) {
+			case 'emailSetUpdate':
+				response = await onlineEmailSet(null, { [id]: payload.patch as Partial<Email> }, null, acct, current);
+				break;
+			case 'emailSetDestroy':
+				response = await onlineEmailSet(null, null, [id], acct, current);
+				break;
+			case 'emailSetCreate':
+				response = await onlineEmailSet({ [payload.key as string]: payload.msg as Partial<Email> }, null, null, acct, current);
+				break;
+			case 'emailSubmissionSet':
+				response = await onlineEmailSubmissionSet({
+					[payload.key as string]: {
+						...(payload.sub as Record<string, unknown>),
+						idempotencyKey: (payload.idempotencyKey as string) ?? newIdempotencyKey(),
+					},
+				}, acct, current);
+				break;
+			default: return;
+		}
+	} catch (error) {
+		if (!current()) return;
+		const kind = classifyJmapError(error);
+		const message = error instanceof Error ? error.message : 'unavailable';
+		if (!kind) {
+			await store.failOp(action.id, message, action);
+			return;
+		}
+		await recordSyncIssue({ kind, actionType: action.type, payload, error: message });
+		if (current()) await store.ackOp(action.id, action);
+		return;
+	}
+	if (!current()) return;
+	const failures = perItemFailures(response);
+	if (failures.length) await recordPerItemFailures(action, failures, current);
+	else if (id) await store.clearDirty(id);
+	if (current()) await store.ackOp(action.id, action);
+}
+
+async function sendClaim(
+	row: PendingMail, resolved: string, primary: string, current: () => boolean,
+): Promise<JmapMethodResponse> {
+	const body = row.payload;
+	switch (row.type) {
+		case 'emailSetUpdate':
+			return onlineEmailSet(null, { [resolved]: body.patch as Partial<Email> }, null, primary, current);
+		case 'emailSetDestroy':
+			return onlineEmailSet(null, null, [resolved], primary, current);
+		case 'emailSetCreate':
+			return onlineEmailSet({ [resolved]: body.msg as Partial<Email> }, null, null, primary, current);
+		case 'emailSubmissionSet':
+			return onlineEmailSubmissionSet({
+				[resolved]: { ...(body.sub as Record<string, unknown>), idempotencyKey: body.idempotencyKey },
+			}, primary, current);
+		default: return unavailable();
+	}
+}
+
+async function dispatchPersonal(
+	adapter: PersonalQueue, lease: PersonalLease, row: PendingMail, current: () => boolean,
+): Promise<void> {
+	const mapped = row.type === 'emailSetUpdate' || row.type === 'emailSetDestroy';
+	const resolved = mapped ? await resolveId(row.payload.id as string) : row.payload.key;
+	if (typeof resolved !== 'string' || !resolved || (mapped && isTempId(resolved)) || !current()) return;
+	if (!await verifyPersonalLease(lease) || !current()) return;
+	const claim = await adapter.claim(lease, row);
+	if (typeof claim === 'string' || !current()) return;
+	if (!await verifyPersonalLease(lease) || !current()) return;
+	let outcome: ReturnType<typeof classifyReceipt>;
+	try {
+		const reply = await sendClaim(claim, resolved, lease.mailboxId, current);
+		outcome = classifyReceipt(claim, reply, lease.mailboxId, resolved);
+	} catch (error) {
+		// An uncorrelated error can follow a real server commit. A claim with
+		// no definitive reply stays out of future automatic replays.
+		outcome = error instanceof JmapMethodError ? rejected(error.jmapType) : null;
+	}
+	if (!outcome || !current() || !await verifyPersonalLease(lease) || !current()) return;
+	const result = await adapter.settle(lease, claim, outcome);
+	if (result === 'committed' && current() && outcome !== 'ack' && outcome !== 'transport') {
+		notifyIssueChange();
+	}
+}
+
+// The protected queue is dispatched only through the hosted HTTPS mail
+// transport. A packaged file: shell currently has a read-only mail bridge.
+function dispatchable(lease: PersonalLease): boolean {
+	return isOnline() && typeof location !== 'undefined' && location.protocol === 'https:' &&
+		location.origin === lease.origin && lease.isCurrent();
+}
+
+async function replayBatch(
+	store: OfflineStore, adapter: PersonalQueue, lease: PersonalLease, admitted: () => void,
+): Promise<void> {
+	const owner = captureMailLogin();
+	const current = () => active(store, lease, owner) && dispatchable(lease);
+	const end = beginPersonalOperation(lease);
+	if (!end) return;
+	try {
+		if (!current() || !await verifyPersonalLease(lease) || !current()) return;
+		const session = await loadSession({ fresh: true, stillCurrent: current });
+		if (!current() || !acceptsPersonalDiscovery(lease, session)) return;
+		if (!await verifyPersonalLease(lease) || !current()) return;
+		const { rows } = await adapter.pending(lease);
+		if (!current()) return;
+		admitted();
+		for (const row of rows) {
+			if (!current()) break;
+			if (row.personal) await dispatchPersonal(adapter, lease, row, current);
+			else await replayLegacy(store, row, current);
 		}
 	} finally {
-		replayInProgress = false;
+		end();
 	}
 }
 
-// b1r2-011: a legacy offline op queued before account persistence carries no acct.
-// It is surfaced in sync_issues with its original payload so the user can explicitly
-// re-confirm (re-issue under the right account) or discard it — the CTA choice is a
-// UX decision that stays open; the no-primary-default disposition here is settled.
 async function quarantineLegacyNoAccount(
 	action: { type: string; payload: Record<string, unknown> }
 ): Promise<void> {
@@ -334,41 +415,65 @@ async function quarantineLegacyNoAccount(
 	});
 }
 
-// ── A8 drain wiring: replay is INVOKED, never manual ─────────────────────────
-// Owner decision A8: the drain runs at (a) app bootstrap after the first
-// successful JMAP Session acquisition and (b) each reconnect transition. These
-// triggers are the only invocations; there is no manual-UI replay.
-//
-// Fire-and-forget: a drain failure (session fetch while the network is still
-// flaky) must never surface as an unhandled rejection from a module-init
-// listener — replay is resumable (acked ops are gone; transient failures stay
-// queued per action_queue.attempts), so the next trigger picks it up.
-export function drainPendingActions(): void {
-	replayPendingActions().catch((err) => logger.error('offline-client: drain failed', err));
+// Only the first online discovery of a login and real reconnects request a
+// drain. Registration can complete a waiting handoff, never create one.
+let startup: 'new' | 'waiting' | 'consumed' = 'new';
+let requested = false;
+let running: Promise<void> | undefined;
+let runningLease: PersonalLease | undefined;
+
+function resumeDrain(): Promise<void> {
+	if (running) return running;
+	const lease = get(personalLease);
+	if (!requested || !lease || !dispatchable(lease)) return Promise.resolve();
+	const store = getStore();
+	if (!store?.personalQueue) return Promise.resolve();
+	runningLease = lease;
+	running = replayBatch(store, store.personalQueue, lease, () => {
+		requested = false;
+		startup = 'consumed';
+	}).finally(() => {
+		running = undefined;
+		runningLease = undefined;
+		if (requested && get(personalLease) !== lease) resumeWhenReady();
+	});
+	return running;
 }
 
-// Bootstrap fires once per page lifetime; reconnect triggers own every later
-// drain. Overlapping triggers of any kind collapse on the in-flight guard
-// inside replayPendingActions.
-let bootstrapDrainDone = false;
+export function replayPendingActions(): Promise<void> {
+	if (!isOnline()) return Promise.resolve();
+	if (!running || runningLease !== get(personalLease)) requested = true;
+	return resumeDrain();
+}
 
-// The identity-generation fence lives INSIDE replay, not in the triggers: each
-// op re-issues under the identity that queued it (payload.acct passthrough,
-// b1r2-011; legacy no-account rows quarantined, never defaulted), and
-// client.ts's authGeneration fences session discovery across auth teardown —
-// so a trigger firing under a freshly acquired session cannot retarget an
-// in-flight drain's queued ops.
+function reportDrainFailure() {
+	// The request may have failed after a write. Never log mail or retry here.
+	logger.error('Offline mail reconciliation did not finish');
+}
+
+function resumeWhenReady() {
+	if (requested) void resumeDrain().catch(reportDrainFailure);
+}
+
+export function drainPendingActions(): void {
+	void replayPendingActions().catch(reportDrainFailure);
+}
+
 if (typeof window !== 'undefined') {
-	// (a) Bootstrap: checkAuth → loadSessionStore sets jmapSession at app startup;
-	// the first acquisition drains whatever a killed prior session left queued.
-	// Online-gated: an offline boot drains via the reconnect trigger below.
-	jmapSession.subscribe((session) => {
-		if (!session || bootstrapDrainDone) return;
-		bootstrapDrainDone = true;
-		if (isOnline()) drainPendingActions();
+	mailLoginGeneration.subscribe(() => {
+		requested = false;
+		startup = 'new';
 	});
-
-	// (b) Reconnect: the browser online/offline transition (existing seam).
+	mailAuthorityRevision.subscribe(() => {
+		requested = false;
+		if (startup === 'waiting') startup = 'consumed';
+	});
+	personalLease.subscribe(resumeWhenReady);
+	jmapSession.subscribe((session) => {
+		if (!session || startup !== 'new' || !isOnline()) return;
+		startup = 'waiting';
+		drainPendingActions();
+	});
 	onNetworkChange((online) => {
 		if (online) drainPendingActions();
 	});

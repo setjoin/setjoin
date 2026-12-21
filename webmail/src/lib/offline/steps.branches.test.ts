@@ -121,6 +121,27 @@ describe('delta step cursor decoding', () => {
 });
 
 describe('delta step application loop edges', () => {
+	it('preserves an unsettled delete on the prior page instead of spinning or advancing', async () => {
+		const store = createMemoryOfflineStore();
+		const held = new Set(['10']);
+		store.pendingMessageIds = async () => held;
+		const drop = vi.spyOn(store, 'deleteMessage');
+		const client = {
+			emailChanges: vi.fn(async () => ({ newState: '8', hasMoreChanges: false, created: [], updated: [], destroyed: ['10'] })),
+			emailGet: async () => ({ list: [], state: '8' }),
+		};
+		const step = createSyncDeltaStep(client);
+		const checkpoint = { version: 1 as const, cursor: 'delta:state:3' };
+		await expect(step(options(store, checkpoint))).rejects.toThrow('Unsettled mail operation');
+		expect(client.emailChanges).toHaveBeenCalledTimes(1);
+		expect(drop).not.toHaveBeenCalled();
+		expect(checkpoint.cursor).toBe('delta:state:3');
+		held.clear();
+		const result = await step(options(store, checkpoint));
+		expect(result.checkpoint.cursor).toBe('delta:state:8');
+		expect(drop).toHaveBeenCalledExactlyOnceWith('10');
+	});
+
 	it('records whose id is in the outbox pending set are skipped, not applied', async () => {
 		const store = createMemoryOfflineStore();
 		// A queued optimistic op owns message 1: its row must not be written by

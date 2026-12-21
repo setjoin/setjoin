@@ -90,6 +90,8 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	 * Use for expected non-2xx responses (e.g. 404 meaning "not found" is valid).
 	 */
 	allowStatuses?: number[];
+	/** Revalidate the original caller immediately before each actual send. */
+	stillCurrent?: () => boolean;
 }
 
 function responseProblemDetail(body: Record<string, unknown>, status: number, fallback?: string): string {
@@ -228,6 +230,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		forbiddenMessage,
 		onError,
 		allowStatuses,
+		stillCurrent,
 		credentials,
 		...init
 	} = opts;
@@ -257,13 +260,18 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		// than reusing the refused proof.
 		const nativeRead = typeof location !== 'undefined' && location.protocol === 'file:' && isNativeMailReadPath(input);
 		let proofSigned = false;
-		const wireFetch = (headers: HeadersInit | undefined): Promise<Response> =>
-			fetch(input, {
+		const requireCurrent = () => {
+			if (stillCurrent && !stillCurrent()) throw new DOMException('Operation expired', 'AbortError');
+		};
+		const wireFetch = (headers: HeadersInit | undefined): Promise<Response> => {
+			requireCurrent();
+			return fetch(input, {
 				...init,
 				headers,
 				credentials: credentials ?? 'include',
 				signal: effectiveSignal
 			});
+		};
 		const signedFetch = (dpop: NonNullable<Awaited<ReturnType<typeof peekDpopKey>>>): Promise<Response> =>
 			// The only async hop left on a proof-signing send. Deliberately an
 			// async IIFE rather than an async sendOnce — see the ponytail note at
@@ -308,6 +316,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 					if (!transfer.mailRead) throw new Error('native mail transport unavailable');
 					const headers = new Headers(init.headers);
 					if (proof) { headers.set('DPoP', proof); proofSigned = true; }
+					requireCurrent();
 					const reply = await transfer.mailRead(id, origin, {
 						path: input, method, headers: Object.fromEntries(headers), body: typeof init.body === 'string' ? init.body : undefined,
 					});

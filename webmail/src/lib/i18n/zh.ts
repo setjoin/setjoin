@@ -307,6 +307,14 @@ const zh: Record<string, string> = {
   "inbox.group.older": "更早",
 
   // ── Mail banners ──
+  "mail.write_failed": "未能保存更改，请重试。",
+  "mail.write_offline": "离线时无法执行此操作。",
+  "mail.write_unknown": "结果尚未确认，请先检查邮箱再重试。",
+  "mail.write_queued": "更改已在此设备上排队。",
+  "mail.submission_queued": "邮件已在此设备上排队，等待投递。",
+  "mail.draft_queued": "草稿已在此设备上排队，尚未开始发送。",
+  "mail.reply_failed": "未能提交回复。",
+  "mail.cancel_failed": "未能取消发送，请检查邮件状态。",
   "mail.banner.spoof_warning":
     "此发件人的显示名与组织内部用户一致，但邮件来自外部。",
   "mail.banner.spoof_detail": "显示名 {name} 已被您组织中的人使用。",
@@ -2946,6 +2954,12 @@ const zh: Record<string, string> = {
   "offline.status.resync": "立即同步",
   "offline.status.locked": "离线邮件已锁定",
   "offline.status.aria": "离线邮件状态",
+  "offline.live.issue_queued": "更改已加入队列，将在下次同步时重试。",
+  "offline.conflict.incomplete": "部分同步问题暂时无法核实。",
+  "offline.conflict.uncertain": "无法确认操作结果，请先查看刷新后的列表再决定是否重试。",
+  "offline.conflict.changed": "此问题已发生变化，请查看更新后的列表。",
+  "offline.conflict.write_error": "无法保存此选择，请重试。",
+  "offline.conflict.action.emailSetCreate": "创建邮件",
   "offline.issues.badge_aria": "{n} 个同步问题需要处理",
   "offline.issues.badge_aria_plural": "{n} 个同步问题需要处理",
   // 更高信号的徽标文案（F1 自动合并后此类问题很少见，徽标不再只显示数字）

@@ -4,7 +4,7 @@ import type { NativeDbAppKey } from '$lib/native/types';
 import type { OfflineStore } from '$lib/offline/store';
 import type { JobPersistence } from '$lib/offline/jobStore';
 import { createMailPagePersistence, MailPageCapacityError } from '$lib/offline/mailPagePersistence';
-import { createSyncDeltaStep, createSyncWindowStep, type DeltaChangesClient, type WindowQueryClient } from '$lib/offline/steps';
+import { createSyncDeltaStep, createSyncWindowStep, UnsettledMailRemoval, type DeltaChangesClient, type WindowQueryClient } from '$lib/offline/steps';
 import type { OfflineWipeEvent, StepOutcome, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
 
 export interface OfflineMailSyncAdapterOptions {
@@ -127,6 +127,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 				cursor: checkpoint.cursor,
 			};
 		} catch (error) {
+			if (error instanceof UnsettledMailRemoval) return { kind: 'deferred' };
 			if (ctx.fence.isCommitAllowed()) options.onFailure?.(error);
 			throw error;
 		} finally {

@@ -47,6 +47,15 @@ afterEach(() => {
 });
 
 describe('httpRequest expected status passthrough', () => {
+	it('checks the owner at dispatch and keeps local predicates off the wire', async () => {
+		const send = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+		vi.stubGlobal('fetch', send);
+		await expect(httpRequest('/jmap', { stillCurrent: () => false })).rejects.toThrow();
+		expect(send).not.toHaveBeenCalled();
+		await httpRequest('/jmap', { stillCurrent: () => true });
+		expect(send.mock.calls[0][1]).not.toHaveProperty('stillCurrent');
+	});
+
 	it('returns an explicitly allowed 401 without redirecting or throwing', async () => {
 		const response = { ok: false, status: 401 } as Response;
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));

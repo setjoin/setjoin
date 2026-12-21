@@ -143,6 +143,20 @@ function storeStub(meta: Record<string, string> = { emailState: '3' }) {
 }
 
 describe('incremental delta apply (F1 per-field merge)', () => {
+	it('holds an incoming deletion and its checkpoint until the pending edit settles', async () => {
+		const changes = { newState: '9', hasMoreChanges: false, created: [], updated: [], destroyed: ['10'] };
+		const store = storeStub();
+		const first = mockClient([changes], { list: [] });
+		store.pendingMessageIds.mockResolvedValueOnce(new Set(['10']));
+		await syncDelta(first as never, store as never);
+		expect(store.deleteMessage).not.toHaveBeenCalled();
+		expect(store._meta.emailState).toBe('3');
+		expect(first.emailChanges).toHaveBeenCalledTimes(1);
+		await syncDelta(mockClient([changes], { list: [] }) as never, store as never);
+		expect(store.deleteMessage).toHaveBeenCalledExactlyOnceWith('10');
+		expect(store._meta.emailState).toBe('9');
+	});
+
 	it('MERGES created/updated per-field (never whole-record), evicts destroyed, loops, stores newState', async () => {
 		const client = mockClient([
 			{ newState: '5', hasMoreChanges: true,  created: ['1'], updated: [], destroyed: ['9'] },

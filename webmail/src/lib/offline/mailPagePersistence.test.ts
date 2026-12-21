@@ -215,6 +215,32 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 		expect(await f.store.getMessage('1')).toBeNull();
 	});
 
+	it.each(['pending', 'awaiting_receipt'])('keeps the old cursor when a %s record takes ownership after staging', async (status) => {
+		const f = await fixture();
+		const previous = await f.runWindow([email('1'), email('2')]);
+		await f.page.commit(previous.checkpoint);
+		await f.page.store.deleteMessage('1');
+		await f.page.store.deleteMessage('2');
+		f.sqlite.prepare('INSERT INTO meta_mail(key,value) VALUES (?,?)').run('idmap:tmp_7', '2');
+		f.sqlite.prepare('INSERT INTO action_queue(type,payload,status) VALUES (?,?,?)')
+			.run('emailSetUpdate', '{"id":"tmp_7"}', status);
+		expect(await f.page.commit({ version: 1, cursor: 'delta:state:10' })).toEqual({ kind: 'stale-generation' });
+		expect((await f.jobs.readJob(job.jobId))?.checkpoint).toEqual(previous.checkpoint);
+		expect(await f.store.getMessage('1')).not.toBeNull();
+		expect(await f.store.getMessage('2')).not.toBeNull();
+	});
+
+	it('cannot overwrite a row when the outbox acquires a claim during the native read', async () => {
+		const f = await fixture();
+		const previous = await f.runWindow([email('1')]);
+		await f.page.commit(previous.checkpoint);
+		const changes = await f.runWindow([{ ...email('1'), subject: 'stale update' }]);
+		f.sqlite.exec(`INSERT INTO action_queue(type,payload,status) VALUES('emailSetUpdate','{"id":"1"}','awaiting_receipt')`);
+		await f.page.commit(changes.checkpoint);
+		expect((await f.store.getMessage('1'))?.subject).toBe('subject-1');
+		expect(f.sqlite.prepare('SELECT subject FROM messages_fts').get()).toEqual({ subject: 'subject-1' });
+	});
+
 	it('protects a concurrent local edit from a staged deletion and otherwise deletes all projections', async () => {
 		const f = await fixture();
 		const first = await f.runWindow([email('1')]); await f.page.commit(first.checkpoint);
