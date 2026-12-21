@@ -6,7 +6,8 @@
 // (featureEnabled + capsAllowed + nativeAvailable), lock arc, aria-live channel,
 // and auto-merge quiet confirmation (UI-UX-PRO-MAX 2026-06-23).
 import { isOfflineAvailable } from './store';
-import { listSyncIssues } from './reconcile';
+import { readPersonalIssues, setMailLock } from './personalSession';
+import type { PersonalLease } from './personalQueue';
 
 export type LockState = 'unlocked' | 'locked' | 'unlocking' | 'failed' | 'cancelled';
 export type SyncPhase = 'idle' | 'provisioning' | 'syncing' | 'stale' | 'error';
@@ -21,6 +22,7 @@ type LiveKey =
 	| 'offline.live.unlock_failed'
 	| 'offline.live.relocked'
 	| 'offline.live.blocked'
+	| 'offline.live.issue_queued'
 	| 'offline.live.automerged'
 	| 'offline.live.automerged_plural';
 
@@ -31,6 +33,9 @@ class OfflineState {
 	workOffline = $state(false);
 	watermarkEnabled = $state(false); // caps.offline.watermark — MAM tiled overlay in native shell
 	syncIssueCount = $state(0);
+	issueScan = $state<'idle' | 'ready' | 'incomplete' | 'unavailable'>('idle');
+	issueOwner = $state.raw<PersonalLease | null>(null);
+	private issueTicket = 0;
 
 	// nativeAvailable: computed once at construction (module is fresh-imported per
 	// test via vi.resetModules(); no need to re-check window mid-session).
@@ -77,7 +82,10 @@ class OfflineState {
 
 	setWorkOffline(v: boolean) { this.workOffline = v; }
 
-	setLockState(s: LockState) { this.lockState = s; }
+	setLockState(s: LockState) {
+		this.lockState = s;
+		setMailLock(s !== 'unlocked');
+	}
 
 	setSyncPhase(p: SyncPhase) {
 		const wasSyncing = this.syncPhase === 'syncing' || this.syncPhase === 'provisioning';
@@ -113,10 +121,33 @@ class OfflineState {
 		);
 	}
 
-	async refreshIssueCount(): Promise<void> {
-		const prev = this.syncIssueCount;
-		this.syncIssueCount = (await listSyncIssues()).length;
-		if (this.syncIssueCount > prev) this.announce('offline.live.blocked');
+	resetIssueCount(): void {
+		this.issueTicket++;
+		this.issueOwner = null;
+		this.syncIssueCount = 0;
+		this.issueScan = 'idle';
+		if (this.liveMessage === 'offline.live.blocked' || this.liveMessage === 'offline.live.issue_queued') {
+			this.liveMessage = '';
+		}
+	}
+
+	async refreshIssueCount(lease: PersonalLease, visible: () => boolean): Promise<void> {
+		const ticket = ++this.issueTicket;
+		const current = () => visible() && ticket === this.issueTicket && lease.isCurrent();
+		try {
+			const result = await readPersonalIssues(lease, current);
+			if (!current()) return;
+			const prior = this.issueOwner === lease ? this.syncIssueCount : 0;
+			this.issueOwner = lease;
+			this.syncIssueCount = result.rows.length;
+			this.issueScan = result.incomplete ? 'incomplete' : 'ready';
+			if (this.syncIssueCount > prior) this.announce('offline.live.blocked');
+		} catch {
+			if (!current()) return;
+			this.issueOwner = lease;
+			this.syncIssueCount = 0;
+			this.issueScan = 'unavailable';
+		}
 	}
 }
 

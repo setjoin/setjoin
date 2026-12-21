@@ -12,7 +12,12 @@ import {
 	type PreWipeRelease,
 } from './criticalScope';
 import { isOfflineAvailable } from './store';
-import type { OfflineCaps } from './caps';
+import { get } from 'svelte/store';
+import { parseOfflineCaps } from './caps';
+import {
+	captureMailLogin, captureMailRequest, endMailLogin, pairedDiscovery,
+	publishMailPolicy, revokeMailPolicy, suspendMailPolicy
+} from './personalSession';
 import { offline } from './state.svelte';
 
 export { registerPreWipeHook, type PreWipeHook, type PreWipeRelease };
@@ -106,7 +111,9 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 				loginRedirect: null,
 			}).then(() => {}));
 
+	const sameLogin = captureMailLogin();
 	async function handleWipe(payload: Record<string, unknown>): Promise<void> {
+		if (!sameLogin()) return;
 		const deviceId = typeof payload.deviceId === 'number' ? payload.deviceId : undefined;
 		const appKey = parseWipeAppKey(payload.appKey);
 		if (appKey === null) {
@@ -125,6 +132,10 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 		if (deviceId !== undefined && (await ownDeviceId()) !== deviceId) {
 			return;
 		}
+
+		if (!sameLogin()) return;
+		endMailLogin();
+		const stillWiping = captureMailLogin();
 
 		// Security lane: acquire wipe admission fences and abort in-flight
 		// SyncCoordinator work before wiping SQLCipher
@@ -150,6 +161,7 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 
 			}
 
+			if (!stillWiping()) return;
 			try {
 				await clear(appKey);
 			} catch (e) {
@@ -167,6 +179,7 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 
 		// ponytail: fire-and-forget — logout must not block on ack, and keepalive
 		// ensures the POST survives the navigation. Errors are logged only.
+		if (!stillWiping()) return;
 		if (deviceId != null) {
 			void ack(deviceId).catch((e) =>
 				console.error('offline wipe: server ack failed (wipe_acked_at not set)', e)
@@ -182,6 +195,8 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 		});
 	});
 }
+
+let capsOwner: symbol | undefined;
 
 // installCapsHandler subscribes to the server's capsChanged control push.
 // When an admin flips the offline-mail toggle the server broadcasts
@@ -210,33 +225,70 @@ export function installCapsHandler(deps?: {
 				{ ...init, loginRedirect: null },
 			));
 
+	const owner = Symbol();
+	capsOwner = owner;
+	const sameLogin = captureMailLogin();
 	let generation = 0;
-	async function applyCaps(): Promise<void> {
-		const request = ++generation;
-		offline.capsAllowed = false;
-		try {
-			const res = await doFetch('/.well-known/jmap', { credentials: 'include' });
-			if (!res.ok) return;
-			const session = await res.json() as JmapSession;
-			if (request !== generation) return;
-			const c = session.effectiveCapabilities?.offline as OfflineCaps | undefined;
-			offline.capsAllowed = c?.allowed === true;
-			offline.watermarkEnabled = c?.watermark === true;
-			jmapSession.update(current => {
-				const primary = current?.primaryAccounts?.['urn:ietf:params:jmap:mail'];
-				if (!primary || primary !== session.primaryAccounts?.['urn:ietf:params:jmap:mail']) return current;
-				return { ...current!, effectiveCapabilities: session.effectiveCapabilities };
-			});
-		} catch { /* Admission stays closed until discovery succeeds. */ }
+	let waiting: { response: JmapSession; current: () => boolean } | null = null;
+
+	function applyWhenReady(session: JmapSession | null) {
+		if (!session || !waiting) return;
+		const { response, current } = waiting;
+		waiting = null;
+		if (!current()) return;
+		const policy = parseOfflineCaps(response.effectiveCapabilities?.offline);
+		if (!publishMailPolicy(response, session) || !policy || !current()) return;
+		const raw = response.effectiveCapabilities?.offline as { watermark?: unknown };
+		offline.watermarkEnabled = raw.watermark === true;
+		offline.capsAllowed = true;
+		// Never let an old registration overwrite a newer session.
+		if (current() && get(jmapSession) === session) {
+			jmapSession.set({ ...session, effectiveCapabilities: response.effectiveCapabilities });
+		}
 	}
+	const stopSession = jmapSession.subscribe(applyWhenReady);
+
+	async function applyCaps(replaceRotatedRequest = true): Promise<void> {
+		if (capsOwner !== owner || !sameLogin()) return;
+		const request = ++generation;
+		const valid = captureMailRequest();
+		const current = () => valid() && request === generation && capsOwner === owner;
+		waiting = null;
+		offline.capsAllowed = false;
+		offline.watermarkEnabled = false;
+		suspendMailPolicy();
+		const response = await pairedDiscovery(async () => {
+			const res = await doFetch('/.well-known/jmap', { credentials: 'include' });
+			if (!res.ok) throw new Error('Offline discovery unavailable');
+			return await res.json() as JmapSession;
+		}, current);
+		if (!current()) {
+			// Rotation can complete during discovery. Only the latest request for
+			// this same login may replace its obsolete response, at most once.
+			if (replaceRotatedRequest && request === generation && capsOwner === owner && sameLogin()) {
+				await applyCaps(false);
+			}
+			return;
+		}
+		if (!response) return;
+		waiting = { response, current };
+		applyWhenReady(get(jmapSession));
+	}
+
 	const refresh = () => { void applyCaps(); };
 	refresh();
 	const stopCaps = subscribeControl('capsChanged', refresh);
 	const stopReconnect = subscribeReconnect(refresh);
 	return () => {
 		generation++;
+		waiting = null;
 		stopCaps();
 		stopReconnect();
+		stopSession();
+		if (capsOwner !== owner) return;
+		capsOwner = undefined;
 		offline.capsAllowed = false;
+		offline.watermarkEnabled = false;
+		if (sameLogin()) revokeMailPolicy();
 	};
 }

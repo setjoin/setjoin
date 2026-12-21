@@ -13,11 +13,6 @@ vi.mock('$lib/offline/store', () => ({
 }));
 // Stub requestSync — avoids real JMAP calls.
 vi.mock('$lib/offline/sync', () => ({ requestSync: vi.fn() }));
-// Stub reconcile (listSyncIssues used by refreshIssueCount).
-vi.mock('$lib/offline/reconcile', () => ({
-	listSyncIssues: vi.fn().mockResolvedValue([]),
-	resolveId: vi.fn(),
-}));
 // Stub leader (Web Locks).
 vi.mock('$lib/offline/leader', () => ({ withSyncOwnership: vi.fn() }));
 // Stub jmap/client.
@@ -25,8 +20,8 @@ vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
 
 import OfflineStatus from './OfflineStatus.svelte';
 import { offline } from '$lib/offline/state.svelte';
-import { getStore, type SyncIssue } from '$lib/offline/store';
-import { listSyncIssues } from '$lib/offline/reconcile';
+import { issue, openMailbox } from './SyncIssuesInspector.test-utils';
+import { endMailLogin, notifyIssueChange } from '$lib/offline/personalSession';
 
 beforeEach(() => {
 	vi.restoreAllMocks(); // clean up any spies from the previous test
@@ -90,42 +85,75 @@ describe('OfflineStatus', () => {
 		expect(getByTestId('offline-resync')).toBeTruthy();
 	});
 
-	it('shows the issues badge only when count > 0 and opens the inspector', async () => {
-		activate();
-		offline.syncIssueCount = 0;
-		const { queryByTestId, rerender, getByTestId } = render(OfflineStatus);
+	it('shows the issues badge only when a scoped refresh finds issues', async () => {
+		const { list } = await openMailbox();
+		const { queryByTestId, findByTestId } = render(OfflineStatus);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
 		expect(queryByTestId('sync-issues-badge')).toBeNull();
-		offline.syncIssueCount = 2;
-		await rerender({});
-		expect(getByTestId('sync-issues-badge')).toBeTruthy();
+		list.mockResolvedValue({ rows: [issue(1), issue(2)], incomplete: false });
+		notifyIssueChange();
+		expect(await findByTestId('sync-issues-badge')).toBeTruthy();
 	});
 
 	it('counts issues from an open native store and shows both drafts in the inspector', async () => {
-		const issues: SyncIssue[] = [
-			{
-				id: 11, kind: 'stale', actionType: 'emailSetUpdate', error: 'stateMismatch',
-				payload: { id: 'a', acct: 'mail', subject: 'First draft' },
-			},
-			{
-				id: 12, kind: 'rejected', actionType: 'emailSetUpdate', error: 'forbidden',
-				payload: { id: 'b', acct: 'mail', subject: 'Second draft' },
-			},
-		];
-		vi.mocked(listSyncIssues).mockResolvedValue(issues);
-		vi.mocked(getStore, { partial: true }).mockReturnValue({ isOpen: async () => true, listSyncIssues });
-		try {
-			activate();
-			const { findByTestId, findByRole, findByText, getByText } = render(OfflineStatus);
-			const badge = await findByTestId('sync-issues-badge');
-			expect(badge.contains(getByText('2'))).toBe(true);
-			badge.click();
-			const inspector = await findByRole('dialog');
-			expect(inspector.contains(await findByText('First draft'))).toBe(true);
-			expect(inspector.contains(await findByText('Second draft'))).toBe(true);
-		} finally {
-			vi.mocked(getStore).mockReturnValue(null);
-			vi.mocked(listSyncIssues).mockResolvedValue([]);
-		}
+		// PersonalQueue provides only the authorized, bounded patch.subject projection.
+		const { store } = await openMailbox([issue(11, 'First draft'), issue(12, 'Second draft', 'rejected')]);
+		const { findByTestId, findByRole, findByText, getByText } = render(OfflineStatus);
+		const badge = await findByTestId('sync-issues-badge');
+		expect(badge.contains(getByText('2'))).toBe(true);
+		badge.click();
+		const inspector = await findByRole('dialog');
+		expect(inspector.contains(await findByText('First draft'))).toBe(true);
+		expect(inspector.contains(await findByText('Second draft'))).toBe(true);
+		expect(store.listSyncIssues).not.toHaveBeenCalled();
+	});
+
+	it('never exposes a pre-existing count without a current personal registration', () => {
+		activate();
+		offline.syncIssueCount = 3;
+		expect(render(OfflineStatus).queryByTestId('sync-issues-badge')).toBeNull();
+	});
+
+	it('closes the inspector on lock and reads again after re-admission', async () => {
+		const { list } = await openMailbox([issue(1, 'Private draft')]);
+		const { findByTestId, findByText, queryByTestId, queryByRole } = render(OfflineStatus);
+		(await findByTestId('sync-issues-badge')).click();
+		await findByText('Private draft');
+		offline.setLockState('locked');
+		await tick();
+		expect(queryByTestId('sync-issues-badge')).toBeNull();
+		expect(queryByRole('dialog')).toBeNull();
+		const reads = list.mock.calls.length;
+		notifyIssueChange();
+		await tick();
+		expect(list).toHaveBeenCalledTimes(reads);
+		offline.setLockState('unlocked');
+		await findByTestId('sync-issues-badge');
+		expect(queryByRole('dialog')).toBeNull();
+	});
+
+	it('never publishes a slow count after logout or a newer successful refresh', async () => {
+		const { list } = await openMailbox();
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof list>>>();
+		list.mockReturnValueOnce(first.promise);
+		const { queryByTestId, findByTestId } = render(OfflineStatus);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+		list.mockResolvedValue({ rows: [issue(2)], incomplete: false });
+		notifyIssueChange();
+		await findByTestId('sync-issues-badge');
+		first.resolve({ rows: [], incomplete: false });
+		await first.promise;
+		await tick();
+		expect(queryByTestId('sync-issues-badge')).toBeTruthy();
+		const last = Promise.withResolvers<Awaited<ReturnType<typeof list>>>();
+		list.mockReturnValueOnce(last.promise);
+		notifyIssueChange();
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+		endMailLogin();
+		last.resolve({ rows: [issue(3)], incomplete: false });
+		await last.promise;
+		await tick();
+		expect(queryByTestId('sync-issues-badge')).toBeNull();
 	});
 
 	it('shows a lock indicator when offline + locked', () => {
@@ -146,19 +174,17 @@ describe('OfflineStatus', () => {
 	});
 
 	it('caps the issues badge at 99+ so a runaway count never breaks the pill', async () => {
-		activate();
-		offline.syncIssueCount = 250;
-		const { getByTestId } = render(OfflineStatus);
-		expect(getByTestId('sync-issues-badge').textContent).toContain('99+');
+		await openMailbox(Array.from({ length: 250 }, (_, i) => issue(i + 1)));
+		const { findByTestId } = render(OfflineStatus);
+		expect((await findByTestId('sync-issues-badge')).textContent).toContain('99+');
 	});
 
-	it('the rare badge carries explanatory text, not just a count (F1 auto-merge → higher-signal)', () => {
-		activate();
-		offline.syncIssueCount = 1;
-		const { getByTestId } = render(OfflineStatus);
+	it('the rare badge carries explanatory text, not just a count (F1 auto-merge → higher-signal)', async () => {
+		await openMailbox([issue(11)]);
+		const { findByTestId } = render(OfflineStatus);
 		// "Needs your choice" beside the chip — the badge explains itself now that
 		// flag/keyword/mailbox conflicts auto-merge and never reach it.
-		expect(getByTestId('sync-issues-badge').textContent).toMatch(/needs your choice/i);
+		expect((await findByTestId('sync-issues-badge')).textContent).toMatch(/needs your choice/i);
 	});
 
 	it('pushes ONE quiet auto-merge toast when conflicts auto-resolved (confirm-success, no per-item nag)', async () => {

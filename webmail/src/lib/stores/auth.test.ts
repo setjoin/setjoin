@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { get } from 'svelte/store';
+import { captureMailLogin, hasMailMember } from '../offline/personalSession';
 const disconnectMock = vi.hoisted(() => vi.fn());
 const rotationObservers = vi.hoisted(() => new Set<() => void>());
 vi.mock('$lib/jmap/websocket', () => ({ disconnect: disconnectMock }));
@@ -385,6 +386,37 @@ describe('auth store', () => {
 	});
 
 	describe('logout', () => {
+		it('revokes the personal login immediately, before the logout response', async () => {
+			const pending = Promise.withResolvers<Response>();
+			vi.stubGlobal('fetch', vi.fn().mockReturnValue(pending.promise));
+			const valid = captureMailLogin();
+			jmapSession.set(sessionWithAdminPerms(['queue.read']));
+			const request = logout();
+			expect(valid()).toBe(false);
+			expect(get(jmapSession)).toBeNull();
+			pending.resolve(new Response(null, { status: 204 }));
+			await request;
+		});
+
+		it('expires the member login on direct guest and impersonated transitions', async () => {
+			let profile = { email: 'member@example.test', user_id: 12, account_type: 'member',
+				has_mailbox: true, is_admin: false, impersonating: false };
+			vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+				const url = input instanceof Request ? input.url : String(input);
+				return Response.json(url.includes('/auth/me') ? profile : {});
+			}));
+			for (const denied of [{ account_type: 'guest' }, { impersonating: true }, { user_id: 0 }]) {
+				profile = { ...profile, user_id: 12, account_type: 'member', impersonating: false };
+				await checkAuth();
+				expect(hasMailMember()).toBe(true);
+				const prior = captureMailLogin();
+				profile = { ...profile, ...denied };
+				await checkAuth();
+				expect(prior()).toBe(false);
+				expect(hasMailMember()).toBe(false);
+			}
+		});
+
 		it('logout fences delayed user-A discovery before user-B discovery', async () => {
 			let resolveUserA!: (value: unknown) => void;
 			const userABody = new Promise((resolve) => { resolveUserA = resolve; });

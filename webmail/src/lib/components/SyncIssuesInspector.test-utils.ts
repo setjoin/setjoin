@@ -1,0 +1,72 @@
+// #756 / ARCH-003 / ARCH-016. Only synthetic discovery and public bridge
+// results are injected. The real lease issuer and component gates still run.
+import { get } from 'svelte/store';
+import { onTestFinished, vi } from 'vitest';
+import { offline } from '$lib/offline/state.svelte';
+import { getStore, type OfflineStore } from '$lib/offline/store';
+import type { PersonalIssue, PersonalQueue } from '$lib/offline/personalQueue';
+import {
+	captureMailRequest, endMailLogin, pairedDiscovery, personalLease, publishMailPolicy,
+	registerPersonalMailbox, updateMailIdentity
+} from '$lib/offline/personalSession';
+
+export function issue(id: number, subject?: string, kind: PersonalIssue['kind'] = 'stale'): PersonalIssue {
+	return Object.freeze({ id, at: id, actionType: 'emailSetUpdate', kind, subject });
+}
+
+export async function openMailbox(rows: PersonalIssue[] = []) {
+	const origin = 'https://mail.example.test';
+	const email = 'member@example.test';
+	const prefs = { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' };
+	const session = {
+		username: email, apiUrl: origin + '/jmap', state: 'fixture', capabilities: {},
+		downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' },
+		accounts: { '42': { isPersonal: true, name: email, accountCapabilities: {} } },
+		effectiveCapabilities: { apps: { mail: true }, features: {}, offline: {
+			allowed: true, approvalState: 'approved', maxOfflineDays: 30, wipeOnLogout: 'never',
+			requireApproval: false, syncQoS: { schemaVersion: 1, backgroundAllowed: false,
+				requested: { ...prefs, backgroundSyncEnabled: true }, effective: prefs }
+		} }
+	};
+	const list = vi.fn<PersonalQueue['issues']>().mockResolvedValue({ rows, incomplete: false });
+	const retry = vi.fn<PersonalQueue['retry']>().mockResolvedValue('committed');
+	const discard = vi.fn<PersonalQueue['discard']>().mockResolvedValue('committed');
+	const open = vi.fn(async () => true);
+	const store = {
+		isOpen: open, personalQueue: { issues: list, retry, discard },
+		listSyncIssues: vi.fn(), clearSyncIssue: vi.fn(), enqueueOptimisticEdit: vi.fn()
+	} as unknown as OfflineStore;
+	vi.mocked(getStore).mockReturnValue(store);
+	vi.stubGlobal('location', new URL(origin));
+	vi.stubGlobal('setjoinNative', {
+		version: 2, capabilities: ['mailDb', 'vault', 'attachmentCache'],
+		db: { isOpen: open, query: async () => [{ value: '3' }], transactionBatch: vi.fn(), migrateStore: vi.fn() },
+		vault: { version: 2, isUnlocked: async () => true },
+		attachmentTransfer: { context: async () => ({ origin }) }
+	});
+	let dispose: (() => void) | undefined;
+	onTestFinished(() => {
+		dispose?.();
+		endMailLogin();
+		vi.mocked(getStore).mockReturnValue(null);
+		offline.capsAllowed = false;
+		offline.featureEnabled = false;
+		offline.setLockState('unlocked');
+		vi.unstubAllGlobals();
+	});
+	offline.setLockState('unlocked');
+	offline.liveMessage = '';
+	updateMailIdentity({ userId: 19, email, accountType: 'member', hasMailbox: true }, true, false);
+	const proof = await pairedDiscovery(async () => session, captureMailRequest());
+	if (!proof || !publishMailPolicy(proof, session)) throw new Error('Synthetic discovery failed');
+	offline.featureEnabled = true;
+	offline.capsAllowed = true;
+	dispose = registerPersonalMailbox(session, store, () => getStore() === store && offline.controlsActive);
+	const lease = await vi.waitFor(() => {
+		const admitted = get(personalLease);
+		if (!admitted) throw new Error('Waiting for personal mailbox');
+		return admitted;
+	});
+	return { lease, list, retry, discard, store, open };
+}

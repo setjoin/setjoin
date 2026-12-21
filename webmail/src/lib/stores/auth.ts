@@ -4,6 +4,7 @@ import { logger } from '$lib/logger';
 import { ProblemError, problemFromPayload, problemFromResponse } from '$lib/http';
 import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 import { loadSessionStore, jmapSession } from '$lib/stores/session';
+import { endMailLogin, rotateMailCredentials, updateMailIdentity } from '$lib/offline/personalSession';
 import type { ConsoleId } from '$lib/admin/consoles';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs, onRecoveredAccessTokenRotation } from '$lib/auth/dpop';
 import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/utils/base64url';
@@ -99,12 +100,14 @@ export const impersonating = writable<boolean>(false);
 
 export const authGeneration = writable<number>(0);
 export function bumpAuthGeneration(): void {
+	rotateMailCredentials();
 	authGeneration.update((n) => n + 1);
 }
 
 onRecoveredAccessTokenRotation(() => bumpAuthGeneration());
 
-function rememberSessionToken(data: Record<string, unknown> | null | undefined): void {
+function rememberSessionToken(data: Record<string, unknown> | null | undefined, continuing = false): void {
+	if (!continuing) endMailLogin();
 	const token = data?.access_token;
 	if (typeof token === 'string' && token.length > 0) {
 		rememberAccessTokenForProofs(token);
@@ -120,7 +123,8 @@ export function registerAuthSessionTeardown(teardown: () => void): () => void {
 	return () => authSessionTeardowns.delete(teardown);
 }
 
-function teardownAuthSession(): void {
+function teardownAuthSession(mailLoginEnded = false): void {
+	if (!mailLoginEnded) endMailLogin();
 	bumpAuthGeneration();
 	rememberAccessTokenForProofs(null);
 	retainedRegistrationOptions = null;
@@ -178,6 +182,7 @@ export function hasPermission(perms: string[], perm: string): boolean {
 }
 
 let authAttempt = 0;
+let pendingLogouts = 0;
 let checkAuthController: AbortController | null = null;
 
 type AuthProbe = { resolution: AuthResolution; impersonating: boolean };
@@ -230,12 +235,12 @@ async function doCheckAuth(attempt: number, signal: AbortSignal): Promise<AuthPr
 
 function applyProbe(probe: AuthProbe): boolean {
 	const resolution = probe.resolution;
-	if (resolution.attempt !== authAttempt) return get(authenticated);
-	authResolution.set(resolution);
+	if (resolution.attempt !== authAttempt || pendingLogouts) return get(authenticated);
 	if (resolution.state === 'authenticated' || resolution.state === 'offline-authorized-native') {
 		const priorUser = get(user);
 		const nextIdentity = authIdentity(resolution.user);
-		if (priorUser && authIdentity(priorUser) !== nextIdentity) {
+		if (priorUser && (authIdentity(priorUser) !== nextIdentity ||
+			priorUser.accountType !== resolution.user.accountType || get(impersonating) !== probe.impersonating)) {
 			purgeDraftSnapshot();
 			teardownAuthSession();
 		} else if (resolution.user.accountType === 'guest' || probe.impersonating) {
@@ -243,6 +248,8 @@ function applyProbe(probe: AuthProbe): boolean {
 		} else {
 			purgeDraftSnapshotIfNotOwner(nextIdentity);
 		}
+		updateMailIdentity(resolution.user, resolution.state === 'authenticated', probe.impersonating);
+		authResolution.set(resolution);
 		user.set(resolution.user);
 		authenticated.set(true);
 		impersonating.set(probe.impersonating);
@@ -250,6 +257,7 @@ function applyProbe(probe: AuthProbe): boolean {
 		return true;
 	}
 	if (get(user) !== null || get(authenticated)) teardownAuthSession();
+	authResolution.set(resolution);
 	user.set(null);
 	authenticated.set(false);
 	impersonating.set(false);
@@ -263,7 +271,7 @@ export async function refreshSession(): Promise<void> {
 	await authRefreshEdge
 		.POST('/auth/refresh', { parseAs: 'stream' })
 		.then(async ({ response: res }) => {
-			if (res.ok) rememberSessionToken((await res.json().catch(() => null)) as Record<string, unknown> | null);
+			if (res.ok) rememberSessionToken((await res.json().catch(() => null)) as Record<string, unknown> | null, true);
 		})
 		.catch(() => {
 			/* non-fatal: fall through to checkAuth, which reloads from the current token */
@@ -273,6 +281,7 @@ export async function refreshSession(): Promise<void> {
 }
 
 export async function checkAuth(): Promise<boolean> {
+	if (pendingLogouts) return false;
 	logger.log('checkAuth: start');
 	if (!browser) {
 		authResolution.set({ state: 'anonymous', attempt: authAttempt, status: 401 });
@@ -1018,6 +1027,11 @@ export async function changePassword(oldPassword: string, newPassword: string): 
 }
 
 export async function logout(): Promise<void> {
+	// A slow logout must not leave the old Inbox or discovery requests admitted.
+	pendingLogouts++;
+	authAttempt++;
+	checkAuthController?.abort();
+	endMailLogin();
 	logger.log('logout: start');
 	try {
 		const { response } = await authRefreshEdge.POST('/auth/logout', { parseAs: 'stream' });
@@ -1025,10 +1039,11 @@ export async function logout(): Promise<void> {
 	} catch (err) {
 		logger.error('logout: error', err);
 	} finally {
+		pendingLogouts--;
 		const attempt = ++authAttempt;
 		checkAuthController?.abort();
 		checkAuthController = null;
-		teardownAuthSession();
+		teardownAuthSession(true);
 		purgeDraftSnapshot();
 		user.set(null);
 		authenticated.set(false);
@@ -1048,6 +1063,7 @@ export async function impersonateUser(userId: number): Promise<string> {
 		'Impersonation failed'
 	);
 	if (data === undefined) throw new Error('Impersonation failed');
+	endMailLogin();
 	purgeDraftSnapshot();
 	rememberAccessTokenForProofs(null);
 	bumpAuthGeneration();

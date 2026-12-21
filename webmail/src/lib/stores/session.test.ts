@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { endMailLogin, rotateMailCredentials } from '../offline/personalSession';
 import {
 	jmapSession,
 	effectiveCaps,
@@ -19,6 +20,29 @@ beforeEach(() => {
 });
 
 describe('effectiveCaps', () => {
+	it.each([['logout', endMailLogin], ['rotation', rotateMailCredentials]] as const)('ignores stale discovery and completion after %s', async (_, invalidate) => {
+		const pending = Promise.withResolvers<Response>();
+		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise);
+		const loading = loadSessionStore();
+		invalidate();
+		pending.resolve(Response.json({ state: 'obsolete' }));
+		await loading;
+		expect(get(jmapSession)).toBeNull();
+		expect(get(sessionResolved)).toBe(false);
+	});
+
+	it('never publishes an older response over a more recent discovery', async () => {
+		const pending = Promise.withResolvers<Response>();
+		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(Response.json({ state: 'new' }));
+		const first = loadSessionStore();
+		await loadSessionStore();
+		pending.resolve(Response.json({ state: 'old' }));
+		await first;
+		expect(get(jmapSession)?.state).toBe('new');
+		expect(get(sessionResolved)).toBe(true);
+	});
+
 	it('fails closed (enabledApps=[], all flags false) when jmapSession is null', () => {
 		jmapSession.set(null);
 		const caps = get(effectiveCaps);

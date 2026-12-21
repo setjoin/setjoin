@@ -1,6 +1,9 @@
 <svelte:options runes={true} />
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { offline } from '$lib/offline/state.svelte';
+	import { issueRevision, notifyIssueChange, personalLease } from '$lib/offline/personalSession';
+	import type { PersonalLease } from '$lib/offline/personalQueue';
 	import { requestSync } from '$lib/offline/sync';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { e5StatusText } from '$lib/offline/e5.uiProjection';
@@ -13,7 +16,33 @@
 	import SyncIssuesInspector from './SyncIssuesInspector.svelte';
 
 	let inspectorOpen = $state(false);
+	let openedFor = $state.raw<PersonalLease | null>(null);
 	const busy = $derived(offline.syncPhase === 'provisioning' || offline.syncPhase === 'syncing');
+	const issueLease = $derived(offline.controlsActive && offline.lockState === 'unlocked' &&
+		$personalLease?.isCurrent() ? $personalLease : null);
+
+	function openIssues() {
+		if (!issueLease?.isCurrent()) return;
+		openedFor = issueLease;
+		inspectorOpen = true;
+	}
+
+	$effect(() => {
+		const lease = issueLease;
+		const revision = $issueRevision;
+		if (!lease) {
+			inspectorOpen = false;
+			openedFor = null;
+			untrack(() => offline.resetIssueCount());
+			return;
+		}
+		if (busy) return;
+		let visible = true;
+		untrack(() => {
+			void offline.refreshIssueCount(lease, () => visible && revision === $issueRevision && !busy);
+		});
+		return () => { visible = false; };
+	});
 
 	// E5 consumer-parity display (Phase 2 pass 3): rendered ONLY while the
 	// connectivity-aware-sync program is active on top of the existing native
@@ -79,8 +108,7 @@
 				window.location.assign('/settings/storage');
 				break;
 			case 'resolve':
-				// Resolve routes through the owning flow: the sync-issues inspector.
-				inspectorOpen = true;
+				openIssues();
 				break;
 		}
 	}
@@ -94,7 +122,7 @@
 	let announcerSeq = $state(0);
 	$effect(() => {
 		const msg = offline.liveMessage;
-		if (msg) announcerText = t(msg, offline.liveParams as Record<string, string> | undefined);
+		announcerText = msg ? t(msg, offline.liveParams as Record<string, string> | undefined) : '';
 	});
 	$effect(() => {
 		const ann = e5Section ? e5ui.announcement : null;
@@ -159,7 +187,7 @@
 						{/if}
 					</span>
 				{/if}
-				{#if e5Text.action}
+				{#if e5Text.action && (e5Text.action.hint !== 'resolve' || issueLease)}
 					{@const e5Hint = e5Text.action.hint}
 					<button type="button" class="link-btn" data-testid="e5-status-action" onclick={() => runE5Action(e5Hint)}>
 						{t(e5Text.action.key)}
@@ -219,7 +247,14 @@
 			</button>
 		{/if}
 
-		{#if offline.syncIssueCount > 0}
+		{#if issueLease && offline.issueOwner === issueLease && offline.issueScan === 'unavailable'}
+			<button type="button" class="link-btn" onclick={notifyIssueChange}>
+				{t('offline.conflict.error')} {t('offline.status.retry')}
+			</button>
+		{:else if issueLease && offline.issueOwner === issueLease && offline.issueScan === 'incomplete'}
+			<button type="button" class="link-btn" onclick={openIssues}>{t('offline.conflict.incomplete')}</button>
+		{/if}
+		{#if issueLease && offline.issueOwner === issueLease && offline.syncIssueCount > 0}
 			<!-- Rare + higher-signal now (F1 auto-merges flag/keyword/mailbox conflicts):
 			     the badge explains itself ("Needs your choice") instead of a bare count. -->
 			<button
@@ -230,7 +265,7 @@
 					offline.syncIssueCount === 1 ? 'offline.issues.badge_aria' : 'offline.issues.badge_aria_plural',
 					{ n: String(offline.syncIssueCount) }
 				)}
-				onclick={() => (inspectorOpen = true)}
+				onclick={openIssues}
 			>
 				<AlertTriangle size={14} aria-hidden="true" />
 				<span class="badge-lbl">{t('offline.issues.badge_label')}</span>
@@ -240,7 +275,9 @@
 		{/if}
 	</div>
 
-	<SyncIssuesInspector bind:open={inspectorOpen} />
+	{#if issueLease && openedFor === issueLease}
+		<SyncIssuesInspector bind:open={inspectorOpen} />
+	{/if}
 
 	<!-- UI-UX-PRO-MAX: the quiet auto-merge confirmation is pushed to the global
 	     <Toast /> stack (role="status", auto-dismiss + hover-pause, dismissible, NO

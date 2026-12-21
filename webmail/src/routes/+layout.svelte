@@ -47,6 +47,7 @@
   } from '$lib/onboarding/host';
   import { installWipeHandler, installCapsHandler } from '$lib/offline/wipe';
   import { registerOfflineMail } from '$lib/offline/boot';
+  import { hasMailMember, mailLoginGeneration } from '$lib/offline/personalSession';
   import { setPushSessionReady } from '$lib/jmap/websocket';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
   import { createAgentPendingSyncAdapter } from '$lib/sync/webmail/adapters/agentPending';
@@ -148,13 +149,18 @@
   // API namespace cut-over was fixed, allowed the SPA fallback's 200 HTML to
   // masquerade as a successful response. The effect follows session changes
   // and tears the listener down automatically on logout.
+  const offlineMember = $derived(
+    $authenticated && !$impersonating && !guestSession && $user?.accountType === 'member' && $user.hasMailbox
+      ? `${$mailLoginGeneration}:${$user.userId}`
+      : null
+  );
   $effect(() => {
-    if (!$authenticated) return;
+    if (!offlineMember || !hasMailMember()) return;
     return installCapsHandler();
   });
 
   $effect(() => {
-    if (!$authenticated || guestSession) return;
+    if (!offlineMember || !hasMailMember()) return;
     return registerOfflineMail(getWebmailSyncCoordinator('member'), $jmapSession);
   });
 

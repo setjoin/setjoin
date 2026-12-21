@@ -5,6 +5,9 @@ import { DEFAULT_TIMEOUT_MS } from '$lib/http';
 import { installWipeHandler, installCapsHandler } from './wipe';
 import { __handleRawMessage } from '../jmap/websocket';
 import { offline } from './state.svelte';
+import { jmapSession } from '../stores/session';
+import type { JmapSession } from '../types/jmap';
+import { endMailLogin, rotateMailCredentials, updateMailIdentity } from './personalSession';
 
 beforeEach(() => {
 	delete (window as { setjoinNative?: unknown }).setjoinNative;
@@ -193,6 +196,76 @@ describe('offline.wipe self-wipe (offline-core mail store target)', () => {
 });
 
 describe('installCapsHandler: capsChanged → offline state', () => {
+	const origin = 'https://paired.example.test';
+	const profile = { userId: 11, email: 'personal@example.test', accountType: 'member', hasMailbox: true } as const;
+	const prefs = { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' };
+	function discovery(watermark?: boolean): JmapSession {
+		return {
+			state: 'synthetic', username: profile.email, apiUrl: origin + '/jmap',
+			downloadUrl: '', uploadUrl: '', eventSourceUrl: '', capabilities: {},
+			primaryAccounts: { 'urn:ietf:params:jmap:mail': '41' },
+			accounts: { '41': { name: profile.email, isPersonal: true, accountCapabilities: {} } },
+			effectiveCapabilities: { apps: { mail: true }, features: {}, offline: {
+				allowed: true, watermark, approvalState: 'approved', maxOfflineDays: 30,
+				wipeOnLogout: 'admin_default', requireApproval: false,
+				syncQoS: { schemaVersion: 1, backgroundAllowed: true,
+					requested: { ...prefs, backgroundSyncEnabled: true }, effective: prefs }
+			} }
+		};
+	}
+	function admit() {
+		vi.stubGlobal('location', new URL(origin));
+		vi.stubGlobal('setjoinNative', {
+			version: 2, capabilities: ['mailDb', 'vault', 'attachmentCache'],
+			vault: { version: 2 }, db: { transactionBatch: vi.fn(), migrateStore: vi.fn() },
+			attachmentTransfer: { context: async () => ({ origin }) }
+		});
+		updateMailIdentity(profile, true, false);
+		jmapSession.set(discovery());
+		onTestFinished(() => { endMailLogin(); vi.unstubAllGlobals(); });
+	}
+
+	it('does not apply delayed caps or a watermark to a replacement user', async () => {
+		admit();
+		const pending = Promise.withResolvers<Response>();
+		const load = vi.fn(() => pending.promise);
+		const dispose = installCapsHandler({ fetch: load });
+		await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+		updateMailIdentity({ ...profile, userId: 22 }, true, false);
+		pending.resolve(Response.json(discovery(true)));
+		await pending.promise;
+		await new Promise<void>(resolve => queueMicrotask(resolve));
+		expect(offline.capsAllowed).toBe(false);
+		expect(offline.watermarkEnabled).toBe(false);
+		dispose();
+	});
+
+	it('keeps a mismatched primary closed even when the response advertises an allowed policy', async () => {
+		admit();
+		const wrong = discovery(true);
+		wrong.primaryAccounts['urn:ietf:params:jmap:mail'] = '42';
+		const load = vi.fn(async () => Response.json(wrong));
+		const dispose = installCapsHandler({ fetch: load });
+		await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+		expect(offline.capsAllowed).toBe(false);
+		expect(offline.watermarkEnabled).toBe(false);
+		dispose();
+	});
+
+	it('replaces an interrupted discovery once on same-login credential rotation', async () => {
+		admit();
+		const pending = Promise.withResolvers<Response>();
+		const load = vi.fn(async () => Response.json(discovery(false))).mockReturnValueOnce(pending.promise);
+		const dispose = installCapsHandler({ fetch: load });
+		await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+		rotateMailCredentials();
+		pending.resolve(Response.json(discovery(true)));
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(offline.watermarkEnabled).toBe(false);
+		dispose();
+	});
+
 	it('does not probe caps in a plain browser without the native offline store', async () => {
 		const mockFetch = vi.fn();
 		const off = installCapsHandler({ fetch: mockFetch as unknown as typeof fetch });
@@ -202,19 +275,14 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 	});
 
 	it('bootstraps watermark + allowed from initial caps fetch on mount (not just on push)', async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			json: async () => ({ effectiveCapabilities: { offline: {
-				allowed: true, watermark: true, approvalState: 'approved',
-				maxOfflineDays: 30, wipeOnLogout: 'admin_default', requireApproval: false,
-			} } }),
-		});
+		admit();
+		const mockFetch = vi.fn().mockResolvedValue(Response.json(discovery(true)));
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		// No push fired — bootstrap fetch should have applied caps immediately.
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
 		expect(offline.watermarkEnabled).toBe(true);
 		expect(offline.capsAllowed).toBe(true);
 		expect(mockFetch).toHaveBeenCalledOnce(); // one call on mount, before any push
@@ -223,51 +291,42 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 	});
 
 	it('applies allowed + watermark from caps payload on capsChanged', async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			json: async () => ({ effectiveCapabilities: { offline: {
-				allowed: true, watermark: true, approvalState: 'approved',
-				maxOfflineDays: 30, wipeOnLogout: 'admin_default', requireApproval: false,
-			} } }),
-		});
+		admit();
+		const mockFetch = vi.fn().mockResolvedValue(Response.json(discovery(true)));
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
 		// flush the async subscribeControl handler
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
 		expect(offline.capsAllowed).toBe(true);
 		expect(offline.watermarkEnabled).toBe(true);
 		off();
 	});
 
 	it('sets watermarkEnabled false when watermark field absent', async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			json: async () => ({ effectiveCapabilities: { offline: {
-				allowed: true, approvalState: 'approved',
-				maxOfflineDays: 7, wipeOnLogout: 'never', requireApproval: false,
-			} } }),
-		});
+		admit();
+		const mockFetch = vi.fn().mockResolvedValue(Response.json(discovery()));
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
 		expect(offline.watermarkEnabled).toBe(false);
 		off();
 	});
 
 	it('ignores a non-ok response (best-effort, state unchanged)', async () => {
+		admit();
 		const mockFetch = vi.fn().mockResolvedValue({ ok: false });
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
 			available: () => true,
 		});
 		__handleRawMessage(JSON.stringify({ type: 'capsChanged' }));
-		await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+		await vi.waitFor(() => expect(mockFetch).toHaveBeenCalled());
 		expect(offline.capsAllowed).toBe(false);
 		expect(offline.watermarkEnabled).toBe(false);
 		off();

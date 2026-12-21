@@ -1,106 +1,110 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { t } from '$lib/i18n';
-	import { listSyncIssues, clearSyncIssue } from '$lib/offline/reconcile';
+	import { untrack } from 'svelte';
+	import {
+		issueRevision, notifyIssueChange, personalLease, readPersonalIssues, resolvePersonalIssue
+	} from '$lib/offline/personalSession';
+	import type { PersonalIssue, PersonalLease } from '$lib/offline/personalQueue';
 	import { offline } from '$lib/offline/state.svelte';
-	import { showToast } from '$lib/components/ui/toasts.svelte';
 	import Dialog from '$lib/components/ui/Dialog.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
 	import Badge from '$lib/components/ui/Badge.svelte';
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
-	import { getStore, type SyncIssue } from '$lib/offline/store';
 	import { AlertTriangle, Clock, RefreshCw, Trash2 } from 'lucide-svelte';
 
 	let { open = $bindable(false) }: { open?: boolean } = $props();
 
-	type LoadState = 'loading' | 'empty' | 'list' | 'error';
-
-	let issues = $state<SyncIssue[]>([]);
-	let loadState = $state<LoadState>('loading');
-	// Per-issue busy set (retry in progress)
-	let busyIds = $state(new Set<number>());
-	// Inline error banner when a retry fails
-	let retryError = $state<string | null>(null);
-	// Which issue id has the discard confirm open
-	let confirmId = $state<number | null>(null);
-
+	// Keep the frozen handles intact. Svelte proxies would lose adapter identity.
+	let issues = $state.raw<PersonalIssue[]>([]);
+	let confirming = $state.raw<PersonalIssue | null>(null);
+	let changing = $state.raw<PersonalIssue | null>(null);
+	let incomplete = $state(false);
+	let loadState = $state<'loading' | 'ready' | 'error'>('loading');
+	let feedback = $state<string | null>(null);
+	let dialogTicket = 0;
+	let readTicket = 0;
 	const MAX_ROWS = 50;
+	const scope = $derived(open && offline.controlsActive && offline.lockState === 'unlocked' &&
+		$personalLease?.isCurrent() ? $personalLease : null);
 
-	// ponytail: load on open flip; $effect re-runs when open goes true→false→true
 	$effect(() => {
-		if (!open) return;
-		loadIssues();
+		const lease = scope;
+		dialogTicket++;
+		issues = [];
+		confirming = null;
+		feedback = null;
+		incomplete = false;
+		if (!lease) return;
+		return () => {
+			dialogTicket++;
+			readTicket++;
+		};
 	});
 
-	async function loadIssues() {
+	$effect(() => {
+		const lease = scope;
+		const revision = $issueRevision;
+		if (!lease) return;
+		untrack(() => { void loadIssues(lease, revision); });
+	});
+
+	async function loadIssues(lease: PersonalLease, revision: number) {
+		const request = ++readTicket;
+		const current = () => request === readTicket && revision === $issueRevision &&
+			open && scope === lease && lease.isCurrent();
+		issues = [];
+		confirming = null;
 		loadState = 'loading';
-		retryError = null;
 		try {
-			const data = await listSyncIssues();
-			issues = data;
-			loadState = data.length === 0 ? 'empty' : 'list';
+			const result = await readPersonalIssues(lease, current);
+			if (!current()) return;
+			issues = result.rows;
+			incomplete = result.incomplete;
+			loadState = 'ready';
 		} catch {
-			loadState = 'error';
+			if (current()) loadState = 'error';
 		}
 	}
 
-	// Resolve a human-readable subject from the issue payload
-	function subjectFor(issue: SyncIssue): string {
-		const p = issue.payload as Record<string, unknown> | undefined;
-		const s = p?.subject;
-		return typeof s === 'string' && s.length > 0 ? s : t('offline.conflict.no_subject');
+	function close() {
+		dialogTicket++;
+		readTicket++;
+		confirming = null;
+		issues = [];
+		open = false;
 	}
 
-	// Human action label — forward-compat: falls back to raw actionType when key is missing
-	function actionLabel(actionType: string): string {
-		const key = 'offline.conflict.action.' + actionType;
-		const result = t(key);
-		// t() returns the key itself when missing — that IS the forward-compat fallback
-		return result;
+	function askDiscard(row: PersonalIssue) {
+		if (scope?.isCurrent() && !changing && !confirming && issues.includes(row)) confirming = row;
 	}
 
-	async function retry(issue: SyncIssue) {
-		const id = issue.id!;
-		retryError = null;
-		busyIds = new Set([...busyIds, id]);
+	async function resolve(row: PersonalIssue, action: 'retry' | 'discard') {
+		const lease = scope;
+		if (!lease || changing || !issues.includes(row) ||
+			(action === 'retry' ? confirming !== null : confirming !== row)) return;
+		const ticket = dialogTicket;
+		const current = () => ticket === dialogTicket && open && scope === lease && lease.isCurrent();
+		changing = row;
+		confirming = null;
+		feedback = null;
 		try {
-			const store = getStore();
-			if (!store) {
-				throw new Error('Offline store unavailable');
+			const outcome = await resolvePersonalIssue(lease, row, action, () => current() && issues.includes(row));
+			if (current()) {
+				if (outcome === 'committed') {
+					if (action === 'retry') offline.announce('offline.live.issue_queued');
+				} else {
+					feedback = t(outcome === 'unknown' ? 'offline.conflict.uncertain' : 'offline.conflict.changed');
+				}
 			}
-			const payloadObj =
-				issue.payload && typeof issue.payload === 'object'
-					? (issue.payload as Record<string, unknown>)
-					: {};
-			const msgId = typeof payloadObj.id === 'string' ? payloadObj.id : '';
-			// Re-enqueue the action via the native SQLCipher outbox so the sync engine can replay it, then clear the issue marker
-			await store.enqueueOptimisticEdit(msgId, {}, {
-				type: issue.actionType,
-				payload: payloadObj
-			});
-			await clearSyncIssue(id);
-			issues = issues.filter(i => i.id !== id);
-			loadState = issues.length === 0 ? 'empty' : 'list';
-			await offline.refreshIssueCount();
-			showToast(t('offline.toast.synced'));
+			// An expired handle is never reused. Refresh the scoped view only.
+			if (lease.isCurrent()) notifyIssueChange();
 		} catch {
-			retryError = t('offline.status.error');
-			showToast(t('offline.status.error'), { variant: 'danger' });
+			if (current()) feedback = t('offline.conflict.write_error');
 		} finally {
-			busyIds = new Set([...busyIds].filter(x => x !== id));
+			if (changing === row) changing = null;
 		}
-	}
-
-	async function discardConfirmed() {
-		if (confirmId === null) return;
-		const id = confirmId;
-		confirmId = null;
-		await clearSyncIssue(id);
-		issues = issues.filter(i => i.id !== id);
-		loadState = issues.length === 0 ? 'empty' : 'list';
-		await offline.refreshIssueCount();
-		// ponytail: no toast on discard — confirm body already stated "can't be recovered"
 	}
 
 	const displayedIssues = $derived(issues.slice(0, MAX_ROWS));
@@ -108,10 +112,10 @@
 </script>
 
 <Dialog
-	open={open}
+	open={scope !== null}
 	title={t('offline.conflict.title')}
 	wide
-	onClose={() => (open = false)}
+	onClose={close}
 >
 	{#snippet children()}
 		<p class="subtitle">{t('offline.conflict.subtitle')}</p>
@@ -125,26 +129,28 @@
 			<div role="alert" class="error-block">
 				<AlertTriangle size={16} aria-hidden="true" />
 				{t('offline.conflict.error')}
-				<Button variant="secondary" size="sm" onclick={loadIssues}>{t('offline.status.retry')}</Button>
+				<Button variant="secondary" size="sm" onclick={notifyIssueChange}>{t('offline.status.retry')}</Button>
 			</div>
-		{:else if loadState === 'empty'}
-			<EmptyState watermark title={t('offline.conflict.empty')} />
-			<p class="empty-hint">{t('offline.conflict.empty_hint')}</p>
 		{:else}
-			{#if retryError}
-				<div role="alert" class="error-block">
-					<AlertTriangle size={16} aria-hidden="true" />
-					{retryError}
-				</div>
+			{#if feedback}
+				<div role="alert" class="error-block">{feedback}</div>
+			{/if}
+			{#if incomplete}
+				<div role="alert" class="error-block">{t('offline.conflict.incomplete')}</div>
+			{:else if !issues.length && !feedback && offline.liveMessage !== 'offline.live.issue_queued'}
+				<EmptyState watermark title={t('offline.conflict.empty')} />
+				<p class="empty-hint">{t('offline.conflict.empty_hint')}</p>
+			{:else if !issues.length && !feedback}
+				<p class="empty-hint">{t('offline.live.issue_queued')}</p>
 			{/if}
 			{#if showingCap}
 				<p class="cap-note">{t('offline.conflict.showing_of', { shown: String(MAX_ROWS), total: String(issues.length) })}</p>
 			{/if}
 			<ul class="issue-list" role="list">
 				{#each displayedIssues as issue (issue.id)}
-					{@const subject = subjectFor(issue)}
+					{@const subject = issue.subject || t('offline.conflict.no_subject')}
 					{@const isStale = issue.kind === 'stale'}
-					{@const isBusy = busyIds.has(issue.id!)}
+					{@const isBusy = changing === issue}
 					<li
 						class="issue-row"
 						class:issue-row--stale={isStale}
@@ -158,7 +164,7 @@
 								title={subject}
 								aria-label={subject}
 							>{subject}</span>
-							<span class="issue-action">{actionLabel(issue.actionType)}</span>
+							<span class="issue-action">{t('offline.conflict.action.' + issue.actionType)}</span>
 						</div>
 						<div class="issue-secondary">
 							<span class="issue-cause">{t(isStale ? 'offline.conflict.cause_stale' : 'offline.conflict.cause_rejected')}</span>
@@ -180,8 +186,8 @@
 									<Button
 										variant="secondary"
 										size="sm"
-										onclick={() => retry(issue)}
-										disabled={isBusy}
+										onclick={() => resolve(issue, 'retry')}
+										disabled={changing !== null || confirming !== null}
 									>
 										{#snippet icon()}<RefreshCw size={14} aria-hidden="true" />{/snippet}
 										{t('offline.conflict.retry')}
@@ -190,7 +196,8 @@
 										variant="ghost"
 										size="sm"
 										data-testid="issue-discard-{issue.id}"
-										onclick={() => (confirmId = issue.id!)}
+										disabled={changing !== null || confirming !== null}
+										onclick={() => askDiscard(issue)}
 									>
 										{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
 										{t('offline.conflict.discard')}
@@ -207,19 +214,20 @@
 
 <!-- Discard confirm sub-dialog -->
 <Dialog
-	open={confirmId !== null}
+	open={scope !== null && confirming !== null}
 	title={t('offline.conflict.discard_confirm_title')}
-	onClose={() => (confirmId = null)}
+	onClose={() => (confirming = null)}
 >
 	{#snippet children()}
 		<p>{t('offline.conflict.discard_confirm_body')}</p>
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="secondary" onclick={() => (confirmId = null)}>{t('offline.conflict.cancel')}</Button>
+		<Button variant="secondary" onclick={() => (confirming = null)}>{t('offline.conflict.cancel')}</Button>
 		<Button
 			variant="danger"
 			data-testid="issue-discard-confirm"
-			onclick={discardConfirmed}
+			disabled={changing !== null || !confirming}
+			onclick={() => { if (confirming) void resolve(confirming, 'discard'); }}
 		>{t('offline.conflict.discard_confirm_cta')}</Button>
 	{/snippet}
 </Dialog>
