@@ -40,6 +40,23 @@ checks. It does not grant a platform support claim.
 - Fork pull requests get a read-only token and no secrets; jobs that run on
   `pull_request` must not need secrets.
 
+## Weekly database plans
+
+The PostgreSQL job of [Weekly Assurance](workflows/weekly-assurance.yml)
+uses the [lane service](actions/lane-setup/action.yml) and its pinned
+PostgreSQL 17 image with pgTAP. Package access is read-only. The job
+loads a new disposable test database on the runner loopback interface.
+Its cleanup verifies the run, attempt and container label before stopping
+and removing the recorded database container.
+
+The [audit](../scripts/ci/explain-audit.py) requests 5,000 synthetic rows
+per table by default. Manual inputs accept 1 to 50,000. A very small
+sample can legitimately fail the index checks. With `--skip-seed`, the
+count is the requested size and the caller supplies a prepared test
+database. Every lookup must find data. Keep the existing UTC month bounds,
+expected partition and index checks. Only the JSON and Markdown reports
+are uploaded for 14 days. A failed setup supplies no passing evidence.
+
 ## Log hygiene
 
 Steps print tool versions only (`rustc --version`, `node --version`), never environment or
