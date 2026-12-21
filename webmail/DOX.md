@@ -1043,6 +1043,16 @@ Ignore a late reply, including one still reading its body during logout.
 Changing the sender retires pending Undo callbacks. Capture the updated
 editor revision once per subject edit before scheduling autosave.
 
+##### Online navigation before enrollment
+
+An authenticated member in a full hosted desktop shell can use the ordinary
+online app list before pairing. Only an unavailable initial context and a
+fresh, same-origin, identity-matched server response allow this view.
+It cannot grant offline policy, trigger replay or unlock personal records.
+An invalid or foreign pairing, a request already attempted, a previously
+paired login or a packaged file URL cannot use that path. A new authenticated
+discovery with verified enrollment is required for personal access.
+
 ##### Metadata-only cache synchronization
 
 [Metadata sync](src/lib/offline/metadataSync.ts) owns the existing primary

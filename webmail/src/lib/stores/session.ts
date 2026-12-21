@@ -3,7 +3,7 @@ import { httpRequest } from '$lib/http';
 import { hasCapability, isNative } from '$lib/native';
 import {
 	captureMailLogin, captureMailRequest, captureMetadataMember, hasMailMember,
-	mailLoginGeneration, metadataCredentialRevision, pairedDiscovery
+	discoverDesktopSession, mailLoginGeneration, metadataCredentialRevision
 } from '$lib/offline/personalSession';
 import { metadataOnlyHost } from '$lib/offline/metadataBridge';
 import { parsePreviewProjection, type E5PreviewProjection } from '$lib/offline/e5AdminPreview';
@@ -42,11 +42,11 @@ function replaceSession(next: JmapSession | null) {
 	uiSession.set(next);
 }
 
-export const jmapSession: Writable<JmapSession | null> = metadataOnlyHost ? {
+export const jmapSession: Writable<JmapSession | null> = {
 	subscribe: uiSession.subscribe,
 	set: replaceSession,
 	update: updater => replaceSession(updater(get(uiSession)))
-} : uiSession;
+};
 
 // Strict fail-closed app entitlements (ARCH-041): only apps explicitly
 // asserted true by the server's effectiveCapabilities.apps map are enabled.
@@ -187,10 +187,14 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 	const sameLogin = captureMailLogin();
 	const sameRequest = captureMailRequest();
 	const member = metadataOnlyHost ? captureMetadataMember() : null;
+	const desktop = !member && hasMailMember() && isNative() && hasCapability('mailDb');
 	const expectedSession = sessionRevision;
-	const eligible = () => ticket === discoveryRequest && sameLogin() && live() &&
-		(!member || (member() && expectedSession === sessionRevision));
+	const owner = () => ticket === discoveryRequest && sameLogin() && live();
+	const eligible = () => owner() && (!member || member()) &&
+		(!(member || desktop) || expectedSession === sessionRevision);
 	const current = () => sameRequest() && eligible();
+	let didPublish = false;
+	let replaceDesktop = () => false;
 	invalidateMetadata();
 	try {
 		// loginRedirect:null so a 401 throws (caught below) instead of redirecting —
@@ -203,10 +207,31 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 		// path silently fell back to the SPA index.html and left every derived
 		// capability (apps/assist/bundles/deviceLockdown, admin consoles) stuck on
 		// FALLBACK_CAPS — i.e. server-side capability gating never took effect.
-		const load = async (): Promise<JmapSession> => {
-			const res = await httpRequest('/.well-known/jmap', { loginRedirect: null });
-			return await res.json() as JmapSession;
-		};
+		const path = '/.well-known/jmap';
+		if (desktop) {
+			await discoverDesktopSession({
+				current, latest: eligible,
+				async load(stillCurrent, hosted) {
+					const res = await httpRequest(path, {
+						loginRedirect: null, cache: 'no-store', stillCurrent,
+						...(hosted && { mode: 'same-origin', redirect: 'error' })
+					});
+					if (!stillCurrent() || !res.ok ||
+						(hosted && (res.redirected !== false || res.url !== hosted + path))) {
+						throw new Error('Mail discovery unavailable');
+					}
+					return await res.json() as JmapSession;
+				},
+				publish(session) {
+					// A synchronous caps observer can replace this UI object. Its
+					// publication must win without stranding the readiness gate.
+					didPublish = true;
+					uiSession.set(session);
+				},
+				allowReplacement(check) { replaceDesktop = check; }
+			});
+			return;
+		}
 		// Only the initial metadata-only bridge takes this path. No pairing,
 		// foreground controls or access to the personal queue is conferred.
 		if (member) {
@@ -227,19 +252,18 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			}
 			return;
 		}
-		const session = hasMailMember() && isNative() && hasCapability('mailDb')
-			? await pairedDiscovery(load, current)
-			: await load();
+		const res = await httpRequest(path, { loginRedirect: null });
+		const session = await res.json() as JmapSession;
 		if (current() && session) jmapSession.set(session);
 	} catch {
 		// non-ok / network error — strict fail-closed defaults remain active
 	} finally {
 		// Capabilities are now resolved (loaded or known-failed) — release the
 		// admin-layout redirect gate either way (never strand on a caps failure).
-		if (current()) {
+		if (current() || (didPublish && owner() && sameRequest())) {
 			sessionResolved.set(true);
-		} else if (replaceRotatedRequest && !sameRequest() && eligible() &&
-			(member || (hasMailMember() && !get(jmapSession)))) {
+		} else if (!didPublish && replaceRotatedRequest && !sameRequest() && eligible() &&
+			(member || (!get(jmapSession) && (desktop ? replaceDesktop() : hasMailMember())))) {
 			// A reconnect can rotate credentials while older UI data is still
 			// visible. Replace the obsolete request once, never revive old proof.
 			await discoverSession(false, live);

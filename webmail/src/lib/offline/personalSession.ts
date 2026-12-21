@@ -36,6 +36,13 @@ type Grant = Member & {
 type Registration = { session: JmapSession; store: OfflineStore; active: () => boolean };
 type Proof = { grant: Grant; current: () => boolean };
 const discoveries = new WeakMap<JmapSession, Proof>();
+const displaySessions = new WeakSet<JmapSession>();
+// An unavailable first context is distinct from a login which has already
+// seen a paired gateway or an explicit refusal. Only a new login resets it.
+function loginHistory() {
+	return { pairedObserved: false, deniedOrRevoked: false, displayOnly: false };
+}
+let pairing = loginHistory();
 
 let generation = 0;
 let credentials = 0;
@@ -103,12 +110,14 @@ function clearMailPolicy(): void {
 }
 
 export function revokeMailPolicy(): void {
+	pairing.deniedOrRevoked = true;
 	if (metadataIdentity) endMailLogin();
 	else clearMailPolicy();
 }
 
 export function endMailLogin(): void {
 	generation++;
+	pairing = loginHistory();
 	member = null;
 	metadataIdentity = null;
 	registration = null;
@@ -155,13 +164,19 @@ function hasPolicy(s: JmapSession): boolean {
 		policy.approvalState === 'approved' && parsePreviewProjection(payload.offline) !== null;
 }
 
-function personalAccount(s: JmapSession, owner: Member, origin: string): string | null {
+function confirmedPrimary(s: JmapSession, owner: Member): string | null {
 	const primary = s?.primaryAccounts?.[MAIL];
 	if (!primary || typeof primary !== 'string' || primary.length > 19 ||
 		!/^[1-9][0-9]*$/.test(primary) || BigInt(primary) > 9223372036854775807n ||
 		!Object.hasOwn(s.primaryAccounts, MAIL) || !s.accounts || !Object.hasOwn(s.accounts, primary) ||
 		s.accounts[primary]?.isPersonal !== true || s.username !== owner.email ||
-		(s.isGuest !== undefined && s.isGuest !== false) || typeof s.apiUrl !== 'string') return null;
+		(s.isGuest !== undefined && s.isGuest !== false)) return null;
+	return primary;
+}
+
+function personalAccount(s: JmapSession, owner: Member, origin: string): string | null {
+	const primary = confirmedPrimary(s, owner);
+	if (!primary || typeof s.apiUrl !== 'string') return null;
 	try {
 		const url = new URL(s.apiUrl);
 		if (url.protocol !== 'https:' || url.origin !== origin || url.username || url.password ||
@@ -180,67 +195,213 @@ function nativeReady(native: SetjoinNativeBridge): boolean {
 		typeof native.db?.transactionBatch === 'function' && typeof native.db.migrateStore === 'function';
 }
 
-async function enrolledOrigin(native: SetjoinNativeBridge): Promise<string | null> {
+function snapshotShell() {
+	const native = getNative();
 	if (!nativeReady(native)) return null;
-	const origin = (await native.attachmentTransfer!.context()).origin;
-	if (typeof origin !== 'string' || !nativeReady(native)) return null;
-	const url = new URL(origin);
-	if (url.protocol !== 'https:' || origin !== url.origin) return null;
-	if (location.protocol !== 'file:' && location.origin !== origin) return null;
-	return origin;
+	const { db, vault, attachmentTransfer, capabilities } = native;
+	const { context } = attachmentTransfer!;
+	const { migrateStore, transactionBatch, isOpen, query } = db!;
+	const { isUnlocked } = vault;
+	const initial = [...capabilities];
+	const { origin, protocol } = location;
+	const active = () => {
+		try {
+			return nativeReady(native) && native.db === db && native.vault === vault &&
+				native.attachmentTransfer === attachmentTransfer && attachmentTransfer!.context === context &&
+				db!.migrateStore === migrateStore && db!.transactionBatch === transactionBatch &&
+				db!.isOpen === isOpen && db!.query === query && vault.isUnlocked === isUnlocked &&
+				native.capabilities === capabilities && initial.length === capabilities.length &&
+				initial.every((cap, i) => cap === capabilities[i]) &&
+				location.origin === origin && location.protocol === protocol;
+		} catch {
+			return false;
+		}
+	};
+	return {
+		native, active, context: () => context.call(attachmentTransfer),
+		complete: [isOpen, query, isUnlocked].every(fn => typeof fn === 'function'),
+	};
 }
 
-// Proof is attached to the exact fresh response. A renderer-provided copy,
-// restored UI state or cached session cannot create a grant.
-export async function pairedDiscovery(
-	load: () => Promise<JmapSession>, current: () => boolean
-): Promise<JmapSession | null> {
-	const actor = member;
-	if (!actor || !current()) return null;
-	const permission = policyGeneration;
-	const native = getNative();
-	const { db, vault, attachmentTransfer } = native;
-	const paired = () => nativeReady(native) && native.db === db && native.vault === vault &&
-		native.attachmentTransfer === attachmentTransfer;
+function boundShell() {
 	try {
-		const origin = await enrolledOrigin(native);
-		if (!current() || actor !== member) return null;
-		if (origin && paired()) {
-			const response = await load();
-			if (!current() || actor !== member) return null;
-			const after = await enrolledOrigin(native);
-			if (!current() || actor !== member) return null;
-			const mailboxId = personalAccount(response, actor, origin);
-			if (after === origin && paired() && mailboxId) {
-				if (!hasPolicy(response) || (grant && (grant.origin !== origin ||
-					grant.mailboxId !== mailboxId || !grant.paired()))) revokeMailPolicy();
-				// Caps can arrive before the initial session. A newer denial
-				// invalidates that early grant even within the same login.
-				discoveries.set(response, {
-					current: () => current() && permission === policyGeneration,
-					grant: { ...actor, origin, mailboxId, native, paired }
-				});
-				return response;
-			}
-			if (after !== null) {
-				// A different verified origin or invalid principal revokes admission.
-				revokeMailPolicy();
-				return null;
-			}
+		return snapshotShell();
+	} catch {
+		return null;
+	}
+}
+
+type Shell = NonNullable<ReturnType<typeof boundShell>>;
+type Preflight = { kind: 'enrolled'; origin: string } | { kind: 'unavailable' | 'aborted' | 'invalid' };
+
+async function preflight(shell: Shell, live: () => boolean): Promise<Preflight> {
+	if (!live()) return { kind: 'aborted' };
+	if (!shell.active()) return { kind: 'invalid' };
+	// Only a rejected initial IPC call means the pairing could not be read.
+	// Never interpret an exception message or a malformed result as a grant.
+	let result: Awaited<ReturnType<Shell['context']>>;
+	try {
+		result = await shell.context();
+	} catch {
+		if (!live()) return { kind: 'aborted' };
+		return { kind: shell.active() ? 'unavailable' : 'invalid' };
+	}
+	if (!live()) return { kind: 'aborted' };
+	try {
+		const origin = result?.origin;
+		if (!shell.active() || typeof origin !== 'string') return { kind: 'invalid' };
+		const url = new URL(origin);
+		if (url.protocol === 'https:' && url.origin === origin &&
+			(location.protocol === 'file:' || location.origin === origin)) {
+			return { kind: 'enrolled', origin };
 		}
 	} catch {
-		// A failed check provides no affirmative evidence and no raw diagnostics.
+		// A malformed origin or result accessor fails closed.
 	}
-	if (current() && actor === member) {
-		// Unavailable evidence closes reads. It is not a definitive revocation
-		// and must not consume a bootstrap intent waiting on this same login.
-		policyGeneration++;
-		suspendMailPolicy();
+	return { kind: 'invalid' };
+}
+
+async function enrolledOrigin(native: SetjoinNativeBridge): Promise<string | null> {
+	const shell = boundShell();
+	if (!shell || native !== shell.native) return null;
+	const reply = await preflight(shell, shell.active);
+	return reply.kind === 'enrolled' ? reply.origin : null;
+}
+
+function hostedOrigin(): string | null {
+	try {
+		const url = new URL(location.href);
+		const local = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+		if ((url.protocol === 'https:' || local) && !url.username && !url.password &&
+			url.origin === location.origin) return url.origin;
+	} catch {
+		// Packaged or unknown transports have no online presentation alternative.
 	}
 	return null;
 }
 
+export function isDisplayOnlySession(session: JmapSession | null): boolean {
+	return pairing.displayOnly || (!!session && displaySessions.has(session));
+}
+
+type Discovery = {
+	current: () => boolean;
+	load: (current: () => boolean, hosted?: string) => Promise<JmapSession>;
+};
+type DesktopBoot = Discovery & {
+	// Still the latest request and login, even if its credentials rotated.
+	latest: () => boolean;
+	publish: (session: JmapSession) => void;
+	allowReplacement: (eligible: () => boolean) => void;
+};
+
+function presentation(response: JmapSession, actor: Member): JmapSession | null {
+	if (!response || !Object.hasOwn(response, 'username') || response.username !== actor.email ||
+		(response.isGuest !== undefined && response.isGuest !== false)) return null;
+	const caps = response.effectiveCapabilities;
+	if (!caps?.apps || (caps.apps.mail === true && !confirmedPrimary(response, actor))) return null;
+	const ui = { ...caps };
+	delete ui.offline;
+	return { ...response, effectiveCapabilities: ui };
+}
+
+// UI and protected reads share the exact same preflight. A normal hosted UI
+// may read its own online entitlements before enrollment. It gets no native
+// grant, no offline policy, and no second fetch after a discovery was tried.
+async function discover(request: Discovery | DesktopBoot): Promise<JmapSession | null> {
+	const boot = 'publish' in request ? request : undefined;
+	const actor = member;
+	if (!actor || !request.current()) return null;
+	const history = pairing;
+	const latest = () => actor === member && (boot?.latest ?? request.current)();
+	const permission = policyGeneration;
+	try {
+		const shell = boundShell();
+		if (!shell) {
+			if (latest()) revokeMailPolicy();
+			return null;
+		}
+		const first = await preflight(shell, latest);
+		if (!latest() || first.kind === 'aborted') return null;
+		if (first.kind === 'invalid' || !shell.active()) {
+			revokeMailPolicy();
+			return null;
+		}
+		if (first.kind === 'enrolled') history.pairedObserved = true;
+		const origin = hostedOrigin();
+		const mayPresent = () => !history.pairedObserved && !history.deniedOrRevoked &&
+			shell.complete && !!origin && hostedOrigin() === origin;
+		if (!request.current()) {
+			boot?.allowReplacement(() => latest() && shell.active() && !history.deniedOrRevoked &&
+				(first.kind === 'enrolled' || mayPresent()));
+			return null;
+		}
+		if (first.kind === 'unavailable') {
+			// A parallel caps refresh can fail in the same way. Invalidate
+			// protected evidence without cancelling the separate UI request.
+			policyGeneration++;
+			suspendMailPolicy();
+			const active = () => request.current() && actor === member && shell.active() && mayPresent();
+			if (!boot || !origin || !active()) return null;
+			const response = await request.load(active, origin);
+			if (!active()) return null;
+			const view = presentation(response, actor);
+			if (!view) {
+				revokeMailPolicy();
+				return null;
+			}
+			if (active()) {
+				history.displayOnly = true;
+				displaySessions.add(view);
+				boot.publish(view);
+			}
+			return null;
+		}
+		if (first.kind !== 'enrolled') return null;
+		const current = () => request.current() && actor === member && shell.active();
+		const response = await request.load(current);
+		if (!current()) return null;
+		const after = await preflight(shell, current);
+		if (!current()) return null;
+		const mailboxId = personalAccount(response, actor, first.origin);
+		if (after.kind !== 'enrolled' || after.origin !== first.origin || !mailboxId) {
+			revokeMailPolicy();
+			return null;
+		}
+		if (!hasPolicy(response) || (grant && (grant.origin !== first.origin ||
+			grant.mailboxId !== mailboxId || !grant.paired()))) revokeMailPolicy();
+		if (!current()) return null;
+		discoveries.set(response, {
+			current: () => current() && permission === policyGeneration,
+			grant: { ...actor, origin: first.origin, mailboxId, native: shell.native, paired: shell.active }
+		});
+		if (boot) {
+			history.displayOnly = false;
+			boot.publish(response);
+		}
+		return response;
+	} catch {
+		if (request.current() && actor === member) {
+			policyGeneration++;
+			suspendMailPolicy();
+		}
+		return null;
+	}
+}
+
+export async function discoverDesktopSession(boot: DesktopBoot): Promise<void> {
+	await discover(boot);
+}
+
+// No UI handler on the caps path. Only the exact paired response carries proof.
+export function pairedDiscovery(
+	load: () => Promise<JmapSession>, current: () => boolean
+): Promise<JmapSession | null> {
+	return discover({ current, load });
+}
+
 export function publishMailPolicy(fresh: JmapSession, current: JmapSession): boolean {
+	if (isDisplayOnlySession(current) || displaySessions.has(fresh)) return false;
 	const proof = discoveries.get(fresh);
 	if (!proof?.current() || !member) return false;
 	const next = proof.grant;
