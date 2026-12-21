@@ -253,6 +253,8 @@
 	let schedulingEndDate = $state('');
 
 	let mounted = $state(false);
+	let calendarListReady = $state(false);
+	let calendarListSeq = 0;
 	let calendarTasks = $state<Task[]>([]);
 	let loadedTaskRangeKey = '';
 	let refreshError = $state('');
@@ -260,9 +262,17 @@
 	let refreshSeq = 0;
 	let offCalendarSync: (() => void) | null = null;
 
+	// A cached list or an out-of-order completion must not unlock import.
+	async function refreshCalendarList() {
+		const seq = ++calendarListSeq;
+		calendarListReady = false;
+		await loadCalendars();
+		if (alive && seq === calendarListSeq) calendarListReady = true;
+	}
+
 	onMount(async () => {
 		try {
-			await loadCalendars();
+			await refreshCalendarList();
 			if (!alive) return;
 			await loadIdentities();
 			if (!alive) return;
@@ -1054,8 +1064,11 @@
 	// Only writable calendars can receive an import.
 	let writableCalendars = $derived($calendars.filter((c) => !c.isReadOnly));
 
+	let canOpenImport = $derived(calendarListReady && writableCalendars.length > 0 && !importing);
+
 	function openImportDialog() {
-		importCalendarId = writableCalendars[0]?.id || '';
+		if (!canOpenImport) return;
+		importCalendarId = writableCalendars[0].id;
 		importStrategy = 'skip';
 		importError = '';
 		importResult = '';
@@ -1097,7 +1110,7 @@
 		subscribing = true;
 		try {
 			await calendarSubscriptions.subscribe(url, subscribeName.trim() || undefined);
-			await loadCalendars(); // the new read-only calendar itself
+			await refreshCalendarList(); // the new read-only calendar itself
 			showSubscribeDialog = false;
 		} catch (e) {
 			subscribeError = parseError(e).message;
@@ -1120,7 +1133,7 @@
 		try {
 			await calendarSubscriptions.unsubscribe(target.id);
 			pendingUnsubscribe = null;
-			await loadCalendars();
+			await refreshCalendarList();
 		} catch (e) {
 			error = parseError(e).message;
 			pendingUnsubscribe = null;
@@ -1311,7 +1324,7 @@
 			<Button variant="primary" size="md" onclick={() => openCreateModal(null, null)}>New event</Button>
 			<Button variant="secondary" size="sm" onclick={openSchedulingModal}>Find a time</Button>
 			<Button variant="secondary" size="sm" onclick={() => { openSharedError = ''; showOpenSharedDialog = true; }}>{t('calendar.open_shared.title')}</Button>
-			<Button variant="secondary" size="sm" onclick={openImportDialog}>{t('calendar.import')}</Button>
+			<Button variant="secondary" size="sm" disabled={!canOpenImport} onclick={openImportDialog}>{t('calendar.import')}</Button>
 			<Button variant="secondary" size="sm" onclick={openSubscribeDialog}>{t('calendar.subscribe.button')}</Button>
 			<Button variant="secondary" size="sm" onclick={printCurrentView}>{t('calendar.print')}</Button>
 		</div>
