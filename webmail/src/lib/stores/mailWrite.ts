@@ -22,10 +22,59 @@ export function requireCurrent(current: Current): void {
 	if (!current()) throw new MailWriteIssue('stale');
 }
 
+function record(value: unknown): value is Record<string, unknown> {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+}
+
 export function checkAccount(response: JmapMethodResponse, account: string | null) {
-	if (account !== null && response.accountId !== undefined && response.accountId !== account) {
+	if (!record(response) || (account !== null && response.accountId !== undefined && response.accountId !== account)) {
 		throw new MailWriteIssue('unknown');
 	}
+}
+
+type Rejection = NonNullable<JmapMethodResponse['notCreated']>[string];
+
+// These callers request a single kind of mutation. Validate every bucket
+// before interpreting a refusal: a partial result must never authorize cleanup.
+function requireReceipt(
+	response: JmapMethodResponse,
+	operation: 'created' | 'updated',
+	ids: string[],
+	failure?: string,
+	onRejected?: (rejection: Rejection) => Error,
+) {
+	const unknown = () => new MailWriteIssue('unknown', failure);
+	if (!record(response) || response.type !== undefined || !ids.length) throw unknown();
+	const negative = operation === 'created' ? 'notCreated' : 'notUpdated';
+	if (response.destroyed != null && (!Array.isArray(response.destroyed) || response.destroyed.length)) {
+		throw unknown();
+	}
+	for (const key of ['created', 'updated', 'notCreated', 'notUpdated', 'notDestroyed'] as const) {
+		const bucket = response[key];
+		if (bucket == null) continue;
+		if (!record(bucket) || (key !== operation && key !== negative && Object.keys(bucket).length)) {
+			throw unknown();
+		}
+	}
+
+	const accepted = Object.keys(response[operation] ?? {});
+	const refused = Object.keys(response[negative] ?? {});
+	if (refused.length) {
+		if (accepted.length || ids.length !== 1 || refused.length !== 1 || refused[0] !== ids[0]) throw unknown();
+		const rejection: Rejection | undefined = response[negative]?.[ids[0]];
+		if (!record(rejection) || typeof rejection.type !== 'string' || !rejection.type.trim() ||
+			(rejection.description != null && typeof rejection.description !== 'string') ||
+			(rejection.addresses != null && (!Array.isArray(rejection.addresses) ||
+				!rejection.addresses.every((address) => typeof address === 'string')))) throw unknown();
+		if (onRejected) throw onRejected(rejection);
+		const message = operation === 'created' ? rejection.description || failure : undefined;
+		throw new MailWriteIssue('rejected', message, rejection.type);
+	}
+
+	if (accepted.length !== ids.length || !accepted.every((id) => ids.includes(id))) throw unknown();
+	if (operation === 'updated' && !accepted.every((id) => response.updated?.[id] === null)) throw unknown();
 }
 
 export function confirmedEdit(result: MailWriteResult, ids: string[], account: string | null): PendingEdit | null {
@@ -33,28 +82,17 @@ export function confirmedEdit(result: MailWriteResult, ids: string[], account: s
 	if (!result.kind) throw new MailWriteIssue('unavailable');
 	if (result.kind !== 'online') throw new MailWriteIssue('unknown');
 	checkAccount(result.response, account);
-	const { updated, notUpdated } = result.response;
-	for (const id of ids) {
-		const rejected = notUpdated?.[id];
-		if (rejected) throw new MailWriteIssue('rejected', undefined, rejected.type);
-		if (!updated || Array.isArray(updated) || !Object.hasOwn(updated, id)) {
-			throw new MailWriteIssue('unknown');
-		}
-	}
-	if (Object.keys(updated ?? {}).length !== ids.length || Object.keys(notUpdated ?? {}).length) {
-		throw new MailWriteIssue('unknown');
-	}
+	requireReceipt(result.response, 'updated', ids);
 	return null;
 }
 
-export function createdItem(response: JmapMethodResponse, key: string, failure: string) {
-	const rejected = response.notCreated?.[key];
-	if (rejected) throw new MailWriteIssue('rejected', rejected.description || failure, rejected.type);
-	if (Object.keys(response.created ?? {}).length !== 1 || Object.keys(response.notCreated ?? {}).length) {
-		throw new MailWriteIssue('unknown', failure);
-	}
+export function createdItem(
+	response: JmapMethodResponse, key: string, failure: string,
+	onRejected?: (rejection: Rejection) => Error,
+) {
+	requireReceipt(response, 'created', [key], failure, onRejected);
 	const item = response.created?.[key] as { id: string; heldForApproval?: boolean; emailId?: string } | undefined;
-	if (typeof item?.id !== 'string' || !item.id.trim()) throw new MailWriteIssue('unknown', failure);
+	if (!record(item) || typeof item.id !== 'string' || !item.id.trim()) throw new MailWriteIssue('unknown', failure);
 	if (item.heldForApproval !== undefined && typeof item.heldForApproval !== 'boolean') {
 		throw new MailWriteIssue('unknown');
 	}
