@@ -434,10 +434,19 @@ fn raw_limit_covers_both_sources_before_any_exclusions() {
     assert!(observe(NOW, active(), full(&rows)).is_none());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn timestamp_overflow_withholds_the_result() {
-    let horizon = NOW + Duration::from_secs(i64::MAX as u64);
+    // SystemTime has platform-dependent limits. Find both last representable
+    // whole seconds without constructing an out-of-range timestamp.
+    let (mut earliest, mut horizon) = (NOW, NOW);
+    // Use signed-representable offsets. The last second also reaches i64::MIN.
+    for bit in (0..63).rev().chain([0]) {
+        let step = Duration::from_secs(1_u64 << bit);
+        earliest = earliest.checked_sub(step).unwrap_or(earliest);
+        horizon = horizon.checked_add(step).unwrap_or(horizon);
+    }
+    assert!(earliest.checked_sub(Duration::from_secs(1)).is_none());
+    assert!(horizon.checked_add(Duration::from_secs(1)).is_none());
     let now = horizon - Duration::from_secs(1);
     let g = Grant {
         created_at: now - DAY * 16,
@@ -453,6 +462,5 @@ fn timestamp_overflow_withholds_the_result() {
         events: &[],
     };
     assert!(observe(now, g, window).is_none());
-    let earliest = NOW - Duration::from_secs(i64::MAX as u64);
     assert!(observe(earliest, g, window).is_none());
 }

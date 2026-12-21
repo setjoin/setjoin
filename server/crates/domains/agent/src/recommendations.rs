@@ -105,7 +105,7 @@ pub fn observe(as_of: SystemTime, grant: Grant<'_>, history: History<'_>) -> Opt
             return None;
         }
         let index = scope_index(event.scope)?;
-        let key = event.identity()?;
+        let key = event.validated_identity()?;
         if let Some(first) = seen.insert(key, event) {
             if first != event {
                 return None;
@@ -176,7 +176,7 @@ enum EventId<'a> {
 }
 
 impl<'a> Event<'a> {
-    fn identity(&self) -> Option<EventId<'a>> {
+    fn validated_identity(&self) -> Option<EventId<'a>> {
         match self.source {
             Source::Audit { id, outcome } if id > 0 => {
                 if outcome == AuditOutcome::ConfirmationRequired && !self.scope.ends_with(":act") {
