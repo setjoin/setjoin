@@ -1,6 +1,5 @@
 """Build only independent federation peer inputs and disposable SQL seeds."""
 
-
 import json
 from pathlib import Path
 
@@ -580,9 +579,21 @@ case(
 case(
     "bad_empty_kind_halts",
     [
-        hello(), read(1), send("null"), read(1),
-        {"op": "reconnect"}, hello(), read(1), send("{}"), read(1),
-        {"op": "reconnect"}, hello(), read(1), quiet(300), chat(1), read(1),
+        hello(),
+        read(1),
+        send("null"),
+        read(1),
+        {"op": "reconnect"},
+        hello(),
+        read(1),
+        send("{}"),
+        read(1),
+        {"op": "reconnect"},
+        hello(),
+        read(1),
+        quiet(300),
+        chat(1),
+        read(1),
     ],
 )
 case(
@@ -611,8 +622,16 @@ case("bad_json_midstream_halts", [hello(), read(1), send("{not json"), read(1)])
 case(
     "ack_empty_object_halts",
     [
-        hello(), read(1), send(frame("ack", payload={})), read(1),
-        {"op": "reconnect"}, hello(), read(1), quiet(300), chat(1), read(1),
+        hello(),
+        read(1),
+        send(frame("ack", payload={})),
+        read(1),
+        {"op": "reconnect"},
+        hello(),
+        read(1),
+        quiet(300),
+        chat(1),
+        read(1),
     ],
 )
 
@@ -917,6 +936,8 @@ for c in CASES:
         c["steps"] = settled
 
 (ROOT / "v2-requests.json").write_text(
-    json.dumps({"cases": CASES}, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    json.dumps({"cases": CASES}, indent=1, ensure_ascii=False) + "\n",
+    encoding="utf-8",
+    newline="\n",
 )
 print(len(CASES), "cases")

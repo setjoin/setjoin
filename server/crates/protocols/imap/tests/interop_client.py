@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Third-party IMAP client (CPython imaplib) run inside the owned interop image.
 Prints one JSON object. argv: plain_port starttls_port tls_port."""
+
 import imaplib
 import json
 import ssl
@@ -17,12 +18,12 @@ out = {}
 
 def selected(c, name, readonly=False):
     typ, data = c.select(name, readonly)
-    return dict(
-        typ=typ,
-        exists=data[0].decode() if data and data[0] else None,
-        validity=(c.response("UIDVALIDITY")[1] or [b""])[0].decode(),
-        uidnext=(c.response("UIDNEXT")[1] or [b""])[0].decode(),
-    )
+    return {
+        "typ": typ,
+        "exists": data[0].decode() if data and data[0] else None,
+        "validity": (c.response("UIDVALIDITY")[1] or [b""])[0].decode(),
+        "uidnext": (c.response("UIDNEXT")[1] or [b""])[0].decode(),
+    }
 
 
 c = imaplib.IMAP4("127.0.0.1", PLAIN)

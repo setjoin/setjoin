@@ -22,8 +22,16 @@ def check_build_artifact(payload, doc):
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(
             [
-                "gh", "run", "download", os.environ["BUILD_RUN_ID"],
-                "--repo", REPO, "--name", name, "--dir", tmp,
+                "gh",
+                "run",
+                "download",
+                os.environ["BUILD_RUN_ID"],
+                "--repo",
+                REPO,
+                "--name",
+                name,
+                "--dir",
+                tmp,
             ],
             check=True,
         )
@@ -50,7 +58,9 @@ def sign_index(payload, artifacts, images, keys, private):
     advisory = signed(payload / "advisory.json", keys)
     check_archive(artifacts / filename(doc, "tar.gz"), payload, doc)
     hashes = {kind: digest(artifacts / filename(doc, kind)) for kind in TRANSPORTS}
-    index = index_for(doc, advisory["channel"], digest(payload / "release.json"), hashes | images)
+    index = index_for(
+        doc, advisory["channel"], digest(payload / "release.json"), hashes | images
+    )
     with tempfile.TemporaryDirectory(dir=artifacts) as tmp:
         path = Path(tmp) / "delivery.json"
         path.write_bytes(encode(index))
@@ -66,7 +76,9 @@ def main():
     parser.add_argument("action", choices=("payload", "index"))
     parser.add_argument("payload", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--key", nargs=2, action="append", required=True, metavar=("ID", "PEM"))
+    parser.add_argument(
+        "--key", nargs=2, action="append", required=True, metavar=("ID", "PEM")
+    )
     parser.add_argument("--candidate-sha256")
     parser.add_argument("--runtime-sha256")
     args = parser.parse_args()

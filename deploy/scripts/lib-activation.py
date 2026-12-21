@@ -551,11 +551,14 @@ def source_catalog(data, require):
     )
     catalog = {}
     for entry in data["files"]:
-        match = re.fullmatch(r"sql/dbschema/V([0-9]+)__[A-Za-z0-9_]+\.sql", entry["path"])
+        match = re.fullmatch(
+            r"sql/dbschema/V([0-9]+)__[A-Za-z0-9_]+\.sql", entry["path"]
+        )
         if match:
             version = int(match[1])
             require(
-                version not in catalog and re.fullmatch("[0-9a-f]{64}", entry["sha256"]),
+                version not in catalog
+                and re.fullmatch("[0-9a-f]{64}", entry["sha256"]),
                 "invalid package migration identity",
             )
             catalog[version] = (entry["path"], entry["sha256"])

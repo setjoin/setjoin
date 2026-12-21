@@ -62,7 +62,7 @@ def _parse_scalar(raw: str) -> Any:
         return s[1:-1].replace("''", "'")
     if s.startswith('"') and s.endswith('"') and len(s) >= 2:
         return json.loads(s)
-    if s.startswith("{") or s.startswith("["):
+    if s.startswith(("{", "[")):
         try:
             return json.loads(s)
         except json.JSONDecodeError:
@@ -130,7 +130,7 @@ def _strip_yaml_comment(line: str) -> str:
 
 def _load_yaml_stdlib(text: str) -> Any:
     stripped = text.lstrip()
-    if stripped.startswith("{") or stripped.startswith("["):
+    if stripped.startswith(("{", "[")):
         return json.loads(text)
 
     tokens: list[tuple[int, str]] = []
@@ -145,7 +145,7 @@ def _load_yaml_stdlib(text: str) -> Any:
         return {}
 
     def _looks_like_mapping(s: str) -> bool:
-        if s.startswith("{") or s.startswith("["):
+        if s.startswith(("{", "[")):
             return False
         try:
             _split_key_value(s)
@@ -165,7 +165,9 @@ def _load_yaml_stdlib(text: str) -> Any:
             indent, content = tokens[idx]
             if indent < base_indent:
                 break
-            if indent != base_indent or not (content == "-" or content.startswith("- ")):
+            if indent != base_indent or not (
+                content == "-" or content.startswith("- ")
+            ):
                 break
             rest = content[1:].lstrip(" ") if len(content) > 1 else ""
             if rest == "":
@@ -244,15 +246,17 @@ def load_openapi(path: pathlib.Path) -> dict[str, Any]:
         doc = _pyyaml.safe_load(text)
     else:
         doc = _load_yaml_stdlib(text)
-    if not isinstance(doc, dict):
-        raise ValueError(f"OpenAPI document is not a mapping: {path}")
-    return doc
+    if isinstance(doc, dict):
+        return doc
+    raise ValueError(f"OpenAPI document is not a mapping: {path}")
 
 
 # ── OpenAPI 3.1 schema resolution & compatibility comparison ────────────────
 
 
-def resolve_schema(doc: dict[str, Any], schema: Any, seen: set[str] | None = None) -> dict[str, Any]:
+def resolve_schema(
+    doc: dict[str, Any], schema: Any, seen: set[str] | None = None
+) -> dict[str, Any]:
     if not isinstance(schema, dict):
         return {}
     if "$ref" in schema:
@@ -271,8 +275,14 @@ def resolve_schema(doc: dict[str, Any], schema: Any, seen: set[str] | None = Non
     return schema
 
 
-def union_branches(doc: dict[str, Any], schema: dict[str, Any]) -> list[dict[str, Any]] | None:
-    raw = schema.get("anyOf") if isinstance(schema.get("anyOf"), list) else schema.get("oneOf")
+def union_branches(
+    doc: dict[str, Any], schema: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    raw = (
+        schema.get("anyOf")
+        if isinstance(schema.get("anyOf"), list)
+        else schema.get("oneOf")
+    )
     if not isinstance(raw, list):
         return None
     return [x for x in raw if isinstance(x, dict)]
@@ -314,30 +324,35 @@ def types_compatible(
     ht, hfmt, hnull = head_type
     if bt is None or ht is None:
         return True
-    if bt != ht:
-        if direction == "request" and bt == "integer" and ht == "number":
-            pass
-        else:
-            return False
-    if bt == "integer" and bfmt and hfmt and bfmt != hfmt:
-        if direction == "request" and bfmt == "int32" and hfmt == "int64":
-            pass
-        elif direction == "response" and bfmt == "int64" and hfmt == "int32":
-            pass
-        else:
-            return False
-    if direction == "response" and (not bnull) and hnull:
+    if bt != ht and not (direction == "request" and bt == "integer" and ht == "number"):
         return False
-    if direction == "request" and bnull and (not hnull):
+    if (
+        bt == "integer"
+        and bfmt
+        and hfmt
+        and bfmt != hfmt
+        and (direction, bfmt, hfmt)
+        not in (
+            ("request", "int32", "int64"),
+            ("response", "int64", "int32"),
+        )
+    ):
         return False
-    return True
+    return not (
+        (direction == "response" and not bnull and hnull)
+        or (direction == "request" and bnull and not hnull)
+    )
 
 
 def branch_key(doc: dict[str, Any], branch: dict[str, Any], idx: int) -> str:
     if isinstance(branch.get("$ref"), str):
         return str(branch["$ref"]).rsplit("/", 1)[-1]
     resolved = resolve_schema(doc, branch)
-    props = resolved.get("properties") if isinstance(resolved.get("properties"), dict) else {}
+    props = (
+        resolved.get("properties")
+        if isinstance(resolved.get("properties"), dict)
+        else {}
+    )
     dir_prop = props.get("direction")
     if isinstance(dir_prop, dict):
         resolved_dir = resolve_schema(doc, dir_prop)
@@ -551,10 +566,16 @@ def compare_schemas(
                     )
 
 
-def diff_openapi(base_doc: dict[str, Any], head_doc: dict[str, Any]) -> list[tuple[str, str]]:
+def diff_openapi(
+    base_doc: dict[str, Any], head_doc: dict[str, Any]
+) -> list[tuple[str, str]]:
     findings: list[tuple[str, str]] = []
-    base_paths = base_doc.get("paths") if isinstance(base_doc.get("paths"), dict) else {}
-    head_paths = head_doc.get("paths") if isinstance(head_doc.get("paths"), dict) else {}
+    base_paths = (
+        base_doc.get("paths") if isinstance(base_doc.get("paths"), dict) else {}
+    )
+    head_paths = (
+        head_doc.get("paths") if isinstance(head_doc.get("paths"), dict) else {}
+    )
 
     for path_key in sorted(base_paths):
         b_item = base_paths[path_key]
@@ -569,7 +590,9 @@ def diff_openapi(base_doc: dict[str, Any], head_doc: dict[str, Any]) -> list[tup
                 continue
             op_label = f"{method.upper()} {path_key}"
             if method not in h_item or not isinstance(h_item[method], dict):
-                findings.append((f"removed-operation:{op_label}", f"operation removed: {op_label}"))
+                findings.append(
+                    (f"removed-operation:{op_label}", f"operation removed: {op_label}")
+                )
                 continue
 
             b_op = b_item[method]
@@ -607,8 +630,16 @@ def diff_openapi(base_doc: dict[str, Any], head_doc: dict[str, Any]) -> list[tup
                     )
 
             # Request body check
-            b_rb = b_op.get("requestBody") if isinstance(b_op.get("requestBody"), dict) else None
-            h_rb = h_op.get("requestBody") if isinstance(h_op.get("requestBody"), dict) else None
+            b_rb = (
+                b_op.get("requestBody")
+                if isinstance(b_op.get("requestBody"), dict)
+                else None
+            )
+            h_rb = (
+                h_op.get("requestBody")
+                if isinstance(h_op.get("requestBody"), dict)
+                else None
+            )
             if h_rb and h_rb.get("required") and (not b_rb or not b_rb.get("required")):
                 findings.append(
                     (
@@ -617,8 +648,12 @@ def diff_openapi(base_doc: dict[str, Any], head_doc: dict[str, Any]) -> list[tup
                     )
                 )
             if b_rb and h_rb:
-                b_content = b_rb.get("content") if isinstance(b_rb.get("content"), dict) else {}
-                h_content = h_rb.get("content") if isinstance(h_rb.get("content"), dict) else {}
+                b_content = (
+                    b_rb.get("content") if isinstance(b_rb.get("content"), dict) else {}
+                )
+                h_content = (
+                    h_rb.get("content") if isinstance(h_rb.get("content"), dict) else {}
+                )
                 for media, b_media in sorted(b_content.items()):
                     if media not in h_content:
                         findings.append(
@@ -639,8 +674,12 @@ def diff_openapi(base_doc: dict[str, Any], head_doc: dict[str, Any]) -> list[tup
                         )
 
             # Responses check (ALL status codes: 2xx AND non-2xx/error contracts)
-            b_resps = b_op.get("responses") if isinstance(b_op.get("responses"), dict) else {}
-            h_resps = h_op.get("responses") if isinstance(h_op.get("responses"), dict) else {}
+            b_resps = (
+                b_op.get("responses") if isinstance(b_op.get("responses"), dict) else {}
+            )
+            h_resps = (
+                h_op.get("responses") if isinstance(h_op.get("responses"), dict) else {}
+            )
             for status_code, b_resp in sorted(b_resps.items()):
                 sc = str(status_code)
                 if sc not in h_resps:
@@ -689,7 +728,9 @@ def diff_openapi(base_doc: dict[str, Any], head_doc: dict[str, Any]) -> list[tup
 def _is_marked_deprecated(node: Any) -> bool:
     if not isinstance(node, dict):
         return False
-    return bool(node.get("deprecated") is True or isinstance(node.get("x-deprecated-on"), str))
+    return bool(
+        node.get("deprecated") is True or isinstance(node.get("x-deprecated-on"), str)
+    )
 
 
 def _walk_schema_deprecated(
@@ -832,7 +873,9 @@ def is_deprecated_in_base(base_doc: dict[str, Any], change_key: str) -> bool:
         if isinstance(resp, dict):
             if _is_marked_deprecated(resp):
                 return True
-            content = resp.get("content") if isinstance(resp.get("content"), dict) else {}
+            content = (
+                resp.get("content") if isinstance(resp.get("content"), dict) else {}
+            )
             for media in content.values():
                 if isinstance(media, dict) and _walk_schema_deprecated(
                     base_doc, media.get("schema") or {}, segments
@@ -862,8 +905,18 @@ def load_valid_waivers(
             errors.append(f"{waiver_path}: waiver[{idx}] must be an object")
             continue
         wid = entry.get("id", f"waiver[{idx}]")
-        for req_field in ("id", "change_key", "deprecated_on", "sunset_after", "issue", "reason"):
-            if not isinstance(entry.get(req_field), str) or not entry[req_field].strip():
+        for req_field in (
+            "id",
+            "change_key",
+            "deprecated_on",
+            "sunset_after",
+            "issue",
+            "reason",
+        ):
+            if (
+                not isinstance(entry.get(req_field), str)
+                or not entry[req_field].strip()
+            ):
                 entry_errors.append(
                     f"{waiver_path}: waiver `{wid}` missing required string field `{req_field}`"
                 )
@@ -963,16 +1016,24 @@ def parse_oasdiff_errors(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", type=pathlib.Path, required=True, help="Baseline OpenAPI 3.1 YAML")
-    parser.add_argument("--head", type=pathlib.Path, required=True, help="Candidate OpenAPI 3.1 YAML")
-    parser.add_argument("--waivers", type=pathlib.Path, default=None, help="approved-breaking.json path")
+    parser.add_argument(
+        "--base", type=pathlib.Path, required=True, help="Baseline OpenAPI 3.1 YAML"
+    )
+    parser.add_argument(
+        "--head", type=pathlib.Path, required=True, help="Candidate OpenAPI 3.1 YAML"
+    )
+    parser.add_argument(
+        "--waivers", type=pathlib.Path, default=None, help="approved-breaking.json path"
+    )
     parser.add_argument(
         "--oasdiff-json",
         type=pathlib.Path,
         default=None,
         help="Optional JSON output file from `oasdiff breaking --format json`",
     )
-    parser.add_argument("--today", type=str, default=None, help="Override UTC date YYYY-MM-DD (tests)")
+    parser.add_argument(
+        "--today", type=str, default=None, help="Override UTC date YYYY-MM-DD (tests)"
+    )
     parser.add_argument(
         "--enforce-compat-window",
         action="store_true",
@@ -1010,7 +1071,9 @@ def main() -> int:
         if args.waivers is not None and args.waivers.exists():
             try:
                 waiver_data = json.loads(args.waivers.read_text(encoding="utf-8"))
-                if isinstance(waiver_data, dict) and isinstance(waiver_data.get("waivers"), list):
+                if isinstance(waiver_data, dict) and isinstance(
+                    waiver_data.get("waivers"), list
+                ):
                     waiver_count = len(waiver_data["waivers"])
             except (OSError, json.JSONDecodeError):
                 waiver_count = 0
@@ -1025,7 +1088,10 @@ def main() -> int:
 
     valid_waivers, waiver_errors = load_valid_waivers(args.waivers, base_doc, today)
     if waiver_errors:
-        print("EDGE-CONTRACT-BREAKING-FAIL: invalid compatibility waiver(s):", file=sys.stderr)
+        print(
+            "EDGE-CONTRACT-BREAKING-FAIL: invalid compatibility waiver(s):",
+            file=sys.stderr,
+        )
         for err in waiver_errors:
             print(f"  - {err}", file=sys.stderr)
         return 1

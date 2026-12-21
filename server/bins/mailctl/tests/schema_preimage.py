@@ -79,21 +79,25 @@ def migration_owner(dsn):
         fcntl.flock(guard, fcntl.LOCK_EX)
         temporary = not owner
         if temporary:
-            if sql(
-                dsn,
-                """SELECT NOT rolcanlogin AND rolpassword IS NULL
+            if (
+                sql(
+                    dsn,
+                    """SELECT NOT rolcanlogin AND rolpassword IS NULL
                    FROM pg_authid WHERE rolname='setjoin_owner'""",
-            ) != "t":
+                )
+                != "t"
+            ):
                 raise RuntimeError("existing owner login requires TEST_OWNER_DSN")
             password = secrets.token_hex(24)
             host = target.netloc.rsplit("@", 1)[-1]
-            owner = target._replace(
-                netloc=f"setjoin_owner:{password}@{host}"
-            ).geturl()
+            owner = target._replace(netloc=f"setjoin_owner:{password}@{host}").geturl()
         info = urllib.parse.urlsplit(clean_dsn(owner))
         assert info.username == "setjoin_owner"
         assert (info.hostname, info.port, info.path, info.query) == (
-            target.hostname, target.port, target.path, target.query
+            target.hostname,
+            target.port,
+            target.path,
+            target.query,
         )
         database = urllib.parse.unquote(target.path[1:])
         previous = sql(
@@ -112,12 +116,15 @@ def migration_owner(dsn):
                 check=True,
             )
         try:
-            assert sql(
-                owner,
-                """SELECT current_user=session_user AND current_user='setjoin_owner'
+            assert (
+                sql(
+                    owner,
+                    """SELECT current_user=session_user AND current_user='setjoin_owner'
                    AND NOT rolsuper AND NOT rolbypassrls FROM pg_roles
                    WHERE rolname=current_user""",
-            ) == "t"
+                )
+                == "t"
+            )
             sql(dsn, f'ALTER DATABASE "{database}" OWNER TO setjoin_owner')
             try:
                 yield owner
@@ -155,7 +162,8 @@ def load_owned_catalog(dsn, catalog):
     target = urllib.parse.urlsplit(clean_dsn(dsn))
     subprocess.run(
         ["bash", str(ROOT / "scripts/reload-reducers.sh")],
-        env=pg_env(dsn) | {
+        env=pg_env(dsn)
+        | {
             "DB_NAME": urllib.parse.unquote(target.path[1:]),
             "DB_HOST": target.hostname,
             "DB_PORT": str(target.port),
@@ -229,14 +237,21 @@ def check_catalog(dsn, catalog):
                           'mail_recovery_incidents','continuity_client_witnesses')""",
     )
     assert retired == "0", retired
-    assert sql(dsn, """SELECT pg_catalog.obj_description(
-        'public.schema_migrations'::regclass, 'pg_class')""") == SCHEMA_GENERATION
+    assert (
+        sql(
+            dsn,
+            """SELECT pg_catalog.obj_description(
+        'public.schema_migrations'::regclass, 'pg_class')""",
+        )
+        == SCHEMA_GENERATION
+    )
 
 
 def owner_refusals(binary, dsn, owner):
     """A current ledger must not bypass the lock or failed owner checks."""
     env = {
-        k: v for k, v in os.environ.items()
+        k: v
+        for k, v in os.environ.items()
         if not k.startswith(("DB_", "MAILCTL_", "TEST_"))
     }
 
@@ -280,19 +295,26 @@ def owner_refusals(binary, dsn, owner):
     sql(dsn, "COMMENT ON TABLE public.schema_migrations IS NULL")
     try:
         for action in ("apply", "provision-roles"):
-            refused(action, "unsupported database schema generation", DB_OWNER_DSN=owner)
+            refused(
+                action, "unsupported database schema generation", DB_OWNER_DSN=owner
+            )
     finally:
         sql(dsn, f"COMMENT ON TABLE public.schema_migrations IS '{SCHEMA_GENERATION}'")
     if len(CATALOG) > 2:
         version = CATALOG[1][0]
         ledger = "public.schema_migrations"
-        saved = sql(dsn, f"SELECT row_to_json(m) FROM {ledger} m WHERE version={version}")
+        saved = sql(
+            dsn, f"SELECT row_to_json(m) FROM {ledger} m WHERE version={version}"
+        )
         sql(dsn, f"DELETE FROM {ledger} WHERE version={version}")
         try:
             refused("apply", "invalid schema ledger", DB_OWNER_DSN=owner)
         finally:
             escaped = saved.replace("'", "''")
-            sql(dsn, f"INSERT INTO {ledger} SELECT * FROM json_populate_record(NULL::{ledger}, '{escaped}')")
+            sql(
+                dsn,
+                f"INSERT INTO {ledger} SELECT * FROM json_populate_record(NULL::{ledger}, '{escaped}')",
+            )
 
 
 def exercise_upgrades(binary, dsn, pending, exercise):
@@ -328,7 +350,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             check_catalog(dsn, CATALOG if rebuild else CATALOG[:-1])
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
-        stamps = "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
+        stamps = (
+            "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
+        )
         before = sql(dsn, stamps)
         exercise(current, owner)
         assert sql(dsn, stamps) == before

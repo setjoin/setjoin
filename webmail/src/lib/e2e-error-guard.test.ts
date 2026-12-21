@@ -207,6 +207,35 @@ describe('e2e fail-closed error guard', () => {
 		expect(() => allowed.assertClean()).not.toThrow();
 	});
 
+	it('counts only unexpected static asset network changes and keeps every fault', () => {
+		const guard = createErrorGuard();
+		const failure = { method: 'GET', errorText: 'net::ERR_NETWORK_CHANGED' };
+		guard.onRequestFailed({ ...failure, url: '/_app/immutable/chunk.js' });
+		expect(() => guard.assertClean()).toThrow(/1 static asset request failed with net::ERR_NETWORK_CHANGED/);
+		guard.onRequestFailed({ ...failure, url: '/theme.css?v=2' });
+		guard.onRequestFailed({ ...failure, url: '/api/session' });
+		guard.onRequestFailed({ ...failure, url: '/other.js', errorText: 'net::ERR_CONNECTION_RESET' });
+
+		expect(guard.getViolations()).toHaveLength(4);
+		expect(() => guard.assertClean({ testPassed: false })).toThrow(
+			/2 static asset requests failed with net::ERR_NETWORK_CHANGED/,
+		);
+		expect(() => guard.assertClean()).toThrow(/other\.js.*ERR_CONNECTION_RESET/);
+	});
+
+	it('does not attribute a connection reset to an expected network change', () => {
+		const guard = createErrorGuard();
+		guard.allow({
+			reason: 'Synthetic network transition',
+			requestFailed: { url: /expected\.js$/, errorText: 'net::ERR_NETWORK_CHANGED' },
+		});
+		guard.onRequestFailed({ method: 'GET', url: '/expected.js', errorText: 'net::ERR_NETWORK_CHANGED' });
+		guard.onRequestFailed({ method: 'GET', url: '/other.js', errorText: 'net::ERR_CONNECTION_RESET' });
+
+		expect(() => guard.assertClean()).toThrow(/ERR_CONNECTION_RESET/);
+		expect(() => guard.assertClean()).not.toThrow(/ERR_NETWORK_CHANGED/);
+	});
+
 	it('filters net::ERR_ABORTED on non-static-asset requests, fails on static-asset aborts and other requestfailed events', () => {
 		const navAbort = createErrorGuard();
 		navAbort.onRequestFailed({

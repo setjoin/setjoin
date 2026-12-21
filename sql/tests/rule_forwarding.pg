@@ -2,6 +2,22 @@
 BEGIN;
 SELECT plan(40);
 
+-- Deliberately fail only the selected synthetic writes in this isolated transaction.
+CREATE FUNCTION pg_temp.refuse_test_forward() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF (TG_OP='INSERT' AND NEW.message_id='<queue-failure@forward.test>')
+       OR (TG_OP='UPDATE' AND NEW.message_id='<late-failure@forward.test>') THEN
+        RAISE EXCEPTION 'synthetic queue rejection';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+-- Install the partitioned-table trigger before the first delivery.
+-- apply_rules sets a transaction-local 1s timeout for later statements.
+-- Creating a trigger on every messages partition is fixture setup.
+CREATE TRIGGER forward_test_category_rejection BEFORE UPDATE OF categories ON messages
+    FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_test_forward();
+
 SELECT mk_account('forward-owner') AS owner_id, mk_account('forward-other') AS other_id \gset
 SELECT email AS owner_email, user_id AS owner_user FROM mailboxes WHERE id = :owner_id \gset
 SELECT email AS other_email FROM mailboxes WHERE id = :other_id \gset
@@ -153,16 +169,6 @@ SELECT results_eq($$SELECT rcpt_addrs[1] FROM outbound_queue WHERE message_id IN
 UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"a@target.test"}},{"type":"discard"}]'
     WHERE id=:forward_rule;
 
--- Deliberately fail only the selected synthetic writes in this isolated transaction.
-CREATE FUNCTION pg_temp.refuse_test_forward() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF (TG_OP='INSERT' AND NEW.message_id='<queue-failure@forward.test>')
-       OR (TG_OP='UPDATE' AND NEW.message_id='<late-failure@forward.test>') THEN
-        RAISE EXCEPTION 'synthetic queue rejection';
-    END IF;
-    RETURN NEW;
-END;
-$$;
 CREATE TRIGGER forward_test_rejection BEFORE INSERT ON outbound_queue
     FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_test_forward();
 SELECT pg_temp.receive(:'owner_email', '<queue-failure@forward.test>') AS rejected \gset
@@ -172,8 +178,6 @@ SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<queue-failure@
     'a rejected queue insert produces no forwarding job');
 
 -- After a valid forward and a body edit, reject a companion category write.
-CREATE TRIGGER forward_test_category_rejection BEFORE UPDATE OF categories ON messages
-    FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_test_forward();
 UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"a@target.test"}},
     {"type":"append_footer","params":{"text":"Temporary footer"}},
     {"type":"categorize","params":{"category":"Forwarded"}},{"type":"discard"}]' WHERE id=:forward_rule;

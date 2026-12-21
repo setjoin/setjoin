@@ -1,14 +1,15 @@
 export const PHASES = ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet'];
 
 function normalizeFile(file) {
-	return String(file).replaceAll('\\', '/').replace(/^\.\//, '');
+	if (typeof file !== 'string') return '';
+	return file.replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
 /**
  * Flatten a Playwright JSON report into per-test records with normalized
  * file paths, status, attempts, duration, and retry-flake flags.
  */
-export function flattenPlaywrightReport(report, { listed = false, allowEmpty = false } = {}) {
+export function flattenPlaywrightReport(report, { listed = false, allowEmpty = false, requireInitialAttempt = false } = {}) {
 	const tests = [];
 	const visit = (suites = []) => {
 		for (const suite of suites) {
@@ -31,12 +32,14 @@ export function flattenPlaywrightReport(report, { listed = false, allowEmpty = f
 								: 'failed';
 					const hadBadAttemptBeforePass =
 						status === 'passed' && attempts.some((attempt) => attempt !== 'passed' && attempt !== 'skipped');
-					const retryFlake = !listed && (results.length > 1 || hadBadAttemptBeforePass);
+					const retryFlake = !listed && (
+						results.length > 1 || hadBadAttemptBeforePass || (requireInitialAttempt && results[0]?.retry !== 0)
+					);
 
 					tests.push({
 						file: normalizeFile(spec.file),
-						line: Number(spec.line ?? 0),
-						column: Number(spec.column ?? 0),
+						line: Number.isSafeInteger(spec.line) ? spec.line : 0,
+						column: Number.isSafeInteger(spec.column) ? spec.column : 0,
 						title: spec.title,
 						project: testCase.projectName ?? testCase.projectId,
 						status,

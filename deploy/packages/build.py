@@ -6,9 +6,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import tomllib
 from pathlib import Path
 
+import tomllib
 from inventory import (
     ASSETS,
     MACHINES,
@@ -58,8 +58,16 @@ def committed_assets(root, commit):
     with tempfile.TemporaryFile() as data:
         subprocess.run(
             [
-                "git", "-C", ROOT, "archive", "--format=tar", commit, "--",
-                *sorted(ASSETS), "sql/dbschema", "sql/reducers",
+                "git",
+                "-C",
+                ROOT,
+                "archive",
+                "--format=tar",
+                commit,
+                "--",
+                *sorted(ASSETS),
+                "sql/dbschema",
+                "sql/reducers",
             ],
             stdout=data,
             check=True,
@@ -120,7 +128,9 @@ def stage(args):
                     install(root, name, stream)
         for path in paths(args.webmail):
             with path.open("rb") as stream:
-                install(root, "webmail/" + path.relative_to(args.webmail).as_posix(), stream)
+                install(
+                    root, "webmail/" + path.relative_to(args.webmail).as_posix(), stream
+                )
         release, advisory = manifest(root, args.arch, commit, version, registry, review)
         # Only run native outputs on the isolated build host. Never probe a download.
         for name, flag in (("setjoind", "--version"), ("mailctl", "version")):

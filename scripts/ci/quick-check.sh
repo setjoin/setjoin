@@ -4,15 +4,15 @@
 #   quick-check.sh run    cargo clippy --all-targets (-D clippy::disallowed_methods; compiler errors & banned methods fail, other lints warn) + cargo test --lib per package, cheap guards, rustfmt on added files
 # Env: LANE_QC_PACKAGES (space-separated override), LANE_QC_TESTS (extra test name filters; option-like args rejected, zero executed tests = FAIL), LANE_QC_OUT (artifact dir).
 set -uo pipefail
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$ROOT"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)" || exit 2
+cd "$ROOT" || exit 2
 OUT="${LANE_QC_OUT:-$ROOT/lane-artifacts}"
-mkdir -p "$OUT"
+mkdir -p "$OUT" || exit 1
 BASE="${LANE_QC_BASE:-origin/main}"
 
 plan() {
   if [ -n "${LANE_QC_PACKAGES:-}" ]; then
-    printf '%s\n' $LANE_QC_PACKAGES > "$OUT/packages.txt"
+    printf '%s\n' $LANE_QC_PACKAGES > "$OUT/packages.txt" || return 1
     return 0
   fi
   git diff --name-only "$BASE...HEAD" > "$OUT/changed.txt" || { echo "quick-check plan: git diff failed" >&2; exit 1; }
@@ -33,10 +33,15 @@ print("\n".join(sorted(hit)))
 
 SUMMARY="$OUT/summary.md"
 FAILED=0
-: > "$SUMMARY"
+: > "$SUMMARY" || exit 1
 step() { # name cmd...
   local name="$1"; shift
-  local log="$OUT/log-$(printf '%s' "$name" | tr -c 'A-Za-z0-9' '_').txt"
+  local log
+  log="$OUT/log-$(printf '%s' "$name" | tr -c 'A-Za-z0-9' '_').txt" || {
+    FAILED=1
+    echo "- FAIL: cannot name log for $name" >> "$SUMMARY"
+    return 1
+  }
   if "$@" > "$log" 2>&1; then
     echo "- PASS: $name" >> "$SUMMARY"
   else
@@ -50,7 +55,7 @@ step() { # name cmd...
 skip() { echo "- SKIP: $1 ($2)" >> "$SUMMARY"; }
 
 run() {
-  plan
+  plan || return 1
   mapfile -t pkgs < <(grep -v '^$' "$OUT/packages.txt" 2>/dev/null || true)
   if [ "${#pkgs[@]}" -eq 0 ]; then
     skip "cargo check/test" "no Rust workspace package changed"
@@ -90,7 +95,7 @@ run() {
 }
 
 case "${1:-run}" in
-  plan) plan; cat "$OUT/packages.txt" ;;
+  plan) plan && cat "$OUT/packages.txt" ;;
   run) run ;;
   *) echo "usage: $0 plan|run" >&2; exit 2 ;;
 esac

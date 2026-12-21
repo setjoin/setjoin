@@ -164,7 +164,9 @@ def verify(case, got):
         import tomllib
 
         manifest = tomllib.loads((DOCS.parents[2] / "Cargo.toml").read_text())
-        return check(got, out=f"mailctl {manifest['workspace']['package']['version']}\n")
+        return check(
+            got, out=f"mailctl {manifest['workspace']['package']['version']}\n"
+        )
     if args[0] not in ("login", "logout") and (
         len(args) < 2 or args[1] in {"--help", "help", "-h"}
     ):

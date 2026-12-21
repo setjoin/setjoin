@@ -5,7 +5,7 @@
 # "connection refused" 200 lines into pg_prove.
 #
 # It checks, in order:
-#   1. Toolchain binaries:  go, node, npm, psql, pg_prove  (+ optional: weed)
+#   1. Toolchain binaries:  cargo, node, npm, psql, pg_prove  (+ optional: weed)
 #   2. The DIRECT Postgres (DB_DIRECT_DSN / 127.0.0.1:5432) — the connection the
 #      test suite and LISTEN/NOTIFY use.
 #   3. The PgBouncer pool (DB_DSN) — checked only if it differs from the direct
@@ -13,7 +13,7 @@
 #      a real deploy points DB_DSN at :6432).
 #   4. The mailserver_test database exists AND has the V001 baseline loaded
 #      (MAX(version) ≥ 1) — hint: bash scripts/load-test-schema.sh.
-#   5. SeaweedFS / S3 — OPTIONAL for the test+build path (the pgTAP + Go suites
+#   5. SeaweedFS / S3 — OPTIONAL for the test+build path (pgTAP and the offline Rust tests
 #      don't need it); checked only when S3_ENDPOINT is set, and a failure is a
 #      WARNING, not fatal.
 #
@@ -25,8 +25,6 @@
 #   bash scripts/deploy/preflight.sh --tools   # toolchain binaries only (no services)
 # ──────────────────────────────────────────────────────────────────────────
 set -uo pipefail
-
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # ── Connection defaults (match scripts/test.sh + reload-reducers.sh) ─────────
 DB_HOST="${DB_HOST:-127.0.0.1}"
@@ -91,7 +89,7 @@ else
 fi
 
 # weed (SeaweedFS) is only needed to run the LIVE server (setup-test-env.sh),
-# never for the pgTAP/Go suite — so it is informational only.
+# not for pgTAP or offline Rust tests. Its absence is informational.
 if command -v weed >/dev/null 2>&1; then
   ok "weed (SeaweedFS) — present (needed only for the live dev server)"
 else
@@ -124,7 +122,7 @@ fi
 if psql "$DIRECT_DSN" -tAc 'SELECT 1' >/dev/null 2>&1; then
   ok "direct Postgres reachable ($DB_HOST:$DB_PORT as $DB_USER)"
 else
-  err "direct Postgres NOT reachable at $DB_HOST:$DB_PORT (DSN: ${DB_DIRECT_DSN:-<default>})
+  err "direct Postgres NOT reachable (check DB_DIRECT_DSN or DB_HOST and DB_PORT)
        → Start PostgreSQL and ensure role '$DB_USER' exists:
          createuser -s $DB_USER        # or: CREATE ROLE $DB_USER LOGIN SUPERUSER;
        → On macOS (Homebrew):  brew services start postgresql@18
@@ -136,7 +134,7 @@ if [ "$POOL_DSN" != "$DIRECT_DSN" ]; then
   if psql "$POOL_DSN" -tAc 'SELECT 1' >/dev/null 2>&1; then
     ok "PgBouncer pool reachable (DB_DSN)"
   else
-    err "PgBouncer pool NOT reachable (DB_DSN: $DB_DSN)
+    err "PgBouncer pool NOT reachable (check DB_DSN)
        → Start PgBouncer (it fronts Postgres for query traffic; the direct DSN is LISTEN/NOTIFY-only)."
   fi
 else
@@ -164,12 +162,12 @@ fi
 # ── 5. SeaweedFS / S3 (optional for the test path) ───────────────────────────
 if [ -n "${S3_ENDPOINT:-}" ]; then
   if command -v curl >/dev/null 2>&1 && curl -s -o /dev/null --max-time 3 "http://${S3_ENDPOINT}/" 2>/dev/null; then
-    ok "S3/SeaweedFS reachable at ${S3_ENDPOINT}"
+    ok "S3/SeaweedFS reachable"
   else
-    warn "S3 endpoint ${S3_ENDPOINT} not reachable — fine for pgTAP/Go tests; needed for the live server / blob handling"
+    warn "S3 endpoint not reachable. Check S3_ENDPOINT before running the live server or handling blobs."
   fi
 else
-  ok "S3/SeaweedFS: not configured (optional — the pgTAP + Go test suites do not need it)"
+  ok "S3/SeaweedFS is optional for pgTAP and offline Rust tests. S3_ENDPOINT is unset."
 fi
 
 # ── Verdict ──────────────────────────────────────────────────────────────────

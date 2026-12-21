@@ -114,9 +114,11 @@ DB_DIRECT_OWNER_DSN=postgres://mail:<temporary-password>@127.0.0.1:5432/mailserv
 ```
 
 The installer creates the roles and replaces the temporary direct credential
-with a dedicated owner login. Retire the bootstrap administrator after setup.
-On a reinstall check the first prompt still points at PgBouncer, because the
-saved owner credentials point directly at PostgreSQL.
+with a dedicated owner login. Record the bootstrap role name for
+[restore](RESTORE_REHEARSAL.md#match-the-bootstrap-role). Retire its login
+and temporary privileges after setup. Keep the role while default grants
+reference it. On a reinstall check the first prompt still points at
+PgBouncer, because the saved owner credentials point directly at PostgreSQL.
 
 ## 3. Provision local SeaweedFS
 

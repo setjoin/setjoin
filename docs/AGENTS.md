@@ -26,7 +26,7 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - Feature matrix: `features.md`
 - Product positioning and claim gates: `product-positioning.md`
 - [Schema lineage](guides/SCHEMA_BASELINE.md), [package operations](DOX.md#package-operations) and [upgrade procedures](guides/UPGRADE.md)
-- [Package recovery, shutdown evidence and approval retention](guides/UPGRADE_RECOVERY.md) and [restore proof](guides/RESTORE_REHEARSAL.md). Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use `mailctl backup`, verified restore and coordinated PostgreSQL WAL/PITR.
+- [Package recovery, shutdown evidence and approval retention](guides/UPGRADE_RECOVERY.md) and [restore proof](guides/RESTORE_REHEARSAL.md), including [bootstrap role matching](guides/RESTORE_REHEARSAL.md#match-the-bootstrap-role). Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use `mailctl backup`, verified restore and coordinated PostgreSQL WAL/PITR.
 - [Mail rules and preview limits](ref/RULES.md#preview-a-personal-rule)
 - Reducer errors: `reducer-error-codes.md`
 - Database security: `standards/DATABASE_SECURITY.md`
@@ -40,10 +40,10 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - Push ECIES wire contract: `standards/PUSH_ECIES_CONTRACT.md`
 - Agent skills (GitHub issue tracker, triage labels, domain docs): `agents/skills.md`
 - Agent governance, harness context/feedback, planning pipeline, skill maintenance, and subagent workflow: `agents/subagent-workflow.md` (cold prompt-heuristic ledger: `agents/harness-ledger.md`)
-- [First Core GA wave owners](agents/PROGRAM_STATUS.md#first-core-ga) and [decisions](README.md#decisions), including both ARCH-012 records and migrated issue numbers
+- [First Core GA wave owners](agents/PROGRAM_STATUS.md#first-core-ga), [W6 evidence](verification/2026-12-20-first-core-ga-w6.md) and [decisions](README.md#decisions), including both ARCH-012 records and migrated issue numbers
 - [Server build profiles](../.github/CI-RUNNERS.md#first-core-ga-server-builds) and [cross-architecture evidence](compliance/XINCHUANG.md#6-ci-pipeline)
-- Verification command catalog: `guides/VERIFICATION_COMMANDS.md`
-- Execution/cleanup: `guides/TASK_EXECUTION_AND_CLEANUP.md`
+- [Verification commands](guides/VERIFICATION_COMMANDS.md) and [nightly browser evidence](DOX.md#nightly-browser-evidence)
+- [Execution and cleanup](guides/TASK_EXECUTION_AND_CLEANUP.md), [WSL checks](guides/TASK_EXECUTION_AND_CLEANUP.md#local-wsl-checks) and [local review preflight](guides/TASK_EXECUTION_AND_CLEANUP.md#prepare-a-review-brief)
 
 Protocol work must read the matching `ref/protocols/*.md` and raw RFC before code changes. Do not rely on model memory for normative protocol behavior.
 

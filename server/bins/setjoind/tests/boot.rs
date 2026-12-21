@@ -60,6 +60,43 @@ async fn unbaselined_database_refuses_boot_before_listening() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn readiness_rejects_missing_or_invalid_child_listener_reports() {
+    use crate::host_fixture::child_http_response;
+    use std::io::ErrorKind::{InvalidData, TimedOut, UnexpectedEof};
+    use std::time::Duration;
+
+    let pid = std::process::id();
+    let limit = Duration::from_secs(5);
+    for (output, expected) in [
+        ("", UnexpectedEof),
+        (
+            "setjoind: auth listening on 127.0.0.1:1234\n",
+            UnexpectedEof,
+        ),
+        ("setjoind: listening on invalid\n", InvalidData),
+        ("setjoind: listening on 127.0.0.1:0\n", InvalidData),
+        ("setjoind: listening on 192.0.2.1:8080\n", InvalidData),
+    ] {
+        let err = child_http_response(pid, &mut output.as_bytes(), "/health", limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), expected);
+    }
+
+    let large = "x".repeat(64 * 1024 + 1);
+    let err = child_http_response(pid, &mut large.as_bytes(), "/health", limit)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), InvalidData);
+
+    let (mut reader, _silent) = tokio::io::duplex(64);
+    let err = child_http_response(pid, &mut reader, "/health", limit)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), TimedOut);
+}
+
 #[tokio::test]
 async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_app_worker_dsns() {
     let Some(owner_dsn) = dsn() else {
@@ -225,12 +262,19 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
 
     // 7. Clean DB_APP_DSN + DB_WORKER_DSN passes native-RLS preflight and binds
     //    its HTTP listener (`/_gateway/healthz` -> 200 ok).
-    let cfg_path = std::env::temp_dir().join(format!("gw-boot-547-{}.env", std::process::id()));
-    std::fs::write(&cfg_path, "gw boot 547 fixture\n").unwrap();
+    let mut config = tempfile::Builder::new()
+        .prefix("gw-boot-547-")
+        .suffix(".env")
+        .tempfile()
+        .unwrap();
+    std::io::Write::write_all(&mut config, b"gw boot 547 fixture\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        config
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
     }
     let s3_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let s3_addr = s3_listener.local_addr().unwrap();
@@ -267,66 +311,73 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
         }
     });
 
-    let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen_addr = reserve.local_addr().unwrap();
-    drop(reserve);
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
-        .arg("--subsystems=http")
-        .env_clear()
-        .envs(setjoin_conformance::coverage_env())
-        .env("DB_DSN", &app_dsn)
-        .env("DB_DIRECT_DSN", &app_dsn)
-        .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_ENCRYPTION_KEY", "22".repeat(32))
-        .env("CONFIG_PATH", &cfg_path)
-        .env("GATEWAY_LISTEN", listen_addr.to_string())
-        .env("NETWORK_MODE", "airgap")
-        .env("MINIO_ENDPOINT", s3_addr.to_string())
-        .env("S3_ACCESS_KEY", "test")
-        .env("S3_SECRET_KEY", "test")
-        .kill_on_drop(true)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    // Let the child bind once. No parent reservation is closed before startup.
+    let probe: std::io::Result<_> = async {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=http")
+            .env_clear()
+            .envs(setjoin_conformance::coverage_env())
+            .env("DB_DSN", &app_dsn)
+            .env("DB_DIRECT_DSN", &app_dsn)
+            .env("DB_WORKER_DSN", &worker_dsn)
+            .env("DB_ENCRYPTION_KEY", "22".repeat(32))
+            .env("CONFIG_PATH", config.path())
+            .env("GATEWAY_LISTEN", "127.0.0.1:0")
+            .env("NETWORK_MODE", "airgap")
+            .env("MINIO_ENDPOINT", s3_addr.to_string())
+            .env("S3_ACCESS_KEY", "test")
+            .env("S3_SECRET_KEY", "test")
+            .kill_on_drop(true)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
 
-    let mut ready = false;
-    for _ in 0..100 {
-        if let Ok(mut stream) = tokio::net::TcpStream::connect(listen_addr).await {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            stream
-                .write_all(
-                    b"GET /_gateway/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            let mut resp = Vec::new();
-            stream.read_to_end(&mut resp).await.unwrap();
-            assert!(
-                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"),
-                "{}",
-                String::from_utf8_lossy(&resp)
-            );
-            ready = true;
-            break;
+        let result: std::io::Result<_> = async {
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("missing gateway PID"))?;
+            let stderr = child
+                .stderr
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("missing gateway stderr"))?;
+            let limit = std::time::Duration::from_secs(5);
+            let response =
+                crate::host_fixture::child_http_response(pid, stderr, "/_gateway/healthz", limit)
+                    .await?;
+            // The parent's S3 peer also serves HTTP 200. Neither a plausible
+            // log line nor that response may stand in for this gateway.
+            let foreign = format!("setjoind: listening on {s3_addr}\n");
+            let rejected = crate::host_fixture::child_http_response(
+                pid,
+                &mut foreign.as_bytes(),
+                "/_gateway/healthz",
+                limit,
+            )
+            .await;
+            Ok((response, rejected))
         }
-        if let Some(status) = child.try_wait().unwrap() {
-            let out = child.wait_with_output().await.unwrap();
-            panic!(
-                "gateway exited unexpectedly with {status}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        .await;
+        // kill().await also reaps the child. Keep the startup error when
+        // the probe and teardown both fail.
+        let stopped = child.kill().await;
+        if result.is_err() && stopped.is_err() {
+            eprintln!("gateway cleanup also failed");
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let response = result?;
+        stopped?;
+        Ok(response)
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    .await;
     s3_stop.store(true, std::sync::atomic::Ordering::Release);
-    let _ = s3_thread.join();
-    let _ = std::fs::remove_file(&cfg_path);
-    assert!(
-        ready,
-        "clean gateway on DB_APP_DSN + DB_WORKER_DSN never became ready"
+    s3_thread.join().expect("join boot S3 peer");
+    drop(config);
+
+    let ((status, body), rejected) = probe.expect("gateway on app and worker connections");
+    assert_eq!(status, hyper::StatusCode::OK);
+    assert_eq!(body, "ok\n");
+    assert_eq!(
+        rejected.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
     );
 
     drop(client);

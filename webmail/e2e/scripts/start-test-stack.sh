@@ -16,9 +16,6 @@ LIVEKIT_PORT="${E2E_LIVEKIT_PORT:-7880}"
 LIVEKIT_TCP_PORT="${E2E_LIVEKIT_TCP_PORT:-7881}"
 LIVEKIT_RTC_PORT_START="${E2E_LIVEKIT_RTC_PORT_START:-50000}"
 LIVEKIT_RTC_PORT_END="${E2E_LIVEKIT_RTC_PORT_END:-50010}"
-S3_MASTER_PORT="${E2E_S3_MASTER_PORT:-$((S3_PORT + 533))}"
-S3_VOLUME_PORT="${E2E_S3_VOLUME_PORT:-$((S3_PORT + 540))}"
-S3_FILER_PORT="${E2E_S3_FILER_PORT:-$((S3_PORT + 550))}"
 DB_NAME="${E2E_DB_NAME:-mailserver_e2e}"
 # Opt-in rehearsal seam (E2E_GATEWAY_FLIP_DIR): when set to a directory, the
 # stack watches it for flip-request.json ({"websiteDir": "..."} ) after initial
@@ -39,11 +36,6 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # resets.
 source "$ROOT/scripts/ci/e2e-test-db-guard.sh"
 e2e_validate_test_db || exit $?
-INSTANCE_DIR="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${GATEWAY_PORT}"
-CONTROL_SOCKET="${E2E_CONTROL_SOCKET:-$INSTANCE_DIR/control.sock}"
-GATEWAY_BIN="${INSTANCE_DIR}/setjoind"
-MAILCTL_BIN="${INSTANCE_DIR}/mailctl"
-LIVEKIT_CONTAINER="setjoin-e2e-livekit-${GATEWAY_PORT}"
 LIVEKIT_MODE="${E2E_MEET_LIVE:-0}"
 if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
     # The ordinary matrix exercises the Meet page with its feature switch
@@ -58,6 +50,32 @@ if [ "$LIVEKIT_MODE" = "1" ]; then
     GATEWAY_LIVEKIT_API_SECRET="${LIVEKIT_API_SECRET:-e2e-livekit-secret-at-least-32-characters}"
     GATEWAY_LIVEKIT_URL="${LIVEKIT_URL:-ws://127.0.0.1:${LIVEKIT_PORT}}"
 fi
+# The storage service binds four HTTP ports and four matching gRPC ports.
+# Check every address before arithmetic on overrides or a destructive DB load.
+if ! [[ "$S3_PORT" =~ ^[1-9][0-9]{3,4}$ ]]; then
+    echo "ERROR: invalid S3 port" >&2
+    exit 2
+fi
+S3_MASTER_PORT="${E2E_S3_MASTER_PORT:-$((S3_PORT + 533))}"
+S3_VOLUME_PORT="${E2E_S3_VOLUME_PORT:-$((S3_PORT + 540))}"
+S3_FILER_PORT="${E2E_S3_FILER_PORT:-$((S3_PORT + 550))}"
+tcp=("$GATEWAY_PORT" "$SMTP_INBOUND_PORT" "$SMTP_SUBMISSION_PORT" "$IMAP_PORT")
+rtc=()
+if [ -n "$FLIP_DIR" ]; then tcp+=("$AUTH_PORT"); fi
+if [ "$LIVEKIT_MODE" = "1" ]; then
+    tcp+=("$LIVEKIT_PORT" "$LIVEKIT_TCP_PORT")
+    rtc=(--rtc "$LIVEKIT_RTC_PORT_START" "$LIVEKIT_RTC_PORT_END")
+fi
+python3 "$ROOT/webmail/e2e/scripts/check-stack-ports.py" \
+    --storage "$S3_PORT" "$S3_MASTER_PORT" "$S3_VOLUME_PORT" "$S3_FILER_PORT" \
+    --tcp "${tcp[@]}" "${rtc[@]}"
+command -v lsof >/dev/null || { echo "ERROR: lsof required to verify E2E listener ownership" >&2; exit 1; }
+
+INSTANCE_DIR="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${GATEWAY_PORT}"
+CONTROL_SOCKET="${E2E_CONTROL_SOCKET:-$INSTANCE_DIR/control.sock}"
+GATEWAY_BIN="${INSTANCE_DIR}/setjoind"
+MAILCTL_BIN="${INSTANCE_DIR}/mailctl"
+LIVEKIT_CONTAINER="setjoin-e2e-livekit-${GATEWAY_PORT}"
 # The instance dir sits at a predictable shared-/tmp path, so it is proven
 # ours before anything (built binaries, control socket, logs) is written into
 # it or executed from it: never a symlink, always a directory owned by the
@@ -88,17 +106,6 @@ if ! mkdir -m 0700 "$INSTANCE_DIR" 2>/dev/null; then
     chmod 0700 "$INSTANCE_DIR"
 fi
 
-# ── Reap a prior run's children (zombie reaper) ──
-# TaskStop / Ctrl-C can SIGKILL this wrapper before the EXIT trap fires, leaving
-# an instance's gateway, authserver, and weed children alive on its ports.
-# The next run's gateway then panics on bind and tests hit the stale instance.
-# Reap only processes holding THIS instance's requested ports. Isolated stacks
-# (for example onboarding beside the ordinary browser suite) must coexist.
-# SIGKILL (not SIGTERM): these are ephemeral test processes AND the gateway's
-# graceful shutdown outlives a fixed `sleep 1` (measured: it survives SIGTERM+1s
-# and keeps holding :8080), which is exactly what made the next run panic on bind.
-# After signalling, POLL each port until the OS actually releases it rather than
-# guessing with a fixed sleep — and fail loud if a NON-e2e process squats the port.
 if [ "$LIVEKIT_MODE" = "1" ]; then
     command -v docker >/dev/null 2>&1 || { echo "ERROR: The complete browser and live Meet stacks require Docker"; exit 1; }
     if docker container inspect "$LIVEKIT_CONTAINER" >/dev/null 2>&1; then
@@ -107,30 +114,105 @@ if [ "$LIVEKIT_MODE" = "1" ]; then
     fi
 fi
 
-PORTS=("$GATEWAY_PORT" "$S3_PORT" "$S3_MASTER_PORT" "$S3_VOLUME_PORT" "$S3_FILER_PORT" "$SMTP_INBOUND_PORT" "$SMTP_SUBMISSION_PORT" "$IMAP_PORT")
-if [ -n "$FLIP_DIR" ]; then
-    PORTS+=("$AUTH_PORT")
+# Block a second launch for this instance before any database reset. The
+# private run directory and immutable container ID also identify our cleanup.
+RUN_DIR="$INSTANCE_DIR/running"
+if ! mkdir -m 0700 "$RUN_DIR"; then
+    echo "ERROR: E2E instance busy or interrupted. Inspect $RUN_DIR before retrying." >&2
+    exit 1
 fi
-if [ "$LIVEKIT_MODE" = "1" ]; then
-    PORTS+=("$LIVEKIT_PORT" "$LIVEKIT_TCP_PORT")
-fi
-for port in "${PORTS[@]}"; do
-    for _ in $(seq 1 20); do
-        holder=$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -1)
-        [ -z "$holder" ] && break
-        # A reaped e2e binary that hasn't released the socket yet → keep waiting;
-        # anything else on the port is a real conflict we must not silently clobber.
-        cmd=$(ps -o command= -p "$holder" 2>/dev/null || true)
-        case "$cmd" in
-            "$GATEWAY_BIN --subsystems="*|*weed\ server\ -dir=/tmp/e2e-weed.*) kill -9 "$holder" 2>/dev/null || true ;;
-            *) echo "ERROR: port :$port held by a non-e2e process (pid $holder: $cmd) — free it or stop that process"; exit 1 ;;
-        esac
-        sleep 0.5
-    done
-    if lsof -tiTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-        echo "ERROR: port :$port still in use after reaping — cannot start a clean stack"; exit 1
+file_id() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1"; }
+RUN_ID=$(file_id "$RUN_DIR")
+WEED_PID=""
+AUTH_PID=""
+GW_PID=""
+LIVEKIT_ID=""
+SOCKET_ID=""
+
+own_child() {
+    local parent
+    [ -n "$1" ] && parent=$(ps -o ppid= -p "$1" 2>/dev/null) &&
+        [ "${parent// /}" = "$$" ] && jobs -p | grep -Fxq "$1"
+}
+
+# Onboarding may use a custom Unix socket outside the private run directory.
+# Record the file identity while the new gateway owns the listener.
+remember_control_socket() {
+    if [ "${E2E_SKIP_SEED:-0}" != 1 ] || [ "${E2E_STACK_NOTIFY:-0}" != 1 ] ||
+        [ -z "${E2E_CONTROL_SOCKET:-}" ] || [ ! -S "$CONTROL_SOCKET" ]; then return 0; fi
+    [ ! -L "$CONTROL_SOCKET" ] && [ -O "$CONTROL_SOCKET" ] && own_child "$GW_PID" || return 1
+    local identity
+    identity=$(file_id "$CONTROL_SOCKET") || return 1
+    lsof -nP -a -p "$GW_PID" -U -Fn 2>/dev/null |
+        grep -Fx -e "n$CONTROL_SOCKET" -e "n$CONTROL_SOCKET type=STREAM" >/dev/null || return 1
+    SOCKET_ID=$identity
+}
+
+stop_livekit() {
+    # A failed docker run may still have created a container and written its ID.
+    if [ ! -e "$RUN_DIR/livekit.cid" ]; then
+        # Bash 5.2 can carry the original EXIT status through a bare return.
+        [ -z "$LIVEKIT_ID" ] || return 1
+        return 0
     fi
-done
+    local id
+    id=$(cat "$RUN_DIR/livekit.cid") || return 1
+    [[ "$id" =~ ^[a-f0-9]{64}$ && "${LIVEKIT_ID:-$id}" = "$id" ]] || return 1
+    python3 - "$id" "$RUN_ID" <<'PY'
+import subprocess, sys
+
+cid, owner = sys.argv[1:]
+label = '{{index .Config.Labels "org.setjoin.instance"}}'
+actual = subprocess.check_output(["docker", "inspect", "--format", label, cid], text=True, timeout=3)
+if actual.strip() != owner:
+    sys.exit("LiveKit ownership mismatch")
+subprocess.run(["docker", "stop", "-t", "2", cid], check=True, timeout=6, stdout=subprocess.DEVNULL)
+PY
+}
+
+cleanup() {
+    local status=$? pid failed=0
+    trap - EXIT
+    trap '' INT TERM
+    echo "[e2e] Shutting down services..."
+    if [ -z "$SOCKET_ID" ] && [ -n "$GW_PID" ]; then remember_control_socket || failed=1; fi
+    for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
+        if own_child "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
+    done
+    for _ in {1..20}; do
+        if ! own_child "$GW_PID" && ! own_child "$AUTH_PID" && ! own_child "$WEED_PID"; then break; fi
+        sleep 0.25
+    done
+    for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
+        if own_child "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+        if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || true; fi
+    done
+    if [ -n "$SOCKET_ID" ] && { [ -e "$CONTROL_SOCKET" ] || [ -L "$CONTROL_SOCKET" ]; }; then
+        if [ -S "$CONTROL_SOCKET" ] && [ ! -L "$CONTROL_SOCKET" ] &&
+            [ "$(file_id "$CONTROL_SOCKET")" = "$SOCKET_ID" ]; then
+            rm -- "$CONTROL_SOCKET" || failed=1
+        else
+            echo "ERROR: control socket replaced during shutdown, leaving it intact" >&2
+            failed=1
+        fi
+    fi
+    if [ -L "$RUN_DIR" ] || [ "$(file_id "$RUN_DIR")" != "$RUN_ID" ]; then
+        failed=1
+    else
+        stop_livekit || failed=1
+        if [ "$failed" = 0 ]; then rm -rf -- "$RUN_DIR" || failed=1; fi
+    fi
+    if [ "$failed" != 0 ]; then
+        echo "ERROR: cleanup incomplete. Inspect $RUN_DIR." >&2
+        if [ "$status" = 0 ]; then status=1; fi
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 0' TERM
+WEED_DIR=$(mktemp -d "$RUN_DIR/weed.XXXXXX")
+printf '%s\n' "$$" >"$RUN_DIR/supervisor.pid"
 
 export PGHOST="${E2E_PGHOST:-127.0.0.1}"
 export PGPORT="${E2E_PGPORT:-5432}"
@@ -176,43 +258,6 @@ WORKER_DSN="postgres://setjoin_worker:e2e-worker@${PGHOST}:${PGPORT}/${DB_NAME}?
 # S3_ACCESS_KEY / S3_SECRET_KEY in the operator's environment must never be
 # silently imported into this stack (and its bootstrap/log files).
 ENC_KEY="${E2E_DB_ENCRYPTION_KEY:-e2e-encryption-key-32-characters}"
-WEED_DIR="$(mktemp -d /tmp/e2e-weed.XXXXXX)"
-WEED_PID=""
-AUTH_PID=""
-GW_PID=""
-LIVEKIT_ID=""
-
-# Install cleanup before starting the first child. LiveKit/Docker or binary
-# build failures must not strand SeaweedFS and poison the next isolated run.
-cleanup() {
-    echo "[e2e] Shutting down services..."
-    if [ -n "$LIVEKIT_ID" ]; then
-        docker stop "$LIVEKIT_ID" >/dev/null 2>&1 || true
-    fi
-    for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
-        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
-    done
-    for _ in $(seq 1 20); do
-        alive=0
-        for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then alive=1; fi
-        done
-        [ "$alive" = "0" ] && break
-        sleep 0.25
-    done
-    for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            kill -9 "$pid" 2>/dev/null || true
-        fi
-    done
-    for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
-        [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
-    done
-    rm -rf "$WEED_DIR" 2>/dev/null || true
-    echo "[e2e] Done."
-}
-trap cleanup EXIT
-
 # ── PostgreSQL check (must be running already) ──
 if ! pg_isready -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" >/dev/null 2>&1; then
     echo "ERROR: PostgreSQL not reachable at ${PGHOST}:${PGPORT}"; exit 1
@@ -306,22 +351,50 @@ cat > "$S3_CONFIG" <<'JSON'
 } ] }
 JSON
 echo "[e2e] Starting SeaweedFS S3 on :${S3_PORT}..."
-weed server -dir="$WEED_DIR" -ip=127.0.0.1 -s3 -s3.port="$S3_PORT" -s3.config="$S3_CONFIG" \
-    -s3.port.iceberg=0 \
+weed server -dir="$WEED_DIR" -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3 -s3.port="$S3_PORT" -s3.config="$S3_CONFIG" \
+    -s3.port.iceberg=0 -s3.port.lance=0 \
     -master.port="$S3_MASTER_PORT" -volume.port="$S3_VOLUME_PORT" -filer.port="$S3_FILER_PORT" -metricsPort=0 \
     >"${INSTANCE_DIR}/weed.log" 2>&1 &
 WEED_PID=$!
-for i in $(seq 1 30); do
-    curl -s "http://127.0.0.1:${S3_PORT}" >/dev/null 2>&1 && break
+owns_listener() {
+    own_child "$1" && lsof -nP -a -p "$1" -iTCP:"$2" -sTCP:LISTEN -t 2>/dev/null | grep -Fxq "$1"
+}
+for _ in {1..30}; do
+    if ! own_child "$WEED_PID"; then
+        echo "ERROR: SeaweedFS exited during startup. Inspect $INSTANCE_DIR/weed.log." >&2
+        exit 1
+    fi
+    if curl --noproxy '*' -s --max-time 1 "http://127.0.0.1:$S3_PORT" >/dev/null; then break; fi
     sleep 1
 done
-# Pre-create the blob bucket (weed shell; harmless if the gateway also ensures it).
-echo "s3.bucket.create -name mailblobs" | weed shell -master="127.0.0.1:${S3_MASTER_PORT}" >/dev/null 2>&1 || true
+for port in "$S3_PORT" "$S3_MASTER_PORT" "$S3_VOLUME_PORT" "$S3_FILER_PORT"; do
+    for listener in "$port" "$((port + 10000))"; do
+        if ! owns_listener "$WEED_PID" "$listener"; then
+            echo "ERROR: SeaweedFS did not bind TCP $listener. Inspect $INSTANCE_DIR/weed.log." >&2
+            exit 1
+        fi
+    done
+done
+curl --noproxy '*' -s --max-time 2 "http://127.0.0.1:$S3_PORT" >/dev/null || {
+    echo "ERROR: SeaweedFS S3 readiness timed out" >&2
+    exit 1
+}
+# The default S3 base can return HTTP 403 before bucket creation.
+python3 - "$S3_MASTER_PORT" <<'PY'
+import subprocess, sys
+subprocess.run(
+    ["weed", "shell", "-master=127.0.0.1:" + sys.argv[1]],
+    input=b"s3.bucket.create -name mailblobs\n",
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True,
+)
+PY
 echo "[e2e] SeaweedFS PID: $WEED_PID"
 
 if [ "$LIVEKIT_MODE" = "1" ]; then
     echo "[e2e] Starting LiveKit SFU on :${LIVEKIT_PORT}..."
     LIVEKIT_ID="$(docker run --rm -d --name "$LIVEKIT_CONTAINER" \
+        --cidfile "$RUN_DIR/livekit.cid" --label "org.setjoin.instance=$RUN_ID" \
+        --label "org.setjoin.task=${E2E_TASK_ID:-$LIVEKIT_CONTAINER}" \
         -p "127.0.0.1:${LIVEKIT_PORT}:7880" \
         -p "127.0.0.1:${LIVEKIT_TCP_PORT}:7881" \
         -p "127.0.0.1:${LIVEKIT_RTC_PORT_START}-${LIVEKIT_RTC_PORT_END}:50000-50010/udp" \
@@ -448,9 +521,15 @@ launch_gateway
 echo "[e2e] Waiting for services to be ready..."
 ready=0
 for i in $(seq 1 60); do
-    if { [ -z "$AUTH_PID" ] || curl -fsS "http://127.0.0.1:${AUTH_PORT}/ready" >/dev/null 2>&1; } && \
-       curl -fsS "http://127.0.0.1:${GATEWAY_PORT}/.well-known/jwks.json" >/dev/null 2>&1 && \
-       curl -fsS "http://localhost:${GATEWAY_PORT}/health" >/dev/null 2>&1; then
+    if { [ -z "$AUTH_PID" ] || curl -fsS --max-time 2 "http://127.0.0.1:${AUTH_PORT}/ready" >/dev/null 2>&1; } && \
+       curl -fsS --max-time 2 "http://127.0.0.1:${GATEWAY_PORT}/.well-known/jwks.json" >/dev/null 2>&1 && \
+       curl -fsS --max-time 2 "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1; then
+        if ! owns_listener "$WEED_PID" "$S3_PORT" || ! owns_listener "$GW_PID" "$GATEWAY_PORT" ||
+            { [ -n "$AUTH_PID" ] && ! owns_listener "$AUTH_PID" "$AUTH_PORT"; }; then
+            echo "ERROR: expected E2E listener is not owned by the launched process" >&2
+            exit 1
+        fi
+        remember_control_socket || { echo "ERROR: cannot confirm control socket ownership" >&2; exit 1; }
         echo "[e2e] All services ready after ${i}s"
         ready=1
         break
@@ -466,6 +545,9 @@ if [ "$ready" -ne 1 ]; then
     exit 1
 fi
 
+if [ "${E2E_STACK_NOTIFY:-0}" = 1 ]; then
+    printf '%s\n' "$$" >&3
+fi
 echo "[e2e] Services running. Press Ctrl+C to stop."
 watch_gateway_flips() {
     while true; do

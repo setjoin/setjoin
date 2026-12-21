@@ -37,6 +37,23 @@ peer calls. The [fixture contract](../../tests/conformance/DOX.md) describes
 how to derive expected results from independent data. Some test targets
 retain historical names ending in `_recorded` or `_oracle`.
 
+In the [boot](tests/boot.rs) and [mail worker](tests/mail_workers_startup.rs)
+process tests, let the child bind `127.0.0.1:0`. The
+[HTTP probe](tests/common/host_fixture.rs) reads the bound address from
+that child's stderr. The probe requires Linux procfs and fails if it
+cannot confirm socket ownership. It checks the child's listening socket
+before and after connecting, then sends a request on that stream.
+The negative control supplies the parent process's S3 address. The probe
+must reject it before sending any request, even though that peer can also
+answer HTTP 200.
+
+The boot probe requires HTTP 200 and the exact `ok` line at
+`/_gateway/healthz` within five seconds. Each worker selection must answer
+`/health` within fifteen seconds. HTTP 503 reports a degraded dependency
+and still proves the selected host answered. Only HTTP 200 and 503 are
+valid for this worker probe. Both deadlines include address discovery and
+the complete response.
+
 The `approvals_startup` case in `suite_misc` exercises split HTTP and worker
 startup, key separation, refused credentials and executable route dispatch.
 The `approvals` cases in `suite_admin` check atomic policy effects,
@@ -823,8 +840,8 @@ peers must answer bootstrap location, list and ping requests before the
 worker tick. Check bootstrap and worker operations separately.
 The IMAP refusal fixture keeps BOOT's request database live and makes the direct
 policy-subscription connection unavailable; it asserts boot completed before refusal.
-Short executable TCP readiness guards allow 30 s for the complete boot on a
-shared host; their admission and refusal assertions remain the same. Shutdown
+The default boot notification deadline is 30 s on a shared host. The
+[HTTP process probes](#verification) enforce their own shorter deadlines. Shutdown
 and worker cadence bounds are independent of that startup allowance.
 The SMTP executable fixture grants an owned `gofree_boot_smtp_request_<pid>`
 role read access plus boot's config/health writes, verifies queue UPDATE is

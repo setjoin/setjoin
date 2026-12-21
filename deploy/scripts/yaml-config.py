@@ -41,8 +41,7 @@ class YamlError(ValueError):
 class _Parser:
     def __init__(self, src: str) -> None:
         self.s = src.replace("\r\n", "\n").replace("\r", "\n")
-        if self.s.startswith("\ufeff"):
-            self.s = self.s[1:]
+        self.s = re.sub("^\ufeff", "", self.s, count=1)
         self.n = len(self.s)
         self.i = 0
         self.anchors: dict = {}
@@ -144,8 +143,12 @@ class _Parser:
                     width = {"x": 2, "u": 4, "U": 8}[esc]
                     self.i += 1
                     hex_str = self.s[self.i : self.i + width]
-                    if len(hex_str) != width or not re.fullmatch(r"[0-9a-fA-F]+", hex_str):
-                        raise YamlError(f"invalid \\{esc} escape in double-quoted string")
+                    if len(hex_str) != width or not re.fullmatch(
+                        r"[0-9a-fA-F]+", hex_str
+                    ):
+                        raise YamlError(
+                            f"invalid \\{esc} escape in double-quoted string"
+                        )
                     out.append(chr(int(hex_str, 16)))
                     self.i += width
                 else:
@@ -398,19 +401,26 @@ class _Parser:
             val = self.parse_squote()
             is_plain_untagged = False
         elif ch in ("{", "["):
-            raise YamlError(f"flow collection cannot be a block/plain mapping key at offset {self.i}")
+            raise YamlError(
+                f"flow collection cannot be a block/plain mapping key at offset {self.i}"
+            )
         else:
             start = self.i
             while self.i < self.n:
                 c = self.s[self.i]
                 if c == "\n":
-                    raise YamlError(f"unexpected newline in mapping key at offset {self.i}")
+                    raise YamlError(
+                        f"unexpected newline in mapping key at offset {self.i}"
+                    )
                 if c == ":" and (
-                    self.peek(1) in ("", " ", "\t", "\n") or (in_flow and self.peek(1) in ",}]")
+                    self.peek(1) in ("", " ", "\t", "\n")
+                    or (in_flow and self.peek(1) in ",}]")
                 ):
                     break
                 if in_flow and c in ",{}[]":
-                    raise YamlError(f"invalid character {c!r} in flow key at offset {self.i}")
+                    raise YamlError(
+                        f"invalid character {c!r} in flow key at offset {self.i}"
+                    )
                 self.i += 1
             raw_plain = self.s[start : self.i].strip()
             if not raw_plain and tag is None:
@@ -459,7 +469,9 @@ class _Parser:
             elif isinstance(val, list) and all(isinstance(x, dict) for x in val):
                 sources = val
             else:
-                raise YamlError("YAML merge key '<<' requires a mapping or list of mappings")
+                raise YamlError(
+                    "YAML merge key '<<' requires a mapping or list of mappings"
+                )
             for src in sources:
                 for mk, mv in src.items():
                     merged.setdefault(mk, mv)
@@ -489,7 +501,9 @@ class _Parser:
                 val = None
             else:
                 val = self.parse_flow_value()
-            self.apply_merge_or_set(seen_keys, merged, explicit, k, val, allow_merge=allow_merge)
+            self.apply_merge_or_set(
+                seen_keys, merged, explicit, k, val, allow_merge=allow_merge
+            )
             self.skip_flow_ws_comments()
             if self.peek() == ",":
                 self.i += 1
@@ -559,16 +573,22 @@ class _Parser:
             c = self.peek()
             if c in ("+", "-"):
                 if chomp:
-                    raise YamlError(f"duplicate block scalar chomp indicator at offset {self.i}")
+                    raise YamlError(
+                        f"duplicate block scalar chomp indicator at offset {self.i}"
+                    )
                 chomp = c
             else:
                 if explicit_ind is not None:
-                    raise YamlError(f"duplicate block scalar indent indicator at offset {self.i}")
+                    raise YamlError(
+                        f"duplicate block scalar indent indicator at offset {self.i}"
+                    )
                 explicit_ind = int(c)
             self.i += 1
         self.skip_comment_eol()
         raw_lines: list[tuple[str, bool]] = []
-        ind: int | None = (parent_indent + explicit_ind) if explicit_ind is not None else None
+        ind: int | None = (
+            (parent_indent + explicit_ind) if explicit_ind is not None else None
+        )
         while self.i < self.n:
             line_start = self.i
             nl = self.s.find("\n", self.i)
@@ -608,7 +628,9 @@ class _Parser:
                     if blanks > 0:
                         parts.append("\n" * blanks)
                 elif blanks > 0:
-                    if prev_text.startswith((" ", "\t")) or text.startswith((" ", "\t")):
+                    if prev_text.startswith((" ", "\t")) or text.startswith(
+                        (" ", "\t")
+                    ):
                         parts.append("\n" * (blanks + 1))
                     else:
                         parts.append("\n" * blanks)
@@ -648,7 +670,11 @@ class _Parser:
             ind = self.current_line_indent()
             if ind != seq_indent:
                 break
-            if not (self.s[self.i + ind :].startswith("- ") or self.s[self.i + ind :] == "-" or self.s[self.i + ind :].startswith("-\n")):
+            if not (
+                self.s[self.i + ind :].startswith("- ")
+                or self.s[self.i + ind :] == "-"
+                or self.s[self.i + ind :].startswith("-\n")
+            ):
                 break
             self.i += ind + 1
             self.skip_hws()
@@ -676,8 +702,12 @@ class _Parser:
                 self.i += 1  # consume ':'
                 self.skip_hws()
                 val = self.parse_block_value(item_indent)
-                self.apply_merge_or_set(seen_keys, merged, explicit, k, val, allow_merge=allow_merge)
-                rest = self.parse_block_mapping(item_indent, seen_keys=seen_keys, merged=merged, explicit=explicit)
+                self.apply_merge_or_set(
+                    seen_keys, merged, explicit, k, val, allow_merge=allow_merge
+                )
+                rest = self.parse_block_mapping(
+                    item_indent, seen_keys=seen_keys, merged=merged, explicit=explicit
+                )
                 items.append(rest)
             elif self.peek() in ("!", "&", "*"):
                 items.append(self.parse_block_value(seq_indent))
@@ -765,7 +795,10 @@ class _Parser:
             v = self.parse_flow_seq()
             self.skip_comment_eol()
             return v
-        if self.s[self.i + ind :].startswith(("- ", "-\n")) or self.s[self.i + ind :] == "-":
+        if (
+            self.s[self.i + ind :].startswith(("- ", "-\n"))
+            or self.s[self.i + ind :] == "-"
+        ):
             return self.skip_block_seq(ind)
         return self.parse_block_mapping(ind)
 
@@ -796,7 +829,10 @@ class _Parser:
                 break
             elif ind > block_indent:
                 raise YamlError(f"unexpected indentation ({ind} > {block_indent})")
-            if self.s[self.i + ind :].startswith(("- ", "-\n")) or self.s[self.i + ind :] == "-":
+            if (
+                self.s[self.i + ind :].startswith(("- ", "-\n"))
+                or self.s[self.i + ind :] == "-"
+            ):
                 break
             self.i += ind
             k, allow_merge = self.parse_key(in_flow=False)
@@ -808,7 +844,9 @@ class _Parser:
                 raise YamlError(f"expected whitespace after ':' for key {k!r}")
             self.skip_hws()
             val = self.parse_block_value(block_indent)
-            self.apply_merge_or_set(seen_keys, merged, explicit, k, val, allow_merge=allow_merge)
+            self.apply_merge_or_set(
+                seen_keys, merged, explicit, k, val, allow_merge=allow_merge
+            )
         return {**merged, **explicit}
 
 
@@ -866,7 +904,11 @@ def parse_yaml_mapping(path: str) -> dict:
     if root_anchor is not None:
         p.anchors[root_anchor] = doc
     p.skip_blank_and_comments()
-    if not p.eof() and p.s.startswith("...", p.i) and p.peek(3) in ("", " ", "\t", "\n", "#"):
+    if (
+        not p.eof()
+        and p.s.startswith("...", p.i)
+        and p.peek(3) in ("", " ", "\t", "\n", "#")
+    ):
         return doc
     if not p.eof():
         raise YamlError(f"{path}: unexpected trailing YAML content at offset {p.i}")
@@ -1028,7 +1070,9 @@ def parse_systemd_env_file(path: str, *, require_file: bool = False) -> dict[str
     """Parse EnvironmentFile= entries matching systemd/src/basic/env-file.c v255."""
     return {
         k: val
-        for k, (val, _) in parse_systemd_env_entries(path, require_file=require_file).items()
+        for k, (val, _) in parse_systemd_env_entries(
+            path, require_file=require_file
+        ).items()
     }
 
 
@@ -1123,7 +1167,9 @@ def cmd_env_order(args: list[str]) -> int:
         ci_keys = {k.lower() for k in args[1].split(",") if k}
         args = args[2:]
     if len(args) < 2:
-        sys.stderr.write("usage: yaml-config.py env-order [--ci-keys K1,K2] FILE KEY [KEY ...]\n")
+        sys.stderr.write(
+            "usage: yaml-config.py env-order [--ci-keys K1,K2] FILE KEY [KEY ...]\n"
+        )
         return 2
     entries = parse_systemd_env_entries(args[0])
     wanted = set(args[1:])
@@ -1152,7 +1198,9 @@ def cmd_normalize_retention(args: list[str]) -> int:
         exact = int(raw, 10)
         if -(1 << 63) <= exact <= (1 << 63) - 1:
             if exact < 1:
-                sys.stderr.write(f"invalid WORM_RETENTION_DAYS (must be >= 1): {args[0]!r}\n")
+                sys.stderr.write(
+                    f"invalid WORM_RETENTION_DAYS (must be >= 1): {args[0]!r}\n"
+                )
                 return 2
             sys.stdout.write(str(exact))
             return 0
@@ -1214,7 +1262,9 @@ def cmd_env_preserve(args: list[str]) -> int:
         return 1
     val, raw_line = entries[key]
     if "\n" in val or "\r" in val:
-        sys.stderr.write(f"TLS setting {key} must be one EnvironmentFile line (use a config file for JSON)\n")
+        sys.stderr.write(
+            f"TLS setting {key} must be one EnvironmentFile line (use a config file for JSON)\n"
+        )
         return 2
     if val == "":
         return 3
@@ -1244,7 +1294,9 @@ def _strict_go_bool(raw: str, key: str) -> bool:
 
 def cmd_render_storage(args: list[str]) -> int:
     if len(args) not in (1, 2):
-        sys.stderr.write("usage: yaml-config.py render-storage CONFIG_ENV [YAML_FILE]\n")
+        sys.stderr.write(
+            "usage: yaml-config.py render-storage CONFIG_ENV [YAML_FILE]\n"
+        )
         return 2
     config_path = args[0]
     yaml_path = args[1] if len(args) == 2 else ""
@@ -1293,7 +1345,9 @@ def cmd_render_storage(args: list[str]) -> int:
         return selected
 
     endpoint = (
-        str(s3_yaml["endpoint"]) if s3_yaml.get("endpoint") is not None else "127.0.0.1:9000"
+        str(s3_yaml["endpoint"])
+        if s3_yaml.get("endpoint") is not None
+        else "127.0.0.1:9000"
     )
     picked_endpoint = env_pick_ci("S3__ENDPOINT", "S3_ENDPOINT")
     if picked_endpoint is not None:
@@ -1301,21 +1355,27 @@ def cmd_render_storage(args: list[str]) -> int:
     if endpoint == "127.0.0.1:9000" and env_map.get("MINIO_ENDPOINT"):
         endpoint = env_map["MINIO_ENDPOINT"]
 
-    access_key = str(s3_yaml["access_key"]) if s3_yaml.get("access_key") is not None else ""
+    access_key = (
+        str(s3_yaml["access_key"]) if s3_yaml.get("access_key") is not None else ""
+    )
     picked_access = env_pick_ci("S3_ACCESS_KEY")
     if picked_access is not None:
         access_key = picked_access
     if access_key == "" and env_map.get("MINIO_ACCESS_KEY"):
         access_key = env_map["MINIO_ACCESS_KEY"]
 
-    secret_key = str(s3_yaml["secret_key"]) if s3_yaml.get("secret_key") is not None else ""
+    secret_key = (
+        str(s3_yaml["secret_key"]) if s3_yaml.get("secret_key") is not None else ""
+    )
     picked_secret = env_pick_ci("S3_SECRET_KEY")
     if picked_secret is not None:
         secret_key = picked_secret
     if secret_key == "" and env_map.get("MINIO_SECRET_KEY"):
         secret_key = env_map["MINIO_SECRET_KEY"]
 
-    bucket = str(s3_yaml["bucket"]) if s3_yaml.get("bucket") is not None else "mailblobs"
+    bucket = (
+        str(s3_yaml["bucket"]) if s3_yaml.get("bucket") is not None else "mailblobs"
+    )
     picked_bucket = env_pick_ci("S3__BUCKET", "S3_BUCKET")
     if picked_bucket is not None:
         bucket = picked_bucket

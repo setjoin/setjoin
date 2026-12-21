@@ -178,7 +178,9 @@ SELECT json_build_object(
     )
 
     def cleanup_fixture():
-        chat_sql = "NULL" if snap["chat"] is None else ("true" if snap["chat"] else "false")
+        chat_sql = (
+            "NULL" if snap["chat"] is None else ("true" if snap["chat"] else "false")
+        )
         guest_acc_sql = (
             "NULL"
             if snap["guest_accounts"] is None
@@ -186,13 +188,17 @@ SELECT json_build_object(
         )
         restore_mfa = (
             "INSERT INTO system_config(key, value) VALUES ('mfa_enforcement_mode', "
-            + "'" + snap["mfa_value"].replace("'", "''") + "'::jsonb) "
+            + "'"
+            + snap["mfa_value"].replace("'", "''")
+            + "'::jsonb) "
             + "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;"
             if snap["mfa_present"]
             else "DELETE FROM system_config WHERE key = 'mfa_enforcement_mode';"
         )
         drop_guest_domain = (
-            "" if snap["guest_domain"] else "DELETE FROM domains WHERE name = 'guest.invalid';"
+            ""
+            if snap["guest_domain"]
+            else "DELETE FROM domains WHERE name = 'guest.invalid';"
         )
         cleanup_sql = f"""
 DO $$
@@ -400,7 +406,7 @@ class Local:
             try:
                 assert self.notify.recv(1024) == value
                 return
-            except TimeoutError:
+            except socket.timeout:  # noqa: UP041 - distinct from TimeoutError on Python 3.9
                 self.check()
         raise TimeoutError(value)
 

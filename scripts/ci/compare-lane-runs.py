@@ -10,6 +10,7 @@ Doc tests are excluded on both sides (nextest does not run them; the lane runs t
 `cargo test --doc`). Exit 0 only when both sides ran exactly the same tests with the same
 pass/fail result per test. Prints per-binary counts for the differing binaries.
 """
+
 import argparse
 import collections
 import re
@@ -25,27 +26,28 @@ FAILBLOCK = re.compile(r"^---- (\S+) stdout ----")
 def serial(path):
     ran, failed, ignored = collections.Counter(), set(), set()
     binary = None
-    for line in open(path, errors="replace"):
-        if DOCTESTS.match(line):
-            binary = None
-            continue
-        m = RUNNING.match(line)
-        if m:
-            binary = m.group(1)
-            continue
-        if binary is None:
-            continue
-        m = CASE.search(line)
-        if m and not line.startswith(" "):
-            ran[(binary, m.group(1))] += 1
-            if m.group(2) == "FAILED":
+    with open(path, errors="replace") as stream:
+        for line in stream:
+            if DOCTESTS.match(line):
+                binary = None
+                continue
+            m = RUNNING.match(line)
+            if m:
+                binary = m.group(1)
+                continue
+            if binary is None:
+                continue
+            m = CASE.search(line)
+            if m and not line.startswith(" "):
+                ran[(binary, m.group(1))] += 1
+                if m.group(2) == "FAILED":
+                    failed.add((binary, m.group(1)))
+                elif m.group(2) == "ignored":
+                    ignored.add((binary, m.group(1)))
+                continue
+            m = FAILBLOCK.match(line)
+            if m:
                 failed.add((binary, m.group(1)))
-            elif m.group(2) == "ignored":
-                ignored.add((binary, m.group(1)))
-            continue
-        m = FAILBLOCK.match(line)
-        if m:
-            failed.add((binary, m.group(1)))
     return ran, failed, ignored
 
 
@@ -75,8 +77,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("serial_log")
     ap.add_argument("junit")
-    ap.add_argument("--parallel-log", help="parallel lane log: adds the binaries run in-process under libtest")
-    ap.add_argument("--all", action="store_true", help="list every difference, not the first 40 per kind")
+    ap.add_argument(
+        "--parallel-log",
+        help="parallel lane log: adds the binaries run in-process under libtest",
+    )
+    ap.add_argument(
+        "--all",
+        action="store_true",
+        help="list every difference, not the first 40 per kind",
+    )
     args = ap.parse_args()
     limit = 10**9 if args.all else 40
     s_ran, s_fail, s_ign = serial(args.serial_log)
@@ -86,8 +95,12 @@ def main():
         p_ran.update(l_ran)
         p_fail |= l_fail
         p_ign |= l_ign
-    print(f"serial:   {sum(s_ran.values())} tests, {len(s_fail)} failed, {len(s_ign)} ignored, {len({b for b, _ in s_ran})} binaries")
-    print(f"parallel: {sum(p_ran.values())} tests, {len(p_fail)} failed, {len(p_ign)} skipped, {len({b for b, _ in p_ran})} binaries")
+    print(
+        f"serial:   {sum(s_ran.values())} tests, {len(s_fail)} failed, {len(s_ign)} ignored, {len({b for b, _ in s_ran})} binaries"
+    )
+    print(
+        f"parallel: {sum(p_ran.values())} tests, {len(p_fail)} failed, {len(p_ign)} skipped, {len({b for b, _ in p_ran})} binaries"
+    )
     bad = 0
     only_s, only_p = sorted(set(s_ran) - set(p_ran)), sorted(set(p_ran) - set(s_ran))
     for label, items in (("only in serial", only_s), ("only in parallel", only_p)):
@@ -96,13 +109,18 @@ def main():
         if items:
             print(f"  {label}: {len(items)} test(s)")
             bad = 1
-    for label, items in (("failed only in serial", s_fail - p_fail), ("failed only in parallel", p_fail - s_fail)):
+    for label, items in (
+        ("failed only in serial", s_fail - p_fail),
+        ("failed only in parallel", p_fail - s_fail),
+    ):
         for item in sorted(items)[:limit]:
             print(f"  {label}: {item[0]}::{item[1]}")
         if items:
             bad = 1
     if s_ign or p_ign:
-        print(f"  ignored/skipped tests present: serial={len(s_ign)} parallel={len(p_ign)}")
+        print(
+            f"  ignored/skipped tests present: serial={len(s_ign)} parallel={len(p_ign)}"
+        )
         bad = 1
     per_s, per_p = collections.Counter(), collections.Counter()
     for (b, _), n in s_ran.items():

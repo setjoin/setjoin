@@ -121,9 +121,7 @@ $$;
     return manifest_path, schema_dir, gc_sql
 
 
-def _assert_fails_with(
-    errors: list[str], code: str, symbol: str, label: str
-) -> None:
+def _assert_fails_with(errors: list[str], code: str, symbol: str, label: str) -> None:
     joined = "\n".join(errors)
     assert errors, f"{label}: expected failure {code}, but guard passed"
     assert code in joined, f"{label}: missing code {code} in:\n{joined}"
@@ -156,7 +154,9 @@ def main() -> int:
         f"{entry['table']}.{entry['column']}"
         for entry in json.loads(manifest_path.read_text(encoding="utf-8"))["live_roots"]
     }
-    assert expected_roots <= actual_roots, f"lost live roots {expected_roots - actual_roots}"
+    assert expected_roots <= actual_roots, (
+        f"lost live roots {expected_roots - actual_roots}"
+    )
     assert stats["live_roots"] == len(actual_roots), stats
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -365,7 +365,10 @@ $$;
 
         # Mutant 7: Re-adding dropped blob_cleanup_queue in blobs_internal fails STALE_MANIFEST_ENTRY
         # and blob_cleanup_queue is no longer in BLOBS_INTERNAL_FK_ALLOWED (#551).
-        assert ("blob_cleanup_queue", "blob_sha256") not in guard.BLOBS_INTERNAL_FK_ALLOWED, (
+        assert (
+            "blob_cleanup_queue",
+            "blob_sha256",
+        ) not in guard.BLOBS_INTERNAL_FK_ALLOWED, (
             "blob_cleanup_queue must be removed from BLOBS_INTERNAL_FK_ALLOWED after V293"
         )
         m_stale_q = json.loads(m_path.read_text(encoding="utf-8"))
@@ -405,7 +408,10 @@ $$;
         patch.write_text(gc_cat_missing.read_text(encoding="utf-8"), encoding="utf-8")
         errs, _ = guard.validate(m_path, s_dir, g_path)
         _assert_fails_with(
-            errs, "SQL_CATALOG_DRIFT", "V002__drifted_catalog.sql", "mutant-migration-catalog"
+            errs,
+            "SQL_CATALOG_DRIFT",
+            "V002__drifted_catalog.sql",
+            "mutant-migration-catalog",
         )
         patch.unlink()
 
@@ -418,7 +424,10 @@ $$;
         )
         errs, _ = guard.validate(m_path, s_dir, gc_missing)
         _assert_fails_with(
-            errs, "SQL_CATALOG_DRIFT", "blob_live_catalog()", "mutant-missing-bootstrap-catalog"
+            errs,
+            "SQL_CATALOG_DRIFT",
+            "blob_live_catalog()",
+            "mutant-missing-bootstrap-catalog",
         )
 
         gc_cat_extra = work / "gc_cat_extra.sql"

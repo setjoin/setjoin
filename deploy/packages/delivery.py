@@ -13,7 +13,18 @@ import tempfile
 from pathlib import Path
 
 from inventory import SIGNED, allowed, calver, mode, validate
-from trust import controlled, digest, encode, fields, host_keys, parse, read, regular, require, signed
+from trust import (
+    controlled,
+    digest,
+    encode,
+    fields,
+    host_keys,
+    parse,
+    read,
+    regular,
+    require,
+    signed,
+)
 
 STATE = Path("/var/lib/setjoin")
 PENDING = Path("/opt/setjoin/.package-pending")
@@ -46,7 +57,10 @@ def check_archive(path, root, release):
     remaining = {p["path"]: p for p in release["files"]}
     require(len(remaining) == len(release["files"]), "duplicate paths")
     for name in SIGNED:
-        remaining[name] = {"size": regular(root / name).st_size, "sha256": digest(root / name)}
+        remaining[name] = {
+            "size": regular(root / name).st_size,
+            "sha256": digest(root / name),
+        }
     with tarfile.open(path, mode="r|gz") as archive:
         for member in archive:
             name = member.name
@@ -77,7 +91,9 @@ def verify(root, keys, arch, channel, kind, image=None):
     validate(doc, advisory, arch, channel)
     manifest = digest(root / "release.json")
     hashes = index["sha256"]
-    require(index == index_for(doc, channel, manifest, hashes), "delivery lineage mismatch")
+    require(
+        index == index_for(doc, channel, manifest, hashes), "delivery lineage mismatch"
+    )
     if kind in IMAGES:
         require(image == "sha256:" + hashes[kind], "wrong OCI digest")
     else:
@@ -104,7 +120,8 @@ def prepare_state(state=STATE, *, setjoin_uid=None, owner_uid=0, check_parent=Tr
             os.chown(state, owner_uid, owner_uid)
             os.chmod(state, 0o755)
     else:
-        state.mkdir(mode=0o755)
+        state.mkdir(mode=0o700)
+        state.chmod(0o755, follow_symlinks=False)
 
 
 @contextlib.contextmanager
@@ -115,7 +132,10 @@ def _activation_lock(state):
     expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
     if os.path.lexists(lock_path):
         s = regular(lock_path)
-        require(s.st_uid == expected_uid and stat.S_IMODE(s.st_mode) == 0o600, "unsafe activation lock")
+        require(
+            s.st_uid == expected_uid and stat.S_IMODE(s.st_mode) == 0o600,
+            "unsafe activation lock",
+        )
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, flags, 0o600)
     try:
@@ -151,14 +171,18 @@ def _check_pending(pending_path, index):
         "format phase fromReleaseId fromSchema toReleaseId manifestSha256 recoverySetId",
     )
     require(
-        pending["phase"] in ("staged", "draining", "applying", "activating", "confirming"),
+        pending["phase"]
+        in ("staged", "draining", "applying", "activating", "confirming"),
         "invalid package receipt",
     )
     same = (pending["toReleaseId"], pending["manifestSha256"]) == (
         index["version"],
         index["manifestSha256"],
     )
-    require(same or pending["phase"] == "staged", "incomplete package activation blocks delivery")
+    require(
+        same or pending["phase"] == "staged",
+        "incomplete package activation blocks delivery",
+    )
 
 
 def advance(state, index, *, pending_path=None):
@@ -217,11 +241,15 @@ def main():
     parser.add_argument("kind", choices=TRANSPORTS + IMAGES)
     parser.add_argument("--image-digest")
     args = parser.parse_args()
-    arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}[platform.machine()]
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}[
+        platform.machine()
+    ]
     prepare_state(STATE)
     controlled(STATE)
     controlled(args.incoming)
-    require(args.incoming.stat().st_mode & 0o077 == 0, "private incoming directory required")
+    require(
+        args.incoming.stat().st_mode & 0o077 == 0, "private incoming directory required"
+    )
     for path in args.incoming.iterdir():
         s = regular(path)
         require(s.st_uid == 0 and not s.st_mode & 0o7177, "unsafe download")
@@ -229,7 +257,13 @@ def main():
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = admit(
-            args.incoming, host_keys(), arch, args.channel, args.kind, args.image_digest, STATE
+            args.incoming,
+            host_keys(),
+            arch,
+            args.channel,
+            args.kind,
+            args.image_digest,
+            STATE,
         )
         os.fsync(fd)
         print(encode(result).decode(), end="")

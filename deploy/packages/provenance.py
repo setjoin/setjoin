@@ -22,7 +22,7 @@ def check(repo, run_id, version, head):
     require(repo == REPO and re.fullmatch("[1-9][0-9]*", run_id), "invalid build run")
     require(re.fullmatch("[0-9a-f]{40}", head), "invalid build SHA")
     workflow = read(Path(__file__).resolve().parents[2] / WORKFLOW).decode()
-    runners = re.findall(r"^\s*runs-on:\s*(.+)$", workflow, re.M)
+    runners = re.findall(r"^\s*runs-on:\s*(.+)$", workflow, re.MULTILINE)
     require(runners == ["ubuntu-24.04"], "unexpected server build runner")
     run = api(f"actions/runs/{run_id}")
     tag = "v" + version

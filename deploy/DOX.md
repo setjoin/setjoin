@@ -175,6 +175,12 @@ grant a narrow writable path and use mode 0700 owned by the service. Rollback
 checks the recorded device and inode before undoing cache metadata changes.
 Keep static certificates read-only.
 
+Install and refresh run [the retired ACME check](scripts/lib-livekit.sh)
+against the configuration file and process environment. Load the shipped
+environment parser directly from source with bytecode writes disabled.
+The [signed inventory](packages/README.md#configuration-preflight) must
+survive both acceptance and refusal.
+
 `scripts/yaml-config.py` resolves storage under the existing YAML, `S3_*` and
 `MINIO_*` precedence and handles systemd environment quoting. Keep the same
 storage values in `smtp.env` when enabled. Always emit `WORM_MODE` explicitly,
@@ -183,6 +189,12 @@ hold, hostname and internal domains. Preserve explicit operator settings on
 refresh and require matching WORM and storage values before activation.
 
 ## Package activation (#778)
+
+The [Debian builder and delivery verifier](packages/README.md#package-directory-modes)
+set new package directories and freshly created delivery state to `0755`
+even under umask `077`. The verifier prepares the state directory before
+locking and preserves existing safe private modes. Keep the incoming media
+and signing material private.
 
 Install `scripts/setjoin-lifecycle.sh` as `/usr/local/sbin/setjoinctl` and
 `generated/unit-catalog.sh`, `scripts/package-postinstall.sh` and

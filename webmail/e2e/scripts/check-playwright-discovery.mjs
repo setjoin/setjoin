@@ -24,6 +24,13 @@ for (const phase of PHASES) {
   const selected = flattenPlaywrightReport(report, { listed: true });
   const projects = [...new Set(selected.map((test) => test.project))].sort();
   assert.deepEqual(projects, [...definition.projects].sort(), phase + ' projects');
+  if (phase === 'onboarding') {
+    assert.deepEqual(
+      report.config.projects.map((project) => project.retries),
+      [0],
+      'Onboarding must start once per disposable database',
+    );
+  }
   if (!definition.listArgs.includes('--config')) {
     for (const project of report.config.projects) {
       assert.deepEqual(project.testMatch, [setupMatch[project.name] ?? browserMatch], project.name + ' file matching');

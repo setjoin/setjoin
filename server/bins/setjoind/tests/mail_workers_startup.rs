@@ -83,11 +83,7 @@ impl Process {
             .exited(Duration::from_secs(5))
             .await?
             .ok_or("worker did not stop on SIGTERM")?;
-        assert!(
-            status.success(),
-            "gateway shutdown failed: {}",
-            self.stderr()?
-        );
+        assert!(status.success(), "gateway shutdown failed: {status}");
         Ok(())
     }
 }
@@ -99,40 +95,28 @@ async fn starts_shared_effects_with_explicit_selection() -> Result<(), BoxError>
         return Ok(());
     };
     for name in ["mail-work", "mailbox-lifecycle"] {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let addr = probe.local_addr()?.to_string();
-        drop(probe);
-        let mut process = Process::start(
-            db.app_dsn(),
-            db.worker_dsn(),
-            name,
-            &[("GATEWAY_LISTEN", &addr)],
-        )?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(_status) = process.0.try_wait()? {
-                panic!("{name} exited: {}", process.stderr()?);
-            }
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let _ = stream
-                    .write_all(
-                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                let mut buf = [0u8; 32];
-                if stream.read(&mut buf).await.unwrap_or(0) > 0 {
-                    break;
-                }
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{name} did not become ready: {}",
-                process.stderr()?
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let mut process = Process::start(db.app_dsn(), db.worker_dsn(), name, &[])?;
+        let pipe = process.0.stderr.take().ok_or("missing worker stderr")?;
+        let mut stderr = tokio::process::ChildStderr::from_std(pipe)?;
+        let (status, _) = crate::host_fixture::child_http_response(
+            process.0.id(),
+            &mut stderr,
+            "/health",
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(|error| format!("{name} startup failed: {error}"))?;
+        // The health endpoint can report a degraded dependency (503).
+        // Both documented statuses prove the selected host answered.
+        assert!(
+            matches!(
+                status,
+                hyper::StatusCode::OK | hyper::StatusCode::SERVICE_UNAVAILABLE
+            ),
+            "{name} returned unexpected /health status {status}"
+        );
         process.stop().await?;
+        drop(stderr);
     }
     Ok(())
 }

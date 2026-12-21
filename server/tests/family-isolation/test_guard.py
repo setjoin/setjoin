@@ -516,7 +516,8 @@ class FamilyIsolation(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(
-                "forbidden pg mint witness dependency in setjoin-http-adapters", result.stderr
+                "forbidden pg mint witness dependency in setjoin-http-adapters",
+                result.stderr,
             )
             self.assertIn(
                 "forbidden pg mint witness reexport in crates/pg/src/lib.rs",
@@ -668,7 +669,9 @@ class FamilyIsolation(unittest.TestCase):
                     result.stderr,
                 )
 
-    def test_in_process_source_ban_covers_domains_and_adapters_but_allows_issuance(self):
+    def test_in_process_source_ban_covers_domains_and_adapters_but_allows_issuance(
+        self,
+    ):
         bad_cases = [
             (
                 "crates/domains/alpha",
@@ -751,7 +754,9 @@ class FamilyIsolation(unittest.TestCase):
             )
             adapter = root / "crates/http-adapters"
             (adapter / "src").mkdir(parents=True)
-            (adapter / "src/lib.rs").write_text("pub fn check() -> bool { is_in_process() }")
+            (adapter / "src/lib.rs").write_text(
+                "pub fn check() -> bool { is_in_process() }"
+            )
             (adapter / "Cargo.toml").write_text(
                 '[package]\nname = "setjoin-http-adapters"\nversion = "0.1.0"\n'
             )

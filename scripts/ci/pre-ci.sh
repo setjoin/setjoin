@@ -100,11 +100,7 @@ if [[ "${PRE_CI_SKIP_DENY:-}" == 1 ]]; then
 else
   check "cargo deny" cargo_deny
 fi
-if [[ -f "$WF" ]]; then
-  check "workflow run blocks (bash -n, shellcheck, actionlint)" workflow_shell
-else
-  echo "SKIP workflow run blocks: $WF is absent until the GitHub-hosted lane lands"
-fi
+check "workflow run blocks (bash -n, shellcheck, actionlint)" workflow_shell
 check "port handoff (bind :0 then drop)" port_handoff
 check "tracked __pycache__/.pyc" tracked_bytecode
 check "agent context budget" bash scripts/guards/check-agent-context-budget.sh
@@ -127,7 +123,7 @@ changed_binaries() {
     found=0
     for m in "$dir"/*.rs; do
       [[ -f "$m" ]] || continue
-      if grep -qE "^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+$d[[:space:]]*;" "$m"; then basename "$m" .rs; found=1; fi
+      if grep -qE "^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+${d}[[:space:]]*;" "$m"; then basename "$m" .rs; found=1; fi
     done
     [[ "$found" == 1 ]] || echo "pre-ci: cannot resolve $f to a test binary" >&2
   done < <({ git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u) | sort -u | paste -sd'|' -

@@ -7,7 +7,6 @@ from pathlib import Path
 
 from sql_schema import ident, literal, statements
 
-
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ALLOWLIST = Path(__file__).with_name("jit-coverage-allowlist.txt")
 ASSIGNMENTS = re.compile(r"\badmin_role_assignments\b")
@@ -43,7 +42,11 @@ def declaration(words):
         words = ["create", *words[3:]]
     if len(words) < 3:
         return "", ""
-    if words[0] in ("create", "alter") and words[1] in ("policy", "function", "procedure"):
+    if words[0] in ("create", "alter") and words[1] in (
+        "policy",
+        "function",
+        "procedure",
+    ):
         name = words[4] if words[3:4] == ["."] else words[2]
         return words[1], ident(name)
     return "", ""
@@ -54,7 +57,10 @@ def site_text(words, kind):
     if words[:2] == ["do", "language"]:
         words = [words[0], *words[3:]]
     if kind in ("function", "procedure") or words[:1] == ["do"]:
-        for keyword, body in zip(words, words[1:]):
+        for index, body in enumerate(words):
+            if not index:
+                continue
+            keyword = words[index - 1]
             if (
                 keyword == "as" or words[:1] == ["do"] and keyword == "do"
             ) and body.startswith(("$", "'")):
@@ -102,7 +108,9 @@ def scan(paths, exemptions):
             if name in exemptions.get(path.name, ()):
                 continue
             label = f" ({name})" if name else ""
-            failures.append(f"{path}:{line}{label}: active assignment filter without JIT gate")
+            failures.append(
+                f"{path}:{line}{label}: active assignment filter without JIT gate"
+            )
     return failures
 
 

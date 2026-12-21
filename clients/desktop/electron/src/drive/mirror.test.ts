@@ -73,7 +73,7 @@ function synchronizeMoveLookups(index: SqlMirrorIndex, source: string, destinati
 		return row;
 	};
 	return {
-		observed: () => missing.size === 0,
+		missingPaths: () => [...missing],
 		dispose() {
 			index.findByPathCI = find;
 			release();
@@ -281,14 +281,16 @@ describe('FolderMirror', () => {
 		try {
 			await rm(path.join(dir, 'a', 'x.bin'));
 			await writeFile(path.join(dir, 'b', 'x.bin'), data); // same content, different dir -- a move
-			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map(row => row.kind),
-				{ timeout: 4500 }).toContain('move');
+			await expect.poll(async () => ({
+				missingPaths: pair.missingPaths(),
+				operations: (await index.due(Date.now() + 1, 100)).map((row) => row.kind),
+			}), { timeout: 4500 }).toEqual({ missingPaths: [], operations: ['move'] });
 		} finally {
 			pair.dispose();
 			await mirror.stop();
 		}
 
-		expect(pair.observed()).toBe(true);
+		expect(pair.missingPaths()).toEqual([]);
 		const due = await index.due(Date.now() + 1, 100);
 		expect(due.map((row) => row.kind)).toEqual(['move']);
 		expect(due[0].payload).toMatchObject({ nodeId: 1, newParentId: 100 });
@@ -351,7 +353,10 @@ describe('FolderMirror', () => {
 			await writeFile(path.join(dir, 'b', 'x.bin'), data);
 			// Bound the entire observation so a lost callback still reaches teardown.
 			const deadline = performance.now() + 4500;
-			await expect.poll(() => pair.observed() && blockedOnce, { timeout: 3000 }).toBe(true);
+			await expect.poll(() => ({
+				missingPaths: pair.missingPaths(),
+				blockedOnce,
+			}), { timeout: 3000 }).toEqual({ missingPaths: [], blockedOnce: true });
 			// Wait past movePairMs (120ms) while destination lookup is still held: window must not settle prematurely.
 			await new Promise((r) => setTimeout(r, 180));
 			expect(await index.due(Date.now() + 1, 100)).toEqual([]);

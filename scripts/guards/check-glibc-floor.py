@@ -25,9 +25,8 @@ def newer(required, floor):
 def check(binary, floor, floor_text):
     result = subprocess.run(
         ["readelf", "--wide", "--version-info", str(binary)],
-        universal_newlines=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        text=True,
+        capture_output=True,
         check=False,
     )
     if result.returncode:
@@ -39,7 +38,7 @@ def check(binary, floor, floor_text):
     if not requirements:
         raise ValueError(f"{binary}: no versioned glibc requirements")
     for requirement in sorted(set(requirements)):
-        suffix = requirement[len("GLIBC_"):]
+        suffix = requirement[len("GLIBC_") :]
         # GNU ld emits this ABI marker when DT_RELR is used (glibc 2.36).
         if suffix == "ABI_DT_RELR":
             required = (2, 36)
@@ -47,15 +46,21 @@ def check(binary, floor, floor_text):
             try:
                 required = version(suffix)
             except ValueError as exc:
-                raise ValueError(f"{binary}: unknown glibc requirement {requirement}") from exc
+                raise ValueError(
+                    f"{binary}: unknown glibc requirement {requirement}"
+                ) from exc
         if newer(required, floor):
-            raise ValueError(f"{binary}: {requirement} exceeds floor GLIBC_{floor_text}")
+            raise ValueError(
+                f"{binary}: {requirement} exceeds floor GLIBC_{floor_text}"
+            )
     print(f"{binary}: glibc requirements within {floor_text}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--floor", required=True, help="maximum glibc version, e.g. 2.28")
+    parser.add_argument(
+        "--floor", required=True, help="maximum glibc version, e.g. 2.28"
+    )
     parser.add_argument("binaries", nargs="+", type=Path)
     args = parser.parse_args()
     try:

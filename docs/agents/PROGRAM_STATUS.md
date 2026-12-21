@@ -6,13 +6,17 @@ Use [GitHub issues](https://github.com/setjoin/setjoin/issues) for scope, owners
 
 [First Core GA](https://github.com/setjoin/setjoin/issues/796) targets the [Ubuntu 24.04 LTS x86_64 profile](../design/release-maturity-and-first-ga-boundary.md#server-platform-profiles) with PostgreSQL 18, PgBouncer and local SeaweedFS. [Other CPU builds](../../.github/CI-RUNNERS.md#first-core-ga-server-builds) are optional. The customer's classic Outlook, AD and migration checks belong to [Exchange qualification](https://github.com/setjoin/setjoin/issues/1). They do not gate First Core GA. Core GA does not certify Exchange replacement.
 
+### Delivery check · 2026-12-20
+
+**Core GA remains on hold.** [#771](https://github.com/setjoin/setjoin/issues/771#issuecomment-7860037196) closed after [#862](https://github.com/setjoin/setjoin/pull/862) merged the verified V001 baseline. [#865](https://github.com/setjoin/setjoin/pull/865) then delivered the first forward migration, V002. The [W6 qualification record](../verification/2026-12-20-first-core-ga-w6.md) separates the development upgrade and recovery results from the outstanding release-owner and operator checks in [#803](https://github.com/setjoin/setjoin/issues/803).
+
 ### Delivery check · 2026-12-18
 
 [PR #860](https://github.com/setjoin/setjoin/pull/860) landed at [821a5e6f](https://github.com/setjoin/setjoin/commit/821a5e6fd89386a0fa7cb67a8f9d914a46a4160e). The [merge queue](https://github.com/setjoin/setjoin/actions/runs/50223863513) verified 14,721 Rust tests and 13,740 pgTAP assertions. [Draft #855](https://github.com/setjoin/setjoin/pull/855) includes this change. Signing and rollout require separate approval.
 
 | Wave and owner | State | Evidence and remaining work |
 | --- | --- | --- |
-| [W0 · Verification](https://github.com/setjoin/setjoin/issues/797) | Open | [#707](https://github.com/setjoin/setjoin/issues/707) tracks scheduled runs and the administrator decision. The [manual six-phase run](https://github.com/setjoin/setjoin/actions/runs/50220517794) passed 369 cases without retries, with 45 declared skips. It does not count toward the seven scheduled runs. |
+| [W0 · Verification](https://github.com/setjoin/setjoin/issues/797) | Open | [#707](https://github.com/setjoin/setjoin/issues/707) tracks scheduled runs and the administrator decision. The [manual six-phase run](https://github.com/setjoin/setjoin/actions/runs/50220517794) passed 369 cases without retries, with 45 declared skips. It does not count toward the seven scheduled runs. The [20 December follow-up](../verification/2026-12-20-browser-complete-w0.md) records two consecutive qualifying nights after the 18 December failure. |
 | [W1 · Admin switches](https://github.com/setjoin/setjoin/issues/798) | Closed | [#805](https://github.com/setjoin/setjoin/pull/805) introduced admin switches. [#755](https://github.com/setjoin/setjoin/issues/755) records the final checks. |
 | [W2 · Client and server access](https://github.com/setjoin/setjoin/issues/799) | Closed | Client entry points, scoped transactions and PolicyGate landed in [#808](https://github.com/setjoin/setjoin/pull/808). |
 | [W3 · Server cutover](https://github.com/setjoin/setjoin/issues/800) | Closed | The unified host, domain modules and comparison evidence are accepted. [#670](https://github.com/setjoin/setjoin/issues/670) records the lease and rollback checks. |
@@ -22,7 +26,7 @@ Use [GitHub issues](https://github.com/setjoin/setjoin/issues) for scope, owners
 
 ### Delivery check · 2026-12-17
 
-The [December 17 record](https://github.com/setjoin/setjoin/blob/821a5e6fd89386a0fa7cb67a8f9d914a46a4160e/docs/agents/PROGRAM_STATUS.md#delivery-check--2026-12-17) covers the earlier integration. The tables and runtime notes below are historical. See the [December 18 check](#delivery-check--2026-12-18) for current states.
+The [December 17 record](https://github.com/setjoin/setjoin/blob/821a5e6fd89386a0fa7cb67a8f9d914a46a4160e/docs/agents/PROGRAM_STATUS.md#delivery-check--2026-12-17) covers the earlier integration. The tables and runtime notes below are historical. See the [December 20 check](#delivery-check--2026-12-20) for the current release decision.
 
 ### Delivery check · 2026-12-16
 
@@ -40,7 +44,7 @@ Checked against [main at c6a838d2](https://github.com/setjoin/setjoin/tree/c6a83
 
 ### Runtime and release evidence
 
-[Delivery as of 2026-12-18](#delivery-check--2026-12-18) supersedes the December 16 runtime snapshot below.
+[Delivery as of 2026-12-20](#delivery-check--2026-12-20) supersedes the December 16 runtime snapshot below.
 
 [ARCH-037](../adr/ARCH-037-setjoind-modular-monolith-topology.md) defines the server topology. [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) calls for a single `setjoind` server, one SQL tree and named packages or OCI images in place of the updater.
 

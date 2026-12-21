@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { verifyCompleteBrowserEvidence } from './check-complete-browser-evidence.mjs';
 
 function reportFor(cases, listed = false) {
@@ -29,8 +29,11 @@ function writeJSON(file, value) {
   fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+const fixtures = fs.mkdtempSync(path.join(os.tmpdir(), 'setjoin-browser-evidence-'));
+after(() => fs.rmSync(fixtures, { recursive: true, force: true }));
+
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'setjoin-browser-evidence-'));
+  const root = fs.mkdtempSync(path.join(fixtures, 'case-'));
   const cases = {
     main: [
       { file: 'mail.spec.ts', line: 10, column: 1, title: 'same title', project: 'chromium', status: 'skipped' },
@@ -195,12 +198,25 @@ test('browser-complete retains all six fresh reports and a failure from any phas
     return file;
   };
   const source = fileURLToPath(new URL('../../../scripts/dev/e2e-browser-complete.sh', import.meta.url));
-  const command = put('scripts/dev/e2e-browser-complete.sh', fs.readFileSync(source));
+  put('scripts/dev/e2e-browser-complete.sh', fs.readFileSync(source));
+  put('scripts/dev/e2e-stack.sh', fs.readFileSync(path.join(path.dirname(source), 'e2e-stack.sh')));
+  // The Windows bash.exe alias launches WSL, which cannot use this Windows fixture.
+  const gitBash = path.join(process.env.ProgramFiles ?? 'C:/Program Files', 'Git/bin/bash.exe');
+  const bash = process.platform === 'win32' && fs.existsSync(gitBash) ? gitBash : 'bash';
   put('bin/curl', '#!/usr/bin/env bash\nexit 0\n');
-  put('webmail/e2e/scripts/start-test-stack.sh', 'echo "stack $E2E_BROWSER_COMPLETE $E2E_MEET_LIVE" >> "$LOG"\nexec sleep 20\n');
+  put('webmail/e2e/scripts/start-test-stack.sh', [
+    'echo "stack $E2E_BROWSER_COMPLETE $E2E_MEET_LIVE" >> "$LOG"',
+    'if [[ "$FAULT" == stale ]]; then exit 7; fi',
+    'if [[ "$FAULT" == foreign ]]; then echo 0 >&3; sleep 0.25; exit 5; fi',
+    'trap \'exit 0\' TERM',
+    'if [[ "$FAULT" == cleanup ]]; then trap \'exit 9\' TERM; fi',
+    'if [[ "$E2E_STACK_NOTIFY" == 1 ]]; then echo "$$" >&3; fi',
+    'while true; do sleep 0.1; done',
+  ].join('\n'));
   const record = [
     'name=$(basename "$PLAYWRIGHT_JSON_OUTPUT_FILE" .json)',
     'echo "$name" >> "$LOG"',
+    'if [[ "$name" == meet ]]; then echo "$E2E_SERVER $MEET_LIVE_UI_BASE" > "$LOG.origins"; fi',
     // Model how Playwright replaces the contents of its output directory.
     'if [[ "$name" != csp && "$name" != onboarding ]]; then',
     '  results=$(dirname "$PLAYWRIGHT_JSON_OUTPUT_FILE")',
@@ -224,22 +240,39 @@ test('browser-complete retains all six fresh reports and a failure from any phas
     'if (process.argv.slice(2, 8).some(p => !fs.existsSync(p))) process.exit(11);',
   ].join('\n'));
   const log = path.join(root, 'log');
-  const run = (fail = '', omit = '') => {
+  const run = (fail = '', omit = '', fault = '') => {
     fs.writeFileSync(log, '');
-    const result = spawnSync('bash', [command], {
-      encoding: 'utf8', timeout: 15000,
+    fs.rmSync(log + '.origins', { force: true });
+    const result = spawnSync(bash, ['--noprofile', '--norc', '-c',
+      'export PATH="$PWD/bin:/usr/bin:$PATH"; exec bash scripts/dev/e2e-browser-complete.sh',
+    ], {
+      cwd: root, encoding: 'utf8', timeout: 15000,
       env: {
-        PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
-        LOG: log, FAIL: fail, OMIT: omit,
+        PATH: process.env.PATH, TMPDIR: root.replaceAll('\\', '/'),
+        LOG: log.replaceAll('\\', '/'), FAIL: fail, OMIT: omit, FAULT: fault,
+        E2E_GATEWAY_PORT: '17493', MEET_LIVE_UI_BASE: 'stale',
         E2E_DB_NAME: 'matrix_e2e', E2E_PGPORT: '15473', E2E_PGUSER: 'mail',
         E2E_DB_DSN: 'stale', MEET_LIVE_UI_DSN: 'stale',
       },
     });
     assert.ifError(result.error);
+    assert.equal(result.signal, null, result.stderr);
+    assert.deepEqual(fs.readdirSync(root).filter((file) => file.startsWith('setjoin-stack.')), []);
     const events = fs.readFileSync(log, 'utf8').trim().split('\n');
+    if (fault) {
+      assert.notEqual(result.status, 0, result.stdout);
+      assert.ok(!result.stdout.includes('browser-complete] PASS'));
+      if (fault === 'stale' || fault === 'foreign') {
+        assert.deepEqual(events, ['stack 1 0'], 'a stale response or mismatched supervisor cannot start a phase');
+      }
+      if (fault === 'cleanup') assert.ok(events.includes('csp') && !events.includes('onboarding'), 'failed cleanup must stop the run');
+      return;
+    }
     assert.deepEqual(events.filter(line => !line.startsWith('stack ')),
       ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet', 'verify']);
     assert.deepEqual(events.filter(line => line.startsWith('stack ')), ['stack 1 0', 'stack 0 1']);
+    assert.equal(fs.readFileSync(log + '.origins', 'utf8').trim(), 'http://127.0.0.1:17493 http://127.0.0.1:17493',
+      'Meet setup and the live UI must use the same disposable gateway');
     for (const phase of ['main', 'user-parallel', 'ca', 'meet']) {
       const artifact = path.join(root, 'webmail/test-results/browser-complete/artifacts', phase, 'trace.zip');
       assert.equal(fs.readFileSync(artifact, 'utf8').trim(), phase + ':' + fail);
@@ -255,4 +288,7 @@ test('browser-complete retains all six fresh reports and a failure from any phas
   run('csp');
   run('onboarding');
   run('', 'ca'); // the previous report must not count as fresh evidence
+  run('', '', 'stale');
+  run('', '', 'foreign');
+  run('', '', 'cleanup');
 });

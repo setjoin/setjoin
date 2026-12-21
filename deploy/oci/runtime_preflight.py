@@ -487,7 +487,6 @@ _ONESHOT_SPECS: dict[str, dict[str, Any]] = {
         "environment": _BACKUP_ENV,
         "mounts": _BACKUP_MOUNTS,
     },
-
 }
 
 

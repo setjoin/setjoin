@@ -3,7 +3,9 @@
 ## Package operations
 
 Verify [the database generation and migration catalog](guides/SCHEMA_BASELINE.md)
-before an installation, upgrade or isolated restore.
+before an installation, upgrade or isolated restore. The
+[W6 qualification record](verification/2026-12-20-first-core-ga-w6.md)
+identifies the tested revisions, artifact digests and outstanding release gates.
 
 Check [switch registry admission](guides/FEATURE_REGISTRY_DEVELOPMENT.md#authority-and-rollout-model)
 when reconciling the installed switch catalog with a named build.
@@ -15,5 +17,24 @@ Use [single-node setup](guides/SINGLE_NODE_SETUP.md) for
 bootstrap and [the upgrade runbook](guides/UPGRADE.md) for package changes.
 Keep [incident recovery](guides/UPGRADE_RECOVERY.md) and the
 [isolated restore rehearsal](guides/RESTORE_REHEARSAL.md) separate from
-configuration rollback. [Verification commands](guides/VERIFICATION_COMMANDS.md)
+configuration rollback. Match the [bootstrap role](guides/RESTORE_REHEARSAL.md#match-the-bootstrap-role)
+before restoring default grants. [Verification commands](guides/VERIFICATION_COMMANDS.md)
 distinguish local fixtures and real systemd package delivery evidence.
+
+## Local verification
+
+[PowerShell checks](guides/TASK_EXECUTION_AND_CLEANUP.md#choose-the-execution-environment)
+cover nested scripts and fail when the input tree is empty.
+
+For [browser stack checks](../webmail/e2e/DOX.md#local-stack-checks),
+use the [WSL launcher](guides/TASK_EXECUTION_AND_CLEANUP.md#local-wsl-checks)
+when running from PowerShell. Follow the [review preflight](guides/TASK_EXECUTION_AND_CLEANUP.md#prepare-a-review-brief)
+when preparing authorized evidence.
+
+## Nightly browser evidence
+
+The [W0 record](verification/2026-12-20-browser-complete-w0.md) separates
+scheduled first attempts from manual and local checks. Use the
+[offline review](../webmail/e2e/DOX.md#offline-nightly-review) to verify a
+retained week. After seven qualifying nights, the repository administrator
+records a decision in [#707](https://github.com/setjoin/setjoin/issues/707).

@@ -55,6 +55,7 @@ Separate mechanically verified checks from semantic reviewer judgment:
   - Prose and DOX contracts reflect actual runtime behavior; any `"bounded"` or `"unlikely"` caveats are treated as defects (fixed or filed).
   - Changed executable Rust lines meet the coverage gate (on `merge_group`, `server-rust-lane` enforces 90% standard / 95% critical changed-line coverage via `scripts/ci/report-rust-changed-coverage.py`; `pr-precheck` runs without coverage instrumentation or enforcement).
 - **Review protocol:**
+  - For an authorized external review, [prepare and inspect a scoped brief](../guides/TASK_EXECUTION_AND_CLEANUP.md#prepare-a-review-brief) before dispatch. Keep the private checkout and raw evidence local.
   - Run a fresh read-only review per PR (never the authoring session) with explicit diff range, files/callers, and pre-run greps. Small PRs queuing together may share one call (one verdict per PR).
   - Skip LLM review for pure docs-only changes, deleting unreferenced files (after grepping callers), and Dependabot version bumps (CI is gate); keep review for CI, guards, `deny.toml`, and code.
   - Verify findings in code and label each `INTRODUCED` or `PRE-EXISTING`, plus `IN-SCOPE` or `OUT-OF-SCOPE`. Only `INTRODUCED` or `IN-SCOPE` defects block; file follow-ups for non-blocking findings.

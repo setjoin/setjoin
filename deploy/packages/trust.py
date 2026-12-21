@@ -150,10 +150,22 @@ def authenticate(keys, raw, signatures):
             sig.write_bytes(decode(item["signature"], 64))
             check = subprocess.run(
                 [
-                    "openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
-                    "-keyform", "DER", "-inkey", pub, "-in", data, "-sigfile", sig,
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-rawin",
+                    "-pubin",
+                    "-keyform",
+                    "DER",
+                    "-inkey",
+                    pub,
+                    "-in",
+                    data,
+                    "-sigfile",
+                    sig,
                 ],
                 capture_output=True,
+                check=False,
             )
             require(check.returncode == 0, "invalid signature")
 
