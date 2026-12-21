@@ -123,3 +123,33 @@ by applying the client documentation row separately after verifying its
 original text. It also included the inactive rule and grant analysis
 sources. This static check did not run a merge group, alter main or enable
 any feature.
+
+### Terminal navigation and synthetic database checks
+
+[5f03b519e](https://github.com/setjoin/setjoin/commit/5f03b519e8aa993e7ad1c837386723e37dc3b041)
+adds a current-caller check before a terminal mail response can capture
+drafts or redirect the page. [Four old-session controls](https://github.com/setjoin/setjoin/actions/runs/50824027229/job/156853717878)
+failed before the change. [The focused check](https://github.com/setjoin/setjoin/actions/runs/50824436157)
+passed 439 cases and the broader selection passed 1,999 cases at the
+same revision. These selections overlap.
+
+- [Webmail](https://github.com/setjoin/setjoin/actions/runs/50824876789)
+  passed 7,944 tests with 99.15% coverage of changed executable lines and
+  all 64 critical lines. The [manual browser run](https://github.com/setjoin/setjoin/actions/runs/50824869981)
+  passed 369 cases with 45 planned skips and no retries across all six
+  phases in 18 minutes 24 seconds including setup. It adds no night.
+- [Clients](https://github.com/setjoin/setjoin/actions/runs/50824884688)
+  and the [separate pinned dependency check](https://github.com/setjoin/setjoin/actions/runs/50825509365/job/156858919497)
+  passed. [Storage isolation](https://github.com/setjoin/setjoin/actions/runs/50825454832),
+  [inspector remounts](https://github.com/setjoin/setjoin/actions/runs/50825484188),
+  [unpaired desktop login](https://github.com/setjoin/setjoin/actions/runs/50825428770)
+  and [two-client delivery](https://github.com/setjoin/setjoin/actions/runs/50825509365/job/156858919917)
+  were verified at the same revision with the limits above.
+- The [20 December database job](https://github.com/setjoin/setjoin/actions/runs/50607267593/job/156155328995)
+  stopped while loading V001. [The stock image control](https://github.com/setjoin/setjoin/actions/runs/50820269966/job/156840703030)
+  reproduced missing pgTAP. [4f20a66fe](https://github.com/setjoin/setjoin/commit/4f20a66fe63fb01832666b23de1036574baee3e5)
+  used the pinned PostgreSQL 17 environment and [checked all eight partitioned tables](https://github.com/setjoin/setjoin/actions/runs/50826290790)
+  with 5,000 synthetic rows each. An empty predicate correctly failed
+  despite using an index. [Independent database contracts](https://github.com/setjoin/setjoin/actions/runs/50825861329)
+  passed. Only the PostgreSQL job was exercised from Weekly Assurance.
+  The other campaigns and their schedule remain separate.
