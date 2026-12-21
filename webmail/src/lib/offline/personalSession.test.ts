@@ -6,7 +6,7 @@ import type { JmapSession } from '$lib/types/jmap';
 import type { OfflineStore } from './store';
 import {
 	acceptsPersonalDiscovery, beginPersonalOperation, captureMailLogin, captureMailRequest,
-	endMailLogin, mailAuthorityRevision, mailLoginGeneration, pairedDiscovery, personalLease,
+	controlLogin, endMailLogin, mailAuthorityRevision, mailLoginGeneration, pairedDiscovery, personalLease,
 	publishMailPolicy, registerPersonalMailbox, rotateMailCredentials, setMailLock,
 	readPersonalIssues, resolvePersonalIssue, setPersonalIssueView, updateMailIdentity, verifyPersonalLease
 } from './personalSession';
@@ -215,6 +215,17 @@ describe('personal mailbox admission', () => {
 			expect(get(personalLease)).toBeNull();
 		}
 	);
+
+	it('withdraws a personal lease before synchronous control logout notifications', async () => {
+		const lease = await admitted();
+		const events: boolean[] = [];
+		const stop = controlLogin.subscribe(value => {
+			if (value === null) events.push(!lease.isCurrent() && get(personalLease) === null);
+		});
+		endMailLogin();
+		stop();
+		expect(events).toEqual([true]);
+	});
 
 	it('does not reuse an open lease after the native database handle changes', async () => {
 		const lease = await admitted();

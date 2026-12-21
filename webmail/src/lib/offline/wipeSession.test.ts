@@ -183,6 +183,67 @@ describe('authenticated device wipe', () => {
 		expect(get(f.auth.authenticated)).toBe(true);
 	});
 
+	// A retired request's caller must not infer success from another attempt
+	// or from the shell that intentionally stays visible until logout finishes.
+	it.each([
+		['pending logout', 'reply'], ['pending logout', 'error'],
+		['successor', 'reply'], ['successor', 'error']
+	])('returns false for the old probe during %s on a late %s', async (phase, completion) => {
+		const f = await signedIn();
+		const response = Promise.withResolvers<Response>();
+		const logout = Promise.withResolvers<Response>();
+		f.probe.mockReturnValueOnce(response.promise);
+		f.leave.mockReturnValueOnce(logout.promise);
+		const checking = f.auth.checkAuth();
+		await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(2));
+		const leaving = f.auth.logout();
+		await vi.waitFor(() => expect(f.leave).toHaveBeenCalledOnce());
+		if (phase === 'successor') await f.auth.login('next@example.test', 'fixture');
+		const actor = get(f.auth.user);
+		const state = get(f.auth.authResolution);
+		const stillAuthenticated = get(f.auth.authenticated);
+		const discoveries = f.caps.mock.calls.length;
+		if (completion === 'reply') response.resolve(Response.json(member));
+		else response.reject(new Error('late failure'));
+		const ok = await checking;
+		const untouched = get(f.auth.user) === actor && get(f.auth.authResolution) === state;
+		logout.resolve(new Response(null, { status: 204 }));
+		await leaving;
+		expect(stillAuthenticated).toBe(true);
+		expect(ok).toBe(false);
+		expect(untouched).toBe(true);
+		expect(f.caps).toHaveBeenCalledTimes(discoveries);
+		expect(get(f.auth.authenticated)).toBe(phase === 'successor');
+		expect(get(f.auth.user)?.userId).toBe(phase === 'successor' ? 22 : undefined);
+	});
+
+	it('keeps the result of a newer check in the same uninterrupted login', async () => {
+		const f = await signedIn();
+		const first = Promise.withResolvers<Response>();
+		f.probe.mockReturnValueOnce(first.promise);
+		const old = f.auth.checkAuth();
+		await vi.waitFor(() => expect(f.probe).toHaveBeenCalledTimes(2));
+		await expect(f.auth.checkAuth()).resolves.toBe(true);
+		first.resolve(new Response(null, { status: 401 }));
+		await expect(old).resolves.toBe(true);
+		expect(get(f.auth.user)?.userId).toBe(18);
+	});
+
+	it('retires metadata before notifying synchronous control subscribers', async () => {
+		const f = await signedIn(true);
+		expect(f.account.captureMetadataMember()?.()).toBe(true);
+		expect(get(f.account.metadataAdmission)).not.toBeNull();
+		const events: boolean[] = [];
+		const stop = f.account.controlLogin.subscribe(value => {
+			if (value !== null) return;
+			events.push(f.account.captureMetadataMember() === null &&
+				get(f.account.metadataAdmission) === null && get(f.ui.metadataSession) === null);
+		});
+		f.account.endMailLogin();
+		stop();
+		expect(events).toEqual([true]);
+	});
+
 	it('does not let an older logout reset a successful foreground sign-in', async () => {
 		const f = await signedIn();
 		const late = Promise.withResolvers<Response>();
