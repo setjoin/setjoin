@@ -97,6 +97,32 @@ describe('AssistDrawer', () => {
 		});
 	});
 
+	it.each(['suggestion', 'keyboard'] as const)('keeps Escape reachable after %s submission changes the focused control', async (source) => {
+		const { t } = await import('$lib/i18n');
+		const reply = Promise.withResolvers<{ content: string }>();
+		assistComplete.mockReturnValueOnce(reply.promise);
+		const close = vi.fn();
+		render(AssistDrawer, { open: true, onClose: close });
+		const dialog = screen.getByRole('dialog');
+		if (source === 'suggestion') {
+			const preset = screen.getByRole('button', { name: t('admin.assist.q_alerts') });
+			preset.focus();
+			await fireEvent.click(preset);
+		} else {
+			const box = screen.getByRole('textbox');
+			await fireEvent.input(box, { target: { value: 'Review the queue' } });
+			box.focus();
+			await fireEvent.keyDown(box, { key: 'Enter' });
+		}
+		expect(assistComplete).toHaveBeenCalledTimes(1);
+		expect(dialog).toHaveFocus();
+		reply.resolve({ content: 'Example reply' });
+		await waitFor(() => expect(liveStatus()).toContain('Example reply'));
+		expect(dialog.contains(document.activeElement)).toBe(true);
+		await fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+		expect(close).toHaveBeenCalledTimes(1);
+	});
+
 	it('returns focus to the opener when a pending request is closed', async () => {
 		assistComplete.mockReturnValueOnce(new Promise<{ content: string }>(() => {}));
 		const trigger = document.createElement('button');
