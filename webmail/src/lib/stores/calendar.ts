@@ -1,6 +1,7 @@
 import { writable, derived } from 'svelte/store';
 import {
 	calendarGet,
+	calendarEventGet,
 	calendarEventSet,
 	calendarEventImport,
 	calendarEventRsvp,
@@ -173,7 +174,16 @@ export async function findFreeSlots(params: {
 }): Promise<FreeSlot[]> {
 	await loadSession();
 	const result = await calendarEventQueryFreeSlots(params);
-	return (result.list as FreeSlot[]) ?? [];
+	// The calendar method returns a ranked array. Older clients also wrap it in list.
+	const slots = Array.isArray(result) ? result : result.list;
+	if (!Array.isArray(slots)) throw new Error(result.description || 'Invalid free slot response');
+	return slots as FreeSlot[];
+}
+
+/** Read back a single confirmed event after an uncertain meeting response. */
+export async function readCalendarEvent(id: string): Promise<CalendarEvent | undefined> {
+	await loadSession();
+	return (await calendarEventGet([id])).find((event) => event.id === id);
 }
 
 // ── A3: sharing, shared reads, occurrence edit, delegate, rooms, send update ──

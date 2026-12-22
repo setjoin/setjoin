@@ -11,6 +11,8 @@ import {
 	createEvent,
 	deleteEvent,
 	proposeNewTime,
+	readCalendarEvent,
+	toggleCalendarVisibility,
 	updateEvent,
 	findFreeSlots,
 	openSharedCalendar,
@@ -21,6 +23,7 @@ import { fetchTasks } from '$lib/stores/tasks';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import { createMeeting, MeetError } from '$lib/meet/api';
 import { user } from '$lib/stores/auth';
+import { setLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
 
 vi.mock('$lib/meet/api', async () => {
@@ -53,6 +56,7 @@ vi.mock('$lib/stores/calendar', () => ({
 	deleteEvent: vi.fn(),
 	rsvpEvent: vi.fn(),
 	proposeNewTime: vi.fn(async () => ({})),
+	readCalendarEvent: vi.fn(),
 	toggleCalendarVisibility: vi.fn(),
 	getViewRange: vi.fn(() => ({ start: new Date('2026-06-01'), end: new Date('2026-07-01') })),
 	findFreeSlots: vi.fn(async () => []),
@@ -123,6 +127,8 @@ vi.mock('$lib/stores/calendarSubscriptions.svelte', () => ({
 describe('CalendarApp', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		const previousUser = get(user);
+		user.set({ email: 'a@b.com', isAdmin: false, hasMailbox: true, userId: 14 });
 		vi.mocked(importEvents).mockReset();
 		vi.mocked(loadCalendars).mockReset();
 		vi.mocked(fetchTasks).mockResolvedValue([]);
@@ -132,11 +138,21 @@ describe('CalendarApp', () => {
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
 		jmapSession.set({
+			username: 'a@b.com',
+			primaryAccounts: { 'urn:ietf:params:jmap:calendars': '93', 'urn:ietf:params:jmap:mail': '93' },
+			accounts: {
+				'93': { name: 'a@b.com', isPersonal: true, accountCapabilities: { 'urn:ietf:params:jmap:calendars': {} } },
+				'9': { name: 'delegated@example.test', isPersonal: false, accountCapabilities: {} }
+			},
 			effectiveCapabilities: {
 				apps: { calendar: true, meet: true },
 				features: {}
 			}
 		} as never);
+		return () => {
+			user.set(previousUser);
+			setLocale('en');
+		};
 	});
 
 	it('keeps Import inert until the mounted view has a writable calendar', async () => {
@@ -439,7 +455,11 @@ describe('CalendarApp', () => {
 		const findBtn = screen.getByText('Find slots').closest('button')!;
 		await fireEvent.click(findBtn);
 		await waitFor(() => {
-			expect(findFreeSlots).toHaveBeenCalled();
+			expect(findFreeSlots).toHaveBeenCalledWith(expect.objectContaining({
+				userIds: ['93'],
+				start: new Date(2026, 5, 15, 9).toISOString(),
+				end: new Date(2026, 5, 15, 17).toISOString(),
+			}));
 		});
 	});
 
@@ -447,8 +467,8 @@ describe('CalendarApp', () => {
 	it('renders a conflict badge when findFreeSlots returns a slot with conflictCount > 0', async () => {
 		vi.mocked(findFreeSlots).mockResolvedValueOnce([
 			{
-				start: '2026-06-15T10:00:00Z',
-				end: '2026-06-15T10:30:00Z',
+				start: new Date(2026, 5, 15, 10).toISOString(),
+				end: new Date(2026, 5, 15, 10, 30).toISOString(),
 				score: 42,
 				contiguousFreeMinutes: 30,
 				conflictCount: 1
@@ -463,6 +483,7 @@ describe('CalendarApp', () => {
 		await fireEvent.click(screen.getByText('Find slots').closest('button')!);
 		await waitFor(() => {
 			expect(document.querySelector('.slot-conflict')).toBeTruthy();
+			expect(screen.getByRole('dialog')).toHaveTextContent(Intl.DateTimeFormat().resolvedOptions().timeZone);
 		});
 	});
 
@@ -655,6 +676,94 @@ describe('CalendarApp', () => {
 			expect(createEvent).toHaveBeenCalledTimes(1);
 			expect(createMeeting).toHaveBeenCalledTimes(2);
 			expect(createMeeting).toHaveBeenLastCalledWith(expect.objectContaining({ calendarEventId: 712 }));
+		});
+
+		it('checks the saved event after a lost meeting response without replaying either write', async () => {
+			vi.mocked(createMeeting).mockRejectedValueOnce(new TypeError('Connection interrupted'));
+			vi.mocked(readCalendarEvent)
+				.mockRejectedValueOnce(new Error('Could not read the calendar'))
+				.mockResolvedValueOnce({ ...overnight, isMeeting: false })
+				.mockResolvedValueOnce({ ...overnight, isMeeting: true });
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Night shift' } });
+			await fireEvent.click(screen.getByLabelText('Add setjoin Meet'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
+			expect(screen.queryByRole('button', { name: /retry.*meet/i })).toBeNull();
+			const check = screen.getByRole('button', { name: 'Check meeting status' });
+			await fireEvent.click(check);
+			expect(await screen.findByRole('alert')).toHaveTextContent(/could not read/i);
+			await fireEvent.click(check);
+			expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
+			await fireEvent.click(check);
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(readCalendarEvent).toHaveBeenLastCalledWith('712');
+			expect(createEvent).toHaveBeenCalledTimes(1);
+			expect(createMeeting).toHaveBeenCalledTimes(1);
+		});
+
+		it('does not allow another save or close during the second write', async () => {
+			const pending = Promise.withResolvers<Awaited<ReturnType<typeof createMeeting>>>();
+			vi.mocked(createMeeting).mockReturnValueOnce(pending.promise);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Handover' } });
+			await fireEvent.click(screen.getByLabelText('Add setjoin Meet'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			await waitFor(() => expect(createMeeting).toHaveBeenCalledTimes(1));
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.queryByRole('button', { name: 'Create' })).toBeNull();
+			expect(screen.getByRole('dialog')).toHaveTextContent(/updating the meeting/i);
+			pending.resolve({ meetingId: 3, slug: 'shift', roomName: 'Shift', chatChannelId: null });
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(createEvent).toHaveBeenCalledTimes(1);
+		});
+
+		it('keeps a rejected save actionable in the editor, then accepts a corrected submission', async () => {
+			vi.mocked(createEvent).mockRejectedValueOnce(new Error('Event was refused'));
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			const title = screen.getByLabelText('Title');
+			await fireEvent.input(title, { target: { value: 'Review' } });
+			await fireEvent.submit(title.closest('form')!);
+			const alert = await within(screen.getByRole('dialog')).findByRole('alert');
+			expect(alert).toHaveFocus();
+			expect(alert).toHaveTextContent('Event was refused');
+			expect(title).toHaveValue('Review');
+			await fireEvent.input(title, { target: { value: 'Release review' } });
+			await fireEvent.submit(title.closest('form')!);
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(createEvent).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Release review' }));
+		});
+
+		it.each(['Escape', 'backdrop', 'close'])('supports continuing or discarding an attendee edit via %s', async (exit) => {
+			render(CalendarApp);
+			const open = screen.getByRole('button', { name: 'New event' });
+			await fireEvent.click(open);
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.queryByRole('dialog')).toBeNull();
+			await fireEvent.click(open);
+			const editor = screen.getByRole('dialog');
+			const field = within(editor).getByLabelText('Attendees (comma-separated emails)');
+			await fireEvent.input(field, { target: { value: 'person@example.test' } });
+			if (exit === 'Escape') await fireEvent.keyDown(document, { key: 'Escape' });
+			else if (exit === 'backdrop') await fireEvent.mouseDown(editor.parentElement!);
+			else await fireEvent.click(within(editor).getByRole('button', { name: 'Close' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+			expect(field).toHaveValue('person@example.test');
+			await fireEvent.click(within(editor).getByRole('button', { name: 'Cancel' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(createEvent).not.toHaveBeenCalled();
+		});
+
+		it('limits a shared read-only event to inspection', async () => {
+			calendars.set([{ id: 'cal1', name: 'Read only', isReadOnly: true, isShared: true }]);
+			const detail = await openOvernight();
+			expect(within(detail).queryByRole('button', { name: 'Edit' })).toBeNull();
+			expect(within(detail).queryByRole('button', { name: 'Delete' })).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Share' })).toBeNull();
 		});
 	});
 
