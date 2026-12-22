@@ -784,8 +784,17 @@
 
 	const statusColumns: Task['status'][] = ['needs-action', 'in-progress', 'completed', 'cancelled'];
 
+	function clearFilters() {
+		searchText.set('');
+		statusFilter.set(null);
+	}
+
+	function taskLabel(action: string, task: Task) {
+		return action + ' — ' + task.title;
+	}
+
 	const statusFilterOptions = $derived([
-		{ value: '', label: 'All statuses' },
+		{ value: '', label: t('tasks.board.allStatuses') },
 		...statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))
 	]);
 
@@ -843,7 +852,7 @@
 		<div class="error-banner" role="alert">{error || refreshError}</div>
 	{/if}
 
-	<PimShell title="Tasks">
+	<PimShell title={t('tasks.title')}>
 		{#snippet topbarActions()}
 			{#if $activeView.kind === 'personal'}
 				<Input bind:value={$searchText} placeholder="Search tasks" aria-label="Search tasks" maxlength={255} size="md" />
@@ -923,7 +932,7 @@
 			{#if $activeView.kind === 'personal'}
 				<div class="sidebar-filter">
 					<Select
-						label="Filter by status"
+						label={t('tasks.board.filter')}
 						value={$statusFilter || ''}
 						onchange={(e) => statusFilter.set((e.currentTarget as HTMLSelectElement).value || null)}
 						options={statusFilterOptions}
@@ -975,8 +984,18 @@
 				<div class="loading-wrap">
 					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
 				</div>
+			{:else if !boardTasks.length && (refreshError || error)}
+				{#if $activeView.kind === 'personal'}
+					<Button variant="secondary" onclick={() => void refreshTasks()}>{t('common.retry')}</Button>
+				{/if}
+			{:else if !boardTasks.length && $activeView.kind === 'personal' && ($searchText || $statusFilter)}
+				<EmptyState title={t('tasks.board.noResults')}>
+					{#snippet action()}
+						<Button variant="secondary" onclick={clearFilters}>{t('tasks.board.clear')}</Button>
+					{/snippet}
+				</EmptyState>
 			{:else if boardTasks.length === 0}
-				<EmptyState title="No tasks. Create your first task." />
+				<EmptyState title={t('tasks.board.empty')} />
 			{:else if $viewMode === 'kanban'}
 				{@const grouped = groupByStatus(boardTasks)}
 				<div class="kanban" aria-busy={loading}>
@@ -1002,24 +1021,22 @@
 										ondragend={() => { draggingId = null; }}
 										ondragover={(e) => e.preventDefault()}
 										ondrop={(e) => { e.preventDefault(); e.stopPropagation(); reorderBefore(task, grouped[status] || [], status); }}
-										onclick={() => openDetailModal(task)}
-										role="button"
-										tabindex="0"
-										onkeydown={(e) => {
-											if (e.target !== e.currentTarget) return;
-											if (e.key === 'Enter' || e.key === ' ') {
-												e.preventDefault();
-												openDetailModal(task);
-											}
-										}}
+										role="listitem"
 									>
 										<div class="card-header">
-											<span class="priority-dot" style="background: {priorityColor(task.priority)}" title={priorityLabel(task.priority)}></span>
+											<span class="card-priority">
+												<span class="priority-dot" aria-hidden="true" style="background: {priorityColor(task.priority)}"></span>
+												<span class="sr-only">{t('tasks.priority')} </span>
+												<span>{priorityLabel(task.priority)}</span>
+											</span>
 											{#if task.dueAt}
 												<span class="due-date" class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</span>
 											{/if}
 										</div>
-										<h4 class="card-title">{task.title}</h4>
+										<h4 class="card-title" aria-label={task.title}>
+											<button type="button" class="task-open" aria-label={taskLabel(t('tasks.board.view'), task)}
+												onclick={() => openDetailModal(task)}>{task.title}</button>
+										</h4>
 										{#if checklistProgress(task).total > 0}
 											{@const clp = checklistProgress(task)}
 											<span class="checklist-badge">
@@ -1035,10 +1052,13 @@
 										{/if}
 										<div class="card-actions">
 											{#if status !== 'in-progress'}
-												<button class="action-btn" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); moveStatus(task, 'in-progress'); }}>Start</button>
+												{@const action = t(status === 'completed' ? 'tasks.board.reopen' : 'tasks.board.start')}
+												<button type="button" class="action-btn" aria-label={taskLabel(action, task)}
+													disabled={isTaskBusy(task.id)} onclick={() => moveStatus(task, 'in-progress')}>{action}</button>
 											{/if}
 											{#if status !== 'completed'}
-												<button class="action-btn" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); moveStatus(task, 'completed'); }}>Done</button>
+												<button type="button" class="action-btn" aria-label={taskLabel(t('tasks.board.done'), task)}
+													disabled={isTaskBusy(task.id)} onclick={() => moveStatus(task, 'completed')}>{t('tasks.board.done')}</button>
 											{/if}
 										</div>
 									</div>
@@ -1048,17 +1068,19 @@
 					{/each}
 				</div>
 			{:else}
-				<div class="list-view" aria-busy={loading}>
+				<!-- The table can overflow horizontally. Its named scroll region needs a keyboard stop (DESIGN_PATTERNS §2.4). -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="list-view" aria-busy={loading} role="region" tabindex="0" aria-label={t('tasks.board.table')}>
 					<table>
 						<thead>
 							<tr>
-								<th class="check-col"><span class="sr-only">Done</span></th>
-								<th>Task</th>
-								<th>Status</th>
-								<th>Priority</th>
-								<th>Due</th>
-								<th>Assignee</th>
-								<th>Actions</th>
+								<th scope="col" class="check-col"><span class="sr-only">{t('tasks.board.done')}</span></th>
+								<th scope="col">{t('tasks.board.task')}</th>
+								<th scope="col">{t('tasks.board.status')}</th>
+								<th scope="col">{t('tasks.priority')}</th>
+								<th scope="col">{t('tasks.due')}</th>
+								<th scope="col">{t('tasks.assignee')}</th>
+								<th scope="col">{t('tasks.board.actions')}</th>
 							</tr>
 						</thead>
 						<tbody>
@@ -1069,35 +1091,25 @@
 									ondragend={() => { draggingId = null; }}
 									ondragover={(e) => e.preventDefault()}
 									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
-									onclick={() => openDetailModal(task)}
-									onkeydown={(e) => {
-										if (e.target !== e.currentTarget) return;
-										if (e.key === 'Enter' || e.key === ' ') {
-											e.preventDefault();
-											openDetailModal(task);
-										}
-									}}
-									role="button"
-									tabindex="0"
 									class="list-row"
 									class:dragging={draggingId === task.id}
 									class:sub-row={isChild}
 								>
 									<td class="check-col">
-										<input
-											type="checkbox"
-											aria-label="Mark task done"
-											checked={task.status === 'completed'}
-											disabled={isTaskBusy(task.id)}
-											onclick={(e) => {
-												e.stopPropagation();
-												moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed');
-											}}
-										/>
+										<label class="check-target">
+											<input
+												type="checkbox"
+												aria-label={taskLabel(t(task.status === 'completed' ? 'tasks.board.reopenTask' : 'tasks.board.complete'), task)}
+												checked={task.status === 'completed'}
+												disabled={isTaskBusy(task.id)}
+												onclick={() => moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed')}
+											/>
+										</label>
 									</td>
 									<td>
 										<div class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
-											{task.title}
+											<button type="button" class="task-open" aria-label={taskLabel(t('tasks.board.view'), task)}
+												onclick={() => openDetailModal(task)}>{task.title}</button>
 											{#if !isChild}
 												{@const prog = childProgress(task.id)}
 												{#if prog.total > 0}
@@ -1122,19 +1134,23 @@
 										</span>
 									</td>
 									<td>
-										<span class="priority-badge" style="color: {priorityColor(task.priority)}">
+										<span class="priority-badge">
 											{priorityLabel(task.priority)}
 										</span>
 									</td>
 									<td class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</td>
 									<td>{task.assigneeName || task.assigneeEmail || '-'}</td>
-									<td class="actions-cell">
-										<IconButton label="Edit task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); openEditModal(task); }}>
-											<Icon name="Pencil" size={16} />
-										</IconButton>
-										<IconButton label="Delete task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); removeTask(task); }}>
-											<Icon name="Trash2" size={16} />
-										</IconButton>
+									<td>
+										<div class="actions-cell">
+											<IconButton label={taskLabel(t('tasks.board.edit'), task)} variant="ghost" size="md"
+												disabled={isTaskBusy(task.id)} onclick={() => openEditModal(task)}>
+												<Icon name="Pencil" size={16} />
+											</IconButton>
+											<IconButton label={taskLabel(t('tasks.board.delete'), task)} variant="ghost" size="md"
+												disabled={isTaskBusy(task.id)} onclick={() => removeTask(task)}>
+												<Icon name="Trash2" size={16} />
+											</IconButton>
+										</div>
 									</td>
 								</tr>
 							{/snippet}
@@ -1703,6 +1719,61 @@
 		cursor: grab;
 	}
 
+	.task-open {
+		display: block;
+		width: 100%;
+		min-height: var(--sidebar-item-height);
+		padding: 0;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+
+	.task-open:hover {
+		color: var(--text-accent);
+		text-decoration: underline;
+		text-underline-offset: var(--space-1);
+	}
+
+	.check-target, .card-priority {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-2);
+	}
+
+	.check-target {
+		min-height: var(--row-height);
+		min-width: var(--row-height);
+		cursor: pointer;
+	}
+
+	.check-target input { margin: 0; cursor: pointer; accent-color: var(--accent); }
+	.card-priority { color: var(--text-secondary); font-size: var(--text-sm); }
+	.task-open:focus-visible, .action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.task-open, .check-target, .action-btn {
+			min-width: var(--table-toolbar-height);
+			min-height: var(--table-toolbar-height);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.task-open:focus-visible, .action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
+			outline-color: Highlight;
+		}
+		.action-btn { border-color: ButtonBorder; }
+	}
+
 	.task-card.dragging,
 	.list-row.dragging {
 		opacity: 0.5;
@@ -1725,7 +1796,7 @@
 
 	.due-date {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.due-date.overdue,
@@ -1744,7 +1815,8 @@
 	.card-desc {
 		margin: 0 0 0.5rem;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
 		line-height: 1.4;
 	}
 
@@ -1752,6 +1824,7 @@
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
 		margin-bottom: 0.5rem;
+		overflow-wrap: anywhere;
 	}
 
 	.card-actions {
@@ -1762,11 +1835,11 @@
 
 	.action-btn {
 		background: var(--surface-sunken);
-		color: var(--text-secondary);
+		color: var(--text-primary);
 		border: 1px solid var(--border-default);
 		padding: 0.2rem 0.5rem;
 		border-radius: var(--radius-sm);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		font-family: var(--font-sans);
 		cursor: pointer;
 		transition: background var(--duration-fast, 0.15s);
@@ -1808,10 +1881,6 @@
 		color: var(--text-primary);
 	}
 
-	.list-row {
-		cursor: pointer;
-	}
-
 	.list-row:hover {
 		background: var(--surface-hover);
 	}
@@ -1822,9 +1891,10 @@
 	}
 
 	.list-title.done {
-		text-decoration: line-through;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
+
+	.list-title.done .task-open { text-decoration: line-through; }
 
 	/* — Subtasks (one level) — */
 	.sub-row td:first-child {
@@ -1862,7 +1932,8 @@
 
 	.list-desc {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
+		overflow-wrap: anywhere;
 	}
 
 	/* — Status badges — */
@@ -1890,7 +1961,7 @@
 
 	.status-cancelled {
 		background: var(--surface-sunken);
-		color: var(--text-disabled);
+		color: var(--text-secondary);
 	}
 
 	.priority-badge {

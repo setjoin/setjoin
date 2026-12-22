@@ -1009,7 +1009,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				const tasks = render(TasksApp);
 				await screen.findByText('Task Initial Item');
 				h.setHoldTaskQueries(true);
-				await fireEvent.click(screen.getByRole('button', { name: 'Delete task' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Task Initial Item' }));
 				await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(1));
 				tasks.unmount();
 				if (phase === 'before-feedback-disposed') resetWebmailSyncRuntimeForTests();
@@ -1250,7 +1250,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			await waitFor(() => expect(screen.getByText('Task Initial Item')).toBeInTheDocument());
 
 			h.setHoldTaskQueries(true);
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Task Initial Item' }));
 			await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(1));
 
 			h.setHoldTaskQueries(false);
@@ -1267,7 +1267,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 
 			// 2. Late stale RESOLVE after a newer search settles must NOT overwrite fresh search results.
 			h.setHoldTaskQueries(true);
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Review board task' }));
 			await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(2));
 
 			const lateWinTask: Task = { ...TASK_RECONNECT, id: 'tk-late-win', title: 'Latest Search Winner' };
@@ -1297,7 +1297,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			await waitFor(() => expect(screen.getByText('Task Initial Item')).toBeInTheDocument());
 
 			h.setHoldTaskQueries(true);
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Task Initial Item' }));
 			await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(1));
 
 			await fireEvent.input(screen.getByLabelText('Search tasks'), { target: { value: 'board' } });
@@ -1317,7 +1317,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			expect(vB.container.querySelector('.error-banner')).toBeNull();
 
 			// 4. Early stale REJECT before search settles -> no error banner & keeps aria-busy=true.
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Review board task' }));
 			await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(3));
 			await fireEvent.input(screen.getByLabelText('Search tasks'), { target: { value: 'board-2' } });
 			await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(4));
@@ -1335,7 +1335,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			expect(vB.container.querySelector('.error-banner')).toBeNull();
 
 			// 5. Un-superseded post-action refresh failure surfaces error, and subsequent search clears it.
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Board follow-up task' }));
 			await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(5));
 			h.pendingTaskQuery[4].deferred.reject(new Error('Current refresh failed'));
 			await waitFor(() => {
@@ -1353,7 +1353,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 
 			// 6. Real write failure (un-superseded) still surfaces `.error-banner`.
 			h.rejectNextTaskSetOnce(new Error('Task status update denied'));
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Recovered board task' }));
 			await waitFor(() => {
 				expect(vB.container.querySelector('.error-banner')?.textContent).toContain('Task status update denied');
 			});
@@ -1378,7 +1378,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				onTaskListPush('team');
 				await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(1));
 
-				await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Start — Team initial task' }));
 				await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(2));
 
 				const stalePushTask: Task = { ...listItem, id: 'lt-stale', title: 'Stale pre-mutation push task' };
@@ -1432,7 +1432,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				h.setHoldListTaskReads(true);
 
 				if (withPriorError) {
-					await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+					await fireEvent.click(screen.getByRole('button', { name: 'Start — Team reverse initial' }));
 					await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(1));
 					h.pendingListTaskReads[0].deferred.reject(new Error('Prior refresh failed'));
 					await waitFor(() => {
@@ -1442,7 +1442,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				}
 
 				// Mutation targeted refresh starts, then a newer push supersedes it before settling.
-				await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Start — Team reverse initial' }));
 				await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(1));
 				onTaskListPush('team');
 				await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(2));
@@ -1468,7 +1468,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				h.pendingListTaskReads.length = 0;
 				onTaskListPush('team');
 				await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(1));
-				await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Start — Team reverse initial' }));
 				await waitFor(() => expect(h.pendingListTaskReads).toHaveLength(2));
 				h.pendingListTaskReads[1].deferred.resolve([
 					{ ...listItem, status: 'in-progress', title: 'Fresh post-write row' }

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { settled } from 'svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tasks, viewMode, searchText, statusFilter } from '$lib/stores/tasks';
 import { toasts, clearToasts } from '$lib/components/ui';
 import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
@@ -142,7 +142,7 @@ describe('Tasks Page - Loading States', () => {
 			expect(saveCalls).toBe(1);
 			expect(reads).toBe(3);
 			// A new editor can already own this card while the older read is pending.
-			await fireEvent.click(cardTitle);
+			await fireEvent.click(within(cardTitle).getByRole('button', { name: 'View task — ' + created.title }));
 			await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Newer draft' } });
 		} finally {
@@ -220,7 +220,7 @@ describe('Tasks Page - Loading States', () => {
 		});
 	});
 
-	it('list rows are keyboard-accessible (role=button, tabindex, key handler)', async () => {
+	it('keeps native task rows and keyboard activation on their own detail buttons', async () => {
 		const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
 		tasks.set([mockTask as any]);
 		setupFetch([mockTask]);
@@ -232,13 +232,17 @@ describe('Tasks Page - Loading States', () => {
 			expect(screen.getByText('Keyboard Task')).toBeTruthy();
 		});
 
-		const row = document.querySelector('tr.list-row') as HTMLElement;
-		expect(row).toBeTruthy();
-		expect(row.getAttribute('role')).toBe('button');
-		expect(row.getAttribute('tabindex')).toBe('0');
-
-		// Space opens the detail modal (Enter-only is insufficient per WCAG 4.1.2).
-		await fireEvent.keyDown(row, { key: ' ' });
+		const row = screen.getByRole('row', { name: /Keyboard Task/ });
+		const trigger = within(row).getByRole('button', { name: 'View task — Keyboard Task' });
+		expect(trigger.tagName).toBe('BUTTON');
+		trigger.focus();
+		expect(trigger).toHaveFocus();
+		const space = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+		await fireEvent(trigger, space);
+		expect(space.defaultPrevented).toBe(false);
+		// jsdom requires the native activation click after keyup.
+		await fireEvent.keyUp(trigger, { key: ' ', code: 'Space' });
+		await fireEvent.click(trigger);
 		await waitFor(() => {
 			// Detail dialog renders the Edit action button.
 			expect(screen.getByText('Edit')).toBeTruthy();
@@ -260,8 +264,7 @@ describe('Tasks Page - Loading States', () => {
 			expect(screen.getByText('Task to delete')).toBeTruthy();
 		});
 
-		// Find delete button by aria-label (restyled uses the Trash2 Lucide icon, not an emoji)
-		const deleteBtn = document.querySelector('button[aria-label="Delete task"]') as HTMLButtonElement;
+		const deleteBtn = screen.getByRole('button', { name: 'Delete task — Task to delete' });
 		expect(deleteBtn).toBeTruthy();
 
 		await fireEvent.click(deleteBtn);

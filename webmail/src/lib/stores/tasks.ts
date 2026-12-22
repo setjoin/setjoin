@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import { t } from '$lib/i18n';
 import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
 import type { Task, JmapMethodResponse } from '$lib/types/jmap';
 
@@ -109,10 +110,10 @@ export function groupByStatus(taskList: Task[]): Record<string, Task[]> {
 
 export function priorityLabel(p: number): string {
 	switch (p) {
-		case 9: return 'High';
-		case 5: return 'Medium';
-		case 1: return 'Low';
-		default: return 'None';
+		case 9: return t('tasks.board.priorityHigh');
+		case 5: return t('tasks.board.priorityMedium');
+		case 1: return t('tasks.board.priorityLow');
+		default: return t('tasks.board.priorityNone');
 	}
 }
 
@@ -127,10 +128,10 @@ export function priorityColor(p: number): string {
 
 export function statusLabel(s: string): string {
 	switch (s) {
-		case 'needs-action': return 'To Do';
-		case 'in-progress': return 'In Progress';
-		case 'completed': return 'Done';
-		case 'cancelled': return 'Cancelled';
+		case 'needs-action': return t('tasks.board.needsAction');
+		case 'in-progress': return t('tasks.board.inProgress');
+		case 'completed': return t('tasks.board.completed');
+		case 'cancelled': return t('tasks.board.cancelled');
 		default: return s;
 	}
 }

@@ -248,7 +248,7 @@ test.describe('Network resilience @user-parallel', () => {
     });
     const card = page.locator('.task-card', { hasText: title });
     await expect(card).toBeVisible({ timeout: 10000 });
-    await card.click();
+    await card.getByRole('button', { name: 'View task — ' + title, exact: true }).click();
     const detail = page.getByRole('dialog', { name: title });
     await expect(detail).toBeVisible({ timeout: 10000 });
     await expect(detail.getByText(description)).toBeVisible();

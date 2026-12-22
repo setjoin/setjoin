@@ -1072,12 +1072,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/lib/components/TasksApp.svelte": {
-		"occurrences": [
-			"<span title={priorityLabel(task.priority)}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/lib/components/admin/BreakGlassBanner.svelte": {
 		"occurrences": [
 			"<span title={a.display_name || a.email}>"
