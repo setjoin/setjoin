@@ -2,11 +2,12 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
+	import { derived } from 'svelte/store';
 	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import { checkedAvailability } from '$lib/jmap/calendarAvailability';
 	import { goto } from '$app/navigation';
 
-	import { user } from '$lib/stores/auth';
+	import { user, authGeneration, impersonating } from '$lib/stores/auth';
 	import PimShell from '$lib/components/PimShell.svelte';
 	import { Dialog, Drawer, Button, IconButton, Input, Select, Textarea, Checkbox, ListSkeleton, EmptyState, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -32,7 +33,7 @@
 	import { calendarSubscriptions, formatSyncedAgo } from '$lib/stores/calendarSubscriptions.svelte';
 	import { fetchTasks, priorityColor } from '$lib/stores/tasks';
 	import { parseError } from '$lib/errors';
-	import type { CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task, AvailabilityResult, AvailabilityQuery, AvailabilityInterval, AvailabilitySlot, ContactCard } from '$lib/types/jmap';
+	import type { JmapSession, CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task, AvailabilityResult, AvailabilityQuery, AvailabilityInterval, AvailabilitySlot, ContactCard } from '$lib/types/jmap';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import * as meetApi from '$lib/meet/api';
 	import { updateEvent } from '$lib/stores/calendar';
@@ -282,8 +283,8 @@
 	let schedulingSeq = 0;
 	let schedulingAbort: AbortController | null = null;
 	let schedulingIdentityKey = '';
-	const schedulingAccountId = $derived.by(() => {
-		const session = $jmapSession;
+	let schedulingDirectoryAvailable = false;
+	function personalCalendarAccount(session: JmapSession | null) {
 		const accountId = session?.primaryAccounts?.['urn:ietf:params:jmap:calendars'];
 		if (typeof accountId !== 'string' || !/^[1-9]\d*$/.test(accountId)) return '';
 		const account = session?.accounts?.[accountId];
@@ -291,17 +292,17 @@
 		const capabilities = account.accountCapabilities;
 		if (!capabilities || !Object.prototype.hasOwnProperty.call(capabilities, 'urn:ietf:params:jmap:calendars')) return '';
 		return accountId;
-	});
-	const directoryAvailable = $derived.by(() => {
-		const session = $jmapSession;
-		const accountId = schedulingAccountId;
-		if (!accountId || !$effectiveCaps.enabledApps.includes('contacts') ||
-				!$effectiveCaps.enabledApps.includes('calendar')) return false;
+	}
+	const schedulingAccountId = $derived(personalCalendarAccount($jmapSession));
+	function canUseDirectory(session: JmapSession | null, accountId: string) {
+		const apps = session?.effectiveCapabilities?.apps;
+		if (!accountId || apps?.contacts !== true || apps.calendar !== true) return false;
 		if (session?.primaryAccounts?.['urn:ietf:params:jmap:contacts'] !== accountId) return false;
 		const account = session?.accounts?.[accountId];
 		const capabilities = account?.accountCapabilities;
 		return !!capabilities && Object.prototype.hasOwnProperty.call(capabilities, 'urn:ietf:params:jmap:contacts');
-	});
+	}
+	const directoryAvailable = $derived(canUseDirectory($jmapSession, schedulingAccountId));
 	let directoryQuery = $state('');
 	let directorySuggestions = $state<ContactCard[]>([]);
 	let directorySearching = $state(false);
@@ -1720,32 +1721,38 @@
 		}
 	}
 
-	// Never reuse another account's results or its continuation date.
-	$effect(() => {
-		void $jmapSession;
-		void $user;
-		const accountId = schedulingAccountId;
-		const self = $user?.email?.toLowerCase() ?? '';
-		const key = `${accountId}|${self}|${directoryAvailable ? 'directory' : 'self'}`;
-		const changed = key !== schedulingIdentityKey;
+	// Store notifications are synchronous. A switch away and back in the
+	// same render must still retire selected people and pending rechecks.
+	onMount(() => derived(
+		[jmapSession, user, authGeneration, impersonating],
+		([session, actor, generation, delegated]) => {
+			const accountId = personalCalendarAccount(session);
+			const key = JSON.stringify([
+				generation, delegated, actor?.userId, actor?.email?.toLowerCase(),
+				session?.username, accountId, session?.effectiveCapabilities?.apps?.calendar === true
+			]);
+			return { key, directory: canUseDirectory(session, accountId) };
+		}
+	).subscribe(({ key, directory }) => {
+		const scopeChanged = key !== schedulingIdentityKey;
+		const directoryChanged = directory !== schedulingDirectoryAvailable;
 		schedulingIdentityKey = key;
-		schedulingSeq++;
-		availabilityVerifySeq++;
-		abortSchedulingRequests();
-		schedulingError = '';
-		schedulingLoading = false;
-		checkedDates = null;
-		freeSlots = [];
-		clearAvailabilityResult();
-		rosterLabels = [];
-		if (changed) {
-			pickedStartInstant = '';
-			pickedEndInstant = '';
+		schedulingDirectoryAvailable = directory;
+		resetScheduleResults();
+		if (!scopeChanged && !directoryChanged) return;
+		pickedStartInstant = '';
+		pickedEndInstant = '';
+		if (scopeChanged) {
+			schedulingAttendees = '';
 			resetSchedulingRoster('');
 		} else {
-			abortDirectorySearch(false);
+			// Only text deliberately entered in this draft survives a
+			// directory availability change. Cards require a fresh selection.
+			abortDirectorySearch(true);
+			selectedContacts = [];
+			requiredEntries = requiredEntries.map(({ address }) => ({ address, contactId: null }));
 		}
-	});
+	}));
 
 	$effect(() => {
 		const recheck = () => {
