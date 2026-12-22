@@ -229,17 +229,23 @@
 	<AdminUnavailableState title={t('admin.device_review.read_denied_title')} description={t('admin.device_review.read_denied_description')} />
 {:else}
 	<div class='filters'>
-		<select class='input' aria-label={t('admin.device_review.filter_platform')} value={filterPlatform} onchange={(event) => changeFilter('platform', event)} disabled={busy || retrying || !!confirmation || loading}>
-			<option value=''>{t('admin.device_review.all_platforms')}</option>
-			{#each platforms as platform (platform)}<option value={platform}>{platform}</option>{/each}
-		</select>
-		<select class='input' aria-label={t('admin.device_review.filter_compliance')} value={filterCompliance} onchange={(event) => changeFilter('compliance', event)} disabled={busy || retrying || !!confirmation || loading}>
-			<option value=''>{t('admin.device_review.all_statuses')}</option>
-			<option value='compliant'>{t('admin.device_review.status_compliant')}</option>
-			<option value='non_compliant'>{t('admin.device_review.status_non_compliant')}</option>
-			<option value='grace'>{t('admin.device_review.status_grace')}</option>
-			<option value='quarantined'>{t('admin.device_review.status_quarantined')}</option>
-		</select>
+		<label class="sj-filter-field" for="devices-platform">
+			<span>{t('admin.filter.platform')}</span>
+			<select class='input' id="devices-platform" value={filterPlatform} onchange={(event) => changeFilter('platform', event)} disabled={busy || retrying || !!confirmation || loading}>
+				<option value=''>{t('admin.device_review.all_platforms')}</option>
+				{#each platforms as platform (platform)}<option value={platform}>{platform}</option>{/each}
+			</select>
+		</label>
+		<label class="sj-filter-field" for="devices-compliance">
+			<span>{t('admin.filter.compliance')}</span>
+			<select class='input' id="devices-compliance" value={filterCompliance} onchange={(event) => changeFilter('compliance', event)} disabled={busy || retrying || !!confirmation || loading}>
+				<option value=''>{t('admin.device_review.all_statuses')}</option>
+				<option value='compliant'>{t('admin.device_review.status_compliant')}</option>
+				<option value='non_compliant'>{t('admin.device_review.status_non_compliant')}</option>
+				<option value='grace'>{t('admin.device_review.status_grace')}</option>
+				<option value='quarantined'>{t('admin.device_review.status_quarantined')}</option>
+			</select>
+		</label>
 		{#if selectedVisible.length > 0}
 			<div class='bulk-actions'>
 				<span class='bulk-count'>{selectedVisible.length} {t('admin.device_review.selected_suffix')}</span>
@@ -327,6 +333,7 @@
 	h1 { font-size: var(--text-xl); }
 	h2 { font-size: var(--text-lg); }
 	.subtitle, .muted, .note { color: var(--text-secondary); font-size: var(--text-sm); }
+	.filters label { min-width: 0; max-width: 100%; }
 	.filters select {
 		min-width: 0;
 		max-width: 100%;

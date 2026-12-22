@@ -7,6 +7,8 @@
 // so the same SFU test seam applies (the SFU is NOT run in unit tests).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { page } from '$app/state';
+import { tick as flushUI } from 'svelte';
 import MeetApp from './MeetApp.svelte';
 import { MeetError, type Meeting } from '$lib/meet/api';
 import { toasts, clearToasts } from '$lib/components/ui';
@@ -583,6 +585,7 @@ describe('MeetApp', () => {
 		render(MeetApp);
 		await vi.waitFor(() => expect(listMeetings).toHaveBeenCalled());
 
+		await fireEvent.input(screen.getByPlaceholderText('Meeting title'), { target: { value: 'Review' } });
 		await fireEvent.click(screen.getByText('New meeting'));
 
 		await vi.waitFor(() => expect(toasts.some((tst) => tst.message === 'Could not create the meeting')).toBe(true));
@@ -662,7 +665,7 @@ describe('MeetApp', () => {
 	it('[UX #1, structural] createMeeting showToast(errText(e)) on failure, never the dead errorMessage assignment', async () => {
 		const mod = (await import('./MeetApp.svelte?raw')) as unknown as { default: string };
 		const src = mod.default;
-		const re = /async function createMeeting\([^)]*\)\s*:\s*Promise<void>\s*\{[\s\S]*?catch \(e\) \{\s*showToast\(errText\(e\)\);/;
+		const re = /async function createMeeting\([^)]*\)\s*:\s*Promise<void>\s*\{[\s\S]*?catch \(e\) \{\s*if \(!current\(\)\) return;\s*showToast\(errText\(e\)\);/;
 		expect(src, 'createMeeting should showToast(errText(e)) on failure').toMatch(re);
 	});
 
@@ -1856,4 +1859,171 @@ describe('MEET-DP1 presentation caller lifetimes', () => {
 			}
 		});
 	}
+});
+
+describe('Meet landing interactions (#897)', () => {
+	const receipt = { meetingId: 74, slug: 'Example_73-a', roomName: 'example-room', chatChannelId: null };
+	const create = () => screen.getByRole('button', { name: 'New meeting' });
+	const joinByLink = () => screen.getByRole('button', { name: 'Join by link' });
+	const title = () => screen.getByPlaceholderText('Meeting title');
+	const link = () => screen.getByPlaceholderText('Paste a meeting link or code');
+
+	beforeEach(() => {
+		createMeeting.mockReset().mockResolvedValue(receipt);
+		resolveSlug.mockReset().mockResolvedValue(meeting({ slug: receipt.slug }));
+		getMeeting.mockReset().mockResolvedValue(meeting(receipt));
+	});
+
+	it.each([
+		receipt.slug,
+		'/meet/join/' + receipt.slug,
+		location.origin + '/meet/join/' + receipt.slug,
+		'/meet?slug=' + receipt.slug,
+		location.origin + '/meet?slug=' + receipt.slug,
+	])('resolves a code or product link only through the meeting slug (%s)', async (target) => {
+		render(MeetApp);
+		await fireEvent.input(link(), { target: { value: ' ' + target + ' ' } });
+		await fireEvent.click(joinByLink());
+		expect(resolveSlug).toHaveBeenCalledExactlyOnceWith(receipt.slug);
+		expect(createMeeting).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		'https://outside.invalid/meet?slug=wrong',
+		'/unrelated?slug=wrong',
+		'/meet?slug=one&slug=two',
+		'/meet/join/one?slug=two',
+		'/meet/join/one%2Ftwo',
+		'not a meeting code',
+	])('keeps an invalid join input for correction without opening anything (%s)', async (target) => {
+		render(MeetApp);
+		await fireEvent.input(link(), { target: { value: target } });
+		await fireEvent.click(joinByLink());
+		expect(resolveSlug).not.toHaveBeenCalled();
+		expect(getMeeting).not.toHaveBeenCalled();
+		expect(link()).toHaveValue(target);
+		expect(link()).toHaveAttribute('aria-invalid', 'true');
+		expect(link()).toHaveFocus();
+	});
+
+	it('has persistent labels and submits only the form containing the input', async () => {
+		render(MeetApp);
+		expect(screen.getByLabelText('Meeting title')).toBe(title());
+		expect(screen.getByLabelText('Meeting link or code')).toBe(link());
+		await fireEvent.input(title(), { target: { value: 'Not submitted' } });
+		await fireEvent.input(link(), { target: { value: receipt.slug } });
+		await fireEvent.submit(link().closest('form')!);
+		expect(resolveSlug).toHaveBeenCalledExactlyOnceWith(receipt.slug);
+		expect(createMeeting).not.toHaveBeenCalled();
+	});
+
+	it('does not use placeholder text as a blank meeting title', async () => {
+		render(MeetApp);
+		await fireEvent.input(title(), { target: { value: '  ' } });
+		await fireEvent.click(create());
+		expect(createMeeting).not.toHaveBeenCalled();
+		expect(title()).toHaveAttribute('aria-invalid', 'true');
+		expect(title()).toHaveFocus();
+	});
+
+	it('locks both entry actions until the single create receipt opens its own meeting', async () => {
+		const pending = Promise.withResolvers<typeof receipt>();
+		createMeeting.mockReturnValue(pending.promise);
+		render(MeetApp);
+		await fireEvent.input(title(), { target: { value: '  Team review  ' } });
+		const trigger = create();
+		try {
+			await Promise.all([fireEvent.click(trigger), fireEvent.click(trigger)]);
+			expect(createMeeting).toHaveBeenCalledExactlyOnceWith({ title: 'Team review' });
+			expect(trigger).toBeDisabled();
+			expect(joinByLink()).toBeDisabled();
+			expect(screen.getByRole('status')).toHaveTextContent(/creating/i);
+			await fireEvent.submit(trigger.closest('form')!);
+			expect(createMeeting).toHaveBeenCalledOnce();
+			pending.resolve(receipt);
+			await vi.waitFor(() => expect(getMeeting).toHaveBeenCalledExactlyOnceWith(receipt.meetingId));
+			await screen.findByTestId('prejoin-preview');
+			expect(resolveSlug).not.toHaveBeenCalled();
+			expect(createMeeting).toHaveBeenCalledOnce();
+		} finally {
+			pending.resolve(receipt);
+		}
+	});
+
+	it('checks an unknown outcome by reading the list without matching by title or reposting', async () => {
+		createMeeting.mockRejectedValueOnce(new MeetError({ status: 503, code: '', detail: 'Uncertain result' }));
+		render(MeetApp);
+		await vi.waitFor(() => expect(listMeetings).toHaveBeenCalledOnce());
+		await fireEvent.input(title(), { target: { value: 'Review' } });
+		await fireEvent.click(create());
+		const check = await screen.findByRole('button', { name: 'Check meetings' });
+		expect(title()).toHaveValue('Review');
+		expect(create()).toBeDisabled();
+		listMeetings.mockResolvedValueOnce([meeting({ title: 'Review' })]);
+		await fireEvent.click(check);
+		await screen.findByText('Review');
+		expect(listMeetings).toHaveBeenCalledTimes(2);
+		expect(createMeeting).toHaveBeenCalledOnce();
+		expect(getMeeting).not.toHaveBeenCalled();
+	});
+
+	it('separates creation from a failed detail read and retries the read by ID', async () => {
+		getMeeting.mockRejectedValueOnce(new Error('read failed'));
+		render(MeetApp);
+		await fireEvent.input(title(), { target: { value: 'Read check' } });
+		await fireEvent.click(create());
+		const reopen = await screen.findByRole('button', { name: 'Open created meeting' });
+		expect(document.body).toHaveTextContent(/meeting created/i);
+		await fireEvent.click(reopen);
+		await screen.findByTestId('prejoin-preview');
+		expect(createMeeting).toHaveBeenCalledOnce();
+		expect(getMeeting).toHaveBeenCalledTimes(2);
+		expect(getMeeting).toHaveBeenNthCalledWith(1, receipt.meetingId);
+		expect(getMeeting).toHaveBeenNthCalledWith(2, receipt.meetingId);
+	});
+
+	it.each(['navigation', 'account switch', 'unmount'])('ignores a stale receipt or rejection after %s', async (exit) => {
+		const initialPath = page.url.pathname;
+		for (const result of ['receipt', 'refusal']) {
+			const pending = Promise.withResolvers<typeof receipt>();
+			createMeeting.mockReturnValueOnce(pending.promise);
+			const mounted = render(MeetApp);
+			try {
+				await fireEvent.input(title(), { target: { value: 'Unsaved' } });
+				await fireEvent.click(create());
+				if (exit === 'unmount') mounted.unmount();
+				if (exit === 'navigation') page.url.pathname = '/calendar';
+				if (exit === 'account switch') {
+					user.set({ email: 'replacement@example.test', isAdmin: false, hasMailbox: true, userId: 42 });
+				}
+				if (result === 'receipt') pending.resolve(receipt);
+				else pending.reject(new MeetError({ status: 400, code: '', detail: 'Old refusal' }));
+				await pending.promise.catch(() => undefined);
+				await flushUI();
+				expect(getMeeting).not.toHaveBeenCalled();
+				expect(toasts.some((notice) => notice.message.includes('Old refusal'))).toBe(false);
+			} finally {
+				if (exit !== 'unmount') mounted.unmount();
+				page.url.pathname = initialPath;
+				user.set(null);
+			}
+		}
+	});
+
+	it('identifies same-name meetings by the supplied local time and session, never by a secret link', async () => {
+		listMeetings.mockResolvedValueOnce([
+			meeting({ meetingId: 81, title: 'Review', state: 'scheduled', scheduledStart: new Date(2026, 8, 1, 14, 15).toISOString() }),
+			meeting({ meetingId: 82, title: 'Review', state: 'scheduled' }),
+			meeting({ meetingId: 83, title: 'Review', state: 'ended', endedAt: new Date(2026, 7, 29, 11, 45).toISOString() }),
+		]);
+		render(MeetApp);
+		await screen.findAllByText('Review');
+		const first = screen.getByRole('button', { name: /join.*review.*81/i });
+		expect(screen.getByRole('button', { name: /join.*review.*82/i })).toBeEnabled();
+		expect(first.closest('li')).toHaveTextContent('14:15');
+		expect(screen.getByRole('button', { name: /review.*83/i })).toHaveTextContent('11:45');
+		expect(document.body).not.toHaveTextContent(/Invalid Date|abc123/);
+		await fireEvent.click(first);
+		expect(getMeeting).toHaveBeenCalledExactlyOnceWith(81);
+	});
 });

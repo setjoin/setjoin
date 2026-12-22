@@ -205,4 +205,133 @@ describe('Guest invite acceptance page', () => {
 		expect(screen.getByText('This invitation link is invalid, expired, or has already been used.')).toBeTruthy();
 		expect(screen.queryByText('different server detail')).toBeNull();
 	});
+
+	async function enterMatching(value: string) {
+		for (const label of ['Create password', 'Confirm password']) {
+			await fireEvent.input(screen.getByLabelText(label), { target: { value } });
+		}
+	}
+
+	const activate = () => screen.getByRole('button', { name: 'Activate guest account' });
+	const consent = () => screen.getByRole('checkbox', { name: /understand and accept/i });
+
+	it('shows each active policy requirement before typing and one field error while the list updates', async () => {
+		const fetchMock = successfulLoadFetch();
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+		await screen.findByLabelText('Create password');
+		const rules = screen.getByRole('list', { name: 'Password requirements' });
+		expect(rules).toHaveTextContent(/12 characters/i);
+		expect(rules).toHaveTextContent(/72 UTF-8 bytes/i);
+		expect(rules).toHaveTextContent(/A.Z/);
+		expect(rules).toHaveTextContent(/a.z/);
+		expect(rules).toHaveTextContent(/0.9/);
+		expect(rules).toHaveTextContent(/punctuation/i);
+		await enterMatching('a'.repeat(12));
+		expect(screen.getByText('Password must contain an uppercase letter')).toBeVisible();
+		expect(rules).toHaveTextContent(/still needed/i);
+		expect(activate()).toBeDisabled();
+		await enterMatching('a'.repeat(12) + 'Z7!');
+		expect(rules).not.toHaveTextContent(/still needed/i);
+		expect(activate()).toBeDisabled();
+		await fireEvent.submit(activate().closest('form')!);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await fireEvent.click(consent());
+		expect(activate()).toBeEnabled();
+	});
+
+	it('displays a permissive policy without fabricated classes and enforces the exact UTF-8 limit', async () => {
+		const policy = {
+			...passwordPolicy, minLength: 8,
+			requireUppercase: false, requireLowercase: false, requireDigit: false, requireSpecial: false,
+		};
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(response(disclosure))
+			.mockResolvedValueOnce(response(policy));
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+		await screen.findByLabelText('Create password');
+		const rules = screen.getByRole('list', { name: 'Password requirements' });
+		expect(rules).toHaveTextContent(/8 characters/i);
+		expect(rules).toHaveTextContent(/72 UTF-8 bytes/i);
+		expect(rules).not.toHaveTextContent(/uppercase|lowercase|digit|punctuation/i);
+		await fireEvent.click(consent());
+		await enterMatching('好'.repeat(24));
+		expect(activate()).toBeEnabled();
+		await enterMatching('好'.repeat(24) + 'a');
+		expect(activate()).toBeDisabled();
+		expect(screen.getByText('Password is too long for this installation (maximum 72 UTF-8 bytes)')).toBeVisible();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['uppercase', 'Ä' + 'a'.repeat(10) + '1!', 'uppercase letter'],
+		['lowercase', 'ä' + 'A'.repeat(10) + '1!', 'lowercase letter'],
+		['digit', 'A' + 'a'.repeat(10) + '１!', 'number'],
+		['punctuation', 'A' + 'a'.repeat(10) + '1。', 'symbol'],
+	])('mirrors the service character class for %s', async (_kind, value, requirement) => {
+		const fetchMock = successfulLoadFetch();
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+		await screen.findByLabelText('Create password');
+		await fireEvent.click(consent());
+		await enterMatching(value);
+		expect(activate()).toBeDisabled();
+		expect(screen.getByLabelText('Create password')).toHaveAccessibleDescription(new RegExp(requirement, 'i'));
+		await fireEvent.submit(activate().closest('form')!);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps an invitation expiry in the local year with an explicit zone and the original disclosure', async () => {
+		const expiresAt = '2026-12-31T18:30:00Z';
+		const text = disclosure.disclosure_text.repeat(20);
+		vi.stubGlobal('fetch', vi.fn()
+			.mockResolvedValueOnce(response({ ...disclosure, expires_at: expiresAt, disclosure_text: text }))
+			.mockResolvedValueOnce(response(passwordPolicy)));
+		render(GuestInviteAcceptPage);
+		await screen.findByLabelText('Create password');
+		const time = screen.getByText('Invitation expires').parentElement!;
+		const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+		expect(time).toHaveTextContent(zone);
+		expect(time).toHaveTextContent(String(new Date(expiresAt).getFullYear()));
+		if (zone === 'Asia/Shanghai') expect(time).toHaveTextContent(/Jan 1, 2027.*02:30/);
+		if (zone === 'America/Los_Angeles') expect(time).toHaveTextContent(/Dec 31, 2026.*10:30/);
+		expect(screen.getByText(text)).toBeVisible();
+		expect(consent()).not.toBeChecked();
+	});
+
+	it('fails closed when policy is unavailable and retries just the read path', async () => {
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(response(disclosure))
+			.mockResolvedValueOnce(response({ minLength: 12 }))
+			.mockResolvedValueOnce(response(disclosure))
+			.mockResolvedValueOnce(response(passwordPolicy));
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+		const retry = await screen.findByRole('button', { name: 'Try again' });
+		expect(screen.queryByLabelText('Create password')).toBeNull();
+		await fireEvent.click(retry);
+		await screen.findByLabelText('Create password');
+		expect(activate()).toBeDisabled();
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(fetchMock.mock.calls.every(([, init]) => (init as RequestInit).method === 'GET')).toBe(true);
+	});
+
+	it('directs an uncertain activation to verification without replaying or leaking the response', async () => {
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(response(disclosure))
+			.mockResolvedValueOnce(response(passwordPolicy))
+			.mockResolvedValueOnce(response({ error: 'private response detail' }, 500));
+		vi.stubGlobal('fetch', fetchMock);
+		render(GuestInviteAcceptPage);
+		await screen.findByLabelText('Create password');
+		await enterMatching('a'.repeat(12) + 'Z7!');
+		await fireEvent.click(consent());
+		await fireEvent.click(activate());
+		await waitFor(() => expect(document.body).toHaveTextContent(/could not verify/i));
+		expect(document.body).not.toHaveTextContent(/private response detail|guest account activated/i);
+		expect(screen.queryByRole('button', { name: 'Activate guest account' })).toBeNull();
+		expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
 });

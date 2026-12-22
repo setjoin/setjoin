@@ -236,9 +236,12 @@ impl JmapCommands {
             "primaryAccounts":{"urn:ietf:params:jmap:mail":mailbox,"urn:ietf:params:jmap:calendars":mailbox,"urn:ietf:params:jmap:contacts":mailbox,"urn:ietf:params:jmap:tasks":mailbox},
             "username":actor.email(),"apiUrl":format!("{base}/jmap"),"downloadUrl":format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
             "uploadUrl":format!("{base}/jmap/upload/{{accountId}}"),"eventSourceUrl":format!("{base}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
-            "state":authorized.session_state().encode(),"purgeConfig":{"deletedPurgeDays":s.deleted_days,"spamPurgeDays":s.spam_days},
+            "state":authorized.session_state().encode(),"purgeConfig":{"spamPurgeDays":s.spam_days},
             "branding":{"name":s.brand_name,"logoUrl":s.brand_logo},"effectiveCapabilities":effective,
         });
+        if let Some(days) = s.deleted_days {
+            body["purgeConfig"]["deletedPurgeDays"] = json!(days);
+        }
         let Ok(delegated) = crate::session::delegated(tx, &read_cap).await else {
             return problem(500, "serverFail", "internal error", ctx, &id);
         };

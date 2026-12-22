@@ -132,13 +132,13 @@ describe('JMAP helper boundary fallbacks', () => {
 		}
 	});
 
-	it('normalizes malformed duplicate and import results without inventing data', async () => {
+	it('rejects a malformed duplicate result, preserves the import fallback and normalizes real ids', async () => {
 		const fetchMock = vi.fn()
 			.mockResolvedValueOnce(ok('ContactCard/findDuplicates', { unexpected: true }))
 			.mockResolvedValueOnce(ok('CalendarEvent/import', {}))
 			.mockResolvedValueOnce(ok('ContactCard/findDuplicates', [{ email: 'same@example.test', contactIds: [1, 2] }]));
 		vi.stubGlobal('fetch', fetchMock);
-		expect(await contactFindDuplicates()).toEqual([]);
+		await expect(contactFindDuplicates()).rejects.toThrow();
 		expect(await calendarEventImport('c', 'BEGIN:VCALENDAR', 'skip')).toEqual({ imported: 0, skipped: 0 });
 		expect(await contactFindDuplicates()).toEqual([{ email: 'same@example.test', contactIds: ['1', '2'] }]);
 	});

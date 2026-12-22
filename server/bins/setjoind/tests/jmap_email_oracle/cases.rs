@@ -21,6 +21,11 @@ pub enum Seed {
     Transfer,
     SessionAdmin,
     SessionConfigured,
+    SessionPurge {
+        global: Option<&'static str>,
+        mailbox: Option<i32>,
+        spam: &'static str,
+    },
     SessionNative,
     DelegatedSendAs,
     DelegatedRead,
@@ -189,6 +194,21 @@ fn invalid_transfer(case: &'static str, body: fn(&Fx) -> String) -> Spec {
         .seed(Seed::Transfer)
 }
 
+fn purge_session(
+    case: &'static str,
+    global: Option<&'static str>,
+    mailbox: Option<i32>,
+    spam: &'static str,
+) -> Spec {
+    Spec::new("GET /.well-known/jmap", case, |_| String::new())
+        .http("GET", |_| "/.well-known/jmap".into(), 200)
+        .seed(Seed::SessionPurge {
+            global,
+            mailbox,
+            spam,
+        })
+}
+
 pub fn spec(case: &str) -> Spec {
     match case {
         "email-changes" => Spec::new("POST /jmap Email/changes", "email-changes", |f| changes(f.a.mailbox,"0")).seed(Seed::Changes),
@@ -278,6 +298,15 @@ pub fn spec(case: &str) -> Spec {
         "jmap-session-native-owner" => Spec::new("GET /.well-known/jmap","jmap-session-native-owner", |_| String::new()).http("GET", |_| "/.well-known/jmap".into(),200).seed(Seed::SessionNative).owner().repeat(),
         "jmap-upload" => Spec::new("POST /jmap/upload/{accountId}","jmap-upload", |_| "JMAP2 uploaded body\n".into()).http("POST",|f|format!("/jmap/upload/{}",f.a.mailbox),201).repeat(),
         "jmap-session-configured" => Spec::new("GET /.well-known/jmap", "jmap-session-configured", |_| String::new()).http("GET", |_| "/.well-known/jmap".into(),200).seed(Seed::SessionConfigured),
+        "purge-zero" => purge_session("purge-zero", Some("0"), None, "11"),
+        "purge-text-zero" => purge_session("purge-text-zero", Some(r#""0""#), None, "11"),
+        "purge-text-days" => purge_session("purge-text-days", Some(r#""14""#), None, "11"),
+        "purge-mailbox-off" => purge_session("purge-mailbox-off", Some("5"), Some(0), "11"),
+        "purge-mailbox-days" => purge_session("purge-mailbox-days", Some("0"), Some(7), "11"),
+        "purge-invalid" => purge_session("purge-invalid", Some(r#""7days""#), None, "11"),
+        "purge-negative" => purge_session("purge-negative", Some("1"), Some(-1), "11"),
+        "purge-missing" => purge_session("purge-missing", None, None, "11"),
+        "purge-spam-invalid" => purge_session("purge-spam-invalid", Some("14"), None, "false"),
         "jmap-session-native" => Spec::new("GET /.well-known/jmap", "jmap-session-native", |_| String::new()).http("GET", |_| "/.well-known/jmap".into(),200).seed(Seed::SessionNative).repeat(),
         "jmap-session-cross-tenant" => Spec::new("GET /.well-known/jmap", "jmap-session-cross-tenant", |_| String::new()).http("GET", |f| format!("/.well-known/jmap?accountId={}",f.f.as_ref().unwrap().mailbox),200).foreign(),
         "jmap-session-invalid" => Spec::new("GET /.well-known/jmap", "jmap-session-invalid", |_| "not JSON".into()).http("GET", |_| "/.well-known/jmap?accountId=invalid".into(),200),
@@ -964,6 +993,35 @@ pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {
                 &[(&fx.a.mailbox, Type::INT8)],
             )
             .await?;
+            Ok(())
+        }
+        Seed::SessionPurge {
+            global,
+            mailbox,
+            spam,
+        } => {
+            c.query_typed(
+                "UPDATE mailboxes SET deleted_purge_days=$2, spam_purge_days=NULL WHERE id=$1",
+                &[(&fx.a.mailbox, Type::INT8), (&mailbox, Type::INT4)],
+            )
+            .await?;
+            for (key, value) in [
+                ("deleted_items_purge_days", global),
+                ("spam_purge_days", Some(spam)),
+            ] {
+                c.query_typed(
+                    "DELETE FROM system_config WHERE key=$1",
+                    &[(&key, Type::TEXT)],
+                )
+                .await?;
+                if let Some(raw) = value {
+                    c.query_typed(
+                        "INSERT INTO system_config(key,value) VALUES ($1,$2::text::jsonb)",
+                        &[(&key, Type::TEXT), (&raw, Type::TEXT)],
+                    )
+                    .await?;
+                }
+            }
             Ok(())
         }
         Seed::SessionNative => {
