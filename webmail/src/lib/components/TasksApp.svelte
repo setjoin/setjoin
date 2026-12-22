@@ -1004,7 +1004,7 @@
 					{#each statusColumns as status (status)}
 						<div
 							class="kanban-column"
-							role="list"
+							role={grouped[status]?.length ? 'list' : 'group'}
 							aria-label={statusLabel(status)}
 							ondragover={(e) => e.preventDefault()}
 							ondrop={(e) => { e.preventDefault(); dropOnColumn(status); }}
