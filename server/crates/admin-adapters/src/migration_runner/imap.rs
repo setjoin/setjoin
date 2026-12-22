@@ -3,7 +3,7 @@
 //! (`EXAMINE`) and bounded `UID FETCH (RFC822 FLAGS)` pages of 100 UIDs. The
 //! protocol client is deliberately small: only the verbs and response shapes the
 //! connector uses.
-use super::{Batch, Change, Checkpoint, Dialer, ItemKind, SourceItem};
+use super::{Batch, Change, Checkpoint, Dialer, ItemKind, MailFlags, SourceItem};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -46,6 +46,29 @@ impl Token {
             _ => None,
         }
     }
+}
+
+fn fetch_flags(fields: &[Token]) -> MailFlags {
+    // Only the last FLAGS list applies. Quoted strings and literals are not flag atoms.
+    for field in fields.chunks_exact(2).rev() {
+        let [Token::Atom(name), Token::List(values)] = field else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("FLAGS") {
+            continue;
+        }
+        let mut flags = MailFlags::default();
+        for value in values {
+            let Token::Atom(flag) = value else { continue };
+            if flag.eq_ignore_ascii_case(r"\Seen") {
+                flags.is_read = true;
+            } else if flag.eq_ignore_ascii_case(r"\Flagged") {
+                flags.is_flagged = true;
+            }
+        }
+        return flags;
+    }
+    MailFlags::default()
 }
 
 enum Seg {
@@ -826,7 +849,7 @@ impl ImapConnector {
                 let Some(Token::List(fields)) = p.value() else {
                     continue;
                 };
-                let (mut uid, mut raw, mut flags) = (0u32, None, vec![]);
+                let (mut uid, mut raw) = (0u32, None);
                 let mut it = fields.iter();
                 while let Some(key) = it.next() {
                     let Some(key) = key.text() else { continue };
@@ -834,10 +857,6 @@ impl ImapConnector {
                     let upper = key.to_ascii_uppercase();
                     if upper == "UID" {
                         uid = value.and_then(token_i64).unwrap_or(0) as u32;
-                    } else if upper == "FLAGS" {
-                        if let Some(Token::List(l)) = value {
-                            flags = l.iter().filter_map(Token::text).collect();
-                        }
                     } else if upper == "RFC822" || upper.starts_with("BODY[") {
                         raw = match value {
                             Some(Token::Literal(b)) => Some(b.clone()),
@@ -846,7 +865,6 @@ impl ImapConnector {
                         };
                     }
                 }
-                let _ = &flags;
                 if uid < range_start || uid > range_end {
                     continue;
                 }
@@ -871,6 +889,7 @@ impl ImapConnector {
                     vcf: String::new(),
                     folder_path: folder.path.clone(),
                     tags: folder.tags.clone(),
+                    flags: fetch_flags(&fields),
                     uid,
                     uid_validity: status.uid_validity,
                 });
@@ -989,6 +1008,56 @@ mod tests {
         };
         assert_eq!(items.len(), 6);
         assert_eq!(items[5], Token::Literal(b"Subject: x\r\n\r\nhi".to_vec()));
+        let flags = fetch_flags(&items);
+        assert!(flags.is_read && flags.is_flagged);
+    }
+
+    #[test]
+    fn fetch_flags_only_count_exact_system_atoms_in_a_flags_list() {
+        for (fields, expected) in [
+            (r"(UID 12)", (false, false)),
+            (r"(FLAGS ())", (false, false)),
+            (r"(FLAGS NIL)", (false, false)),
+            (r"(FLAGS \Seen)", (false, false)),
+            (r"(fLaGs (\SEEN \seen \Draft))", (true, false)),
+            (r"(FLAGS (\fLAGged \Deleted))", (false, true)),
+            (r"(FLAGS (\Seen) FLAGS (\Flagged))", (false, true)),
+            (r"(OTHER (\Seen \Flagged))", (false, false)),
+            (r#"("FLAGS" (\Seen \Flagged))"#, (false, false)),
+            (r#"(FLAGS ("\\Seen" "\\Flagged"))"#, (false, false)),
+            (r"(FLAGS ((\Seen \Flagged) NIL))", (false, false)),
+            (
+                r"(FLAGS (Seen Flagged \SeenLater \FlaggedExtra))",
+                (false, false),
+            ),
+        ] {
+            let mut p = Parser {
+                segs: &[Seg::Text(fields.as_bytes().to_vec())],
+                seg: 0,
+                pos: 0,
+            };
+            let Some(Token::List(items)) = p.value() else {
+                panic!("expected a FETCH list for {fields}")
+            };
+            let flags = fetch_flags(&items);
+            assert_eq!((flags.is_read, flags.is_flagged), expected, "{fields}");
+        }
+    }
+
+    #[test]
+    fn fetch_flags_ignore_literals_in_keys_values_and_message_bytes() {
+        let items = [
+            Token::Literal(b"FLAGS".to_vec()),
+            Token::List(vec![Token::Atom(r"\Seen".into())]),
+            Token::Atom("FLAGS".into()),
+            Token::List(vec![Token::Literal(br"\Flagged".to_vec())]),
+            Token::Atom("RFC822".into()),
+            Token::Literal(br"Subject: FLAGS (\Seen \Flagged)".to_vec()),
+        ];
+        for field in items.chunks_exact(2) {
+            let flags = fetch_flags(field);
+            assert!(!flags.is_read && !flags.is_flagged, "{field:?}");
+        }
     }
 
     #[test]

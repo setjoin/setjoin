@@ -911,6 +911,7 @@ async fn legacy_ics_and_vcf_imports_bump_state_and_emit_notifications() -> Resul
             vcf: String::new(),
             folder_path: vec![],
             tags: vec![],
+            flags: Default::default(),
             uid: 0,
             uid_validity: 0,
         };
@@ -925,6 +926,7 @@ async fn legacy_ics_and_vcf_imports_bump_state_and_emit_notifications() -> Resul
             vcf: "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:w8a-ct-1\r\nFN:Wave8 Contact\r\nN:Contact;Wave8;;;\r\nEMAIL:w8@example.test\r\nEND:VCARD\r\n".into(),
             folder_path: vec![],
             tags: vec![],
+            flags: Default::default(),
             uid: 0,
             uid_validity: 0,
         };

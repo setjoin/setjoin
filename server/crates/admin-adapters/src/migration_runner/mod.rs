@@ -57,6 +57,13 @@ impl Change {
     }
 }
 
+/// Initial mail state, excluded from the raw version and operation identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailFlags {
+    pub is_read: bool,
+    pub is_flagged: bool,
+}
+
 /// Go's `SourceObject`.
 #[derive(Clone, Debug)]
 pub struct SourceItem {
@@ -70,6 +77,7 @@ pub struct SourceItem {
     pub vcf: String,
     pub folder_path: Vec<String>,
     pub tags: Vec<String>,
+    pub flags: MailFlags,
     pub uid: u32,
     pub uid_validity: u32,
 }
@@ -1643,8 +1651,8 @@ impl Inner {
                 (&strings.body_text, Type::TEXT),
                 (&strings.body_html, Type::TEXT),
                 (&size, Type::INT8),
-                (&false, Type::BOOL),
-                (&false, Type::BOOL),
+                (&item.flags.is_read, Type::BOOL),
+                (&item.flags.is_flagged, Type::BOOL),
                 (&reference, Type::TEXT),
             ],
         )
@@ -1680,10 +1688,15 @@ impl Inner {
         };
         // Go passes the empty arrays for a tombstone and the parsed lists otherwise.
         let size = if fields.is_some() { size } else { 0 };
+        let flags = if fields.is_some() {
+            item.flags
+        } else {
+            MailFlags::default()
+        };
         let rows = db
             .query(
                 "SELECT migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
-                 $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19,$20,false,false,$21,NULL)::text",
+                 $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NULL)::text",
                 &[
                     (&id, Type::INT8),
                     (&operation, Type::TEXT),
@@ -1705,6 +1718,8 @@ impl Inner {
                     (&strings.map(|s| s.body_text.as_str()), Type::TEXT),
                     (&strings.map(|s| s.body_html.as_str()), Type::TEXT),
                     (&size, Type::INT8),
+                    (&flags.is_read, Type::BOOL),
+                    (&flags.is_flagged, Type::BOOL),
                     (&raw_ref, Type::TEXT),
                 ],
             )
@@ -1783,6 +1798,7 @@ mod tests {
             vcf: String::new(),
             folder_path: vec![],
             tags: vec![],
+            flags: MailFlags::default(),
             uid,
             uid_validity: 100,
         }

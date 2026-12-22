@@ -5,6 +5,7 @@ import type { EffectiveCapabilitiesPayload } from "$lib/types/jmap";
 import { problemDetail } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
+import { roleInstant } from "./jitStatus";
 import {
   decodeOfficeAdminState,
   decodeOfficeAppsState,
@@ -3468,16 +3469,30 @@ export interface MyRole {
   policy: ActivationPolicy;
 }
 
-export interface ActivateResult {
-  activatedUntil: string;
-  /** D6 cold-start: the live token predates the eligible grant — refresh before treating the console as active. */
-  tokenRefreshRequired?: boolean;
-}
+export type ActivateResult =
+  | { activatedUntil: string; tokenRefreshRequired?: boolean }
+  | { status: "pending_approval"; pendingApproval: true };
 
 /** GET /admin/me/roles — the caller's roles with eligible/active state + policy. */
 export async function adminMyRoles(): Promise<MyRole[]> {
   const res = await adminFetch("/admin/me/roles");
-  return (await res.json()) as MyRole[];
+  const roles: unknown = await res.json();
+  if (
+    res.status !== 200 ||
+    !Array.isArray(roles) ||
+    !roles.every((role) =>
+      Number.isSafeInteger(role?.roleGroupId) && role.roleGroupId > 0 &&
+      typeof role.name === "string" && role.name.trim().length > 0 &&
+      typeof role.eligible === "boolean" &&
+      Number.isSafeInteger(role.policy?.maxDurationMinutes) &&
+      role.policy.maxDurationMinutes > 0 &&
+      typeof role.policy.requireJustification === "boolean"
+    ) ||
+    new Set(roles.map((role) => role.roleGroupId)).size !== roles.length
+  ) {
+    throw new Error("Invalid personal role assignments");
+  }
+  return roles;
 }
 
 /**
@@ -3502,7 +3517,32 @@ export async function adminActivateRole(
     loginRedirect: "/login",
     onError: problemDetail,
   });
-  return (await res.json()) as ActivateResult;
+  // A successful HTTP response can acknowledge an application without opening a window.
+  const result: unknown = await res.json();
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const refresh = "tokenRefreshRequired" in result ? result.tokenRefreshRequired : undefined;
+    if (
+      res.status === 200 &&
+      "activatedUntil" in result && typeof result.activatedUntil === "string" &&
+      roleInstant(result.activatedUntil) !== null &&
+      !("pendingApproval" in result) && !("status" in result) &&
+      (refresh === undefined || typeof refresh === "boolean")
+    ) {
+      return {
+        activatedUntil: result.activatedUntil,
+        ...(refresh !== undefined && { tokenRefreshRequired: refresh }),
+      };
+    }
+    if (
+      res.status === 202 &&
+      "status" in result && result.status === "pending_approval" &&
+      "pendingApproval" in result && result.pendingApproval === true &&
+      !("activatedUntil" in result) && (refresh === undefined || refresh === false)
+    ) {
+      return { status: "pending_approval", pendingApproval: true };
+    }
+  }
+  throw new Error("Unconfirmed role activation response");
 }
 
 /** POST /admin/me/roles/{id}/deactivate — end the caller's active window early. */
