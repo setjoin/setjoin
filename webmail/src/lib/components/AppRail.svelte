@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Avatar, Tooltip } from '$lib/components/ui';
+	import { Tooltip } from '$lib/components/ui';
 	import Icon, { type IconName } from '$lib/components/Icon.svelte';
 	import type { AppId } from '$lib/types/jmap';
 	import { GUEST_APPS, RAIL_APPS, RAIL_ADMIN } from '$lib/nav/navConfig';
@@ -29,7 +29,7 @@
 		activeApp,
 		adminConsoles,
 		theme,
-		userName,
+		userName: _userName,
 		userEmail,
 		appBadges,
 		settingsBadge = 0,
@@ -61,9 +61,15 @@
 	function adminLabel(id: AdminConsoleId): string {
 		return t(`admin.console.${id}`);
 	}
+
+	function badgeLabel(label: string, count?: number) {
+		return count && count > 0
+			? t('shell.view_pending', { label, count: String(count) })
+			: label;
+	}
 </script>
 
-<nav class="sj-rail" aria-label="Main navigation" data-tour="apps">
+<nav class="sj-rail" aria-label={t('shell.view_main')} data-tour="apps">
 	<!-- Logomark -->
 	<img src="/brand/logo-mark.svg" class="sj-ink" alt="SetJoin" width="26" height="26" />
 
@@ -75,14 +81,14 @@
 			<button
 				class="sj-rail-btn"
 				class:sj-rail-btn--active={isActive}
-				aria-label={label}
+				aria-label={badgeLabel(label, appBadges?.[app.id])}
 				aria-current={isActive ? 'page' : undefined}
 				onclick={() => onNavigate(app.path)}
 			>
 				<span class="sj-rail-app-icon">
 					<Icon name={app.icon} size={18} strokeWidth={1.75} />
 					{#if (appBadges?.[app.id] ?? 0) > 0}
-						<span class="sj-rail-badge" aria-label="{appBadges![app.id]} pending">{(appBadges![app.id] ?? 0) > 99 ? '99+' : appBadges![app.id]}</span>
+						<span class="sj-rail-badge" aria-hidden="true">{(appBadges![app.id] ?? 0) > 99 ? '99+' : appBadges![app.id]}</span>
 					{/if}
 				</span>
 			</button>
@@ -93,7 +99,7 @@
 	{#if visibleAdmin.length > 0}
 		<div class="sj-rail-divider" aria-hidden="true"></div>
 		{#each visibleAdmin as admin (admin.id)}
-			{@const isActive = activeApp === admin.id}
+			{@const isActive = activeApp === 'admin:' + admin.id}
 			{@const label = adminLabel(admin.id)}
 			<Tooltip text={label}>
 				<button
@@ -131,7 +137,7 @@
 			<button
 				class="sj-rail-btn"
 				class:sj-rail-btn--active={activeApp === 'settings'}
-				aria-label={t('app.settings')}
+				aria-label={badgeLabel(t('app.settings'), settingsBadge)}
 				aria-current={activeApp === 'settings' ? 'page' : undefined}
 				onclick={() => onNavigate('/settings')}
 			>
@@ -141,7 +147,7 @@
 						<span
 							class="sj-rail-badge"
 							data-testid="settings-rail-badge"
-							aria-label="{settingsBadge} pending"
+							aria-hidden="true"
 						>{settingsBadge > 99 ? '99+' : settingsBadge}</span>
 					{/if}
 				</span>
@@ -149,14 +155,15 @@
 		</Tooltip>
 	{/if}
 
-	<!-- Avatar / sign-out -->
+	<!-- Keep logout explicit on touch devices. -->
 	<Tooltip text="{userEmail} — {t('shell.sign_out').toLowerCase()}">
 		<button
 			class="sj-rail-avatar-btn"
 			aria-label={t('shell.sign_out')}
 			onclick={onSignOut}
 		>
-			<Avatar name={userName} size="md" />
+			<Icon name="LogOut" size={16} strokeWidth={1.75} />
+			<span>{t('shell.sign_out')}</span>
 		</button>
 	</Tooltip>
 
@@ -178,7 +185,8 @@
 		background: var(--surface-card);
 		border-right: 1px solid var(--border-default);
 		height: 100%;
-		overflow: hidden;
+		overflow: hidden auto;
+		scrollbar-width: thin;
 	}
 
 	@media (min-width: 768px) {
@@ -237,6 +245,17 @@
 	}
 
 	.sj-rail-avatar-btn {
+		width: 100%;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		flex-direction: column;
+		min-height: var(--touch-target-min);
+		gap: var(--space-1);
+		color: var(--text-secondary);
+		font: inherit;
+		font-size: var(--text-xs);
+		overflow-wrap: anywhere;
 		border: none;
 		background: none;
 		padding: 0;
@@ -247,7 +266,8 @@
 	}
 
 	.sj-rail-avatar-btn:focus-visible {
-		outline: none;
+		outline: 2px solid var(--accent);
+		outline-offset: calc(-1 * var(--space-1));
 		box-shadow: var(--focus-ring);
 	}
 

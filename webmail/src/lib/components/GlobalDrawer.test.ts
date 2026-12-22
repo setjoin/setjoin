@@ -4,6 +4,8 @@ import GlobalDrawer from './GlobalDrawer.svelte';
 import type { AppId } from '$lib/types/jmap';
 import type { AdminConsoleId } from '$lib/nav/navConfig';
 import { user } from '$lib/stores/auth';
+import { locale, switchLocale } from '$lib/i18n';
+import { get } from 'svelte/store';
 
 const ALL_APPS: AppId[] = ['mail', 'calendar', 'contacts', 'tasks'];
 
@@ -264,5 +266,107 @@ describe('GlobalDrawer', () => {
 		// After mounting with open=true, the drawer itself should have focus
 		// (or a focusable child — the $effect calls drawer.focus())
 		expect(document.activeElement).toBe(drawer);
+	});
+
+	it('navigates to the first auth console page from the auth admin row', async () => {
+		const onNavigate = vi.fn();
+		const onClose = vi.fn();
+		render(GlobalDrawer, {
+			...defaultProps,
+			open: true,
+			adminConsoles: ['auth'] as AdminConsoleId[],
+			onNavigate,
+			onClose,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
+		expect(onNavigate).toHaveBeenCalledWith('/admin/users');
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('highlights only mail for activeApp mail and only mail admin for admin:mail', async () => {
+		const { rerender } = render(GlobalDrawer, {
+			...defaultProps,
+			open: true,
+			adminConsoles: ['mail'] as AdminConsoleId[],
+			activeApp: 'mail',
+		});
+		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBe('page');
+		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBeNull();
+
+		await rerender({
+			...defaultProps,
+			open: true,
+			adminConsoles: ['mail'] as AdminConsoleId[],
+			activeApp: 'admin:mail',
+		});
+		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBe('page');
+	});
+
+	it('shows visible app badge counts in the accessible names for enabled chat and approvals', async () => {
+		const enabledApps: AppId[] = ['chat', 'approvals'];
+		const { rerender } = render(GlobalDrawer, {
+			...defaultProps,
+			open: true,
+			enabledApps,
+			appBadges: { chat: 2, approvals: 3 },
+		});
+
+		expect(screen.getByRole('button', { name: /Chat.*2|2.*Chat/ })).toBeVisible();
+		expect(screen.getByText('2')).toBeVisible();
+		expect(screen.getByRole('button', { name: /Approvals.*3|3.*Approvals/ })).toBeVisible();
+		expect(screen.getByText('3')).toBeVisible();
+
+		await rerender({
+			...defaultProps,
+			open: true,
+			enabledApps,
+			appBadges: { chat: 7, approvals: 0 },
+		});
+
+		expect(screen.getByRole('button', { name: /Chat.*7|7.*Chat/ })).toBeVisible();
+		expect(screen.getByText('7')).toBeVisible();
+		expect(screen.getByRole('button', { name: /Approvals/ })).toBeVisible();
+		expect(screen.queryByText('3')).not.toBeInTheDocument();
+	});
+
+	it('omits disabled apps even when appBadges still supplies an old count', () => {
+		render(GlobalDrawer, {
+			...defaultProps,
+			open: true,
+			enabledApps: ['chat'] as AppId[],
+			appBadges: { chat: 1, approvals: 4, mail: 9 },
+		});
+
+		expect(screen.getByRole('button', { name: /Chat.*1|1.*Chat/ })).toBeVisible();
+		expect(screen.getByText('1')).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Approvals/ })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /Mail/ })).not.toBeInTheDocument();
+		expect(screen.queryByText('4')).not.toBeInTheDocument();
+		expect(screen.queryByText('9')).not.toBeInTheDocument();
+	});
+
+	it('localizes the navigation menu name and updates it after a locale change and re-render', async () => {
+		const previousLocale = get(locale);
+		try {
+			await switchLocale('en');
+			const { rerender } = render(GlobalDrawer, { ...defaultProps, open: true });
+			expect(screen.getByRole('dialog', { name: 'Navigation menu' })).toBeInTheDocument();
+
+			await switchLocale('de');
+			await rerender({ ...defaultProps, open: true });
+			const localizedName = screen.getByRole('dialog').getAttribute('aria-label');
+			expect(localizedName).toBe('Navigationsmenü');
+			expect(localizedName).toBeTruthy();
+			if (!localizedName) throw new Error('Expected a localized navigation menu name');
+			expect(screen.getByRole('dialog', { name: localizedName })).toBeInTheDocument();
+
+			await switchLocale('en');
+			await rerender({ ...defaultProps, open: true });
+			expect(screen.getByRole('dialog', { name: 'Navigation menu' })).toBeInTheDocument();
+		} finally {
+			await switchLocale(previousLocale);
+		}
 	});
 });
