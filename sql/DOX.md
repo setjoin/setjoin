@@ -566,9 +566,24 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 - `calendar_free_busy(p_mailbox_id, …)` returns recurring and single busy intervals for the requested target mailboxes. Sharing defaults gate the caller’s visibility. `calendar_find_free_slots` passes the authenticated mailbox positionally.
 - `calendar_free_busy_multi(p_mailbox_id, …)` serves `POST /api/calendar/free-busy` for personal and resource calendars. A missing caller mailbox raises `BZ001`. The batch test covers divergent mailbox and user IDs.
 - **`calendar_check_conflict()`** — returns event IDs that overlap a proposed slot (excludes cancelled + self). Conflicts are scoped solely to the target `p_calendar_id`. Auth is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`) plus the calendar's existence — **not** per-calendar ownership, because rooms are org-shared resources whose `mailbox_id` differs from the booker. (A prior `mailboxes.user_id = p_mailbox_id` ownership PERFORM was a type-confusion bug — `p_mailbox_id` is a mailbox id — that broke `decline-conflict` for every room; fixed.)
-- **`calendar_find_free_slots()`** — ranked free slots for a group of attendees (time-of-day + proximity + contiguous-block scoring).
+- [`calendar_find_free_slots()`](#scheduling-windows) ranks candidates by conflict count and score.
 - **`calendar_book_resource()`** — books a room/equipment calendar with conflict detection (returns `status` confirmed/tentative on success, `{type:'conflict', conflictingEventIds}` for a declined overlap, `{type:'forbidden'}` for a personal calendar). Rooms are **org-shared** — any authenticated caller may book one — so authorization is governed by `booking_policy`, not per-calendar ownership; the only auth gate is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`, BZ001 if absent). The Go `calendarEventSet` create path calls it per `role='resource'` attendee.
 - **`jmap_calendar_resource_list(p_mailbox_id)`** — A3: bookable room/equipment calendars for the RoomFinder (`{id,name,email,resourceType,capacity,bookingPolicy}`); excludes personal calendars. STABLE, read-only.
+
+#### Scheduling windows
+
+`CalendarEvent/queryFreeSlots` passes target mailbox IDs in `userIds`.
+With working hours exactly `00:00`–`24:00`, [the reducer](reducers/calendar_freebusy.sql)
+treats the requested instants as one continuous window. A meeting may cross
+database midnight and end exactly at the upper bound. A busy interval ending
+at the candidate start bounds the free block without creating a conflict.
+The block is measured in whole minutes, capped at the signed integer maximum.
+Other working hours, including the default `09:00`–`17:00`, apply per day in
+the database session time zone. The ranked array can include conflicts.
+
+[pgTAP](tests/calendar_find_free_slots.pg) covers working hours, time zones,
+daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
+check the same method over HTTP and WebSocket.
 
 ### Self-service booking pages (feature #6; `reducers/booking_pages.sql`, `dbschema/V113__booking_pages.sql`)
 
