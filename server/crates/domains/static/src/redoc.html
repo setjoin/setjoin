@@ -88,11 +88,14 @@
       #docs-search :focus-visible { outline-offset: -3px; }
       @media screen and (max-width: 50rem) {
         html { --navigation-height: 3rem; scroll-padding-top: var(--navigation-height); }
+        /* Fixed navigation must not scroll the document when the button gains focus. */
+        main:has(> #docs-navigation:not([hidden])) { padding-top: var(--navigation-height); }
         #docs-navigation:not([hidden]) {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          position: sticky;
+          position: fixed;
+          left: 0;
           z-index: 100;
           top: 0;
           width: 100%;
