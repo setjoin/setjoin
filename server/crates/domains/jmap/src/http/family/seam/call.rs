@@ -1227,6 +1227,37 @@ mod tests {
         include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     #[test]
+    fn calendar_availability_binds_mailbox_and_actor_before_person_ids() {
+        use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlScope};
+
+        let id = "jmap.family.calendar_query_availability";
+        let mut matching = crate::sql::SQL_CONTRACTS
+            .iter()
+            .filter(|entry| entry.id == id);
+        let entry = matching
+            .next()
+            .expect("availability read is in the audited catalog");
+        assert!(matching.next().is_none());
+        assert_eq!(entry.scope, SqlScope::MailboxReadOnly);
+        assert_eq!(entry.rls_check, RlsCheck::PrepareAndExplain);
+        assert_eq!(entry.sql, "SELECT calendar_query_availability($1,$2,$3::bigint[],$4::text::jsonb,$5,$6)::text WHERE $2::bigint>0");
+        assert_eq!(
+            entry.params,
+            &[
+                Type::INT8,
+                Type::INT8,
+                Type::INT8_ARRAY,
+                Type::TEXT,
+                Type::INT4,
+                Type::TEXT
+            ]
+        );
+        assert_eq!(entry.columns, &[ColumnSpec::unnamed(Type::TEXT)]);
+        assert!(owner_bound(entry.sql, Shape::Read, 4));
+        assert!(!owner_bound(entry.sql, Shape::Write, 4));
+    }
+
+    #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {
         for (sql, params) in [
             (read_sql!("SELECT reminders_get($1,$3)::text").0, 1),

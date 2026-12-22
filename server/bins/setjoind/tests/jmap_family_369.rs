@@ -1054,6 +1054,214 @@ const CALENDAR_EVENT_SEND_UPDATE_ENTITLEMENT_DENIED: Case = Case {
     )
 };
 
+// #923. Extra IDs are directory principals. This user and their primary
+// mailbox intentionally reverse the two numbers of the other real account.
+// Their secondary calendar is on a different mailbox and must be excluded.
+const AVAILABILITY_PEERS: &[&str] = &[
+    SEED_OWN_CALENDAR,
+    SEED_FOREIGN_CALENDAR,
+    "UPDATE mailboxes SET hidden_from_gal=true WHERE id={a.mailbox}",
+    "INSERT INTO users(id,username,domain_id,email,display_name,enabled)
+     SELECT {f.mailbox},'availability-'||username,domain_id,'availability-'||email,'HiddenProbe923',true
+       FROM users WHERE id={f.user}",
+    "INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+     SELECT {f.user},id,domain_id,email,display_name,'personal',true FROM users WHERE id={f.mailbox}",
+    "INSERT INTO mailboxes(user_id,domain_id,email,display_name,type,is_primary)
+     SELECT id,domain_id,'secondary-'||email,display_name,'personal',false FROM users WHERE id={f.mailbox}",
+    "INSERT INTO calendars(mailbox_id,name,is_default,resource_type)
+     VALUES ({f.user},'HiddenProbe923-calendar',true,'personal') RETURNING id",
+    "INSERT INTO calendars(mailbox_id,name,is_default,resource_type)
+     SELECT id,'HiddenProbe923-secondary',true,'personal' FROM mailboxes
+      WHERE user_id={f.mailbox} AND NOT is_primary RETURNING id",
+    "INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at,status,transp,classification)
+     VALUES ({seed.0},'one','HiddenProbe923-self','2020-06-15 08:00Z','2020-06-15 09:15Z','confirmed','OPAQUE','PRIVATE'),
+            ({seed.2},'two','HiddenProbe923-peer','2020-06-15 09:15Z','2020-06-15 09:30Z','tentative','TRANSPARENT','CONFIDENTIAL'),
+            ({seed.3},'other','HiddenProbe923-other','2020-06-15 08:00Z','2020-06-15 13:00Z','confirmed','OPAQUE','PRIVATE')",
+];
+
+macro_rules! availability_request {
+    ($args:expr) => {
+        concat!(
+            r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"],"methodCalls":[["CalendarEvent/queryAvailability","#,
+            $args,
+            r#","slot-923"]]}"#
+        )
+    };
+}
+
+const AVAILABILITY_PEER: &str = availability_request!(
+    r#"{"accountId":"{a.mailbox}","personIds":["{f.user}"],"windows":[{"start":"2020-06-15T09:45:00Z","end":"2020-06-15T10:15:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+const AVAILABILITY_SELF: &str = availability_request!(
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-16T07:45:00+08:00","end":"2020-06-16T08:15:00+08:00"}],"durationMinutes":30,"timeZone":"Asia/Shanghai"}"#
+);
+const AVAILABILITY_OTHER: &str = availability_request!(
+    r#"{"accountId":"{f.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:45:00Z","end":"2020-06-15T10:15:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+
+const fn availability(name: &'static str, kind: &'static str, request: &'static str) -> Case {
+    Case::new(
+        "calendar_event",
+        name,
+        kind,
+        "CalendarEvent/queryAvailability",
+        request,
+    )
+}
+
+const AVAILABILITY_RANKED: Case = Case {
+    seed: AVAILABILITY_PEERS,
+    toggles: &[("sharing.defaults", false)],
+    absent: &["HiddenProbe923", "PRIVATE", "CONFIDENTIAL"],
+    repeat: true,
+    ..availability(
+        "calendar-availability-ranked",
+        "availability-ranked",
+        availability_request!(
+            r#"{"accountId":"{a.mailbox}","personIds":["{f.mailbox}","{f.user}"],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:45:00Z","label":"ignored"}],"durationMinutes":30,"timeZone":"UTC","userIds":["{f.mailbox}"],"actorUserId":"{f.user}","maxSlots":1}"#
+        ),
+    )
+};
+
+const AVAILABILITY_MIXED: Case = Case {
+    seed: AVAILABILITY_PEERS,
+    toggles: &[("sharing.defaults", false)],
+    absent: &["HiddenProbe923", "9223372036854775807", "CONFIDENTIAL"],
+    ..availability(
+        "calendar-availability-mixed",
+        "availability-mixed",
+        availability_request!(
+            r#"{"accountId":"{a.mailbox}","personIds":["{f.user}",null,"{f.mailbox}","9223372036854775807"],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:45:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+        ),
+    )
+};
+
+const AVAILABILITY_SELF_ONLY: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR,
+        "UPDATE mailboxes SET hidden_from_gal=true WHERE id={a.mailbox}",
+        "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES ({a.user},'contacts',false)",
+    ],
+    ..availability(
+        "calendar-availability-self",
+        "availability-self",
+        AVAILABILITY_SELF,
+    )
+};
+
+const AVAILABILITY_NO_CONTACTS: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR,
+        SEED_FOREIGN_CALENDAR,
+        "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES ({a.user},'contacts',false)",
+    ],
+    ..availability(
+        "calendar-availability-no-contacts",
+        "availability-unknown",
+        AVAILABILITY_PEER,
+    )
+};
+const AVAILABILITY_HIDDEN: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR,
+        SEED_FOREIGN_CALENDAR,
+        "UPDATE mailboxes SET hidden_from_gal=true WHERE id={f.mailbox}",
+    ],
+    ..availability(
+        "calendar-availability-hidden",
+        "availability-unknown",
+        AVAILABILITY_PEER,
+    )
+};
+const AVAILABILITY_SUSPENDED: Case = Case {
+    toggles: &[("feature.mailbox_lifecycle_retention", true)],
+    seed: &[
+        SEED_OWN_CALENDAR,
+        SEED_FOREIGN_CALENDAR,
+        "UPDATE mailbox_lifecycle SET access_state='suspended' WHERE mailbox_id={f.mailbox}",
+    ],
+    ..availability(
+        "calendar-availability-suspended",
+        "availability-unknown",
+        AVAILABILITY_PEER,
+    )
+};
+const AVAILABILITY_DISABLED: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR,
+        SEED_FOREIGN_CALENDAR,
+        "INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES ({f.user},'calendar',false)",
+    ],
+    ..availability(
+        "calendar-availability-disabled",
+        "availability-unknown",
+        AVAILABILITY_PEER,
+    )
+};
+const AVAILABILITY_REVOKED: Case = Case {
+    toggles: &[("sharing.defaults", true)],
+    seed: &[
+        SEED_OWN_CALENDAR, SEED_FOREIGN_CALENDAR,
+        "INSERT INTO calendar_acls(calendar_id,user_id,permission) VALUES ({seed.1},{a.user},'freebusy')",
+    ],
+    setup: &[AVAILABILITY_PEER],
+    between: &["DELETE FROM calendar_acls WHERE calendar_id={seed.1} AND user_id={a.user}"],
+    ..availability("calendar-availability-revoked", "availability-revoked", AVAILABILITY_PEER)
+};
+const AVAILABILITY_LATER: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR, SEED_FOREIGN_CALENDAR,
+        "INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at,all_day)
+         VALUES ({seed.1},'blocked','HiddenProbe923-away','2020-06-15 00:00Z','2020-06-16 00:00Z',true)",
+    ],
+    toggles: &[("sharing.defaults", false)],
+    ..availability(
+        "calendar-availability-later", "availability-later",
+        availability_request!(r#"{"accountId":"{a.mailbox}","personIds":["{f.user}"],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T17:00:00Z"},{"start":"2020-06-16T09:45:00Z","end":"2020-06-16T10:15:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#),
+    )
+};
+const AVAILABILITY_MAX: Case = Case {
+    seed: &[SEED_OWN_CALENDAR],
+    ..availability(
+        "calendar-availability-max",
+        "availability-max",
+        availability_request!(
+            r#"{"accountId":"{a.mailbox}","personIds":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"windows":[{"start":"2020-06-15T00:00:00Z","end":"2020-06-16T02:00:00Z"},{"start":"2020-06-16T02:00:00Z","end":"2020-06-16T03:30:00Z"},{"start":"2020-06-17T12:00:00Z","end":"2020-06-17T13:30:00Z"},{"start":"2020-06-18T12:00:00Z","end":"2020-06-18T13:30:00Z"},{"start":"2020-06-19T12:00:00Z","end":"2020-06-19T13:30:00Z"},{"start":"2020-06-20T12:00:00Z","end":"2020-06-20T13:30:00Z"},{"start":"2020-06-22T22:30:00Z","end":"2020-06-23T00:00:00Z"}],"durationMinutes":90,"timeZone":"UTC"}"#
+        ),
+    )
+};
+const AVAILABILITY_CROSS: Case = availability(
+    "calendar-availability-cross",
+    "cross-tenant",
+    AVAILABILITY_OTHER,
+);
+const AVAILABILITY_DELEGATE: Case = Case {
+    seed: &[SEED_DELEGATE_FULL],
+    ..availability(
+        "calendar-availability-delegate",
+        "delegate-personal",
+        AVAILABILITY_OTHER,
+    )
+};
+const AVAILABILITY_DENIED: Case = Case {
+    seed: &[SEED_DENY_CALENDAR_APP],
+    ..availability(
+        "calendar-availability-denied",
+        "entitlement-denied",
+        AVAILABILITY_SELF,
+    )
+};
+const AVAILABILITY_PREFIX: Case = Case {
+    seed: &[SEED_OWN_CALENDAR],
+    ..availability(
+        "calendar-availability-prefix",
+        "availability-prefix",
+        availability_request!(
+            r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-16T12:00:00Z","end":"2020-06-16T17:00:00Z"},{"start":"2020-06-17T09:30:00Z","end":"2020-06-17T10:15:00Z"},{"start":"2020-06-18T10:00:00Z","end":"2020-06-18T10:30:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+        ),
+    )
+};
+
 // ---------------------------------------------------------------------------
 // Public test selectors
 // ---------------------------------------------------------------------------
@@ -1068,6 +1276,136 @@ macro_rules! jmap_test {
         }
     };
 }
+
+// CalendarEvent/queryAvailability
+jmap_test!(
+    calendar_event_query_availability_ranked,
+    AVAILABILITY_RANKED
+);
+jmap_test!(calendar_event_query_availability_mixed, AVAILABILITY_MIXED);
+jmap_test!(
+    calendar_event_query_availability_self_only,
+    AVAILABILITY_SELF_ONLY
+);
+jmap_test!(
+    calendar_event_query_availability_no_contacts,
+    AVAILABILITY_NO_CONTACTS
+);
+jmap_test!(
+    calendar_event_query_availability_hidden,
+    AVAILABILITY_HIDDEN
+);
+jmap_test!(
+    calendar_event_query_availability_suspended,
+    AVAILABILITY_SUSPENDED
+);
+jmap_test!(
+    calendar_event_query_availability_disabled,
+    AVAILABILITY_DISABLED
+);
+jmap_test!(
+    calendar_event_query_availability_revoked,
+    AVAILABILITY_REVOKED
+);
+jmap_test!(calendar_event_query_availability_later, AVAILABILITY_LATER);
+jmap_test!(calendar_event_query_availability_max, AVAILABILITY_MAX);
+jmap_test!(
+    calendar_event_query_availability_prefix,
+    AVAILABILITY_PREFIX
+);
+jmap_test!(calendar_event_query_availability_cross, AVAILABILITY_CROSS);
+jmap_test!(
+    calendar_event_query_availability_delegate,
+    AVAILABILITY_DELEGATE
+);
+jmap_test!(
+    calendar_event_query_availability_denied,
+    AVAILABILITY_DENIED
+);
+
+macro_rules! invalid_availability {
+    ($test:ident, $args:expr) => {
+        jmap_test!(
+            $test,
+            availability(
+                stringify!($test),
+                "invalid-input",
+                availability_request!($args)
+            )
+        );
+    };
+}
+
+macro_rules! invalid_roster {
+    ($test:ident, $people:literal) => {
+        invalid_availability!($test, concat!(
+            r#"{"accountId":"{a.mailbox}","personIds":"#, $people,
+            r#","windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T11:00:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+        ));
+    };
+}
+
+invalid_roster!(calendar_event_query_availability_null_array, "null");
+invalid_roster!(calendar_event_query_availability_number, "[17]");
+invalid_roster!(calendar_event_query_availability_noncanonical, r#"["001"]"#);
+invalid_roster!(
+    calendar_event_query_availability_overflow,
+    r#"["9223372036854775808"]"#
+);
+invalid_roster!(calendar_event_query_availability_zero, r#"["0"]"#);
+invalid_roster!(
+    calendar_event_query_availability_nested,
+    r#"[["{f.user}"]]"#
+);
+invalid_roster!(
+    calendar_event_query_availability_duplicate,
+    r#"["{f.user}",null,"{f.user}"]"#
+);
+invalid_roster!(
+    calendar_event_query_availability_explicit_self,
+    r#"[null,"{a.user}"]"#
+);
+invalid_roster!(calendar_event_query_availability_too_many_people, "[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]");
+invalid_availability!(
+    calendar_event_query_availability_missing_roster,
+    r#"{"accountId":"{a.mailbox}","windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:00:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_bad_zone,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:00:00Z"}],"durationMinutes":30,"timeZone":"HiddenProbe923/Invalid"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_bad_duration,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:00:00Z"}],"durationMinutes":75,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_duration_as_text,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:00:00Z"}],"durationMinutes":"30","timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_empty_windows,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_missing_offset,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00","end":"2020-06-15T10:00:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_subminute,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00.000000001Z","end":"2020-06-15T10:00:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_long_window,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-16T11:01:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_long_page,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:00:00Z"},{"start":"2020-06-23T09:00:00Z","end":"2020-06-23T09:01:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
+invalid_availability!(
+    calendar_event_query_availability_overlap,
+    r#"{"accountId":"{a.mailbox}","personIds":[],"windows":[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T10:00:00Z"},{"start":"2020-06-15T11:59:00+02:00","end":"2020-06-15T10:30:00Z"}],"durationMinutes":30,"timeZone":"UTC"}"#
+);
 
 // CalendarEvent/get
 jmap_test!(calendar_event_get_success, CALENDAR_EVENT_GET_SUCCESS);
