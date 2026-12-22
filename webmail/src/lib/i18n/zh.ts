@@ -2292,6 +2292,8 @@ const zh: Record<string, string> = {
   "settings.migration_receipt.cancel": "取消迁移",
   "settings.migration_receipt.refresh": "刷新",
   "settings.migration_receipt.start_another": "开始另一个迁移",
+  "settings.migration_receipt.track_other": "最近的结果属于另一项任务。这里保留了本次创建回执。可重试核对本任务，也可刷新页面查看最近任务。",
+  "settings.migration_receipt.track_previous": "目前只查到先前的任务。开始新迁移前请再次核对状态。",
   "settings.migration_receipt.track_read_error": "无法检查迁移状态，请重试。",
   "settings.migration_receipt.track_denied": "迁移访问被拒绝，请重新登录或离开此页面。",
   "settings.migration_receipt.track_review": "迁移状态已更改，请查看后重试。",

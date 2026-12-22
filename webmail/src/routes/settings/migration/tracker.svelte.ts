@@ -13,6 +13,8 @@ export interface ReceiptTracker {
   control: (action: Action) => Promise<void>; another: () => Promise<void>;
 }
 const N = {
+	other: 'settings.migration_receipt.track_other',
+	previous: 'settings.migration_receipt.track_previous',
 	read: 'settings.migration_receipt.track_read_error',
 	denied: 'settings.migration_receipt.track_denied',
 	review: 'settings.migration_receipt.track_review',
@@ -86,7 +88,6 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	function display(current: JobReceipt) {
 		job = current;
 		step = 'job';
-		priorTerminalId = '';
 		stale = false;
 		notice = uploadIssue ? N.upload : '';
 	}
@@ -128,25 +129,24 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			const fresh = await readReceipt(signal);
 			if (signal.aborted) return;
 			if (fresh.status === 'none') {
-				if (job || createdId) {
-					job = null;
-					block(N.missing);
-				} else setup();
+				if (createdId) block(N.missing);
+				else if (job) { job = null; block(N.missing); }
+				else setup();
 				return;
 			}
-			if (fresh.id === priorTerminalId && createdId !== '') {
-				block(N.review);
+			// A check of the latest job cannot settle the receipt of another job.
+			// Keep the acknowledged ID and any failed file step until an exact read.
+			if (createdId && createdId !== fresh.id) {
+				block(N.other);
 				return;
 			}
 			if (job && job.id !== fresh.id && !deliberate) {
-				job = null;
 				block(N.review);
 				return;
 			}
-			if (createdId && createdId !== fresh.id) {
-				if (!deliberate) { block(N.review); return; }
-				createdId = '';
-				uploadIssue = false;
+			if (fresh.id === priorTerminalId && !createdId) {
+				block(N.previous);
+				return;
 			}
 			display(fresh);
 		});
@@ -225,10 +225,9 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			if (signal.aborted) return;
 			const after = await readReceipt(signal);
 			if (signal.aborted) return;
-			if (after.status === 'none' || after.id !== base.id || after.status === before.status) {
-				block(N.unconfirmed);
-				return;
-			}
+			if (after.status === 'none') { block(N.missing); return; }
+			if (after.id !== base.id) { block(N.review); return; }
+			if (after.status === before.status) { block(N.unconfirmed); return; }
 			display(after);
 		});
 	}

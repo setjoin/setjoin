@@ -2421,6 +2421,8 @@ const en: Record<string, string> = {
   "settings.migration_receipt.cancel": "Cancel migration",
   "settings.migration_receipt.refresh": "Refresh",
   "settings.migration_receipt.start_another": "Start another migration",
+  "settings.migration_receipt.track_other": "The latest result belongs to another job. Your creation receipt is shown here. Retry to check this job or reload the page to see the latest one.",
+  "settings.migration_receipt.track_previous": "Only the earlier job is visible. Check the status again before starting another migration.",
   "settings.migration_receipt.track_read_error": "Unable to check the migration status. Try again.",
   "settings.migration_receipt.track_denied": "Migration access was denied. Sign in again or leave this page.",
   "settings.migration_receipt.track_review": "The migration status changed. Review it and try again.",

@@ -2437,6 +2437,8 @@ const de: Record<string, string> = {
   "settings.migration_receipt.cancel": "Migration abbrechen",
   "settings.migration_receipt.refresh": "Aktualisieren",
   "settings.migration_receipt.start_another": "Weitere Migration starten",
+  "settings.migration_receipt.track_other": "Das neueste Ergebnis gehört zu einem anderen Auftrag. Der Beleg bleibt hier sichtbar. Prüfen Sie diesen Auftrag erneut oder laden Sie die Seite für den neuesten Auftrag neu.",
+  "settings.migration_receipt.track_previous": "Nur der frühere Auftrag ist sichtbar. Prüfen Sie den Status erneut, bevor Sie eine weitere Migration starten.",
   "settings.migration_receipt.track_read_error": "Der Migrationsstatus konnte nicht geprüft werden. Bitte erneut versuchen.",
   "settings.migration_receipt.track_denied": "Der Zugriff auf die Migration wurde verweigert. Bitte erneut anmelden oder diese Seite verlassen.",
   "settings.migration_receipt.track_review": "Der Migrationsstatus hat sich geändert. Bitte prüfen und erneut versuchen.",
