@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
@@ -7,9 +8,12 @@ const api = vi.hoisted(() => ({ list: vi.fn(), ack: vi.fn(), unsuppress: vi.fn()
 vi.mock('$lib/admin/client', () => ({ adminAlertList: api.list, adminAlertAck: api.ack, adminAlertUnsuppress: api.unsuppress }));
 import Page from './+page.svelte';
 
-function allowWrite() {
-	jmapSession.set({ accounts: { a1: { name: 'admin@test', isPrimary: true } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, capabilities: { 'urn:ietf:params:jmap:core': {}, 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['logs'], permissions: ['security.write'] } } } } as never);
+function setAlertAccess(permissions: string[], consoles: string[] = ['logs']) {
+	jmapSession.set({ accounts: { a1: { name: 'admin@test', isPrimary: true } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, capabilities: { 'urn:ietf:params:jmap:core': {}, 'urn:setjoin:params:jmap:mail': { admin: { consoles, permissions } } } } as never);
 }
+function allowRead() { setAlertAccess(['audit.read']); }
+function allowWrite() { setAlertAccess(['audit.read', 'security.write']); }
+function allowWriteOnly() { setAlertAccess(['security.write']); }
 
 describe('admin alerts', () => {
 	beforeEach(() => { vi.clearAllMocks(); resetStores(); mockSessionLoad(); api.ack.mockResolvedValue({}); api.unsuppress.mockResolvedValue({}); });
@@ -34,7 +38,7 @@ describe('admin alerts', () => {
 
 	it('supports empty, retry and permission-denied states', async () => {
 		api.list.mockRejectedValueOnce(new Error('monitor unavailable')).mockResolvedValueOnce([]);
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await renderAsUser(Page, {}, { isAdmin: true }); allowRead();
 		await waitFor(() => expect(screen.getByText('monitor unavailable')).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 		await waitFor(() => expect(screen.getByText(/No active alerts/)).toBeInTheDocument());
@@ -72,7 +76,7 @@ describe('admin alerts', () => {
 
 	it('scopes the empty alert message without claiming all health checks pass', async () => {
 		api.list.mockResolvedValue([]);
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await renderAsUser(Page, {}, { isAdmin: true }); allowRead();
 		await waitFor(() => expect(screen.getByText(/No active alerts/)).toBeInTheDocument());
 		expect(screen.queryByText(/health checks are passing/i)).not.toBeInTheDocument();
 	});
@@ -82,7 +86,7 @@ describe('admin alerts', () => {
 			{ checkName: 'alerts.test-full-clock', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' },
 			{ checkName: 'alerts.test-missing-clock', lastError: 'timeout', consecutive: 3, suppressed: false },
 		]);
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await renderAsUser(Page, {}, { isAdmin: true }); allowRead();
 		await waitFor(() => expect(screen.getByText(/alerts\.test-full-clock/)).toBeInTheDocument());
 		expect(screen.getByText((content, element) =>
 			element?.childElementCount === 0 &&
@@ -148,6 +152,66 @@ describe('admin alerts', () => {
 		await fireEvent.click(retry);
 		await waitFor(() => expect(screen.getByText('Suppressed')).toBeInTheDocument());
 		expect(api.ack).toHaveBeenCalledTimes(1);
+		expect(api.unsuppress).not.toHaveBeenCalled();
+	});
+	it('requires the logs console in addition to audit.read for alert reads', async () => {
+		const alert = { checkName: 'alerts.test-no-logs-console', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' };
+		api.list.mockResolvedValue([alert]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		setAlertAccess(['audit.read', 'security.write'], []);
+		await Promise.resolve();
+		await tick();
+		expect(api.list).not.toHaveBeenCalled();
+		expect(screen.queryByText(/alerts\.test-no-logs-console/)).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument();
+		expect(api.ack).not.toHaveBeenCalled();
+		expect(api.unsuppress).not.toHaveBeenCalled();
+	});
+	it('shows alerts to a read-only audit actor without enabling mutations', async () => {
+		const alert = { checkName: 'alerts.test-read-only', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' };
+		api.list.mockResolvedValue([alert]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowRead();
+		await waitFor(() => expect(screen.getByText(/alerts\.test-read-only/)).toBeInTheDocument());
+		const ack = screen.queryByRole('button', { name: 'Acknowledge' });
+		if (ack !== null) {
+			expect(ack).toBeDisabled();
+			await fireEvent.click(ack);
+		}
+		expect(api.ack).not.toHaveBeenCalled();
+		expect(api.unsuppress).not.toHaveBeenCalled();
+	});
+	it('hides alerts and operations when only security.write is granted', async () => {
+		const alert = { checkName: 'alerts.test-write-only', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' };
+		api.list.mockResolvedValue([alert]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowWriteOnly();
+		await Promise.resolve();
+		await tick();
+		expect(api.list).not.toHaveBeenCalled();
+		expect(screen.queryByText(/alerts\.test-write-only/)).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /undo/i })).not.toBeInTheDocument();
+		expect(api.ack).not.toHaveBeenCalled();
+		expect(api.unsuppress).not.toHaveBeenCalled();
+	});
+	it('ignores a delayed alert read after read access is replaced by write-only access', async () => {
+		const stale = { checkName: 'alerts.test-revoked-read', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' };
+		let release: ((rows: (typeof stale)[]) => void) | undefined;
+		api.list.mockImplementation(() => new Promise<(typeof stale)[]>((resolve) => { release = resolve; }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowWrite();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
+		allowWriteOnly();
+		await Promise.resolve();
+		await tick();
+		release?.([stale]);
+		await Promise.resolve();
+		await tick();
+		expect(screen.queryByText(/alerts\.test-revoked-read/)).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /undo/i })).not.toBeInTheDocument();
+		expect(api.ack).not.toHaveBeenCalled();
 		expect(api.unsuppress).not.toHaveBeenCalled();
 	});
 });
