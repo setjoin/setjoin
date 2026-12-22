@@ -1,16 +1,27 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-    import { onMount } from 'svelte';
+    import { onDestroy, onMount } from 'svelte';
     import { adminFetch } from '$lib/admin/client';
-    import { adminPermissions, hasPermission } from '$lib/stores/auth';
+    import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
     import { Card, Badge, Button, Input, Dialog, Tabs, EmptyState, showToast } from '$lib/components/ui';
     import type { TabItem } from '$lib/components/ui';
     import { t } from '$lib/i18n';
 
+    interface WebhookDelivery {
+        eventType: string;
+        status: string;
+        responseCode?: number | null;
+        latencyMs?: number | null;
+        createdAt: string;
+    }
+
     let subscriptions = $state<any[]>([]);
-    let deliveries = $state<any[]>([]);
+    let deliveries = $state<WebhookDelivery[]>([]);
     let selectedSub = $state<any>(null);
+    let deliveryLoading = $state(false);
+    let deliveryError = $state('');
+    let deliveryRequest = 0;
     let tab = $state('subscriptions');
     let loading = $state(true);
 
@@ -49,9 +60,67 @@
         loading = false;
     }
 
+    const canReadHistory = $derived($adminConsoles.includes('system'));
+    let deliveryGeneration = $authGeneration;
+
+    $effect(() => {
+        if (!canReadHistory || deliveryGeneration !== $authGeneration) {
+            deliveryGeneration = $authGeneration;
+            deliveryRequest++;
+            selectedSub = null;
+            deliveries = [];
+            deliveryError = '';
+            deliveryLoading = false;
+        }
+    });
+
+    onDestroy(() => { deliveryRequest++; });
+
+    function selectDeliveryLog(sub: { id: number; url: string }) {
+        if (!canReadHistory) return;
+        if (selectedSub?.id !== sub.id) deliveries = [];
+        selectedSub = sub;
+        void loadDeliveries(sub.id);
+    }
+
+    function retryDeliveries() {
+        if (selectedSub && !deliveryLoading) void loadDeliveries(selectedSub.id);
+    }
+
     async function loadDeliveries(subID: number) {
-        const res = await adminFetch(`/admin/webhooks/${subID}/deliveries`);
-        if (res.ok) deliveries = await res.json();
+        if (!canReadHistory) return;
+        const request = ++deliveryRequest;
+        const generation = $authGeneration;
+        const current = () => canReadHistory && generation === $authGeneration &&
+            request === deliveryRequest && selectedSub?.id === subID;
+        deliveryLoading = true;
+        deliveryError = '';
+        try {
+            const res = await adminFetch(`/admin/webhooks/${subID}/deliveries`);
+            if (!current()) return;
+            if (!res.ok) throw new Error('delivery-unavailable');
+            const data: unknown = await res.json();
+            if (!current()) return;
+            if (!Array.isArray(data) || !data.every(isDelivery)) throw new Error('delivery-invalid');
+            deliveries = data;
+        } catch (err) {
+            if (!current()) return;
+            if (err instanceof Error && 'status' in err && (err.status === 401 || err.status === 403)) {
+                deliveries = [];
+            }
+            deliveryError = t('admin.webhooks_review.error');
+        } finally {
+            if (current()) deliveryLoading = false;
+        }
+    }
+
+    function isDelivery(value: unknown): value is WebhookDelivery {
+        if (typeof value !== 'object' || value === null) return false;
+        const row = value as Record<string, unknown>;
+        return typeof row.eventType === 'string' && typeof row.status === 'string' &&
+            typeof row.createdAt === 'string' && Number.isFinite(Date.parse(row.createdAt)) &&
+            (row.responseCode == null || Number.isInteger(row.responseCode)) &&
+            (row.latencyMs == null || Number.isInteger(row.latencyMs));
     }
 
     async function createWebhook() {
@@ -173,7 +242,7 @@
                                     <td><Badge variant={sub.isActive ? 'success' : 'neutral'} label={sub.isActive ? 'Active' : 'Off'} dot={true} /></td>
                                     <td>
                                         <div class="sj-actions">
-                                            <Button variant="ghost" size="sm" onclick={() => { selectedSub = sub; deliveries = []; loadDeliveries(sub.id); }}>Log</Button>
+                                            <Button variant="ghost" size="sm" onclick={() => selectDeliveryLog(sub)}>Log</Button>
                                             <Button variant="ghost" size="sm" onclick={() => rotateSecret(sub.id)} disabled={!hasPermission($adminPermissions, 'system.config')}>Rotate</Button>
                                             <Button variant="ghost" size="sm" onclick={() => deleteWebhook(sub.id)} disabled={!hasPermission($adminPermissions, 'system.config')}>Delete</Button>
                                         </div>
@@ -190,18 +259,28 @@
             <div style="margin-top:12px">
             <Card title={'Delivery log — ' + selectedSub.url}>
                 {#snippet children()}
-                    {#if deliveries.length === 0}
-                        <EmptyState title="No deliveries yet." />
+                    {#if deliveryError}
+                        <div class="sj-actions">
+                            <div class="sj-alert-danger" role="alert">{deliveryError}</div>
+                            <Button variant="ghost" size="sm" onclick={retryDeliveries}>{t('admin.webhooks_review.retry')}</Button>
+                        </div>
+                    {/if}
+                    {#if deliveryLoading}
+                        <EmptyState title={t('admin.webhooks_review.loading')} />
+                    {:else if deliveries.length === 0}
+                        {#if !deliveryError}
+                            <EmptyState title="No deliveries yet." />
+                        {/if}
                     {:else}
                         <table class="sj-table">
                             <thead><tr><th>Event</th><th>Status</th><th>Code</th><th>Latency</th><th>Time</th></tr></thead>
                             <tbody>
-                                {#each deliveries as d, i (`${d.eventType}-${i}`)}
+                                {#each deliveries as d, i (`${d.eventType}-${d.createdAt}-${i}`)}
                                     <tr>
                                         <td><Badge variant="accent" label={d.eventType} /></td>
                                         <td><Badge variant={deliveryStatusVariant(d.status)} label={d.status} dot={true} /></td>
                                         <td>{d.responseCode || '—'}</td>
-                                        <td>{d.latencyMs ? d.latencyMs + 'ms' : '—'}</td>
+                                        <td>{d.latencyMs != null ? d.latencyMs + 'ms' : '—'}</td>
                                         <td class="sj-muted">{new Date(d.createdAt).toLocaleString()}</td>
                                     </tr>
                                 {/each}
