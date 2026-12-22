@@ -82,6 +82,38 @@ pub struct SourceItem {
     pub uid_validity: u32,
 }
 
+struct MailPayload<'a> {
+    to: &'a str,
+    cc: &'a str,
+    bcc: &'a str,
+    size: i64,
+    flags: MailFlags,
+}
+
+impl SourceItem {
+    fn mail_payload<'a>(
+        &self,
+        fields: Option<&'a setjoin_mailboxes::mimeutil::ImportFields>,
+    ) -> MailPayload<'a> {
+        match fields {
+            Some(f) => MailPayload {
+                to: &f.to_json,
+                cc: &f.cc_json,
+                bcc: &f.bcc_json,
+                size: self.raw.len() as i64,
+                flags: self.flags,
+            },
+            None => MailPayload {
+                to: "[]",
+                cc: "[]",
+                bcc: "[]",
+                size: 0,
+                flags: MailFlags::default(),
+            },
+        }
+    }
+}
+
 /// The cursor a closed page proposes (Go's `SourceCheckpointSnapshot`).
 #[derive(Clone, Debug)]
 pub enum Checkpoint {
@@ -1680,19 +1712,13 @@ impl Inner {
             Some((s, f)) => (Some(s), Some(f)),
             None => (None, None),
         };
-        let arr = "[]".to_owned();
-        let size = item.raw.len() as i64;
-        let (to, cc, bcc) = match fields {
-            Some(f) => (f.to_json.as_str(), f.cc_json.as_str(), f.bcc_json.as_str()),
-            None => (arr.as_str(), arr.as_str(), arr.as_str()),
-        };
-        // Go passes the empty arrays for a tombstone and the parsed lists otherwise.
-        let size = if fields.is_some() { size } else { 0 };
-        let flags = if fields.is_some() {
-            item.flags
-        } else {
-            MailFlags::default()
-        };
+        let MailPayload {
+            to,
+            cc,
+            bcc,
+            size,
+            flags,
+        } = item.mail_payload(fields);
         let rows = db
             .query(
                 "SELECT migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
@@ -1801,6 +1827,39 @@ mod tests {
             flags: MailFlags::default(),
             uid,
             uid_validity: 100,
+        }
+    }
+
+    #[test]
+    fn tombstone_ignores_stale_mail_data_and_source_flags() {
+        use setjoin_mailboxes::mimeutil::ImportFields;
+
+        let mut source = item(8, "same-raw");
+        source.raw = b"To: one@test.invalid\r\nCc: two@test.invalid\r\nBcc: three@test.invalid\r\n\r\nmessage".to_vec();
+        let fields = ImportFields::parse(&source.raw);
+        let original = operation_id(7, &source);
+        source.flags = MailFlags {
+            is_read: true,
+            is_flagged: true,
+        };
+        assert_eq!(operation_id(7, &source), original);
+        let present = source.mail_payload(Some(&fields));
+        assert_eq!(present.size, source.raw.len() as i64);
+        assert!(present.flags.is_read && present.flags.is_flagged);
+        assert!(present.to.contains("one@test.invalid"));
+        assert!(present.cc.contains("two@test.invalid"));
+        assert!(present.bcc.contains("three@test.invalid"));
+
+        let absent = source.mail_payload(None);
+        source.change = Change::Delete;
+        for removed in [
+            absent,
+            source.mail_payload(None),
+            source.mail_payload(Some(&fields)),
+        ] {
+            assert_eq!(removed.size, 0);
+            assert!(!removed.flags.is_read && !removed.flags.is_flagged);
+            assert_eq!([removed.to, removed.cc, removed.bcc], ["[]"; 3]);
         }
     }
 
