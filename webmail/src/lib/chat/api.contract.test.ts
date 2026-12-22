@@ -17,15 +17,11 @@ type Contract = [name: keyof typeof chat, args: unknown[], path: string, method?
 
 const contracts: Contract[] = [
 	['listConversations', [], '/conversations'],
-	['createChannel', [{ name: 'Ops', visibility: 'private' }], '/channels', 'POST'],
-	['openDM', [[7, 8]], '/dm', 'POST'],
-	['openFederatedDM', ['user@peer.test'], '/dm/federated', 'POST'],
 	['bindFederationRoom', [3], '/channels/3/federation', 'POST'],
 	['inviteFederationMember', [3, 'peer.test', 'admin@peer.test'], '/channels/3/federation/invite', 'POST'],
 	['removeFederationMember', [3, 'peer.test'], '/channels/3/federation/remove', 'POST'],
 	['getFederationRoomRoster', [3], '/channels/3/federation'],
 	['browseChannels', [], '/channels/browse'],
-	['joinChannel', [3], '/channels/3/join', 'POST'],
 	['updateChannel', [3, { topic: 'Launch' }], '/channels/3', 'PATCH'],
 	['addMember', [3, 7], '/channels/3/members', 'POST'],
 	['previewGuest', [3, 'guest@example.test'], '/channels/3/members/guest-preview', 'POST'],
@@ -65,6 +61,23 @@ const contracts: Contract[] = [
 	['listMyThreads', [10], '/my-threads?limit=10'],
 	['setChannelNotif', [3, 'mentions'], '/channels/3/notif', 'PUT'],
 ];
+type ResponseContract = [
+	name: keyof typeof chat,
+	args: unknown[],
+	path: string,
+	method: string,
+	status: number,
+	expected: unknown,
+	body: string | undefined,
+	wrongStatus: number,
+];
+
+const responseContracts: ResponseContract[] = [
+	['createChannel', [{ name: 'Ops', visibility: 'private' }], '/channels', 'POST', 201, { channelId: 42 }, JSON.stringify({ name: 'Ops', visibility: 'private' }), 200],
+	['openDM', [[7, 8]], '/dm', 'POST', 200, { channelId: 42 }, JSON.stringify({ userIds: [7, 8] }), 201],
+	['openFederatedDM', ['user@peer.test'], '/dm/federated', 'POST', 200, { channelId: 42 }, JSON.stringify({ remoteAddr: 'user@peer.test' }), 201],
+	['joinChannel', [3], '/channels/3/join', 'POST', 204, undefined, undefined, 200],
+];
 
 describe('Chat REST helper endpoint contracts', () => {
 	beforeEach(() => {
@@ -98,5 +111,50 @@ describe('Chat REST helper endpoint contracts', () => {
 		});
 		await expect(chat.sinceMessages(3, 10)).resolves.toEqual({ messages, cursor: expected });
 		expect(responseTransport).toHaveBeenCalledWith('/channels/3/messages/since?seq=10');
+	});
+});
+
+describe('Chat response transport contracts', () => {
+	beforeEach(() => {
+		transport.mockClear();
+		responseTransport.mockReset();
+	});
+
+	it('supplies the optional signal on the existing read transport', async () => {
+		const { signal } = new AbortController();
+		transport.mockResolvedValueOnce([]);
+		await expect(chat.browseChannels({ signal })).resolves.toEqual([]);
+		expect(transport).toHaveBeenCalledExactlyOnceWith('/channels/browse', { signal });
+		expect(responseTransport).not.toHaveBeenCalled();
+	});
+
+	it.each(responseContracts)('%s uses fetchResponse and validates its receipt', async (name, args, path, method, status, expected, body) => {
+		responseTransport.mockResolvedValue(
+			expected === undefined
+				? new Response(null, { status })
+				: new Response(JSON.stringify(expected), { status, headers: { 'Content-Type': 'application/json' } }),
+		);
+		const invoke = chat[name] as unknown as (...values: unknown[]) => Promise<unknown>;
+		await expect(invoke(...args)).resolves.toEqual(expected);
+		expect(responseTransport).toHaveBeenCalledTimes(1);
+		expect(transport).not.toHaveBeenCalled();
+		const [actualPath, options = {}] = responseTransport.mock.calls[0] as [string, RequestInit?];
+		expect(actualPath).toBe(path);
+		expect(options.method).toBe(method);
+		expect(options.body).toBe(body);
+		if (body !== undefined) expect(new Headers(options.headers).get('Content-Type')).toBe('application/json');
+	});
+
+	it.each(responseContracts)('%s rejects a different 2xx receipt', async (name, args, _path, _method, _status, _expected, _body, wrongStatus) => {
+		responseTransport.mockResolvedValue(
+			new Response(JSON.stringify({ channelId: 42 }), {
+				status: wrongStatus,
+				headers: { 'Content-Type': 'application/json' },
+			}),
+		);
+		const invoke = chat[name] as unknown as (...values: unknown[]) => Promise<unknown>;
+		await expect(invoke(...args)).rejects.toThrow();
+		expect(responseTransport).toHaveBeenCalledTimes(1);
+		expect(transport).not.toHaveBeenCalled();
 	});
 });

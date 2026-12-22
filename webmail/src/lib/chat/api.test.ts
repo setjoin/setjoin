@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sinceMessages, type ChatMessage } from './api';
+import {
+	browseChannels,
+	createChannel,
+	joinChannel,
+	openDM,
+	openFederatedDM,
+	sinceMessages,
+	type ChatMessage,
+} from './api';
 
 function message(seq: number): ChatMessage {
 	return {
@@ -65,5 +73,109 @@ describe('chat replay cursor', () => {
 		);
 
 		await expect(sinceMessages(10, 5)).resolves.toEqual({ messages: [message(7)], cursor: 7 });
+	});
+});
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+const RECEIPT_BODIES = [
+	'{',
+	'[]',
+	'{}',
+	JSON.stringify({ channelId: '42' }),
+	JSON.stringify({ channelId: 0 }),
+	JSON.stringify({ channelId: -1 }),
+	JSON.stringify({ channelId: 1.5 }),
+	JSON.stringify({ channelId: 9007199254740992 }),
+];
+
+describe('chat command receipts', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('accepts a positive safe boundary channelId', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ channelId: Number.MAX_SAFE_INTEGER }), {
+					status: 201,
+					headers: JSON_HEADERS,
+				}),
+			),
+		);
+		await expect(createChannel({ name: 'Ops' })).resolves.toEqual({ channelId: Number.MAX_SAFE_INTEGER });
+	});
+
+	it('rejects malformed and out-of-range channel receipts for every JSON write', async () => {
+		const writes = [
+			[() => createChannel({ name: 'Ops' }), 201],
+			[() => openDM([7, 8]), 200],
+			[() => openFederatedDM('sample@example.test'), 200],
+		] as const;
+		for (const [invoke, status] of writes) {
+			for (const body of RECEIPT_BODIES) {
+				vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status, headers: JSON_HEADERS })));
+				await expect(invoke()).rejects.toThrow();
+			}
+		}
+	});
+
+	it('surfaces a refused write without retrying it', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(
+			new Response(
+				JSON.stringify({ type: 'about:blank', title: 'Forbidden', status: 403, detail: 'not allowed' }),
+				{ status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+			),
+		);
+		vi.stubGlobal('fetch', fetchMock);
+		await expect(openDM([7, 8])).rejects.toMatchObject({ status: 403 });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects an ambiguous 2xx instead of confirming a write', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(new Response(JSON.stringify({ channelId: 42 }), { status: 202, headers: JSON_HEADERS }))
+			.mockResolvedValueOnce(new Response(JSON.stringify({ channelId: 42 }), { status: 201, headers: JSON_HEADERS }));
+		vi.stubGlobal('fetch', fetchMock);
+		await expect(createChannel({ name: 'Ops' })).rejects.toThrow();
+		await expect(openFederatedDM('sample@example.test')).rejects.toThrow();
+	});
+
+	it('confirms a join only on a 204 and returns void', async () => {
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(new Response(null, { status: 200 }));
+		vi.stubGlobal('fetch', fetchMock);
+		await expect(joinChannel(3)).resolves.toBeUndefined();
+		await expect(joinChannel(3)).rejects.toThrow();
+	});
+});
+
+describe('browseChannels read options', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('keeps the no-argument read working', async () => {
+		const fetchMock = vi.fn().mockResolvedValue(new Response('[]', { status: 200, headers: JSON_HEADERS }));
+		vi.stubGlobal('fetch', fetchMock);
+		await expect(browseChannels()).resolves.toEqual([]);
+		expect(fetchMock).toHaveBeenCalledWith('/api/chat/channels/browse', expect.any(Object));
+	});
+
+	it('honours a cancelled browse without publishing the old response', async () => {
+		const controller = new AbortController();
+		let release: (value: Response) => void = () => {};
+		const delayed = new Promise<Response>((resolve) => { release = resolve; });
+		const fetchMock = vi.fn().mockReturnValueOnce(delayed);
+		vi.stubGlobal('fetch', fetchMock);
+		const response = browseChannels({ signal: controller.signal });
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+		controller.abort();
+		release(new Response('[]', { status: 200, headers: JSON_HEADERS }));
+		await expect(response).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
+	it('keeps a current timeout visible', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('timed out', 'TimeoutError')));
+		await expect(browseChannels({ signal: new AbortController().signal })).rejects.toThrow();
 	});
 });
