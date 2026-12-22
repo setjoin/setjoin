@@ -71,7 +71,7 @@ pub(super) async fn arrange(
                 &[&a.user,&a.domain]).await?;
         }
         "suspended" => {
-            assert_eq!(c.execute("UPDATE mailbox_lifecycle SET access_state='suspended' WHERE mailbox_id=$1 AND EXISTS (SELECT 1 FROM mailboxes m WHERE m.id=$1 AND m.user_id=$2)", &[&a.mailbox, &a.user]).await?,1);
+            set_owned_primary_mailbox_denied(c, a, true).await?;
         }
         _ => {}
     }
@@ -143,10 +143,54 @@ pub(super) async fn restore(
             .await?;
         }
         "suspended" => {
-            c.execute("UPDATE mailbox_lifecycle SET access_state='active' WHERE mailbox_id=$1 AND EXISTS (SELECT 1 FROM mailboxes m WHERE m.id=$1 AND m.user_id=$2)",&[&a.mailbox,&a.user]).await?;
+            set_owned_primary_mailbox_denied(c, a, false).await?;
         }
         _ => {}
     }
+    Ok(())
+}
+
+// With lifecycle rollout off the reader follows mailboxes.enabled. Exercise
+// the actual gate in this isolated fixture without changing rollout state.
+async fn set_owned_primary_mailbox_denied(
+    c: &Client,
+    a: &fixture::Account,
+    denied: bool,
+) -> Result<(), BoxError> {
+    let state = c
+        .query_one(
+            "SELECT mailbox_lifecycle_enabled(), mailbox_lifecycle_access_allowed(id)
+           FROM mailboxes WHERE id=$1 AND user_id=$2 AND is_primary",
+            &[&a.mailbox, &a.user],
+        )
+        .await?;
+    assert_eq!(state.try_get::<_, bool>(1)?, denied);
+    let changed = if state.try_get::<_, bool>(0)? {
+        let access = if denied { "suspended" } else { "active" };
+        c.execute(
+            "UPDATE mailbox_lifecycle SET access_state=$3
+             WHERE mailbox_id=$1 AND EXISTS (
+                SELECT 1 FROM mailboxes m WHERE m.id=$1 AND m.user_id=$2 AND m.is_primary
+             )",
+            &[&a.mailbox, &a.user, &access],
+        )
+        .await?
+    } else {
+        c.execute(
+            "UPDATE mailboxes SET enabled=$3 WHERE id=$1 AND user_id=$2 AND is_primary",
+            &[&a.mailbox, &a.user, &(!denied)],
+        )
+        .await?
+    };
+    assert_eq!(changed, 1);
+    let after = c
+        .query_one(
+            "SELECT mailbox_lifecycle_access_allowed(id)
+           FROM mailboxes WHERE id=$1 AND user_id=$2 AND is_primary",
+            &[&a.mailbox, &a.user],
+        )
+        .await?;
+    assert_eq!(after.try_get::<_, bool>(0)?, !denied);
     Ok(())
 }
 
