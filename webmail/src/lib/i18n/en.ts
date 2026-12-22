@@ -6347,6 +6347,8 @@ const en: Record<string, string> = {
   "admin.office.not_qualified": "Not qualified",
   "admin.office.config_digest": "Configuration digest",
   "admin.office.activate": "Activate routing",
+  "admin.office.activation_target": "Activation target",
+  "admin.office.target_provider": "Target provider",
   "admin.office.activate_title": "Activate Office routing",
   "admin.office.activate_warning":
     "This is the only action that sends new Office sessions to this provider.",

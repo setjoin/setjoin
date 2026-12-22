@@ -6011,6 +6011,8 @@ const zh: Record<string, string> = {
   "admin.office.not_qualified": "尚未验证",
   "admin.office.config_digest": "配置摘要",
   "admin.office.activate": "启用路由",
+  "admin.office.activation_target": "启用目标",
+  "admin.office.target_provider": "目标提供方",
   "admin.office.activate_title": "启用 Office 路由",
   "admin.office.activate_warning":
     "只有这个操作会把新的 Office 会话路由到该提供商。",

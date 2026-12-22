@@ -6533,6 +6533,8 @@ const de: Record<string, string> = {
   "admin.office.not_qualified": "Nicht qualifiziert",
   "admin.office.config_digest": "Konfigurations-Digest",
   "admin.office.activate": "Routing aktivieren",
+  "admin.office.activation_target": "Aktivierungsziel",
+  "admin.office.target_provider": "Zielanbieter",
   "admin.office.activate_title": "Office-Routing aktivieren",
   "admin.office.activate_warning":
     "Nur diese Aktion leitet neue Office-Sitzungen an diesen Anbieter.",
