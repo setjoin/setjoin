@@ -112,7 +112,7 @@ fn boundary_counts_and_bigint_max_id() {
             "projection": "latest", "status": "paused", "id": "9223372036854775807",
             "sources": [],
             "progress": {
-                "connector": {"items_done": 9007199254740991, "items_failed": 0}
+                "connector": {"items_done": 9_007_199_254_740_991_u64, "items_failed": 0}
             }
         }))
     );
