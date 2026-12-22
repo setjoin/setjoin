@@ -64,7 +64,7 @@ const BASELINE: Record<string, number> = {
 	'lib/components/admin/BreakGlassBanner.svelte': 3,
 	'lib/components/admin/BreakGlassImpactCard.svelte': 4,
 	'lib/components/admin/SignInTrace.svelte': 3,
-	'lib/components/admin/identity/IdentityModelConsole.svelte': 4,
+	'lib/components/admin/identity/IdentityModelConsole.svelte': 1,
 	'lib/components/ca/ImpactCard.svelte': 5,
 	'lib/components/ca/PolicyTraceRow.svelte': 1,
 	'lib/components/drive/FileList.svelte': 1,

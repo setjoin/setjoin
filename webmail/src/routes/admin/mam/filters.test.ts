@@ -4,7 +4,18 @@ import Devices from './devices/+page.svelte';
 import Policies from './policies/+page.svelte';
 
 vi.mock('$lib/admin/client', () => ({
-	adminMAMListDevices: vi.fn(async () => ({ devices: [], total: 0 })),
+	adminMAMListDevices: vi.fn(async () => {
+		const defaults = {
+			user_id: 13, os_version: '14', app_version: '2', last_checkin_at: null,
+			wipe_requested: false, created_at: '2026-06-30T12:00:00Z',
+		};
+		const devices = [
+			{ ...defaults, id: 4, platform: 'Android', device_name: 'Office tablet', compliance_status: 'non_compliant' },
+			{ ...defaults, id: 5, platform: 'Android', device_name: 'Meeting tablet', compliance_status: 'compliant' },
+			{ ...defaults, id: 6, platform: 'iOS', device_name: 'Lab phone', compliance_status: 'non_compliant' },
+		];
+		return { devices, total: devices.length };
+	}),
 	adminMAMListPolicies: vi.fn(async () => ({ global: [], groups: [] })),
 }));
 
@@ -16,10 +27,24 @@ describe('device administration field names', () => {
 		const platform = await screen.findByRole('combobox', { name: 'Platform' });
 		const status = screen.getByRole('combobox', { name: 'Compliance status' });
 		expect(platform).toHaveValue('');
+		expect(await screen.findByRole('link', { name: 'Lab phone' })).toBeVisible();
+		await fireEvent.change(platform, { target: { value: 'Android' } });
+		expect(platform).toHaveAccessibleName('Platform');
+		expect(platform).toHaveValue('Android');
+		expect(status).toHaveValue('');
+		expect(screen.queryByRole('link', { name: 'Lab phone' })).toBeNull();
+		expect(screen.getByRole('link', { name: 'Meeting tablet' })).toBeVisible();
 		await fireEvent.change(status, { target: { value: 'non_compliant' } });
 		expect(status).toHaveValue('non_compliant');
 		expect(status).toHaveAccessibleName('Compliance status');
+		expect(platform).toHaveValue('Android');
+		expect(platform).toHaveAccessibleName('Platform');
+		expect(screen.getByRole('link', { name: 'Office tablet' })).toBeVisible();
+		expect(screen.queryByRole('link', { name: 'Meeting tablet' })).toBeNull();
+		await fireEvent.change(platform, { target: { value: '' } });
 		expect(platform).toHaveValue('');
+		expect(status).toHaveValue('non_compliant');
+		expect(screen.getByRole('link', { name: 'Lab phone' })).toBeVisible();
 	});
 
 	it('identifies the target type independently of its selected group', async () => {

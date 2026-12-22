@@ -165,7 +165,6 @@
 	.sj-stats-row { display: flex; gap: 8px; margin-bottom: 12px; }
 	.sj-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-bottom: 12px; }
 	.sj-select { height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
-	.sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-input { flex: 1; height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); max-width: 320px; }
 	.sj-input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-table { width: 100%; border-collapse: collapse; }

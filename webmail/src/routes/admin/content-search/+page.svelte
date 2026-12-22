@@ -168,7 +168,6 @@
     .sj-search-bar > :global(.sj-input) { min-width: 180px; flex: 1; }
     .sj-date-row { display: flex; flex-wrap: wrap; align-items: end; gap: 4px; }
     .sj-date-input { height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font-size: var(--text-sm); }
-    .sj-date-input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     .sj-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
     .sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
     .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }

@@ -234,7 +234,6 @@
 	.sj-btn-row { display: flex; gap: 12px; margin-top: 8px; }
 	.sj-card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
 	.sj-select-sm { height: var(--control-height-sm); padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-xs); }
-	.sj-select-sm:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-table { width: 100%; border-collapse: collapse; }
 	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
