@@ -522,8 +522,8 @@ describe('CalendarApp', () => {
 			});
 			const store = await import('$lib/stores/calendar');
 			return {
-				availability: vi.mocked(store.readCalendarAvailability),
-				search: vi.mocked(store.searchCalendarPeople)
+				availability: vi.mocked(store.readCalendarAvailability).mockReset(),
+				search: vi.mocked(store.searchCalendarPeople).mockReset()
 			};
 		}
 
