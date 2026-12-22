@@ -124,6 +124,14 @@ guard_copy="$fixture/scripts/guards/check-deploy-doc-currency.sh"
 printf 'Run `deploy/scripts/hooks/missing.sh`\n' >"$guide"
 printf 'systemctl stop setjoin-no-such-service\n' >"$hook"
 printf '# Operator setup\nSet `FAKE_OCI_OPTION`\n' >"$oci"
+# An isolated guide fixture must not accidentally consume the default OCI
+# guide. Neither its valid nor its invalid symbols describe the fixture.
+if out=$(DOCS_DIR="$DOCS_EMPTY" DEPLOY_SCRIPTS_DIR="$SCRIPTS_E" bash "$guard_copy" 2>&1); then
+  ok "HL-16 custom guides do not import the default OCI README"
+else
+  bad "HL-16 default OCI README leaked into the custom guide scan: $out"
+fi
+
 if out=$(bash "$guard_copy" 2>&1); then
   bad "HL-16 missed nested guides, nested scripts and OCI README"
 else
