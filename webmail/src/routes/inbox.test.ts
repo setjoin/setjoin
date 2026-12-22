@@ -85,7 +85,11 @@ function setupInboxTest(
 	grants?: string[],
 	submissionResponse: Record<string, unknown> = { created: { 'sub-1': { id: 'accepted' } } },
 	extraFolders: { id: string; name: string; role?: string }[] = [],
+	savedSearchSetFailure?: { description: string },
 ) {
+	const savedSearchRows: { id: string; name: string; query: string; position: number }[] = [];
+	let nextSearchFailure = savedSearchSetFailure;
+	const savedSearchSets: Array<{ name: string; query: string }> = [];
 	const discovery = grants ? {
 		...sessionResponse,
 		accounts: {
@@ -158,6 +162,25 @@ function setupInboxTest(
 						responses.push([name, { list, state: 's1' }, callId]);
 						break;
 					}
+					case 'SavedSearch/list':
+						responses.push([name, { list: savedSearchRows }, callId]);
+						break;
+					case 'SavedSearch/set':
+						savedSearchSets.push({ name: _args.name, query: _args.query });
+						if (nextSearchFailure) {
+							responses.push(['error', { type: 'serverFail', description: nextSearchFailure.description }, callId]);
+							nextSearchFailure = undefined;
+						} else {
+							const row = {
+								id: `ss${savedSearchRows.length + 1}`,
+								name: _args.name,
+								query: _args.query,
+								position: savedSearchRows.length,
+							};
+							savedSearchRows.push(row);
+							responses.push([name, { created: row }, callId]);
+						}
+						break;
 					default:
 						responses.push([name, {}, callId]);
 				}
@@ -178,6 +201,7 @@ function setupInboxTest(
 
 	return {
 		mockFetch,
+		savedSearchSets,
 		emailSetRequests,
 		cancellations,
 		resolveEmailSet: (data?: any) => {
@@ -312,6 +336,40 @@ describe('Inbox Page - Coordinator', () => {
 				m[0] === 'Email/query' && m[1]?.sort?.[0]?.property === 'subject'
 			))).toBe(true);
 		});
+	});
+
+	it('keeps a failed saved search and retries it from the saved-search list', async () => {
+		const harness = setupInboxTest([testEmail()], undefined, undefined, [], {
+			description: 'Temporary save failure',
+		});
+		await renderAsUser(InboxPage);
+		const search = await screen.findByPlaceholderText(/Search mail/) as HTMLInputElement;
+		await fireEvent.input(search, { target: { value: 'hello' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Save search' }));
+		const name = screen.getByLabelText('Name this saved search') as HTMLInputElement;
+		await fireEvent.input(name, { target: { value: 'Hello search' } });
+		await fireEvent.keyDown(name, { key: 'Enter' });
+
+		expect(await screen.findByText(/Temporary save failure/)).toBeTruthy();
+		expect(search.value).toBe('hello');
+		expect((screen.getByLabelText('Name this saved search') as HTMLInputElement).value).toBe('Hello search');
+
+		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+		await waitFor(() => expect(screen.queryByLabelText('Name this saved search')).toBeNull());
+
+		expect(harness.savedSearchSets).toEqual([
+			{ name: 'Hello search', query: 'hello' },
+			{ name: 'Hello search', query: 'hello' },
+		]);
+
+		expect(await screen.findByText('Hello search')).toBeTruthy();
+		await fireEvent.input(search, { target: { value: 'other' } });
+		const callsBeforeReopen = harness.mockFetch.mock.calls.length;
+		await fireEvent.click(screen.getByText('Hello search'));
+		await waitFor(() => expect(search.value).toBe('hello'));
+		await waitFor(() => expect(harness.mockFetch.mock.calls.length).toBeGreaterThan(callsBeforeReopen));
 	});
 
 	it('archives from the reading pane and restores the same message through undo', async () => {
