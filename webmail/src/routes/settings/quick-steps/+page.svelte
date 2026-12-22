@@ -119,7 +119,13 @@
 	}
 
 	function summary(s: QuickStep): string {
-		return s.actions.map((a) => t(`quickSteps.action.${a.type}`)).join(' · ');
+		return s.actions
+			.map((a) => {
+				const label = t(`quickSteps.action.${a.type}`);
+				const value = actionValue(a);
+				return value ? `${label}: ${value}` : label;
+			})
+			.join(' · ');
 	}
 </script>
 
