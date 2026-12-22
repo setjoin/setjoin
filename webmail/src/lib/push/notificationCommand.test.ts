@@ -16,22 +16,29 @@ function jmapResponse(methodResponses: unknown[]): Response {
 	});
 }
 
+const mailboxAccount = { isPersonal: true, isReadOnly: false, accountCapabilities: { 'urn:ietf:params:jmap:mail': {} } };
+
 function makeFetch(options: {
 	keywords?: Record<string, boolean>;
-	notUpdated?: Record<string, unknown>;
+	notUpdated?: unknown;
 	wrongGetCallId?: boolean;
 	wrongSetMethod?: boolean;
-	mailboxIds?: Record<string, boolean>;
+	mailboxIds?: unknown;
+	emailList?: unknown;
+	mailboxList?: unknown;
+	updated?: unknown;
+	session?: Record<string, unknown>;
+	readAccount?: string;
+	writeAccount?: string;
 } = {}) {
 	return vi.fn(async function (input: RequestInfo | URL, init?: RequestInit) {
-		if (String(input).endsWith('/jmap/session')) {
-			return new Response(
-				JSON.stringify({
-					apiUrl: `${origin}/jmap`,
-					primaryAccounts: { 'urn:ietf:params:jmap:mail': 'account-a' },
-				}),
-				{ status: 200 },
-			);
+		if (String(input) === origin + '/.well-known/jmap') {
+			return new Response(JSON.stringify({
+				apiUrl: `${origin}/jmap`,
+				primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' },
+				accounts: { '71': mailboxAccount },
+				...(options.session ?? {}),
+			}), { status: 200, headers: { 'content-type': 'application/json' } });
 		}
 		const body = JSON.parse(String(init?.body ?? '{}'));
 		const isSet = body.methodCalls?.some((call: unknown[]) => call[0] === 'Email/set');
@@ -39,14 +46,14 @@ function makeFetch(options: {
 			return jmapResponse([
 				[
 					options.wrongSetMethod ? 'Email/get' : 'Email/set',
-					{ updated: { 'message-a': null }, notUpdated: options.notUpdated ?? {} },
+					{ accountId: options.writeAccount ?? '71', updated: 'updated' in options ? options.updated : { 'message-a': null }, notUpdated: 'notUpdated' in options ? options.notUpdated : {} },
 					'set',
 				],
 			]);
 		}
 		return jmapResponse([
-			['Email/get', { list: [{ id: 'message-a', mailboxIds: options.mailboxIds ?? { inbox: true }, keywords: options.keywords ?? {} }] }, options.wrongGetCallId ? 'wrong' : 'email'],
-			['Mailbox/get', { list: [{ id: 'inbox', role: 'inbox' }, { id: 'archive', role: 'archive' }] }, 'mailboxes'],
+			['Email/get', { accountId: options.readAccount ?? '71', list: options.emailList ?? [{ id: 'message-a', mailboxIds: options.mailboxIds ?? { inbox: true }, keywords: options.keywords ?? {} }] }, options.wrongGetCallId ? 'wrong' : 'email'],
+			['Mailbox/get', { accountId: options.readAccount ?? '71', list: options.mailboxList ?? [{ id: 'inbox', role: 'inbox' }, { id: 'archive', role: 'archive' }] }, 'mailboxes'],
 		]);
 	});
 }
@@ -252,5 +259,126 @@ describe('runNotificationCommand', () => {
 		expect(fetchPort).toHaveBeenCalledTimes(2);
 		expect(windows.matchAll).not.toHaveBeenCalled();
 		expect(windows.openWindow).not.toHaveBeenCalled();
+	});
+	async function archiveFixture(options: NonNullable<Parameters<typeof makeFetch>[0]> = {}, windows = clientsPort([])) {
+		const fetchPort = makeFetch(options);
+		const outcome = await runNotificationCommand({ kind: 'archive', messageId: 'message-a', targetUrl: '/inbox?t=message-a' }, fetchPort, windows, origin);
+		return { fetchPort, windows, outcome };
+	}
+
+	it('posts exact JMAP bodies preserving labels, keywords, and unrelated messages', async () => {
+		const { fetchPort, windows, outcome } = await archiveFixture({
+			keywords: { $flagged: true },
+			mailboxIds: { inbox: true, 'label-a': true, 'label-b': true },
+			mailboxList: [{ id: 'inbox', role: 'inbox' }, { id: 'label-a', role: null }, { id: 'label-b', role: null }],
+		});
+		expect(outcome).toEqual({ kind: 'archived' });
+		expect(windows.matchAll).not.toHaveBeenCalled();
+		expect(windows.openWindow).not.toHaveBeenCalled();
+		const calls = fetchPort.mock.calls;
+		expect(calls.map(([url, init]) => [String(url), init?.redirect])).toEqual([
+			[`${origin}/.well-known/jmap`, 'error'],
+			[`${origin}/jmap`, 'error'],
+			[`${origin}/jmap`, 'error'],
+		]);
+		expect(JSON.parse(String(calls[1]?.[1]?.body))).toEqual({ using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'], methodCalls: [
+			['Email/get', { accountId: '71', ids: ['message-a'], properties: ['id', 'mailboxIds', 'keywords'] }, 'email'],
+			['Mailbox/get', { accountId: '71', properties: ['id', 'role'] }, 'mailboxes'],
+		] });
+		expect(JSON.parse(String(calls[2]?.[1]?.body))).toEqual({ using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'], methodCalls: [
+			['Email/set', { accountId: '71', update: { 'message-a': { mailboxIds: { 'label-a': true, 'label-b': true } } } }, 'set'],
+		] });
+	});
+
+	it('requires the exact null acknowledgement and recovers malformed or denied confirms through safe focus', async () => {
+		for (const updated of [{}, { 'message-a': false }, { 'message-a': true }, { 'message-b': null }, { 'message-a': null, 'message-b': null }, { 'message-a': { type: 'updated' } }, []]) {
+			const { fetchPort, outcome } = await archiveFixture({ updated });
+			expect(outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(3);
+		}
+		for (const notUpdated of [[], { 'message-b': { type: 'forbidden' } }, { 'message-a': { type: 'forbidden' } }]) {
+			const exact = client(`${origin}/inbox?t=message-a`);
+			const { windows, outcome } = await archiveFixture({ updated: { 'message-a': null }, notUpdated }, clientsPort([exact]));
+			expect(windows.openWindow).not.toHaveBeenCalled();
+			if (Array.isArray(notUpdated)) expect(outcome).toMatchObject({ kind: 'failed', fallback: 'focused' });
+			else if ('message-a' in notUpdated) expect(outcome).toEqual({ kind: 'failed', reason: 'archive-not-updated', fallback: 'focused' });
+			else expect(outcome).toMatchObject({ kind: 'failed', fallback: 'focused' });
+			expect(exact.focus).toHaveBeenCalledTimes(outcome.kind === 'failed' ? 1 : 0);
+		}
+	});
+
+	it('validates membership maps and treats verified absent inbox as a no-op', async () => {
+		for (const mailboxIds of [[], { inbox: false }, { inbox: 'true' }, { inbox: 1 }, { inbox: null }]) {
+			const { fetchPort, outcome } = await archiveFixture({ mailboxIds });
+			expect(outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(2);
+		}
+		for (const mailboxIds of [{}, { archive: true }]) {
+			const { fetchPort, outcome } = await archiveFixture({ mailboxIds });
+			expect(outcome).toEqual({ kind: 'archived' });
+			expect(fetchPort).toHaveBeenCalledTimes(2);
+		}
+	});
+
+	it('rejects mismatched, duplicate, or malformed state responses', async () => {
+		for (const options of [
+			{ emailList: [{ id: 'message-a', mailboxIds: { inbox: true }, keywords: {} }, { id: 'message-a', mailboxIds: { inbox: true }, keywords: {} }] },
+			{ readAccount: '72' },
+			{ emailList: [{ id: 'message-b', mailboxIds: { inbox: true }, keywords: {} }] },
+			{ mailboxList: [{ id: 'inbox', role: 'inbox' }, { id: 'inbox', role: 'inbox' }] },
+			{ mailboxList: [{ id: 'inbox', role: 'inbox' }, null] },
+			{ mailboxList: [{ id: '', role: 'inbox' }] },
+			{ mailboxList: [{ id: 'inbox', role: 'inbox' }, { id: 'archive', role: 5 }] },
+		]) {
+			const { fetchPort, outcome } = await archiveFixture(options);
+			expect(outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(2);
+		}
+	});
+
+	it('binds discovery to a personal writable mail account and exact primary id', async () => {
+		for (const options of [
+			{ session: { accounts: { '71': { ...mailboxAccount, isPersonal: false } } } },
+			{ session: { accounts: { '71': { ...mailboxAccount, isReadOnly: true } } } },
+			{ session: { accounts: { '71': { ...mailboxAccount, accountCapabilities: {} } } } },
+			{ session: { accounts: { '72': mailboxAccount } } },
+			{ session: { accounts: [] } },
+			{ session: { primaryAccounts: {} } },
+			{ session: { primaryAccounts: { 'urn:ietf:params:jmap:mail': '' } } },
+			{ session: { primaryAccounts: { 'urn:ietf:params:jmap:mail': '72' } } },
+		]) {
+			const { fetchPort, outcome } = await archiveFixture(options);
+			expect(outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(1);
+		}
+	});
+
+	it('rejects missing, malformed, cross-origin, or wrong-path JMAP endpoints', async () => {
+		for (const apiUrl of [undefined, '', '   ', 'not a url', 'https://other.example.test/jmap', `${origin}/not-jmap`, `${origin}/jmap/other`]) {
+			const { fetchPort, outcome } = await archiveFixture({ session: { apiUrl } });
+			expect(outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(1);
+		}
+	});
+
+	it('does not confirm a receipt for a different account', async () => {
+		const result = await archiveFixture({ writeAccount: '72' });
+		expect(result.outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+		expect(result.fetchPort).toHaveBeenCalledTimes(3);
+	});
+
+	it('rejects redirected discovery, state, and archive replies', async () => {
+		for (let redirectedCall = 0; redirectedCall < 3; redirectedCall++) {
+			const base = makeFetch();
+			let call = 0;
+			const fetchPort = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const response = await base(input, init);
+				if (call++ === redirectedCall) Object.defineProperty(response, 'redirected', { value: true });
+				return response;
+			});
+			const outcome = await runNotificationCommand({ kind: 'archive', messageId: 'message-a', targetUrl: '/inbox?t=message-a' }, fetchPort, clientsPort([]), origin);
+			expect(outcome).toMatchObject({ kind: 'failed', fallback: 'opened' });
+			expect(fetchPort).toHaveBeenCalledTimes(redirectedCall + 1);
+		}
 	});
 });
