@@ -116,9 +116,40 @@ describe('My roles surface', () => {
 		await activateSuperAdmin();
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(await screen.findByText(/Super Admin.*pending approval/i)).toBeVisible();
+		expect(await screen.findByText('Eligible · dormant')).toBeVisible();
 		expect(screen.queryByText(/Super Admin activated|Active ·/)).not.toBeInTheDocument();
 		expect(read).toHaveBeenCalledTimes(2);
 		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the pending receipt through a slow read and a temporary failure, but clears it on denial', async () => {
+		let finish!: (response: Response) => void;
+		const delayed = new Promise<Response>((resolve) => { finish = resolve; });
+		const read = vi.fn()
+			.mockResolvedValueOnce([ROLES[1]])
+			.mockReturnValueOnce(delayed)
+			.mockResolvedValueOnce(new Response(null, { status: 403 }))
+			.mockResolvedValueOnce([ROLES[1]]);
+		const submit = vi.fn().mockResolvedValue(new Response(
+			JSON.stringify({ status: 'pending_approval', pendingApproval: true }), { status: 202 }
+		));
+		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, read], [/\/api\/admin\/me\/roles\/2\/activate$/, submit]]);
+		render(MyRolesPage);
+		await activateSuperAdmin();
+		await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+		const receipt = /Super Admin.*pending approval/i;
+		expect(screen.getByText(receipt)).toBeVisible();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		finish(new Response(null, { status: 503 }));
+		expect(await screen.findByText(/service temporarily unavailable/i)).toBeVisible();
+		expect(screen.getByText(receipt)).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText(/permission to view your roles/i)).toBeVisible();
+		expect(screen.queryByText(receipt)).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Super Admin')).toBeVisible();
+		expect(screen.queryByText(receipt)).not.toBeInTheDocument();
+		expect(submit).toHaveBeenCalledOnce();
 	});
 
 	it('shows the actual activated window and allows the active assignment to be ended', async () => {

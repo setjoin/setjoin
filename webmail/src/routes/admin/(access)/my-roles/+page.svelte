@@ -74,6 +74,8 @@
 		} catch (err) {
 			if (disposed || version !== readVersion) return;
 			loadError = err ?? new Error();
+			const status = getUnavailableStatus(err);
+			if (status === 401 || status === 403 || status === 404) pending = [];
 			roles = [];
 			wasActive.clear();
 		} finally {
@@ -183,6 +185,10 @@
 		<p class="jit-sub">{t('admin.jit.my_roles_subtitle')}</p>
 	</header>
 
+	{#each pending as request (request.roleGroupId)}
+		<p class="jit-banner" role="status">{t('admin.jit.pending_approval', { name: request.name })}</p>
+	{/each}
+
 	{#if loading}
 		<ListSkeleton rows={3} label={t('common.loading')} />
 	{:else if loadError !== null}
@@ -215,9 +221,6 @@
 			</div>
 		{/if}
 
-		{#each pending as request (request.roleGroupId)}
-			<p class="jit-banner" role="status">{t('admin.jit.pending_approval', { name: request.name })}</p>
-		{/each}
 		{#if needsRefresh}
 			<div class="jit-recheck">
 				<Button variant="secondary" onclick={refresh} disabled={deactivating}>{t('admin.common.refresh')}</Button>
@@ -437,6 +440,7 @@
 		padding: var(--space-2) var(--space-4);
 		border-top: 1px solid var(--border-subtle);
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
 		.jit-info {
 			width: var(--touch-target-min);
@@ -446,10 +450,12 @@
 			min-height: var(--touch-target-min);
 		}
 	}
+
 	@media (max-width: 767px) {
 		.jit-row-main { flex-basis: 100%; }
 		.jit-row, .jit-banner { padding: var(--space-3); }
 	}
+
 	@media (forced-colors: active) {
 		.jit-info:focus-visible { outline: 2px solid Highlight; }
 		.jit-status, .jit-banner, .jit-error { border: 1px solid CanvasText; }

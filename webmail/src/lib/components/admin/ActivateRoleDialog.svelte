@@ -220,6 +220,7 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
 		.jit-dialog :global(.sj-dialog__footer .sj-btn) {
 			min-height: var(--touch-target-min);

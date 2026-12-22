@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, mount, tick, unmount } from 'svelte';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { authInitializing, authenticated, user, type AuthUser } from '$lib/stores/auth';
@@ -155,6 +155,27 @@ describe('authenticated my-roles entry', () => {
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin'));
 		expect(screen.queryByText('Other admin page')).not.toBeInTheDocument();
 		expectNoConsole();
+	});
+
+	it('never carries a pending activation receipt to another member', async () => {
+		stubFetchRoutes([
+			[/\/api\/admin\/me\/roles$/, [eligible]],
+			[/\/api\/admin\/me\/roles\/5\/activate$/, new Response(
+				JSON.stringify({ status: 'pending_approval', pendingApproval: true }), { status: 202 }
+			)]
+		]);
+		open();
+		const row = await screen.findByRole('listitem');
+		await fireEvent.click(within(row).getByRole('button', { name: 'Activate' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Activate' }));
+		expect(await screen.findByText(/Audit operator.*pending approval/i)).toBeVisible();
+		user.set({ ...member, userId: 23, email: 'another@example.test' });
+		jmapSession.set({ ...session(), username: 'another@example.test' });
+		await tick();
+		const nextRow = await screen.findByRole('listitem');
+		expect(within(nextRow).getByRole('button', { name: 'Activate' })).toBeEnabled();
+		expect(screen.queryByText(/pending approval/i)).not.toBeInTheDocument();
 	});
 
 	it('discards an outstanding personal lookup when the signed-in member changes', async () => {
