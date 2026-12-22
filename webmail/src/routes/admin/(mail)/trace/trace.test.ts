@@ -148,4 +148,92 @@ describe('message trace page', () => {
 		}));
 		expect(within(results).getByText('delivered')).toBeVisible();
 	});
+	it('blocks an inverted local date range with feedback and preserves the last successful result', async () => {
+		render(Page);
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText('delivered')).toBeVisible();
+
+		const fromDate = screen.getByLabelText(/from|start|earliest|begin|after/i, { selector: 'input[type="datetime-local"]' });
+		const toDate = screen.getByLabelText(/to|end|latest|before/i, { selector: 'input[type="datetime-local"]' });
+		await fireEvent.input(fromDate, { target: { value: '2026-07-22T12:00' } });
+		await fireEvent.input(toDate, { target: { value: '2026-07-22T11:00' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+
+		expect(api.search).toHaveBeenCalledTimes(1);
+		expect(await screen.findByText(/invalid|chronolog|revers|(must|should|can(?:not|'t)|may not|need).*(before|after|earlier|later|precede|follow)|(from|start).*(before|after|earlier|later).*(to|end)|(to|end).*(before|after|earlier|later).*(from|start)/i)).toBeInTheDocument();
+		expect(within(screen.getByRole('table')).getByText('delivered')).toBeVisible();
+		expect(screen.queryByText('Loading…')).toBeNull();
+	});
+
+	it('disables export while filters are dirty or pending and exports only committed filters without page coordinates', async () => {
+		const committed = { records, total: 125, limit: 50, offset: 0 };
+		const replacement = {
+			records: [{ id: 207, messageId: 'replacement-message-abcdefghijklmnopqrstuvwxyz', event: 'bounced', fromAddr: 'changed@example.test', rcptAddr: 'other@example.test', details: null, occurredAt: '2026-07-23T09:30:00Z' }],
+			total: 1, limit: 50, offset: 0,
+		};
+		let resolveReplacement!: (value: typeof committed) => void;
+		api.search
+			.mockResolvedValueOnce(committed)
+			.mockImplementationOnce(() => new Promise((resolve) => { resolveReplacement = resolve; }));
+		const blob = new Blob(['csv']);
+		api.exportCSV.mockResolvedValueOnce(blob);
+		render(Page);
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText('delivered')).toBeVisible();
+
+		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'changed@example.test' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		expect(screen.getByRole('button', { name: /export csv/i })).toBeDisabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		expect(api.search).toHaveBeenCalledTimes(2);
+		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
+			from: 'changed@example.test', to: '', subject: '', event: 'bounced', dateFrom: '', dateTo: '', limit: 50, offset: 0,
+		}));
+		expect(screen.getByRole('button', { name: /export csv/i })).toBeDisabled();
+
+		resolveReplacement(replacement);
+		await waitFor(() => expect(within(screen.getByRole('table')).getByText('changed@example.test')).toBeInTheDocument());
+		expect(screen.getByRole('button', { name: /export csv/i })).toBeEnabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: /export csv/i }));
+		await waitFor(() => expect(api.download).toHaveBeenCalledWith(blob, expect.stringMatching(/^message-trace-\d{4}-\d{2}-\d{2}\.csv$/)));
+		const exported = api.exportCSV.mock.calls[0]?.[0] as Record<string, unknown>;
+		expect(exported).toEqual(expect.objectContaining({
+			from: 'changed@example.test', to: '', subject: '', event: 'bounced', dateFrom: '', dateTo: '',
+		}));
+		expect(exported).not.toHaveProperty('limit');
+		expect(exported).not.toHaveProperty('offset');
+	});
+
+	it('paginates with the committed search snapshot and keeps that result when a replacement search fails', async () => {
+		const pageOne = { records, total: 125, limit: 50, offset: 0 };
+		const pageTwoRecords = [{ id: 211, messageId: 'page-two-message-abcdefghijklmnopqrstuvwxyz', event: 'deferred', fromAddr: 'page-two@example.test', rcptAddr: 'page-two-rcpt@example.test', details: null, occurredAt: '2026-07-21T08:00:00Z' }];
+		api.search
+			.mockResolvedValueOnce(pageOne)
+			.mockResolvedValueOnce({ records: pageTwoRecords, total: 125, limit: 50, offset: 50 })
+			.mockRejectedValueOnce(new Error('replacement failed'));
+		render(Page);
+		const firstTable = await screen.findByRole('table');
+		expect(within(firstTable).getByText('delivered')).toBeVisible();
+
+		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'changed@example.test' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		await fireEvent.click(screen.getByRole('button', { name: /next/i }));
+
+		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(2));
+		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
+			from: '', to: '', subject: '', event: '', dateFrom: '', dateTo: '', limit: 50, offset: 50,
+		}));
+		await waitFor(() => expect(within(screen.getByRole('table')).getByText('page-two@example.test')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(3));
+		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
+			from: 'changed@example.test', to: '', subject: '', event: 'bounced', dateFrom: '', dateTo: '', limit: 50, offset: 0,
+		}));
+		await waitFor(() => expect(screen.getByText('replacement failed')).toBeInTheDocument());
+		expect(within(screen.getByRole('table')).getByText('page-two@example.test')).toBeVisible();
+		expect(screen.queryByText(/search (complete|completed|succeeded)|results updated successfully|updated successfully/i)).toBeNull();
+	});
 });
