@@ -615,7 +615,7 @@ describe('CalendarApp', () => {
 				durationMinutes: 30,
 				timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
 			});
-			expect(await lookup.findByText(/unknown/i)).toBeVisible();
+			expect(await lookup.findByText(/^Unknown$/i)).toBeVisible();
 			expect(lookup.queryByRole('button', { name: /score/i })).toBeNull();
 			expect(lookup.getByLabelText('From')).toBeEnabled();
 		});
@@ -897,7 +897,7 @@ describe('CalendarApp', () => {
 			expectRecheckRequest(availability);
 			await waitFor(() => expect(lookup.getByRole('alert')).toBeVisible());
 			expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
-			expect(lookup.getByText(/unknown/i)).toBeVisible();
+			expect(lookup.getByText(/^Unknown$/i)).toBeVisible();
 			expect(screen.getByRole('dialog', { name: 'Find a meeting time' })).toBeVisible();
 			expect(draftDetails()).toEqual(before);
 			expect(createEvent).not.toHaveBeenCalled();
@@ -915,6 +915,8 @@ describe('CalendarApp', () => {
 			await waitFor(() => expect(lookup.getByRole('alert')).toBeVisible());
 			expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
 			expect(screen.getByRole('dialog', { name: 'Find a meeting time' })).toBeVisible();
+			expect(lookup.getByRole('button', { name: 'Find slots' })).toBeEnabled();
+			expect(lookup.getByRole('button', { name: 'Retry' })).toBeEnabled();
 			expect(draftDetails()).toEqual(before);
 			expect(createEvent).not.toHaveBeenCalled();
 			expect(updateEvent).not.toHaveBeenCalled();
@@ -984,7 +986,7 @@ describe('CalendarApp', () => {
 				durationMinutes: 30,
 				timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
 			});
-			expect(await lookup.findByText(/unknown/i)).toBeVisible();
+			expect(await lookup.findByText(/^Unknown$/i)).toBeVisible();
 		});
 
 		it('withdraws recommendations and ignores a late recheck response when the personal mailbox scope is revoked', async () => {
@@ -1163,8 +1165,410 @@ describe('CalendarApp', () => {
 				resetWebmailSyncRuntimeForTests();
 			}
 		});
+
+
+		type RaceAvailabilityResult = Awaited<ReturnType<DirectoryMocks['availability']>>;
+		function raceSlotResult(exact = false): RaceAvailabilityResult {
+			return {
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: exact ? rosterSlotStart : rosterDayStart,
+					end: exact ? rosterSlotEnd : rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [] },
+						{ index: 1, state: 'known', busy: [] },
+						{ index: 2, state: 'known', busy: [] }
+					]
+				}],
+				slots: [{
+					windowIndex: 0,
+					start: rosterSlotStart,
+					end: rosterSlotEnd,
+					score: 80,
+					contiguousFreeMinutes: 30,
+					conflictCount: 0
+				}]
+			};
+		}
+
+		it('expires a pending recommendation recheck, ignores the late reply and recovers with a new search', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+			let resolveLate: ((value: RaceAvailabilityResult) => void) | undefined;
+			try {
+				const lookup = await openMultiPersonEditor(availability, search);
+				const before = draftDetails();
+				const expiryCall = timeoutSpy.mock.calls.findIndex(([, delay]) => delay === 60_000);
+				const expiryHandler = timeoutSpy.mock.calls[expiryCall]?.[0];
+				const expiryId = timeoutSpy.mock.results[expiryCall]?.value;
+				if (typeof expiryHandler !== 'function' || expiryId === undefined) {
+					throw new Error('expected a 60s availability expiry timer');
+				}
+				clearTimeout(expiryId);
+				availability.mockImplementationOnce(() => new Promise<RaceAvailabilityResult>((resolve) => {
+					resolveLate = resolve;
+				}));
+				await fireEvent.click(lookup.getByRole('button', { name: /10:00.*10:30/ }));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
+				expectRecheckRequest(availability);
+				(expiryHandler as () => void)();
+				await tick();
+				expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+				expect(lookup.getByText(/Results expired at/)).toBeVisible();
+				expect(lookup.getByRole('button', { name: 'Find slots' })).not.toBeDisabled();
+				if (!resolveLate) throw new Error('expected a pending recommendation recheck');
+				expect(availability.mock.calls[1]?.[1]?.aborted).toBe(true);
+				resolveLate(raceSlotResult(true));
+				await tick();
+				expect(draftDetails()).toEqual(before);
+				expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+				availability.mockResolvedValueOnce(raceSlotResult());
+				await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(3));
+				expect(availability.mock.calls[2]?.[0]).toEqual(availability.mock.calls[0]?.[0]);
+				expect(await lookup.findByRole('button', { name: /10:00.*10:30/ })).toBeVisible();
+				expect(draftDetails()).toEqual(before);
+			} finally {
+				for (const [index, [, delay]] of timeoutSpy.mock.calls.entries()) {
+					if (delay === 60_000) clearTimeout(timeoutSpy.mock.results[index]?.value);
+				}
+				timeoutSpy.mockRestore();
+			}
+		});
+
+		it('rechecks the same availability range when returning to visible after 61 seconds without the expiry timer firing', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+			const nowSpy = vi.spyOn(Date, 'now');
+			const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+			let visibility: DocumentVisibilityState = 'hidden';
+			try {
+				Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+				const lookup = await openMultiPersonEditor(availability, search);
+				const checkedAt = Date.now();
+				document.dispatchEvent(new Event('visibilitychange'));
+				await tick();
+				expect(availability).toHaveBeenCalledTimes(1);
+				availability.mockResolvedValueOnce(raceSlotResult());
+				nowSpy.mockReturnValue(checkedAt + 61_000);
+				visibility = 'visible';
+				document.dispatchEvent(new Event('visibilitychange'));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
+				expect(availability.mock.calls[1]?.[0]).toEqual(availability.mock.calls[0]?.[0]);
+				expect(availability.mock.calls[1]?.[3]).toEqual({
+					accountId: '93',
+					username: 'a@b.com'
+				});
+				expect(await lookup.findByRole('button', { name: /10:00.*10:30/ })).toBeVisible();
+			} finally {
+				for (const [index, [, delay]] of timeoutSpy.mock.calls.entries()) {
+					if (delay === 60_000) clearTimeout(timeoutSpy.mock.results[index]?.value);
+				}
+				if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility);
+				else Reflect.deleteProperty(document, 'visibilityState');
+				nowSpy.mockRestore();
+				timeoutSpy.mockRestore();
+			}
+		});
+
+		it('collapses two known aliases of one directory card to a single person ID', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const primary = 'riley.chen@example.test';
+			const alias = 'riley.chen.work@example.test';
+			search.mockResolvedValueOnce([{
+				id: '41',
+				displayName: 'Riley Chen',
+				email: primary,
+				addresses: [
+					{ email: primary, type: 'primary', isPrimary: true },
+					{ email: alias, type: 'alias', isPrimary: false }
+				]
+			}]);
+			availability.mockResolvedValueOnce({
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: rosterDayStart,
+					end: rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [] },
+						{ index: 1, state: 'known', busy: [] }
+					]
+				}],
+				slots: []
+			});
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
+			await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), {
+				target: { value: `${primary}, ${alias}` }
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+			await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-15T09:00' } });
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-15T17:00' } });
+			await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: 'Riley' } });
+			await waitFor(() => expect(search).toHaveBeenCalled());
+			await fireEvent.click(await lookup.findByText(/Riley Chen/));
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await waitFor(() => expect(availability).toHaveBeenCalledOnce());
+			expect(availability.mock.calls[0]?.[0]).toEqual({
+				personIds: ['41'],
+				windows: [{ start: rosterDayStart, end: rosterDayEnd }],
+				durationMinutes: 30,
+				timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
+			});
+		});
+
+		it('refuses more than 32 unresolved attendees without truncating or looking them up', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const unresolved = Array.from({ length: 33 }, (_, index) => `unresolved-${index + 1}@example.test`);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
+			await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), {
+				target: { value: unresolved.join(', ') }
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+			expect(lookup.getAllByText('Unresolved').length).toBe(33);
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(await lookup.findByText('At most 32 required people can be checked at once')).toBeVisible();
+			expect(availability).not.toHaveBeenCalled();
+			expect(search).not.toHaveBeenCalled();
+		});
+
+		it('refuses an unknown availability method without falling back to local free-slot search', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const address = 'jordan.lee@example.test';
+			search.mockResolvedValueOnce([{
+				id: '41',
+				displayName: 'Jordan Lee',
+				email: address,
+				addresses: [{ email: address, type: 'primary', isPrimary: true }]
+			}]);
+			availability.mockRejectedValueOnce(new Error('Unknown method'));
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+			await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: 'Jordan' } });
+			await waitFor(() => expect(search).toHaveBeenCalled());
+			await fireEvent.click(await lookup.findByText(/Jordan Lee/));
+			await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-15T09:00' } });
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-15T17:00' } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(await lookup.findByText('This server does not support directory availability checks')).toBeVisible();
+			expect(availability).toHaveBeenCalledOnce();
+			expect(findFreeSlots).not.toHaveBeenCalled();
+			expect(lookup.queryByRole('button', { name: 'Retry' })).toBeNull();
+		});
+
+		it('shows a verified no-match result without a retry alert', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			availability.mockResolvedValueOnce({
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: rosterDayStart,
+					end: rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [] },
+						{ index: 1, state: 'known', busy: [] },
+						{ index: 2, state: 'known', busy: [] }
+					]
+				}],
+				slots: []
+			});
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(await lookup.findByText('No verified match')).toBeVisible();
+			expect(lookup.queryByRole('alert')).toBeNull();
+			expect(lookup.queryByRole('button', { name: 'Retry' })).toBeNull();
+		});
+
+		it('explains that times are hidden when a person is unknown', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			availability.mockResolvedValueOnce({
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: rosterDayStart,
+					end: rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [] },
+						{ index: 1, state: 'known', busy: [] },
+						{ index: 2, state: 'unknown' }
+					]
+				}],
+				slots: []
+			});
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(await lookup.findByText('Times are hidden because availability is unknown for at least one person.')).toBeVisible();
+			expect(lookup.queryByText('No verified match')).toBeNull();
+			expect(lookup.queryByText('No verified conflicts')).toBeNull();
+			expect(lookup.queryByRole('alert')).toBeNull();
+		});
+
+		it('shows the catalog limit for exactly 20 valid slots on a 15-minute grid', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			const slots = Array.from({ length: 20 }, (_, index) => {
+				const start = new Date(2026, 5, 15, 9, index * 15);
+				return {
+					windowIndex: 0,
+					start: start.toISOString(),
+					end: new Date(start.getTime() + 30 * 60000).toISOString(),
+					score: 80,
+					contiguousFreeMinutes: 30,
+					conflictCount: 0
+				};
+			});
+			availability.mockResolvedValueOnce({
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: rosterDayStart,
+					end: rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [] },
+						{ index: 1, state: 'known', busy: [] },
+						{ index: 2, state: 'known', busy: [] }
+					]
+				}],
+				slots
+			});
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(await lookup.findByRole('button', { name: /09:00.*09:30/ })).toBeVisible();
+			expect(lookup.getAllByRole('button', { name: /\d{2}:\d{2}.*\d{2}:\d{2}/ })).toHaveLength(20);
+			expect(lookup.getByText(/Showing the first 20 suggestions\. Move the start time forward to check later hours\./)).toBeVisible();
+		});
+
+		it('preserves a separate event at the accepted slot minute with nonzero seconds', async () => {
+			const slotStart = new Date(2026, 5, 15, 10, 0, 0);
+			const slotEnd = new Date(2026, 5, 15, 10, 30, 0);
+			const existing = {
+				id: '732', calendarId: 'cal1', title: 'Seconds hold',
+				start: new Date(2026, 5, 15, 10, 0, 30).toISOString(),
+				end: new Date(2026, 5, 15, 10, 30, 30).toISOString(),
+			};
+			const dayStart = new Date(2026, 5, 15, 9, 0);
+			const dayEnd = new Date(2026, 5, 15, 17, 0);
+			const localInput = (value: Date): string => {
+				const pad = (part: number) => String(part).padStart(2, '0');
+				return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}T${pad(value.getHours())}:${pad(value.getMinutes())}`;
+			};
+			const { availability, search } = await enabledDirectoryMocks();
+			search.mockResolvedValueOnce([{
+				id: '41', displayName: 'Riley Chen', email: 'riley.chen@example.test',
+				addresses: [{ email: 'riley.chen@example.test', type: 'primary', isPrimary: true }]
+			}]);
+			const result = {
+				accountId: '93', durationMinutes: 30,
+				windows: [{
+					start: dayStart.toISOString(), end: dayEnd.toISOString(),
+					people: [
+						{ index: 0, state: 'known' as const, busy: [] },
+						{ index: 1, state: 'known' as const, busy: [] }
+					]
+				}],
+				slots: [{
+					windowIndex: 0, start: slotStart.toISOString(), end: slotEnd.toISOString(),
+					score: 80, contiguousFreeMinutes: 120, conflictCount: 0
+				}]
+			};
+			availability.mockResolvedValueOnce(result).mockResolvedValueOnce({
+				...result,
+				windows: [{
+					start: slotStart.toISOString(),
+					end: slotEnd.toISOString(),
+					people: result.windows[0].people
+				}],
+				slots: []
+			});
+			calendarEvents.events = [existing];
+			const { container } = render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(await screen.findByRole('dialog', { name: 'Find a meeting time' }));
+			await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: 'Riley' } });
+			await waitFor(() => expect(search).toHaveBeenCalled());
+			await fireEvent.click(await lookup.findByText(/Riley Chen/));
+			await fireEvent.input(lookup.getByLabelText('From'), { target: { value: localInput(dayStart) } });
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: localInput(dayEnd) } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await fireEvent.click(await lookup.findByRole('button', { name: /10:00.*10:30/ }));
+			await waitFor(() => expect(screen.getByLabelText('Start time')).toHaveValue('10:00'));
+			const editor = screen.getByRole('dialog');
+			expect(within(editor).getByLabelText('Attendees (comma-separated emails)')).toHaveValue('riley.chen@example.test');
+			await fireEvent.click(within(editor).getByRole('button', { name: 'Cancel' }));
+			expect(screen.queryByRole('button', { name: 'Discard changes' })).toBeNull();
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			await fireEvent.click(eventPill(container, existing.title)!);
+			const detail = await screen.findByRole('dialog', { name: existing.title });
+			await fireEvent.click(within(detail).getByRole('button', { name: 'Edit' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+			await waitFor(() => expect(updateEvent).toHaveBeenCalledWith(existing.id, expect.objectContaining({
+				start: existing.start,
+				end: existing.end,
+			})));
+		});
 	});
 	describe('scheduling availability (#899)', () => {
+		it('closes a pristine editor opened from a suggested toolbar slot without discarding', async () => {
+			const slotStart = new Date(2026, 5, 15, 10, 15);
+			const slotEnd = new Date(2026, 5, 15, 10, 45);
+			vi.mocked(findFreeSlots).mockResolvedValueOnce([{
+				start: slotStart.toISOString(), end: slotEnd.toISOString(),
+				score: 90, contiguousFreeMinutes: 30, conflictCount: 0,
+			}]);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(await screen.findByRole('dialog', { name: 'Find a meeting time' }));
+			await fireEvent.input(lookup.getByLabelText('Attendees (emails)'), { target: { value: 'a@b.com' } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await fireEvent.click(await lookup.findByRole('button', { name: /10:15.*10:45/ }));
+			await waitFor(() => expect(screen.getByLabelText('Start time')).toHaveValue('10:15'));
+			const editor = screen.getByRole('dialog');
+			expect(within(editor).getByLabelText('Start date')).toHaveValue('2026-06-15');
+			expect(within(editor).getByLabelText('Start time')).toBeVisible();
+			expect(within(editor).getByLabelText('End date')).toHaveValue('2026-06-15');
+			expect(within(editor).getByLabelText('End time')).toHaveValue('10:45');
+			expect(within(editor).getByLabelText('Attendees (comma-separated emails)')).toHaveValue('a@b.com');
+			expect(within(editor).getByLabelText('Title')).toHaveValue('');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.queryByRole('button', { name: 'Discard changes' })).toBeNull();
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(createEvent).not.toHaveBeenCalled();
+			expect(updateEvent).not.toHaveBeenCalled();
+		});
+
+		it('keeps the editor baseline for an editor-launched slot pick and prompts before discard', async () => {
+			const slotStart = new Date(2026, 5, 15, 11, 15);
+			const slotEnd = new Date(2026, 5, 15, 11, 45);
+			vi.mocked(findFreeSlots).mockResolvedValueOnce([{
+				start: slotStart.toISOString(), end: slotEnd.toISOString(),
+				score: 80, contiguousFreeMinutes: 30, conflictCount: 0,
+			}]);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			const editor = screen.getByRole('dialog');
+			expect(within(editor).getByLabelText('Title')).toHaveValue('');
+			await fireEvent.click(within(editor).getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const lookup = within(await screen.findByRole('dialog', { name: 'Find a meeting time' }));
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await fireEvent.click(await lookup.findByRole('button', { name: /11:15.*11:45/ }));
+			await waitFor(() => expect(screen.getByLabelText('Start time')).toHaveValue('11:15'));
+			expect(screen.getByLabelText('Title')).toHaveValue('');
+			expect(screen.getByLabelText('End time')).toHaveValue('11:45');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.getByRole('button', { name: 'Discard changes' })).toBeVisible();
+			await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(createEvent).not.toHaveBeenCalled();
+			expect(updateEvent).not.toHaveBeenCalled();
+		});
+
 		it('uses the chosen local date and work window and preserves the editor when a slot is picked', async () => {
 			vi.mocked(findFreeSlots).mockResolvedValueOnce([{
 				start: new Date(2026, 5, 21, 14, 15).toISOString(),

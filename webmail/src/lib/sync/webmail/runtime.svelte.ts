@@ -8,6 +8,7 @@
 //   aborts in-flight SyncCoordinator work AFTER fail-closed deviceId targeting
 //   and BEFORE `db.wipe('mail')` executes.
 
+import { SvelteSet } from 'svelte/reactivity';
 import { getSharedCriticalActivity, registerPreWipeHook } from '$lib/offline/criticalScope';
 import * as wsModule from '$lib/jmap/websocket';
 import * as guestSseModule from '$lib/chat/guestEventSource';
@@ -21,7 +22,7 @@ let teardownWired = false;
 
 // Views can outlive a transport. Keep only their callbacks between sessions.
 type MailboxObserver = { notify: () => void; off?: () => void };
-const mailboxObservers = new Set<MailboxObserver>();
+const mailboxObservers = new SvelteSet<MailboxObserver>();
 
 function detachMailboxInvalidations(): void {
 	for (const observer of mailboxObservers) {

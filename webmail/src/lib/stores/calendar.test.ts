@@ -204,19 +204,10 @@ describe('calendar store — A3 actions', () => {
 		'urn:ietf:params:jmap:calendars': {},
 		'urn:ietf:params:jmap:contacts': {}
 	});
-	type SessionWithApps = Session & {
-		effectiveCapabilities: {
-			features: {},
-			apps: {
-				calendar: boolean;
-				contacts: boolean;
-			};
-		};
-	};
 	const makeSession = (options?: {
 		accounts?: Session['accounts'];
 		primaryAccounts?: Record<string, string>;
-	}): SessionWithApps => ({
+	}): Session => ({
 		apiUrl: 'https://jmap.example.test/api',
 		downloadUrl: 'https://jmap.example.test/download/{accountId}/{blobId}/{name}',
 		uploadUrl: 'https://jmap.example.test/upload/{accountId}',
