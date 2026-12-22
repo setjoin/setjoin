@@ -92,6 +92,14 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 		});
 
 		it.each(['submit', 'leave'])('cancels pending discovery on %s', async action => {
+			// Let the asynchronous sign-in settle against this case's fetch
+			// fixture before the next case starts counting its own submissions.
+			vi.mocked(fetch).mockImplementation(async (request, init) => {
+				const path = request instanceof Request ? request.url : String(request);
+				return path.endsWith('/auth/login') && init?.method === 'POST'
+					? Response.json({ detail: 'Synthetic sign-in declined' }, { status: 400 })
+					: Response.json({});
+			});
 			const view = render(LoginPage);
 			const email = screen.getByLabelText('Email');
 			await fireEvent.input(email, { target: { value: 'reader@team.test' } });
@@ -103,13 +111,19 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 			}
 			await vi.advanceTimersByTimeAsync(500);
 			expect(discoveries()).toEqual([]);
+			if (action === 'submit') {
+				await vi.waitFor(() => expect(screen.getByText('Synthetic sign-in declined')).toBeVisible());
+				expect(discoveries()).toEqual([]);
+			}
 		});
 	});
 
 	// ── Layout & branding ──
 
 	describe('temporary sign-in limits (#895)', () => {
-		beforeEach(() => { vi.useFakeTimers(); });
+		// Control the displayed deadline only. A real login request can settle
+		// asynchronously before the first countdown tick.
+		beforeEach(() => { vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] }); });
 		afterEach(() => { vi.useRealTimers(); });
 
 		async function showLimit(category: string, retryAfter?: number) {
@@ -124,8 +138,7 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 			await fireEvent.input(screen.getByLabelText('Email'), { target: { value: 'reader@example.test' } });
 			await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'sample' } });
 			await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-			await vi.advanceTimersByTimeAsync(0);
-			expect(screen.getByText(/Too many attempts/)).toBeVisible();
+			expect(await screen.findByText(/Too many attempts/)).toBeVisible();
 			return { ...view, attempt };
 		}
 
@@ -146,9 +159,8 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 
 				await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'sample' } });
 				await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-				await vi.advanceTimersByTimeAsync(0);
+				expect(await screen.findByText('Try again in 3s')).toBeVisible();
 				expect(attempt).toHaveBeenCalledTimes(2);
-				expect(screen.getByText('Try again in 3s')).toBeVisible();
 				await vi.advanceTimersByTimeAsync(3000);
 				expect(screen.getByLabelText('Email')).toHaveValue('reader@example.test');
 				expect(attempt).toHaveBeenCalledTimes(2);
@@ -170,8 +182,7 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 			expect(screen.getByLabelText('Email')).toHaveValue('reader@example.test');
 			await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'sample' } });
 			await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-			await vi.advanceTimersByTimeAsync(0);
-			expect(screen.getByText('Try again in 30s')).toBeVisible();
+			expect(await screen.findByText('Try again in 30s')).toBeVisible();
 			unmount();
 			await vi.advanceTimersByTimeAsync(31_000);
 			expect(attempt).toHaveBeenCalledTimes(2);

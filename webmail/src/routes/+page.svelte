@@ -5,7 +5,7 @@
 	import { Button, Input, Checkbox } from '$lib/components/ui';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { typedFetch } from '$lib/http';
 	import { createEdgeClient } from '$lib/edge/client';
@@ -741,16 +741,6 @@
 		}
 	}
 
-	@media (pointer: coarse), (max-width: 767px) {
-		.sj-login-link,
-		.sj-login-sso-btn,
-		.sj-login-form :global(.sj-btn),
-		.sj-login-form :global(.sj-input),
-		.sj-login-form :global(.sj-check) {
-			min-height: max(var(--row-height), 2.75rem);
-		}
-	}
-
 	/* ── SSO ── */
 	.sj-login-sso {
 		display: flex;
@@ -788,8 +778,8 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		height: 32px;
-		padding: 0 12px;
+		min-height: var(--control-height);
+		padding: 0 var(--space-3);
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--border-default);
 		background: var(--surface-card);
@@ -805,11 +795,21 @@
 		background: var(--surface-hover);
 	}
 
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-login-link,
+		.sj-login-sso-btn,
+		.sj-login-form :global(.sj-btn),
+		.sj-login-form :global(.sj-input),
+		.sj-login-form :global(.sj-check) {
+			min-height: var(--row-height);
+		}
+	}
+
 	/* ── Discovery ── */
 	.sj-discovery-badge {
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
-		padding: 4px 0;
+		padding: var(--space-1) 0;
 	}
 
 	/* ── Footer ── */
