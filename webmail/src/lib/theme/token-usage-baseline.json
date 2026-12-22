@@ -167,15 +167,9 @@
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
 		],
-		"routes/book/[slug]/+page.svelte": [
-			"--surface-elevated"
-		],
 		"routes/inbox/+page.svelte": [
 			"--surface-danger-subtle",
 			"--text-danger"
-		],
-		"routes/settings/booking/+page.svelte": [
-			"--surface-elevated"
 		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"
@@ -198,7 +192,6 @@
 		"routes/admin/(access)/scope-sets/+page.svelte": 1,
 		"routes/admin/(identity)/device-lockdown/+page.svelte": 1,
 		"routes/admin/(logs)/audit/+page.svelte": 5,
-		"routes/admin/(mail)/quarantine/+page.svelte": 1,
 		"routes/blocked/+page.svelte": 7,
 		"routes/security-event/+page.svelte": 2,
 		"routes/settings/storage/+page.svelte": 6

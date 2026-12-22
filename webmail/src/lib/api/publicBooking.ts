@@ -3,8 +3,7 @@
 // every call here passes loginRedirect: null (there is no login to redirect
 // to on this surface, and there never should be a 401 from it).
 
-import { httpRequest } from '$lib/http';
-import { problemDetail } from '$lib/errors';
+import { httpRequest, problemFromResponse } from '$lib/http';
 
 export interface PublicBookingQuestion {
 	id: string;
@@ -31,48 +30,60 @@ export class BookingNotFoundError extends Error {}
 export class BookingSlotGoneError extends Error {}
 export class BookingTokenInvalidError extends Error {}
 
-const NOT_FOUND = '__booking_not_found__';
-const SLOT_GONE = '__booking_slot_gone__';
-
-async function publicBookingError(r: Response): Promise<string> {
-	if (r.status === 404) return NOT_FOUND;
-	if (r.status === 409) return SLOT_GONE; // slot taken / no-longer-valid token, disambiguated by caller
-	return problemDetail(r, `Request failed (${r.status})`);
+function invalidResponse() {
+	return new Error('Unexpected public booking response');
 }
 
-async function mapSentinels<T>(run: () => Promise<T>, tokenMode = false): Promise<T> {
-	try {
-		return await run();
-	} catch (e) {
-		if (e instanceof Error) {
-			if (e.message === NOT_FOUND) throw new BookingNotFoundError();
-			if (e.message === SLOT_GONE) throw tokenMode ? new BookingTokenInvalidError() : new BookingSlotGoneError();
-		}
-		throw e;
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function bookingRequest(path: string, body?: BookRequest | { token: string }): Promise<unknown> {
+	const response = await httpRequest(`/api/public/booking/${path}`, {
+		loginRedirect: null,
+		allowStatuses: [404, 409],
+		...(body && {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(body)
+		})
+	});
+	if (response.status === 404) throw new BookingNotFoundError();
+	if (response.status === 409) {
+		// Confirmation can fail for either reason. Only the reducer's code
+		// distinguishes a lost slot from an expired link.
+		const problem = await problemFromResponse(response);
+		if (problem.code === 'BZ136' || (body && 'start' in body)) throw new BookingSlotGoneError();
+		if (problem.code === 'BZ137') throw new BookingTokenInvalidError();
+		throw problem;
 	}
+	if (response.status !== 200) throw invalidResponse();
+	return response.json();
 }
 
 export async function getBookingPage(slug: string): Promise<PublicBookingMeta> {
-	return mapSentinels(async () => {
-		const res = await httpRequest(`/api/public/booking/${encodeURIComponent(slug)}`, {
-			loginRedirect: null,
-			onError: publicBookingError
-		});
-		return (await res.json()) as PublicBookingMeta;
-	});
+	const data = await bookingRequest(encodeURIComponent(slug));
+	if (!isRecord(data) || data.slug !== slug.toLowerCase() || typeof data.title !== 'string' ||
+		typeof data.ownerName !== 'string' || typeof data.durationMinutes !== 'number' ||
+		typeof data.timezone !== 'string' || !data.timezone ||
+		(data.description !== null && typeof data.description !== 'string') ||
+		!Array.isArray(data.questions) || !data.questions.every((q: unknown) =>
+			isRecord(q) && typeof q.id === 'string' && typeof q.label === 'string' && typeof q.required === 'boolean'
+		)) throw invalidResponse();
+	return {
+		slug: data.slug, title: data.title, ownerName: data.ownerName, description: data.description ?? '',
+		durationMinutes: data.durationMinutes, timezone: data.timezone, questions: data.questions
+	};
 }
 
 export async function getBookingSlots(slug: string, from: string, to: string): Promise<BookingSlot[]> {
-	return mapSentinels(async () => {
-		const res = await httpRequest(
-			// from/to are ISO dates from the in-page calendar window, but they are
-			// interpolated into an unauthenticated query string — encode them at
-			// this boundary so no value can shape the query (slug already is).
-			`/api/public/booking/${encodeURIComponent(slug)}/slots?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-			{ loginRedirect: null, onError: publicBookingError }
-		);
-		return (await res.json()) as BookingSlot[];
-	});
+	const data = await bookingRequest(
+		`${encodeURIComponent(slug)}/slots?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`
+	);
+	if (!Array.isArray(data) || !data.every((s: unknown) =>
+		isRecord(s) && typeof s.start === 'string' && typeof s.end === 'string' && Date.parse(s.end) > Date.parse(s.start)
+	)) throw invalidResponse();
+	return data;
 }
 
 export interface BookRequest {
@@ -84,15 +95,8 @@ export interface BookRequest {
 }
 
 export async function submitBooking(slug: string, req: BookRequest): Promise<void> {
-	await mapSentinels(async () => {
-		await httpRequest(`/api/public/booking/${encodeURIComponent(slug)}/book`, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify(req),
-			loginRedirect: null,
-			onError: publicBookingError
-		});
-	});
+	const data = await bookingRequest(`${encodeURIComponent(slug)}/book`, req);
+	if (!isRecord(data) || data.ok !== true || data.verificationSent !== true) throw invalidResponse();
 }
 
 export interface ConfirmResult {
@@ -101,26 +105,14 @@ export interface ConfirmResult {
 }
 
 export async function confirmBooking(token: string): Promise<ConfirmResult> {
-	return mapSentinels(async () => {
-		const res = await httpRequest('/api/public/booking/confirm', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ token }),
-			loginRedirect: null,
-			onError: publicBookingError
-		});
-		return (await res.json()) as ConfirmResult;
-	}, true);
+	const data = await bookingRequest('confirm', { token });
+	if (!isRecord(data) || data.ok !== true) throw invalidResponse();
+	return typeof data.cancelToken === 'string' && data.cancelToken.trim()
+		? { ok: true, cancelToken: data.cancelToken }
+		: { ok: true };
 }
 
 export async function cancelBooking(token: string): Promise<void> {
-	await mapSentinels(async () => {
-		await httpRequest('/api/public/booking/cancel', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ token }),
-			loginRedirect: null,
-			onError: publicBookingError
-		});
-	}, true);
+	const data = await bookingRequest('cancel', { token });
+	if (!isRecord(data) || data.cancelled !== true) throw invalidResponse();
 }

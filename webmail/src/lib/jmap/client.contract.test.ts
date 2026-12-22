@@ -207,6 +207,18 @@ describe('JMAP helper method contracts', () => {
 		}
 	});
 
+	it('uses the server position for deleted mail and preserves the returned range', async () => {
+		const result = { accountId: '41', list: [{ id: '301' }], ids: ['301'], total: 101, position: 100 };
+		fetchMock.mockResolvedValueOnce({
+			ok: true, status: 200, json: async () => ({ methodResponses: [['Email/deletedQuery', result, '0']] })
+		});
+		const page = await jmap.emailDeletedQuery(100, 100);
+		const request = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+		expect(request.methodCalls[0][1]).toMatchObject({ limit: 100, position: 100 });
+		expect(request.methodCalls[0][1]).not.toHaveProperty('offset');
+		expect(page).toMatchObject({ total: 101, position: 100, list: [{ id: '301' }] });
+	});
+
 	it('setMessageFocus preserves the result-bound REST endpoint', async () => {
 		await jmap.setMessageFocus('mail/id', true);
 		const [url, options] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
