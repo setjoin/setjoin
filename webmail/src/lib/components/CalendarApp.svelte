@@ -2,7 +2,8 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
-	import { SvelteDate } from 'svelte/reactivity';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+	import { checkedAvailability } from '$lib/jmap/calendarAvailability';
 	import { goto } from '$app/navigation';
 
 	import { user } from '$lib/stores/auth';
@@ -12,6 +13,7 @@
 	import RecurrenceEditor from '$lib/components/calendar/RecurrenceEditor.svelte';
 	import RoomFinder from '$lib/components/calendar/RoomFinder.svelte';
 	import ShareCalendarDialog from '$lib/components/calendar/ShareCalendarDialog.svelte';
+	import AvailabilityResults from '$lib/components/calendar/AvailabilityResults.svelte';
 	import { buildRrule, parseRrule, type RecurrenceParts } from '$lib/calendar/rrule';
 	import { safeColor, localDayKey, localMinute, readLocalMinute } from '$lib/calendar/format';
 	import { printAgenda } from '$lib/calendar/printAgenda';
@@ -21,16 +23,16 @@
 		visibleCalendarIds, loadCalendars, toggleCalendarVisibility,
 		getViewRange, findFreeSlots, identities, loadIdentities,
 		openSharedCalendar, listDelegations, rsvpOnBehalf,
-		sendMeetingUpdate, proposeNewTime, importEvents, readCalendarEvent
+		sendMeetingUpdate, proposeNewTime, importEvents, readCalendarEvent, readCalendarAvailability, searchCalendarPeople
 	} from '$lib/stores/calendar';
 	import { calendarEvents as eventsStore } from '$lib/stores/calendarEvents.svelte';
 	import { CalendarActionStore, type CalendarActionHost } from '$lib/stores/calendarActionStore.svelte';
-	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
+	import { getWebmailSyncCoordinator, subscribeMailboxInvalidated } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { calendarSubscriptions, formatSyncedAgo } from '$lib/stores/calendarSubscriptions.svelte';
 	import { fetchTasks, priorityColor } from '$lib/stores/tasks';
 	import { parseError } from '$lib/errors';
-	import type { CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task } from '$lib/types/jmap';
+	import type { CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task, AvailabilityResult, AvailabilityQuery, AvailabilityInterval, AvailabilitySlot, ContactCard } from '$lib/types/jmap';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import * as meetApi from '$lib/meet/api';
 	import { updateEvent } from '$lib/stores/calendar';
@@ -262,6 +264,10 @@
 	// Scheduling assistant state
 	const SEARCH_DAYS = 7;
 	const SLOT_LIMIT = 20;
+	const ROSTER_MAX = 32;
+	const ROSTER_SUGGESTION_LIMIT = 20;
+	const ROSTER_SEARCH_DEBOUNCE_MS = 250;
+	const ROSTER_RESULT_TTL_MS = 60_000;
 	let showSchedulingModal = $state(false);
 	let schedulingLoading = $state(false);
 	let schedulingError = $state('');
@@ -274,6 +280,47 @@
 	let schedulingEndDate = $state('');
 	let checkedDates = $state<{ from: number; through: number; next: number | null } | null>(null);
 	let schedulingSeq = 0;
+	let schedulingAbort: AbortController | null = null;
+	let schedulingIdentityKey = '';
+	const schedulingAccountId = $derived.by(() => {
+		const session = $jmapSession;
+		const accountId = session?.primaryAccounts?.['urn:ietf:params:jmap:calendars'];
+		if (typeof accountId !== 'string' || !/^[1-9]\d*$/.test(accountId)) return '';
+		const account = session?.accounts?.[accountId];
+		if (!account || account.isPersonal !== true) return '';
+		const capabilities = account.accountCapabilities;
+		if (!capabilities || !Object.prototype.hasOwnProperty.call(capabilities, 'urn:ietf:params:jmap:calendars')) return '';
+		return accountId;
+	});
+	const directoryAvailable = $derived.by(() => {
+		const session = $jmapSession;
+		const accountId = schedulingAccountId;
+		if (!accountId || !$effectiveCaps.enabledApps.includes('contacts') ||
+				!$effectiveCaps.enabledApps.includes('calendar')) return false;
+		if (session?.primaryAccounts?.['urn:ietf:params:jmap:contacts'] !== accountId) return false;
+		const account = session?.accounts?.[accountId];
+		const capabilities = account?.accountCapabilities;
+		return !!capabilities && Object.prototype.hasOwnProperty.call(capabilities, 'urn:ietf:params:jmap:contacts');
+	});
+	let directoryQuery = $state('');
+	let directorySuggestions = $state<ContactCard[]>([]);
+	let directorySearching = $state(false);
+	let directorySearchError = $state('');
+	let directoryAbort: AbortController | null = null;
+	let directoryTimer: ReturnType<typeof setTimeout> | null = null;
+	let directorySeq = 0;
+	let selectedContacts = $state<ContactCard[]>([]);
+	let requiredEntries = $state<{ address: string; contactId: string | null }[]>([]);
+	let rosterLabels = $state<string[]>([]);
+	let availabilityResult = $state<AvailabilityResult | null>(null);
+	let availabilityCheckedAt = $state<number | null>(null);
+	let availabilityExpired = $state(false);
+	let availabilityVerifySeq = 0;
+	let pickingSlotKey = $state('');
+	let availabilityExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+	let rosterUnsupported = $state(false);
+	let pickedStartInstant = $state('');
+	let pickedEndInstant = $state('');
 	let optionsOpen = $state(false);
 	let dayList = $state<Date | null>(null);
 	let selectedTask = $state<Task | null>(null);
@@ -316,6 +363,7 @@
 	let refreshError = $state('');
 	let alive = true;
 	let refreshSeq = 0;
+	let offAvailability: (() => void) | null = null;
 	let offCalendarSync: (() => void) | null = null;
 
 	// A cached list or an out-of-order completion must not unlock import.
@@ -342,6 +390,14 @@
 			// Wave 2.8 (#555): route Calendar wakeups, reconnect catch-up, and
 			// session fencing through SyncCoordinator (handles both canonical
 			// SyncWakeup frames and legacy StateChange pushes).
+			offAvailability = subscribeMailboxInvalidated(() => {
+				if (alive && showSchedulingModal) {
+					resetScheduleResults();
+					resetSchedulingRoster('');
+					schedulingAttendees = '';
+					schedulingError = t('calendar.roster.changed');
+				}
+			});
 			offCalendarSync = getWebmailSyncCoordinator('member').register(
 				createJmapRefreshAdapter({
 					consumerId: 'pim:calendar',
@@ -350,6 +406,7 @@
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async () => {
 						if (!alive) return;
+						if (showSchedulingModal) resetScheduleResults();
 						await refreshEvents();
 						if (!alive) return;
 						// Re-fetch subscription status too — a webcal sync (async first
@@ -373,6 +430,8 @@
 	onDestroy(() => {
 		alive = false;
 		refreshSeq += 1;
+		offAvailability?.();
+		offAvailability = null;
 		offCalendarSync?.();
 		offCalendarSync = null;
 		// Drop any in-flight drag listeners if we unmount mid-gesture.
@@ -645,6 +704,8 @@
 	function openCreateModal(date: Date | null, hour: number | null) {
 		modalMode = 'create';
 		editingEvent = null;
+		pickedStartInstant = '';
+		pickedEndInstant = '';
 		const start = new SvelteDate((date ?? selectedCell ?? $selectedDate).getTime());
 		start.setHours(hour ?? 9, 0, 0, 0);
 		const end = new SvelteDate(start.getTime());
@@ -927,8 +988,8 @@
 		if (!form.startDate) invalid('startDate', 'calendar.editor.start_required');
 		if (!form.endDate) invalid('endDate', 'calendar.editor.end_required');
 		const original = !!editingEvent?.isAllDay === form.allDay ? editingEvent : null;
-		const start = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`, original?.start);
-		const end = readLocalMinute(`${form.endDate}T${form.allDay ? '00:00' : form.endTime}`, original?.end);
+		const start = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`, pickedStartInstant || original?.start);
+		const end = readLocalMinute(`${form.endDate}T${form.allDay ? '00:00' : form.endTime}`, pickedEndInstant || original?.end);
 		if (!start) invalid(form.allDay ? 'startDate' : 'startTime', 'calendar.editor.start_invalid');
 		if (!end) invalid(form.allDay ? 'endDate' : 'endTime', 'calendar.editor.end_invalid');
 		if (end < start) {
@@ -1122,17 +1183,17 @@
 	}
 
 	function openSchedulingFromEditor() {
-		const from = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`);
+		const from = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`, pickedStartInstant || undefined);
 		if (!from) {
 			void showDialogError(t('calendar.editor.start_invalid'), form.startDate ? 'startTime' : 'startDate');
 			return;
 		}
 		const to = new SvelteDate(from.getTime());
 		to.setDate(to.getDate() + SEARCH_DAYS);
-		openSchedule(from, to, form.attendees || $user?.email || '');
+		openSchedule(from, to, form.attendees || $user?.email || '', form.attendees);
 	}
 
-	function openSchedule(from: Date, to: Date, attendees: string) {
+	function openSchedule(from: Date, to: Date, attendees: string, requiredText = '') {
 		schedulingStartDate = localMinute(from);
 		schedulingEndDate = localMinute(to);
 		schedulingAttendees = attendees;
@@ -1140,6 +1201,7 @@
 		schedulingWorkStart = workStart;
 		schedulingWorkEnd = workEnd;
 		resetScheduleResults();
+		resetSchedulingRoster(requiredText);
 		showSchedulingModal = true;
 	}
 
@@ -1345,24 +1407,373 @@
 		return [...list].sort((a, b) => Number(responded(a.participationStatus)) - Number(responded(b.participationStatus)));
 	});
 
+	function parseRequiredAddresses(text: string): { address: string; contactId: string | null }[] {
+		const entries: { address: string; contactId: string | null }[] = [];
+		for (const raw of text.split(',')) {
+			const address = raw.trim();
+			if (address && address.toLowerCase() !== $user?.email.trim().toLowerCase()) entries.push({ address, contactId: null });
+		}
+		return entries;
+	}
+
+	function isCanonicalPersonId(value: string): boolean {
+		if (!/^[1-9]\d*$/.test(value)) return false;
+		const max = '9223372036854775807';
+		return value.length < max.length || (value.length === max.length && value <= max);
+	}
+
+	function validContactCard(card: ContactCard): boolean {
+		return !!card && typeof card.id === 'string' && isCanonicalPersonId(card.id);
+	}
+
+	function contactAddressSet(card: ContactCard): Set<string> {
+		const addresses = new SvelteSet<string>();
+		const add = (value: string | undefined) => {
+			if (typeof value === 'string' && value.trim()) addresses.add(value.trim().toLowerCase());
+		};
+		add(card.email);
+		for (const address of card.addresses ?? []) add(address.email);
+		for (const email of card.emails ?? []) add(email.address);
+		return addresses;
+	}
+
+	function displayNameForCard(card: ContactCard): string {
+		return card.displayName?.trim() || card.email?.trim() || card.emails?.[0]?.address?.trim() || t('calendar.roster.unnamed_person');
+	}
+
+	function sameAddressSet(left: Set<string>, right: Set<string>): boolean {
+		return left.size === right.size && [...left].every((value) => right.has(value));
+	}
+
+	function rosterSnapshot(
+		entries = requiredEntries,
+		contacts = selectedContacts
+	): { ids: AvailabilityQuery['personIds']; labels: string[] } {
+		const ids: AvailabilityQuery['personIds'] = [];
+		const labels: string[] = [($user?.email?.trim()) || t('calendar.roster.organizer')];
+		const seen = new SvelteSet<string>();
+		const used = new SvelteSet<string>();
+		for (const entry of entries) {
+			if (entry.contactId !== null) {
+				if (seen.has(entry.contactId)) continue;
+				seen.add(entry.contactId);
+				used.add(entry.contactId);
+				const contact = contacts.find((item) => item.id === entry.contactId);
+				ids.push(entry.contactId);
+				labels.push(contact ? displayNameForCard(contact) : entry.address);
+			} else {
+				ids.push(null);
+				labels.push(entry.address);
+			}
+		}
+		for (const contact of contacts) {
+			if (used.has(contact.id) || seen.has(contact.id)) continue;
+			seen.add(contact.id);
+			used.add(contact.id);
+			ids.push(contact.id);
+			labels.push(displayNameForCard(contact));
+		}
+		return { ids, labels };
+	}
+
+	function errorText(error: unknown): string {
+		if (error instanceof Error) return error.message;
+		if (typeof error === 'object' && error !== null) {
+			const record = error as Record<string, unknown>;
+			return ['code', 'name', 'message', 'type']
+				.map((key) => record[key])
+				.filter((value): value is string => typeof value === 'string')
+				.join(' ');
+		}
+		return typeof error === 'string' ? error : '';
+	}
+
+	function isUnknownMethod(error: unknown): boolean {
+		return /unknown[\s_-]*method/i.test(errorText(error));
+	}
+
+	function isAbortError(error: unknown): boolean {
+		return error instanceof Error && error.name === 'AbortError';
+	}
+
+	function abortSchedulingRequests() {
+		schedulingAbort?.abort();
+		schedulingAbort = null;
+		if (availabilityExpiryTimer !== null) {
+			clearTimeout(availabilityExpiryTimer);
+			availabilityExpiryTimer = null;
+		}
+	}
+
+	function clearAvailabilityResult() {
+		availabilityResult = null;
+		availabilityCheckedAt = null;
+		availabilityExpired = false;
+		pickingSlotKey = '';
+		availabilityVerifySeq++;
+		rosterUnsupported = false;
+		if (availabilityExpiryTimer !== null) {
+			clearTimeout(availabilityExpiryTimer);
+			availabilityExpiryTimer = null;
+		}
+	}
+
+	function abortDirectorySearch(clearText: boolean) {
+		if (directoryTimer !== null) {
+			clearTimeout(directoryTimer);
+			directoryTimer = null;
+		}
+		directoryAbort?.abort();
+		directoryAbort = null;
+		directorySeq++;
+		directorySearching = false;
+		directorySuggestions = [];
+		directorySearchError = '';
+		if (clearText) directoryQuery = '';
+	}
+
+	function invalidateAvailability() {
+		schedulingSeq++;
+		abortSchedulingRequests();
+		schedulingLoading = false;
+		schedulingError = '';
+		checkedDates = null;
+		freeSlots = [];
+		clearAvailabilityResult();
+		rosterLabels = [];
+	}
+
 	function resetScheduleResults() {
 		schedulingSeq++;
+		abortSchedulingRequests();
+		abortDirectorySearch(false);
 		schedulingError = '';
 		schedulingLoading = false;
 		checkedDates = null;
 		freeSlots = [];
+		clearAvailabilityResult();
+		rosterLabels = [];
+	}
+
+	function resetSchedulingRoster(requiredText: string) {
+		abortDirectorySearch(true);
+		selectedContacts = [];
+		requiredEntries = parseRequiredAddresses(requiredText);
+		rosterLabels = [];
+		if (requiredEntries.length > ROSTER_MAX) {
+			schedulingError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+		}
+	}
+
+	function formatLastChecked(timestamp: number): string {
+		return new Intl.DateTimeFormat(dateLocale, {
+			timeZone: localZone,
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hourCycle: 'h23'
+		}).format(new SvelteDate(timestamp));
+	}
+
+	function scheduleAvailabilityExpiry(seq: number) {
+		if (availabilityExpiryTimer !== null) clearTimeout(availabilityExpiryTimer);
+		availabilityExpiryTimer = setTimeout(() => {
+			availabilityExpiryTimer = null;
+			if (!alive || !showSchedulingModal || seq !== schedulingSeq) return;
+			availabilityExpired = true;
+			availabilityResult = null;
+			pickingSlotKey = '';
+			availabilityVerifySeq++;
+		}, ROSTER_RESULT_TTL_MS);
+	}
+
+	function onDirectoryQueryChanged() {
+		abortDirectorySearch(false);
+		directorySearchError = '';
+		if (!showSchedulingModal || !directoryAvailable) return;
+		const text = directoryQuery.trim();
+		if (!text) return;
+		const seq = directorySeq;
+		const accountId = schedulingAccountId;
+		const session = $jmapSession;
+		const self = $user?.email?.toLowerCase() ?? '';
+		const controller = new AbortController();
+		directoryAbort = controller;
+		const currentSearch = () => alive && showSchedulingModal && directoryAvailable &&
+			seq === directorySeq && accountId === schedulingAccountId &&
+			session === $jmapSession && self === ($user?.email?.toLowerCase() ?? '') &&
+			!controller.signal.aborted;
+		directoryTimer = setTimeout(() => {
+			directoryTimer = null;
+			if (!currentSearch()) return;
+			directorySearching = true;
+			void (async () => {
+				try {
+					const cards = await searchCalendarPeople(text, controller.signal, currentSearch);
+					if (!currentSearch()) return;
+					if (Array.isArray(cards)) {
+						const seenCards = new SvelteSet<string>();
+						directorySuggestions = cards
+							.filter((card) => validContactCard(card))
+							.filter((card) => {
+								if (seenCards.has(card.id)) return false;
+								seenCards.add(card.id);
+								return true;
+							})
+							.slice(0, ROSTER_SUGGESTION_LIMIT);
+					} else {
+						directorySuggestions = [];
+					}
+				} catch (e) {
+					if (!currentSearch() || isAbortError(e) || controller.signal.aborted) return;
+					directorySearchError = parseError(e).message;
+				} finally {
+					if (currentSearch()) directorySearching = false;
+				}
+			})();
+		}, ROSTER_SEARCH_DEBOUNCE_MS);
+	}
+
+	function selectDirectoryCard(card: ContactCard) {
+		if (!showSchedulingModal || !directoryAvailable || !validContactCard(card)) return;
+		const self = $user?.email.trim().toLowerCase();
+		if (self && contactAddressSet(card).has(self)) {
+			const addresses = contactAddressSet(card);
+			requiredEntries = requiredEntries.filter((entry) => !addresses.has(entry.address.toLowerCase()));
+			abortDirectorySearch(true);
+			invalidateAvailability();
+			return;
+		}
+		const existingIndex = selectedContacts.findIndex((item) => item.id === card.id);
+		if (existingIndex >= 0) {
+			const existing = selectedContacts[existingIndex];
+			const oldAddresses = contactAddressSet(existing);
+			const newAddresses = contactAddressSet(card);
+			if (!sameAddressSet(oldAddresses, newAddresses)) {
+				selectedContacts = selectedContacts.map((item, index) => index === existingIndex ? card : item);
+				requiredEntries = requiredEntries.map((entry) => {
+					if (entry.contactId === card.id && !newAddresses.has(entry.address.toLowerCase())) {
+						return { ...entry, contactId: null };
+					}
+					if (entry.contactId === null && newAddresses.has(entry.address.toLowerCase())) {
+						return { ...entry, contactId: card.id };
+					}
+					return entry;
+				});
+				abortDirectorySearch(true);
+				invalidateAvailability();
+			} else {
+				abortDirectorySearch(true);
+			}
+			return;
+		}
+		const addresses = contactAddressSet(card);
+		const nextEntries = requiredEntries.map((entry) =>
+			entry.contactId === null && addresses.has(entry.address.toLowerCase())
+				? { ...entry, contactId: card.id }
+				: entry
+		);
+		const nextContacts = [...selectedContacts, card];
+		const snapshot = rosterSnapshot(nextEntries, nextContacts);
+		if (snapshot.ids.length > ROSTER_MAX) {
+			abortDirectorySearch(false);
+			directorySearchError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+			return;
+		}
+		requiredEntries = nextEntries;
+		selectedContacts = nextContacts;
+		abortDirectorySearch(true);
+		invalidateAvailability();
+	}
+
+	function removeRequiredEntry(index: number) {
+		requiredEntries = requiredEntries.filter((_, itemIndex) => itemIndex !== index);
+		abortDirectorySearch(false);
+		invalidateAvailability();
+	}
+
+	function removeSelectedContact(id: string) {
+		selectedContacts = selectedContacts.filter((contact) => contact.id !== id);
+		requiredEntries = requiredEntries.map((entry) =>
+			entry.contactId === id ? { ...entry, contactId: null } : entry
+		);
+		abortDirectorySearch(false);
+		invalidateAvailability();
+	}
+
+	// Reuse the wire contract at the store boundary, including for a recheck.
+	function validateAvailabilityResult(
+		value: unknown, query: AvailabilityQuery, accountId: string
+	): AvailabilityResult | null {
+		try {
+			return checkedAvailability(accountId, query, value);
+		} catch {
+			return null;
+		}
+	}
+
+	function retrySchedulingSearch() {
+		if (checkedDates?.next != null) {
+			void handleFindFreeSlots(true);
+		} else {
+			void handleFindFreeSlots(false);
+		}
 	}
 
 	// Never reuse another account's results or its continuation date.
 	$effect(() => {
 		void $jmapSession;
 		void $user;
-		resetScheduleResults();
+		const accountId = schedulingAccountId;
+		const self = $user?.email?.toLowerCase() ?? '';
+		const key = `${accountId}|${self}|${directoryAvailable ? 'directory' : 'self'}`;
+		const changed = key !== schedulingIdentityKey;
+		schedulingIdentityKey = key;
+		schedulingSeq++;
+		availabilityVerifySeq++;
+		abortSchedulingRequests();
+		schedulingError = '';
+		schedulingLoading = false;
+		checkedDates = null;
+		freeSlots = [];
+		clearAvailabilityResult();
+		rosterLabels = [];
+		if (changed) {
+			pickedStartInstant = '';
+		pickedEndInstant = '';
+			resetSchedulingRoster('');
+		} else {
+			abortDirectorySearch(false);
+		}
+	});
+
+	$effect(() => {
+		const recheck = () => {
+			if (document.visibilityState !== 'visible') return;
+			if (!showSchedulingModal || !availabilityExpired || schedulingLoading) return;
+			void handleFindFreeSlots(false);
+		};
+		document.addEventListener('visibilitychange', recheck);
+		window.addEventListener('focus', recheck);
+		return () => {
+			document.removeEventListener('visibilitychange', recheck);
+			window.removeEventListener('focus', recheck);
+		};
+	});
+
+	$effect(() => {
+		return () => {
+			schedulingSeq++;
+			availabilityVerifySeq++;
+			abortSchedulingRequests();
+			abortDirectorySearch(true);
+		};
 	});
 
 	function closeSchedulingModal() {
 		showSchedulingModal = false;
 		resetScheduleResults();
+		resetSchedulingRoster('');
 	}
 
 	function minutesSinceMidnight(time: string) {
@@ -1371,6 +1782,10 @@
 	}
 
 	async function handleFindFreeSlots(continueSearch = false) {
+		if (directoryAvailable) {
+			await handleRosterFindFreeSlots(continueSearch);
+			return;
+		}
 		const next = continueSearch ? checkedDates?.next : null;
 		if (schedulingLoading || (continueSearch && next == null)) return;
 		// Keep the previous page until its replacement succeeds, so a failed
@@ -1462,10 +1877,222 @@
 		}
 	}
 
+	async function handleRosterFindFreeSlots(continueSearch: boolean) {
+		const next = continueSearch ? checkedDates?.next : null;
+		if (schedulingLoading || (continueSearch && next == null)) return;
+		if (!continueSearch) {
+			resetScheduleResults();
+		} else {
+			schedulingSeq++;
+			availabilityVerifySeq++;
+			abortSchedulingRequests();
+			clearAvailabilityResult();
+			schedulingError = '';
+		}
+		const seq = schedulingSeq;
+		const snapshot = rosterSnapshot();
+		if (snapshot.ids.length > ROSTER_MAX) {
+			schedulingError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+			return;
+		}
+		const start = readLocalMinute(schedulingStartDate);
+		const end = readLocalMinute(schedulingEndDate);
+		if (!start || !end || end <= start || !schedulingWorkStart || !schedulingWorkEnd || schedulingWorkStart >= schedulingWorkEnd) {
+			schedulingError = t('calendar.scheduling.invalid');
+			return;
+		}
+		if (minutesSinceMidnight(schedulingWorkEnd) - minutesSinceMidnight(schedulingWorkStart) < schedulingDuration) {
+			schedulingError = t('calendar.scheduling.short_workday', { n: String(schedulingDuration) });
+			return;
+		}
+		const accountId = schedulingAccountId;
+		const session = $jmapSession;
+		const self = $user?.email?.toLowerCase() ?? '';
+		if (!accountId || !directoryAvailable || !self) {
+			schedulingError = t('calendar.scheduling.unavailable');
+			return;
+		}
+		const day = new SvelteDate(next ?? start.getTime());
+		day.setHours(0, 0, 0, 0);
+		const first = day.getTime();
+		let through = first;
+		const pageWindows: AvailabilityInterval[] = [];
+		for (let i = 0; i < SEARCH_DAYS && day < end; i++) {
+			through = day.getTime();
+			const key = localDayKey(day);
+			const opens = readLocalMinute(`${key}T${schedulingWorkStart}`);
+			const closes = readLocalMinute(`${key}T${schedulingWorkEnd}`);
+			if (!opens || !closes) {
+				schedulingError = t('calendar.scheduling.invalid');
+				return;
+			}
+			const from = opens > start ? opens : start;
+			const to = closes < end ? closes : end;
+			if (to.getTime() - from.getTime() >= schedulingDuration * 60000) {
+				pageWindows.push({ start: from.toISOString(), end: to.toISOString() });
+			}
+			day.setDate(day.getDate() + 1);
+		}
+		if (pageWindows.length === 0) {
+			const nextOpen = readLocalMinute(`${localDayKey(day)}T${schedulingWorkStart}`);
+			const hasMore = day < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
+			checkedDates = { from: first, through, next: hasMore ? day.getTime() : null };
+			schedulingError = t('calendar.scheduling.short_workday', { n: String(schedulingDuration) });
+			return;
+		}
+		const controller = new AbortController();
+		schedulingAbort = controller;
+		schedulingLoading = true;
+		rosterLabels = snapshot.labels;
+		const current = () => alive && showSchedulingModal && seq === schedulingSeq &&
+			accountId === schedulingAccountId && session === $jmapSession &&
+			self === ($user?.email?.toLowerCase() ?? '') && !controller.signal.aborted;
+		const query: AvailabilityQuery = {
+			personIds: snapshot.ids,
+			windows: pageWindows,
+			durationMinutes: schedulingDuration,
+			timeZone: localZone
+		};
+		try {
+			if (!current()) return;
+			const response = await readCalendarAvailability(query, controller.signal, current);
+			if (!current()) return;
+			const result = validateAvailabilityResult(response, query, accountId);
+			if (!result) {
+				clearAvailabilityResult();
+				schedulingError = t('calendar.roster.invalid_result');
+				return;
+			}
+			let checkedThrough = through;
+			let nextDay = day;
+			if (result.windows.length < pageWindows.length) {
+				const lastWindow = result.windows[result.windows.length - 1];
+				const lastDay = new SvelteDate(Date.parse(lastWindow.start));
+				lastDay.setHours(0, 0, 0, 0);
+				checkedThrough = lastDay.getTime();
+				lastDay.setDate(lastDay.getDate() + 1);
+				nextDay = lastDay;
+			}
+			const nextOpen = readLocalMinute(`${localDayKey(nextDay)}T${schedulingWorkStart}`);
+			const hasMore = nextDay < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
+			checkedDates = { from: first, through: checkedThrough, next: hasMore ? nextDay.getTime() : null };
+			availabilityResult = result;
+			availabilityCheckedAt = Date.now();
+			availabilityExpired = false;
+			rosterLabels = snapshot.labels;
+			if (result.slots.length === 0 && !result.windows.some((window) => window.people.some((person) => person.state === 'unknown'))) {
+				schedulingError = t('calendar.scheduling.none');
+			}
+			scheduleAvailabilityExpiry(seq);
+		} catch (e) {
+			if (!current()) return;
+			clearAvailabilityResult();
+			if (!continueSearch) checkedDates = null;
+			if (isUnknownMethod(e)) {
+				rosterUnsupported = true;
+				schedulingError = t('calendar.roster.unsupported');
+			} else {
+				schedulingError = t('calendar.roster.load_failed');
+			}
+		} finally {
+			if (seq === schedulingSeq) schedulingLoading = false;
+			if (schedulingAbort === controller) schedulingAbort = null;
+		}
+	}
+
+	async function pickRosterSlot(slot: AvailabilitySlot) {
+		if (!availabilityResult || schedulingLoading || availabilityExpired || !showSchedulingModal) return;
+		const selectedWindow = availabilityResult.windows[slot.windowIndex];
+		if (!selectedWindow || selectedWindow.people.some((person) => person.state !== 'known')) return;
+		const startMs = Date.parse(slot.start);
+		const endMs = Date.parse(slot.end);
+		if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return;
+		const snapshot = rosterSnapshot();
+		if (snapshot.ids.length > ROSTER_MAX) {
+			schedulingError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+			return;
+		}
+		const accountId = schedulingAccountId;
+		const session = $jmapSession;
+		const self = $user?.email?.toLowerCase() ?? '';
+		if (!accountId || !directoryAvailable || !self) return;
+		const verifySeq = ++availabilityVerifySeq;
+		const seq = schedulingSeq;
+		const controller = new AbortController();
+		schedulingAbort?.abort();
+		schedulingAbort = controller;
+		schedulingLoading = true;
+		pickingSlotKey = `${slot.windowIndex}-${slot.start}-${slot.end}`;
+		const current = () => alive && showSchedulingModal && seq === schedulingSeq &&
+			verifySeq === availabilityVerifySeq && accountId === schedulingAccountId &&
+			session === $jmapSession && self === ($user?.email?.toLowerCase() ?? '') &&
+			!controller.signal.aborted;
+		const query: AvailabilityQuery = {
+			personIds: snapshot.ids,
+			windows: [{ start: slot.start, end: slot.end }],
+			durationMinutes: schedulingDuration,
+			timeZone: localZone
+		};
+		try {
+			if (!current()) return;
+			const response = await readCalendarAvailability(query, controller.signal, current);
+			if (!current()) return;
+			const result = validateAvailabilityResult(response, query, accountId);
+			if (!result) {
+				clearAvailabilityResult();
+				checkedDates = null;
+				schedulingError = t('calendar.roster.invalid_result');
+				return;
+			}
+			const exactWindow = result.windows[0];
+			if (!exactWindow || exactWindow.people.some((person) => person.state !== 'known' || person.busy.length > 0)) {
+				availabilityResult = result;
+				availabilityCheckedAt = Date.now();
+				availabilityExpired = false;
+				rosterLabels = snapshot.labels;
+				checkedDates = null;
+				schedulingError = t('calendar.roster.changed');
+				scheduleAvailabilityExpiry(seq);
+				return;
+			}
+			const fromEditor = showModal;
+			const participants = selectedContacts.map((card) => card.email?.trim())
+				.filter((address): address is string => !!address);
+			closeSchedulingModal();
+			if (!fromEditor) openCreateModal(new SvelteDate(slot.start), new SvelteDate(slot.start).getHours());
+			pickedStartInstant = slot.start;
+			pickedEndInstant = slot.end;
+			const start = new SvelteDate(slot.start);
+			const end = new SvelteDate(slot.end);
+			form.startDate = localDayKey(start);
+			form.startTime = start.toTimeString().slice(0, 5);
+			form.endDate = localDayKey(end);
+			form.endTime = end.toTimeString().slice(0, 5);
+			form.allDay = false;
+			if (!fromEditor) form.attendees = participants.join(', ');
+		} catch (e) {
+			if (!current()) return;
+			clearAvailabilityResult();
+			checkedDates = null;
+			if (isUnknownMethod(e)) {
+				rosterUnsupported = true;
+				schedulingError = t('calendar.roster.unsupported');
+			} else {
+				schedulingError = t('calendar.roster.changed');
+			}
+		} finally {
+			if (schedulingAbort === controller) schedulingAbort = null;
+			if (showSchedulingModal && seq === schedulingSeq && verifySeq === availabilityVerifySeq) {
+				schedulingLoading = false;
+				pickingSlotKey = '';
+			}
+		}
+	}
+
 	function createFromSlot(slot: FreeSlot) {
 		closeSchedulingModal();
-		const start = new Date(slot.start);
-		const end = new Date(slot.end);
+		const start = new SvelteDate(slot.start);
+		const end = new SvelteDate(slot.end);
 		const fromEditor = showModal;
 		if (!fromEditor) openCreateModal(start, start.getHours());
 		form.startDate = localDayKey(start);
@@ -2162,11 +2789,84 @@
 	wide
 >
 	<p class="schedule-zone">{t('calendar.scheduling.zone', { zone: localZone })}</p>
-	<form oninput={resetScheduleResults} onsubmit={(e) => { e.preventDefault(); handleFindFreeSlots(); }}>
-		<div class="form-group">
-			<Input label={t('calendar.scheduling.attendees')} hint={t('calendar.scheduling.scope')}
-				bind:value={schedulingAttendees} placeholder={t('calendar.attendees_placeholder')} />
+	{#if directoryAvailable}
+		<div class="roster-picker">
+			<div class="roster-search-row">
+				<label class="roster-label" for={`${editorId}-directory-search`}>{t('calendar.roster.search')}</label>
+				<input
+					id={`${editorId}-directory-search`}
+					class="roster-search"
+					type="search"
+					value={directoryQuery}
+					placeholder={t('calendar.roster.search_placeholder')}
+					autocomplete="off"
+					oninput={(event) => {
+						const target = event.currentTarget;
+						if (target instanceof HTMLInputElement) {
+							directoryQuery = target.value;
+							onDirectoryQueryChanged();
+						}
+					}}
+				/>
+			</div>
+			{#if directorySearching}
+				<p class="roster-hint" role="status">{t('calendar.roster.searching')}</p>
+			{/if}
+			{#if directorySearchError}
+				<div class="sched-error" role="alert">{directorySearchError}</div>
+			{/if}
+			{#if selectedContacts.length > 0 || requiredEntries.some((entry) => entry.contactId === null)}
+				<ul class="roster-chips" aria-label={t('calendar.roster.required')}>
+					{#each requiredEntries as entry, index (`${entry.address}-${index}`)}
+						{#if entry.contactId === null}
+							<li class="roster-chip unresolved">
+								<span>{entry.address}</span>
+								<span class="roster-chip-state">{t('calendar.roster.unresolved')}</span>
+								<button
+									type="button"
+									class="roster-chip-remove"
+									aria-label={t('calendar.roster.remove', { name: entry.address })}
+									onclick={() => removeRequiredEntry(index)}
+								>{t('calendar.roster.remove_short')}</button>
+							</li>
+						{/if}
+					{/each}
+					{#each selectedContacts as contact (contact.id)}
+						<li class="roster-chip">
+							<span>{displayNameForCard(contact)}</span>
+							<button
+								type="button"
+								class="roster-chip-remove"
+								aria-label={t('calendar.roster.remove', { name: displayNameForCard(contact) })}
+								onclick={() => removeSelectedContact(contact.id)}
+							>{t('calendar.roster.remove_short')}</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#if directorySuggestions.length > 0}
+				<ul class="roster-suggestions" aria-label={t('calendar.roster.suggestions')}>
+					{#each directorySuggestions as card (card.id)}
+						<li>
+							<button type="button" class="roster-suggestion" onclick={() => selectDirectoryCard(card)}>
+								<span class="roster-suggestion-name">{displayNameForCard(card)}</span>
+								{#if card.email}
+									<span class="roster-suggestion-email">{card.email}</span>
+								{/if}
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
 		</div>
+	{/if}
+	<form oninput={resetScheduleResults} onsubmit={(e) => { e.preventDefault(); handleFindFreeSlots(); }}>
+		{#if !directoryAvailable}
+			<div class="form-group">
+				<Input label={t('calendar.scheduling.attendees')} hint={t('calendar.scheduling.scope')}
+					bind:value={schedulingAttendees} placeholder={t('calendar.attendees_placeholder')} />
+			</div>
+		{/if}
 		<div class="form-row">
 			<div class="form-group">
 				<Input label={t('calendar.scheduling.from')} type="datetime-local" bind:value={schedulingStartDate} />
@@ -2215,9 +2915,31 @@
 		</p>
 	{/if}
 	{#if schedulingError}
-		<div class="sched-error" role="alert">{schedulingError}</div>
+		<div class="sched-error" role="alert">
+			<span>{schedulingError}</span>
+			{#if directoryAvailable && !rosterUnsupported && !schedulingLoading}
+				<Button type="button" variant="secondary" size="md" onclick={retrySchedulingSearch}>{t('calendar.roster.retry')}</Button>
+			{/if}
+		</div>
 	{/if}
-	{#if freeSlots.length > 0}
+	{#if directoryAvailable}
+		{#if availabilityExpired && availabilityCheckedAt != null}
+			<p class="roster-hint" role="status">{t('calendar.roster.expired', { time: formatLastChecked(availabilityCheckedAt) })}</p>
+		{/if}
+		{#if availabilityResult}
+			<AvailabilityResults
+				result={availabilityResult}
+				labels={rosterLabels}
+				checkedAt={availabilityCheckedAt}
+				zone={localZone}
+				loading={schedulingLoading}
+				pickingKey={pickingSlotKey}
+				onPick={pickRosterSlot}
+			/>
+		{:else if schedulingLoading}
+			<p class="roster-hint" role="status">{t('calendar.roster.checking')}</p>
+		{/if}
+	{:else if freeSlots.length > 0}
 		<div class="slots-list">
 			<h3>{t('calendar.scheduling.available', { n: String(freeSlots.length) })}</h3>
 			{#each freeSlots as slot, i (`${slot.start}-${slot.end}-${i}`)}
@@ -3172,5 +3894,133 @@
 		background: var(--warning-bg);
 		border-radius: var(--radius-xs);
 		padding: 0 var(--space-1);
+	}
+	/* — Directory roster picker — */
+	.roster-picker {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		margin-bottom: var(--space-3);
+		min-width: 0;
+	}
+	.roster-search-row {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		min-width: 0;
+	}
+	.roster-label {
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+		font-weight: var(--weight-medium);
+	}
+	.roster-search {
+		width: 100%;
+		min-width: 0;
+		min-height: var(--touch-target-min);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+	}
+	.roster-hint {
+		color: var(--text-caption);
+		font-size: var(--text-xs);
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+	.roster-chips {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+	.roster-chip {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-1) var(--space-2);
+		max-width: 100%;
+		padding: var(--space-1) var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		font-size: var(--text-xs);
+	}
+	.roster-chip.unresolved {
+		border-color: var(--warning-fg);
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+	}
+	.roster-chip-state {
+		color: var(--warning-fg);
+	}
+	.roster-chip-remove {
+		min-height: var(--touch-target-min);
+		padding: var(--space-1) var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		cursor: pointer;
+		font-size: var(--text-xs);
+	}
+	.roster-suggestions {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		max-height: min(40vh, var(--drawer-width-compact));
+		overflow-y: auto;
+	}
+	.roster-suggestion {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-0-5);
+		width: 100%;
+		min-height: var(--touch-target-min);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		cursor: pointer;
+		text-align: left;
+		overflow-wrap: anywhere;
+	}
+	.roster-suggestion:hover,
+	.roster-suggestion:focus-visible {
+		border-color: var(--success-solid);
+		background: var(--success-bg);
+	}
+	.roster-suggestion-name {
+		font-weight: var(--weight-medium);
+		font-size: var(--text-sm);
+	}
+	.roster-suggestion-email {
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+		overflow-wrap: anywhere;
+	}
+	@media (pointer: coarse) {
+		.roster-search,
+		.roster-chip-remove,
+		.roster-suggestion {
+			min-height: var(--touch-target-min);
+		}
+	}
+	@media (forced-colors: active) {
+		.roster-search:focus-visible,
+		.roster-chip-remove:focus-visible,
+		.roster-suggestion:focus-visible {
+			outline: 2px solid Highlight;
+		}
 	}
 </style>

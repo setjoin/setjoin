@@ -1238,7 +1238,15 @@ export async function calendarDirectorySearch(
   if (list.length > 20) {
     throw new Error("JMAP error: directory result too large");
   }
-  return list.map(checkedDirectoryCard);
+  const seen = new Set<string>();
+  return list.map((raw) => {
+    const card = checkedDirectoryCard(raw);
+    if (seen.has(card.id)) {
+      throw new Error("JMAP error: duplicate directory card id");
+    }
+    seen.add(card.id);
+    return card;
+  });
 }
 /** One find-duplicates cluster: an email shared by ≥2 of the caller's contacts. */
 export interface DuplicateCluster {

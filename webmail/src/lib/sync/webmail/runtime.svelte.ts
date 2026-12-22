@@ -96,6 +96,17 @@ export function getWebmailSyncCoordinator(mode: WebmailTransportMode = 'member')
 	});
 	return activeCoordinator;
 }
+/**
+ * Subscribes to synchronous mailbox-invalidation notifications from the live
+ * Webmail SyncCoordinator singleton and returns an idempotent teardown.
+ */
+export function subscribeMailboxInvalidated(handler: () => void): () => void {
+	const coordinator =
+		activeCoordinator && !activeCoordinator.disposed
+			? activeCoordinator
+			: getWebmailSyncCoordinator();
+	return coordinator.onMailboxInvalidated(handler);
+}
 
 /** Test-only reset for the Webmail SyncCoordinator singleton. */
 export function resetWebmailSyncRuntimeForTests(): void {
