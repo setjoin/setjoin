@@ -3746,6 +3746,11 @@ const de: Record<string, string> = {
     'Kein Benutzer entspricht „{q}". Überprüfen Sie die Adresse oder ID.',
   "admin.conditional_access.why.zero_signins":
     "Keine Anmeldungen für {user} in den letzten {window}.",
+  "admin.conditional_access.why.applied": "Angewandte Suche",
+  "admin.conditional_access.why.invalid_response": "Die Suche hat keine gültige Liste der Anmeldungen geliefert.",
+  "admin.conditional_access.why.window_limit": "Das Limit von 30 Tagen ist erreicht. Ändern oder löschen Sie die Suchfelder, um einen anderen Zeitraum zu prüfen.",
+  "admin.conditional_access.why.sign_ins": "Anmeldungen",
+  "admin.conditional_access.why.policy_trace": "Richtlinienauswertung",
   "admin.conditional_access.why.widen": "Zeitfenster erweitern",
   "admin.conditional_access.why.load_error":
     "Anmeldungs-Trace konnte nicht geladen werden. Erneut versuchen.",

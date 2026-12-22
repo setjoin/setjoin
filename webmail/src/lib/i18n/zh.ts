@@ -3444,6 +3444,11 @@ const zh: Record<string, string> = {
     '没有用户匹配"{q}"。请检查地址或 ID。',
   "admin.conditional_access.why.zero_signins":
     "过去 {window} 内 {user} 没有登录。",
+  "admin.conditional_access.why.applied": "已应用的查询",
+  "admin.conditional_access.why.invalid_response": "查询未返回有效的登录记录列表。",
+  "admin.conditional_access.why.window_limit": "已达到 30 天上限。可修改或清除查询条件后重新查看。",
+  "admin.conditional_access.why.sign_ins": "登录记录",
+  "admin.conditional_access.why.policy_trace": "策略评估过程",
   "admin.conditional_access.why.widen": "扩大时间范围",
   "admin.conditional_access.why.load_error": "无法加载登录追踪。重试。",
   "admin.conditional_access.why.announce_correlation": "正在显示登录 {id}。",

@@ -39,105 +39,120 @@
 	let phase = $state<Phase>('idle');
 	let records = $state<SignInRecord[]>([]);
 	let errMsg = $state('');
-	let foundUser = $state('');
 	let expandedId = $state<string | null>(null);
 	let highlightedId = $state<string | null>(null);
 
 	// aria-live announces
 	let announce = $state('');
 
-	type LookupRequest =
-		| { kind: 'user'; user: string; since: string }
-		| { kind: 'correlation'; correlationId: string };
-
-	let lastRequest: LookupRequest | null = null;
+	type LookupRequest = { user: string; correlationId: string; since: string };
+	let lastRequest = $state.raw<LookupRequest | null>(null);
 	let requestGeneration = 0;
+	const requestedTarget = $derived(
+		lastRequest ? [lastRequest.user, lastRequest.correlationId].filter(Boolean).join(' · ') : ''
+	);
 
-	// ── Deep-link: ?correlation_id= ──
-	// ponytail: runs on mount after the DOM is ready so scrollIntoView works.
-	onMount(async () => {
-		const params = $page.url.searchParams;
-		const corrId = params.get('correlation_id');
-		if (corrId) {
-			correlationInput = corrId;
-			await lookupCorrelation(corrId);
+	function rowObject(value: unknown): value is Record<string, unknown> {
+		return typeof value === 'object' && value !== null && !Array.isArray(value);
+	}
+
+	function readTrace(raw: unknown): TraceRow[] {
+		if (!Array.isArray(raw)) return [];
+		return raw.filter((row): row is TraceRow =>
+			rowObject(row) && Number.isSafeInteger(row.policy_id) && typeof row.priority === 'number'
+			&& typeof row.policy_name === 'string' && typeof row.outcome === 'string'
+		);
+	}
+
+	function readRecords(value: unknown): SignInRecord[] {
+		// The gateway supplies { found, user_id, rows }. Older clients also pass
+		// the normalized list or { records }. A missing list is not an empty one.
+		const invalid = () => new Error(t('admin.conditional_access.why.invalid_response'));
+		const rows = Array.isArray(value) ? value : rowObject(value)
+			? ('rows' in value ? (value.found === true ? value.rows : null) : value.records)
+			: null;
+		if (!Array.isArray(rows)) throw invalid();
+		const seen = new Set<string>();
+		return rows.map((row): SignInRecord => {
+			if (!rowObject(row)) throw invalid();
+			const id = typeof row.id === 'string' ? row.id :
+				typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0 ? String(row.id) : '';
+			const timestamp = row.occurred_at ?? row.timestamp;
+			const outcome = row.decision ?? row.outcome;
+			if (!id.trim() || seen.has(id) || typeof timestamp !== 'string' || !timestamp.trim()
+				|| typeof outcome !== 'string' || !outcome.trim()) throw invalid();
+			seen.add(id);
+			const policyId = row.matched_policy_id ?? row.policy_id;
+			return {
+				id, timestamp, outcome,
+				correlation_id: typeof row.correlation_id === 'string' ? row.correlation_id : '',
+				policy_name: typeof row.policy_name === 'string' ? row.policy_name : undefined,
+				policy_id: typeof policyId === 'number' && Number.isSafeInteger(policyId) ? policyId : undefined,
+				trace: readTrace(row.evaluated ?? row.trace)
+			};
+		});
+	}
+
+	onMount(() => {
+		const correlationId = $page.url.searchParams.get('correlation_id')?.trim();
+		if (correlationId) {
+			correlationInput = correlationId;
+			void readLookup({ user: '', correlationId, since: '7d' });
 		}
+		return () => { requestGeneration += 1; };
 	});
 
-	async function lookupCorrelation(corrId: string) {
-		const generation = ++requestGeneration;
-		lastRequest = { kind: 'correlation', correlationId: corrId };
-		phase = 'loading';
-		errMsg = '';
-		announce = '';
-		try {
-			const res = await adminFetch(`/admin/conditional-access/why-lookup?correlation_id=${encodeURIComponent(corrId)}`);
-			if (generation !== requestGeneration) return;
-			if (!res.ok) throw new Error(String(res.status));
-			const data = await res.json();
-			if (generation !== requestGeneration) return;
-			records = Array.isArray(data) ? data : (data.records ?? []);
-			if (!records.length) {
-				phase = 'zero_signins';
-				return;
-			}
-			foundUser = records[0]?.id ?? corrId;
-			phase = 'result';
-			// Highlight + scroll the matching record after DOM update
-			const match = records.find((r) => r.correlation_id === corrId || r.id === corrId);
-			if (match) {
-				highlightedId = match.id;
-				expandedId = match.id;
-				announce = t('admin.conditional_access.why.announce_correlation', { id: corrId });
-				await tick();
-				if (generation !== requestGeneration) return;
-				const el = document.querySelector(`[data-signin-id="${match.id}"]`) as HTMLElement | null;
-				el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-				el?.focus();
-			}
-		} catch (e) {
-			if (generation !== requestGeneration) return;
-			errMsg = parseError(e).message;
-			phase = 'error';
+	function lookup() {
+		const user = query.trim();
+		const correlationId = correlationInput.trim();
+		if (phase !== 'loading' && (user || correlationId)) {
+			void readLookup({ user, correlationId, since: timeWindow });
 		}
 	}
 
-	async function lookup() {
-		const user = query.trim();
-		if (!user) return;
-		await lookupUser(user, timeWindow);
-	}
-
-	async function lookupUser(user: string, since: string) {
+	async function readLookup(request: LookupRequest) {
 		const generation = ++requestGeneration;
-		lastRequest = { kind: 'user', user, since };
+		const { user, correlationId, since } = request;
+		lastRequest = request;
 		phase = 'loading';
+		records = [];
+		highlightedId = null;
+		expandedId = null;
 		errMsg = '';
 		announce = '';
+		const endpoint = '/admin/conditional-access/why-lookup?';
 		try {
-			// Backend contract (admin_ca_why.go): user=<id|email>, since=<24h|7d|30d>,
-			// optional correlation_id. `since` also accepts empty (defaults 7d).
-			const params = new URLSearchParams({ user, since });
-			// The server distinguishes an unresolvable user (404 {found:false})
-			// from found-but-empty (200 + []); admit the 404 past the transport's
-			// throw-on-non-OK seam so the dedicated warning-tone not-found state
-			// below stays reachable (other non-OK statuses still throw → error).
-			const res = await adminFetch(`/admin/conditional-access/why-lookup?${params}`, { allowStatuses: [404] });
+			let res: Response;
+			if (user) {
+				const params = new URLSearchParams({ user, since });
+				if (correlationId) params.set('correlation_id', correlationId);
+				res = await adminFetch(endpoint + params, { allowStatuses: [404] });
+			} else {
+				const suffix = since === '7d' ? '' : '&since=' + encodeURIComponent(since);
+				res = await adminFetch(endpoint + 'correlation_id=' + encodeURIComponent(correlationId) + suffix);
+			}
 			if (generation !== requestGeneration) return;
-			if (res.status === 404) {
+			if (res.status === 404 && user) {
 				phase = 'not_found';
 				return;
 			}
 			if (!res.ok) throw new Error(String(res.status));
-			const data = await res.json();
+			const data: unknown = await res.json();
 			if (generation !== requestGeneration) return;
-			records = Array.isArray(data) ? data : (data.records ?? []);
-			foundUser = user;
-			if (!records.length) {
-				phase = 'zero_signins';
-			} else {
-				phase = 'result';
-			}
+			records = readRecords(data);
+			phase = records.length ? 'result' : 'zero_signins';
+			if (!correlationId) return;
+			const match = records.find(row => row.correlation_id === correlationId);
+			if (!match) return;
+			highlightedId = match.id;
+			expandedId = match.id;
+			announce = t('admin.conditional_access.why.announce_correlation', { id: correlationId });
+			await tick();
+			if (generation !== requestGeneration) return;
+			const el = Array.from(document.querySelectorAll<HTMLElement>('[data-signin-id]'))
+				.find(node => node.dataset.signinId === match.id);
+			el?.scrollIntoView({ block: 'center' });
+			el?.querySelector('button')?.focus({ preventScroll: true });
 		} catch (e) {
 			if (generation !== requestGeneration) return;
 			errMsg = parseError(e).message;
@@ -145,14 +160,14 @@
 		}
 	}
 
-	async function retryLookup() {
-		const request = lastRequest;
-		if (!request) return;
-		if (request.kind === 'correlation') {
-			await lookupCorrelation(request.correlationId);
-		} else {
-			await lookupUser(request.user, request.since);
-		}
+	function retryLookup() {
+		if (lastRequest && phase === 'error') void readLookup(lastRequest);
+	}
+
+	function widen() {
+		if (!lastRequest || lastRequest.since === '30d') return;
+		timeWindow = lastRequest.since === '24h' ? '7d' : '30d';
+		void readLookup({ ...lastRequest, since: timeWindow });
 	}
 
 	function toggleExpand(id: string) {
@@ -205,13 +220,20 @@
 		/>
 		<Button
 			variant="primary"
-			disabled={phase === 'loading' || !query.trim()}
+			disabled={phase === 'loading' || (!query.trim() && !correlationInput.trim())}
 			onclick={lookup}
 			data-testid="lookup-btn"
 		>
 			{t('admin.conditional_access.why.lookup_btn')}
 		</Button>
 	</div>
+
+	{#if lastRequest}
+		<p class="why-scope" data-testid="lookup-scope">
+			{t('admin.conditional_access.why.applied')}: <bdi>{requestedTarget}</bdi>
+			· {t(`admin.conditional_access.why.window.${lastRequest.since}`)}
+		</p>
+	{/if}
 
 	<!-- States -->
 
@@ -243,28 +265,26 @@
 			data-testid="not-found-state"
 			class="why-not-found"
 		>
-			{t('admin.conditional_access.why.not_found', { q: query.trim() })}
+			{t('admin.conditional_access.why.not_found', { q: lastRequest?.user ?? '' })}
 		</div>
 
 	{:else if phase === 'zero_signins'}
 		<!-- (c) user found, zero sign-ins in window — distinct from not-found §5c -->
 		<div data-testid="zero-signins-state" class="why-zero">
 			<p class="why-zero-msg">
-				{t('admin.conditional_access.why.zero_signins', { user: foundUser, window: timeWindow })}
+				{t('admin.conditional_access.why.zero_signins', { user: requestedTarget, window: lastRequest?.since ?? '' })}
 			</p>
-			<Button
-				variant="secondary"
-				size="sm"
-				onclick={() => { timeWindow = timeWindow === '24h' ? '7d' : '30d'; lookup(); }}
-			>
-				{t('admin.conditional_access.why.widen')}
-			</Button>
+			{#if lastRequest?.since === '30d'}
+				<p>{t('admin.conditional_access.why.window_limit')}</p>
+			{:else}
+				<Button variant="secondary" size="sm" onclick={widen}>{t('admin.conditional_access.why.widen')}</Button>
+			{/if}
 		</div>
 
 	{:else if phase === 'result'}
 		<!-- RESULTS — expandable sign-in rows with PolicyTraceRow trace -->
 		<div data-testid="result-state">
-			<ul class="why-list" aria-label="Sign-in records">
+			<ul class="why-list" aria-label={t('admin.conditional_access.why.sign_ins')}>
 				{#each records as rec (rec.id)}
 					<li
 						class="why-record"
@@ -295,7 +315,7 @@
 								{#if rec.policy_id}
 									<ImpactCard policyId={rec.policy_id} fetchData />
 								{/if}
-								<ol class="why-trace" aria-label="Policy evaluation trace" data-testid="trace-list">
+								<ol class="why-trace" aria-label={t('admin.conditional_access.why.policy_trace')} data-testid="trace-list">
 									{#each rec.trace as row (row.policy_id)}
 										<PolicyTraceRow {row} />
 									{/each}
@@ -502,4 +522,6 @@
 		white-space: nowrap;
 		border: 0;
 	}
+
+	.why-scope { overflow-wrap: anywhere; color: var(--text-secondary); }
 </style>

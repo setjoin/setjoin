@@ -3680,6 +3680,11 @@ const en: Record<string, string> = {
     'No user matches "{q}". Check the address or ID.',
   "admin.conditional_access.why.zero_signins":
     "No sign-ins for {user} in the last {window}.",
+  "admin.conditional_access.why.applied": "Applied search",
+  "admin.conditional_access.why.invalid_response": "The lookup did not return a valid list of sign-ins.",
+  "admin.conditional_access.why.window_limit": "30-day limit reached. Change or clear the search fields to check another period.",
+  "admin.conditional_access.why.sign_ins": "Sign-in records",
+  "admin.conditional_access.why.policy_trace": "Policy evaluation trace",
   "admin.conditional_access.why.widen": "Widen the window",
   "admin.conditional_access.why.load_error":
     "Couldn't load the sign-in trace. Retry.",
