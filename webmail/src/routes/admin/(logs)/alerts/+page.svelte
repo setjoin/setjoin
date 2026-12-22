@@ -9,9 +9,9 @@
 	} from '$lib/components/ui';
 	import { adminAlertList, adminAlertAck, adminAlertUnsuppress, type AlertStatus } from '$lib/admin/client';
 	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
-	import { alertSeverity, formatAuditTime } from '$lib/admin/audit';
+	import { alertSeverity } from '$lib/admin/audit';
 	import { parseError } from '$lib/errors';
-	import { t } from '$lib/i18n';
+	import { localeCode, t } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 
 	type MutationKind = 'ack' | 'undo';
@@ -221,7 +221,21 @@
 	}
 
 	function checkTime(a: AlertStatus): string {
-		return a.lastChecked ? formatAuditTime(a.lastChecked) : t('admin.alerts_view.unknown_time');
+		const unknown = t('admin.alerts_view.unknown_time');
+		const raw = a.lastChecked?.trim();
+		if (!raw) return unknown;
+		const date = Date.parse(raw);
+		if (Number.isNaN(date)) return unknown;
+		return new Intl.DateTimeFormat(localeCode(), {
+			year: 'numeric',
+			month: 'short',
+			day: 'numeric',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hour12: false,
+			timeZoneName: 'short',
+		}).format(date);
 	}
 
 	function isFiring(a: AlertStatus): boolean {
@@ -359,12 +373,6 @@
 		font-size: var(--text-sm);
 		color: var(--danger-fg);
 		line-height: var(--leading-normal);
-	}
-
-	.alert-suppressed-label {
-		font-family: var(--font-sans);
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
 	}
 
 	.alerts-error {

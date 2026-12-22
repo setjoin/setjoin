@@ -109,7 +109,7 @@
 	let error = $state('');
 	let unavailable = $state<unknown>(null);
 	let autoRefresh = $state(false);
-	let expandedIds = $state<Set<number>>(new SvelteSet());
+	const expandedIds = new SvelteSet<number>();
 	let mounted = $state(false);
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let requestSeq = 0;
@@ -217,7 +217,7 @@
 		autoRefresh = false;
 		loading = false;
 		entries = [];
-		expandedIds = new SvelteSet();
+		expandedIds.clear();
 		error = '';
 		unavailable = null;
 	}
@@ -263,7 +263,7 @@
 			appliedEmail = query.email;
 			appliedSince = query.since;
 			appliedLimit = query.limit;
-			expandedIds = new SvelteSet();
+			expandedIds.clear();
 		} catch (cause) {
 			if (seq !== requestSeq || !eligible) return;
 			if (isUnavailableError(cause)) {
@@ -293,7 +293,7 @@
 		appliedSince = query.since;
 		appliedLimit = query.limit;
 		entries = [];
-		expandedIds = new SvelteSet();
+		expandedIds.clear();
 		void load(query);
 	}
 
@@ -312,10 +312,8 @@
 	}
 
 	function toggleDetails(id: number): void {
-		const next = new SvelteSet(expandedIds);
-		if (next.has(id)) next.delete(id);
-		else next.add(id);
-		expandedIds = next;
+		if (expandedIds.has(id)) expandedIds.delete(id);
+		else expandedIds.add(id);
 	}
 
 	onMount(() => {
@@ -341,7 +339,7 @@
 			wasEligible = true;
 			lastGeneration = generation;
 			entries = [];
-			expandedIds = new SvelteSet();
+			expandedIds.clear();
 			untrack(() => void load(currentQuery()));
 			return;
 		}

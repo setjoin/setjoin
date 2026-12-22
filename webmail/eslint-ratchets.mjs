@@ -404,12 +404,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/trace/+page.svelte": {
-		"occurrences": [
-			"{#each eventOptions as opt}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(system)/apps/+page.svelte": {
 		"occurrences": [
 			"{#each op.allowedActions as action}"
@@ -1216,12 +1210,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 	"src/routes/admin/(mail)/reports/+page.svelte": {
 		"occurrences": [
 			"<div title={d.date}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/admin/(mail)/trace/+page.svelte": {
-		"occurrences": [
-			"<button title={r.messageId}>"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
