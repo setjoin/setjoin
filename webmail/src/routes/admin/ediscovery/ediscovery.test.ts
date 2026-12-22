@@ -73,6 +73,7 @@ describe('admin eDiscovery', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Export (1)' }));
 		expect(open).toHaveBeenCalledWith('/admin/ediscovery/export?ids=4', '_blank');
 		await fireEvent.click(checkbox);
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
 		expect(screen.getByRole('button', { name: 'Hold (0)' })).toBeDisabled();
 	});
 
@@ -108,5 +109,41 @@ describe('admin eDiscovery', () => {
 		const retryHoldDialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(retryHoldDialog).getByRole('button', { name: 'Place on hold' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('hold offline');
+	});
+
+	it('clears the prior selection when a new search returns fresh results', async () => {
+		const freshRows = [{ id: 5, subject: 'Later evidence', from: 'sample@example.test', mailbox: 'sample@example.test', receivedAt: '2026-01-02T00:00:00Z' }];
+		api.fetch
+			.mockResolvedValueOnce(res({ id: 12 }))
+			.mockResolvedValueOnce(res({ search: { status: 'complete' }, results: rows }))
+			.mockResolvedValueOnce(res({ id: 13 }))
+			.mockResolvedValueOnce(res({ search: { status: 'complete' }, results: freshRows }));
+		await renderPage();
+		const input = screen.getByPlaceholderText('Keywords (body/subject search)');
+		await fireEvent.input(input, { target: { value: 'evidence' } });
+		async function executeSearch() {
+			const callbacks: Array<() => void> = [];
+			const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void) => {
+				callbacks.push(callback);
+				return 1;
+			}) as typeof setTimeout);
+			try {
+				await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+			} finally {
+				timer.mockRestore();
+			}
+			expect(callbacks).toHaveLength(1);
+			await callbacks[0]();
+		}
+		await executeSearch();
+		await screen.findByText('Evidence');
+		await fireEvent.click(screen.getByRole('checkbox'));
+		expect(screen.getByRole('button', { name: 'Hold (1)' })).toBeEnabled();
+		await fireEvent.input(input, { target: { value: 'later' } });
+		await executeSearch();
+		expect(await screen.findByText('Later evidence')).toBeInTheDocument();
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		expect(screen.getByRole('button', { name: 'Hold (0)' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Export (0)' })).toBeDisabled();
 	});
 });
