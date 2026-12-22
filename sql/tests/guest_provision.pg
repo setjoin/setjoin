@@ -1,12 +1,10 @@
 -- guest_provision.pg — Guest G0 Task 3: the provision_account guest arm
 -- (no mailbox, no vivify, no autojoin, guest-domain landing, host_domain_id
 -- from the inviter, username = full lowercased email, guest→guest re-arm)
--- + BOTH BZ221 collision arms (spec P1, codex C-1) — the member-mode arm
--- proven through scim_upsert_user's funnel too — + the V143 mailboxes floor
--- trigger (round-3 C-2: a direct mailbox INSERT for a guest, the
--- admin_mailboxes.go / authserver-JIT shape, raises BZ221 at the table).
+-- + both BZ221 collision arms and the mailbox floor. The source-bound SCIM
+-- path must also preserve the guest on a BZ231 soft-evidence collision.
 BEGIN;
-SELECT plan(16);
+SELECT plan(23);
 
 SELECT ok(position('PERFORM admin_authority_fence()' IN
     (SELECT prosrc FROM pg_proc WHERE oid='provision_account(text,text,text,text,boolean,boolean,text,text,text,text,text,bigint,bigint,uuid,bigint,text,text,text,text[],boolean,bigint,timestamp with time zone,boolean,bigint)'::regprocedure))
@@ -109,18 +107,57 @@ SELECT throws_ok(
   $$ SELECT provision_account(p_email => 'pat@partner.example', p_display_name => 'Sneaky Convert') $$,
   'BZ221', NULL, 'BZ221 arm 2: non-guest provisioning refuses a guest-row collision');
 
--- BZ221 arm 2 through the scim_upsert_user funnel (spec §7). scim_upsert_user
--- hardcodes p_sync_source => 'scim', which requires the domain to ALREADY be
--- local (no directory-sync vivify) — pre-seed it so the call reaches the
--- locate/collision check instead of tripping the unrelated BZ056 domain gate
--- first (real signature: p_external_id, p_email, p_display_name, p_first_name,
--- p_last_name, p_job_title, p_phone, p_department, p_manager_external_id,
--- p_active, p_is_admin — verified against scim_upsert_user.sql, not the
--- brief's placeholder call).
+-- #756.19. Directory provisioning requires a known local domain. The
+-- direct SCIM-mode provisioning boundary still refuses a guest conversion.
 INSERT INTO domains (name, is_local) VALUES ('partner.example', TRUE);
+CREATE TEMP VIEW _guest_profile AS
+SELECT u.id, u.email, u.display_name, u.enabled, u.domain_id, u.scim_external_id,
+       g.status, g.host_domain_id, g.invited_by
+FROM users u JOIN guest_accounts g ON g.user_id=u.id
+WHERE u.email='pat@partner.example';
+CREATE TEMP TABLE _prior_guest AS SELECT * FROM _guest_profile;
 SELECT throws_ok(
-  $$ SELECT scim_upsert_user('scim-ext-1', 'pat@partner.example', 'Pat', NULL, NULL, NULL, NULL, NULL, NULL, TRUE, FALSE) $$,
-  'BZ221', NULL, 'BZ221 arm 2: the SCIM funnel hits the same choke');
+  $$ SELECT provision_account(p_email=>'pat@partner.example',p_display_name=>'Pat',
+       p_sync_source=>'scim',p_scim_external_id=>'scim-ext-1',p_enabled=>TRUE,
+       p_is_local_admin=>FALSE) $$,
+  'BZ221', NULL, 'SCIM-mode provisioning cannot turn the guest into a member');
+
+-- The active connector detects the soft match before provisioning. Its
+-- conflict must remain pending without an identity link or committed cursor.
+CREATE TEMP TABLE _collision AS
+SELECT id AS source_id, generation, committed_cursor,
+       identity_source_scim_apply(id,generation,gen_random_uuid(),'scim-ext-1',
+         '{"operation":"upsert","email":"pat@partner.example","displayName":"Pat",
+           "enabled":true,"replaceAll":true}'::jsonb) AS receipt
+FROM identity_sources WHERE source_key='legacy:scim' AND kind='scim' AND state='active';
+SELECT ok((SELECT receipt @> '{"state":"blocked","code":"BZ231"}'::jsonb
+       AND NOT (receipt ?| ARRAY['userId','linkId','eventId','cursorAdvanced']) FROM _collision),
+  'the connector returns a blocked match and no successful write receipt');
+SELECT is((SELECT count(*) FROM _collision c
+    JOIN identity_match_candidates m ON m.source_id=c.source_id
+      AND m.id=(c.receipt->>'candidateId')::uuid AND m.generation=c.generation
+    WHERE m.candidate_user_id=(SELECT id FROM _prior_guest)
+      AND m.external_subject='scim-ext-1' AND m.evidence_class='soft' AND m.status='pending'),
+  1::bigint, 'the blocked receipt identifies the pending guest collision on this source');
+SELECT ok((SELECT s.committed_cursor IS NOT DISTINCT FROM c.committed_cursor
+       AND b.state='blocked' AND b.last_error_code='BZ231'
+       AND i.state='pending' AND i.last_error_code='BZ231' AND i.applied_event_id IS NULL
+    FROM _collision c JOIN identity_sources s ON s.id=c.source_id
+    JOIN identity_source_batches b ON b.source_id=s.id AND b.remote_cursor=s.pending_cursor
+    JOIN identity_source_inbox i ON i.source_id=b.source_id AND i.batch_id=b.batch_id
+    WHERE i.immutable_subject='scim-ext-1' AND i.source_generation=c.generation),
+  'only a pending inbox entry remains and the committed source cursor has not moved');
+SELECT is((SELECT to_jsonb(g) FROM _guest_profile g),
+          (SELECT to_jsonb(g) FROM _prior_guest g),
+  'the guest retains the original identity, status, invitation and domain');
+SELECT is((SELECT count(*) FROM users WHERE lower(email)='pat@partner.example'),
+  1::bigint, 'the conflict cannot create a second identity');
+SELECT is((SELECT count(*) FROM mailboxes WHERE user_id=(SELECT id FROM _prior_guest)),
+  0::bigint, 'the collision creates no mailbox for the guest');
+SELECT is((SELECT count(*) FROM user_identity_links
+    WHERE user_id=(SELECT id FROM _prior_guest)
+       OR (source_id=(SELECT source_id FROM _collision) AND external_subject='scim-ext-1')),
+  0::bigint, 'neither the guest nor the attempted source subject receives a link');
 
 SELECT * FROM finish();
 ROLLBACK;

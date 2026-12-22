@@ -1,12 +1,13 @@
 -- pgTAP: SCIM provisioning reducers
 BEGIN;
-SELECT plan(26);
+SELECT plan(38);
 
 -- Directory-sync (scim) provisions ONLY into an already-local domain — it no longer
 -- auto-mints one from the IdP-supplied email (trust-escalation fix). Pre-create it.
 INSERT INTO domains (name, is_local) VALUES ('example.com', TRUE) ON CONFLICT (name) DO NOTHING;
 CREATE TEMP TABLE _scim_source AS
-SELECT id,generation FROM identity_sources WHERE source_key='legacy:scim';
+SELECT id,generation,gen_random_uuid() AS create_request,gen_random_uuid() AS update_request
+FROM identity_sources WHERE source_key='legacy:scim' AND kind='scim' AND state='active';
 
 -- 1. Schema: columns exist
 SELECT has_column('users', 'scim_external_id', 'users has scim_external_id column');
@@ -15,40 +16,109 @@ SELECT has_table('scim_tokens', 'scim_tokens table exists');
 SELECT has_column('scim_tokens', 'deletion_policy', 'scim_tokens has deletion_policy column');
 SELECT has_column('scim_tokens', 'attribute_mapping', 'scim_tokens has attribute_mapping column');
 
--- 2. scim_upsert_user: create new user
-SELECT lives_ok(
-  $$SELECT scim_upsert_user('scim-test-001', 'scimtest@example.com', 'Test User',
-    'Test', 'User', 'Engineer', '+1555001', 'Engineering', NULL, TRUE, FALSE)$$,
-  'scim_upsert_user creates new user'
-);
+-- #756.19. Exercise the same source, generation and immutable subject as
+-- the SCIM connector. Each HTTP write carries a different request ID.
+CREATE TEMP TABLE _created AS
+SELECT identity_source_scim_apply(id, generation, create_request, 'scim-test-001',
+  '{"operation":"upsert","email":"scimtest@example.com","displayName":"Test User",
+    "firstName":"Test","lastName":"User","jobTitle":"Engineer","phone":"+1555001",
+    "department":"Engineering","enabled":true,"replaceAll":true}'::jsonb) AS receipt
+FROM _scim_source;
 
--- 3. scim_upsert_user: idempotent update on same externalId
-SELECT lives_ok(
-  $$SELECT scim_upsert_user('scim-test-001', 'scimtest@example.com', 'Test User Updated',
-    'Test', 'User', 'Senior Engineer', '+1555002', 'Engineering', NULL, TRUE, FALSE)$$,
-  'scim_upsert_user updates existing user (idempotent)'
-);
+-- Derive the expected IDs from persisted ownership independently of the reply.
+CREATE TEMP VIEW _scim_account AS
+SELECT u.id AS user_id, l.id AS link_id, m.id AS mailbox_id,
+       u.display_name, u.job_title, u.phone, u.enabled
+FROM _scim_source s
+JOIN user_identity_links l ON l.source_id=s.id AND l.external_subject='scim-test-001'
+JOIN user_lifecycle_authorities a ON a.user_id=l.user_id AND a.link_id=l.id
+JOIN users u ON u.id=l.user_id AND u.scim_external_id=l.external_subject
+JOIN mailboxes m ON m.user_id=u.id AND m.is_primary AND m.type='personal'
+WHERE a.authority_kind='source' AND l.state='active' AND l.purposes=ARRAY['provision']
+  AND l.link_method='hard_anchor' AND u.email='scimtest@example.com';
+CREATE TEMP TABLE _original AS SELECT * FROM _scim_account;
+SELECT is((SELECT count(*) FROM _original), 1::bigint,
+  'creation binds one source-owned user, link and primary mailbox');
+SELECT ok((SELECT c.receipt @> jsonb_build_object(
+    'state','applied','sourceId',s.id::text,'batchId',s.create_request,
+    'objectKey','scim-test-001','userId',o.user_id::text,'linkId',o.link_id::text,
+    'cursorAdvanced',true)
+  FROM _created c CROSS JOIN _original o CROSS JOIN _scim_source s),
+  'SCIM creation returns the actual user and immutable link');
+SELECT is((SELECT committed_cursor FROM identity_sources WHERE id=(SELECT id FROM _scim_source)),
+  (SELECT jsonb_build_object('requestId',create_request) FROM _scim_source),
+  'the initial source cursor identifies the completed create request');
+SELECT is((SELECT jsonb_build_array(display_name,job_title,phone,enabled) FROM _original),
+  '["Test User","Engineer","+1555001",true]'::jsonb, 'the source supplied the initial profile');
 
--- 4. Verify the updated values
-SELECT is(
-  (SELECT display_name FROM users WHERE scim_external_id = 'scim-test-001'),
-  'Test User Updated',
-  'scim_upsert_user updated display_name'
-);
-SELECT is(
-  (SELECT job_title FROM users WHERE scim_external_id = 'scim-test-001'),
-  'Senior Engineer',
-  'scim_upsert_user updated job_title'
-);
+-- Local authority over one field must survive a subsequent complete form.
+UPDATE identity_attribute_authority SET local_override_state='active'
+WHERE user_id=(SELECT user_id FROM _original) AND source_id=(SELECT id FROM _scim_source)
+  AND link_id=(SELECT link_id FROM _original) AND field='phone';
+SELECT is((SELECT count(*) FROM identity_attribute_authority
+           WHERE user_id=(SELECT user_id FROM _original) AND source_id=(SELECT id FROM _scim_source)
+             AND link_id=(SELECT link_id FROM _original) AND field='phone'
+             AND local_override_state='active'), 1::bigint,
+  'the original source link has exactly one active local phone override');
+CREATE TEMP TABLE _updated AS
+SELECT identity_source_scim_apply(s.id,s.generation,s.update_request,'scim-test-001',
+  jsonb_build_object('operation','upsert','email','scimtest@example.com',
+    'displayName','Test User Updated','firstName','Test','lastName','User',
+    'jobTitle','Senior Engineer','phone','+1555002','department','Engineering',
+    'enabled',true,'expectedUserId',o.user_id,'replaceAll',true)) AS receipt
+FROM _scim_source s CROSS JOIN _original o;
+SELECT ok((SELECT u.receipt @> jsonb_build_object(
+    'state','applied','sourceId',s.id::text,'batchId',s.update_request,
+    'objectKey','scim-test-001','userId',o.user_id::text,'linkId',o.link_id::text,
+    'cursorAdvanced',true)
+  FROM _updated u CROSS JOIN _original o CROSS JOIN _scim_source s),
+  'a later write to the same subject returns the same user and link');
+SELECT is((SELECT ARRAY[user_id,link_id,mailbox_id] FROM _scim_account),
+  (SELECT ARRAY[user_id,link_id,mailbox_id] FROM _original),
+  'the stored user, original source link and primary mailbox survive the update');
+SELECT is((SELECT display_name FROM _scim_account), 'Test User Updated',
+  'the source updates the display name');
+SELECT is((SELECT job_title FROM _scim_account), 'Senior Engineer',
+  'the source updates the job title');
+SELECT is((SELECT phone FROM _scim_account), '+1555001',
+  'the local phone override wins over the changed remote value');
+SELECT is((SELECT array_agg(m.id) FROM mailboxes m
+           WHERE m.user_id=(SELECT user_id FROM _original) AND m.is_primary AND m.type='personal'),
+  (SELECT ARRAY[mailbox_id] FROM _original), 'the original primary mailbox remains unique');
+SELECT ok((SELECT i.committed_cursor=jsonb_build_object('requestId',s.update_request)
+    AND i.pending_cursor IS NULL FROM identity_sources i JOIN _scim_source s ON s.id=i.id),
+  'the update commits its own cursor and leaves nothing pending');
 
--- 4b. scim_upsert_user delegates primary-mailbox creation to provision_account.
--- Guards the generalization: if that delegation breaks, the user has no inbox.
-SELECT is(
-  (SELECT count(*) FROM mailboxes m JOIN users u ON u.id = m.user_id
-   WHERE u.scim_external_id = 'scim-test-001' AND m.is_primary AND m.type = 'personal'),
-  1::BIGINT,
-  'scim_upsert_user provisions exactly one primary personal mailbox'
-);
+-- A stale generation and a different authenticated source cannot reuse
+-- this subject to overwrite the user or move the link or mailbox.
+INSERT INTO identity_sources(source_key,display_name,kind,capabilities,state)
+VALUES ('scim:foreign-writer','Other SCIM source','scim',
+        '{"provision_lifecycle":true,"stable_immutable_subject":true}'::jsonb,'active');
+CREATE TEMP TABLE _denied_source AS
+SELECT id,generation FROM identity_sources WHERE source_key='scim:foreign-writer';
+CREATE TEMP TABLE _before_denials AS SELECT * FROM _scim_account;
+SELECT throws_ok(
+  $$SELECT identity_source_scim_apply(id,generation+1,gen_random_uuid(),'scim-test-001',
+    '{"operation":"upsert","email":"scimtest@example.com","displayName":"Stale"}')
+    FROM _scim_source$$,
+  'BZ229','identity source generation is stale','a stale source cannot update a SCIM user');
+SELECT throws_ok(
+  $$SELECT identity_source_scim_apply(id,generation,gen_random_uuid(),'scim-test-001',
+    jsonb_build_object('operation','upsert','expectedUserId',(SELECT user_id FROM _original),
+      'email','scimtest@example.com','displayName','Foreign')) FROM _denied_source$$,
+  'BZ230','SCIM path does not match the immutable source subject',
+  'a foreign source cannot claim the existing numeric user ID');
+SELECT is((SELECT to_jsonb(a) FROM _scim_account a),
+  (SELECT to_jsonb(b) FROM _before_denials b),
+  'both denials preserve the bound profile, original link and mailbox');
+SELECT ok(NOT EXISTS (
+  SELECT 1 FROM user_identity_links l WHERE l.source_id=(SELECT id FROM _denied_source)
+), 'the attempted foreign write creates no link');
+SELECT ok((SELECT i.committed_cursor=jsonb_build_object('requestId',s.update_request)
+    AND i.pending_cursor IS NULL FROM identity_sources i JOIN _scim_source s ON s.id=i.id)
+  AND (SELECT i.committed_cursor IS NULL AND i.pending_cursor IS NULL FROM identity_sources i
+       JOIN _denied_source s ON s.id=i.id),
+  'neither rejected request changes the source cursors');
 
 -- 5. scim_disable_user: soft disable
 SELECT lives_ok(
@@ -56,7 +126,7 @@ SELECT lives_ok(
   'scim_disable_user executes without error'
 );
 SELECT is(
-  (SELECT enabled FROM users WHERE scim_external_id = 'scim-test-001'),
+  (SELECT enabled FROM users WHERE id=(SELECT user_id FROM _original) AND scim_external_id='scim-test-001'),
   FALSE,
   'scim_disable_user sets enabled=FALSE'
 );

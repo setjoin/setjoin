@@ -14,6 +14,14 @@ discovers folders and tags with `LIST` and `EXAMINE`, handles modified UTF-7
 and fetches pages of 100 UIDs with `UID FETCH (RFC822 FLAGS)`. The dialer applies
 `private_policy::dial_allowed` to every resolved address.
 
+On initial IMAP import, exact system flag atoms `\Seen` and `\Flagged`
+(case insensitive) set read and flagged state. Missing flags default to false.
+Other flags never request deletion or change the folder. The raw message
+determines the version. Replaying an operation or observing the same version
+in the same folder leaves existing local flags and tag counts intact. This
+does not synchronize later state changes. Microsoft connectors keep their
+existing defaults. See the [rollback cases](../../../../sql/tests/migration_source_identity.pg).
+
 - `POST /admin/migration/start` and `POST /admin/migration/test-connection`
   require a single JSON object of at most 1 MiB with exact, unique field names.
   Each member of `targets` must also be a named object. Unknown fields,

@@ -555,6 +555,7 @@ pub(super) fn empty(kind: ItemKind) -> SourceItem {
         vcf: String::new(),
         folder_path: vec![],
         tags: vec![],
+        flags: Default::default(),
         uid: 0,
         uid_validity: 0,
     }

@@ -473,7 +473,7 @@
             <p class="small">Migrate email from external sources: IMAP, Exchange EWS, Microsoft 365</p>
         </div>
         <div style="margin-left:auto;display:flex;align-items:center;gap:var(--space-2)">
-            <label class="small" style="display:flex;align-items:center;gap:var(--space-1);cursor:pointer;color:var(--text-tertiary)">
+            <label class="small" style="display:flex;align-items:center;gap:var(--space-1);cursor:pointer;color:var(--text-secondary)">
                 <Checkbox bind:checked={autoRefresh} label="Auto-refresh" />
             </label>
         </div>
@@ -542,7 +542,7 @@
                     <input id="imap-port" class="input" type="number" bind:value={imapPort} />
                 </div>
                 <div class="form-group" style="flex:0 0 auto;justify-content:flex-end">
-                    <span aria-hidden="true" style="font:var(--weight-medium) var(--text-xs)/1 var(--font-sans);color:var(--text-tertiary);text-transform:uppercase;letter-spacing:var(--tracking-caps)">&nbsp;</span>
+                    <span aria-hidden="true" style="font:var(--weight-medium) var(--text-xs)/1 var(--font-sans);color:var(--text-secondary);text-transform:uppercase;letter-spacing:var(--tracking-caps)">&nbsp;</span>
                     <label style="display:flex;align-items:center;gap:var(--space-1);height:32px;cursor:pointer;font-weight:var(--weight-regular);text-transform:none;letter-spacing:0">
                         <Checkbox bind:checked={imapSSL} label="Use SSL" />
                     </label>
@@ -617,7 +617,7 @@
 
             <!-- Auth mode toggle -->
             <fieldset style="border:none;padding:0;margin:0 0 var(--space-3) 0">
-                <legend style="font:var(--weight-medium) var(--text-xs)/1 var(--font-sans);color:var(--text-tertiary);text-transform:uppercase;letter-spacing:var(--tracking-caps);display:block;margin-bottom:var(--space-1);padding:0">
+                <legend style="font:var(--weight-medium) var(--text-xs)/1 var(--font-sans);color:var(--text-secondary);text-transform:uppercase;letter-spacing:var(--tracking-caps);display:block;margin-bottom:var(--space-1);padding:0">
                     Authentication Mode
                 </legend>
                 <div style="display:flex;gap:var(--space-4)">
@@ -734,11 +734,11 @@
                             <span class="dot dot--online"></span> Connected
                         </span>
                         {#if m365TenantId}
-                            <small style="color:var(--text-tertiary)">Tenant: {m365TenantId}</small>
+                            <small style="color:var(--text-secondary)">Tenant: {m365TenantId}</small>
                         {/if}
                         <button class="btn btn--destructive btn--sm" onclick={disconnectM365} disabled={!hasPermission($adminPermissions, 'mail.pipeline')}>Disconnect</button>
                     {:else}
-                        <small style="color:var(--text-tertiary)">Tenant ID auto-detected from consent</small>
+                        <small style="color:var(--text-secondary)">Tenant ID auto-detected from consent</small>
                     {/if}
                 </div>
             </div>
@@ -754,7 +754,7 @@
                 </button>
                 {#if m365ShowPsGuide}
                     <div style="margin-top:var(--space-2);padding-top:var(--space-2);border-top:1px solid var(--border-default)">
-                        <small style="color:var(--text-tertiary);display:block;margin-bottom:var(--space-1)">
+                        <small style="color:var(--text-secondary);display:block;margin-bottom:var(--space-1)">
                             To restrict which mailboxes the app can access, use Exchange Online PowerShell:
                         </small>
                         <pre style="background:var(--surface-sunken);border:1px solid var(--border-subtle);padding:var(--space-2);border-radius:var(--radius-sm);font-family:var(--font-mono);font-size:11px;overflow-x:auto;margin:0;line-height:1.5"><code># Connect to Exchange Online
@@ -768,7 +768,7 @@ New-ApplicationAccessPolicy -AppId "{m365ClientId || 'YOUR_APP_ID'}" \
 
 # Verify the policy
 Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId || 'YOUR_APP_ID'}"</code></pre>
-                        <small style="color:var(--text-tertiary);display:block;margin-top:var(--space-1)">
+                        <small style="color:var(--text-secondary);display:block;margin-top:var(--space-1)">
                             Without scoping, the application has access to all mailboxes in the tenant.
                         </small>
                     </div>
@@ -866,7 +866,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                     <tbody>
                         {#each targets as t, i (t)}
                             <tr>
-                                <td><span class="small" style="color:var(--text-disabled)">{i + 1}</span></td>
+                                <td><span class="small" style="color:var(--text-caption)">{i + 1}</span></td>
                                 <td>{t.sourceEmail}</td>
                                 <td>{t.targetEmail}</td>
                                 {#if authMode === 'per_user'}<td>****</td>{/if}
@@ -988,7 +988,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                                                     <div style="background:var(--border-default);border-radius:4px;height:6px;margin-bottom:0.25rem">
                                                         <div style="background:var(--accent);height:100%;border-radius:4px;width:{String(job.progress.pct || 0)}%"></div>
                                                     </div>
-                                                    <small style="color:var(--text-tertiary)">
+                                                    <small style="color:var(--text-secondary)">
                                                         {String(job.progress.items_done || 0)}/{String(job.progress.items_total || 0)} items &middot;
                                                         {String(job.progress.speed || 0)} msg/min &middot;
                                                         ETA {String(job.progress.eta || '—')}
@@ -1055,7 +1055,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
         font-family: var(--font-sans);
         font-size: var(--text-md);
         font-weight: var(--weight-medium);
-        color: var(--text-tertiary);
+        color: var(--text-secondary);
         transition: color 0.15s, border-color 0.15s;
     }
     .tab:hover {
