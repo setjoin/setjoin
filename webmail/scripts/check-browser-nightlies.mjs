@@ -34,12 +34,14 @@ function repeated(values) {
 	return duplicates;
 }
 
-function phaseCounts(report, expected, phase, start, end) {
+function phaseCounts(report, expected, phase, start, elapsed) {
 	const tests = flattenPlaywrightReport(report, { requireInitialAttempt: true });
 	const stats = report.stats;
-	const began = instant(stats?.startTime);
+	// Keep fractional durations relative to the workflow start to avoid rounding
+	// them when adding them to a large Unix timestamp.
+	const began = instant(stats?.startTime) - start;
 	if (!Array.isArray(report.errors) || report.errors.length || !expected ||
-		!(began >= start && Number.isFinite(stats.duration) && stats.duration > 0 && began + stats.duration < end + 1000) ||
+		!(began >= 0 && Number.isFinite(stats.duration) && stats.duration > 0 && began + stats.duration < elapsed + 1000) ||
 		stats.flaky !== 0 || stats.unexpected !== 0) return null;
 	const seen = new Set();
 	let passed = 0;
@@ -55,7 +57,7 @@ function phaseCounts(report, expected, phase, start, end) {
 	if (passed === 0 || (phase !== 'main' && skipped !== 0) ||
 		tests.length !== expected.expected || passed !== expected.passed || skipped !== expected.skipped ||
 		stats.expected !== passed || stats.skipped !== skipped) return null;
-	return { passed, skipped, began, ended: began + stats.duration };
+	return { passed, skipped, began, duration: stats.duration };
 }
 
 function inspect(root, date, runs, duplicates) {
@@ -95,15 +97,23 @@ function inspect(root, date, runs, duplicates) {
 		const phases = {};
 		let first = Infinity;
 		let last = -Infinity;
+		let activeMs = 0;
 		for (const phase of PHASES) {
-			const counts = phaseCounts(read(phase), verdict.phases[phase], phase, start, start + elapsed);
+			const counts = phaseCounts(read(phase), verdict.phases[phase], phase, start, elapsed);
 			if (!counts) return { ...night, reason: 'invalid-phase:' + phase };
+			// The six invocations run serially. Start times have millisecond
+			// precision, so only a fractional millisecond can appear to overlap.
+			if (counts.began + 1 <= last) return { ...night, reason: 'invalid-timing' };
 			first = Math.min(first, counts.began);
-			last = Math.max(last, counts.ended);
+			last = Math.max(last, counts.began + counts.duration);
+			activeMs += counts.duration;
 			phases[phase] = { passed: counts.passed, skipped: counts.skipped };
 		}
-		// The runner records wall time in whole seconds, Playwright in milliseconds.
-		if (last - first >= (matrixSeconds + 1) * 1000) return { ...night, reason: 'invalid-timing' };
+		// The runner subtracts whole-second timestamps. Both the observed span
+		// and the sum of all six durations must fit that single rounding margin.
+		if (Math.max(last - first, activeMs) >= (matrixSeconds + 1) * 1000) {
+			return { ...night, reason: 'invalid-timing' };
+		}
 		return { ...night, artifactId: run.artifact_id, zipSha256: run.zip_sha256, matrixSeconds, phases };
 	} catch {
 		return { ...night, reason: 'invalid-artifact' };
@@ -112,7 +122,9 @@ function inspect(root, date, runs, duplicates) {
 
 function audit(through, index) {
 	const end = instant(through + 'T00:00:00Z');
-	if (!Number.isFinite(end)) throw new Error('invalid date');
+	// Every date used as a ten-character prefix must have a four-digit year.
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(through) || !Number.isFinite(end) ||
+		new Date(end - (NIGHTS - 1) * DAY).getUTCFullYear() < 0) throw new Error('invalid date');
 	const runs = JSON.parse(fs.readFileSync(index, 'utf8')).filter((run) =>
 		run.event === 'schedule' && run.head_branch === 'main' &&
 		run.path === '.github/workflows/browser-complete.yml' && run.run_attempt === 1
