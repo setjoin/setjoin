@@ -188,7 +188,7 @@
 
     function departmentName(id: number | null | undefined): string {
         if (id == null) return t('admin.membership_review.unassigned');
-        return flatList.find((f) => f.node.id === id)?.node.path ?? t('admin.membership_review.unknown');
+        return flatList.find((f) => f.node.id === id)?.node.name ?? t('admin.membership_review.unknown');
     }
 
     function assignmentLabel(u: AdminUser): string {
@@ -342,7 +342,7 @@
                     <tbody>
                         {#if usersLoading && users.length === 0}
                             <tr>
-                                <td colspan="3" role="status">{t('admin.membership_review.members_loading')}</td>
+                                <td colspan="3"><span role="status">{t('admin.membership_review.members_loading')}</span></td>
                             </tr>
                         {:else if users.length === 0 && usersLoadError}
                             <tr>
@@ -456,6 +456,7 @@
     .sj-directory-meta { display: flex; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-2) var(--space-3); color: var(--text-secondary); font-size: var(--text-xs); }
     .sj-assignment-status { display: block; margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--text-xs); }
     .sj-assignment-error { color: var(--danger-fg); }
+
     @media (max-width: 480px) {
         .sj-members-table thead { display: none; }
         .sj-members-table, .sj-members-table tbody, .sj-members-table tr, .sj-members-table td { display: block; width: 100%; }

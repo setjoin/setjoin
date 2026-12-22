@@ -9,6 +9,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
 	import { page } from '$app/stores';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Table, Button, Dialog, ListSkeleton, Spinner, showToast } from '$lib/components/ui';
@@ -27,9 +28,9 @@
 	type CompositionCounts = { depts: number; groups: number; users: number };
 
 	let sets = $state<ScopeSet[]>([]);
-	let composition = $state<Map<number, CompositionCounts>>(new Map());
-	let compositionErrors = $state<Set<number>>(new Set());
-	let compositionRetrying = $state<Set<number>>(new Set());
+	const composition = new SvelteMap<number, CompositionCounts>();
+	const compositionErrors = new SvelteSet<number>();
+	const compositionRetrying = new SvelteSet<number>();
 	let loadGeneration = 0;
 	let loading = $state(true);
 	let error = $state('');
@@ -63,9 +64,9 @@
 		const generation = ++loadGeneration;
 		loading = true;
 		error = '';
-		composition = new Map();
-		compositionErrors = new Set();
-		compositionRetrying = new Set();
+		composition.clear();
+		compositionErrors.clear();
+		compositionRetrying.clear();
 		try {
 			const listed = await adminListScopeSets();
 			if (generation !== loadGeneration) return;
@@ -81,39 +82,23 @@
 	}
 
 	async function readComposition(id: number, generation: number, retrying: boolean) {
-		if (retrying) {
-			const next = new Set(compositionRetrying);
-			next.add(id);
-			compositionRetrying = next;
-		}
+		if (retrying) compositionRetrying.add(id);
 		try {
 			const full = await adminGetScopeSet(id);
 			if (generation !== loadGeneration) return;
 			const m = full.members ?? [];
-			const nextComp = new Map(composition);
-			nextComp.set(id, {
+			composition.set(id, {
 				depts: m.filter((x) => x.memberType === 'ou').length,
 				groups: m.filter((x) => x.memberType === 'group').length,
 				users: m.filter((x) => x.memberType === 'user').length
 			});
-			composition = nextComp;
-			const nextErrors = new Set(compositionErrors);
-			nextErrors.delete(id);
-			compositionErrors = nextErrors;
+			compositionErrors.delete(id);
 		} catch {
 			if (generation !== loadGeneration) return;
-			const nextComp = new Map(composition);
-			nextComp.delete(id);
-			composition = nextComp;
-			const nextErrors = new Set(compositionErrors);
-			nextErrors.add(id);
-			compositionErrors = nextErrors;
+			composition.delete(id);
+			compositionErrors.add(id);
 		} finally {
-			if (retrying && generation === loadGeneration) {
-				const next = new Set(compositionRetrying);
-				next.delete(id);
-				compositionRetrying = next;
-			}
+			if (retrying && generation === loadGeneration) compositionRetrying.delete(id);
 		}
 	}
 
