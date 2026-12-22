@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import {
 		adminIdentitySources,
 		adminIdentityPeople,
@@ -50,7 +50,7 @@
 		type IdentityTransitionChallenge,
 	} from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { locale } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
 		Badge, Button, Card, Dialog, EmptyState, Input, Spinner, Textarea, showToast,
@@ -209,9 +209,35 @@
 			(!auditTo || eventDate <= auditTo);
 	}));
 
+	let readGeneration = 0;
+	let statusGeneration = 0;
+
 	onMount(() => {
-		requestAnimationFrame(() => revealSection(initialSection));
-		void load();
+		const frame = requestAnimationFrame(() => revealSection(initialSection));
+		return () => cancelAnimationFrame(frame);
+	});
+
+	// SvelteKit can keep the page mounted when only the selected record changes.
+	// Draft typing is not a query. A new route invalidates the previous response.
+	$effect(() => {
+		const section = initialSection;
+		const selection = selectedId;
+		untrack(() => {
+			reason = '';
+			sourcePlan = null;
+			secretValues = {};
+			transitionPreview = null;
+			transitionChallenge = null;
+			sourceDetail = null;
+			personDetail = null;
+			conflictDetail = null;
+			transitionDetail = null;
+			void readSection(section, selection);
+		});
+		return () => {
+			readGeneration++;
+			statusGeneration++;
+		};
 	});
 
 	function sectionTabId(section: Section): string {
@@ -246,11 +272,14 @@
 	}
 
 	async function loadStatus() {
+		const generation = ++statusGeneration;
 		try {
-			status = await adminIdentityUpgradeStatus();
+			const next = await adminIdentityUpgradeStatus();
+			if (generation !== statusGeneration) return;
+			status = next;
 			statusError = '';
 		} catch (error) {
-			statusError = parseError(error).message;
+			if (generation === statusGeneration) statusError = parseError(error).message;
 		}
 	}
 
@@ -262,39 +291,63 @@
 	}
 
 	async function loadOverviewSection(section: OverviewSection) {
+		const currentGeneration = readGeneration;
 		setOverviewState(section, { loading: true, error: '' });
 		try {
 			switch (section) {
-				case 'sources':
-					sources = await adminIdentitySources();
+				case 'sources': {
+					const nextSources = await adminIdentitySources();
+					if (currentGeneration !== readGeneration) return;
+					sources = nextSources;
 					break;
-				case 'people':
-					people = await adminIdentityPeople();
+				}
+				case 'people': {
+					const nextPeople = await adminIdentityPeople();
+					if (currentGeneration !== readGeneration) return;
+					people = nextPeople;
 					break;
-				case 'conflicts':
-					conflicts = await adminIdentityConflicts();
+				}
+				case 'conflicts': {
+					const nextConflicts = await adminIdentityConflicts();
+					if (currentGeneration !== readGeneration) return;
+					conflicts = nextConflicts;
 					break;
-				case 'transitions':
-					transitions = await adminIdentityTransitions();
+				}
+				case 'transitions': {
+					const nextTransitions = await adminIdentityTransitions();
+					if (currentGeneration !== readGeneration) return;
+					transitions = nextTransitions;
 					break;
-				case 'events':
-					events = await adminIdentityEvents();
+				}
+				case 'events': {
+					const nextEvents = await adminIdentityEvents();
+					if (currentGeneration !== readGeneration) return;
+					events = nextEvents;
 					break;
+				}
 			}
 			setOverviewState(section, { loaded: true, error: '' });
 		} catch (error) {
-			setOverviewState(section, { error: parseError(error).message });
+			if (currentGeneration === readGeneration) setOverviewState(section, { error: parseError(error).message });
 		} finally {
-			setOverviewState(section, { loading: false });
+			if (currentGeneration === readGeneration) setOverviewState(section, { loading: false });
 		}
 	}
 
-	async function load() {
+	function load() {
+		return readSection(initialSection, selectedId);
+	}
+
+	async function readSection(section: Section, selection: string) {
+		const generation = ++readGeneration;
+		const applied = filter;
+		const current = () => generation === readGeneration && section === initialSection && selection === selectedId;
 		loading = true;
 		sectionError = '';
 		await loadStatus();
+		if (!current()) return;
 		try {
-			if (initialSection === 'overview') {
+			if (section === 'overview') {
 				loading = false;
 				await Promise.all([
 					loadOverviewSection('sources'),
@@ -304,25 +357,44 @@
 					loadOverviewSection('events'),
 				]);
 				return;
-			} else if (initialSection === 'sources') {
-				sources = await adminIdentitySources(filter);
-				if (selectedId) sourceDetail = await adminIdentitySourceDetail(selectedId);
-			} else if (initialSection === 'people') {
-				people = await adminIdentityPeople(filter);
-				if (selectedId) personDetail = await adminIdentityPersonDetail(selectedId);
-			} else if (initialSection === 'conflicts') {
-				conflicts = await adminIdentityConflicts(filter);
-				if (selectedId) conflictDetail = await adminIdentityConflictDetail(selectedId);
-			} else if (initialSection === 'transitions') {
-				transitions = await adminIdentityTransitions(filter);
-				if (selectedId) transitionDetail = await adminIdentityTransitionDetail(selectedId);
+			}
+			if (section === 'sources') {
+				const rows = await adminIdentitySources(applied);
+				if (!current()) return;
+				const detail = selection ? await adminIdentitySourceDetail(selection) : null;
+				if (!current()) return;
+				sources = rows;
+				sourceDetail = detail;
+			} else if (section === 'people') {
+				const rows = await adminIdentityPeople(applied);
+				if (!current()) return;
+				const detail = selection ? await adminIdentityPersonDetail(selection) : null;
+				if (!current()) return;
+				people = rows;
+				personDetail = detail;
+			} else if (section === 'conflicts') {
+				const rows = await adminIdentityConflicts(applied);
+				if (!current()) return;
+				const detail = selection ? await adminIdentityConflictDetail(selection) : null;
+				if (!current()) return;
+				if (detail && detail.id !== selection) throw new Error(t('admin.identity.unconfirmed_conflict'));
+				conflicts = rows;
+				conflictDetail = detail;
+			} else if (section === 'transitions') {
+				const rows = await adminIdentityTransitions(applied);
+				if (!current()) return;
+				const detail = selection ? await adminIdentityTransitionDetail(selection) : null;
+				if (!current()) return;
+				transitions = rows;
+				transitionDetail = detail;
 			} else {
-				events = await adminIdentityEvents(filter);
+				const rows = await adminIdentityEvents(applied);
+				if (current()) events = rows;
 			}
 		} catch (error) {
-			sectionError = parseError(error).message;
+			if (current()) sectionError = parseError(error).message;
 		} finally {
-			loading = false;
+			if (current()) loading = false;
 		}
 	}
 
@@ -479,21 +551,27 @@
 	}
 
 	async function decideConflict(decision: 'link' | 'create' | 'reject' | 'defer') {
-		if (!conflictDetail || !reason.trim()) return;
+		const current = conflictDetail;
+		if (!current || current.id !== selectedId || busy || !reason.trim()) return;
+		const generation = readGeneration;
 		busy = true;
 		sectionError = '';
 		try {
 			await adminIdentityConflictDecide(
-				conflictDetail,
+				current,
 				decision,
 				reason.trim(),
 				crypto.randomUUID(),
-				decision === 'link' ? conflictDetail.candidatePerson?.userId : undefined,
+				decision === 'link' ? current.candidatePerson?.userId : undefined,
 			);
+			if (generation !== readGeneration || selectedId !== current.id) return;
 			showToast(`Conflict decision recorded: ${decision}`);
-			conflictDetail = await adminIdentityConflictDetail(conflictDetail.id);
+			const updated = await adminIdentityConflictDetail(current.id);
+			if (generation !== readGeneration || selectedId !== current.id) return;
+			if (updated.id !== current.id) throw new Error(t('admin.identity.unconfirmed_conflict'));
+			conflictDetail = updated;
 		} catch (error) {
-			sectionError = parseError(error).message;
+			if (generation === readGeneration) sectionError = parseError(error).message;
 		} finally {
 			busy = false;
 		}

@@ -6527,6 +6527,7 @@ const de: Record<string, string> = {
     "Drive bleibt für Dateien, Versionen, Zweige, Berechtigungen und Audit maßgeblich.",
   "admin.office.active": "Aktiv",
   "admin.office.inactive": "Inaktiv",
+  "admin.identity.unconfirmed_conflict": "Der ausgewählte Konflikt konnte nicht bestätigt werden.",
   "admin.office.connect_existing": "Vorhandenen Editor verbinden",
   "admin.office.generation": "Generation",
   "admin.office.qualification": "Qualifizierung",

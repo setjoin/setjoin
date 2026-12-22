@@ -6005,6 +6005,7 @@ const zh: Record<string, string> = {
     "文件、版本、分支、权限和审计始终由 Drive 管理。",
   "admin.office.active": "已启用",
   "admin.office.inactive": "未启用",
+  "admin.identity.unconfirmed_conflict": "无法核实所选冲突。",
   "admin.office.connect_existing": "连接现有编辑器",
   "admin.office.generation": "代次",
   "admin.office.qualification": "资格验证",

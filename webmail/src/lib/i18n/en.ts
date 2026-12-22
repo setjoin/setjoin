@@ -6341,6 +6341,7 @@ const en: Record<string, string> = {
     "Drive remains authoritative for files, versions, branches, permissions, and audit.",
   "admin.office.active": "Active",
   "admin.office.inactive": "Inactive",
+  "admin.identity.unconfirmed_conflict": "The selected conflict could not be verified.",
   "admin.office.connect_existing": "Connect existing editor",
   "admin.office.generation": "Generation",
   "admin.office.qualification": "Qualification",
