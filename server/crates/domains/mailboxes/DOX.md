@@ -183,6 +183,6 @@ both return BZ311. Build the M365 consent URL (#430) from the configured
 is not configured` before reading config if `HOSTNAME` is absent, empty
 or `localhost`. Check `suite_misc` case `secfix8::m365_connect_needs_a_real_public_host`.
 
-Job runner (#431) and Exchange replacement (#294): [RUNNER_EXCHANGE.md](RUNNER_EXCHANGE.md).
+[Job runner and Exchange replacement](RUNNER_EXCHANGE.md) cover initial IMAP flags, replay, paging and lifecycle controls (#19, #431, #294).
 
 Microsoft migration providers and callback (#446): [contract](MICROSOFT.md).
