@@ -1035,7 +1035,29 @@ const en: Record<string, string> = {
   "mfa.verifying": "Verifying…",
   "mfa.sign_in": "Sign in",
 
+  // ── Local setup ──
+  "setup.title": "Setjoin setup",
+  "setup.local_admin": "Local administrator action required",
+  "setup.read_only":
+    "This page only checks setup status. Enter passwords and backup keys on the server.",
+  "setup.status.checking": "Checking server state…",
+  "setup.status.waiting": "Waiting for local setup to complete",
+  "setup.status.unavailable": "The server status endpoint is temporarily unavailable",
+  "setup.status.complete": "Setup complete. Returning to sign-in…",
+  "setup.new": "New installation",
+  "setup.command_help":
+    "Connect to the server over SSH and run this command. Enter the password when prompted.",
+  "setup.replace_address":
+    "Replace admin@example.com with the administrator’s email address.",
+  "setup.restore": "Restore a backup",
+  "setup.restore_help":
+    "Run this command on the server. Select the backup and enter any required keys there.",
+  "setup.next":
+    "This page checks every two seconds and returns to sign-in when setup is complete.",
+
   // ── Apps ──
+  "apps.loading": "Loading apps…",
+  "apps.load_failed": "Could not load your apps.",
   "apps.tagline": "Workspace",
   "apps.title": "Apps",
   "apps.mail.desc": "Inbox, compose, and manage email",
@@ -3936,6 +3958,21 @@ const en: Record<string, string> = {
 
   // ── Device lockdown — end-user blocked screen (CA-2 T15b / shared-widget §7) ──
   "device_lockdown.blocked.title": "This device needs approval",
+  "device_lockdown.blocked.native_body":
+    "Your organization requires approval for this device. You can’t request approval from this app.",
+  "device_lockdown.blocked.copied": "Device reference copied.",
+  "device_lockdown.blocked.checking": "Checking access…",
+  "device_lockdown.blocked.check_waiting":
+    "Access is still restricted. Check again after your administrator approves this device.",
+  "device_lockdown.blocked.check_expired":
+    "Your session has expired. Sign in again to check access.",
+  "device_lockdown.blocked.check_failed": "Could not check access. Try again later.",
+  "device_lockdown.blocked.choose_platform":
+    "Choose your operating system and package",
+  "device_lockdown.blocked.loading_packages": "Loading installation packages…",
+  "device_lockdown.blocked.packages_failed": "Could not load installation packages.",
+  "device_lockdown.blocked.no_packages":
+    "No compatible packages are listed. Ask your support team for the app.",
   "device_lockdown.blocked.body":
     "Your organization only allows mail on approved devices. This device isn't approved yet.",
   "device_lockdown.blocked.request": "Request approval",
@@ -3944,7 +3981,7 @@ const en: Record<string, string> = {
   "device_lockdown.blocked.requested":
     "Approval requested — waiting for your administrator.",
   "device_lockdown.blocked.requested_ack":
-    "We've told your administrator — you'll get access once it's approved.",
+    "Check access here without sending another request.",
   "device_lockdown.blocked.requesting": "Requesting…",
   "device_lockdown.blocked.request_error":
     "Couldn't send the request. Try again.",
@@ -4096,6 +4133,9 @@ const en: Record<string, string> = {
   "blocked.contact_it": "Contact IT",
   "blocked.copy_id": "Copy correlation ID",
   "blocked.copied": "Correlation ID copied",
+  "blocked.offline_contact":
+    "Contact your administrator by phone or through your usual support channel.",
+  "blocked.copy_manual": "Could not copy. Select the reference and copy it manually.",
   "blocked.quote_to_it": "Quote this to IT",
   "blocked.switch_user": "Sign in as a different user",
   "blocked.generic": "Contact your administrator.",

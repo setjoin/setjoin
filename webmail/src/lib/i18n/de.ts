@@ -1030,7 +1030,29 @@ const de: Record<string, string> = {
   "mfa.verifying": "Wird geprüft…",
   "mfa.sign_in": "Anmelden",
 
+  // ── Local setup ──
+  "setup.title": "Setjoin einrichten",
+  "setup.local_admin": "Einrichtung durch einen lokalen Administrator erforderlich",
+  "setup.read_only":
+    "Diese Seite zeigt nur den Einrichtungsstatus an. Geben Sie Passwörter und Sicherungsschlüssel auf dem Server ein.",
+  "setup.status.checking": "Serverstatus wird geprüft…",
+  "setup.status.waiting": "Warten auf den Abschluss der lokalen Einrichtung",
+  "setup.status.unavailable": "Der Serverstatus ist vorübergehend nicht verfügbar.",
+  "setup.status.complete": "Einrichtung abgeschlossen. Zurück zur Anmeldung…",
+  "setup.new": "Neuinstallation",
+  "setup.command_help":
+    "Verbinden Sie sich über SSH mit dem Server und führen Sie diesen Befehl aus. Geben Sie das Passwort auf Aufforderung ein.",
+  "setup.replace_address":
+    "Ersetzen Sie admin@example.com durch die E-Mail-Adresse des Administrators.",
+  "setup.restore": "Sicherung wiederherstellen",
+  "setup.restore_help":
+    "Führen Sie diesen Befehl auf dem Server aus. Wählen Sie dort die Sicherung aus und geben Sie die erforderlichen Schlüssel ein.",
+  "setup.next":
+    "Diese Seite prüft den Status alle zwei Sekunden und kehrt nach der Einrichtung zur Anmeldung zurück.",
+
   // ── Apps ──
+  "apps.loading": "Apps werden geladen…",
+  "apps.load_failed": "Ihre Apps konnten nicht geladen werden.",
   "apps.tagline": "Arbeitsbereich",
   "apps.title": "Apps",
   "apps.mail.desc": "Posteingang, Verfassen und E-Mail-Verwaltung",
@@ -4061,15 +4083,32 @@ const de: Record<string, string> = {
 
   // ── Device lockdown — end-user blocked screen (CA-2 T15b / shared-widget §7) ──
   "device_lockdown.blocked.title": "Dieses Gerät benötigt eine Genehmigung",
+  "device_lockdown.blocked.native_body":
+    "Ihre Organisation muss dieses Gerät genehmigen. In dieser App können Sie keine Genehmigung anfordern.",
+  "device_lockdown.blocked.copied": "Gerätereferenz kopiert.",
+  "device_lockdown.blocked.checking": "Zugriff wird geprüft…",
+  "device_lockdown.blocked.check_waiting":
+    "Der Zugriff ist weiterhin gesperrt. Prüfen Sie ihn erneut, sobald Ihr Administrator das Gerät genehmigt hat.",
+  "device_lockdown.blocked.check_expired":
+    "Ihre Sitzung ist abgelaufen. Melden Sie sich zur Prüfung erneut an.",
+  "device_lockdown.blocked.check_failed":
+    "Der Zugriff konnte nicht geprüft werden. Versuchen Sie es später erneut.",
+  "device_lockdown.blocked.choose_platform":
+    "Betriebssystem und Installationspaket auswählen",
+  "device_lockdown.blocked.loading_packages": "Installationspakete werden geladen…",
+  "device_lockdown.blocked.packages_failed":
+    "Die Installationspakete konnten nicht geladen werden.",
+  "device_lockdown.blocked.no_packages":
+    "Keine passenden Installationspakete gefunden. Fragen Sie beim Support nach der App.",
   "device_lockdown.blocked.body":
     "Ihre Organisation erlaubt Mail nur auf genehmigten Geräten. Dieses Gerät ist noch nicht genehmigt.",
   "device_lockdown.blocked.request": "Genehmigung anfordern",
   "device_lockdown.blocked.install": "setjoin-App installieren",
   "device_lockdown.blocked.contact": "Administrator kontaktieren",
   "device_lockdown.blocked.requested":
-    "Genehmigung beantragt — Ihr Administrator wird benachrichtigt.",
+    "Genehmigung beantragt. Die Entscheidung Ihres Administrators steht noch aus.",
   "device_lockdown.blocked.requested_ack":
-    "Wir haben Ihren Administrator benachrichtigt — Sie erhalten Zugang, sobald die Genehmigung erteilt wurde.",
+    "Prüfen Sie den Zugriff hier, ohne eine weitere Anfrage zu senden.",
   "device_lockdown.blocked.requesting": "Wird beantragt…",
   "device_lockdown.blocked.request_error":
     "Anfrage konnte nicht gesendet werden. Erneut versuchen.",
@@ -4228,6 +4267,10 @@ const de: Record<string, string> = {
   "blocked.contact_it": "IT kontaktieren",
   "blocked.copy_id": "Korrelations-ID kopieren",
   "blocked.copied": "Korrelations-ID kopiert",
+  "blocked.offline_contact":
+    "Wenden Sie sich telefonisch oder über den üblichen Supportkanal an Ihren Administrator.",
+  "blocked.copy_manual":
+    "Kopieren fehlgeschlagen. Markieren Sie die Referenz und kopieren Sie sie manuell.",
   "blocked.quote_to_it": "Diese ID an IT weitergeben",
   "blocked.switch_user": "Als anderer Benutzer anmelden",
   "blocked.generic": "Wenden Sie sich an Ihren Administrator.",

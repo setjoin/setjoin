@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import AppsPage from './+page.svelte';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { setLocale } from '$lib/i18n';
-import { user } from '$lib/stores/auth';
+import { authResolution, user } from '$lib/stores/auth';
 import type { JmapSession } from '$lib/types/jmap';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
@@ -146,6 +147,83 @@ describe('apps launcher gating', () => {
     expect(screen.queryByText('Mail')).toBeNull();
     expect(screen.queryByText('Drive')).toBeNull();
     expect(screen.queryByText('Meet')).toBeNull();
+  });
+
+  it('waits for the current shell discovery without starting another one', async () => {
+    const original = get(authResolution);
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
+    try {
+      authResolution.set({
+        state: 'authenticated', attempt: 1, user: { email: 'a@b.com', isAdmin: false, hasMailbox: true }
+      });
+      render(AppsPage);
+      expect(screen.getByRole('status')).toHaveTextContent(/loading/i);
+      expect(screen.queryByRole('link')).toBeNull();
+      jmapSession.set(sessionWith({ calendar: true }));
+      sessionResolved.set(true);
+      await tick();
+      expect(screen.getByText('Calendar')).toBeVisible();
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      authResolution.set(original);
+    }
+  });
+
+  it('ignores a late document for a different account and fetches only on the new owner’s retry', async () => {
+    const previous = Promise.withResolvers<Response>();
+    const replacement = { ...sessionWith({ calendar: true }), username: 'next@example.test' };
+    const read = vi.fn().mockReturnValueOnce(previous.promise)
+      .mockResolvedValueOnce(Response.json(replacement));
+    vi.stubGlobal('fetch', read);
+    sessionResolved.set(true);
+    render(AppsPage);
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    retry.click();
+    retry.click();
+    await tick();
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    user.update((u) => u && { ...u, email: replacement.username, isAdmin: true });
+    sessionResolved.set(false);
+    await tick();
+    expect(screen.getByRole('status')).toHaveTextContent(/loading/i);
+    previous.resolve(Response.json(sessionWith({ mail: true })));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/apps/i);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('No apps available')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Calendar')).toBeVisible();
+    expect(screen.getByText('Admin')).toBeVisible();
+    expect(screen.queryByText('Mail')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not authorize an admin tile with malformed app flags or an unsuccessful refresh', async () => {
+    const malformed = sessionWith({ mail: true });
+    Object.assign(malformed.effectiveCapabilities?.apps ?? {}, { chat: 'true' });
+    jmapSession.set(malformed);
+    sessionResolved.set(true);
+    user.update((u) => u && { ...u, isAdmin: true });
+    const read = vi.fn().mockRejectedValueOnce(new Error('offline'));
+    vi.stubGlobal('fetch', read);
+    render(AppsPage);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/apps/i);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('No apps available')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the guest discovery shape without a username and never adds admin', () => {
+    user.update((u) => u && { ...u, accountType: 'guest', isAdmin: true });
+    const doc = { ...sessionWith({ chat: true, mail: true }), isGuest: true };
+    Reflect.deleteProperty(doc, 'username');
+    jmapSession.set(doc);
+    render(AppsPage);
+    expect(screen.getAllByRole('link')).toHaveLength(1);
+    expect(screen.getByRole('link')).toHaveAttribute('href', '/chat');
   });
 
   it('localizes sign out without changing the configured brand', () => {

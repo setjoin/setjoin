@@ -950,7 +950,24 @@ const zh: Record<string, string> = {
   "mfa.verifying": "验证中…",
   "mfa.sign_in": "登录",
 
+  // ── Local setup ──
+  "setup.title": "设置 Setjoin",
+  "setup.local_admin": "需要本机管理员操作",
+  "setup.read_only": "此页面仅显示设置进度。请在服务器上输入密码和备份密钥。",
+  "setup.status.checking": "正在检查服务器状态…",
+  "setup.status.waiting": "正在等待本机设置完成",
+  "setup.status.unavailable": "暂时无法获取服务器状态",
+  "setup.status.complete": "设置完成，正在返回登录页…",
+  "setup.new": "全新安装",
+  "setup.command_help": "通过 SSH 连接服务器并运行以下命令。按提示输入密码。",
+  "setup.replace_address": "请将 admin@example.com 替换为管理员的邮箱地址。",
+  "setup.restore": "从备份恢复",
+  "setup.restore_help": "在服务器上运行以下命令，选择备份并按提示输入所需的密钥。",
+  "setup.next": "此页面每两秒检查一次进度，设置完成后会自动返回登录页。",
+
   // ── Apps ──
+  "apps.loading": "正在加载应用…",
+  "apps.load_failed": "无法加载您的应用。",
   "apps.tagline": "工作台",
   "apps.title": "应用",
   "apps.mail.desc": "收件箱、撰写和管理邮件",
@@ -3713,6 +3730,16 @@ const zh: Record<string, string> = {
 
   // ── Device lockdown — end-user blocked screen (CA-2 T15b / shared-widget §7) ──
   "device_lockdown.blocked.title": "此设备需要审批",
+  "device_lockdown.blocked.native_body": "您的组织要求先批准此设备。当前应用无法提交审批申请。",
+  "device_lockdown.blocked.copied": "已复制设备参考编号。",
+  "device_lockdown.blocked.checking": "正在检查访问权限…",
+  "device_lockdown.blocked.check_waiting": "访问仍受限。请在管理员批准此设备后重新检查。",
+  "device_lockdown.blocked.check_expired": "会话已过期。请重新登录以检查访问权限。",
+  "device_lockdown.blocked.check_failed": "无法检查访问权限，请稍后再试。",
+  "device_lockdown.blocked.choose_platform": "选择操作系统和安装包",
+  "device_lockdown.blocked.loading_packages": "正在加载安装包列表…",
+  "device_lockdown.blocked.packages_failed": "无法加载安装包列表。",
+  "device_lockdown.blocked.no_packages": "未找到适用的安装包，请联系支持团队获取应用。",
   "device_lockdown.blocked.body":
     "您的组织仅允许在已批准的设备上访问邮件。此设备尚未获批。",
   "device_lockdown.blocked.request": "申请审批",
@@ -3720,7 +3747,7 @@ const zh: Record<string, string> = {
   "device_lockdown.blocked.contact": "联系您的管理员",
   "device_lockdown.blocked.requested": "已申请审批——正在等待管理员处理。",
   "device_lockdown.blocked.requested_ack":
-    "我们已通知您的管理员——批准后您即可访问。",
+    "可在此重新检查访问权限，无需再次申请。",
   "device_lockdown.blocked.requesting": "正在申请…",
   "device_lockdown.blocked.request_error": "无法发送申请，请重试。",
   "device_lockdown.blocked.check_again": "重新检查",
@@ -3864,6 +3891,8 @@ const zh: Record<string, string> = {
   "blocked.contact_it": "联系 IT",
   "blocked.copy_id": "复制关联 ID",
   "blocked.copied": "已复制关联 ID",
+  "blocked.offline_contact": "请通过电话或常用的支持渠道联系管理员。",
+  "blocked.copy_manual": "复制失败，请选中编号并手动复制。",
   "blocked.quote_to_it": "请将此 ID 提供给 IT",
   "blocked.switch_user": "以其他用户身份登录",
   "blocked.generic": "请联系您的管理员。",

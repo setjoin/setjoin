@@ -2,14 +2,15 @@
 
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { user, logout } from '$lib/stores/auth';
-	import { jmapSession, effectiveCaps, loadSessionStore } from '$lib/stores/session';
+	import { authIdentity, authResolution, user, logout } from '$lib/stores/auth';
+	import { jmapSession, sessionResolved, effectiveCaps, loadSessionStore } from '$lib/stores/session';
+	import { captureMailOwner, mailLoginGeneration } from '$lib/offline/personalSession';
 	import { onMount } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { Button } from '$lib/components/ui';
 	import type { ComponentProps } from 'svelte';
-	import type { AppId } from '$lib/types/jmap';
-	import { RAIL_APPS } from '$lib/nav/navConfig';
+	import type { AppId, JmapSession } from '$lib/types/jmap';
+	import { GUEST_APPS, RAIL_APPS } from '$lib/nav/navConfig';
 	import { t } from '$lib/i18n';
 
 	type IconName = ComponentProps<typeof Icon>['name'];
@@ -37,18 +38,31 @@
 		meet: 'var(--app-meeting)',
 	};
 
-	// App visibility derives from the per-user effective-capabilities list
-	// (single source of truth shared with the rail, drawer, and command palette),
-	// not the coarser mailbox-only flag. Admin is gated separately on isAdmin.
-	let enabledApps = $derived($effectiveCaps.enabledApps);
-	const isEnabled = (id: AppId) => enabledApps.includes(id);
+	const owner = $derived($user ? authIdentity($user) : null);
+	const guest = $derived($user?.accountType === 'guest' || $jmapSession?.isGuest === true);
+	const currentSession = $derived.by(() => {
+		const doc = $jmapSession;
+		if (!doc || !$user) return null;
+		// Only the minimal guest document can omit the member's username.
+		if (doc.isGuest === true && $user.accountType === 'guest' && doc.username == null) return doc;
+		return doc.username && doc.username === $user.email ? doc : null;
+	});
 
-	// Tiles are driven off RAIL_APPS — the SAME list (and the SAME enabledApps
-	// gate) the rail/drawer/palette use — so this page can never drift behind
-	// them again (it previously hand-duplicated a stale 4-app subset). Admin
-	// stays a separate, hardcoded tile: it isn't part of RAIL_APPS (the rail
-	// exposes it as a set of sub-consoles, RAIL_ADMIN) and is gated on
-	// isAdmin, not enabledApps.
+	type Discovery = { owner: string; generation: number; previous: JmapSession | null; pending: boolean };
+	let request = $state.raw<Discovery | null>(null);
+	const currentRequest = $derived(
+		request && request.owner === owner && request.generation === $mailLoginGeneration ? request : null
+	);
+	const loading = $derived(currentRequest?.pending ?? (!$sessionResolved && !$jmapSession));
+	const confirmed = $derived.by(() => {
+		if (!currentSession || currentSession === currentRequest?.previous) return false;
+		const map = currentSession.effectiveCapabilities?.apps;
+		return !!map && typeof map === 'object' && !Array.isArray(map) &&
+			Object.values(map).every(value => typeof value === 'boolean');
+	});
+
+	// Use the same strict entitlement and guest intersection as the shell.
+	const isEnabled = (id: AppId) => $effectiveCaps.enabledApps.includes(id) && (!guest || GUEST_APPS.includes(id));
 	let apps = $derived<AppTile[]>([
 		...RAIL_APPS.map((a) => ({
 			id: a.id,
@@ -59,32 +73,46 @@
 			path: a.path,
 			show: isEnabled(a.id),
 		})),
-		{ id: 'admin', name: t('app.admin'), desc: t('apps.admin.desc'), icon: 'Shield', accent: 'var(--app-admin)', path: '/admin', show: $user?.isAdmin },
+		{ id: 'admin', name: t('app.admin'), desc: t('apps.admin.desc'), icon: 'Shield', accent: 'var(--app-admin)', path: '/admin', show: !guest && $user?.isAdmin === true },
 	]);
 
 	let visibleApps = $derived(apps.filter((a) => a.show));
 	let loggingOut = $state(false);
-	let logoutError = $state("");
+	let logoutError = $state(false);
 
-	let brandName = $derived($jmapSession?.branding?.name || 'SetJoin');
-	let brandLogoUrl = $derived($jmapSession?.branding?.logoUrl || '');
+	const brandName = $derived(currentSession?.branding?.name || 'SetJoin');
+	const brandLogoUrl = $derived(currentSession?.branding?.logoUrl || '');
+
+	async function readApps() {
+		if (!owner || currentRequest?.pending || loggingOut) return;
+		const attempt = { owner, generation: $mailLoginGeneration, previous: $jmapSession, pending: true };
+		request = attempt;
+		// The shared store settles even after a failed read. Only a new owned
+		// document can confirm an empty map or permit the independent admin tile.
+		await loadSessionStore();
+		if (request === attempt) request = { ...attempt, pending: false };
+	}
 
 	onMount(() => {
-		// Populate the shared session store (branding + effective capabilities)
-		// once; the rail/drawer/palette read from the same store.
-		if (!$jmapSession) void loadSessionStore();
+		// The shell starts discovery for its own authenticated resolution.
+		const shellReading = ($authResolution.state === 'authenticated' || $authResolution.state === 'offline-authorized-native') &&
+			authIdentity($authResolution.user) === owner;
+		if (!$jmapSession && !$sessionResolved && !shellReading) void readApps();
+		return () => { request = null; };
 	});
 
 	async function doLogout() {
 		if (loggingOut) return;
 		loggingOut = true;
-		logoutError = '';
+		logoutError = false;
+		const sameOwner = captureMailOwner();
 		try {
 			await logout();
-			goto('/');
+			if (sameOwner()) void goto('/');
 		} catch {
-			logoutError = t('apps.logout_error');
-			goto('/');
+			if (!sameOwner()) return;
+			logoutError = true;
+			void goto('/');
 		} finally {
 			loggingOut = false;
 		}
@@ -107,10 +135,10 @@
 		<div class="user-menu">
 			<span class="user-email">{$user?.email}</span>
 			<Button variant="secondary" size="sm" onclick={doLogout} disabled={loggingOut} icon={signOutIcon}>
-				{loggingOut ? 'Signing out…' : 'Sign out'}
+				{loggingOut ? t('common.signing_out') : t('security.sessions.signOut')}
 			</Button>
 			{#if logoutError}
-				<span class="logout-error">{logoutError}</span>
+				<span class="logout-error" role="alert">{t('apps.logout_error')}</span>
 			{/if}
 		</div>
 	</header>
@@ -118,7 +146,16 @@
 	<main class="apps-main">
 		<div class="apps-inner">
 			<h1 class="apps-title">{t('apps.title')}</h1>
-			{#if visibleApps.length === 0}
+			{#if loggingOut || loading}
+				<div class="empty-state" role="status">
+					{loggingOut ? t('common.signing_out') : t('apps.loading')}
+				</div>
+			{:else if !confirmed}
+				<div class="empty-state">
+					<div class="empty-state-title" role="alert">{t('apps.load_failed')}</div>
+					<Button variant="secondary" onclick={readApps}>{t('common.retry')}</Button>
+				</div>
+			{:else if visibleApps.length === 0}
 				<div class="empty-state">
 					<span class="empty-state-icon"><Icon name="LayoutGrid" size={28} /></span>
 					<div class="empty-state-title">{t('apps.empty')}</div>
@@ -151,6 +188,7 @@
 	/* ---- header ---- */
 	.apps-header {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-4);
@@ -162,6 +200,9 @@
 
 	.brand {
 		display: flex;
+		min-width: 0;
+		flex-wrap: wrap;
+		overflow-wrap: anywhere;
 		align-items: center;
 		gap: var(--space-2);
 		font-family: var(--font-sans);
@@ -185,6 +226,8 @@
 	.brand-logo {
 		height: 30px;
 		width: auto;
+		max-width: 100%;
+		object-fit: contain;
 	}
 
 	.brand-name {
@@ -195,7 +238,7 @@
 		font-family: "Noto Sans SC", var(--font-sans);
 		font-size: var(--text-xs);
 		font-weight: var(--weight-regular);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		letter-spacing: 0.08em;
 		padding-left: var(--space-1);
 		border-left: 1px solid var(--border-default);
@@ -203,19 +246,22 @@
 
 	.user-menu {
 		display: flex;
+		flex-wrap: wrap;
+		min-width: 0;
+		overflow-wrap: anywhere;
 		align-items: center;
 		gap: var(--space-3);
 	}
 
 	.user-email {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.logout-error {
 		color: var(--danger);
 		font-size: var(--text-xs);
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 
 	/* ---- main ---- */
@@ -228,6 +274,8 @@
 
 	.apps-inner {
 		width: 100%;
+		min-width: 0;
+		overflow-wrap: anywhere;
 		max-width: 840px;
 	}
 
@@ -307,7 +355,7 @@
 	.app-desc {
 		font-size: var(--text-xs);
 		line-height: var(--leading-normal);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	/* ---- empty state ---- */
@@ -331,7 +379,7 @@
 		height: 56px;
 		border-radius: var(--radius-full);
 		background: var(--surface-sunken);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin-bottom: var(--space-1);
 	}
 
@@ -343,13 +391,21 @@
 
 	.empty-state-desc {
 		font-size: var(--text-md);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		max-width: 36ch;
 	}
 
 	/* ---- mobile ---- */
+	@media (max-width: 767px), (pointer: coarse) {
+		.apps-page :global(.sj-btn) {
+			min-width: 44px;
+			min-height: 44px;
+		}
+	}
+
 	@media (max-width: 640px) {
 		.apps-header {
+			position: static;
 			padding: var(--space-2) var(--space-4);
 		}
 
@@ -362,7 +418,7 @@
 		}
 
 		.apps-grid {
-			grid-template-columns: repeat(2, 1fr);
+			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: var(--space-3);
 		}
 
@@ -370,9 +426,13 @@
 			padding: var(--space-4) var(--space-3);
 		}
 
-		.brand-tagline,
-		.user-email {
-			display: none;
+		.user-menu {
+			width: 100%;
+			justify-content: space-between;
 		}
+	}
+
+	@media (forced-colors: active) {
+		.app-tile:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 	}
 </style>

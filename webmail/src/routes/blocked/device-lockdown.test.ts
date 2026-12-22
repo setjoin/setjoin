@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import { blockedCopy } from '$lib/blocked';
 import { jmapSession } from '$lib/stores/session';
 
@@ -93,6 +94,54 @@ describe('device-lockdown recovery workflows', () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
+	it('cancels a pending platform choice, restores focus and ignores its delayed response', async () => {
+		const pending = Promise.withResolvers<Response>();
+		const read = vi.fn().mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(Response.json({ platforms: [], versions: {} }));
+		vi.stubGlobal('fetch', read);
+		render(Page);
+		const install = screen.getByTestId('blocked-install-btn');
+		install.click();
+		install.click();
+		await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+		expect(install).toBeDisabled();
+		expect(screen.getByRole('heading', { level: 2 })).toHaveFocus();
+		expect(screen.getByRole('status')).toHaveTextContent(/loading/i);
+		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+		expect(read.mock.calls[0][1].signal.aborted).toBe(true);
+		expect(install).toHaveFocus();
+		await fireEvent.click(install);
+		expect(await screen.findByText(/no .*packages/i)).toBeVisible();
+		pending.resolve(Response.json(manifest));
+		await pending.promise;
+		await tick();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(screen.getByText(/no .*packages/i)).toBeVisible();
+		expect(read).toHaveBeenCalledTimes(2);
+	});
+
+	it('rejects a malformed manifest and limits retry results to recognized slugs and formats', async () => {
+		const windows = manifest.platforms[0];
+		const read = vi.fn()
+			.mockResolvedValueOnce(Response.json({ platforms: [{}], versions: {} }))
+			.mockResolvedValueOnce(Response.json({ versions: {}, platforms: [
+				{ ...windows, store_url: 'https://mirror.invalid/download', name: 'Not a platform' },
+				windows,
+				{ ...windows, slug: 'other-platform' },
+				{ ...windows, slug: 'macos-arm64' }
+			] }));
+		vi.stubGlobal('fetch', read);
+		render(Page);
+		await fireEvent.click(screen.getByTestId('blocked-install-btn'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/packages/i);
+		expect(screen.queryByRole('link')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		const link = await screen.findByRole('link', { name: /Windows.*x64.*msi/ });
+		expect(link).toHaveAttribute('href', '/downloads/windows-x86_64');
+		expect(screen.getAllByRole('link')).toHaveLength(1);
+		expect(read).toHaveBeenCalledTimes(2);
+	});
+
 	it('does not turn an invalid support value into an anchor', () => {
 		jmapSession.set({ helpEmail: 'not an address', username: '' } as never);
 		render(Page);
@@ -155,6 +204,53 @@ describe('device-lockdown recovery workflows', () => {
 		await fireEvent.click(screen.getByTestId('blocked-check-again'));
 		await waitFor(() => expect(screen.getByTestId('blocked-requested-badge')).toBeInTheDocument());
 		expect(nav.goto).not.toHaveBeenCalled();
+	});
+
+	it('submits a single supported request and keeps expired, restricted and failed checks distinct', async () => {
+		approvalFixture();
+		const pending = Promise.withResolvers<Response>();
+		const read = vi.fn().mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce(new Response(null, { status: 401 }))
+			.mockResolvedValueOnce(new Response(null, { status: 403 }))
+			.mockRejectedValueOnce(new Error('offline'));
+		vi.stubGlobal('fetch', read);
+		render(Page);
+		const request = screen.getByTestId('blocked-request-btn');
+		request.click();
+		request.click();
+		await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+		expect(request).toBeDisabled();
+		pending.resolve(new Response(null, { status: 204 }));
+		const check = await screen.findByTestId('blocked-check-again');
+		for (const expected of [/session has expired/i, /still restricted/i, /could not check/i]) {
+			await fireEvent.click(check);
+			expect(await screen.findByText(expected)).toBeVisible();
+			expect(screen.getByTestId('blocked-requested-badge')).toBeVisible();
+			expect(screen.queryByTestId('blocked-request-btn')).toBeNull();
+			expect(nav.goto).not.toHaveBeenCalled();
+		}
+		expect(read.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+		expect(read).toHaveBeenCalledTimes(4);
+	});
+
+	it('discards a late clipboard acknowledgement when the policy reference changes', async () => {
+		const pending = Promise.withResolvers<void>();
+		const writeText = vi.fn().mockReturnValueOnce(pending.promise);
+		vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+		const block = { decision: 'block', mode: 'hard', reason: 'Policy', correlation_id: 'first', remediation: '' };
+		const { rerender } = render(Page, { props: { block } });
+		const copy = screen.getByLabelText(/copy/i);
+		copy.click();
+		copy.click();
+		await tick();
+		expect(writeText).toHaveBeenCalledExactlyOnceWith('first');
+		await rerender({ block: { ...block, correlation_id: 'second' } });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.getByText('second')).toBeVisible();
+		expect(screen.queryByText(/copied/i)).toBeNull();
+		expect(screen.getByLabelText(/copy/i)).toBeEnabled();
 	});
 
 	it('keeps manual copying available if the clipboard rejects a policy or device reference', async () => {

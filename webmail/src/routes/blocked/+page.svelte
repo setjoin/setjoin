@@ -15,7 +15,7 @@
 -->
 <svelte:options runes={true} />
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
@@ -23,7 +23,7 @@
 	import { Button, Spinner } from '$lib/components/ui';
 	import { isNative } from '$lib/native';
 	import { attachDeviceProofHeaders } from '$lib/native/deviceProof';
-	import { blockedCopy } from '$lib/blocked';
+	import { blockedCopy, installationOptions, supportMailbox } from '$lib/blocked';
 	import { jmapSession } from '$lib/stores/session';
 	import Icon from '$lib/components/Icon.svelte';
 
@@ -46,16 +46,7 @@
 	const native = $derived(isNative());
 	const copy = $derived(blockedCopy(native));
 
-	// Admin contact email: from org system_config (help_email) via JMAP session.
-	// Falls back to admin@{org-domain} derived from the session username — always
-	// uses the org's mail domain, never window.location.hostname.
-	const contactEmail = $derived.by(() => {
-		const s = $jmapSession;
-		if (s?.helpEmail) return s.helpEmail;
-		const u = s?.username ?? '';
-		const at = u.indexOf('@');
-		return at >= 0 ? 'admin@' + u.slice(at + 1) : '';
-	});
+	const contactEmail = $derived(supportMailbox($jmapSession?.helpEmail, $jmapSession?.username));
 
 	// CA-3b: policy block state machine.
 	// Normalise mode: unknown mode → 'hard' (safest fallback).
@@ -65,100 +56,144 @@
 		block && KNOWN_MODES.includes(block.mode as PolicyMode) ? (block.mode as PolicyMode) : 'hard'
 	);
 
-	let policyLiveMsg = $state('');
-	let idCopied = $state(false);
+	const approvalAvailable = $derived(!block && native && copy.actions.some(a => a.id === 'request_approval'));
+	let phase = $state<'idle' | 'requested' | 'error'>('idle');
+	let isLoading = $state(false);
+	let checkResult = $state<'waiting' | 'expired' | 'failed' | null>(null);
+	let h1El: HTMLHeadingElement | undefined = $state(undefined);
+	let active = false;
 
-	async function copyCorrelationId() {
-		if (!block?.correlation_id) return;
+	const reference = $derived({ value: block ? block.correlation_id : ref });
+	type CopyNotice = { target: typeof reference; result: 'pending' | 'copied' | 'manual' };
+	let notice = $state.raw<CopyNotice | null>(null);
+	const copyResult = $derived(notice?.target === reference ? notice.result : null);
+
+	async function copyReference() {
+		const target = reference;
+		if (!target.value || copyResult === 'pending') return;
+		notice = { target, result: 'pending' };
 		try {
-			await navigator.clipboard.writeText(block.correlation_id);
-			idCopied = true;
-			policyLiveMsg = t('blocked.copied');
-			setTimeout(() => { idCopied = false; }, 1500);
-		} catch { /* clipboard unavailable */ }
+			await navigator.clipboard.writeText(target.value);
+			if (active && target === reference) notice = { target, result: 'copied' };
+		} catch {
+			if (active && target === reference) notice = { target, result: 'manual' };
+		}
 	}
 
-	// Device lockdown state (CA-2, unrelated to block prop)
-	type BlockPhase = 'idle' | 'requested' | 'error';
-	let phase = $state<BlockPhase>('idle');
-	// ponytail: separate isLoading from phase so TypeScript doesn't flag impossible
-	// comparisons inside phase-narrowed blocks, and so 'requested' UI stays visible
-	// during handleCheckAgain (we only need spinner on the check button, not a phase swap).
-	let isLoading = $state(false);
-	let errorMsg = $state('');
-	// aria-live region text — updated on phase change so screen readers announce.
-	let liveMsg = $state('');
-
-	let h1El: HTMLHeadingElement | undefined = $state(undefined);
+	let downloadState = $state<'closed' | 'loading' | 'ready' | 'failed'>('closed');
+	let options = $state<ReturnType<typeof installationOptions>>([]);
+	let manifestRequest: AbortController | undefined;
+	let installButton: HTMLButtonElement | undefined;
+	let downloadHeading: HTMLHeadingElement | undefined = $state(undefined);
 
 	onMount(() => {
-		// Move focus to h1 so screen readers announce the lockout state (not a silent swap).
+		active = true;
 		h1El?.focus();
+		return () => {
+			active = false;
+			manifestRequest?.abort();
+		};
 	});
 
-	// ponytail: POST /device/self-enroll — user-facing enrollment. Endpoint to be
-	// wired in a follow-up task; the error state handles a missing endpoint cleanly.
+	async function closeDownloads() {
+		manifestRequest?.abort();
+		downloadState = 'closed';
+		options = [];
+		await tick();
+		if (active) installButton?.focus();
+	}
+
+	async function loadDownloads() {
+		if (block || native || downloadState === 'loading') return;
+		const request = new AbortController();
+		manifestRequest = request;
+		downloadState = 'loading';
+		await tick();
+		if (request.signal.aborted) return;
+		downloadHeading?.focus();
+		try {
+			const response = await httpRequest('/downloads', {
+				loginRedirect: null,
+				mode: 'same-origin',
+				redirect: 'error',
+				signal: request.signal
+			});
+			if (request.signal.aborted) return;
+			const manifest: unknown = await response.json();
+			if (request.signal.aborted) return;
+			options = installationOptions(manifest);
+			downloadState = 'ready';
+		} catch {
+			if (!request.signal.aborted) downloadState = 'failed';
+		}
+	}
+
+	function toggleDownloads(event: MouseEvent) {
+		if (downloadState === 'loading') return;
+		installButton = event.currentTarget as HTMLButtonElement;
+		if (downloadState === 'closed') void loadDownloads();
+		else void closeDownloads();
+	}
+
+	// Only an explicitly offered approval action can start this flow. Current
+	// production hosts offer administrator help instead.
 	async function handleRequestApproval() {
-		if (isLoading) return;
+		if (!approvalAvailable || isLoading || phase === 'requested') return;
 		isLoading = true;
-		errorMsg = '';
-		liveMsg = '';
 		try {
 			const headers = new Headers({ 'Content-Type': 'application/json' });
 			await attachDeviceProofHeaders(headers);
+			if (!active || !approvalAvailable) return;
 			await httpRequest('/api/device/self-enroll', {
 				method: 'POST',
 				headers,
 				loginRedirect: null,
 			});
-			phase = 'requested';
-			liveMsg = t('device_lockdown.blocked.requested');
+			if (active && approvalAvailable) phase = 'requested';
 		} catch {
-			errorMsg = t('device_lockdown.blocked.request_error');
-			phase = 'error';
-			liveMsg = errorMsg;
+			if (active && approvalAvailable) phase = 'error';
 		} finally {
 			isLoading = false;
 		}
 	}
 
 	async function handleCheckAgain() {
-		if (isLoading) return;
+		if (!approvalAvailable || phase !== 'requested' || isLoading) return;
 		isLoading = true;
-		liveMsg = '';
+		checkResult = null;
 		try {
 			const res = await httpRequest('/.well-known/jmap', {
 				loginRedirect: null,
 				allowStatuses: [401, 403],
 			});
+			if (!active || !approvalAvailable) return;
 			if (res.ok) {
-				// Device approved — return to inbox.
-				goto('/inbox', { replaceState: true });
+				// The existing route still decides admission after this liveness read.
+				void goto('/inbox', { replaceState: true });
 			} else {
-				// Still blocked — stay on requested state.
-				liveMsg = t('device_lockdown.blocked.requested');
+				checkResult = res.status === 401 ? 'expired' : 'waiting';
 			}
 		} catch {
-			// Network error — stay in requested state
+			if (active && approvalAvailable) checkResult = 'failed';
 		} finally {
 			isLoading = false;
 		}
 	}
-
-	async function copyRef() {
-		if (!ref) return;
-		try {
-			await navigator.clipboard.writeText(ref);
-		} catch { /* clipboard not available in this context */ }
-	}
 </script>
+
+{#snippet copyNotice()}
+	<div class="bl-copy-notice" aria-live="polite" aria-atomic="true">
+		{#if copyResult === 'copied'}
+			{block ? t('blocked.copied') : t('device_lockdown.blocked.copied')}
+		{:else if copyResult === 'manual'}
+			{t('blocked.copy_manual')}
+		{/if}
+	</div>
+{/snippet}
 
 {#if block}
 	<!-- ── CA-3b policy-block view (Design Task A) ── -->
 	<main class="bl-page">
-		<!-- aria-live for copy + state announcements -->
-		<div class="sr-only" aria-live="polite" aria-atomic="true">{policyLiveMsg}</div>
-
 		<div class="bl-col">
 			<img class="bl-wordmark" src="/brand/logo-wordmark.svg" width="120" height="28" alt="setjoin" />
 
@@ -199,13 +234,12 @@
 							<Button variant="primary" size="lg" class="bl-btn-full" onclick={() => goto('/inbox')}>
 								{t('blocked.verify')}
 							</Button>
-						{:else}
-							<a
-								class="bl-contact-link"
-								href={contactEmail ? 'mailto:' + contactEmail : undefined}
-							>
+						{:else if contactEmail}
+							<a class="bl-contact-link" href={'mailto:' + contactEmail}>
 								{t('blocked.contact_it')}
 							</a>
+						{:else}
+							<p class="bl-body">{t('blocked.offline_contact')}</p>
 						{/if}
 					</div>
 
@@ -216,15 +250,17 @@
 							<button
 								class="bl-copy-btn"
 								aria-label={t('blocked.copy_id')}
-								onclick={copyCorrelationId}
+								onclick={copyReference}
+								disabled={copyResult === 'pending'}
 							>
-								{#if idCopied}
+								{#if copyResult === 'copied'}
 									<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
 								{:else}
 									<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
 								{/if}
 							</button>
 						</div>
+						{@render copyNotice()}
 						<p class="bl-quote-hint">{t('blocked.quote_to_it')}</p>
 					{/if}
 
@@ -236,7 +272,7 @@
 	</main>
 {:else}
 	<!-- ── CA-2 device lockdown view (existing) ── -->
-<div class="bl-page" data-testid="blocked-page">
+<main class="bl-page" data-testid="blocked-page">
 	<div class="bl-col">
 		<!-- Brand mark (login-screen visual family) -->
 		<img
@@ -253,7 +289,7 @@
 				<Icon name="ShieldAlert" size={40} strokeWidth={1.5} color="var(--warning-fg)" />
 			</div>
 
-			<main>
+			<div class="bl-intro">
 				<h1
 					bind:this={h1El}
 					tabindex="-1"
@@ -266,25 +302,20 @@
 				<p class="bl-body" data-testid="blocked-body">{t(copy.bodyKey)}</p>
 
 				<!-- Requested sub-state: success body addition -->
-				{#if phase === 'requested' && native}
+				{#if phase === 'requested' && approvalAvailable}
 					<p class="bl-body bl-ack" data-testid="blocked-ack">
 						{t('device_lockdown.blocked.requested_ack')}
 					</p>
 				{/if}
-			</main>
-
-			<!-- aria-live region: announces requested / error state changes to screen readers -->
-			<div aria-live="polite" aria-atomic="true" class="bl-live-region">
-				{liveMsg}
 			</div>
 
 			<!-- Recovery actions -->
 			<div class="bl-actions" data-testid="blocked-actions">
 				{#each copy.actions as action (action.id)}
-					{#if action.id === 'request_approval'}
+					{#if action.id === 'request_approval' && approvalAvailable}
 						{#if phase === 'requested'}
 							<!-- Waiting state: show the requested badge + Check again -->
-							<div class="bl-requested-badge" data-testid="blocked-requested-badge">
+							<div class="bl-requested-badge" role="status" data-testid="blocked-requested-badge">
 								<Icon name="Clock" size={16} strokeWidth={1.75} color="var(--text-secondary)" aria-hidden="true" />
 								<span>{t('device_lockdown.blocked.requested')}</span>
 							</div>
@@ -297,11 +328,14 @@
 								data-testid="blocked-check-again"
 							>
 								{#if isLoading}
-									<Spinner size={16} />&nbsp;{t('device_lockdown.blocked.requesting')}
+									<Spinner size={16} label={t('device_lockdown.blocked.checking')} />&nbsp;{t('device_lockdown.blocked.checking')}
 								{:else}
 									{t('device_lockdown.blocked.check_again')}
 								{/if}
 							</Button>
+							{#if checkResult}
+								<p class="bl-body" role="status">{t(`device_lockdown.blocked.check_${checkResult}`)}</p>
+							{/if}
 						{:else}
 							<!-- First-time / error: primary request-approval CTA -->
 							<Button
@@ -313,36 +347,66 @@
 								data-testid="blocked-request-btn"
 							>
 								{#if isLoading}
-									<Spinner size={16} />&nbsp;{t('device_lockdown.blocked.requesting')}
+									<Spinner size={16} label={t('device_lockdown.blocked.requesting')} />&nbsp;{t('device_lockdown.blocked.requesting')}
 								{:else}
 									{t(action.labelKey)}
 								{/if}
 							</Button>
 						{/if}
-					{:else if action.id === 'install_app'}
+					{:else if action.id === 'install_app' && !native}
 						<Button
 							variant={action.primary ? 'primary' : 'secondary'}
 							size="lg"
 							class="bl-btn-full"
-							onclick={() => { window.open('/downloads', '_blank'); }}
+							onclick={toggleDownloads}
+							aria-expanded={downloadState !== 'closed'}
+							aria-controls={downloadState !== 'closed' ? 'install-options' : undefined}
+							disabled={downloadState === 'loading'}
 							data-testid="blocked-install-btn"
 						>
 							{t(action.labelKey)}
 						</Button>
+						{#if downloadState !== 'closed'}
+							<section id="install-options" aria-labelledby="install-heading">
+								<h2 id="install-heading" tabindex="-1" bind:this={downloadHeading}>
+									{t('device_lockdown.blocked.choose_platform')}
+								</h2>
+								{#if downloadState === 'loading'}
+									<p role="status">{t('device_lockdown.blocked.loading_packages')}</p>
+								{:else if downloadState === 'failed'}
+									<p role="alert">{t('device_lockdown.blocked.packages_failed')}</p>
+									<Button variant="secondary" onclick={loadDownloads}>{t('common.retry')}</Button>
+								{:else if options.length === 0}
+									<p role="status">{t('device_lockdown.blocked.no_packages')}</p>
+								{:else}
+									<ul data-sveltekit-preload-data="off">
+										{#each options as option (option.slug)}
+											<li>
+												<a href={'/downloads/' + option.slug} data-sveltekit-reload>
+													<span>{option.label}</span>
+													<span class="bl-package-ext">.{option.ext}</span>
+												</a>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+								<Button variant="ghost" onclick={closeDownloads}>{t('common.back')}</Button>
+							</section>
+						{/if}
 					{:else if action.id === 'contact_admin'}
-						<a
-							class="bl-contact-link"
-							href={contactEmail ? 'mailto:' + contactEmail : undefined}
-							data-testid="blocked-contact-link"
-						>
-							{t(action.labelKey)}
-						</a>
+						{#if contactEmail}
+							<a class="bl-contact-link" href={'mailto:' + contactEmail} data-testid="blocked-contact-link">
+								{t(action.labelKey)}
+							</a>
+						{:else}
+							<p class="bl-body">{t('blocked.offline_contact')}</p>
+						{/if}
 					{/if}
 				{/each}
 
-				{#if phase === 'error'}
+				{#if phase === 'error' && approvalAvailable}
 					<div class="bl-error" role="alert" data-testid="blocked-error">
-						{errorMsg}
+						{t('device_lockdown.blocked.request_error')}
 					</div>
 				{/if}
 			</div>
@@ -354,22 +418,25 @@
 					<button
 						class="bl-copy-btn"
 						aria-label={t('device_lockdown.blocked.copy_ref_aria', { ref })}
-						onclick={copyRef}
+						onclick={copyReference}
+						disabled={copyResult === 'pending'}
 						data-testid="blocked-copy-ref"
 					>
 						<Icon name="Copy" size={14} strokeWidth={1.75} aria-hidden="true" />
 					</button>
 				</div>
+				{@render copyNotice()}
 			{/if}
 		</div>
 	</div>
-</div>
+</main>
 {/if}
 
 <style>
 	/* ── Page ── */
 	.bl-page {
 		min-height: 100%;
+		overflow-wrap: anywhere;
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -379,6 +446,7 @@
 
 	.bl-col {
 		width: min(400px, 100%);
+		min-width: 0;
 		display: flex;
 		flex-direction: column;
 		gap: 20px;
@@ -415,6 +483,7 @@
 
 	/* ── Card ── */
 	.bl-card {
+		min-width: 0;
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-lg);
@@ -456,14 +525,62 @@
 		color: var(--text-secondary);
 	}
 
-	/* ── aria-live ── */
-	.bl-live-region {
+	.bl-intro,
+	#install-options {
+		display: grid;
+		gap: var(--space-3);
+	}
+
+	#install-options {
+		min-width: 0;
+		padding: var(--space-3) 0;
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+	}
+
+	#install-heading {
+		margin: 0;
+		font-size: var(--text-md);
+		color: var(--text-primary);
+	}
+
+	#install-options p,
+	#install-options ul {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	#install-options a {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-1);
+		min-height: 44px;
+		padding: var(--space-2);
+		border-radius: var(--radius-sm);
+		color: var(--link);
+		text-decoration: underline;
+		text-underline-offset: 0.18em;
+	}
+
+	#install-options a:hover {
+		background: var(--surface-hover);
+	}
+
+	.bl-package-ext {
+		font-family: var(--font-mono);
+	}
+
+	.bl-copy-notice {
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+		text-align: center;
+	}
+
+	.bl-copy-notice:empty {
 		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
-		white-space: nowrap;
 	}
 
 	/* ── Requested badge ── */
@@ -485,8 +602,15 @@
 	}
 
 	/* Full-width buttons for touch / mobile */
-	:global(.bl-btn-full) {
+	.bl-actions :global(.bl-btn-full) {
 		width: 100%;
+	}
+
+	.bl-page :global(.sj-btn) {
+		height: auto;
+		min-height: 44px;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 
 	/* ── Error ── */
@@ -503,7 +627,7 @@
 	.bl-contact-link {
 		text-align: center;
 		font-size: var(--text-sm);
-		color: var(--text-accent);
+		color: var(--link);
 		text-decoration: none;
 		padding: 4px 0;
 		min-height: 44px;
@@ -526,19 +650,22 @@
 	}
 
 	.bl-ref-text {
+		min-width: 0;
+		user-select: text;
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-family: var(--font-mono, monospace);
 	}
 
 	.bl-copy-btn {
 		display: inline-flex;
+		flex-shrink: 0;
 		align-items: center;
 		border: none;
 		background: none;
 		padding: 4px;
 		cursor: pointer;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		border-radius: var(--radius-sm);
 		min-height: 44px;
 		min-width: 44px;
@@ -556,14 +683,6 @@
 	}
 
 	/* ── CA-3b policy block additions ── */
-	.sr-only {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
-		white-space: nowrap;
-	}
 
 	/* report-only: info banner, not a wall */
 	.bl-report-banner {
@@ -608,6 +727,8 @@
 	}
 
 	.bl-id-chip {
+		min-width: 0;
+		user-select: text;
 		font-family: var(--font-mono, monospace);
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
@@ -617,7 +738,7 @@
 
 	.bl-quote-hint {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: 0;
 		text-align: center;
 	}
@@ -636,9 +757,32 @@
 	.bl-switch-link:hover { text-decoration: underline; }
 	.bl-switch-link:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 
+	.bl-contact-link:focus-visible,
+	#install-options a:focus-visible,
+	#install-heading:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+
 	@media (prefers-reduced-motion: reduce) {
 		.bl-report-banner {
 			animation: none;
+		}
+	}
+
+	@media (max-width: 480px) {
+		.bl-page { padding: var(--space-3); }
+		.bl-card { padding: var(--space-4); }
+	}
+
+	@media (forced-colors: active) {
+		.bl-copy-btn:focus-visible,
+		.bl-contact-link:focus-visible,
+		.bl-switch-link:focus-visible,
+		#install-options a:focus-visible,
+		#install-heading:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
 		}
 	}
 </style>
