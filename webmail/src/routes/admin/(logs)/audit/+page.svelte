@@ -2,6 +2,7 @@
 
 <script lang='ts'>
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		Table, Card, Button, Pagination,
 		EmptyState, ListSkeleton, Spinner, Tooltip, type TableColumn,
@@ -44,6 +45,8 @@
 	interface PreparedExport {
 		blob: Blob;
 		filename: string;
+		generation: number;
+		identity: string;
 	}
 
 	function tr(key: string, fallback: string, params?: CopyParams): string {
@@ -156,6 +159,10 @@
 		$user?.userId ?? '',
 		$user?.email ?? '',
 	].join('|'));
+	const exportIdentity = $derived([
+		readKey,
+		$adminPermissions.includes('audit.export'),
+	].join('|'));
 
 	// ── list state ────────────────────────────────────────────────────────
 	let items = $state<AuditEntry[]>([]);
@@ -231,7 +238,7 @@
 
 	const verifyRange = $derived.by((): { fromId: number; toId: number } | null => {
 		if (items.length === 0) return null;
-		const seen = new Set<number>();
+		const seen = new SvelteSet<number>();
 		let fromId = Number.POSITIVE_INFINITY;
 		let toId = 0;
 		for (const item of items) {
@@ -495,6 +502,7 @@
 
 	async function prepareExport(): Promise<void> {
 		if (!exportDialogOpen || !canExport || exportPreparing) return;
+		const identity = exportIdentity;
 		const token = ++exportGeneration;
 		exportPreparing = true;
 		exportError = '';
@@ -503,7 +511,12 @@
 		exportRecordCount = null;
 		try {
 			const blob = await exportAuditCSV();
-			if (token !== exportGeneration || !exportDialogOpen || !canExport) return;
+			if (
+				token !== exportGeneration ||
+				!exportDialogOpen ||
+				!canExport ||
+				exportIdentity !== identity
+			) return;
 			if (!isAuditCsvMediaType(blob.type)) {
 				exportPreparing = false;
 				exportError = tr(
@@ -514,7 +527,12 @@
 				return;
 			}
 			const text = await blob.text();
-			if (token !== exportGeneration || !exportDialogOpen || !canExport) return;
+			if (
+				token !== exportGeneration ||
+				!exportDialogOpen ||
+				!canExport ||
+				exportIdentity !== identity
+			) return;
 			const parsedCsv = parseAuditCsv(text);
 			if (!parsedCsv.ok) {
 				exportPreparing = false;
@@ -525,11 +543,16 @@
 				exportRetryable = true;
 				return;
 			}
-			exportPrepared = { blob, filename: 'audit-log.csv' };
+			exportPrepared = { blob, filename: 'audit-log.csv', generation: token, identity };
 			exportRecordCount = parsedCsv.recordCount;
 			exportPreparing = false;
 		} catch (e) {
-			if (token !== exportGeneration || !exportDialogOpen || !canExport) return;
+			if (
+				token !== exportGeneration ||
+				!exportDialogOpen ||
+				!canExport ||
+				exportIdentity !== identity
+			) return;
 			exportPreparing = false;
 			exportPrepared = null;
 			exportRecordCount = null;
@@ -549,8 +572,13 @@
 	}
 
 	function downloadPreparedExport() {
-		if (!canExport || exportPrepared === null) return;
 		const prepared = exportPrepared;
+		if (!canExport || prepared === null) return;
+		if (prepared.generation !== exportGeneration || prepared.identity !== exportIdentity) {
+			exportPrepared = null;
+			exportRecordCount = null;
+			return;
+		}
 		exportPrepared = null;
 		downloadBlob(prepared.blob, prepared.filename);
 		void closeExportDialog(true);
@@ -1088,8 +1116,8 @@
 		display: flex;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: 16px;
-		margin-bottom: 16px;
+		gap: var(--space-4);
+		margin-bottom: var(--space-4);
 		flex-wrap: wrap;
 	}
 
@@ -1104,7 +1132,7 @@
 		font-weight: var(--weight-semibold);
 		letter-spacing: var(--tracking-heading);
 		color: var(--text-primary);
-		margin: 0 0 4px;
+		margin: 0 0 var(--space-1);
 	}
 
 	.page-desc {
@@ -1117,22 +1145,16 @@
 
 	.page-header-actions {
 		display: flex;
-		gap: 8px;
+		gap: var(--space-2);
 		flex-shrink: 0;
 	}
 
 	.filter-bar {
 		display: flex;
 		align-items: center;
-		gap: 12px;
-		margin-bottom: 12px;
+		gap: var(--space-3);
+		margin-bottom: var(--space-3);
 		flex-wrap: wrap;
-	}
-
-	.filter-input-wrap {
-		flex: 1 1 200px;
-		max-width: 320px;
-		min-width: 160px;
 	}
 
 	/* ── verify banners ──────────────────────────────────────────── */
@@ -1140,12 +1162,12 @@
 	.verify-banner {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		padding: 10px 14px;
+		gap: calc(var(--space-2) + var(--space-0-5));
+		padding: calc(var(--space-2) + var(--space-0-5)) calc(var(--space-3) + var(--space-0-5));
 		border-radius: var(--radius-md);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
-		margin-bottom: 10px;
+		margin-bottom: calc(var(--space-2) + var(--space-0-5));
 		border: 1px solid transparent;
 	}
 
@@ -1167,22 +1189,14 @@
 		border-color: var(--danger-solid);
 		justify-content: space-between;
 		flex-wrap: wrap;
-		gap: 8px;
+		gap: var(--space-2);
 	}
 
 	.verify-banner__body {
 		display: flex;
 		align-items: flex-start;
-		gap: 10px;
+		gap: calc(var(--space-2) + var(--space-0-5));
 		flex: 1;
-	}
-
-	.verify-banner__what {
-		display: inline-flex;
-		align-items: center;
-		cursor: help;
-		margin-left: 4px;
-		opacity: 0.7;
 	}
 
 	/* ── validity column ─────────────────────────────────────────── */
@@ -1191,8 +1205,10 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 22px;
-		height: 22px;
+		width: calc(var(--space-5) + var(--space-0-5));
+		height: calc(var(--space-5) + var(--space-0-5));
+		min-width: var(--space-8);
+		min-height: var(--space-8);
 		border-radius: var(--radius-xs);
 		cursor: default;
 	}
@@ -1219,7 +1235,7 @@
 		background: var(--surface-sunken);
 		border: 1px solid var(--border-subtle);
 		border-radius: var(--radius-xs);
-		padding: 1px 5px;
+		padding: 1px calc(var(--space-1) + 1px);
 		color: var(--text-secondary);
 		white-space: nowrap;
 	}
@@ -1234,8 +1250,8 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		gap: 12px;
-		padding: 48px 16px;
+		gap: var(--space-3);
+		padding: var(--space-12) var(--space-4);
 		color: var(--text-secondary);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
@@ -1259,8 +1275,8 @@
 		flex-direction: column;
 		gap: var(--space-1);
 		flex: 1 1 200px;
-		max-width: 320px;
-		min-width: 160px;
+		max-width: calc(8 * var(--space-10));
+		min-width: calc(4 * var(--space-10));
 	}
 
 	.filter-label {
@@ -1292,7 +1308,7 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
 		color: var(--text-tertiary);
-		margin: 0 0 12px;
+		margin: 0 0 var(--space-3);
 	}
 
 	.export-trigger-wrap {
@@ -1300,9 +1316,8 @@
 	}
 
 	.audit-error--inline {
-		padding: 16px;
-		flex-direction: row;
-		flex-wrap: wrap;
+		padding: var(--space-4);
+		flex-flow: row wrap;
 		text-align: left;
 		justify-content: flex-start;
 	}
@@ -1315,14 +1330,14 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
-		margin: 0 0 10px;
+		margin: 0 0 calc(var(--space-2) + var(--space-0-5));
 		line-height: var(--leading-normal);
 	}
 
 	.verify-actions {
 		display: flex;
 		justify-content: flex-end;
-		margin-bottom: 10px;
+		margin-bottom: calc(var(--space-2) + var(--space-0-5));
 	}
 
 	.not-verified {
@@ -1364,7 +1379,7 @@
 	}
 
 	.change-value {
-		margin: 4px 0 0;
+		margin: var(--space-1) 0 0;
 		padding: var(--space-2);
 		background: var(--surface-sunken);
 		border: 1px solid var(--border-subtle);
@@ -1390,11 +1405,6 @@
 		color: var(--danger-fg);
 	}
 
-	.validity-cell {
-		min-width: 32px;
-		min-height: 32px;
-	}
-
 	@media (max-width: 640px) {
 		.page-header-actions {
 			flex-wrap: wrap;
@@ -1414,28 +1424,28 @@
 	/* ── policy editor ───────────────────────────────────────────── */
 
 	.policy-editor-wrap {
-		margin-top: 24px;
+		margin-top: var(--space-6);
 	}
 
 	.policy-editor-summary {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-secondary);
 		cursor: pointer;
-		padding: 6px 0;
+		padding: calc(var(--space-1) + var(--space-0-5)) 0;
 		list-style: none;
 		user-select: none;
-		margin-bottom: 8px;
+		margin-bottom: var(--space-2);
 	}
 
 	.policy-editor-summary::-webkit-details-marker { display: none; }
 
 	.policy-loading {
-		padding: 24px;
+		padding: var(--space-6);
 		display: flex;
 		justify-content: center;
 	}
@@ -1443,14 +1453,14 @@
 	.policy-error {
 		color: var(--danger-fg);
 		font-size: var(--text-sm);
-		padding: 12px 16px;
+		padding: var(--space-3) var(--space-4);
 	}
 
 	.policy-body {
-		padding: 16px;
+		padding: var(--space-4);
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-4, 16px);
+		gap: var(--space-4);
 	}
 
 	.policy-reassurance {
@@ -1459,7 +1469,7 @@
 		color: var(--text-secondary);
 		background: var(--surface-sunken);
 		border-radius: var(--radius-sm);
-		padding: 10px 14px;
+		padding: calc(var(--space-2) + var(--space-0-5)) calc(var(--space-3) + var(--space-0-5));
 		margin: 0;
 		border-left: 3px solid var(--accent);
 	}
@@ -1467,13 +1477,13 @@
 	.policy-field {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-2, 8px);
+		gap: var(--space-2);
 	}
 
 	.policy-field__label {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: var(--space-1);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
@@ -1505,13 +1515,13 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		padding: 6px 18px;
+		padding: calc(var(--space-1) + var(--space-0-5)) calc(var(--space-4) + var(--space-0-5));
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		cursor: pointer;
 		background: var(--surface-card);
 		color: var(--text-secondary);
-		min-height: 44px; /* touch target */
+		min-height: var(--touch-target-min); /* touch target */
 		transition: background var(--duration-fast) var(--ease-out);
 	}
 
@@ -1524,20 +1534,20 @@
 
 	.policy-level-opt--active {
 		background: var(--accent);
-		color: var(--text-on-accent);
+		color: var(--text-inverse);
 		font-weight: var(--weight-medium);
 	}
 
 	.policy-chips {
 		display: flex;
 		flex-wrap: wrap;
-		gap: var(--space-2, 8px);
+		gap: var(--space-2);
 	}
 
 	.policy-chip {
 		display: inline-flex;
 		align-items: center;
-		padding: 4px 12px;
+		padding: var(--space-1) var(--space-3);
 		font-family: var(--font-mono);
 		font-size: var(--text-sm);
 		border: 1px solid var(--border-default);
@@ -1545,7 +1555,7 @@
 		background: var(--surface-card);
 		color: var(--text-secondary);
 		cursor: pointer;
-		min-height: 32px;
+		min-height: var(--space-8);
 		transition:
 			background var(--duration-fast) var(--ease-out),
 			color var(--duration-fast) var(--ease-out);
@@ -1553,7 +1563,7 @@
 
 	.policy-chip--active {
 		background: var(--accent);
-		color: var(--text-on-accent);
+		color: var(--text-inverse);
 		border-color: var(--accent);
 	}
 
@@ -1578,7 +1588,7 @@
 	.policy-actions {
 		display: flex;
 		align-items: center;
-		gap: var(--space-3, 12px);
+		gap: var(--space-3);
 		justify-content: flex-end;
 	}
 
@@ -1593,7 +1603,7 @@
 	.policy-confirm-body {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-3, 12px);
+		gap: var(--space-3);
 	}
 
 	.policy-confirm-body p {
@@ -1603,11 +1613,11 @@
 	.policy-confirm-reason {
 		display: flex;
 		flex-direction: column;
-		gap: 5px;
+		gap: calc(var(--space-1) + 1px);
 	}
 
 	.policy-confirm-textarea {
-		min-height: 64px;
+		min-height: var(--space-16);
 		padding: var(--space-2) var(--space-3);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);

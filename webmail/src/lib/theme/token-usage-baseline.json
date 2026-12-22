@@ -149,9 +149,6 @@
 			"--overlay",
 			"--text-base"
 		],
-		"routes/admin/(logs)/audit/+page.svelte": [
-			"--text-on-accent"
-		],
 		"routes/admin/(mail)/exchange-replacement/+page.svelte": [
 			"--accent-primary",
 			"--status-danger",
@@ -219,7 +216,6 @@
 		"routes/admin/(access)/my-roles/+page.svelte": 1,
 		"routes/admin/(access)/scope-sets/+page.svelte": 1,
 		"routes/admin/(identity)/device-lockdown/+page.svelte": 1,
-		"routes/admin/(logs)/audit/+page.svelte": 5,
 		"routes/admin/(mail)/quarantine/+page.svelte": 1,
 		"routes/blocked/+page.svelte": 7,
 		"routes/security-event/+page.svelte": 2,

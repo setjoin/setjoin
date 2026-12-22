@@ -1,9 +1,12 @@
 // webmail/src/routes/admin/(logs)/audit/audit.test.ts
 // Task 8: verify-integrity view — TDD (RED → GREEN)
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, waitFor, screen, within } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { beforeNavigate, goto } from '$app/navigation';
-import { renderAsUser, resetStores } from '$lib/test-utils';
+import { setLocale } from '$lib/i18n';
+import { authenticated, authInitializing, user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { resetStores } from '$lib/test-utils';
 
 // ── module mocks (hoisted — same pattern as welcomeForm.svelte.test.ts) ──
 const mockFetchAuditLog = vi.fn();
@@ -43,170 +46,183 @@ function setAuditItems(items: ReturnType<typeof makeAuditItem>[]) {
 	mockFetchAuditLog.mockResolvedValue({ items, total: items.length });
 }
 
+function verdict(item: ReturnType<typeof makeAuditItem>, valid = true) {
+	return { id: item.id, valid, occurredAt: item.occurredAt, action: item.action };
+}
+
+function chainFor(items: ReturnType<typeof makeAuditItem>[], invalidIds: readonly number[] = []) {
+	return items.map(item => verdict(item, !invalidIds.includes(item.id)));
+}
+
+function grantAuditAccess() {
+	const userId = 11;
+	const email = 'reviewer-' + userId + '@example.test';
+	user.set({ userId, email, accountType: 'member', isAdmin: true, hasMailbox: true });
+	authenticated.set(true);
+	authInitializing.set(false);
+	jmapSession.set({
+		username: email, state: 'fixture', accounts: {}, primaryAccounts: {},
+		apiUrl: '', downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
+		capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['logs'], permissions: ['audit.read', 'audit.export'] } } }
+	});
+	sessionResolved.set(true);
+}
+
+async function mountAudit() {
+	grantAuditAccess();
+	return render(AuditPage);
+}
+
+async function clickVerify() {
+	const button = screen.getByRole('button', { name: /verify integrity/i });
+	await waitFor(() => expect(button).toBeEnabled());
+	await fireEvent.click(button);
+}
+
+afterEach(() => {
+	cleanup();
+	resetStores();
+	sessionResolved.set(false);
+});
+
 // ── tests ──────────────────────────────────────────────────────────────
 
 describe('Audit page — verify integrity', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		setLocale('en');
 		mockExportAuditCSV.mockResolvedValue(new Blob(['csv'], { type: 'text/csv' }));
+		mockGetAuditPolicy.mockResolvedValue({ level: 'lean', reasonRequiredAreas: [] });
+		mockPutAuditPolicy.mockResolvedValue(undefined);
 		mockVerifyAuditChain.mockResolvedValue({ chain: [] });
 	});
 
 	it('shows Verify integrity button when log has entries', async () => {
 		setAuditItems([makeAuditItem(10), makeAuditItem(11)]);
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => {
-			expect(screen.getByRole('button', { name: /verify integrity/i })).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: /verify integrity/i })).toBeEnabled();
 		});
 	});
 
 	it('disables Verify integrity button when log is empty', async () => {
 		setAuditItems([]);
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
+		expect(await screen.findByText(/no audit entries/i)).toBeVisible();
 		await waitFor(() => {
 			const btn = screen.getByRole('button', { name: /verify integrity/i });
 			expect(btn).toBeDisabled();
 		});
+		expect(mockVerifyAuditChain).not.toHaveBeenCalled();
 	});
 
-	it('clicking Verify calls verifyAuditChain with the id-range of displayed rows', async () => {
+	it('clicking Verify requests the displayed min/max id-range and reports no records as incomplete', async () => {
 		const items = [makeAuditItem(5), makeAuditItem(8), makeAuditItem(12)];
 		setAuditItems(items);
 		mockVerifyAuditChain.mockResolvedValue({ chain: [] });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
-
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
 		await waitFor(() => {
 			expect(mockVerifyAuditChain).toHaveBeenCalledWith(5, 12); // min(id)=5, max(id)=12
 		});
+		await waitFor(() => expect(screen.getByText(/no verification records were returned/i)).toBeVisible());
+		expect(screen.queryByText(/chain intact/i)).toBeNull();
 	});
 
-	it('shows Verifying spinner text while in-flight', async () => {
+	it('shows Verifying spinner text while in-flight and renders the result only after resolution', async () => {
 		const items = [makeAuditItem(1), makeAuditItem(2)];
 		setAuditItems(items);
 		let resolveVerify!: (v: object) => void;
 		mockVerifyAuditChain.mockReturnValue(new Promise((res) => { resolveVerify = res; }));
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
-
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
 		await waitFor(() => {
-			expect(screen.getByText(/verifying rows/i)).toBeInTheDocument();
+			expect(screen.getByText(/verifying rows 1.*2/i)).toBeVisible();
 		});
+		expect(screen.queryByText(/chain intact/i)).toBeNull();
 
-		resolveVerify({ chain: [] });
+		resolveVerify({ chain: chainFor(items) });
+		await waitFor(() => {
+			expect(screen.getByText(/chain intact.*rows 1.*2.*verified/i)).toBeVisible();
+		});
+		expect(screen.getAllByLabelText('valid')).toHaveLength(2);
 	});
 
-	it('intact result — shows success banner and ✓ validity labels on rows', async () => {
+	it('complete contiguous inclusive range — shows verified success banner and valid labels', async () => {
 		const items = [makeAuditItem(3), makeAuditItem(4)];
 		setAuditItems(items);
-		mockVerifyAuditChain.mockResolvedValue({
-			chain: [
-				{ id: 3, valid: true, occurredAt: items[0].occurredAt, action: 'user.create' },
-				{ id: 4, valid: true, occurredAt: items[1].occurredAt, action: 'user.create' },
-			],
-		});
+		mockVerifyAuditChain.mockResolvedValue({ chain: chainFor(items) });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
-
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
 		await waitFor(() => {
-			expect(screen.getByText(/chain intact/i)).toBeInTheDocument();
+			expect(screen.getByText(/chain intact.*rows 3.*4.*verified/i)).toBeVisible();
 		});
+		expect(screen.queryByText(/tamper detected|verification incomplete/i)).toBeNull();
 		// ✓ labels (aria-label="valid") present for each row
 		const validLabels = screen.getAllByLabelText('valid');
 		expect(validLabels.length).toBe(2);
+		expect(screen.queryByLabelText('INVALID')).toBeNull();
 	});
 
 	it('tamper result — danger banner names the first broken row', async () => {
 		const items = [makeAuditItem(20), makeAuditItem(21), makeAuditItem(22)];
 		setAuditItems(items);
-		mockVerifyAuditChain.mockResolvedValue({
-			chain: [
-				{ id: 20, valid: true,  occurredAt: items[0].occurredAt, action: 'user.create' },
-				{ id: 21, valid: false, occurredAt: items[1].occurredAt, action: 'user.create' },
-				{ id: 22, valid: false, occurredAt: items[2].occurredAt, action: 'user.create' },
-			],
-		});
+		mockVerifyAuditChain.mockResolvedValue({ chain: chainFor(items, [21, 22]) });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
-
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
 		await waitFor(() => {
-			expect(screen.getByText(/tamper detected/i)).toBeInTheDocument();
-			expect(screen.getByText(/row 21/i)).toBeInTheDocument();
+			expect(screen.getByRole('alert')).toHaveTextContent(/tamper detected/i);
+			expect(screen.getByRole('alert')).toHaveTextContent(/chain breaks at row 21/i);
 		});
+		expect(screen.getByLabelText('valid')).toBeInTheDocument();
+		expect(screen.getAllByLabelText('INVALID')).toHaveLength(2);
 	});
 
 	it('tamper result — banner has aria-live="assertive"', async () => {
 		const items = [makeAuditItem(30), makeAuditItem(31)];
 		setAuditItems(items);
-		mockVerifyAuditChain.mockResolvedValue({
-			chain: [
-				{ id: 30, valid: true,  occurredAt: items[0].occurredAt, action: 'user.create' },
-				{ id: 31, valid: false, occurredAt: items[1].occurredAt, action: 'user.create' },
-			],
-		});
+		mockVerifyAuditChain.mockResolvedValue({ chain: chainFor(items, [31]) });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
-
-		await waitFor(() => screen.getByText(/tamper detected/i));
-
-		const banner = screen.getByText(/tamper detected/i).closest('[aria-live]');
-		expect(banner).not.toBeNull();
-		expect(banner!.getAttribute('aria-live')).toBe('assertive');
+		await waitFor(() => expect(screen.getByText(/chain breaks at row 31/i)).toBeVisible());
+		const banner = screen.getByRole('alert');
+		expect(banner.getAttribute('aria-live')).toBe('assertive');
 	});
 
 	it('tamper result — Export evidence button is present', async () => {
 		const items = [makeAuditItem(40), makeAuditItem(41)];
 		setAuditItems(items);
-		mockVerifyAuditChain.mockResolvedValue({
-			chain: [
-				{ id: 40, valid: true,  occurredAt: items[0].occurredAt, action: 'user.create' },
-				{ id: 41, valid: false, occurredAt: items[1].occurredAt, action: 'user.create' },
-			],
-		});
+		mockVerifyAuditChain.mockResolvedValue({ chain: chainFor(items, [41]) });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
-
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
 		await waitFor(() => {
-			expect(screen.getByRole('button', { name: /export evidence/i })).toBeInTheDocument();
+			expect(screen.getByText(/chain breaks at row 41/i)).toBeVisible();
+			expect(screen.getByRole('button', { name: /export evidence/i })).toBeEnabled();
 		});
 	});
 
 	it('tamper result — INVALID aria-labels on broken rows', async () => {
 		const items = [makeAuditItem(50), makeAuditItem(51)];
 		setAuditItems(items);
-		mockVerifyAuditChain.mockResolvedValue({
-			chain: [
-				{ id: 50, valid: true,  occurredAt: items[0].occurredAt, action: 'user.create' },
-				{ id: 51, valid: false, occurredAt: items[1].occurredAt, action: 'user.create' },
-			],
-		});
+		mockVerifyAuditChain.mockResolvedValue({ chain: chainFor(items, [51]) });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
-
-		await waitFor(() => screen.getByText(/tamper detected/i));
-
+		await waitFor(() => expect(screen.getByText(/chain breaks at row 51/i)).toBeVisible());
 		expect(screen.getByLabelText('valid')).toBeInTheDocument();
 		expect(screen.getByLabelText('INVALID')).toBeInTheDocument();
 	});
@@ -217,12 +233,27 @@ describe('Audit page — verify integrity', () => {
 		setAuditItems(items);
 		mockVerifyAuditChain.mockResolvedValue({ chain: [] });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
-		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
-
-		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await mountAudit();
+		await clickVerify();
 
 		await waitFor(() => expect(mockVerifyAuditChain).toHaveBeenCalledWith(100, 300));
+		await waitFor(() => expect(screen.getByText(/no verification records were returned/i)).toBeVisible());
+		expect(screen.queryByText(/chain intact/i)).toBeNull();
+	});
+
+	it('reports incomplete verification when the returned chain has a gap', async () => {
+		const items = [makeAuditItem(5), makeAuditItem(6), makeAuditItem(7)];
+		setAuditItems(items);
+		mockVerifyAuditChain.mockResolvedValue({ chain: [verdict(items[0]), verdict(items[2])] });
+
+		await mountAudit();
+		await clickVerify();
+
+		await waitFor(() => expect(mockVerifyAuditChain).toHaveBeenCalledWith(5, 7));
+		await waitFor(() => expect(screen.getByText(/full coverage could not be confirmed/i)).toBeVisible());
+		expect(screen.queryByText(/chain intact/i)).toBeNull();
+		expect(screen.queryByText(/tamper detected/i)).toBeNull();
+		expect(screen.getByRole('table')).toBeVisible();
 	});
 });
 
@@ -232,6 +263,7 @@ describe('Audit page — policy editor', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		setLocale('en');
 		mockExportAuditCSV.mockResolvedValue(new Blob(['csv'], { type: 'text/csv' }));
 		mockVerifyAuditChain.mockResolvedValue({ chain: [] });
 		setAuditItems([makeAuditItem(1)]);
@@ -241,21 +273,21 @@ describe('Audit page — policy editor', () => {
 	});
 
 	it('renders the policy editor card', async () => {
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => {
 			expect(screen.getByText(/audit policy/i)).toBeInTheDocument();
 		});
 	});
 
 	it('shows the prominent reassurance line', async () => {
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => {
 			expect(screen.getByText(/lean still logs/i)).toBeInTheDocument();
 		});
 	});
 
 	it('shows lean and full level controls', async () => {
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => {
 			expect(screen.getByRole('radio', { name: /lean/i })).toBeInTheDocument();
 			expect(screen.getByRole('radio', { name: /full/i })).toBeInTheDocument();
@@ -263,7 +295,7 @@ describe('Audit page — policy editor', () => {
 	});
 
 	it('Save button is disabled when policy is unmodified (not dirty)', async () => {
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByText(/audit policy/i));
 		// The save button should not be present / disabled when policy matches server
 		const saves = screen.queryAllByRole('button', { name: /save/i });
@@ -274,7 +306,7 @@ describe('Audit page — policy editor', () => {
 	});
 
 	it('switching level to full makes policy dirty and enables Save', async () => {
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByRole('radio', { name: /full/i }));
 
 		await fireEvent.click(screen.getByRole('radio', { name: /full/i }));
@@ -287,7 +319,7 @@ describe('Audit page — policy editor', () => {
 
 	it('raising from lean to full saves directly (no confirm dialog)', async () => {
 		// lean → full is a coverage raise, should save without a dialog
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByRole('radio', { name: /full/i }));
 
 		await fireEvent.click(screen.getByRole('radio', { name: /full/i }));
@@ -308,7 +340,7 @@ describe('Audit page — policy editor', () => {
 	it('lowering from full to lean opens a confirm dialog with a required reason', async () => {
 		mockGetAuditPolicy.mockResolvedValue({ level: 'full', reasonRequiredAreas: [] });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
 		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
@@ -325,7 +357,7 @@ describe('Audit page — policy editor', () => {
 	it('confirm dialog: submit disabled while reason is empty', async () => {
 		mockGetAuditPolicy.mockResolvedValue({ level: 'full', reasonRequiredAreas: [] });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
 		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
@@ -344,7 +376,7 @@ describe('Audit page — policy editor', () => {
 	it('confirm dialog: providing a reason enables submit and calls putAuditPolicy', async () => {
 		mockGetAuditPolicy.mockResolvedValue({ level: 'full', reasonRequiredAreas: [] });
 
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
 		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
@@ -371,7 +403,7 @@ describe('Audit page — policy editor', () => {
 
 	it('guards dirty audit policy changes with useUnsavedGuard Dialog', async () => {
 		mockGetAuditPolicy.mockResolvedValue({ level: 'full', reasonRequiredAreas: [] });
-		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await mountAudit();
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
 		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));

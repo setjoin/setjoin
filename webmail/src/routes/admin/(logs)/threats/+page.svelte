@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		Table, Card, Badge, Button, Input, Select, Tabs, Pagination,
 		EmptyState, ListSkeleton, FilterBar, FilterDrawer,
@@ -30,7 +31,6 @@
 		ThreatHttpError,
 		type ThreatExportScope,
 		type ThreatListInput,
-		type ThreatRiskFilter,
 		type ThreatSince,
 		type ThreatSortDir,
 	} from '$lib/admin/threatReview';
@@ -128,7 +128,7 @@
 	let draftText = $state('');
 	let draftSince = $state<ThreatSince>('1h');
 	let searchInputWrap = $state<HTMLElement | null>(null);
-	let expandedRows = $state<Set<number>>(new Set());
+	const expandedRows = new SvelteSet<number>();
 	let failedRequest: ThreatListSnapshot | null = null;
 	let debounceId: ReturnType<typeof setTimeout> | null = null;
 	let loadSeq = 0;
@@ -287,7 +287,7 @@
 			error = '';
 			authRefused = false;
 			failedRequest = null;
-			expandedRows = new Set();
+			expandedRows.clear();
 			return;
 		}
 		const snapshot: ThreatListSnapshot = {
@@ -430,7 +430,7 @@
 			error = '';
 			authRefused = false;
 			failedRequest = null;
-			expandedRows = new Set();
+			expandedRows.clear();
 		} catch (caught) {
 			if (seq !== loadSeq || controller.signal.aborted || isAbortError(caught)) return;
 			if (accessAtStart !== accessKey) return;
@@ -439,7 +439,7 @@
 				total = 0;
 				failedRequest = null;
 				authRefused = true;
-				expandedRows = new Set();
+				expandedRows.clear();
 				error = describeLoadError(caught);
 				return;
 			}
@@ -491,7 +491,7 @@
 		error = '';
 		authRefused = false;
 		failedRequest = null;
-		expandedRows = new Set();
+		expandedRows.clear();
 		loading = true;
 		filterDrawerOpen = false;
 	}
@@ -501,26 +501,26 @@
 		sortKey = key;
 		sortDir = dir === 'asc' ? 'asc' : 'desc';
 		page = 1;
-		expandedRows = new Set();
+		expandedRows.clear();
 	}
 
 	function onPageChange(nextPage: number): void {
 		if (!Number.isSafeInteger(nextPage) || nextPage < 1 || nextPage === page) return;
 		page = nextPage;
-		expandedRows = new Set();
+		expandedRows.clear();
 	}
 
 	function onPageSizeChange(nextSize: number): void {
 		if (!PAGE_SIZE_OPTIONS.includes(nextSize) || nextSize === pageSize) return;
 		pageSize = nextSize;
 		page = 1;
-		expandedRows = new Set();
+		expandedRows.clear();
 	}
 
 	function onRiskChange(risk: RiskFilter): void {
 		if (activeView !== 'attempts') return;
 		riskFilter = risk;
-		expandedRows = new Set();
+		expandedRows.clear();
 	}
 
 	function openFilterDrawer(): void {
@@ -593,10 +593,8 @@
 	function handleDetailsToggle(id: number, event: Event): void {
 		const target = event.currentTarget;
 		if (!(target instanceof HTMLDetailsElement)) return;
-		const next = new Set(expandedRows);
-		if (target.open) next.add(id);
-		else next.delete(id);
-		expandedRows = next;
+		if (target.open) expandedRows.add(id);
+		else expandedRows.delete(id);
 	}
 
 	function captureExportScope(): ThreatExportScope {
@@ -726,7 +724,7 @@
 	{#snippet leading()}
 		{#if activeView === 'attempts'}
 			<div class="sec-segment" role="radiogroup" aria-label={t('admin.threats.risk_filter_label')}>
-				{#each RISK_OPTIONS as option}
+				{#each RISK_OPTIONS as option (option)}
 					<button
 						class="sec-segment-btn"
 						class:sec-segment-btn--active={riskFilter === option}
@@ -765,7 +763,7 @@
 
 {#if !allowed}
 	<EmptyState title={t('admin.threat_review.access_required')} watermark={true} />
-{:else if loading}
+{:else if loading && rows.length === 0}
 	<ListSkeleton rows={6} variant="table" label={t('admin.threats.loading')} />
 {:else if error && rows.length === 0}
 	<div class="threat-error">
@@ -972,8 +970,8 @@
 		display: flex;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: 16px;
-		margin-bottom: 16px;
+		gap: var(--space-4);
+		margin-bottom: var(--space-4);
 		flex-wrap: wrap;
 	}
 
@@ -988,7 +986,7 @@
 		font-weight: var(--weight-semibold);
 		letter-spacing: var(--tracking-heading);
 		color: var(--text-primary);
-		margin: 0 0 4px;
+		margin: 0 0 var(--space-1);
 	}
 
 	.page-desc {
@@ -1001,7 +999,7 @@
 
 	.page-header-actions {
 		display: flex;
-		gap: 8px;
+		gap: var(--space-2);
 		flex-shrink: 0;
 	}
 
@@ -1020,16 +1018,16 @@
 
 	.sec-segment {
 		display: inline-flex;
-		gap: 2px;
+		gap: var(--space-0-5);
 		background: var(--surface-sunken);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-sm);
-		padding: 2px;
+		padding: var(--space-0-5);
 	}
 
 	.sec-segment-btn {
-		height: 24px;
-		padding: 0 10px;
+		height: var(--space-6);
+		padding: 0 calc(var(--space-2) + var(--space-0-5));
 		border: none;
 		font-size: var(--text-xs);
 		font-weight: var(--weight-medium);
@@ -1058,14 +1056,14 @@
 
 	.filter-input-wrap {
 		flex: 1 1 200px;
-		max-width: 280px;
-		min-width: 160px;
+		max-width: calc(7 * var(--space-10));
+		min-width: calc(4 * var(--space-10));
 	}
 
 	.threat-cell-value {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: calc(var(--space-1) + var(--space-0-5));
 		flex-wrap: wrap;
 	}
 
@@ -1083,17 +1081,13 @@
 		color: var(--text-caption);
 	}
 
-	.threat-ish {
-		display: inline-flex;
-	}
-
 	.row-details {
 		display: inline-block;
 	}
 
 	.row-details summary {
 		cursor: pointer;
-		min-height: 32px;
+		min-height: var(--space-8);
 		display: inline-flex;
 		align-items: center;
 		padding: 0 var(--space-2);
@@ -1120,9 +1114,9 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
-		padding: 8px 12px;
-		margin-bottom: 12px;
+		gap: var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		margin-bottom: var(--space-3);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-sm);
 		background: var(--surface-sunken);
@@ -1133,14 +1127,14 @@
 
 	.export-facts {
 		display: grid;
-		gap: 8px;
-		margin: 0 0 12px;
+		gap: var(--space-2);
+		margin: 0 0 var(--space-3);
 	}
 
 	.export-facts > div {
 		display: grid;
 		grid-template-columns: minmax(96px, auto) 1fr;
-		gap: 8px;
+		gap: var(--space-2);
 	}
 
 	.export-facts dt {
@@ -1184,11 +1178,12 @@
 
 	@media (pointer: coarse) {
 		.row-details summary {
-			min-height: 44px;
+			min-height: var(--touch-target-min);
 		}
 	}
 
 	@media (forced-colors: active) {
+		.sec-segment-btn:focus-visible,
 		.row-details summary:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
@@ -1199,32 +1194,14 @@
 			color: GrayText;
 		}
 	}
-	.risk-bar--filled.risk-bar--high {
-		background: var(--danger-solid);
-	}
-
-	.risk-bar--filled.risk-bar--medium {
-		background: var(--warning-solid);
-	}
-
-	.risk-bar--filled.risk-bar--low {
-		background: var(--success-solid);
-	}
-
-	/* ── Rule code ── */
-	.rule-code {
-		font-family: var(--font-mono);
-		font-size: var(--text-2xs);
-		color: var(--text-caption);
-	}
 
 	/* ── Empty / error states ── */
 	.threat-error {
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		gap: 12px;
-		padding: 48px 16px;
+		gap: var(--space-3);
+		padding: var(--space-12) var(--space-4);
 		color: var(--text-secondary);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);

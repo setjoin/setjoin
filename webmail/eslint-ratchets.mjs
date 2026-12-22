@@ -352,13 +352,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(logs)/threats/+page.svelte": {
-		"occurrences": [
-			"{#each RISK_OPTIONS as opt}",
-			"{#each [0, 1, 2] as i}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/dmarc/+page.svelte": {
 		"occurrences": [
 			"{#each stats.byDomain as d}",
@@ -1225,12 +1218,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 	"src/routes/admin/(identity)/terms-of-use/+page.svelte": {
 		"occurrences": [
 			"<span title={d.name}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/admin/(logs)/threats/+page.svelte": {
-		"occurrences": [
-			"<div title={f.risk}>"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},

@@ -8,7 +8,16 @@ export function auditReviewText(
 	fallback: string,
 	params?: AuditReviewCopyParams,
 ): string {
-	const translated: unknown = params ? t(key, params) : t(key);
+	let translated: unknown;
+	if (params) {
+		const stringParams: Record<string, string> = {};
+		for (const [name, value] of Object.entries(params)) {
+			stringParams[name] = String(value);
+		}
+		translated = t(key, stringParams);
+	} else {
+		translated = t(key);
+	}
 	if (typeof translated === 'string' && translated.length > 0 && translated !== key) {
 		return translated;
 	}

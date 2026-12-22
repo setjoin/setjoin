@@ -69,8 +69,9 @@ function rowWith(text: string) {
 
 function cell(row: HTMLElement, heading: RegExp) {
 	const heads = within(row.closest('table')!).getAllByRole('columnheader');
-	const index = heads.findIndex(head => heading.test(head.textContent ?? ''));
+	const index = heads.findIndex(head => heading.test((head.textContent ?? '').trim()));
 	expect(index, 'Missing column ' + heading).toBeGreaterThanOrEqual(0);
+	expect(heads[index]).toHaveAccessibleName(heading);
 	return within(row).getAllByRole('cell')[index];
 }
 

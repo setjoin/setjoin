@@ -139,7 +139,6 @@ export function threatListPath(view: ThreatViewSlug, input: ThreatListInput): st
 }
 
 export function buildThreatExportScope(view: ThreatViewSlug, input: ThreatExportScopeInput): ThreatExportScope {
-	const config = THREAT_VIEW_CONFIG[view];
 	return {
 		view,
 		q: input.q.trim(),
