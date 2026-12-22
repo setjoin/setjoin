@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 
 const api = vi.hoisted(() => ({ search: vi.fn(), exportCSV: vi.fn(), timeline: vi.fn(), download: vi.fn() }));
@@ -10,6 +10,24 @@ vi.mock('$lib/admin/client', () => ({
 vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: api.download }));
 
 import Page from './+page.svelte';
+import { get } from 'svelte/store';
+import { jmapSession } from '$lib/stores/session';
+import { tick } from 'svelte';
+
+const initialSession = get(jmapSession);
+
+function setAdminAccess(consoles: string[], permissions: string[]): void {
+	jmapSession.set({
+		username: 'operator@example.test',
+		apiUrl: '/jmap', downloadUrl: '/download', uploadUrl: '/upload',
+		eventSourceUrl: '/events', state: 'fixture', accounts: {}, primaryAccounts: {},
+		capabilities: {
+			'urn:setjoin:params:jmap:mail': {
+				admin: { consoles, permissions },
+			},
+		},
+	});
+}
 
 const records = ['delivered', 'received', 'bounced', 'deferred', 'held'].map((event, index) => ({
 	id: index,
@@ -34,6 +52,14 @@ describe('message trace page', () => {
 		api.download.mockReset();
 	});
 
+	beforeEach(() => {
+		setAdminAccess(['mail'], ['mail.export']);
+	});
+
+	afterEach(() => {
+		jmapSession.set(initialSession);
+	});
+
 	it('loads results, renders every event variant, and sends all bounded filters', async () => {
 		render(Page);
 		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
@@ -50,15 +76,34 @@ describe('message trace page', () => {
 		}));
 	});
 
-	it('exports the active filters with a date-stamped filename and reports export failure', async () => {
+	it('blocks export while the draft is dirty, then exports committed filters with a date-stamped filename and reports export failure', async () => {
 		const blob = new Blob(['csv']);
 		api.exportCSV.mockResolvedValueOnce(blob).mockRejectedValueOnce(new Error('export denied'));
 		render(Page);
 		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'sender@example.test' } });
-		await fireEvent.click(screen.getByText('Export CSV'));
+
+		const dirtyExport = screen.getByRole('button', { name: /export csv/i });
+		expect(dirtyExport).toBeDisabled();
+		await fireEvent.click(dirtyExport);
+		expect(api.exportCSV).not.toHaveBeenCalled();
+		expect(api.download).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(2));
+		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
+			from: 'sender@example.test', to: '', subject: '', event: '', dateFrom: '', dateTo: '', limit: 50, offset: 0,
+		}));
+
+		const committedExport = screen.getByRole('button', { name: /export csv/i });
+		await waitFor(() => expect(committedExport).toBeEnabled());
+		await fireEvent.click(committedExport);
 		await waitFor(() => expect(api.download).toHaveBeenCalledWith(blob, expect.stringMatching(/^message-trace-\d{4}-\d{2}-\d{2}\.csv$/)));
-		await fireEvent.click(screen.getByText('Export CSV'));
+		expect(api.exportCSV).toHaveBeenCalledWith({
+			from: 'sender@example.test', to: '', subject: '', event: '', dateFrom: '', dateTo: '',
+		});
+		await waitFor(() => expect(committedExport).toBeEnabled());
+		await fireEvent.click(committedExport);
 		await waitFor(() => expect(screen.getByText('export denied')).toBeInTheDocument());
 	});
 
@@ -235,5 +280,67 @@ describe('message trace page', () => {
 		await waitFor(() => expect(screen.getByText('replacement failed')).toBeInTheDocument());
 		expect(within(screen.getByRole('table')).getByText('page-two@example.test')).toBeVisible();
 		expect(screen.queryByText(/search (complete|completed|succeeded)|results updated successfully|updated successfully/i)).toBeNull();
+	});
+
+	it('reads trace results and a message timeline without mail.export while blocking export requests and downloads', async () => {
+		setAdminAccess(['mail'], []);
+		api.timeline.mockResolvedValue(timeline);
+		render(Page);
+
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText('delivered')).toBeVisible();
+
+		const trigger = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
+		await fireEvent.click(trigger);
+		await waitFor(() => expect(api.timeline).toHaveBeenCalledWith(records[0].messageId));
+		expect(await screen.findByText('No delivery events recorded for this message.')).toBeInTheDocument();
+
+		const exportButton = screen.queryByRole('button', { name: /export csv/i });
+		if (exportButton) {
+			expect(exportButton).toBeDisabled();
+			await fireEvent.click(exportButton);
+		}
+		expect(api.exportCSV).not.toHaveBeenCalled();
+		expect(api.download).not.toHaveBeenCalled();
+	});
+
+	it('suppresses a late export response after mail.export is revoked', async () => {
+		let resolveExport!: (value: Blob) => void;
+		api.exportCSV.mockImplementationOnce(() => new Promise<Blob>((resolve) => { resolveExport = resolve; }));
+		render(Page);
+		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByRole('button', { name: /export csv/i }));
+		await waitFor(() => expect(api.exportCSV).toHaveBeenCalledTimes(1));
+
+		setAdminAccess(['mail'], []);
+		await waitFor(() => {
+			const exportButton = screen.queryByRole('button', { name: /export csv/i });
+			expect(exportButton === null || exportButton.hasAttribute('disabled')).toBe(true);
+		});
+
+		resolveExport(new Blob(['csv']));
+		await tick();
+
+		expect(api.download).not.toHaveBeenCalled();
+	});
+
+	it('prevents row display and export when the mail console is lost', async () => {
+		render(Page);
+		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+		expect(screen.getByRole('table')).toBeInTheDocument();
+
+		setAdminAccess([], ['mail.export']);
+		await waitFor(() => expect(screen.queryByText('delivered')).toBeNull());
+		expect(screen.queryByRole('table')).toBeNull();
+
+		const exportButton = screen.queryByRole('button', { name: /export csv/i });
+		if (exportButton) {
+			expect(exportButton).toBeDisabled();
+			await fireEvent.click(exportButton);
+		}
+		expect(api.search).toHaveBeenCalledTimes(1);
+		expect(api.exportCSV).not.toHaveBeenCalled();
+		expect(api.download).not.toHaveBeenCalled();
 	});
 });
