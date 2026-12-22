@@ -568,8 +568,15 @@ describe('ComposeScreen', () => {
 			vi.useFakeTimers();
 		}
 
-		async function reopen(draftId: string, nextLogin = false) {
+		async function reopen(draftId: string, nextLogin = false, discardChanges = false) {
 			await fireEvent.click(screen.getByLabelText('Close'));
+			if (discardChanges) {
+				const review = screen.getByRole('dialog', { name: 'Unsaved draft' });
+				expect(within(review).getByRole('button', { name: 'Save and close' })).toBeDisabled();
+				const writes = emailSetMock.mock.calls.length;
+				await fireEvent.click(within(review).getByRole('button', { name: 'Discard changes' }));
+				expect(emailSetMock).toHaveBeenCalledTimes(writes);
+			}
 			expect(screen.queryByTestId('compose-screen')).toBeNull();
 			unmount?.();
 			unmount = undefined;
@@ -843,7 +850,7 @@ describe('ComposeScreen', () => {
 			expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
 			expect(document.querySelector('.undo-toast')).toBeNull();
 			expect(getSendCount('recipient@example.test')).toBe(ranked);
-			await reopen(staged);
+			await reopen(staged, false, true);
 			expect(send()).toBeDisabled();
 			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
 		});
@@ -872,7 +879,7 @@ describe('ComposeScreen', () => {
 			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
 			expect(screen.queryByText('Draft saved')).toBeNull();
 			expect(document.querySelector('.undo-toast')).toBeNull();
-			await reopen('prior');
+			await reopen('prior', false, true);
 			expect(send()).toBeDisabled();
 			expect(screen.getByText(t('mail.write_unknown'))).toBeVisible();
 		});

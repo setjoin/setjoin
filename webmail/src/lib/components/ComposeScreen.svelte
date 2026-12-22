@@ -666,7 +666,9 @@
 	function requestClose(source: 'escape' | 'close' | 'dock') {
 		const currentSession = session;
 		if (!currentSession || closed || exitPromptOpen || exitSaveBusy || !mountedLogin()) return;
-		if (!isDirty() && !writeBlocked && !compose.uploading && !compose.draftSaveError) {
+		// A confirmed draft has no local text to discard. Submission state
+		// remains attached to the original draft aliases after close.
+		if (!isDirty() && !compose.draftSaving && !compose.uploading && !compose.draftSaveError && !localSaveError) {
 			composeStore.close(currentSession.id);
 			return;
 		}
