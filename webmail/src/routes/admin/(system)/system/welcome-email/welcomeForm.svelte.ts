@@ -498,7 +498,7 @@ export class WelcomeForm {
 				const message = welcomeErrorMessage('test', e);
 				this.testError = message;
 				this.testErrorLocale = locale;
-				throw new Error(message);
+				throw new Error(message, { cause: e });
 			}
 			if (!sameAuth(auth, true) || (guard && !guard())) return;
 			this.testSubmittedLocale = locale;

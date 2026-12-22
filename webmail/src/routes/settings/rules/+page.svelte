@@ -61,6 +61,13 @@
 		}
 	}
 
+	function changeActionType(act: ActionRow, nextType: string) {
+		const prevKey = paramKeyFor(act.type);
+		const nextKey = paramKeyFor(nextType);
+		act.type = nextType;
+		if (prevKey !== nextKey) act.param = '';
+	}
+
 	function validConditionRow(cond: CondRow): boolean {
 		if (HEADER_FIELDS.has(cond.field)) {
 			return (HEADER_OPS as readonly string[]).includes(cond.op) && cond.value.trim().length > 0;
@@ -553,7 +560,7 @@
 					{#each form.actions as act, i (i)}
 						{@const pk = paramKeyFor(act.type)}
 						<div class="sj-rules-row">
-							<Select aria-label={t('rules.preview.action')} options={actionOptions} bind:value={act.type} />
+							<Select aria-label={t('rules.preview.action')} options={actionOptions} value={act.type} onchange={(e) => changeActionType(act, e.currentTarget.value)} />
 							{#if pk}
 								<Input aria-label={t(`rules.actionParam.${act.type}`)} placeholder={t(`rules.actionParam.${act.type}`)} bind:value={act.param} />
 							{/if}
@@ -599,7 +606,7 @@
 				{@const actions = sweepActions(r)}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
+						<Switch aria-label={r.name} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>

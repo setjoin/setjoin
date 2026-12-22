@@ -660,16 +660,36 @@
 	}
 
 	async function loadSignatures() {
+		const source = session?.id;
+		const current = captureEditor();
+		const sender = compose.fromEmail;
 		try {
 			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
+			if (closed || !mountedLogin() || !source || session?.id !== source) return;
 			compose.signatures = Array.isArray(data) ? data : [];
-		} catch { /* unavailable */ }
-		// A1: auto-select the new-vs-reply default for the current From alias on a
-		// fresh compose. Skip when restoring a draft (the body is authoritative) —
-		// pickSignatureForAlias is otherwise re-run on From-select change.
-		if (!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
+		} catch { return; }
+		// Late metadata can populate Insert without overwriting current editing or restored content.
+		if (current() && (!sender || sender === compose.fromEmail) &&
+			!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
 			pickSignatureForAlias(compose.fromEmail);
 		}
+	}
+
+	type SignatureEntry = (typeof compose.signatures)[number];
+
+	function signatureMatchesMode(sig: SignatureEntry, isReply: boolean) {
+		return isReply
+			? sig.default_for === 'reply' || sig.default_for === 'both'
+			: sig.default_for === 'new' || sig.default_for === 'both';
+	}
+
+	function isTrueLegacyDefault(sig: SignatureEntry) {
+		return sig.is_default === true || String(sig.is_default).toLowerCase() === 'true';
+	}
+
+	function signatureContent(sig: { signature_html?: string | null; signature_text?: string | null }) {
+		if (sig.signature_html) return sanitizeHTML(sig.signature_html);
+		return escapeHTML(sig.signature_text || '').replace(/\n/g, '<br>');
 	}
 
 	function pickSignatureForAlias(email: string) {
@@ -678,45 +698,37 @@
 			compose.selectedSignatureId = null;
 			return;
 		}
-		// An empty email never matches an alias, so it falls through to the
-		// role-based default below (A1: the new/reply default still applies before
-		// the From address has resolved).
-		const match = email ? compose.signatures.find((s) => s.alias_email === email) : undefined;
-		if (match) {
-			compose.signature = match.signature_text || '';
-			compose.selectedSignatureId = match.id;
-		} else {
-			// A1: pick the signature whose default_for matches the compose mode.
-			// A reply/forward (composeStore opts.replyTo set) prefers 'reply' (or
-			// 'both'); a fresh compose prefers 'new' (or 'both'). Fall back to the
-			// legacy is_default flag, then to the auto-generated stub.
-			const isReply = !!session?.opts.replyTo;
-			const def = isReply
-				? compose.signatures.find((s) => s.default_for === 'reply' || s.default_for === 'both')
-				: compose.signatures.find((s) => s.default_for === 'new' || s.default_for === 'both');
-			const chosen = def ?? compose.signatures.find((s) => s.is_default);
-			if (chosen) {
-				compose.signature = chosen.signature_text || '';
-				compose.selectedSignatureId = chosen.id;
-			} else {
-				compose.signature = '--\n' + (userEmail || '') + '\n';
-				compose.selectedSignatureId = null;
+		const isReply = !!session?.opts.replyTo;
+		// Only records without a mode use the pre-default_for convention.
+		const legacy = compose.signatures.filter((sig) => sig.default_for == null);
+		const eligible = compose.signatures.filter((sig) => signatureMatchesMode(sig, isReply));
+		const matchesSender = (sig: SignatureEntry) => !!email && sig.alias_email === email;
+		const chosen = eligible.find(matchesSender) ?? eligible[0] ??
+			legacy.find(matchesSender) ?? legacy.find(isTrueLegacyDefault);
+		if (chosen) {
+			compose.signature = chosen.signature_text || '';
+			compose.selectedSignatureId = chosen.id;
+			if (compose.useSignature && editorRef) {
+				const text = editorRef.getText();
+				const signatureText = (chosen.signature_text || '').trim();
+				if (!signatureText || !text.includes(signatureText)) {
+					const html = signatureContent(chosen);
+					if (html) {
+						editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + html);
+					}
+				}
 			}
+			return;
 		}
-		if (compose.useSignature && editorRef && compose.signature) {
-			const text = editorRef.getText();
-			if (!text.includes(compose.signature.trim())) {
-				editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + compose.signature.replace(/\n/g, '<br>'));
-			}
-		}
+		compose.signature = '--\n' + (userEmail || '') + '\n';
+		compose.selectedSignatureId = null;
 	}
 
 	// Insert→Signature: append the chosen signature to the current body. HTML is
 	// sanitized (mirrors the reply-context path) before it enters the editor.
 	function insertSignature(sig: { signature_html: string; signature_text: string }) {
-		const html = sig.signature_html || sig.signature_text.replace(/\n/g, '<br>');
 		if (editorRef) {
-			editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + sanitizeHTML(html));
+			editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + signatureContent(sig));
 		}
 		showSignatureMenu = false;
 	}

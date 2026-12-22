@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { t, locale } from '$lib/i18n';
 	import { user, adminPermissions, hasPermission, authGeneration, authIdentity } from '$lib/stores/auth';
 	import { jmapSession } from '$lib/stores/session';
@@ -38,6 +38,7 @@
 	let showDiscard = $state(false);
 	let showDisable = $state(false);
 	let accessNotice = $state('');
+	let disposed = false;
 
 	// ── Session-derived personalization context (best-effort) ──
 	const adminEmail = $derived($user?.email ?? '');
@@ -113,6 +114,9 @@
 	onMount(() => {
 		const access = captureAccess();
 		void form.load(() => sameAccessIdentity(access));
+	});
+	onDestroy(() => {
+		disposed = true;
 	});
 
 	// D1/C7: guard route changes and browser close when there are unsaved edits.
@@ -209,7 +213,7 @@
 	}
 
 	function sameAccessIdentity(snapshot: AccessSnapshot): boolean {
-		return currentOwner === snapshot.owner && currentGeneration === snapshot.generation;
+		return !disposed && currentOwner === snapshot.owner && currentGeneration === snapshot.generation;
 	}
 
 	function mutationAccessValid(snapshot: AccessSnapshot): boolean {
@@ -242,7 +246,7 @@
 			}
 			return;
 		}
-		if (ok) showToast(t('admin.welcome_email.saved'));
+		if (ok && !disposed) showToast(t('admin.welcome_email.saved'));
 	}
 
 	async function sendTest() {
@@ -271,6 +275,7 @@
 			}
 			return;
 		}
+		if (disposed) return;
 		showToast(
 			t('admin.welcome_review.test_accepted', {
 				lang: langLabel(submittedLocale),
@@ -529,7 +534,7 @@
 				</div>
 
 				<!-- T65: separate inert local preview region -->
-				<section class='we-preview' role='region' aria-label={t('admin.welcome_review.preview_title')}>
+				<section class='we-preview' aria-label={t('admin.welcome_review.preview_title')}>
 					<h2 class='we-preview-title'>{t('admin.welcome_review.preview_title')}</h2>
 					<p class='we-hint'>{t('admin.welcome_review.preview_note')}</p>
 					<p class='we-hint'>{t('admin.welcome_review.preview_unknown_note')}</p>
