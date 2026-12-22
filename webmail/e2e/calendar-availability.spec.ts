@@ -55,6 +55,8 @@ test.describe('Calendar directory availability @user', () => {
       ['/api/calendar/subscriptions', { subscriptions: [], calendars: [] }],
       ['/api/me/sharing', { defaultsEnabled: false, myDefaults: [], inheritedDefaults: [], delegates: [] }],
       ['/api/user/offline/caps', { allowed: false }],
+      ['/api/user/vip-senders', []],
+      ['/api/terms/pending', []],
     ]);
     await page.addInitScript(() => {
       localStorage.setItem('locale', 'en');
@@ -128,11 +130,9 @@ test.describe('Calendar directory availability @user', () => {
         await fulfillJson({ methodResponses, sessionState: 'session-state-1' });
         return;
       }
-      if (/^\/(?:api|auth|jmap|events|setup)\b/.test(url.pathname)) {
-        if (!isRead) return unexpected();
-        const emptyList = ['/api/user/vip-senders', '/api/terms/pending'].includes(url.pathname);
-        await fulfillJson(emptyList ? [] : {});
-        return;
+      if (/^\/(?:api|auth|jmap|events|setup|\.well-known)\b/.test(url.pathname)) {
+        unexpectedMethods.push('Unlisted service route ' + url.pathname);
+        return unexpected();
       }
       if (!isRead) return unexpected();
       await route.continue();

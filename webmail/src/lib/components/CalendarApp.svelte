@@ -2951,7 +2951,7 @@
 	{/if}
 	{#if directoryAvailable}
 		{#if availabilityExpired && availabilityCheckedAt != null}
-			<p class="roster-hint" role="status">{t('calendar.roster.expired', { time: formatLastChecked(availabilityCheckedAt) })}</p>
+			<p class="roster-hint" role="status">{t('calendar.roster.expired', { time: formatLastChecked(availabilityCheckedAt + ROSTER_RESULT_TTL_MS) })}</p>
 		{/if}
 		{#if availabilityResult}
 			<AvailabilityResults
