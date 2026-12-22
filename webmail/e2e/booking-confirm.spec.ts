@@ -1,6 +1,14 @@
-import { expect, test } from './fixtures/test';
+import { expect, test, type Page } from './fixtures/test';
 import { reloadAfterServiceWorkerControl } from './helpers';
 import { bookingRequestStatus, arrangePendingBooking, bookingPage, createBookingPage, deleteBookingPage, firstBookingSlot, setBookingFeature } from './booking-fixtures';
+
+function countCancellations(page: Page) {
+  let requests = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().endsWith('/api/public/booking/cancel')) requests++;
+  });
+  return () => requests;
+}
 
 test.describe('Booking confirmation and cancellation @user', () => {
   let adminToken = '';
@@ -57,12 +65,22 @@ test.describe('Booking confirmation and cancellation @user', () => {
     expect((await confirmAck).status()).toBe(200);
     await expect(page.getByText('Your booking is confirmed. A calendar invite is on its way.')).toBeVisible();
 
+    const cancellations = countCancellations(page);
+    const open = page.getByRole('button', { name: 'Cancel this booking', exact: true });
+    const review = page.getByRole('dialog', { name: 'Cancel this booking?' });
+    await open.click();
+    await expect(review).toContainText('Cancellation cannot be undone.');
+    await review.getByRole('button', { name: 'Go back' }).click();
+    await expect(open).toBeFocused();
+    expect(cancellations()).toBe(0);
+    await open.click();
     const cancelAck = page.waitForResponse((r) =>
       r.url().endsWith('/api/public/booking/cancel') && r.request().method() === 'POST',
     );
-    await page.getByRole('button', { name: 'Cancel this booking', exact: true }).click();
+    await review.getByRole('button', { name: 'Confirm cancellation' }).click();
     expect((await cancelAck).status()).toBe(200);
     await expect(page.getByText('This booking has been cancelled.')).toBeVisible();
+    expect(cancellations()).toBe(1);
     await expect.poll(() => bookingRequestStatus(created.slug, email)).toBe('cancelled');
 
     // Reloading the original verify URL proves the token is single-use and
@@ -98,11 +116,21 @@ test.describe('Booking confirmation and cancellation @user', () => {
     expect((await badVerify).status()).toBe(409);
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
 
+    const cancellations = countCancellations(page);
+    await page.goto(`/book/confirm?cancel=e2e-invalid-cancel-${Date.now()}`);
+    const review = page.getByRole('dialog', { name: 'Cancel this booking?' });
+    await expect(review).toContainText('booking email');
+    await page.keyboard.press('Escape');
+    const open = page.getByRole('button', { name: 'Cancel this booking', exact: true });
+    await expect(open).toBeFocused();
+    expect(cancellations()).toBe(0);
+    await open.click();
     const badCancel = page.waitForResponse((r) =>
       r.url().endsWith('/api/public/booking/cancel') && r.request().method() === 'POST',
     );
-    await page.goto(`/book/confirm?cancel=e2e-invalid-cancel-${Date.now()}`);
+    await review.getByRole('button', { name: 'Confirm cancellation' }).click();
     expect((await badCancel).status()).toBe(409);
+    expect(cancellations()).toBe(1);
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
   });
 });
