@@ -5,6 +5,7 @@
 	import { t } from '$lib/i18n';
 	import { approvalConsumerLabels } from '$lib/types/approvals';
 	import type { ApprovalRequest, ApprovalStatus } from '$lib/types/approvals';
+	import { isPendingApprovalForUser } from '$lib/stores/approvals.svelte';
 
 	interface Props {
 		pendingItems: ApprovalRequest[];
@@ -14,16 +15,17 @@
 		loading: boolean;
 		error: string;
 		currentUserEmail: string;
+		currentUserId?: number;
 		onSelect: (id: number) => void;
 		onTabChange: (tab: 'pending' | 'my_requests') => void;
 		onRetry: () => void;
 	}
 
-	let { pendingItems, myRequests, selectedId, tab, loading, error, currentUserEmail, onSelect, onTabChange, onRetry }: Props = $props();
+	let { pendingItems, myRequests, selectedId, tab, loading, error, currentUserEmail, currentUserId, onSelect, onTabChange, onRetry }: Props = $props();
 
 	// SoD defense: never show the current user's own rows in Pending
 	// (backend already excludes them; this is a client-side guard)
-	let displayPending = $derived(pendingItems.filter(r => r.requesterEmail !== currentUserEmail));
+	let displayPending = $derived(pendingItems.filter(r => isPendingApprovalForUser(r, currentUserEmail, currentUserId)));
 	let displayMy = $derived(myRequests);
 	let items = $derived(tab === 'pending' ? displayPending : displayMy);
 

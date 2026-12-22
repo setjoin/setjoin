@@ -309,13 +309,16 @@
     if (!wantApprovals && !wantChat && !wantAgentPending) return;
 
     const approvalGen = approvalsCount.generation;
+    const approvalPublication = approvalsCount.publication;
     const userEmail = $user?.email ?? '';
+    const userId = $user?.userId;
     return scheduleRailBadgeHydration({
       approvalsEnabled: wantApprovals,
       chatEnabled: wantChat,
       agentPendingEnabled: wantAgentPending,
       guestSession,
       userEmail,
+      userId,
       fetchApprovals: (signal) =>
         typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
       fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
@@ -330,7 +333,7 @@
         badgeHydratedAgentPending = true;
       },
       onApprovalsCount: (count) => {
-        approvalsCount.setForGeneration(approvalGen, count);
+        approvalsCount.setForGenerationIfUnchanged(approvalGen, approvalPublication, count);
       },
     });
   });

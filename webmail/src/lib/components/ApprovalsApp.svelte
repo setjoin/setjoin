@@ -5,7 +5,7 @@
 	import { user, authIdentity, registerAuthSessionTeardown } from '$lib/stores/auth';
 	import { ProblemError, problemFromResponse, typedFetch } from '$lib/http';
 	import { parseError } from '$lib/errors';
-	import { approvalsCount, countPendingApprovals } from '$lib/stores/approvals.svelte';
+	import { approvalsCount, countPendingApprovals, isPendingApprovalForUser } from '$lib/stores/approvals.svelte';
 	import { t } from '$lib/i18n';
 	import ApprovalQueue from '$lib/components/ApprovalQueue.svelte';
 	import ApprovalDetail from '$lib/components/ApprovalDetail.svelte';
@@ -48,8 +48,10 @@
 
 	let selectedRequest = $derived.by(() => {
 		if (selectedId === null) return null;
-		const all = [...pendingItems, ...myRequests];
-		return all.find(r => r.id === selectedId) ?? null;
+		if (tab === 'my_requests') return myRequests.find(r => r.id === selectedId) ?? null;
+		return pendingItems.find(
+			(r) => r.id === selectedId && isPendingApprovalForUser(r, $user?.email ?? '', $user?.userId)
+		) ?? null;
 	});
 	let selectedKey = $derived(selectedId === null ? null : String(selectedId));
 	let selectedDraft = $derived(selectedKey === null ? '' : draftsById[selectedKey] ?? '');
@@ -105,7 +107,7 @@
 	}
 
 	function updateCount() {
-		approvalsCount.setForGeneration(session, countPendingApprovals(pendingItems, $user?.email ?? ''));
+		approvalsCount.setForGeneration(session, countPendingApprovals(pendingItems, $user?.email ?? '', $user?.userId));
 	}
 
 	function clearLocalState(clearCount: boolean) {
@@ -168,7 +170,9 @@
 		try {
 			const data = await typedFetch<ApprovalsResponse>('/api/me/approvals');
 			if (version !== loadVersion || !isCurrentOwner(localOwner)) return;
-			const nextPending = (data.pendingForMe ?? []).filter(isPersonalApproval);
+			const nextPending = (data.pendingForMe ?? []).filter((item) =>
+				isPendingApprovalForUser(item, $user?.email ?? '', $user?.userId)
+			);
 			const nextMy = (data.myRequests ?? []).filter(isPersonalApproval);
 			const previousSelectedId = selectedId;
 			const previousSelected = selectedId === null ? null : selectedRequest;
@@ -244,6 +248,13 @@
 
 	async function handleDecide(action: ApprovalAction, narrowing?: DriveAccessDecisionInput) {
 		if (!selectedRequest || !activeOwner || !isCurrentOwner(activeOwner)) return;
+		if ((action === 'cancel') !== (tab === 'my_requests')) return;
+		if (
+			action !== 'cancel' &&
+			!isPendingApprovalForUser(selectedRequest, $user?.email ?? '', $user?.userId)
+		) {
+			return;
+		}
 		const { id, consumerType, subject } = selectedRequest;
 		const key = String(id);
 		if (Object.hasOwn(pendingById, key) || Object.hasOwn(uncertainById, key)) return;
@@ -317,6 +328,7 @@
 				{loading}
 				{error}
 				currentUserEmail={$user?.email ?? ''}
+				currentUserId={$user?.userId}
 				onSelect={selectRequest}
 				onTabChange={(newTab) => { tab = newTab; handleBack(); }}
 				onRetry={load}
