@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(63);
+SELECT plan(75);
 
 
 SELECT mk_account('migration-source') AS mailbox_id \gset
@@ -102,8 +102,55 @@ SELECT lives_ok($$SELECT migration_checkpoint_commit_v2(99531,'Batch','Batch','i
   'v2 IMAP batch checkpoint commits');
 SELECT is((SELECT (resume_cursor::jsonb->'uids'->>'Batch')::bigint FROM migration_jobs WHERE id=99531),
   11::bigint,'v2 IMAP legacy projection is atomic');
+
+-- R3 checkpoint contract (sql/DOX.md). The current runner must also accept
+-- old IMAP cursors and publish each provider's projection without losing peers.
+SELECT lives_ok($$SELECT migration_checkpoint_commit_v2(99531,'Imported','Imported','imap_uid',
+  '{"uidValidity":5,"lastUID":12}',1,7)$$,'v2 accepts a lastUID-only checkpoint');
+SELECT lives_ok($$SELECT migration_checkpoint_commit_v2(99531,'Agreed','Agreed','imap_uid',
+  '{"uidValidity":6,"uid":13,"lastUID":13}',1,8)$$,'v2 accepts matching uid and lastUID');
+SELECT lives_ok($$SELECT migration_checkpoint_commit_v2(99531,'Imported','Imported','imap_uid',
+  '{"uidValidity":5,"lastUID":12}',1,6)$$,'replaying an earlier count succeeds');
+
+SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'Batch','Batch','imap_uid',
+  '{"uidValidity":4,"uid":12}',2,9)$$,
+  'BZ267','Migration checkpoint source generation mismatch','v2 rejects a stale writer with a valid cursor');
+SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'Conflict','Conflict','imap_uid',
+  '{"uidValidity":3,"uid":9,"lastUID":10}',1,9)$$,
+  'BZ265','Invalid IMAP checkpoint cursor','v2 rejects conflicting uid and lastUID');
+SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'Malformed','Malformed','imap_uid',
+  '{"uidValidity":3}',1,9)$$,
+  'BZ265','Invalid IMAP checkpoint cursor','v2 rejects a missing IMAP UID');
+SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'Overflow','Overflow','imap_uid',
+  '{"uidValidity":3,"uid":4294967296}',1,9)$$,
+  'BZ265','Invalid IMAP checkpoint cursor','v2 rejects a UID beyond the unsigned 32-bit range');
+SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'','Projects','ews_sync_state','"next"',1,9)$$,
+  'BZ265','Invalid migration checkpoint scope','v2 rejects an empty durable folder ID');
+SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'ews-folder-id','','ews_sync_state','"next"',1,9)$$,
+  'BZ265','Invalid migration checkpoint scope','v2 rejects an empty projection key');
 SELECT throws_ok($$SELECT migration_checkpoint_commit_v2(99531,'bad','bad','ews_sync_state','""',1,7)$$,
   'BZ265','Invalid delta checkpoint cursor','v2 empty delta cursor fails closed');
+SELECT is((SELECT count(*) FROM migration_checkpoints WHERE job_id=99531),8::bigint,
+  'there is exactly one durable checkpoint per committed scope in this job');
+SELECT is((SELECT jsonb_object_agg(scope_key, jsonb_build_array(
+             cursor_kind,cursor_value,source_generation,committed_count))
+           FROM migration_checkpoints WHERE job_id=99531),
+  '{
+    "INBOX":["imap_uid",{"uidValidity":1,"lastUID":1},1,1],
+    "Archive":["imap_uid",{"uidValidity":2,"uid":7},1,2],
+    "Mixed":["imap_uid",{"uidValidity":3,"uid":9,"lastUID":9},1,3],
+    "ews-folder-id":["ews_sync_state","ews-state-2",1,4],
+    "messages:inbox":["m365_delta_link","https://graph.test/delta/2",1,5],
+    "Batch":["imap_uid",{"uidValidity":4,"uid":11},1,6],
+    "Imported":["imap_uid",{"uidValidity":5,"lastUID":12},1,7],
+    "Agreed":["imap_uid",{"uidValidity":6,"uid":13,"lastUID":13},1,8]
+  }'::jsonb,'retries preserve committed counts and rejected writes leave every durable checkpoint intact');
+SELECT is((SELECT resume_cursor::jsonb FROM migration_jobs WHERE id=99531 AND target_mailbox_id=:mailbox_id),
+  '{
+    "Legacy":5,
+    "uids":{"Legacy":5,"INBOX":1,"Archive":7,"Mixed":9,"Batch":11,"Imported":12,"Agreed":13},
+    "delta":{"INBOX":"d1","Projects":"ews-state-2","messages:inbox":"https://graph.test/delta/2"}
+  }'::jsonb,'only committed pages appear in the merged resume cursor under their projection keys');
 
 SELECT id AS sent_tag_id FROM tags WHERE mailbox_id=:mailbox_id AND name='Sent' \gset
 SELECT is(migration_apply_mail_object(

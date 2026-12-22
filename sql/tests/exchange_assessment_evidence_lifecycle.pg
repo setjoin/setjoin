@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(21);
+SELECT plan(31);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98301,'exchange-evidence.test',true);
@@ -49,20 +49,71 @@ SELECT is((SELECT projection->>'replacementReady' FROM exchange_assessment_claim
 SELECT ok((SELECT jsonb_array_length(projection->'rows')>0 FROM exchange_assessment_claim_snapshots),'claim snapshot covers registry rows');
 SELECT is((SELECT row->>'assessmentState' FROM exchange_assessment_claim_snapshots CROSS JOIN LATERAL jsonb_array_elements(projection->'rows') row WHERE row->>'capabilityId'='EX-CALENDAR-VISIBILITY'),'complete','collected probe resolves complete assessment state');
 SELECT is((SELECT row->>'claimState' FROM exchange_assessment_claim_snapshots CROSS JOIN LATERAL jsonb_array_elements(projection->'rows') row WHERE row->>'capabilityId'='EX-CALENDAR-VISIBILITY'),'experimental','registry experimental ceiling caps accepted T1 evidence');
-SELECT throws_ok(
-  $$SELECT exchange_assessment_publish(98302,(SELECT id FROM exchange_assessment_runs),(SELECT projection_digest FROM exchange_assessment_claim_snapshots),1)$$,
-  'BZ320',NULL,'publication fails closed while evidence is unassessed');
-UPDATE exchange_assessment_claim_snapshots snapshot
-SET projection = jsonb_set(
-  jsonb_set(snapshot.projection,'{supportCellStale}','true'::jsonb),
-  '{rows}',
-  (SELECT jsonb_agg(jsonb_set(row,'{claimState}','"experimental"'::jsonb))
-   FROM jsonb_array_elements(snapshot.projection->'rows') row)
-);
-UPDATE exchange_assessment_runs SET state='ready';
-SELECT throws_ok(
-  $$SELECT exchange_assessment_publish(98302,(SELECT id FROM exchange_assessment_runs),(SELECT projection_digest FROM exchange_assessment_claim_snapshots),1)$$,
-  'BZ320',NULL,'unsigned publication also fails closed for a stale support cell');
+
+-- The two publication paths share the evidence gate (sql/DOX.md and
+-- server/bins/setjoind/tests/exchange_oracle/plan.rs). Supply a real receipt
+-- artifact ID to the unsigned path. The signed path uses SQL envelope fixtures.
+-- The HTTP suite independently verifies the signature and encrypted bytes.
+INSERT INTO exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id)
+VALUES((SELECT id FROM exchange_assessment_runs),'receipt','exchange/unsigned.json',repeat('a',64),'standard','test-key');
+PREPARE publish_unsigned AS
+  SELECT exchange_assessment_publish(98302,s.run_id,s.projection_digest,a.id)
+  FROM exchange_assessment_claim_snapshots s
+  JOIN exchange_assessment_artifacts a ON a.run_id=s.run_id AND a.object_key='exchange/unsigned.json';
+PREPARE publish_signed AS
+  SELECT exchange_assessment_publish_signed(98302,s.run_id,s.projection_digest,
+    repeat('b',64),'exchange/signed.json','standard','test-key',512,
+    decode(repeat('01',12),'hex'),decode(repeat('02',32),'hex'),repeat('c',64),
+    jsonb_build_object('claims',jsonb_build_object('kind','publication','subjectSha256',s.projection_digest)),
+    'ed25519','test-continuity',decode(repeat('03',64),'hex'))
+  FROM exchange_assessment_claim_snapshots s;
+
+SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evidence is incomplete',
+  'a partial run cannot publish');
+UPDATE exchange_assessment_runs SET state='ready' WHERE id=(SELECT run_id FROM exchange_assessment_claim_snapshots);
+SELECT ok((SELECT r.state='ready' AND r.generation=s.run_generation AND s.invalidated_at IS NULL
+             AND s.projection->>'supportCellStale'='false'
+             AND s.projection->'rows' @> '[{"claimState":"unassessed"}]'::jsonb
+             AND NOT (s.projection->'rows' @> '[{"claimState":"stale"}]'::jsonb)
+           FROM exchange_assessment_claim_snapshots s JOIN exchange_assessment_runs r ON r.id=s.run_id),
+  'ready run has a current support cell and unassessed claims');
+SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evidence is incomplete',
+  'unsigned publication rejects unassessed claims');
+SELECT throws_ok('publish_signed','BZ320','Exchange assessment publication evidence is incomplete',
+  'signed publication rejects unassessed claims');
+
+-- Isolate support-cell expiry from individual claim states and keep the
+-- snapshot digest bound to the projection passed to both publication paths.
+WITH stale AS (
+  SELECT s.id, jsonb_set(jsonb_set(s.projection,'{supportCellStale}','true'::jsonb),
+    '{rows}', (SELECT jsonb_agg(jsonb_set(row,'{claimState}','"experimental"'::jsonb))
+               FROM jsonb_array_elements(s.projection->'rows') row)) AS projection
+  FROM exchange_assessment_claim_snapshots s
+)
+UPDATE exchange_assessment_claim_snapshots s
+SET projection=stale.projection, projection_digest=encode(sha256(convert_to(stale.projection::text,'UTF8')),'hex')
+FROM stale WHERE s.id=stale.id;
+SELECT ok((SELECT s.projection->>'supportCellStale'='true'
+             AND jsonb_array_length(s.projection->'rows')>0
+             AND NOT EXISTS (SELECT FROM jsonb_array_elements(s.projection->'rows') row
+                             WHERE row->>'claimState' IS DISTINCT FROM 'experimental')
+           FROM exchange_assessment_claim_snapshots s),
+  'the support cell is stale while every individual claim is experimental');
+SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evidence is incomplete',
+  'unsigned publication rejects a stale support cell');
+SELECT throws_ok('publish_signed','BZ320','Exchange assessment publication evidence is incomplete',
+  'signed publication rejects a stale support cell');
+DEALLOCATE publish_unsigned;
+DEALLOCATE publish_signed;
+SELECT is((SELECT array_agg(object_key ORDER BY object_key) FROM exchange_assessment_artifacts),
+  ARRAY['exchange/evidence.json','exchange/unsigned.json']::text[],'refusals leave only the input artifacts');
+SELECT is((SELECT count(*) FROM exchange_assessment_receipts),0::bigint,'refusals store no signed receipt');
+SELECT is((SELECT count(*) FROM exchange_assessment_publications),0::bigint,'refusals publish nothing');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='exchange.assessment.publish'),
+  0::bigint,'refusals record no publication audit');
+SELECT is((SELECT count(*) FROM _test_notify_log
+           WHERE channel='exchange_assessment' AND payload::jsonb->>'event'='publication.created'),
+  0::bigint,'refusals emit no publication notification');
 SELECT lives_ok(
   $$SELECT exchange_assessment_delete_request(98302,(SELECT id FROM exchange_assessment_projects),'project',NULL,NULL,'retention expired')$$,
   'authorized actor requests project deletion');
