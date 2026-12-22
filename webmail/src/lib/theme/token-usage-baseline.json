@@ -167,24 +167,12 @@
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
 		],
-		"routes/apps/+page.svelte": [
-			"--danger",
-			"--tile-accent"
-		],
 		"routes/inbox/+page.svelte": [
 			"--surface-danger-subtle",
 			"--text-danger"
 		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"
-		],
-		"routes/settings/security/+page.svelte": [
-			"--accent-fg",
-			"--border"
-		],
-		"routes/setup/+page.svelte": [
-			"--font-display",
-			"--warn"
 		]
 	},
 	"literalFallbacks": {

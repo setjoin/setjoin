@@ -689,12 +689,25 @@ export interface PasskeyCredential {
 	uv_capable?: boolean;
 }
 
-export async function fetchPasskeyCredentials(): Promise<PasskeyCredential[]> {
+export async function fetchPasskeyCredentials(
+	options: { requireList?: boolean } = {}
+): Promise<PasskeyCredential[]> {
 	const { data } = await runAuthCall(
 		() => authEdge.GET('/auth/webauthn/credentials'),
 		'Failed to load passkeys',
 		{ forceFallback: true }
 	);
+	// Settings must distinguish a confirmed empty list from unavailable
+	// metadata. Preserve the legacy missing-list fallback for other callers.
+	if (options.requireList) {
+		const rows = data?.credentials;
+		if (!Array.isArray(rows) || !rows.every(row =>
+			row && typeof row.id === 'string' && row.id.trim() &&
+			typeof row.device_name === 'string' &&
+			typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at)) &&
+			(row.uv_capable === undefined || typeof row.uv_capable === 'boolean')
+		)) throw new Error('Failed to load passkeys');
+	}
 	return (data?.credentials ?? []) as PasskeyCredential[];
 }
 
