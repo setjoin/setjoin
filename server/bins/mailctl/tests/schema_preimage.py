@@ -502,7 +502,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         assert len(oids) == (2 if historical else 1)
                         step["retiring_oids"] = oids
                     if check_retention and case.get("schema_fault"):
-                        step["retention_oid"] = mail["functions"][retention.SWEEP]["oid"]
+                        step["retention_oid"] = mail["functions"][retention.SWEEP][
+                            "oid"
+                        ]
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -520,7 +522,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     if v006:
                         identity.verify_step(dsn, people, applied)
                     if check_retention:
-                        retention.verify_step(dsn, mail, legacy=old_retention, applied=applied)
+                        retention.verify_step(
+                            dsn, mail, legacy=old_retention, applied=applied
+                        )
                     check_catalog(dsn, CATALOG if applied else prefix)
                 if check_retention:
                     # The current-target CLI reprovisions even with no pending step.

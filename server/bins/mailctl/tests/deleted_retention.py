@@ -12,7 +12,8 @@ REDUCERS = Path(__file__).resolve().parents[4] / "sql" / "reducers"
 SWEEP = "public.purge_deleted_messages()"
 DAYS = "public.effective_deleted_purge_days(integer,jsonb,boolean)"
 DUE = "public.deleted_message_purge_due(timestamptz,timestamptz,integer)"
-OLD_BODY = "d704ada8a9cebe36fa206c92293ce19ac9b2a96b0415a5ac863db1f009e5ead4"  # ee3958ca2
+# Body in ee3958ca2 before the scheduled-retention change.
+OLD_BODY = "d704ada8a9cebe36fa206c92293ce19ac9b2a96b0415a5ac863db1f009e5ead4"
 
 
 def source_digest(signature):
