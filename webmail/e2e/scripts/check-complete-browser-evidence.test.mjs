@@ -18,7 +18,7 @@ function reportFor(cases, listed = false) {
         tests: [{
           projectName: item.project,
           annotations: item.annotations ?? [],
-          results: listed ? [] : [{ status: item.status }],
+          results: listed ? [] : [{ status: item.status, retry: 0 }],
         }],
       }],
     })),
@@ -136,6 +136,29 @@ test('complete-browser evidence accepts the exact source/project inventory', () 
   assert.equal(verdict.phases['user-parallel'].passed, 2);
   assert.equal(verdict.phases['user-parallel'].skipped, 0);
 });
+
+// #707 requires a single initial result for every selected case, including
+// main skips discharged by another phase. Keep the source inventory intact.
+for (const [name, phase, results] of [
+  ['missing first attempt', 'meet', []],
+  ['missing retry number', 'meet', [{ status: 'passed' }]],
+  ['only the passing retry', 'meet', [{ status: 'passed', retry: 1 }]],
+  ['duplicate initial passes', 'ca', [{ status: 'passed', retry: 0 }, { status: 'passed', retry: 0 }]],
+  ['failure followed by a pass', 'ca', [{ status: 'failed', retry: 0 }, { status: 'passed', retry: 1 }]],
+  ['declared skip on retry', 'main', [{ status: 'skipped', retry: 1 }]],
+  ['repeated declared skip', 'main', [{ status: 'skipped', retry: 0 }, { status: 'skipped', retry: 1 }]],
+  ...[null, false, '', '0', -1, 0.5].map((retry) => [
+    'invalid retry number ' + JSON.stringify(retry), 'user-parallel', [{ status: 'passed', retry }],
+  ]),
+]) {
+  test('browser verdict rejects ' + name, () => {
+    const data = fixture();
+    const report = reportFor(data.cases[phase]);
+    report.suites[0].specs[0].tests[0].results = results;
+    writeJSON(data.reports[phase], report);
+    assert.throws(() => run(data), new RegExp(phase + '.*(retry|attempt|flaky)', 'i'));
+  });
+}
 
 test('mutant: removing one listed user-parallel case is rejected instead of producing a narrowed green', () => {
   const data = fixture();

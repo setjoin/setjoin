@@ -29,7 +29,7 @@ function normalizeFile(file) {
 }
 
 export function readTests(file) {
-  return flattenPlaywrightReport(readJSON(file, 'Playwright report'));
+  return flattenPlaywrightReport(readJSON(file, 'Playwright report'), { requireInitialAttempt: true });
 }
 
 function testKey(test) {
@@ -171,13 +171,13 @@ function compareInventory(phase, actual, expected, config) {
 }
 
 function assertStatuses(phase, tests) {
+  const invalidAttempts = tests.filter((test) => test.retryFlake);
+  if (invalidAttempts.length > 0) {
+    fail(`${phase} requires exactly one attempt with numeric retry=0 for each case. Check ${invalidAttempts.map(describeTest).join(', ')}`);
+  }
   const bad = tests.filter((test) => !['passed', 'skipped'].includes(test.status));
   if (bad.length > 0) {
     fail(`${phase} contains non-passing tests: ${JSON.stringify(bad, null, 2)}`);
-  }
-  const flaky = tests.filter((test) => test.attempts.some((status) => status !== 'passed' && status !== 'skipped'));
-  if (flaky.length > 0) {
-    fail(`${phase} contains retry/flaky attempts: ${JSON.stringify(flaky, null, 2)}`);
   }
 }
 
