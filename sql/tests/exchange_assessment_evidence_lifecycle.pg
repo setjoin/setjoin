@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(31);
+SELECT plan(34);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98301,'exchange-evidence.test',true);
@@ -103,6 +103,28 @@ SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evi
   'unsigned publication rejects a stale support cell');
 SELECT throws_ok('publish_signed','BZ320','Exchange assessment publication evidence is incomplete',
   'signed publication rejects a stale support cell');
+-- Keep the complete claim rows but make the support cell current again.
+-- The run state must independently block both publication paths.
+UPDATE exchange_assessment_runs SET state='partial'
+WHERE id=(SELECT run_id FROM exchange_assessment_claim_snapshots);
+WITH current_cell AS (
+  SELECT id, jsonb_set(projection,'{supportCellStale}','false'::jsonb) AS projection
+    FROM exchange_assessment_claim_snapshots
+)
+UPDATE exchange_assessment_claim_snapshots s
+SET projection=c.projection, projection_digest=encode(sha256(convert_to(c.projection::text,'UTF8')),'hex')
+FROM current_cell c WHERE s.id=c.id;
+SELECT ok((SELECT r.state='partial' AND r.generation=s.run_generation AND s.invalidated_at IS NULL
+             AND s.projection->>'supportCellStale'='false'
+             AND jsonb_array_length(s.projection->'rows')>0
+             AND NOT EXISTS (SELECT FROM jsonb_array_elements(s.projection->'rows') row
+                             WHERE row->>'claimState' IS DISTINCT FROM 'experimental')
+           FROM exchange_assessment_claim_snapshots s JOIN exchange_assessment_runs r ON r.id=s.run_id),
+  'only partial run status blocks the complete and current claims');
+SELECT throws_ok('publish_unsigned','BZ320','Exchange assessment publication evidence is incomplete',
+  'unsigned publication independently requires a ready run');
+SELECT throws_ok('publish_signed','BZ320','Exchange assessment publication evidence is incomplete',
+  'signed publication independently requires a ready run');
 DEALLOCATE publish_unsigned;
 DEALLOCATE publish_signed;
 SELECT is((SELECT array_agg(object_key ORDER BY object_key) FROM exchange_assessment_artifacts),
