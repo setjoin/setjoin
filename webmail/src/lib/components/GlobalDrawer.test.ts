@@ -265,4 +265,40 @@ describe('GlobalDrawer', () => {
 		// (or a focusable child — the $effect calls drawer.focus())
 		expect(document.activeElement).toBe(drawer);
 	});
+
+	it('navigates to the first auth console page from the auth admin row', async () => {
+		const onNavigate = vi.fn();
+		const onClose = vi.fn();
+		render(GlobalDrawer, {
+			...defaultProps,
+			open: true,
+			adminConsoles: ['auth'] as AdminConsoleId[],
+			onNavigate,
+			onClose,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
+		expect(onNavigate).toHaveBeenCalledWith('/admin/users');
+		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it('highlights only mail for activeApp mail and only mail admin for admin:mail', async () => {
+		const { rerender } = render(GlobalDrawer, {
+			...defaultProps,
+			open: true,
+			adminConsoles: ['mail'] as AdminConsoleId[],
+			activeApp: 'mail',
+		});
+		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBe('page');
+		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBeNull();
+
+		await rerender({
+			...defaultProps,
+			open: true,
+			adminConsoles: ['mail'] as AdminConsoleId[],
+			activeApp: 'admin:mail',
+		});
+		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBe('page');
+	});
 });

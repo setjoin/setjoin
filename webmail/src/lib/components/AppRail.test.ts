@@ -187,6 +187,36 @@ describe('AppRail', () => {
 		// We verify the class is present, which applies the responsive CSS rule
 		expect(nav!.classList.contains('sj-rail')).toBe(true);
 	});
+
+	it('navigates to the first auth console page from the auth admin button', async () => {
+		const onNavigate = vi.fn();
+		render(AppRail, {
+			...defaultProps,
+			adminConsoles: ['auth'] as AdminConsoleId[],
+			onNavigate,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
+		expect(onNavigate).toHaveBeenCalledWith('/admin/users');
+	});
+
+	it('highlights only mail for activeApp mail and only mail admin for admin:mail', async () => {
+		const { rerender } = render(AppRail, {
+			...defaultProps,
+			adminConsoles: ['mail'] as AdminConsoleId[],
+			activeApp: 'mail',
+		});
+		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBe('page');
+		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBeNull();
+
+		await rerender({
+			...defaultProps,
+			adminConsoles: ['mail'] as AdminConsoleId[],
+			activeApp: 'admin:mail',
+		});
+		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBe('page');
+	});
 });
 
 describe('AppRail data-tour anchor', () => {
