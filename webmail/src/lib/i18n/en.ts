@@ -6539,6 +6539,12 @@ const en: Record<string, string> = {
   // ── CommandBar & SplitButton primitives (#739) ──
   "commandBar.moreActions": "More actions",
   "splitButton.moreOptions": "More options",
+  "mail.trash_review.action": "Move to Trash",
+  "mail.trash_review.already_in_trash": "This message is already in Trash",
+  "mail.trash_review.destination_missing": "No Trash mailbox is available",
+  "mail.trash_review.destination_ambiguous": "Trash destination is ambiguous",
+  "mail.trash_review.invalid_target": "The message or Trash destination is invalid",
+  "mail.trash_review.moved": "Conversation moved to Trash",
   "mail.reading.actions": "Message actions",
 
   // ── Enterprise Table batch selection (#737) ──

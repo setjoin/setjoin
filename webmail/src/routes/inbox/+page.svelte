@@ -26,7 +26,7 @@
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
 	import { captureMailLogin } from '$lib/offline/personalSession';
 	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
-	import { EmailActionStore, sharedWriteDenied, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
+	import { EmailActionStore, sharedWriteDenied, TrashReviewError, type TrashReviewReason, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
@@ -515,6 +515,12 @@
 		}
 		store.error = t('mail.write_failed');
 	}
+	function trashReviewMessage(reason: TrashReviewReason): string {
+		if (reason === 'already_in_trash') return t('mail.trash_review.already_in_trash');
+		if (reason === 'destination_missing') return t('mail.trash_review.destination_missing');
+		if (reason === 'destination_ambiguous') return t('mail.trash_review.destination_ambiguous');
+		return t('mail.trash_review.invalid_target');
+	}
 
 	async function mutate(action: EmailAction, accepted?: (result: DispatchResult, current: Current) => void) {
 		if (!guardMutate()) return;
@@ -530,6 +536,10 @@
 			accepted?.(result, current);
 		} catch (error) {
 			if (!current() || silentWrite(error)) return;
+			if (error instanceof TrashReviewError) {
+				store.error = trashReviewMessage(error.reason);
+				return;
+			}
 			if (action.type === 'recall') showToast(t('compose.recallFailed'));
 			else reportWriteFailure(error);
 		}
@@ -548,7 +558,13 @@
 
 	async function trashEmail(email?: Email) {
 		const target = email ?? store.selectedEmail;
-		if (target) await mutate({ type: 'trash', email: target }, undoable('Conversation moved to Trash'));
+		if (!target) return;
+		if (!guardMutate()) return;
+		if (store.selectedRole === 'trash') {
+			store.error = trashReviewMessage('already_in_trash');
+			return;
+		}
+		await mutate({ type: 'trash', email: target }, undoable(t('mail.trash_review.moved')));
 	}
 
 	async function starEmail(email?: Email) {

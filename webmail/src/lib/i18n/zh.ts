@@ -6188,6 +6188,12 @@ const zh: Record<string, string> = {
   // ── CommandBar & SplitButton 基础组件 (#739) ──
   "commandBar.moreActions": "更多操作",
   "splitButton.moreOptions": "更多选项",
+  "mail.trash_review.action": "移至回收站",
+  "mail.trash_review.already_in_trash": "此邮件已在回收站中",
+  "mail.trash_review.destination_missing": "没有可用的回收站邮箱",
+  "mail.trash_review.destination_ambiguous": "回收站目标不明确",
+  "mail.trash_review.invalid_target": "邮件或回收站目标无效",
+  "mail.trash_review.moved": "会话已移至回收站",
   "mail.reading.actions": "邮件操作",
 
   // ── 企业表格批量选择 (#737) ──

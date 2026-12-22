@@ -6726,6 +6726,12 @@ const de: Record<string, string> = {
   // ── CommandBar & SplitButton UI-Komponenten (#739) ──
   "commandBar.moreActions": "Weitere Aktionen",
   "splitButton.moreOptions": "Weitere Optionen",
+  "mail.trash_review.action": "In den Papierkorb verschieben",
+  "mail.trash_review.already_in_trash": "Diese Nachricht befindet sich bereits im Papierkorb",
+  "mail.trash_review.destination_missing": "Kein Papierkorb-Postfach verfügbar",
+  "mail.trash_review.destination_ambiguous": "Ziel für den Papierkorb ist nicht eindeutig",
+  "mail.trash_review.invalid_target": "Nachricht oder Papierkorbziel ist ungültig",
+  "mail.trash_review.moved": "Unterhaltung in den Papierkorb verschoben",
   "mail.reading.actions": "Nachrichtenaktionen",
 
   // ── Tabellen-Mehrfachauswahl (#737) ──
