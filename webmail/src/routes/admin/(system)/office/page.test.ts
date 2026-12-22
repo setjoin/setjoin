@@ -204,6 +204,57 @@ describe("Office provider qualification UI", () => {
     expect(screen.getByText("Web editing")).toBeInTheDocument();
     expect(screen.getByText("App local open")).toBeInTheDocument();
   });
+  it("returns from trust to endpoints without saving and keeps draft entries", async () => {
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Configure" }));
+    const dialog = screen.getByRole("dialog", {
+      name: "Connect an existing Collabora provider",
+    });
+    await fireEvent.input(within(dialog).getByLabelText(/proof discovery url/i), {
+      target: { value: "https://discovery.example.test/v1" },
+    });
+    await fireEvent.input(within(dialog).getByLabelText(/wopi public base url/i), {
+      target: { value: "https://wopi.example.test/base" },
+    });
+    await fireEvent.input(within(dialog).getByLabelText(/build id/i), {
+      target: { value: "25.04" },
+    });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
+    await fireEvent.input(within(dialog).getByLabelText(/private allow hosts/i), {
+      target: { value: "office.example.test" },
+    });
+    await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
+      target: { value: "correct provider endpoint" },
+    });
+    await fireEvent.click(within(dialog).getByRole("button", { name: /back|previous/i }));
+    expect(within(dialog).getByRole("heading", { name: "Endpoints" })).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/proof discovery url/i)).toHaveValue("https://discovery.example.test/v1");
+    expect(within(dialog).getByLabelText(/wopi public base url/i)).toHaveValue("https://wopi.example.test/base");
+    expect(within(dialog).getByLabelText(/build id/i)).toHaveValue("25.04");
+    await fireEvent.input(within(dialog).getByLabelText(/proof discovery url/i), {
+      target: { value: "https://discovery.example.test/v2" },
+    });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
+    expect(within(dialog).getByLabelText(/private allow hosts/i)).toHaveValue("office.example.test");
+    expect(within(dialog).getByLabelText("Audit reason")).toHaveValue("correct provider endpoint");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Connect an existing Collabora provider" })).not.toBeInTheDocument();
+    expect(api.configure).not.toHaveBeenCalled();
+    expect(api.qualify).not.toHaveBeenCalled();
+    expect(api.activate).not.toHaveBeenCalled();
+    expect(api.feature).not.toHaveBeenCalled();
+    expect(api.remove).not.toHaveBeenCalled();
+    expect(api.get).toHaveBeenCalledTimes(1);
+    await fireEvent.click(await screen.findByRole("button", { name: "Configure" }));
+    const reopened = screen.getByRole("dialog", {
+      name: "Connect an existing Collabora provider",
+    });
+    expect(within(reopened).getByLabelText(/proof discovery url/i)).toHaveValue("");
+    await fireEvent.click(within(reopened).getByRole("button", { name: "Next" }));
+    expect(within(reopened).getByLabelText(/private allow hosts/i)).toHaveValue("");
+    expect(within(reopened).getByLabelText("Audit reason")).toHaveValue("");
+  });
   it("shows the activation target and available build before enabling routing", async () => {
     const qualificationId = "11111111-1111-4111-8111-111111111111";
     api.get.mockResolvedValue({
