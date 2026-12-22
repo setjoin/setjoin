@@ -224,6 +224,26 @@ describe('i18n framework', () => {
 			expect(result).toBe('May 31, 2026');
 		});
 
+		it('keeps valid date-only values on their calendar day across time zones (#899)', () => {
+			expect(formatDate('2024-02-29', 'long')).toBe('February 29, 2024');
+			setLocale('zh');
+			expect(formatDate('2026-01-01', 'long')).toBe('2026年1月1日');
+			setLocale('de');
+			expect(formatDate('2026-12-31', 'long')).toBe('31. Dezember 2026');
+		});
+
+		it('still formats offset timestamps as instants and preserves invalid input handling (#899)', () => {
+			const ms = Date.UTC(2026, 4, 30, 16, 15);
+			const expected = new Date(ms).getDate() === 31 ? 'May 31, 2026' : 'May 30, 2026';
+			expect(formatDate('2026-05-31T00:15:00+08:00')).toBe(expected);
+			expect(formatDate('2026-05-30T16:15:00Z')).toBe(expected);
+			expect(formatDate(ms)).toBe(expected);
+			expect(formatDate(new Date(ms))).toBe(expected);
+			expect(formatDate('2026-02-30')).toBe(formatDate(new Date('2026-02-30')));
+			expect(() => formatDate('2026-13-01')).toThrow(RangeError);
+			expect(() => formatDate('not a date')).toThrow(RangeError);
+		});
+
 		it('keeps a calendar day independent of the viewer time zone', () => {
 			setLocale('de');
 			expect(formatDate('2024-02-29', 'long')).toBe('29. Februar 2024');

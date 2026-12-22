@@ -13,6 +13,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
+import { createRawSnippet, tick } from 'svelte';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
@@ -447,12 +448,61 @@ describe('App route guard', () => {
 });
 
 // ── Guest route allowlist (P14/P11c, codex C-6) ─────────────────────────────
-// The guard's guest branch is a ROUTE ALLOWLIST ('/chat' + subroutes) with a
-// FIXED '/chat' fallback — it must never consult $jmapSession/$effectiveCaps/
-// $firstEnabledApp, so every case here leaves jmapSession at its default null
-// (the FALLBACK_CAPS trap the member branch would otherwise fall into).
+// Only the guest allowlist is relevant. Chat stays the fallback when caps are
+// missing. A pending /meet link waits without mounting a privileged child.
 
 describe('Guest route allowlist (P11c / C-6)', () => {
+	function guestMeetingSession(allowed: boolean) {
+		jmapSession.set({
+			apiUrl: '/jmap', downloadUrl: '/blobs/{blobId}', uploadUrl: '/upload', eventSourceUrl: '/events',
+			state: 'guest', accounts: {}, primaryAccounts: {}, username: get(user)?.email, capabilities: {}, isGuest: true,
+			effectiveCapabilities: {
+				apps: { chat: true, meet: allowed },
+				features: {},
+				guest: { allowMeetCreate: false, allowMeetHost: false },
+			},
+		} as never);
+	}
+
+	function openGuestMeeting() {
+		setPathname('/meet');
+		setSearch('slug=sample');
+		setGuestAuthenticated();
+		const content = vi.fn(() => '<p>Meeting content</p>');
+		const children = createRawSnippet(() => ({ render: content }));
+		return { content, ...render(Layout, { children }) };
+	}
+
+	it('keeps an authorized guest meeting link pending without mounting the app before discovery (#897)', async () => {
+		const view = openGuestMeeting();
+		await tick();
+		expect(mockGoto).not.toHaveBeenCalled();
+		expect(view.queryByLabelText('Meet')).toBeNull();
+		expect(view.content).not.toHaveBeenCalled();
+
+		guestMeetingSession(true);
+		sessionResolved.set(true);
+		expect(await view.findByText('Meeting content')).toBeVisible();
+		expect(view.getByLabelText('Meet')).toBeVisible();
+		expect(mockPage.url.searchParams.get('slug')).toBe('sample');
+		expect(mockGoto).not.toHaveBeenCalled();
+		expect(get(effectiveCaps).allowMeetCreate).toBe(false);
+
+		guestMeetingSession(false);
+		await waitFor(() => expect(mockGoto).toHaveBeenCalledWith('/chat', { replaceState: true }));
+		expect(view.queryByText('Meeting content')).toBeNull();
+		expect(view.queryByLabelText('Meet')).toBeNull();
+	});
+
+	it.each(['denied', 'unavailable'])('does not mount a guest meeting when discovery is %s (#897)', async (outcome) => {
+		const view = openGuestMeeting();
+		if (outcome === 'denied') guestMeetingSession(false);
+		sessionResolved.set(true);
+		await waitFor(() => expect(mockGoto).toHaveBeenCalledWith('/chat', { replaceState: true }));
+		expect(view.content).not.toHaveBeenCalled();
+		expect(view.queryByLabelText('Meet')).toBeNull();
+	});
+
 	it('a G3 guest with successful capabilities sees entitled Chat and Meet rail apps', async () => {
 		setPathname('/chat');
 		jmapSession.set({

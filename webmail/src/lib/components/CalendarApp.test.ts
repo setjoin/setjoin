@@ -123,7 +123,7 @@ describe('CalendarApp', () => {
 		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
 		calendars.set([{ id: 'cal1', name: 'Personal', color: '#4A90D9' }]);
-		selectedDate.set(new Date('2026-06-15'));
+		selectedDate.set(new Date(2026, 5, 15));
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
 		jmapSession.set({

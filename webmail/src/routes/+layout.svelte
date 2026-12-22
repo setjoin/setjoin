@@ -106,6 +106,11 @@
           : ['chat'])
       : $effectiveCaps.enabledApps
   );
+  // Keep the exact in-app link while discovery runs. Never mount the Meet
+  // child (which immediately reads the list or slug) without an entitlement.
+  const guestMeetBlocked = $derived(
+    guestSession && page.url.pathname === '/meet' && !shellEnabledApps.includes('meet')
+  );
 
   // ToU remediation: pending ToU list fetched when http.ts signals remediation=="terms".
   interface PendingTou { id: number; name: string; version: number; body_md: string; require_scroll: boolean; }
@@ -407,6 +412,7 @@
     if (!$authenticated || $authInitializing) return;
     const p = page.url.pathname;
     if ($user?.accountType === 'guest') {
+      if (guestMeetBlocked && !$sessionResolved && !$jmapSession?.effectiveCapabilities) return;
       const app = appForPath(p);
       if (!app || !shellEnabledApps.includes(app)) {
         const fallback = shellEnabledApps.includes('chat') ? '/chat'
@@ -734,7 +740,11 @@
           {/if}
           <main class="sj-main-content" id="main-content" tabindex="-1">
             <svelte:boundary>
-              {@render children?.()}
+              {#if guestMeetBlocked}
+                <p role="status">{t('common.loading')}</p>
+              {:else}
+                {@render children?.()}
+              {/if}
               {#snippet failed(error, reset)}
                 <ErrorFallback
                   {error}

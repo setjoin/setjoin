@@ -139,8 +139,10 @@ export function formatDate(
 	style: 'short' | 'medium' | 'long' | 'full' = 'medium',
 ): string {
 	const date = value instanceof Date ? value : new Date(value);
-	// A bare ISO date names a calendar day. Date parses it at UTC midnight.
-	const calendarDay = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+	// ECMAScript parses an ISO date without a time at UTC midnight. Format
+	// those exact calendar components without shifting them into yesterday.
+	const calendarDay = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+		&& Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 	return new Intl.DateTimeFormat(localeCode(), {
 		dateStyle: style,
 		timeZone: calendarDay ? 'UTC' : undefined,
