@@ -1644,7 +1644,7 @@
 									style="background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
 									onclick={() => { selectedCell = cell.date; openDetailModal(ev); }}
 								>
-									{ev.title || t('calendar.untitled')}{#if !ev.isAllDay}{' '}{formatTime(ev.start)}{/if}
+									{ev.title || t('calendar.untitled')}{#if !ev.isAllDay}{` ${formatTime(ev.start)}`}{/if}
 								</button>
 							{/each}
 							{#each cell.tasks.slice(0, Math.max(0, 3 - cell.events.length)) as task (task.id)}
@@ -2707,13 +2707,31 @@
 	}
 
 	@media (max-width: 767px), (pointer: coarse) {
-		.month-cell, .event-pill, .more-events, .hour-slot, .time-label, .agenda-item,
-		.calendar-shell :global(.sj-btn), .calendar-shell :global(.sj-iconbtn),
-		.calendar-shell :global(.sj-dialog__close), .tz2-select {
+		/* Include the visible checkbox label and the file picker's native button. */
+		.month-cell,
+		.calendar-shell :global(button),
+		.calendar-shell :global(.sj-dialog__footer .sj-btn),
+		.drawer-actions :global(.sj-btn),
+		.calendar-shell :global(.sj-check),
+		.calendar-shell :global(select),
+		.calendar-shell :global(textarea),
+		.calendar-shell :global(input:not([type="checkbox"])),
+		.calendar-shell :global(input[type="file"]::file-selector-button) {
 			min-height: var(--touch-target-min);
-		}
-		.calendar-shell :global(.sj-iconbtn), .calendar-shell :global(.sj-dialog__close) {
 			min-width: var(--touch-target-min);
+		}
+		.calendar-shell :global(input[type="file"]) {
+			max-width: 100%;
+		}
+		/* Give adjacent half-hour events independent targets. Keep a separate
+		   corner for resizing so the event body still moves on touch. */
+		.calendar-shell .hour-slot, .time-label {
+			min-height: calc(2 * var(--touch-target-min));
+		}
+		.calendar-shell .resize-handle {
+			left: auto;
+			width: var(--touch-target-min);
+			height: var(--touch-target-min);
 		}
 	}
 
@@ -2745,6 +2763,7 @@
 		border-right: 1px solid var(--border-default);
 		padding-top: var(--space-10);
 	}
+	.day-grid .time-gutter { padding-top: 0; }
 	.time-label {
 		height: var(--space-10);
 		font-size: var(--text-2xs);

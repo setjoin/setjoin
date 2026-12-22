@@ -321,6 +321,7 @@
 		border-top: 1px solid var(--border-subtle);
 		padding-top: var(--space-3);
 	}
+
 	@container (max-width: 384px) {
 		.sd-add {
 			grid-template-columns: minmax(0, 1fr);

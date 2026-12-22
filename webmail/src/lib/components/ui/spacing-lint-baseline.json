@@ -932,9 +932,6 @@
 		"height: 2.25rem",
 		"min-width: 2.25rem"
 	],
-	"lib/components/calendar/RoomFinder.svelte": [
-		"min-width: 22rem"
-	],
 	"lib/components/chat/ChannelList.svelte": [
 		"gap: 2px",
 		"gap: 4px",
