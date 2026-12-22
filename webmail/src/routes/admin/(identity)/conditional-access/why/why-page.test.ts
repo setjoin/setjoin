@@ -290,4 +290,34 @@ describe('/admin/conditional-access/why page', () => {
 			'/admin/conditional-access/why-lookup?correlation_id=c-boom'
 		);
 	});
+
+	it('keeps a manually entered correlation scope through a failed lookup, filter switch and retry', async () => {
+		api.adminFetch.mockRejectedValueOnce(new Error('Request failed (500)'))
+			.mockResolvedValueOnce(res([records[1]]));
+		render(WhyPage);
+
+		await fireEvent.input(screen.getByLabelText('Correlation ID (optional)'), {
+			target: { value: 'c-2' }
+		});
+		const lookupBtn = screen.getByRole('button', { name: 'Look up' });
+		expect(lookupBtn).toBeEnabled();
+		await fireEvent.click(lookupBtn);
+
+		const errorState = await screen.findByTestId('error-state');
+		expect(api.adminFetch).toHaveBeenCalledWith(
+			'/admin/conditional-access/why-lookup?correlation_id=c-2'
+		);
+		expect(errorState).toHaveTextContent('Request failed (500)');
+
+		await fireEvent.change(screen.getByLabelText('Time window'), { target: { value: '30d' } });
+		await fireEvent.click(within(errorState).getByRole('button', { name: 'Retry' }));
+
+		await waitFor(() => expect(api.adminFetch).toHaveBeenCalledTimes(2));
+		expect(api.adminFetch).toHaveBeenLastCalledWith(
+			'/admin/conditional-access/why-lookup?correlation_id=c-2'
+		);
+		expect(await screen.findByTestId('result-state')).toBeInTheDocument();
+		expect(screen.getAllByTestId('signin-record')).toHaveLength(1);
+		expect(screen.getByTestId('why-announce')).toHaveTextContent('Showing sign-in c-2.');
+	});
 });
