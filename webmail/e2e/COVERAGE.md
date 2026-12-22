@@ -102,6 +102,11 @@ browser evidence is intentionally separated from lower-layer coverage:
   concerns. Confirmation browser coverage arranges a pending request through
   `booking_create`, then exercises the real confirm/cancel HTTP and persisted
   state without reading retained email artifacts.
+- Both cancellation entries check that dismissing review sends no request.
+  The final action sends one cancellation. Reloading the cleaned page repeats
+  neither write. Reopening the original verification link still returns 409.
+  A conflict moves focus to the visible notice and preserves contact details
+  when the booker selects another slot.
 
 ## Offline policy and device settings
 

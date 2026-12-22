@@ -171,15 +171,9 @@
 			"--danger",
 			"--tile-accent"
 		],
-		"routes/book/[slug]/+page.svelte": [
-			"--surface-elevated"
-		],
 		"routes/inbox/+page.svelte": [
 			"--surface-danger-subtle",
 			"--text-danger"
-		],
-		"routes/settings/booking/+page.svelte": [
-			"--surface-elevated"
 		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"

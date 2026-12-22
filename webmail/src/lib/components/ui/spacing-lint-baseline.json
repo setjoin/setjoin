@@ -1355,9 +1355,6 @@
 		"padding: 2px var(--space-2)",
 		"width: 8px"
 	],
-	"lib/components/meet/PreJoin.svelte": [
-		"max-width: 420px"
-	],
 	"lib/components/meet/PresentationPicker.svelte": [
 		"max-height: 240px",
 		"max-height: 320px",
@@ -2540,23 +2537,6 @@
 		"width: min(400px, 100%)",
 		"width: min(400px, 100%)"
 	],
-	"routes/book/[slug]/+page.svelte": [
-		"gap: 16px",
-		"margin: 4px 0 0",
-		"margin: 4px 0 0",
-		"margin: 8px 0 0",
-		"max-width: 560px",
-		"padding: 8px 4px",
-		"padding: clamp(16px, 4vw, 32px) clamp(12px, 4vw, 20px) 48px"
-	],
-	"routes/book/confirm/+page.svelte": [
-		"max-width: 420px",
-		"padding: 16px"
-	],
-	"routes/guest-invite/accept/+page.svelte": [
-		"max-width: 560px",
-		"min-height: 280px"
-	],
 	"routes/inbox/+page.svelte": [
 		"gap: 6px",
 		"gap: 8px",
@@ -2578,10 +2558,6 @@
 		"padding: 8px 16px",
 		"width: 180px",
 		"width: clamp(280px, 40vw, 390px)"
-	],
-	"routes/meet/join/[slug]/+page.svelte": [
-		"max-width: 480px",
-		"padding: clamp(16px, 4vw, 32px) clamp(12px, 4vw, 20px) 48px"
 	],
 	"routes/quarantine/+page.svelte": [
 		"height: 400px",
@@ -2682,14 +2658,6 @@
 		"margin: 0 0 16px",
 		"margin: 4px 0 0",
 		"max-width: 720px",
-		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
-	],
-	"routes/settings/booking/+page.svelte": [
-		"gap: 16px",
-		"margin-top: 12px",
-		"margin: 4px 0 0",
-		"max-width: 720px",
-		"padding: 4px 8px",
 		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
 	],
 	"routes/settings/connected-agents/+page.svelte": [
