@@ -136,7 +136,8 @@ describe('message trace page', () => {
 
 	it('leaves the committed search scope in place when filters are edited without submitting', async () => {
 		render(Page);
-		await screen.findByText('delivered');
+		const results = await screen.findByRole('table');
+		expect(within(results).getByText('delivered')).toBeVisible();
 
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'draft@example.test' } });
 		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
@@ -145,6 +146,6 @@ describe('message trace page', () => {
 		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
 			from: '', to: '', subject: '', event: '', dateFrom: '', dateTo: '', limit: 50, offset: 0,
 		}));
-		expect(screen.getByText('delivered')).toBeInTheDocument();
+		expect(within(results).getByText('delivered')).toBeVisible();
 	});
 });
