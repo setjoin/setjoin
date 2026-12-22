@@ -319,7 +319,7 @@ describe('ChatApp', () => {
 
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Browse channels' })[0]);
 		await waitFor(() => expect(screen.getByText('random')).toBeTruthy());
-		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' }));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByText('Close', { selector: 'button' }));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Browse channels' })[0]);
