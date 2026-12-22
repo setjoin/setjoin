@@ -3,114 +3,221 @@
 <script lang="ts">
 	import { adminDNSGenerate, adminDNSVerify, type DNSRecords, type DNSHealth, adminGetTLSPolicy, adminPutTLSPolicy, type TLSPolicy } from '$lib/admin/client';
 	import { Card, Button, Badge, Input, Radio, Checkbox, EmptyState, Tag } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
+	import { onMount } from 'svelte';
+	import { parseError } from '$lib/errors';
+
+	type DomainList = 'enforce' | 'skip';
+	type DomainConflict = { source: DomainList; domain: string };
 
 	let domain = $state('');
 	let records = $state<DNSRecords | null>(null);
+	let recordsDomain = $state('');
 	let health = $state<DNSHealth | null>(null);
-	let loading = $state(false);
-	let error = $state('');
+	let healthDomain = $state('');
+	let generating = $state(false);
+	let verifying = $state(false);
+	let generateError = $state('');
+	let verifyError = $state('');
+	let domainEpoch = 0;
+	let generateRequest = 0;
+	let verifyRequest = 0;
 
 	let tlsPolicy = $state<TLSPolicy | null>(null);
 	let tlsPolicyLoaded = $state(false);
+	let tlsPolicyLoading = $state(false);
 	let tlsPolicySaving = $state(false);
 	let tlsPolicyError = $state('');
 	let tlsPolicySaved = $state(false);
+	let savedTimer: ReturnType<typeof setTimeout> | undefined;
+	let disposed = false;
 	let enforceInput = $state('');
 	let skipInput = $state('');
+	let enforceConflict = $state<DomainConflict | null>(null);
+	let skipConflict = $state<DomainConflict | null>(null);
+
+	function onDomainInput(next: string) {
+		if (next === domain) return;
+		domain = next;
+		domainEpoch += 1;
+		generateRequest += 1;
+		verifyRequest += 1;
+		generating = false;
+		verifying = false;
+		records = null;
+		recordsDomain = '';
+		health = null;
+		healthDomain = '';
+		generateError = '';
+		verifyError = '';
+	}
 
 	async function generate() {
-		if (!domain.trim()) return;
-		loading = true;
-		error = '';
+		const submitted = domain.trim();
+		if (!submitted || generating || verifying) return;
+		const epoch = domainEpoch;
+		const requestId = ++generateRequest;
+		generating = true;
+		generateError = '';
+		records = null;
+		recordsDomain = '';
 		try {
-			records = await adminDNSGenerate(domain.trim());
+			const res = await adminDNSGenerate(submitted);
+			if (epoch !== domainEpoch || requestId !== generateRequest) return;
+			records = res;
+			recordsDomain = submitted;
 		} catch (e) {
-			error = (e as Error).message;
+			if (epoch !== domainEpoch || requestId !== generateRequest) return;
+			generateError = parseError(e).message;
 		} finally {
-			loading = false;
+			if (requestId === generateRequest) generating = false;
 		}
 	}
 
 	async function verify() {
-		if (!domain.trim()) return;
-		loading = true;
-		error = '';
+		const submitted = domain.trim();
+		if (!submitted || generating || verifying) return;
+		const epoch = domainEpoch;
+		const requestId = ++verifyRequest;
+		verifying = true;
+		verifyError = '';
+		health = null;
+		healthDomain = '';
 		try {
-			health = await adminDNSVerify(domain.trim());
+			const res = await adminDNSVerify(submitted);
+			if (epoch !== domainEpoch || requestId !== verifyRequest) return;
+			health = res;
+			healthDomain = submitted;
 		} catch (e) {
-			error = (e as Error).message;
+			if (epoch !== domainEpoch || requestId !== verifyRequest) return;
+			verifyError = parseError(e).message;
 		} finally {
-			loading = false;
+			if (requestId === verifyRequest) verifying = false;
 		}
 	}
 
 	async function loadTLSPolicy() {
+		if (tlsPolicyLoading || tlsPolicySaving) return;
+		tlsPolicyLoading = true;
 		tlsPolicyError = '';
 		try {
 			const res = await adminGetTLSPolicy();
 			tlsPolicy = { ...res, pqc_enabled: res.pqc_enabled ?? true };
 			tlsPolicyLoaded = true;
 		} catch (e) {
-			tlsPolicyError = (e as Error).message;
+			tlsPolicyLoaded = false;
+			tlsPolicyError = parseError(e).message;
+		} finally {
+			tlsPolicyLoading = false;
 		}
 	}
 
 	async function saveTLSPolicy() {
-		if (!tlsPolicy) return;
+		if (!tlsPolicy || tlsPolicySaving || !tlsPolicyLoaded) return;
+		const snapshot = tlsPolicy;
+		if (savedTimer) clearTimeout(savedTimer);
 		tlsPolicySaving = true;
 		tlsPolicyError = '';
 		tlsPolicySaved = false;
 		try {
-			await adminPutTLSPolicy(tlsPolicy);
+			await adminPutTLSPolicy(snapshot);
+			if (disposed || snapshot !== tlsPolicy) return;
 			tlsPolicySaved = true;
-			setTimeout(() => { tlsPolicySaved = false; }, 3000);
+			savedTimer = setTimeout(() => { tlsPolicySaved = false; }, 3000);
 		} catch (e) {
-			tlsPolicyError = (e as Error).message;
+			tlsPolicyError = parseError(e).message;
 		} finally {
 			tlsPolicySaving = false;
 		}
 	}
 
+	function onEnforceInput(next: string) {
+		enforceInput = next;
+		enforceConflict = null;
+	}
+
+	function onSkipInput(next: string) {
+		skipInput = next;
+		skipConflict = null;
+	}
+
+	function isConflicted(conflict: DomainConflict | null, source: DomainList, value: string) {
+		return conflict !== null && conflict.source === source && conflict.domain === value;
+	}
+
+	function tagAnchorId(list: DomainList, value: string) {
+		return `tls-${list}-${encodeURIComponent(value)}`;
+	}
+
 	function addEnforceDomain() {
 		const d = enforceInput.trim();
 		if (!d || !tlsPolicy) return;
-		if (!tlsPolicy.enforce_domains.includes(d) && !tlsPolicy.skip_domains.includes(d)) {
-			tlsPolicy = { ...tlsPolicy, enforce_domains: [...tlsPolicy.enforce_domains, d] };
+		if (tlsPolicy.enforce_domains.includes(d)) {
+			enforceConflict = { source: 'enforce', domain: d };
+			return;
 		}
+		if (tlsPolicy.skip_domains.includes(d)) {
+			enforceConflict = { source: 'skip', domain: d };
+			return;
+		}
+		tlsPolicySaved = false;
+		tlsPolicy = { ...tlsPolicy, enforce_domains: [...tlsPolicy.enforce_domains, d] };
 		enforceInput = '';
+		enforceConflict = null;
 	}
 
 	function removeEnforceDomain(d: string) {
 		if (!tlsPolicy) return;
+		tlsPolicySaved = false;
 		tlsPolicy = { ...tlsPolicy, enforce_domains: tlsPolicy.enforce_domains.filter(v => v !== d) };
+		if (enforceConflict?.domain === d) enforceConflict = null;
+		if (skipConflict?.domain === d) skipConflict = null;
 	}
 
 	function addSkipDomain() {
 		const d = skipInput.trim();
 		if (!d || !tlsPolicy) return;
-		if (!tlsPolicy.skip_domains.includes(d) && !tlsPolicy.enforce_domains.includes(d)) {
-			tlsPolicy = { ...tlsPolicy, skip_domains: [...tlsPolicy.skip_domains, d] };
+		if (tlsPolicy.skip_domains.includes(d)) {
+			skipConflict = { source: 'skip', domain: d };
+			return;
 		}
+		if (tlsPolicy.enforce_domains.includes(d)) {
+			skipConflict = { source: 'enforce', domain: d };
+			return;
+		}
+		tlsPolicySaved = false;
+		tlsPolicy = { ...tlsPolicy, skip_domains: [...tlsPolicy.skip_domains, d] };
 		skipInput = '';
+		skipConflict = null;
 	}
 
 	function removeSkipDomain(d: string) {
 		if (!tlsPolicy) return;
+		tlsPolicySaved = false;
 		tlsPolicy = { ...tlsPolicy, skip_domains: tlsPolicy.skip_domains.filter(v => v !== d) };
+		if (skipConflict?.domain === d) skipConflict = null;
+		if (enforceConflict?.domain === d) enforceConflict = null;
 	}
 
 	function setGlobalMode(mode: TLSPolicy['global_mode']) {
 		if (!tlsPolicy) return;
+		tlsPolicySaved = false;
 		tlsPolicy = { ...tlsPolicy, global_mode: mode };
 	}
 
 	function setPqcEnabled(enabled: boolean) {
 		if (!tlsPolicy) return;
+		tlsPolicySaved = false;
 		tlsPolicy = { ...tlsPolicy, pqc_enabled: enabled };
 	}
 
-	$effect(() => {
+	onMount(() => {
 		void loadTLSPolicy();
+		return () => {
+			domainEpoch++;
+			if (savedTimer) clearTimeout(savedTimer);
+			disposed = true;
+		};
 	});
 </script>
 
@@ -119,17 +226,44 @@
 		<h1>DNS Wizard</h1>
 	</header>
 
-	{#if error}
-		<div class="sj-alert sj-alert--danger">{error}</div>
+	{#if generateError}
+		<div class="sj-alert sj-alert--danger" role="alert">{generateError}</div>
+	{/if}
+	{#if verifyError}
+		<div class="sj-alert sj-alert--danger" role="alert">{verifyError}</div>
 	{/if}
 
 	<div class="sj-search-bar">
-		<Input placeholder="example.com" value={domain} oninput={(e) => domain = (e.target as HTMLInputElement).value} />
-		<Button variant="primary" size="sm" onclick={generate} disabled={loading}>{loading ? 'Generating...' : 'Generate Records'}</Button>
-		<Button variant="secondary" size="sm" onclick={verify} disabled={loading}>{loading ? 'Verifying...' : 'Verify DNS'}</Button>
+		<div class="sj-domain-field">
+			<label for="dns-domain-input" class="sj-domain-label">{t('admin.dns_review.domain_label')}</label>
+			<Input id="dns-domain-input" placeholder="example.com" value={domain} oninput={(e) => onDomainInput((e.target as HTMLInputElement).value)} />
+		</div>
+		<div class="sj-domain-actions">
+			<Button variant="primary" size="sm" onclick={generate} disabled={generating || verifying || !domain.trim()}>{generating ? 'Generating...' : 'Generate Records'}</Button>
+			<Button variant="secondary" size="sm" onclick={verify} disabled={generating || verifying || !domain.trim()}>{verifying ? 'Verifying...' : 'Verify DNS'}</Button>
+		</div>
 	</div>
 
-	{#if !records && !health && !loading && !error}
+	{#if generating || records}
+		<div class="sj-dns-status" role="status" aria-live="polite" aria-busy={generating}>
+			{#if generating}
+				{t('admin.dns_review.generating_status')}
+			{:else if records}
+				{t('admin.dns_review.generated_for')} <code class="sj-dns-status-domain">{recordsDomain}</code>
+			{/if}
+		</div>
+	{/if}
+	{#if verifying || health}
+		<div class="sj-dns-status" role="status" aria-live="polite" aria-busy={verifying}>
+			{#if verifying}
+				{t('admin.dns_review.verifying_status')}
+			{:else if health}
+				{t('admin.dns_review.verified_for')} <code class="sj-dns-status-domain">{healthDomain}</code>
+			{/if}
+		</div>
+	{/if}
+
+	{#if !records && !health && !generating && !verifying && !generateError && !verifyError}
 		<EmptyState title="Enter a domain name and generate DNS records." />
 	{/if}
 
@@ -143,7 +277,7 @@
 			{ title: 'DMARC Record', content: r.dmarc },
 			{ title: 'MTA-STS Record', content: r.mtasts || 'N/A' },
 		]}
-		{#each recordCards as rc}
+		{#each recordCards as rc, i (rc.title + i)}
 			<Card>
 				{#snippet children()}
 					<code class="sj-dns-code">{rc.content}</code>
@@ -190,10 +324,10 @@
 	<Card title="Outbound TLS Policy">
 		{#snippet children()}
 			{#if tlsPolicyError}
-				<div class="sj-alert sj-alert--danger">{tlsPolicyError}</div>
+				<div class="sj-alert sj-alert--danger" role="alert">{tlsPolicyError}</div>
 			{/if}
 
-			{#if !tlsPolicy && !tlsPolicyLoaded}
+			{#if tlsPolicyLoading || (!tlsPolicy && !tlsPolicyLoaded && !tlsPolicyError)}
 				<p class="sj-hint">Loading...</p>
 			{:else if tlsPolicy}
 				<div class="sj-tls-section">
@@ -219,15 +353,23 @@
 				<div class="sj-tls-section">
 					<label for="enforce-input" class="sj-tls-label">Enforce Domains</label>
 					<div class="sj-tls-add-row">
-						<Input id="enforce-input" placeholder="domain.example" value={enforceInput} oninput={(e) => enforceInput = (e.target as HTMLInputElement).value} />
+						<Input id="enforce-input" placeholder="domain.example" value={enforceInput} oninput={(e) => onEnforceInput((e.target as HTMLInputElement).value)} />
 						<Button variant="ghost" size="sm" onclick={addEnforceDomain}>Add</Button>
 					</div>
+					{#if enforceConflict}
+						<div class="sj-alert sj-alert--danger sj-domain-conflict" role="alert">
+							<span>{enforceConflict.source === 'enforce' ? t('admin.dns_review.duplicate_enforce') : t('admin.dns_review.conflict_from_skip')}</span>
+							<a class="sj-domain-conflict-link" href={`#${tagAnchorId(enforceConflict.source, enforceConflict.domain)}`}>{t('admin.dns_review.locate_record')}</a>
+						</div>
+					{/if}
 					{#if tlsPolicy.enforce_domains.length === 0}
 						<p class="sj-hint">No enforce domains</p>
 					{:else}
-						<div class="sj-tls-tags">
-							{#each tlsPolicy.enforce_domains as d}
-								<Tag label={d} onremove={() => removeEnforceDomain(d)} />
+						<div class="sj-tls-tags" id="tls-enforce-list">
+							{#each tlsPolicy.enforce_domains as d (d)}
+								<span id={tagAnchorId('enforce', d)} class="sj-tls-tag" tabindex="-1" class:sj-tls-tag--conflict={isConflicted(enforceConflict, 'enforce', d) || isConflicted(skipConflict, 'enforce', d)}>
+									<Tag label={d} onremove={() => removeEnforceDomain(d)} />
+								</span>
 							{/each}
 						</div>
 					{/if}
@@ -241,15 +383,23 @@
 						</div>
 					{/if}
 					<div class="sj-tls-add-row">
-						<Input id="skip-input" placeholder="domain.example" value={skipInput} oninput={(e) => skipInput = (e.target as HTMLInputElement).value} />
+						<Input id="skip-input" placeholder="domain.example" value={skipInput} oninput={(e) => onSkipInput((e.target as HTMLInputElement).value)} />
 						<Button variant="ghost" size="sm" onclick={addSkipDomain}>Add</Button>
 					</div>
+					{#if skipConflict}
+						<div class="sj-alert sj-alert--danger sj-domain-conflict" role="alert">
+							<span>{skipConflict.source === 'skip' ? t('admin.dns_review.duplicate_skip') : t('admin.dns_review.conflict_from_enforce')}</span>
+							<a class="sj-domain-conflict-link" href={`#${tagAnchorId(skipConflict.source, skipConflict.domain)}`}>{t('admin.dns_review.locate_record')}</a>
+						</div>
+					{/if}
 					{#if tlsPolicy.skip_domains.length === 0}
 						<p class="sj-hint">No skip domains</p>
 					{:else}
-						<div class="sj-tls-tags">
-							{#each tlsPolicy.skip_domains as d}
-								<Tag label={d} onremove={() => removeSkipDomain(d)} />
+						<div class="sj-tls-tags" id="tls-skip-list">
+							{#each tlsPolicy.skip_domains as d (d)}
+								<span id={tagAnchorId('skip', d)} class="sj-tls-tag" tabindex="-1" class:sj-tls-tag--conflict={isConflicted(enforceConflict, 'skip', d) || isConflicted(skipConflict, 'skip', d)}>
+									<Tag label={d} onremove={() => removeSkipDomain(d)} />
+								</span>
 							{/each}
 						</div>
 					{/if}
@@ -273,6 +423,8 @@
 						<Badge variant="success" label="Saved" />
 					{/if}
 				</div>
+			{:else if tlsPolicyError}
+				<Button variant="secondary" size="sm" onclick={loadTLSPolicy}>{t('common.retry')}</Button>
 			{/if}
 		{/snippet}
 	</Card>
@@ -292,7 +444,7 @@
 				<table class="sj-table">
 					<thead><tr><th>Type</th><th>Name</th><th>Status</th><th>Value / Expected</th></tr></thead>
 					<tbody>
-						{#each h.checks as c}
+						{#each h.checks as c, i (c.type + c.name + i)}
 							<tr>
 								<td>{c.type}</td>
 								<td>{c.name}</td>
@@ -346,12 +498,39 @@
 
 	.sj-search-bar {
 		display: flex;
-		gap: 8px;
-		align-items: center;
-		margin-bottom: 16px;
+		flex-wrap: wrap;
+		align-items: flex-end;
+		gap: var(--space-2);
+		margin-bottom: var(--space-4);
 	}
-	.sj-search-bar :global(.sj-input) {
-		flex: 1;
+	.sj-domain-field {
+		flex: 1 1 16rem;
+		min-width: 0;
+	}
+	.sj-domain-label {
+		display: block;
+		margin-bottom: var(--space-1);
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+	.sj-domain-field :global(.sj-input) {
+		width: 100%;
+	}
+	.sj-domain-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+	.sj-dns-status {
+		margin-bottom: var(--space-2);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+	}
+	.sj-dns-status-domain {
+		font-family: var(--font-mono);
+		overflow-wrap: anywhere;
+		color: var(--text-primary);
 	}
 
 	.sj-dns-code {
@@ -472,5 +651,34 @@
 		font-size: var(--text-sm);
 		color: var(--text-caption);
 		margin: var(--space-1) 0 0;
+	}
+	.sj-domain-conflict {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2);
+	}
+	.sj-domain-conflict-link {
+		color: inherit;
+		font-weight: 600;
+	}
+	.sj-tls-tag {
+		display: inline-flex;
+	}
+	.sj-tls-tag--conflict {
+		outline: 2px solid var(--danger-fg);
+		outline-offset: var(--space-1);
+		border-radius: var(--radius-sm);
+	}
+	@media (max-width: 32rem) {
+		.sj-search-bar {
+			align-items: stretch;
+		}
+		.sj-domain-field {
+			flex-basis: 100%;
+		}
+		.sj-domain-actions {
+			width: 100%;
+		}
 	}
 </style>

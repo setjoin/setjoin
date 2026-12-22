@@ -1186,6 +1186,16 @@ const en: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.dns_review.domain_label": "Domain",
+  "admin.dns_review.locate_record": "Locate record",
+  "admin.dns_review.generating_status": "Generating DNS records...",
+  "admin.dns_review.verifying_status": "Verifying DNS...",
+  "admin.dns_review.generated_for": "Generated records for",
+  "admin.dns_review.verified_for": "Verification results for",
+  "admin.dns_review.duplicate_enforce": "Domain is already listed in Enforce Domains.",
+  "admin.dns_review.duplicate_skip": "Domain is already listed in Skip Domains.",
+  "admin.dns_review.conflict_from_skip": "Domain is already listed in Skip Domains. Remove it there before adding it to Enforce Domains.",
+  "admin.dns_review.conflict_from_enforce": "Domain is already listed in Enforce Domains. Remove it there before adding it to Skip Domains.",
   "admin.sidebar.title": "Admin",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",

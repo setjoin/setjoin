@@ -1100,6 +1100,16 @@ const zh: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.dns_review.domain_label": "域名",
+  "admin.dns_review.locate_record": "定位记录",
+  "admin.dns_review.generating_status": "正在生成 DNS 记录...",
+  "admin.dns_review.verifying_status": "正在验证 DNS...",
+  "admin.dns_review.generated_for": "已生成记录的域名",
+  "admin.dns_review.verified_for": "验证结果所属域名",
+  "admin.dns_review.duplicate_enforce": "该域名已在强制域名列表中。",
+  "admin.dns_review.duplicate_skip": "该域名已在跳过域名列表中。",
+  "admin.dns_review.conflict_from_skip": "该域名已在跳过域名列表中。请先从中移除，再添加到强制域名列表。",
+  "admin.dns_review.conflict_from_enforce": "该域名已在强制域名列表中。请先从中移除，再添加到跳过域名列表。",
   "admin.sidebar.title": "管理后台",
   "admin.sidebar.dashboard": "仪表盘",
   "admin.sidebar.system": "系统",

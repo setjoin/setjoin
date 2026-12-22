@@ -1186,6 +1186,16 @@ const de: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.dns_review.domain_label": "Domain",
+  "admin.dns_review.locate_record": "Eintrag suchen",
+  "admin.dns_review.generating_status": "DNS-Einträge werden generiert...",
+  "admin.dns_review.verifying_status": "DNS wird überprüft...",
+  "admin.dns_review.generated_for": "Generierte Einträge für",
+  "admin.dns_review.verified_for": "Überprüfungsergebnisse für",
+  "admin.dns_review.duplicate_enforce": "Die Domain ist bereits in Erzwingungsdomänen aufgeführt.",
+  "admin.dns_review.duplicate_skip": "Die Domain ist bereits in Überspringungsdomänen aufgeführt.",
+  "admin.dns_review.conflict_from_skip": "Die Domain ist bereits in Überspringungsdomänen aufgeführt. Entfernen Sie sie dort, bevor Sie sie zu Erzwingungsdomänen hinzufügen.",
+  "admin.dns_review.conflict_from_enforce": "Die Domain ist bereits in Erzwingungsdomänen aufgeführt. Entfernen Sie sie dort, bevor Sie sie zu Überspringungsdomänen hinzufügen.",
   "admin.sidebar.title": "Verwaltung",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",
