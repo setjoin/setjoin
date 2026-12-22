@@ -595,7 +595,7 @@ describe('CalendarApp', () => {
 			render(CalendarApp);
 			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
 			await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-			await fireEvent.input(screen.getByLabelText('Attendees (emails)'), { target: { value: 'outside@example.test' } });
+			await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), { target: { value: 'outside@example.test' } });
 			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
 			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
 			await tick();
