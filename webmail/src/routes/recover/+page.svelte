@@ -426,6 +426,7 @@
 			min-width: var(--table-toolbar-height);
 		}
 	}
+
 	@media (max-width: 767px) {
 		.compact-label { display: inline; }
 		fieldset :global(.sj-table) { display: block; }
@@ -437,6 +438,7 @@
 		fieldset :global(.sj-table td:last-child) { grid-column: 1 / -1; padding-block-end: var(--space-3); }
 		fieldset :global(.sj-table tbody), fieldset :global(.sj-table thead) { display: block; }
 	}
+
 	@media (forced-colors: active) {
 		section:focus-visible { outline: 1px solid Highlight; }
 	}

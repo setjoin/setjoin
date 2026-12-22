@@ -220,7 +220,6 @@
 		"routes/admin/(access)/scope-sets/+page.svelte": 1,
 		"routes/admin/(identity)/device-lockdown/+page.svelte": 1,
 		"routes/admin/(logs)/audit/+page.svelte": 5,
-		"routes/admin/(mail)/quarantine/+page.svelte": 1,
 		"routes/blocked/+page.svelte": 7,
 		"routes/security-event/+page.svelte": 2,
 		"routes/settings/storage/+page.svelte": 6

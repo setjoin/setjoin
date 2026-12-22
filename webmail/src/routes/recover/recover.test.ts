@@ -209,16 +209,17 @@ describe('Recover deleted items page', () => {
 		const api = mailbox(rows);
 		render(RecoverPage);
 		await screen.findByText('Report 1');
+		const navigation = () => within(screen.getByRole('navigation', { name: 'Deleted mail pages' }));
 		expect(screen.getByText('1–100 of 101')).toBeVisible();
 		await fireEvent.click(screen.getByLabelText(/Select all.*page/i));
 		expect(screen.getByLabelText(/Report 100$/)).toBeChecked();
 		expect(screen.queryByText('Report 101')).toBeNull();
-		await fireEvent.click(button('Next page'));
+		await fireEvent.click(navigation().getByRole('button', { name: 'Next page' }));
 		await screen.findByText('Report 101');
 		expect(screen.queryByText('Report 1')).toBeNull();
 		expect(screen.getByText('101–101 of 101')).toBeVisible();
-		expect(button('Next page')).toBeDisabled();
-		expect(button('Previous page')).toBeEnabled();
+		expect(navigation().getByRole('button', { name: 'Next page' })).toBeDisabled();
+		expect(navigation().getByRole('button', { name: 'Previous page' })).toBeEnabled();
 		expect(api.calls[1]).toEqual({ method: 'Email/deletedQuery', accountId: '41', limit: 100, position: 100 });
 		expect(check(/Report 101/)).not.toBeChecked();
 		await fireEvent.click(check(/Report 101/));
@@ -255,6 +256,8 @@ describe('Recover deleted items page', () => {
 		}));
 		await waitFor(() => expect(result()).toHaveTextContent(/Recovered.*Old report/));
 		expect(result()).toHaveTextContent(/Not recovered.*Annual plan/);
+		// The confirmed receipt precedes the independent page reconciliation.
+		await screen.findByRole('checkbox', { name: /Annual plan/ });
 		await waitFor(() => expect(screen.queryByRole('checkbox', { name: /Old report/ })).toBeNull());
 		expect(check(/Annual plan/)).not.toBeChecked();
 		expect(check(/Unrelated memo/)).not.toBeChecked();

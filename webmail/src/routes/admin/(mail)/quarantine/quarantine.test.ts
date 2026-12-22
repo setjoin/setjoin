@@ -177,7 +177,8 @@ describe('Admin quarantine scope and receipts', () => {
 		await renderAdmin();
 		await screen.findByText('You won');
 		const search = screen.getByRole('searchbox', { name: /search/i });
-		const status = screen.getByRole('combobox', { name: /status/i });
+		const status = screen.getByRole('combobox', { name: 'Quarantine status' });
+		expect(status).toHaveValue('active');
 		const old = deferred();
 		const startBody = vi.fn(async () => (await old.response).json());
 		api.rows.mockImplementation(async (term, state) => {
@@ -189,6 +190,7 @@ describe('Admin quarantine scope and receipts', () => {
 		});
 		await fireEvent.input(search, { target: { value: 'first' } });
 		await fireEvent.change(status, { target: { value: 'released' } });
+		expect(screen.getByRole('combobox', { name: 'Quarantine status' })).toHaveValue('released');
 		await waitFor(() => expect(startBody).toHaveBeenCalledTimes(1));
 		await fireEvent.input(search, { target: { value: 'last' } });
 		await fireEvent.change(status, { target: { value: 'rejected' } });

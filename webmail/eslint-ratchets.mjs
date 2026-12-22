@@ -899,12 +899,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(mail)/quarantine/+page.svelte": {
-		"occurrences": [
-			"new URLSearchParams({ status, limit: '50' })"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/(mail)/queue/+page.svelte": {
 		"occurrences": [
 			"new Set(retrying)",
@@ -968,13 +962,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date()",
 			"new URLSearchParams()",
 			"new URLSearchParams()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/quarantine/+page.svelte": {
-		"occurrences": [
-			"new Map<number, ReturnType<typeof setTimeout>>()",
-			"new Set(acting)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},

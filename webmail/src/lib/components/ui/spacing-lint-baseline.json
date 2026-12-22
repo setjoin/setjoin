@@ -2151,28 +2151,6 @@
 		"padding: 0.5rem",
 		"width: 8px"
 	],
-	"routes/admin/(mail)/quarantine/+page.svelte": [
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 8px",
-		"gap: 8px",
-		"height: 400px",
-		"height: 400px",
-		"margin-bottom: 12px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin: 4px 0 0",
-		"margin: 8px 0",
-		"margin: 8px 0",
-		"margin: 8px 0 0",
-		"max-width: 320px",
-		"max-width: 980px",
-		"padding: 0 10px",
-		"padding: 0 10px",
-		"padding: 8px",
-		"padding: 8px 12px",
-		"padding: 8px 12px"
-	],
 	"routes/admin/(mail)/queue/+page.svelte": [
 		"gap: 12px",
 		"gap: 12px",
@@ -2692,10 +2670,6 @@
 	"routes/meet/join/[slug]/+page.svelte": [
 		"max-width: 480px",
 		"padding: clamp(16px, 4vw, 32px) clamp(12px, 4vw, 20px) 48px"
-	],
-	"routes/quarantine/+page.svelte": [
-		"height: 400px",
-		"max-width: 900px"
 	],
 	"routes/security-event/+page.svelte": [
 		"gap: 10px",
