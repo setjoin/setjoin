@@ -91,7 +91,8 @@ for t in $tables; do
         }'
   )"
   for col in attempt_count next_attempt_at last_error status; do
-    if ! printf '%s\n' "$stmts" | grep -iqE "[^a-z0-9_]${col}[^a-z0-9_]"; then
+    # Drain every statement. An early grep exit can break printf under pipefail.
+    if ! printf '%s\n' "$stmts" | grep -iE "[^a-z0-9_]${col}[^a-z0-9_]" >/dev/null; then
       missing="$missing $col"
     fi
   done
