@@ -21,6 +21,8 @@ const en: Record<string, string> = {
   "login.email": "Email",
   "login.email_placeholder": "you@example.com",
   "login.password": "Password",
+  "login.session_revoked_notice":
+    "You’ve been signed out. Sign in again to continue.",
   "login.password_placeholder": "Enter your password",
   "login.submit": "Sign In",
   "login.loading": "Signing in...",
@@ -974,6 +976,33 @@ const en: Record<string, string> = {
   "settings.change_password": "Change password",
   "settings.totp_enrolled": "Authenticator app, enrolled {date}",
   "settings.passkey_added": "Added {date} · {device}",
+  "settings.passkeys.loading": "Loading passkeys…",
+  "settings.passkeys.empty": "No passkeys registered.",
+  "settings.passkeys.failed": "Could not load passkeys.",
+  "settings.passkeys.unnamed": "Unnamed device",
+  "settings.passkeys.adding": "Adding passkey…",
+  "settings.passkeys.success": "Passkey added",
+  "settings.passkeys.add_failed": "Could not add the passkey. Try again.",
+  "settings.authenticator.review": "Review account security",
+  "settings.authenticator.unknown":
+    "Could not confirm your authenticator status. Review your account security.",
+  "settings.authenticator.manual":
+    "Enter this setup key manually in your authenticator app. Then enter the code it generates.",
+  "settings.authenticator.setup": "Set up authenticator",
+  "settings.authenticator.setup_failed":
+    "Could not set up your authenticator. Try again.",
+  "settings.authenticator.verify": "Verify & enable",
+  "settings.authenticator.verify_failed": "Could not verify the code. Try again.",
+  "settings.authenticator.enabled": "Authenticator enabled",
+  "settings.authenticator.disable": "Disable authenticator",
+  "settings.authenticator.removing": "Removing…",
+  "settings.authenticator.disabled": "Authenticator disabled",
+  "settings.authenticator.code": "Authenticator or recovery code",
+  "settings.authenticator.confirm": "Type {word} to confirm",
+  "settings.authenticator.support":
+    "If you lost your authenticator and have no recovery codes, contact support to remove it.",
+  "settings.authenticator.remove_failed":
+    "Could not disable the authenticator. Try again.",
   "settings.saved": "Saved",
   "settings.subtitle":
     "Your preferences. Server administration lives in the admin consoles.",
@@ -1062,6 +1091,13 @@ const en: Record<string, string> = {
   "login.checking": "Checking…",
   "login.passkey_instead": "Use a passkey instead",
   "login.forgot_password": "Forgot password?",
+  "login.identity": "Signing in to {site} as {email}.",
+  "login.directory_hint": "Enter your full sign-in name, including the domain, in the email field.",
+  "login.password_help": "Contact your administrator through your usual support channel to reset your password. If your organization manages sign-in, use its account recovery process.",
+  "login.threat.restricted": "Sign-in is restricted.",
+  "login.threat.support": "Contact your administrator through your usual support channel for help.",
+  "login.threat.retry_ready": "You can try again now.",
+  "mfa.enter_six_digits": "Enter exactly six digits.",
   "login.footer_self_hosted": "self-hosted with setjoin",
   "login.footer_data_local": "All data stays on your hardware.",
 
@@ -1099,7 +1135,30 @@ const en: Record<string, string> = {
   "mfa.verifying": "Verifying…",
   "mfa.sign_in": "Sign in",
 
+  // ── Local setup ──
+  "setup.title": "Setjoin setup",
+  "setup.local_admin": "Local administrator action required",
+  "setup.read_only":
+    "This page only checks setup status. Enter passwords and backup keys on the server.",
+  "setup.status.checking": "Checking server state…",
+  "setup.status.waiting": "Waiting for local setup to complete",
+  "setup.status.unavailable": "The server status endpoint is temporarily unavailable",
+  "setup.status.complete": "Setup complete. Returning to sign-in…",
+  "setup.new": "New installation",
+  "setup.command_help":
+    "Connect to the server over SSH and run this command. Enter the password when prompted.",
+  "setup.replace_address":
+    "Replace admin@example.com with the administrator’s email address.",
+  "setup.restore": "Restore a backup",
+  "setup.restore_help":
+    "Run this command on the server. Select the backup and enter any required keys there.",
+  "setup.next":
+    "This page checks every two seconds and returns to sign-in when setup is complete.",
+
   // ── Apps ──
+  "apps.loading": "Loading apps…",
+  "apps.load_failed": "Could not load your apps.",
+  "apps.tagline": "Workspace",
   "apps.title": "Apps",
   "apps.mail.desc": "Inbox, compose, and manage email",
   "apps.calendar.desc": "Events, scheduling, and free/busy",
@@ -3151,6 +3210,52 @@ const en: Record<string, string> = {
   "security.authMethod.kerberos": "Kerberos",
   "security.authMethod.app_password": "App password",
   "security.not_me": "This wasn't me",
+  "security.session_unavailable":
+    "Could not verify this session. Refresh the page to try again.",
+  "security.tabs.devices": "Login devices",
+  "security.tabs.history": "Login history",
+  "security.tabs.authenticator": "Authenticator",
+  "security.score.title": "Security score",
+  "security.score.failed": "Could not load the security score.",
+  "security.score.loading": "Loading security score…",
+  "security.score.authenticator": "Authenticator app",
+  "security.score.recovery": "Recovery code availability",
+  "security.score.history": "Recent sign-in attempts",
+  "security.score.devices": "Number of devices (up to 5)",
+  "security.score.review_authenticator": "Review how to set up authenticator",
+  "security.score.review_recovery": "Review recovery codes",
+  "security.score.review_history": "Review login history",
+  "security.score.review_devices": "Review devices",
+  "security.devices.heading": "Devices on this account",
+  "security.devices.loading": "Loading devices…",
+  "security.devices.failed": "Could not load login devices.",
+  "security.devices.empty": "No devices found.",
+  "security.devices.current": "This device",
+  "security.devices.platform": "Platform",
+  "security.devices.seen": "Last seen",
+  "security.devices.trust": "Trust",
+  "security.devices.managed": "Managed",
+  "security.devices.known": "Known",
+  "security.devices.risky": "At risk",
+  "security.devices.trusted": "Trusted",
+  "security.devices.quarantined": "Quarantined",
+  "security.devices.unknown": "Unknown",
+  "security.devices.full": "{summary}… Full client label",
+  "security.certs.failed": "Could not load certificates.",
+  "security.authenticator.heading": "Authenticator app and time-based codes (TOTP)",
+  "security.authenticator.active": "Active",
+  "security.authenticator.inactive":
+    "An authenticator app is not set up for this account.",
+  "security.authenticator.failed": "Could not confirm your authenticator status.",
+  "security.authenticator.replace": "Re-enroll",
+  "security.authenticator.remove": "Disable",
+  "security.authenticator.invalid": "Invalid code. Please try again.",
+  "security.authenticator.remove_failed": "Failed to remove TOTP. Please try again.",
+  "security.sessions.failed": "Could not load active sessions.",
+  "security.sessions.none": "No active sessions were listed.",
+  "security.sessions.revokeAllUnknown":
+    "The session count is unavailable. This will end all sessions, including this one. You will be signed out.",
+  "security.secure_account.no_others": "No other sessions were listed.",
 
   "security.sessions.heading": "Active sessions",
   "security.sessions.empty": "Only signed in on this device.",
@@ -4017,6 +4122,21 @@ const en: Record<string, string> = {
 
   // ── Device lockdown — end-user blocked screen (CA-2 T15b / shared-widget §7) ──
   "device_lockdown.blocked.title": "This device needs approval",
+  "device_lockdown.blocked.native_body":
+    "Your organization requires approval for this device. You can’t request approval from this app.",
+  "device_lockdown.blocked.copied": "Device reference copied.",
+  "device_lockdown.blocked.checking": "Checking access…",
+  "device_lockdown.blocked.check_waiting":
+    "Access is still restricted. Check again after your administrator approves this device.",
+  "device_lockdown.blocked.check_expired":
+    "Your session has expired. Sign in again to check access.",
+  "device_lockdown.blocked.check_failed": "Could not check access. Try again later.",
+  "device_lockdown.blocked.choose_platform":
+    "Choose your operating system and package",
+  "device_lockdown.blocked.loading_packages": "Loading installation packages…",
+  "device_lockdown.blocked.packages_failed": "Could not load installation packages.",
+  "device_lockdown.blocked.no_packages":
+    "No compatible packages are listed. Ask your support team for the app.",
   "device_lockdown.blocked.body":
     "Your organization only allows mail on approved devices. This device isn't approved yet.",
   "device_lockdown.blocked.request": "Request approval",
@@ -4025,7 +4145,7 @@ const en: Record<string, string> = {
   "device_lockdown.blocked.requested":
     "Approval requested — waiting for your administrator.",
   "device_lockdown.blocked.requested_ack":
-    "We've told your administrator — you'll get access once it's approved.",
+    "Check access here without sending another request.",
   "device_lockdown.blocked.requesting": "Requesting…",
   "device_lockdown.blocked.request_error":
     "Couldn't send the request. Try again.",
@@ -4177,6 +4297,9 @@ const en: Record<string, string> = {
   "blocked.contact_it": "Contact IT",
   "blocked.copy_id": "Copy correlation ID",
   "blocked.copied": "Correlation ID copied",
+  "blocked.offline_contact":
+    "Contact your administrator by phone or through your usual support channel.",
+  "blocked.copy_manual": "Could not copy. Select the reference and copy it manually.",
   "blocked.quote_to_it": "Quote this to IT",
   "blocked.switch_user": "Sign in as a different user",
   "blocked.generic": "Contact your administrator.",
