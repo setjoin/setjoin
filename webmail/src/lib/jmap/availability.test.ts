@@ -665,4 +665,146 @@ describe("calendar availability and directory client", () => {
 			).rejects.toThrow();
 		},
 	);
+
+	const shiftedWindow = { start: "2031-03-03T09:10:00+01:00", end: "2031-03-03T14:10:00+01:00" };
+	const shiftedLaterWindow = { start: "2031-03-03T15:00:00+01:00", end: "2031-03-03T17:00:00+01:00" };
+	const shiftedQuery: AvailabilityQuery = {
+		personIds: [],
+		windows: [shiftedWindow, shiftedLaterWindow],
+		timeZone: "Europe/Paris",
+		durationMinutes: 15,
+	};
+
+	function shiftedSlots(count: number): AvailabilitySlot[] {
+		return Array.from({ length: count }, (_, index) => {
+			const startMinutes = 9 * 60 + 10 + index * 15;
+			const endMinutes = startMinutes + 15;
+			return {
+				windowIndex: 0,
+				start: `2031-03-03T${hour(Math.floor(startMinutes / 60))}:${hour(startMinutes % 60)}:00+01:00`,
+				end: `2031-03-03T${hour(Math.floor(endMinutes / 60))}:${hour(endMinutes % 60)}:00+01:00`,
+				score: 24,
+				contiguousFreeMinutes: 300,
+				conflictCount: 0,
+			};
+		});
+	}
+
+	it("accepts equivalent PostgreSQL UTC offset replies", async () => {
+		const body: AvailabilityBody = {
+			accountId: ACCOUNT,
+			durationMinutes: 30,
+			windows: [
+				{
+					start: "2031-03-03T08:00:00Z",
+					end: "2031-03-03T11:00:00+00:00",
+					people: [
+						known(0, [{ start: "2031-03-03T08:15:00Z", end: "2031-03-03T08:45:00+00:00" }]),
+						known(1, [{ start: "2031-03-03T09:00:00Z", end: "2031-03-03T09:30:00+00:00" }]),
+					],
+				},
+				{
+					start: "2031-03-03T12:00:00Z",
+					end: "2031-03-03T16:00:00+00:00",
+					people: [known(0), known(1)],
+				},
+			],
+			slots: [
+				{
+					...FREE_SLOT,
+					start: "2031-03-03T09:45:00Z",
+					end: "2031-03-03T10:15:00+00:00",
+				},
+			],
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["CalendarEvent/queryAvailability", body, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, knownQuery)).resolves.toEqual(body);
+	});
+
+	it("accepts a complete twenty-result checked prefix on a relative grid", async () => {
+		const body: AvailabilityBody = {
+			accountId: ACCOUNT,
+			durationMinutes: 15,
+			windows: [{ ...shiftedWindow, people: [known(0)] }],
+			slots: shiftedSlots(20),
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["CalendarEvent/queryAvailability", body, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, shiftedQuery)).resolves.toEqual(body);
+	});
+
+	it("rejects a shortened checked prefix before twenty slots", async () => {
+		const body: AvailabilityBody = {
+			accountId: ACCOUNT,
+			durationMinutes: 15,
+			windows: [{ ...shiftedWindow, people: [known(0)] }],
+			slots: shiftedSlots(19),
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["CalendarEvent/queryAvailability", body, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, shiftedQuery)).rejects.toThrow();
+	});
+
+	it("rejects an off-grid slot relative to a shifted window start", async () => {
+		const body: AvailabilityBody = {
+			accountId: ACCOUNT,
+			durationMinutes: 15,
+			windows: shiftedQuery.windows.map((window) => ({ ...window, people: [known(0)] })),
+			slots: [
+				{
+					windowIndex: 0,
+					start: "2031-03-03T09:15:00+01:00",
+					end: "2031-03-03T09:30:00+01:00",
+					score: 24,
+					contiguousFreeMinutes: 300,
+					conflictCount: 0,
+				},
+			],
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["CalendarEvent/queryAvailability", body, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, shiftedQuery)).rejects.toThrow();
+	});
+
+	it("rejects a known row for a null required peer", async () => {
+		const mixed = mixedBody();
+		const body: AvailabilityBody = {
+			...mixed,
+			windows: mixed.windows.map((window) => ({
+				...window,
+				people: window.people.map((person) => (person.index === 3 ? known(3) : person)),
+			})),
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["CalendarEvent/queryAvailability", body, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, validQuery)).rejects.toThrow();
+	});
+
+	it("rejects a GAL response with a duplicate directory id", async () => {
+		const cards = directoryCards(2);
+		const duplicateId = cards[0].id;
+		const list = cards.map((card, index) => (index === 0 ? card : { ...card, id: duplicateId }));
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["ContactCard/galSearch", { accountId: ACCOUNT, list }, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarDirectorySearch(ACCOUNT, "Synthetic Person")).rejects.toThrow();
+	});
 });
