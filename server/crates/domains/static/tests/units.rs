@@ -156,6 +156,23 @@ fn download_assets_refuse_separators_and_dot_dot() {
 }
 
 #[test]
+fn public_reference_has_a_named_document_and_embedded_asset_links() {
+    use setjoin_static::openapi::DOCS_HTML;
+
+    assert!(DOCS_HTML.contains(r#"<html lang="en">"#));
+    assert!(DOCS_HTML.contains("<title>setjoin API reference</title>"));
+    assert_eq!(DOCS_HTML.matches("<main").count(), 1);
+    let (_, main) = DOCS_HTML.split_once("<main").expect("main landmark");
+    let (main, _) = main.split_once("</main>").expect("closed main landmark");
+    assert!(main.contains(r#"spec-url="/api/openapi.yaml""#));
+    assert!(!DOCS_HTML.contains("/api/openapi.full"));
+    assert!(DOCS_HTML.contains(r#"src="/api/redoc.standalone.js""#));
+    for weight in ["400", "500"] {
+        assert!(DOCS_HTML.contains(&format!("/api/fonts/ibm-plex-sans-{weight}.woff2")));
+    }
+}
+
+#[test]
 fn published_specs_retain_attachment_transfer_without_retired_surfaces() {
     use setjoin_static::openapi::{FULL_JSON, FULL_YAML, PUBLIC_JSON, PUBLIC_YAML};
     for (name, bytes) in [

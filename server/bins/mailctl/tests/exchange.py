@@ -149,7 +149,22 @@ def upload(case, got, raw, doc):
     check(got, calls=[first, second], out=pretty(output))
 
 
+def verify_report_landmarks(page, locale):
+    assert f'<html lang="{locale}">' in page
+    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
+    assert page.count("<main>") == page.count("</main>") == 1
+    main = page.split("<main>")[1].split("</main>")[0]
+    assert main.count("<h1>") == main.count("<table>") == 1
+    region = re.search(r'<div\b([^>]*)>\s*<table>', main)
+    assert region is not None
+    assert 'role="region"' in region[1] and 'tabindex="0"' in region[1]
+    assert re.search(r'aria-label="[^"]+"', region[1])
+    assert re.search(r"</table>\s*</div>", main)
+    assert "<script" not in page and "<link" not in page
+
+
 def verify_v1_html(raw, digest, rows):
+    verify_report_landmarks(raw, "zh-CN")
     # CSS is presentation. Validate the encoded text, metadata, table header,
     # all cells and document boundaries independently of its layout.
     before, rest = raw.split("<style>")
@@ -371,6 +386,7 @@ def a0_page(report, locale):
         + "</tbody>"
         + interpolate(suffix, fields)
     )
+    verify_report_landmarks(page, locale)
     assert (
         "Not importable" in page
         and report["source"]["organization"] not in page
