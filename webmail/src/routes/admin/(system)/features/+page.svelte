@@ -280,6 +280,16 @@
 		lastFocusedToggleKey = null;
 	}
 
+	async function fetchRegistry(): Promise<Registry> {
+		const [switches, legacy] = await Promise.all([adminSwitchList(), adminFeatureList()]);
+		const unregistered = legacy.filter(row => row.classification === 'unknown')
+			.map(row => ({ ...row, category: 'unknown' as const }));
+		return {
+			mode: legacy[0]?.registryMode ?? 'observe',
+			rows: [...unregistered, ...sortFeatureToggles(switches)]
+		};
+	}
+
 	async function loadToggles() {
 		const generation = ++loadGeneration;
 		const startedWithAccess = untrack(() => hasConfigPermission());
