@@ -33,6 +33,7 @@ import {
 	listDelegations,
 	rsvpOnBehalf,
 	proposeNewTime,
+	findFreeSlots,
 	updateOccurrence,
 	listResources,
 	sendMeetingUpdate,
@@ -98,6 +99,22 @@ describe('calendar store — A3 actions', () => {
 			'2026-07-02T10:00:00Z',
 			'2026-07-02T10:30:00Z'
 		);
+	});
+
+	it('returns ranked calendar slots from the JMAP array response (#899)', async () => {
+		// CalendarEvent/queryFreeSlots returns its ranked list directly.
+		const slots = [{
+			start: '2020-06-15T09:45:00+00:00',
+			end: '2020-06-15T10:15:00+00:00',
+			score: 70, conflictCount: 0, contiguousFreeMinutes: 480
+		}];
+		vi.mocked(client.calendarEventQueryFreeSlots).mockResolvedValueOnce(
+			slots as unknown as Awaited<ReturnType<typeof client.calendarEventQueryFreeSlots>>
+		);
+		await expect(findFreeSlots({
+			userIds: ['901'], start: '2020-06-15T00:00:00Z', end: '2020-06-16T00:00:00Z',
+			durationMinutes: 30, maxSlots: 5
+		})).resolves.toEqual(slots);
 	});
 
 	it('updateOccurrence passes the scope through', async () => {

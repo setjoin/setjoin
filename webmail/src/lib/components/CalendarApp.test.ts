@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import CalendarApp from './CalendarApp.svelte';
 import {
@@ -8,6 +9,9 @@ import {
 	loadCalendars,
 	loadIdentities,
 	createEvent,
+	deleteEvent,
+	proposeNewTime,
+	updateEvent,
 	findFreeSlots,
 	openSharedCalendar,
 	listResources
@@ -15,7 +19,8 @@ import {
 import { selectedDate, viewMode } from '$lib/stores/calendar';
 import { fetchTasks } from '$lib/stores/tasks';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
-import { createMeeting } from '$lib/meet/api';
+import { createMeeting, MeetError } from '$lib/meet/api';
+import { user } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
 
 vi.mock('$lib/meet/api', async () => {
@@ -123,7 +128,7 @@ describe('CalendarApp', () => {
 		vi.mocked(fetchTasks).mockResolvedValue([]);
 		viewMode.set('month');
 		calendars.set([{ id: 'cal1', name: 'Personal', color: '#4A90D9' }]);
-		selectedDate.set(new Date('2026-06-15'));
+		selectedDate.set(new Date(2026, 5, 15));
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
 		jmapSession.set({
@@ -517,6 +522,141 @@ describe('CalendarApp', () => {
 			p.textContent?.includes(title)
 		);
 	}
+
+	describe('calendar actions across local dates and partial saves (#899)', () => {
+		// These are local wall times. Run this file with TZ=Asia/Shanghai and
+		// TZ=America/Los_Angeles to cover both directions of the UTC date boundary.
+		const overnight = {
+			id: '712', calendarId: 'cal1', title: 'Night shift',
+			start: new Date(2026, 5, 15, 23, 30).toISOString(),
+			end: new Date(2026, 5, 16, 0, 30).toISOString(),
+		};
+
+		beforeEach(() => {
+			const previous = get(user);
+			user.set({ email: 'guest@example.test', isAdmin: false, hasMailbox: true });
+			vi.mocked(createEvent).mockReset().mockResolvedValue({
+				created: { k1: '712' },
+			} as unknown as Awaited<ReturnType<typeof createEvent>>);
+			vi.mocked(createMeeting).mockReset();
+			return () => {
+				user.set(previous);
+				vi.mocked(createEvent).mockReset();
+				vi.mocked(createMeeting).mockReset();
+			};
+		});
+
+		async function openOvernight() {
+			calendarEvents.events = [{
+				...overnight,
+				attendees: [{ email: 'guest@example.test', participationStatus: 'needs-action' }],
+				organizer: { email: 'host@example.test' },
+			}];
+			const { container } = render(CalendarApp);
+			await fireEvent.click(eventPill(container, overnight.title)!);
+			return screen.findByRole('dialog', { name: overnight.title });
+		}
+
+		it('prefills the date selected on the month, even east of UTC', async () => {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByText('15'));
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-15');
+			expect(screen.getByLabelText('End date')).toHaveValue('2026-06-15');
+		});
+
+		it('creates a local 23:00 slot ending at midnight on the next day', async () => {
+			viewMode.set('day');
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Create event at 23:00' }));
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-15');
+			expect(screen.getByLabelText('End date')).toHaveValue('2026-06-16');
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Last hour' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			expect(createEvent).toHaveBeenCalledWith(expect.objectContaining({
+				start: new Date(2026, 5, 15, 23).toISOString(),
+				end: new Date(2026, 5, 16).toISOString(),
+			}));
+		});
+
+		it('round-trips both instants when editing an overnight event', async () => {
+			const detail = await openOvernight();
+			await fireEvent.click(within(detail).getByRole('button', { name: 'Edit' }));
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-15');
+			expect(screen.getByLabelText('End date')).toHaveValue('2026-06-16');
+			await fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+			expect(updateEvent).toHaveBeenCalledWith(overnight.id, expect.objectContaining({
+				start: overnight.start, end: overnight.end,
+			}));
+		});
+
+		it('sends the same instants when the attendee accepts the prefilled proposal', async () => {
+			const detail = await openOvernight();
+			await fireEvent.click(within(detail).getByRole('button', { name: 'Propose new time' }));
+			expect(screen.getByLabelText('Proposed start')).toHaveValue('2026-06-15T23:30');
+			expect(screen.getByLabelText('Proposed end')).toHaveValue('2026-06-16T00:30');
+			await fireEvent.click(screen.getByRole('button', { name: 'Send proposal' }));
+			expect(proposeNewTime).toHaveBeenCalledWith(overnight.id, overnight.start, overnight.end);
+		});
+
+		it.each(['Enter', ' '])('activating an event with %j never starts a new event', async (key) => {
+			calendarEvents.events = [overnight];
+			const { container } = render(CalendarApp);
+			const target = eventPill(container, overnight.title)!;
+			target.focus();
+			// jsdom does not synthesize the native button click for a keyboard event.
+			const down = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			const allowed = target.dispatchEvent(down);
+			await tick();
+			expect(screen.queryByLabelText('Title')).toBeNull();
+			await fireEvent.keyUp(target, { key });
+			if (allowed) await fireEvent.click(target);
+			expect(screen.getByRole('dialog', { name: overnight.title })).toBeInTheDocument();
+			expect(createEvent).not.toHaveBeenCalled();
+		});
+
+		it.each(['button', 'form'])('rejects reversed dates via the %s and preserves the draft', async (source) => {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			const title = screen.getByLabelText('Title');
+			await fireEvent.input(title, { target: { value: 'Do not lose' } });
+			await fireEvent.input(screen.getByLabelText('End date'), { target: { value: '2026-06-13' } });
+			if (source === 'button') await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			else await fireEvent.submit(title.closest('form')!);
+			expect(createEvent).not.toHaveBeenCalled();
+			expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent(/end/i);
+			expect(title).toHaveValue('Do not lose');
+		});
+
+		it('keeps a rejected deletion visible and focused inside the original dialog', async () => {
+			vi.mocked(deleteEvent).mockRejectedValueOnce(new Error('Calendar refused deletion'));
+			const detail = await openOvernight();
+			await fireEvent.click(within(detail).getByRole('button', { name: 'Delete' }));
+			const alert = await within(detail).findByRole('alert');
+			expect(alert).toHaveTextContent('Calendar refused deletion');
+			expect(alert).toHaveFocus();
+		});
+
+		it('retries only a refused meeting after the event has been committed', async () => {
+			vi.mocked(createMeeting)
+				.mockRejectedValueOnce(new MeetError({ status: 422, code: '', detail: 'Meeting rejected' }))
+				.mockResolvedValueOnce({ meetingId: 314, slug: 'night', roomName: 'Night', chatChannelId: null });
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Night shift' } });
+			await fireEvent.click(screen.getByLabelText('Add setjoin Meet'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			const editor = within(screen.getByRole('dialog'));
+			const alert = await editor.findByRole('alert');
+			expect(alert).toHaveTextContent(/event.*saved/i);
+			expect(alert).toHaveTextContent(/meeting rejected/i);
+			expect(editor.queryByRole('button', { name: 'Create' })).toBeNull();
+			await fireEvent.click(editor.getByRole('button', { name: /retry.*meet/i }));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(createEvent).toHaveBeenCalledTimes(1);
+			expect(createMeeting).toHaveBeenCalledTimes(2);
+			expect(createMeeting).toHaveBeenLastCalledWith(expect.objectContaining({ calendarEventId: 712 }));
+		});
+	});
 
 	it('an event with its own color renders with that (safeColor-guarded) color', async () => {
 		calendarEvents.events = [
