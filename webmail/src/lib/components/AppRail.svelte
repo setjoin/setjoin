@@ -185,8 +185,7 @@
 		background: var(--surface-card);
 		border-right: 1px solid var(--border-default);
 		height: 100%;
-		overflow-x: hidden;
-		overflow-y: auto;
+		overflow: hidden auto;
 		scrollbar-width: thin;
 	}
 

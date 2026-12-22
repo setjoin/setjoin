@@ -190,7 +190,6 @@
 									{/if}
 								</li>
 							{/each}
-							{/each}
 						</ul>
 					</li>
 				{/each}

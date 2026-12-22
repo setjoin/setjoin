@@ -629,6 +629,12 @@ describe('appTitle / activeApp topbar label', () => {
 	])('does not use the mailbox title or mark Mail current on the $page page', async ({ route }) => {
 		setPathname(route);
 		setAuthenticated();
+		jmapSession.set({
+			apiUrl: '/jmap', downloadUrl: '/blobs/{blobId}', uploadUrl: '/upload',
+			eventSourceUrl: '/events', state: 'fixture', accounts: {}, primaryAccounts: {},
+			username: 'alice@test.local', capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
 		const { container, getByLabelText } = render(Layout);
 		const mailLink = getByLabelText('Mail');
 
@@ -643,6 +649,12 @@ describe('appTitle / activeApp topbar label', () => {
 	it('uses a neutral topbar title and does not mark Mail current on an unknown route', async () => {
 		setPathname('/unknown-route-893.test');
 		setAuthenticated();
+		jmapSession.set({
+			apiUrl: '/jmap', downloadUrl: '/blobs/{blobId}', uploadUrl: '/upload',
+			eventSourceUrl: '/events', state: 'fixture', accounts: {}, primaryAccounts: {},
+			username: 'alice@test.local', capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
 		const { container, getByLabelText } = render(Layout);
 		const mailLink = getByLabelText('Mail');
 

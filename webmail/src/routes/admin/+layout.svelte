@@ -401,8 +401,7 @@
 		flex: none;
 		background: var(--surface-sidebar);
 		border-right: 1px solid var(--border-default);
-		overflow-x: hidden;
-		overflow-y: auto;
+		overflow: hidden auto;
 		outline: none;
 	}
 
