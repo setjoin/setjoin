@@ -224,6 +224,53 @@ describe('All Mail in the inbox', () => {
 		expect(api.requests('Mailbox/set')).toHaveLength(0);
 	});
 
+	it('keeps archive, Trash and Spam scopes separate from All Mail after switching away', async () => {
+		const api = gateway();
+		const lastFilter = () => api.requests('Email/query').at(-1)?.filter;
+		navigate('?folder=all');
+		render(InboxPage);
+		await screen.findByText('Harbor archive');
+		const sidebar = within(screen.getByRole('navigation'));
+		expect(lastFilter()).toEqual({ inAllMail: true });
+
+		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
+		await waitFor(() => expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2'));
+		expect(lastFilter()).toEqual({ inArchive: true });
+		expect(lastFilter()).not.toHaveProperty('inAllMail');
+
+		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
+		await waitFor(() => expect(lastFilter()).toEqual({ inAllMail: true }));
+		const beforeTrash = api.requests('Email/query').length;
+		await fireEvent.click(sidebar.getByRole('button', { name: 'Trash' }));
+		await screen.findByText('Harbor trash');
+		expect(api.requests('Email/query').length).toBeGreaterThan(beforeTrash);
+		expect(lastFilter()).toEqual({ inMailbox: '12' });
+		expect(screen.getByRole('link', { name: 'Recover deleted mail' })).toHaveAttribute('href', '/recover');
+		expect(lastFilter()).not.toHaveProperty('inAllMail');
+
+		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
+		await waitFor(() => expect(lastFilter()).toEqual({ inAllMail: true }));
+		expect(screen.queryByRole('link', { name: 'Recover deleted mail' })).toBeNull();
+		await search('in:Spam Harbor');
+		await screen.findByText('Harbor spam');
+		expect(lastFilter()).toEqual({ inMailbox: '15', text: 'Harbor' });
+		expect(lastFilter()).not.toHaveProperty('inAllMail');
+		expect(screen.queryByText('Harbor trash')).not.toBeInTheDocument();
+
+		const beforeArchiveWithSearch = api.requests('Email/query').length;
+		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
+		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeArchiveWithSearch));
+		expect(lastFilter()).toEqual({ inMailbox: '15', text: 'Harbor' });
+		const beforeAllMailWithSearch = api.requests('Email/query').length;
+		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
+		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeAllMailWithSearch));
+		expect(lastFilter()).toEqual({ inMailbox: '15', text: 'Harbor' });
+		expect(lastFilter()).not.toHaveProperty('inAllMail');
+
+		expect(api.requests('Email/set')).toHaveLength(0);
+		expect(api.requests('Mailbox/set')).toHaveLength(0);
+	});
+
 	it('uses the filtered total and next offset, then restarts in the same scope when a label is added', async () => {
 		const api = gateway();
 		navigate('?folder=all');
