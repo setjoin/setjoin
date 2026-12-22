@@ -406,10 +406,12 @@ def exercise_upgrades(binary, dsn, pending, exercise):
         assert CATALOG[6] == (7, retention.V007)
         prefixes.append(CATALOG[:6])
     if v008:
-        assert CATALOG[7] == (8, "V008__continuous_calendar_windows.sql")
+        if CATALOG[7] != (8, "V008__continuous_calendar_windows.sql"):
+            raise AssertionError("V008 catalog mismatch")
         prefixes.append(CATALOG[:7])
     if v009:
-        assert CATALOG[8] == (9, "V009__calendar_availability.sql")
+        if CATALOG[8] != (9, "V009__calendar_availability.sql"):
+            raise AssertionError("V009 catalog mismatch")
         prefixes.append(CATALOG[:8])
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
@@ -567,7 +569,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 if check_scheduling:
                     installed = scheduling.snapshot(dsn, version=CATALOG[-1][0])
                     exercise(current, owner)
-                    assert scheduling.snapshot(dsn, version=CATALOG[-1][0]) == installed
+                    if scheduling.snapshot(dsn, version=CATALOG[-1][0]) != installed:
+                        raise AssertionError("scheduling snapshot mismatch")
                     check_catalog(dsn, CATALOG)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
