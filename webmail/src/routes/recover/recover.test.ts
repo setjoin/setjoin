@@ -274,12 +274,17 @@ describe('Recover deleted items page', () => {
 		render(RecoverPage);
 		await screen.findByText('Old report');
 		await fireEvent.click(check(/Select all.*page/i));
-		await fireEvent.click(button(/Purge selected/));
+		const opener = button(/Purge selected/);
+		await fireEvent.click(opener);
 		const dialog = screen.getByRole('dialog');
 		expect(dialog).toHaveTextContent('Old report');
 		expect(dialog).toHaveTextContent('Annual plan');
 		expect(dialog).toHaveTextContent(/2 emails.*cannot be undone/i);
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(opener).toHaveFocus());
+		await fireEvent.click(opener);
+		await fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+		await waitFor(() => expect(opener).toHaveFocus());
 		expect(api.write).not.toHaveBeenCalled();
 		expect(confirmSpy).not.toHaveBeenCalled();
 	});

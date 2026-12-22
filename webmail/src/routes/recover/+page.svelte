@@ -24,6 +24,7 @@
 	let rows = $state.raw<Row[]>([]);
 	let selected = $state.raw<ReadonlySet<string>>(new SvelteSet<string>());
 	let review = $state.raw<Row[] | null>(null);
+	let reviewOpener: HTMLButtonElement | undefined;
 	let receipt = $state.raw<Array<{ row: Row; outcome: Outcome }>>([]);
 	let busy = $state(false);
 	let loading = $state(true);
@@ -64,6 +65,7 @@
 		selected = new SvelteSet<string>();
 		rows = [];
 		review = null;
+		reviewOpener = undefined;
 	}
 
 	function retire() {
@@ -190,8 +192,22 @@
 			target.every((row) => rows.includes(row) && (action !== 'purge' || !row.held));
 	}
 
-	function askPurge(target: Row[]) {
-		if (owner && current(owner) && !review && eligible(target, 'purge')) review = [...target];
+	function askPurge(target: Row[], opener: HTMLButtonElement) {
+		if (!owner || !current(owner) || review || !eligible(target, 'purge')) return;
+		reviewOpener = opener;
+		review = [...target];
+	}
+
+	async function cancelPurge() {
+		if (!review || busy) return;
+		const scope = owner;
+		const opener = reviewOpener;
+		review = null;
+		reviewOpener = undefined;
+		// The fieldset was disabled before the dialog mounted. Restore the
+		// actual trigger only once the same page and account are interactive.
+		await tick();
+		if (scope && current(scope) && !review && opener?.isConnected) opener.focus();
 	}
 
 	function outcome(result: JmapMethodResponse, action: Action, id: string): Outcome {
@@ -315,7 +331,7 @@
 						{#snippet toolbar()}<span>{t('deletedMail.selectPage')}</span>{/snippet}
 						{#snippet batchActions()}
 							<Button disabled={busy} onclick={() => submit('recover', selectedRows)}>{t('deletedMail.recoverSelected')}</Button>
-							<Button variant="danger" disabled={busy || containsHold} onclick={() => askPurge(selectedRows)}>
+							<Button variant="danger" disabled={busy || containsHold} onclick={(event) => askPurge(selectedRows, event.currentTarget)}>
 								{t('deletedMail.purgeSelected')}
 							</Button>
 						{/snippet}
@@ -338,7 +354,7 @@
 									<Button variant="secondary" disabled={busy || readOnly} onclick={() => submit('recover', [row])}>
 										{t('deletedMail.recover')}
 									</Button>
-									<Button variant="ghost" disabled={busy || readOnly || row.held} onclick={() => askPurge([row])}>
+									<Button variant="ghost" disabled={busy || readOnly || row.held} onclick={(event) => askPurge([row], event.currentTarget)}>
 										{t('deletedMail.purge')}
 									</Button>
 								</div>
@@ -353,7 +369,7 @@
 
 {#if review}
 	{@const targets = review}
-	<Dialog open title={t('deletedMail.purgeTitle')} focusableBody onClose={busy ? undefined : () => { review = null; }}>
+	<Dialog open title={t('deletedMail.purgeTitle')} focusableBody onClose={busy ? undefined : cancelPurge}>
 		{#snippet children()}
 			<p>{t(targets.length === 1 ? 'deletedMail.purgeOne' : 'deletedMail.purgeMany', { count: formatNumber(targets.length) })}</p>
 			<ol>
@@ -367,7 +383,7 @@
 			</ol>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="secondary" disabled={busy} onclick={() => { if (!busy) review = null; }}>{t('common.cancel')}</Button>
+			<Button variant="secondary" disabled={busy} onclick={cancelPurge}>{t('common.cancel')}</Button>
 			<Button variant="danger" disabled={busy} onclick={() => submit('purge', targets)}>
 				{busy ? t('deletedMail.purging') : t('deletedMail.purge')}
 			</Button>

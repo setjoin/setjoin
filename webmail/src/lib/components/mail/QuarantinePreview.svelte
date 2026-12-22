@@ -61,6 +61,7 @@
 	});
 </script>
 
+<div class="preview-layer">
 <Drawer open mode="overlay" size="wide" title={t('quarantine.previewTitle')} {onClose}>
 	{#snippet children()}
 		<div class="preview">
@@ -102,8 +103,15 @@
 		{/if}
 	{/snippet}
 </Drawer>
+</div>
 
 <style>
+	/* The admin navigation trigger sits one level above the standard drawer.
+	   Keep this inspection surface and its scrim below the decision dialog. */
+	.preview-layer { display: contents; }
+	.preview-layer :global(.sj-drawer--overlay), .preview-layer :global(.sj-drawer-scrim) {
+		z-index: calc(var(--z-drawer) + 2);
+	}
 	.preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); overflow-wrap: anywhere; }
 	h2 { font-size: var(--text-lg); margin: 0; }
 	dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-2); margin: 0; }
