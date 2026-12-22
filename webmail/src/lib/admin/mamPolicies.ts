@@ -1,8 +1,19 @@
-import type {
-  MAMGroupPolicyItem,
-  MAMPolicyItem,
-  MAMPolicyListResponse,
-} from "./client";
+export interface MAMPolicyItem {
+  id: number;
+  policy_key: string;
+  policy_value: string;
+  updated_at: string;
+}
+
+export interface MAMGroupPolicyItem extends MAMPolicyItem {
+  group_type: string;
+  group_id: number;
+}
+
+export interface MAMPolicyListResponse {
+  global: MAMPolicyItem[];
+  groups: MAMGroupPolicyItem[];
+}
 
 function invalidResponse(): Error {
   return new Error("Invalid MAM policy list response");

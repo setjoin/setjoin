@@ -173,18 +173,22 @@
   .policy-form__select--error:focus-visible { border-color: var(--danger-solid); box-shadow: var(--focus-ring); }
   .policy-form__error { font-size: var(--text-sm); color: var(--danger-fg); overflow-wrap: anywhere; }
   .policy-form__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+
   @media (max-width: 767px) {
     .policy-form__grid { grid-template-columns: minmax(0, 1fr); }
     .policy-form__actions { justify-content: stretch; }
     :global(.policy-form__submit) { width: 100%; }
   }
+
   @media (max-width: 767px), (pointer: coarse) {
     :global(.policy-form__control), :global(.policy-form__select), :global(.policy-form__submit) { min-height: calc(var(--control-height-lg) + var(--space-1)); }
   }
+
   @media (max-height: 480px) and (orientation: landscape) {
     .policy-form { gap: var(--space-2); }
     .policy-form__grid { gap: var(--space-2); }
   }
+
   @media (forced-colors: active) {
     .policy-form__select { border-color: ButtonBorder; background: Canvas; color: CanvasText; }
     .policy-form__select:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; border-color: Highlight; }

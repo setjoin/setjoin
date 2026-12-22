@@ -100,12 +100,14 @@
 		overflow-wrap: anywhere;
 		text-align: center;
 	}
+
 	@media (max-width: 48rem), (pointer: coarse) {
 		.actions :global(button) {
 			min-height: var(--touch-target-min);
 			min-width: var(--touch-target-min);
 		}
 	}
+
 	@media (forced-colors: active) {
 		.error { border-color: CanvasText; }
 	}

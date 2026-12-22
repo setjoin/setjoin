@@ -101,9 +101,10 @@ describe('admin MAM policy review states', () => {
 		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledWith({ require_pin: '' }));
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
 		expect(await screen.findByRole('row', { name: /require_pin/i })).toBeInTheDocument();
-		expect(
-			await screen.findByText(/key (still )?remains|key is retained|empty value|value cleared/i),
-		).toBeInTheDocument();
+		expect(await screen.findByRole('status')).toHaveTextContent(/value cleared.*key is retained.*empty value/i);
+		const retained = screen.getByRole('row', { name: /require_pin/i });
+		expect(within(retained).getByText(/empty value retained/i)).toBeVisible();
+		expect(within(retained).queryByRole('button', { name: /clear/i })).toBeNull();
 		expect(screen.queryByText(/removed policy key/i)).not.toBeInTheDocument();
 	});
 
@@ -188,5 +189,133 @@ describe('admin MAM policy review states', () => {
 		expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' });
 		expect(await screen.findByRole('button', { name: /check status|verify|check again|recheck/i })).toBeEnabled();
 		expect(screen.queryByRole('button', { name: 'Save group policy' })?.matches(':enabled')).not.toBe(true);
+	});
+
+	function httpFailure(status: number) {
+		return Object.assign(new Error('synthetic service failure'), { status });
+	}
+
+	it('checks the global value but does not claim a lost write succeeded', async () => {
+		api.list
+			.mockResolvedValueOnce({ global: [], groups: [] })
+			.mockResolvedValueOnce({ global: [globalPolicy], groups: [] });
+		api.setGlobal.mockRejectedValueOnce(new Error('synthetic lost response'));
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save global policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing global form');
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'true' }));
+		await screen.findByRole('button', { name: 'Check status' });
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect(screen.getByRole('status')).toHaveTextContent(/check/i);
+		await fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		const row = await screen.findByRole('row', { name: /require_pin/i });
+		expect(row).toHaveTextContent('true');
+		expect(screen.getByRole('status')).toHaveTextContent(/match.*original response was unavailable/i);
+		expect(screen.getByRole('status')).not.toHaveTextContent(/saved and confirmed/i);
+	});
+
+	it('never replays a lost action on an explicit check', async () => {
+		api.list
+			.mockResolvedValueOnce({ global: [globalPolicy], groups: [] })
+			.mockResolvedValueOnce({ global: [emptyGlobalPolicy], groups: [] });
+		api.setGlobal.mockRejectedValueOnce(new Error('synthetic lost response'));
+		await mountPolicies();
+		const row = await screen.findByRole('row', { name: /require_pin/i });
+		await fireEvent.click(within(row).getByRole('button', { name: /clear value/i }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /clear value/i }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: '' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await screen.findByRole('button', { name: 'Check status' });
+		expect(api.list).toHaveBeenCalledTimes(1);
+		await fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(api.setGlobal).toHaveBeenCalledTimes(1);
+		const retained = await screen.findByRole('row', { name: /require_pin/i });
+		expect(retained).toHaveTextContent(/remains|retained|empty|cleared/i);
+	});
+
+	it('ignores a stale GET after losing policy write permission', async () => {
+		let rejectStale: (error: Error) => void = () => {};
+		let resolveFresh: (value: { global: MAMPolicyItem[]; groups: MAMGroupPolicyItem[] }) => void = () => {};
+		api.list
+			.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectStale = reject; }))
+			.mockImplementationOnce(() => new Promise((resolve) => { resolveFresh = resolve; }));
+		await mountPolicies();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
+		setDeviceAccess(['mam.read']);
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		resolveFresh({ global: [globalPolicy], groups: [] });
+		rejectStale(new Error('synthetic lost response'));
+		expect(await screen.findByRole('row', { name: /require_pin/i })).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Save global policy' })).not.toBeInTheDocument();
+		expect(screen.queryByText(/could not load policies/i)).not.toBeInTheDocument();
+	});
+
+	it('requires a fresh read after a deterministic 404', async () => {
+		api.list
+			.mockResolvedValueOnce({ global: [], groups: [] })
+			.mockResolvedValueOnce({ global: [], groups: [] });
+		api.setGroup.mockRejectedValueOnce(httpFailure(404));
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save group policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing group form');
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Group ID' }), { target: { value: '42' } });
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' }));
+		await screen.findByRole('button', { name: 'Check status' });
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect(screen.getByRole('status')).toHaveTextContent(/unavailable|not found|missing/i);
+		expect(screen.queryByRole('button', { name: 'Save group policy' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(api.setGroup).toHaveBeenCalledTimes(1);
+		expect(await screen.findByRole('button', { name: 'Save group policy' })).toBeEnabled();
+		expect(screen.getByRole('status')).toHaveTextContent(/unavailable|not found|missing/i);
+	});
+
+	it.each([401, 403])('clears the policy view when submit fails with HTTP %i', async (status) => {
+		api.list.mockResolvedValueOnce({ global: [globalPolicy], groups: [] });
+		api.setGlobal.mockRejectedValueOnce(httpFailure(status));
+		await mountPolicies();
+		const row = await screen.findByRole('row', { name: /require_pin/i });
+		await fireEvent.click(within(row).getByRole('button', { name: /clear value/i }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /clear value/i }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: '' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.queryByRole('row', { name: /require_pin/i })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Save global policy' })).not.toBeInTheDocument();
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect((await screen.findAllByText(/access|permission|denied|unavailable/i)).length).toBeGreaterThan(0);
+	});
+
+	it('keeps an editor and its values after a confirmed rejection', async () => {
+		api.list.mockResolvedValueOnce({ global: [], groups: [] });
+		api.setGlobal.mockRejectedValueOnce(httpFailure(400));
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save global policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing global form');
+		const key = within(form).getByRole('textbox', { name: 'Policy key' });
+		const value = within(form).getByRole('textbox', { name: 'Policy value' });
+		await fireEvent.input(key, { target: { value: 'require_pin' } });
+		await fireEvent.input(value, { target: { value: 'true' } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'true' }));
+		expect(await screen.findByRole('status')).toHaveTextContent(/rejected/i);
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect(save).toBeEnabled();
+		expect(key).toHaveValue('require_pin');
+		expect(value).toHaveValue('true');
+		expect(screen.queryByRole('button', { name: 'Check status' })).not.toBeInTheDocument();
 	});
 });

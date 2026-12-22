@@ -249,9 +249,11 @@
 	.status p { flex: 1 1 16rem; }
 	.error-boundary { min-width: 0; }
 	.status:focus-visible, .error-boundary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: var(--focus-ring); }
+
 	@media (max-width: 48rem), (pointer: coarse) {
 		.page-header :global(button), .status :global(button) { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		.status { border-color: CanvasText; background: Canvas; color: CanvasText; }
 		.status:focus-visible, .error-boundary:focus-visible { outline-color: Highlight; }

@@ -176,9 +176,11 @@
   .empty-state, .read-only-note { margin: 0; padding: var(--space-3); color: var(--text-secondary); font-size: var(--text-sm); }
   .read-only-note { border: thin solid var(--border-default); border-radius: var(--radius-md); background: var(--surface-card); }
   .actions :global(.sj-btn) { white-space: normal; }
+
   @media (max-width: 48rem), (pointer: coarse) {
     .actions :global(.sj-btn) { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
   }
+
   @media (forced-colors: active) {
     .table-scroll, th, td, .read-only-note { border-color: CanvasText; }
     .table-scroll:focus-visible { outline-color: Highlight; }

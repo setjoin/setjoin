@@ -2714,22 +2714,9 @@ export interface MAMDeviceListResponse {
   total: number;
 }
 
-export interface MAMPolicyItem {
-  id: number;
-  policy_key: string;
-  policy_value: string;
-  updated_at: string;
-}
-
-export interface MAMGroupPolicyItem extends MAMPolicyItem {
-  group_type: string;
-  group_id: number;
-}
-
-export interface MAMPolicyListResponse {
-  global: MAMPolicyItem[];
-  groups: MAMGroupPolicyItem[];
-}
+export type MAMPolicyListResponse = ReturnType<typeof decodeMAMPolicyListResponse>;
+export type MAMPolicyItem = MAMPolicyListResponse["global"][number];
+export type MAMGroupPolicyItem = MAMPolicyListResponse["groups"][number];
 
 export interface MAMDeviceEvent {
   id?: number;
