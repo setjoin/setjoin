@@ -689,6 +689,7 @@ const de: Record<string, string> = {
   "calendar.roster.retry": "Erneut versuchen",
   "calendar.roster.checking": "Verfügbarkeit wird geprüft…",
   "calendar.roster.expired": "Ergebnisse sind um {time} abgelaufen. Bitte erneut prüfen.",
+  "calendar.roster.withheld": "Es werden keine Zeiten vorgeschlagen, weil die Verfügbarkeit mindestens einer Person unbekannt ist.",
   "calendar.roster.no_match": "Keine bestätigte Übereinstimmung",
   "calendar.roster.recommended": "Empfohlene Zeiten ({n})",
   "calendar.roster.status_free": "Frei",

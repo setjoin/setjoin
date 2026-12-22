@@ -627,6 +627,7 @@ const zh: Record<string, string> = {
   "calendar.roster.retry": "重试",
   "calendar.roster.checking": "正在检查可用性…",
   "calendar.roster.expired": "结果已于 {time} 过期，请重新检查。",
+  "calendar.roster.withheld": "至少有一人的忙闲情况无法确认，因此暂不推荐共同时间。",
   "calendar.roster.no_match": "没有已验证的匹配时间",
   "calendar.roster.recommended": "推荐时间（{n}）",
   "calendar.roster.status_free": "空闲",

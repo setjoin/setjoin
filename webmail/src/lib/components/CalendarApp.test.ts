@@ -1237,7 +1237,7 @@ describe('CalendarApp', () => {
 			}
 		});
 
-		it('rechecks the same availability range when returning to visible after 61 seconds without the expiry timer firing', async () => {
+		it.each([5_000, 61_000])('refreshes the displayed range once after %i ms away even if the expiry timer did not fire', async (elapsed) => {
 			const { availability, search } = await enabledDirectoryMocks();
 			const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
 			const nowSpy = vi.spyOn(Date, 'now');
@@ -1251,9 +1251,10 @@ describe('CalendarApp', () => {
 				await tick();
 				expect(availability).toHaveBeenCalledTimes(1);
 				availability.mockResolvedValueOnce(raceSlotResult());
-				nowSpy.mockReturnValue(checkedAt + 61_000);
+				nowSpy.mockReturnValue(checkedAt + elapsed);
 				visibility = 'visible';
 				document.dispatchEvent(new Event('visibilitychange'));
+				window.dispatchEvent(new Event('focus'));
 				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
 				expect(availability.mock.calls[1]?.[0]).toEqual(availability.mock.calls[0]?.[0]);
 				expect(availability.mock.calls[1]?.[3]).toEqual({
@@ -1261,6 +1262,7 @@ describe('CalendarApp', () => {
 					username: 'a@b.com'
 				});
 				expect(await lookup.findByRole('button', { name: /10:00.*10:30/ })).toBeVisible();
+				expect(availability).toHaveBeenCalledTimes(2);
 			} finally {
 				for (const [index, [, delay]] of timeoutSpy.mock.calls.entries()) {
 					if (delay === 60_000) clearTimeout(timeoutSpy.mock.results[index]?.value);

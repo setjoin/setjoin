@@ -4,7 +4,7 @@
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { derived } from 'svelte/store';
 	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
-	import { checkedAvailability } from '$lib/jmap/calendarAvailability';
+	import { checkedAvailability, isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 	import { goto } from '$app/navigation';
 
 	import { user, authGeneration, impersonating } from '$lib/stores/auth';
@@ -284,9 +284,10 @@
 	let schedulingAbort: AbortController | null = null;
 	let schedulingIdentityKey = '';
 	let schedulingDirectoryAvailable = false;
+	let rosterRetryStart: number | null = null;
 	function personalCalendarAccount(session: JmapSession | null) {
 		const accountId = session?.primaryAccounts?.['urn:ietf:params:jmap:calendars'];
-		if (typeof accountId !== 'string' || !/^[1-9]\d*$/.test(accountId)) return '';
+		if (!isPositiveBigIntId(accountId)) return '';
 		const account = session?.accounts?.[accountId];
 		if (!account || account.isPersonal !== true) return '';
 		const capabilities = account.accountCapabilities;
@@ -691,11 +692,13 @@
 	}
 
 	function draftValue() {
-		return JSON.stringify([form, recurrenceParts, resourceAttendees]);
+		return JSON.stringify([form, recurrenceParts, resourceAttendees, pickedStartInstant, pickedEndInstant]);
 	}
 
 	function beginEditor() {
 		meetingUnconfirmed = false;
+		pickedStartInstant = '';
+		pickedEndInstant = '';
 		draftAtOpen = draftValue();
 		dialogError = '';
 		invalidField = null;
@@ -705,8 +708,6 @@
 	function openCreateModal(date: Date | null, hour: number | null) {
 		modalMode = 'create';
 		editingEvent = null;
-		pickedStartInstant = '';
-		pickedEndInstant = '';
 		const start = new SvelteDate((date ?? selectedCell ?? $selectedDate).getTime());
 		start.setHours(hour ?? 9, 0, 0, 0);
 		const end = new SvelteDate(start.getTime());
@@ -790,6 +791,8 @@
 		invalidField = null;
 		savedChange = null;
 		meetingUnconfirmed = false;
+		pickedStartInstant = '';
+		pickedEndInstant = '';
 	}
 
 	async function showDialogError(message: string, field: keyof typeof form | null = null) {
@@ -1417,14 +1420,8 @@
 		return entries;
 	}
 
-	function isCanonicalPersonId(value: string): boolean {
-		if (!/^[1-9]\d*$/.test(value)) return false;
-		const max = '9223372036854775807';
-		return value.length < max.length || (value.length === max.length && value <= max);
-	}
-
 	function validContactCard(card: ContactCard): boolean {
-		return !!card && typeof card.id === 'string' && isCanonicalPersonId(card.id);
+		return !!card && isPositiveBigIntId(card.id);
 	}
 
 	function contactAddressSet(card: ContactCard): Set<string> {
@@ -1534,6 +1531,7 @@
 	}
 
 	function invalidateAvailability() {
+		rosterRetryStart = null;
 		schedulingSeq++;
 		abortSchedulingRequests();
 		schedulingLoading = false;
@@ -1545,6 +1543,7 @@
 	}
 
 	function resetScheduleResults() {
+		rosterRetryStart = null;
 		schedulingSeq++;
 		abortSchedulingRequests();
 		abortDirectorySearch(false);
@@ -1576,15 +1575,21 @@
 		}).format(new SvelteDate(timestamp));
 	}
 
+	function expireRosterAvailability(seq: number) {
+		if (!alive || !showSchedulingModal || seq !== schedulingSeq) return;
+		availabilityExpired = true;
+		availabilityResult = null;
+		pickingSlotKey = '';
+		availabilityVerifySeq++;
+		abortSchedulingRequests();
+		schedulingLoading = false;
+	}
+
 	function scheduleAvailabilityExpiry(seq: number) {
 		if (availabilityExpiryTimer !== null) clearTimeout(availabilityExpiryTimer);
 		availabilityExpiryTimer = setTimeout(() => {
 			availabilityExpiryTimer = null;
-			if (!alive || !showSchedulingModal || seq !== schedulingSeq) return;
-			availabilityExpired = true;
-			availabilityResult = null;
-			pickingSlotKey = '';
-			availabilityVerifySeq++;
+			expireRosterAvailability(seq);
 		}, ROSTER_RESULT_TTL_MS);
 	}
 
@@ -1714,11 +1719,7 @@
 	}
 
 	function retrySchedulingSearch() {
-		if (checkedDates?.next != null) {
-			void handleFindFreeSlots(true);
-		} else {
-			void handleFindFreeSlots(false);
-		}
+		void handleRosterFindFreeSlots(false, rosterRetryStart);
 	}
 
 	// Store notifications are synchronous. A switch away and back in the
@@ -1755,10 +1756,14 @@
 	}));
 
 	$effect(() => {
-		const recheck = () => {
-			if (document.visibilityState !== 'visible') return;
-			if (!showSchedulingModal || !availabilityExpired || schedulingLoading) return;
-			void handleFindFreeSlots(false);
+		const recheck = (event: Event) => {
+			if (document.visibilityState !== 'visible' || !showSchedulingModal || !directoryAvailable) return;
+			if (availabilityCheckedAt == null) return;
+			const stale = availabilityExpired || Date.now() - availabilityCheckedAt >= ROSTER_RESULT_TTL_MS;
+			if (!stale && event.type !== 'visibilitychange') return;
+			// A throttled timer must not let a stale in-flight pick win on return.
+			expireRosterAvailability(schedulingSeq);
+			retrySchedulingSearch();
 		};
 		document.addEventListener('visibilitychange', recheck);
 		window.addEventListener('focus', recheck);
@@ -1884,14 +1889,13 @@
 		}
 	}
 
-	async function handleRosterFindFreeSlots(continueSearch: boolean) {
-		const next = continueSearch ? checkedDates?.next : null;
+	async function handleRosterFindFreeSlots(continueSearch: boolean, refreshStart: number | null = null) {
+		const next = continueSearch ? checkedDates?.next : refreshStart;
 		if (schedulingLoading || (continueSearch && next == null)) return;
-		if (!continueSearch) {
+		if (next == null) {
 			resetScheduleResults();
 		} else {
 			schedulingSeq++;
-			availabilityVerifySeq++;
 			abortSchedulingRequests();
 			clearAvailabilityResult();
 			schedulingError = '';
@@ -1922,6 +1926,7 @@
 		const day = new SvelteDate(next ?? start.getTime());
 		day.setHours(0, 0, 0, 0);
 		const first = day.getTime();
+		rosterRetryStart = first;
 		let through = first;
 		const pageWindows: AvailabilityInterval[] = [];
 		for (let i = 0; i < SEARCH_DAYS && day < end; i++) {
@@ -1987,9 +1992,6 @@
 			availabilityCheckedAt = Date.now();
 			availabilityExpired = false;
 			rosterLabels = snapshot.labels;
-			if (result.slots.length === 0 && !result.windows.some((window) => window.people.some((person) => person.state === 'unknown'))) {
-				schedulingError = t('calendar.scheduling.none');
-			}
 			scheduleAvailabilityExpiry(seq);
 		} catch (e) {
 			if (!current()) return;
@@ -2009,6 +2011,10 @@
 
 	async function pickRosterSlot(slot: AvailabilitySlot) {
 		if (!availabilityResult || schedulingLoading || availabilityExpired || !showSchedulingModal) return;
+		if (availabilityCheckedAt == null || Date.now() - availabilityCheckedAt >= ROSTER_RESULT_TTL_MS) {
+			expireRosterAvailability(schedulingSeq);
+			return;
+		}
 		const selectedWindow = availabilityResult.windows[slot.windowIndex];
 		if (!selectedWindow || selectedWindow.people.some((person) => person.state !== 'known')) return;
 		const startMs = Date.parse(slot.start);
@@ -2076,7 +2082,10 @@
 			form.endDate = localDayKey(end);
 			form.endTime = end.toTimeString().slice(0, 5);
 			form.allDay = false;
-			if (!fromEditor) form.attendees = participants.join(', ');
+			if (!fromEditor) {
+				form.attendees = participants.join(', ');
+				draftAtOpen = draftValue();
+			}
 		} catch (e) {
 			if (!current()) return;
 			clearAvailabilityResult();
@@ -2088,8 +2097,8 @@
 				schedulingError = t('calendar.roster.changed');
 			}
 		} finally {
-			if (schedulingAbort === controller) schedulingAbort = null;
-			if (showSchedulingModal && seq === schedulingSeq && verifySeq === availabilityVerifySeq) {
+			if (schedulingAbort === controller) {
+				schedulingAbort = null;
 				schedulingLoading = false;
 				pickingSlotKey = '';
 			}
@@ -2097,17 +2106,23 @@
 	}
 
 	function createFromSlot(slot: FreeSlot) {
+		const attendees = schedulingAttendees;
 		closeSchedulingModal();
 		const start = new SvelteDate(slot.start);
 		const end = new SvelteDate(slot.end);
 		const fromEditor = showModal;
 		if (!fromEditor) openCreateModal(start, start.getHours());
+		pickedStartInstant = slot.start;
+		pickedEndInstant = slot.end;
 		form.startDate = localDayKey(start);
 		form.startTime = start.toTimeString().slice(0, 5);
 		form.endDate = localDayKey(end);
 		form.endTime = end.toTimeString().slice(0, 5);
 		form.allDay = false;
-		if (!fromEditor) form.attendees = schedulingAttendees;
+		if (!fromEditor) {
+			form.attendees = attendees;
+			draftAtOpen = draftValue();
+		}
 	}
 
 
@@ -2916,7 +2931,7 @@
 		{@const from = dates.format(checkedDates.from)}
 		<p role="status" class="schedule-zone">
 			{t('calendar.scheduling.checked', { dates: checkedDates.from === checkedDates.through ? from : from + ' – ' + dates.format(checkedDates.through) })}
-			{#if freeSlots.length === SLOT_LIMIT}
+			{#if freeSlots.length === SLOT_LIMIT || availabilityResult?.slots.length === SLOT_LIMIT}
 				{t('calendar.scheduling.limit', { n: String(SLOT_LIMIT) })}
 			{/if}
 		</p>
@@ -3932,6 +3947,13 @@
 		color: var(--text-primary);
 		font-size: var(--text-sm);
 	}
+	.roster-search:hover {
+		border-color: var(--border-strong);
+		background: var(--surface-hover);
+	}
+	.roster-search:active {
+		background: var(--surface-selected);
+	}
 	.roster-hint {
 		color: var(--text-caption);
 		font-size: var(--text-xs);
@@ -3967,6 +3989,7 @@
 		color: var(--warning-fg);
 	}
 	.roster-chip-remove {
+		min-width: var(--touch-target-min);
 		min-height: var(--touch-target-min);
 		padding: var(--space-1) var(--space-2);
 		border: 1px solid var(--border-default);
@@ -3975,6 +3998,12 @@
 		color: var(--text-primary);
 		cursor: pointer;
 		font-size: var(--text-xs);
+	}
+	.roster-chip-remove:hover {
+		background: var(--surface-hover);
+	}
+	.roster-chip-remove:active {
+		background: var(--surface-selected);
 	}
 	.roster-suggestions {
 		list-style: none;
@@ -4002,10 +4031,18 @@
 		text-align: left;
 		overflow-wrap: anywhere;
 	}
-	.roster-suggestion:hover,
-	.roster-suggestion:focus-visible {
+	.roster-suggestion:hover {
 		border-color: var(--success-solid);
 		background: var(--success-bg);
+	}
+	.roster-suggestion:active {
+		background: var(--surface-selected);
+	}
+	.roster-search:focus-visible,
+	.roster-chip-remove:focus-visible,
+	.roster-suggestion:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
 	}
 	.roster-suggestion-name {
 		font-weight: var(--weight-medium);
@@ -4030,6 +4067,7 @@
 		.roster-chip-remove:focus-visible,
 		.roster-suggestion:focus-visible {
 			outline: 2px solid Highlight;
+			outline-offset: 2px;
 		}
 	}
 </style>

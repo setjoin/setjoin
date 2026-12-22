@@ -144,6 +144,9 @@
 	{#if checkedAt != null}
 		<p class="roster-hint">{t('calendar.roster.last_checked', { time: formatCheckedAt(checkedAt) })}</p>
 	{/if}
+	{#if hasUnknown}
+		<p class="roster-hint" role="status">{t('calendar.roster.withheld')}</p>
+	{/if}
 	<div class="roster-windows">
 		{#each result.windows as window, windowIndex (`${window.start}-${window.end}-${windowIndex}`)}
 			<section class="roster-window" aria-label={`${formatDay(window.start)} ${formatRange(window.start, window.end)}`}>
@@ -180,7 +183,7 @@
 								</li>
 							{/each}
 						</ul>
-					{:else}
+					{:else if !window.people.some((person) => person.state === 'unknown')}
 						<p class="roster-hint">{t('calendar.roster.no_conflicts')}</p>
 					{/if}
 				</div>
@@ -329,6 +332,7 @@
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
 		background: var(--surface-card);
+		color: var(--text-primary);
 		cursor: pointer;
 		text-align: left;
 		font-size: var(--text-xs);
@@ -336,6 +340,13 @@
 	.roster-slot:hover {
 		border-color: var(--success-solid);
 		background: var(--success-bg);
+	}
+	.roster-slot:active {
+		background: var(--surface-selected);
+	}
+	.roster-slot:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
 	}
 	.roster-slot:disabled {
 		cursor: wait;
@@ -380,6 +391,11 @@
 	@media (forced-colors: active) {
 		.roster-slot:focus-visible {
 			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.roster-slot:disabled {
+			color: GrayText;
+			border-color: GrayText;
 		}
 	}
 </style>

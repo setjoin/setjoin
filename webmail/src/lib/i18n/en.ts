@@ -664,6 +664,7 @@ const en: Record<string, string> = {
   "calendar.roster.retry": "Retry",
   "calendar.roster.checking": "Checking availability…",
   "calendar.roster.expired": "Results expired at {time}. Check again.",
+  "calendar.roster.withheld": "Times are hidden because availability is unknown for at least one person.",
   "calendar.roster.no_match": "No verified match",
   "calendar.roster.recommended": "Recommended times ({n})",
   "calendar.roster.status_free": "Free",
