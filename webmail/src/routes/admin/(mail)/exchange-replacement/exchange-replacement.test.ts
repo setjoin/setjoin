@@ -148,4 +148,25 @@ describe('Exchange replacement unified admin page', () => {
     expect(screen.getByText('未选择项目')).toBeInTheDocument();
     rendered.unmount(); resetStores();
   });
+
+  it('clears the old current run immediately while the next project runs are loading', async () => {
+    const secondProject = { ...project, id: project.id + 1, name: '华南迁移' };
+    api.projects.mockResolvedValue([project, secondProject]);
+    const { promise: pendingRuns, resolve } = Promise.withResolvers<Array<typeof run>>();
+    api.runs.mockResolvedValueOnce([run]).mockReturnValueOnce(pendingRuns);
+
+    const rendered = await renderAsUser(Page, {}, { isAdmin: true }); grant();
+    await waitFor(() => expect(screen.getByText('#17 · partial')).toBeInTheDocument());
+
+    await fireEvent.change(screen.getByRole('combobox', { name: '项目' }), { target: { value: String(secondProject.id) } });
+
+    try {
+      expect(screen.queryByText('#17 · partial')).not.toBeInTheDocument();
+    } finally {
+      resolve([]);
+      await pendingRuns;
+      rendered.unmount();
+      resetStores();
+    }
+  });
 });
