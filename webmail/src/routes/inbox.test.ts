@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
 import InboxPage from './inbox/+page.svelte';
 import { page } from '$app/stores';
@@ -411,10 +411,11 @@ describe('Inbox Page - Coordinator', () => {
 			const toolbar = document.querySelector('.sj-reading-pane__toolbar');
 			expect(toolbar).toBeTruthy();
 			// Verify key action buttons exist
-			const labels = Array.from(toolbar!.querySelectorAll('[aria-label]')).map((el) => el.getAttribute('aria-label'));
-			expect(labels).toContain('Archive');
-			expect(labels).toContain('Star');
-			expect(labels).toContain('Trash');
+			const actions = within(toolbar as HTMLElement);
+			for (const name of ['Archive', 'Star', 'Move to Trash']) {
+				expect(actions.getByRole('button', { name })).toBeInTheDocument();
+			}
+			expect(actions.queryByRole('button', { name: 'Delete permanently' })).toBeNull();
 		});
 	});
 

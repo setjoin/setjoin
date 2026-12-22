@@ -518,14 +518,15 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		await expect(store.undo({ emailId: 'e3', prevMailboxIds: { inbox: true } })).resolves.toBeUndefined();
 	});
 
-	it('uses prior snooze locations when Inbox is absent and tolerates Trash/Spam/Inbox absence', async () => {
+	it('uses prior snooze locations, reports missing Trash and tolerates Spam and Inbox absence', async () => {
 		const target = em('e1', { mailboxIds: { archive: true } });
 		const host = makeHost({ mailboxes: [] });
 		const store = new EmailActionStore(host as never);
 		const snooze = asSnap(await store.dispatch({ type: 'snooze', email: target, date: new Date('2026-08-01T00:00:00Z') }));
 		expect(snooze?.prevMailboxIds).toEqual({ archive: true });
 		emailSet.mockClear();
-		expect(await store.dispatch({ type: 'trash', email: target })).toMatchObject({ prevMailboxIds: { archive: true } });
+		await expect(store.dispatch({ type: 'trash', email: target })).rejects.toMatchObject({ reason: 'destination_missing' });
+		expect(target.mailboxIds).toEqual({ archive: true });
 		expect(emailSet).not.toHaveBeenCalled();
 		expect(await store.dispatch({ type: 'blockSender', email: target })).toBeNull();
 		expect(await store.dispatch({ type: 'notSpam', email: target })).toBeNull();
