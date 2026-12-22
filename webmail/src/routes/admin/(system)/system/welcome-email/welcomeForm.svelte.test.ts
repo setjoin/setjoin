@@ -242,6 +242,9 @@ describe('WelcomeForm.save + sendTest', () => {
 		await form.load();
 		form.activeLocale = 'zh';
 		form.setField('subject', '你好', 'zh');
+		await expect(form.sendTest()).rejects.toThrow();
+		expect(adminTestSendWelcomeEmail).not.toHaveBeenCalled();
+		form.setField('body_text', '欢迎使用', 'zh');
 		await form.sendTest();
 		expect(adminTestSendWelcomeEmail).toHaveBeenCalledTimes(1);
 		const req = adminTestSendWelcomeEmail.mock.calls[0][0] as { locale: string; subject: string };
