@@ -831,9 +831,9 @@
 
 	function statusColumnBorderColor(status: string): string {
 		switch (status) {
-			case 'in-progress': return 'var(--accent)';
+			case 'in-progress': return 'var(--link)';
 			case 'completed': return 'var(--success-fg)';
-			case 'cancelled': return 'var(--text-disabled)';
+			case 'cancelled': return 'var(--text-secondary)';
 			default: return 'var(--info-fg)';
 		}
 	}
@@ -1596,7 +1596,7 @@
 
 	.assigned-provenance {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	/* — View toggle — */
@@ -1713,7 +1713,7 @@
 
 	.due-date {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	.due-date.overdue,
@@ -1732,7 +1732,7 @@
 	.card-desc {
 		margin: 0 0 0.5rem;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		line-height: 1.4;
 	}
 
@@ -1811,7 +1811,7 @@
 
 	.list-title.done {
 		text-decoration: line-through;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	/* — Subtasks (one level) — */
@@ -1850,7 +1850,7 @@
 
 	.list-desc {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	/* — Status badges — */
@@ -1867,8 +1867,8 @@
 	}
 
 	.status-in-progress {
-		background: var(--indigo-100);
-		color: var(--accent);
+		background: var(--accent-subtle);
+		color: var(--accent-fg-on-subtle);
 	}
 
 	.status-completed {
@@ -1878,7 +1878,7 @@
 
 	.status-cancelled {
 		background: var(--surface-sunken);
-		color: var(--text-disabled);
+		color: var(--text-secondary);
 	}
 
 	.priority-badge {
@@ -2044,7 +2044,7 @@
 	.detail-field .field-label,
 	.detail-description .field-label {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		font-weight: var(--weight-semibold);
 		display: block;
 		margin-bottom: 0.2rem;
@@ -2101,7 +2101,7 @@
 	.activity-loading,
 	.activity-empty {
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		padding: 0.5rem 0;
 	}
 
@@ -2139,7 +2139,7 @@
 
 	.activity-time {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		white-space: nowrap;
 	}
 
@@ -2166,6 +2166,6 @@
 
 	.comment-hint {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 </style>

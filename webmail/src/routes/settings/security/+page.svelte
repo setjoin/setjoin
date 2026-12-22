@@ -880,7 +880,7 @@
 					<div class="sj-score-checks">
 						{#each score.checks as check, i (`${check.name}-${i}`)}
 							<div class="sj-check-row">
-								<Badge variant={check.pass ? 'success' : 'danger'} dot />
+								<Badge variant={check.pass ? 'success' : 'danger'} label={t(check.pass ? 'security.check.passed' : 'security.check.needs_attention')} />
 								<span class="sj-check-name">{check.name}</span>
 								{#if !check.pass && check.action}
 									<span class="sj-check-action">&mdash; {check.action}</span>
@@ -1484,6 +1484,8 @@
 
 	.sj-check-row {
 		display: flex;
+		flex-wrap: wrap;
+		overflow-wrap: anywhere;
 		align-items: center;
 		gap: 8px;
 		font-size: var(--text-sm);
@@ -1491,7 +1493,7 @@
 	}
 
 	.sj-check-name { font-weight: 500; }
-	.sj-check-action { color: var(--text-tertiary); }
+	.sj-check-action { color: var(--text-secondary); }
 
 	.sj-table {
 		width: 100%;
@@ -1507,7 +1509,7 @@
 	.sj-table th {
 		font-size: var(--text-xs);
 		font-weight: 500;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 	}
@@ -1521,11 +1523,11 @@
 		background: var(--surface-selected);
 	}
 
-	.sj-muted { color: var(--text-tertiary); }
+	.sj-muted { color: var(--text-secondary); }
 
 	.sj-empty {
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	.sj-card-desc {
@@ -1537,7 +1539,7 @@
 
 	.sj-caption {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	.sj-totp-secret {
@@ -1579,7 +1581,7 @@
 		gap: 10px;
 	}
 
-	.sj-loading { color: var(--text-tertiary); }
+	.sj-loading { color: var(--text-secondary); }
 	.sj-error { color: var(--danger-fg); font-size: var(--text-sm); }
 
 	.sj-dialog-body {
@@ -1592,7 +1594,7 @@
 	/* S/MIME card */
 	.sj-smime-hint {
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		margin: 0 0 12px;
 		line-height: 1.5;
 	}
@@ -1825,6 +1827,6 @@
 
 	.sj-contacts-cert-label {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 </style>

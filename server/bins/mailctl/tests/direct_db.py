@@ -51,12 +51,13 @@ def prepare_schema(case):
     if case.get("schema_fault"):
         version = case["schema_from"] + 1
         after_drop = ""
-        if version == 5 or "retiring_oids" in case:
+        if version in (5, 6) or "retiring_oids" in case:
             # #756.19. Require every original routine to exist before the CLI
             # starts and to be gone when the ledger trigger forces rollback.
             oids = case["retiring_oids"]
-            assert isinstance(oids, list) and version in (4, 5)
-            assert len(oids) in ({1} if version == 4 else {1, 3})
+            sizes = {4: {1}, 5: {1, 3}, 6: {1, 2}}
+            assert isinstance(oids, list) and version in sizes
+            assert len(oids) in sizes[version]
             assert all(type(oid) is int and 0 < oid < 2**32 for oid in oids)
             assert len(set(oids)) == len(oids)
             targets = ",".join(map(str, oids))

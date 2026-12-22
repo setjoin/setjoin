@@ -43,7 +43,7 @@
 -- Guest G0 added p_guest/p_invited_by/p_guest_expires_at, changing the arity.
 -- CREATE OR REPLACE does NOT replace across a different signature — it would
 -- leave the old 19-param overload alive on an upgraded DB, and a named-args
--- caller (scim_upsert_user's funnel, AD/LDAP) would then match BOTH and die
+-- caller (for example, AD/LDAP) would then match BOTH and die
 -- 42725 "function is not unique", breaking MEMBER provisioning. Drop the old
 -- overload first (the chat_channel_update precedent, chat_channel.sql:156).
 DROP FUNCTION IF EXISTS provision_account(TEXT,TEXT,TEXT,TEXT,BOOLEAN,BOOLEAN,TEXT,TEXT,TEXT,TEXT,TEXT,BIGINT,BIGINT,UUID,BIGINT,TEXT,TEXT,TEXT,TEXT[]);

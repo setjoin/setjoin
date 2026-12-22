@@ -527,7 +527,7 @@
 
 	.bl-ref-text {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		font-family: var(--font-mono, monospace);
 	}
 
@@ -538,7 +538,7 @@
 		background: none;
 		padding: 4px;
 		cursor: pointer;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		border-radius: var(--radius-sm);
 		min-height: 44px;
 		min-width: 44px;
@@ -617,7 +617,7 @@
 
 	.bl-quote-hint {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		margin: 0;
 		text-align: center;
 	}
