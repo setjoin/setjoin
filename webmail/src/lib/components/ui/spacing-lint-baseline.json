@@ -2823,18 +2823,7 @@
 		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
 	],
 	"routes/settings/quick-steps/+page.svelte": [
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 8px",
-		"gap: 8px",
-		"gap: 8px",
-		"gap: 8px",
-		"margin-top: 16px",
-		"margin: 0 0 16px",
-		"max-width: 720px",
-		"padding-top: 16px",
-		"padding: 10px 12px",
-		"padding: 24px clamp(12px, 3vw, 24px)"
+		"max-width: 720px"
 	],
 	"routes/settings/rules/+page.svelte": [
 		"gap: 10px",
@@ -2929,16 +2918,7 @@
 		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
 	],
 	"routes/settings/signatures/+page.svelte": [
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 8px",
-		"gap: 8px",
-		"margin-top: 16px",
-		"max-width: 720px",
-		"padding-top: 16px",
-		"padding: 10px 12px",
-		"padding: 24px clamp(12px, 3vw, 24px)"
+		"max-width: 720px"
 	],
 	"routes/settings/storage/+page.svelte": [
 		"gap: 6px",
@@ -2955,16 +2935,7 @@
 		"padding: var(--space-4, 16px)"
 	],
 	"routes/settings/templates/+page.svelte": [
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 8px",
-		"gap: 8px",
-		"margin-top: 16px",
-		"margin: 0 0 16px",
-		"max-width: 720px",
-		"padding-top: 16px",
-		"padding: 10px 12px",
-		"padding: 24px clamp(12px, 3vw, 24px)"
+		"max-width: 720px"
 	],
 	"routes/setup/+page.svelte": [
 		"height: 8px",

@@ -388,7 +388,7 @@
 					<fieldset class="sj-qs-icon-group">
 						<legend class="sj-qs-actions-label">{t('quickSteps.icon')}</legend>
 						<div class="sj-qs-icon-options">
-							{#each ICON_CHOICES as icon}
+							{#each ICON_CHOICES as icon (icon)}
 								<label class="sj-qs-icon-option">
 									<input
 										type="radio"
@@ -497,36 +497,36 @@
 </div>
 
 <style>
-	.sj-qs-page { max-width: 720px; margin: 0 auto; padding: 24px clamp(12px, 3vw, 24px); }
-	.sj-qs-subtitle { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 16px; }
-	.sj-qs-status { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 16px; }
+	.sj-qs-page { max-width: 720px; margin: 0 auto; padding: var(--space-6) clamp(var(--space-3), 3vw, var(--space-6)); }
+	.sj-qs-subtitle { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 var(--space-4); }
+	.sj-qs-status { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 var(--space-4); }
 	.sj-qs-status p { margin: 0; }
 	.sj-qs-status--error { color: var(--danger-solid); }
 	.sj-qs-empty { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
-	.sj-qs-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-	.sj-qs-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+	.sj-qs-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+	.sj-qs-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: calc(var(--space-2) + var(--space-0-5)) var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 	.sj-qs-name { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); overflow-wrap: anywhere; }
-	.sj-qs-summary { flex: 1 1 220px; min-width: 0; font-size: var(--text-xs); color: var(--text-tertiary); white-space: normal; overflow-wrap: anywhere; }
-	.sj-qs-row-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
-	.sj-qs-editor { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; border-top: 1px solid var(--border-subtle); padding-top: 16px; }
+	.sj-qs-summary { flex: 1 1 calc(var(--space-12) * 4 + var(--space-6) + var(--space-1)); min-width: 0; font-size: var(--text-xs); color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere; }
+	.sj-qs-row-actions { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; }
+	.sj-qs-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
 	.sj-qs-icon-group { border: 0; margin: 0; padding: 0; min-width: 0; }
-	.sj-qs-icon-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-	.sj-qs-icon-option { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); cursor: pointer; color: var(--text-primary); background: var(--surface-card); }
-	.sj-qs-icon-option input { width: 16px; height: 16px; accent-color: var(--accent); }
+	.sj-qs-icon-options { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+	.sj-qs-icon-option { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--touch-target-min); padding: 0 var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); cursor: pointer; color: var(--text-primary); background: var(--surface-card); }
+	.sj-qs-icon-option input { width: var(--space-4); height: var(--space-4); accent-color: var(--accent); }
 	.sj-qs-icon-option input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.sj-qs-icon-option:has(input:checked) { border-color: var(--accent); }
-	.sj-qs-actions { display: flex; flex-direction: column; gap: 8px; }
-	.sj-qs-actions-label { font-size: var(--text-xs); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); }
-	.sj-qs-action-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
-	.sj-qs-action-row :global(.sj-select), .sj-qs-action-row :global(.sj-input) { flex: 1 1 180px; min-width: 0; }
+	.sj-qs-actions { display: flex; flex-direction: column; gap: var(--space-2); }
+	.sj-qs-actions-label { font-size: var(--text-xs); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-secondary); }
+	.sj-qs-action-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); }
+	.sj-qs-action-row :global(.sj-select), .sj-qs-action-row :global(.sj-input) { flex: 1 1 calc(var(--space-16) * 2 + var(--space-12) + var(--space-1)); min-width: 0; }
 	.sj-qs-role-note { flex: 1 1 100%; }
-	.sj-qs-note { font-size: var(--text-xs); color: var(--text-tertiary); margin: 0; overflow-wrap: anywhere; }
+	.sj-qs-note { font-size: var(--text-xs); color: var(--text-secondary); margin: 0; overflow-wrap: anywhere; }
 	.sj-qs-error { font-size: var(--text-xs); color: var(--danger-solid); margin: 0; }
-	.sj-qs-editor-actions { display: flex; gap: 8px; justify-content: flex-end; }
-	.sj-qs-dialog-text { margin: 0 0 8px; overflow-wrap: anywhere; }
+	.sj-qs-editor-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
+	.sj-qs-dialog-text { margin: 0 0 var(--space-2); overflow-wrap: anywhere; }
 	.sj-qs-page :global(.sj-btn),
 	.sj-qs-page :global(.sj-input),
-	.sj-qs-page :global(.sj-select) { min-height: 44px; }
-	.sj-qs-page :global(.sj-btn) { min-width: 44px; }
-	.sj-qs-page :global(.sj-dialog__close) { min-width: 44px; min-height: 44px; }
+	.sj-qs-page :global(.sj-select) { min-height: var(--touch-target-min); }
+	.sj-qs-page :global(.sj-btn) { min-width: var(--touch-target-min); }
+	.sj-qs-page :global(.sj-dialog__close) { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
 </style>

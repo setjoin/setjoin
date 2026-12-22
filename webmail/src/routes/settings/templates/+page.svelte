@@ -374,12 +374,13 @@
 	{/if}
 
 	{#if replacePrompt}
+		{@const existing = replacePrompt.existing}
 		<Dialog open title={t('templates.replace_title')} onClose={cancelReplace}>
 			{#snippet children()}
 				<p>{t('templates.replace_warning')}</p>
 				<div class="sj-tpl-confirm-record">
-					<span class="sj-tpl-confirm-name">{replacePrompt.existing.name}</span>
-					<span class="sj-tpl-confirm-id">{replacePrompt.existing.id}</span>
+					<span class="sj-tpl-confirm-name">{existing.name}</span>
+					<span class="sj-tpl-confirm-id">{existing.id}</span>
 				</div>
 			{/snippet}
 			{#snippet footer()}
@@ -390,12 +391,13 @@
 	{/if}
 
 	{#if deletePrompt}
+		{@const target = deletePrompt.template}
 		<Dialog open title={t('templates.delete')} onClose={cancelDelete}>
 			{#snippet children()}
 				<p>{t('templates.delete_warning')}</p>
 				<div class="sj-tpl-confirm-record">
-					<span class="sj-tpl-confirm-name">{deletePrompt.template.name}</span>
-					<span class="sj-tpl-confirm-id">{deletePrompt.template.id}</span>
+					<span class="sj-tpl-confirm-name">{target.name}</span>
+					<span class="sj-tpl-confirm-id">{target.id}</span>
 				</div>
 			{/snippet}
 			{#snippet footer()}
@@ -407,26 +409,26 @@
 </div>
 
 <style>
-	.sj-tpl-page { max-width: 720px; margin: 0 auto; padding: 24px clamp(12px, 3vw, 24px); }
-	.sj-tpl-subtitle { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 16px; }
+	.sj-tpl-page { max-width: 720px; margin: 0 auto; padding: var(--space-6) clamp(var(--space-3), 3vw, var(--space-6)); }
+	.sj-tpl-subtitle { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 var(--space-4); }
 	.sj-tpl-loading { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-tpl-load-error { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); margin-bottom: var(--space-3); padding: var(--space-3); border: 1px solid var(--danger-solid); border-radius: var(--radius-md); }
 	.sj-tpl-load-error p { margin: 0; font-size: var(--text-sm); color: var(--danger-solid); }
 	.sj-tpl-empty { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
-	.sj-tpl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-	.sj-tpl-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+	.sj-tpl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+	.sj-tpl-row { display: flex; align-items: center; gap: var(--space-3); padding: calc(var(--space-2) + var(--space-0-5)) var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 	.sj-tpl-name { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); }
 	.sj-tpl-id { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-caption); }
 	.sj-tpl-summary { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--text-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.sj-tpl-editor { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; border-top: 1px solid var(--border-subtle); padding-top: 16px; }
+	.sj-tpl-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
 	.sj-tpl-error { font-size: var(--text-sm); color: var(--danger-solid); margin: 0; }
-	.sj-tpl-editor-actions { display: flex; gap: 8px; justify-content: flex-end; }
+	.sj-tpl-editor-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
 	.sj-tpl-confirm-record { display: flex; flex-direction: column; gap: var(--space-1); margin: var(--space-3) 0 0; padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--surface-hover); }
 	.sj-tpl-confirm-name { font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--text-primary); overflow-wrap: anywhere; }
 	.sj-tpl-confirm-id { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-caption); overflow-wrap: anywhere; }
-	.sj-tpl-row :global(.sj-tpl-delete-btn) { min-width: 44px; min-height: 44px; padding: 0; }
+	.sj-tpl-row :global(.sj-tpl-delete-btn) { min-width: var(--touch-target-min); min-height: var(--touch-target-min); padding: 0; }
 
 	@media (pointer: coarse) {
-		.sj-tpl-page :global(.sj-btn) { min-height: 44px; }
+		.sj-tpl-page :global(.sj-btn) { min-height: var(--touch-target-min); }
 	}
 </style>
