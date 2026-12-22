@@ -1894,16 +1894,6 @@
 		"padding: 10px 16px",
 		"padding: 48px 16px"
 	],
-	"routes/admin/(logs)/auth-log/+page.svelte": [
-		"gap: 12px",
-		"gap: 8px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin: 0 0 4px",
-		"max-width: 200px",
-		"min-width: 140px",
-		"padding: 48px 16px"
-	],
 	"routes/admin/(mail)/background-jobs/+page.svelte": [
 		"gap: 10px",
 		"gap: 12px",
@@ -2341,15 +2331,7 @@
 		"max-width: 980px"
 	],
 	"routes/admin/(system)/logs/+page.svelte": [
-		"gap: 12px",
-		"gap: 12px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin-bottom: 8px",
-		"margin: 12px 0 8px",
-		"max-width: 980px",
-		"padding: 32px",
-		"padding: 8px 12px"
+		"max-width: 980px"
 	],
 	"routes/admin/(system)/office/+page.svelte": [
 		"max-width: 1040px",
@@ -2480,18 +2462,13 @@
 	"routes/admin/+page.svelte": [
 		"gap: 12px",
 		"gap: 12px",
-		"gap: 12px",
 		"gap: 6px",
-		"gap: 8px",
 		"margin-bottom: 12px",
 		"margin-bottom: 16px",
 		"margin-bottom: 16px",
-		"margin-bottom: 16px",
 		"margin-top: 0.15rem",
-		"max-width: 220px",
 		"max-width: 980px",
 		"padding: 4px 0",
-		"padding: 8px",
 		"padding: 8px 12px"
 	],
 	"routes/admin/content-search/+page.svelte": [

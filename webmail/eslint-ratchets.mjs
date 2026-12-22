@@ -873,12 +873,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(logs)/auth-log/+page.svelte": {
-		"occurrences": [
-			"new URLSearchParams()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/(mail)/background-jobs/+page.svelte": {
 		"occurrences": [
 			"new Set(confirming)",
@@ -910,14 +904,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/routes/admin/(mail)/rules/+page.svelte": {
 		"occurrences": [
 			"new Set(toggling)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/(system)/logs/+page.svelte": {
-		"occurrences": [
-			"new URLSearchParams({ since, limit: '200' })",
-			"new URLSearchParams({ since, limit: '200' })",
-			"new URLSearchParams({ since, limit: '10000' })"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -1250,12 +1236,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		"occurrences": [
 			"<button title={consoleLabel(c.id)}>",
 			"<button title={t('admin.assist.title')}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/admin/+page.svelte": {
-		"occurrences": [
-			"<span title={r.details ?? ''}>"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
