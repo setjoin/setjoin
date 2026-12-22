@@ -22,8 +22,17 @@ export const isGAL = writable<boolean>(false);
 // UI can render names without another round-trip.
 export const duplicates = writable<DuplicateCluster[]>([]);
 export const duplicateContacts = writable<Record<string, ContactCard>>({});
+let ownerRevision = 0;
+let duplicateRead = 0;
+
+function clearDuplicates() {
+	duplicateRead++;
+	duplicates.set([]);
+	duplicateContacts.set({});
+}
 
 export function reset() {
+	ownerRevision++;
 	addressBooksLoadSeq += 1;
 	addressBooksCommittedSeq = addressBooksLoadSeq;
 	contactsLoadSeq += 1;
@@ -35,8 +44,7 @@ export function reset() {
 	viewMode.set('list');
 	searchText.set('');
 	isGAL.set(false);
-	duplicates.set([]);
-	duplicateContacts.set({});
+	clearDuplicates();
 }
 
 let addressBooksLoadSeq = 0;
@@ -64,6 +72,7 @@ export async function loadContacts(abId: string | null, text = '', signal?: Abor
 	const seq = ++contactsLoadSeq;
 	const filter = text ? { inAddressBook: abId, text } : { inAddressBook: abId };
 	const result = await contactQuery(filter, null, 0, 100, signal);
+	if (seq !== contactsLoadSeq || signal?.aborted) return;
 	const list = result.ids && result.ids.length > 0 ? await contactGet(result.ids, undefined, signal) : [];
 	if (seq !== contactsLoadSeq || signal?.aborted) return; // superseded by a newer load or aborted
 	contacts.set(list);
@@ -125,31 +134,52 @@ export async function updateContact(id: string, contactData: Partial<ContactCard
 }
 
 export async function deleteContact(id: string): Promise<void> {
+	const owner = ownerRevision;
 	const result = await contactSet(null, null, [id]);
 	checkRejection(result.notDestroyed, id);
 	if (!includesId(result.destroyed, id)) {
 		throw new Error('Deletion was not confirmed. Check your contacts before retrying.');
 	}
+	if (owner !== ownerRevision) return;
+	contactsLoadSeq++;
+	contacts.update((list) => list.filter((card) => card.id !== id));
+	clearDuplicates();
 }
 
 // Detect duplicate clusters and fetch the involved contacts' details in one hop
 // so the UI can render names for the keep/drop choice.
 export async function findDuplicates(): Promise<void> {
+	const read = ++duplicateRead;
 	const clusters = await contactFindDuplicates();
-	duplicates.set(clusters);
+	if (read !== duplicateRead) return;
 	const ids = [...new Set(clusters.flatMap((c) => c.contactIds))];
-	if (ids.length > 0) {
-		const list = await contactGet(ids);
-		duplicateContacts.set(Object.fromEntries(list.map((c) => [c.id, c])));
-	} else {
-		duplicateContacts.set({});
+	const list = ids.length ? await contactGet(ids) : [];
+	if (read !== duplicateRead) return;
+	const cards = Object.fromEntries(list.map((card) => [card.id, card]));
+	if (list.length !== ids.length || ids.some((id) => !Object.hasOwn(cards, id))) {
+		throw new Error('Duplicate contacts have changed. Refresh before merging.');
 	}
+	duplicateContacts.set(cards);
+	duplicates.set(clusters);
 }
 
 // Merge dropId into keepId, then refresh the visible contact list + re-detect so
 // both the list and the duplicates view reflect the merge.
-export async function merge(keepId: string, dropId: string): Promise<void> {
+export async function merge(keepId: string, dropId: string): Promise<void | { refreshFailed: true }> {
+	const owner = ownerRevision;
+	const book = get(selectedAddressBookId);
+	const query = get(searchText);
 	await contactMerge(keepId, dropId);
-	await loadContacts(get(selectedAddressBookId), get(searchText));
-	await findDuplicates();
+	if (owner !== ownerRevision) return;
+	clearDuplicates();
+	contacts.update((list) => list.filter((card) => card.id !== dropId));
+	if (get(selectedAddressBookId) !== book || get(searchText) !== query) return;
+	try {
+		await loadContacts(book, query);
+		if (owner !== ownerRevision || get(selectedAddressBookId) !== book || get(searchText) !== query) return;
+		await findDuplicates();
+	} catch {
+		// The write has an exact receipt. Recovery must never repeat the merge.
+		return { refreshFailed: true };
+	}
 }

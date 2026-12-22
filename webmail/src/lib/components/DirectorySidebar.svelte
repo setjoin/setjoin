@@ -1,17 +1,24 @@
 <svelte:options runes={true} />
 
-<script lang="ts">
+<script module lang="ts">
 	import type { DirectoryNode } from '$lib/stores/directory';
+
+	export function validDepartments(nodes: DirectoryNode[]): DirectoryNode[] {
+		return nodes.filter((node) => /^[1-9]\d*$/.test(node.id) && Number.isSafeInteger(Number(node.id)));
+	}
+</script>
+
+<script lang="ts">
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 
-	let { nodes = [] as DirectoryNode[], onsetSelect }: {
+	let { nodes = [], onsetSelect, selectedId = $bindable(null) }: {
 		nodes: DirectoryNode[];
 		onsetSelect?: (id: string) => void;
+		selectedId?: string | null;
 	} = $props();
 
 	let expanded = $state<Set<string>>(new Set());
-	let selectedId = $state<string | null>(null);
 
 	function toggle(id: string) {
 		if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
@@ -59,7 +66,7 @@
 				aria-level={depth + 1}
 				aria-selected={selectedId === n.id}
 				aria-expanded={hasChildren ? expanded.has(n.id) : undefined}
-				style="padding-left: {depth * 1.2 + 0.5}rem"
+				style:padding-inline-start={'calc(var(--space-3) * ' + Math.min(depth, 5) + ')'}
 			>
 				{#if hasChildren}
 					<button
@@ -107,7 +114,7 @@
 		display: flex;
 		align-items: center;
 		gap: 0;
-		padding: 0.2rem 0.5rem;
+		padding: var(--space-1) var(--space-2);
 		border-radius: var(--radius-sm);
 		cursor: pointer;
 	}
@@ -118,12 +125,12 @@
 		background: var(--surface-selected);
 	}
 	.chevron {
-		width: 20px;
-		height: 20px;
+		width: var(--space-5);
+		height: var(--space-5);
 		border: none;
 		background: none;
 		cursor: pointer;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		padding: 0;
 		display: flex;
 		align-items: center;
@@ -136,7 +143,7 @@
 		box-shadow: var(--focus-ring);
 	}
 	.chevron-placeholder {
-		width: 20px;
+		width: var(--space-5);
 		flex-shrink: 0;
 	}
 	.tree-label {
@@ -145,7 +152,8 @@
 		cursor: pointer;
 		display: flex;
 		align-items: center;
-		gap: 0.35rem;
+		gap: var(--space-1);
+		min-width: 0;
 		font-size: var(--text-sm);
 		color: var(--text-primary);
 		padding: 0;
@@ -159,13 +167,34 @@
 	}
 	.dept-icon {
 		display: inline-flex;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 	.dept-name {
 		flex: 1;
+		overflow-wrap: anywhere;
 	}
 	.dept-count {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
+	}
+	@media (max-width: 767px), (pointer: coarse) {
+		.tree-label,
+		.chevron {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+	@media (forced-colors: active) {
+		.tree-row.selected .tree-label,
+		.tree-row.selected .dept-icon,
+		.tree-row.selected .dept-count,
+		.tree-row.selected .chevron {
+			color: HighlightText;
+		}
+
+		.tree-label:focus-visible,
+		.chevron:focus-visible {
+			outline: 2px solid Highlight;
+		}
 	}
 </style>
