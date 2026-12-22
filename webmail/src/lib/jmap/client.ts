@@ -3,6 +3,7 @@ import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
 import { deviceBlock } from "$lib/stores/deviceBlock";
+import { validateAvailabilityQuery, checkedAvailability } from "./calendarAvailability";
 import type {
   JmapSession,
   JmapMethodCall,
@@ -15,8 +16,11 @@ import type {
   EmailSubmission,
   Calendar,
   CalendarEvent,
+  AvailabilityQuery,
+  AvailabilityResult,
   AddressBook,
   ContactCard,
+  DirectoryAddress,
   ContactGroup,
   ContactGroupMember,
   ExpandedRecipient,
@@ -74,6 +78,52 @@ function assertOk(resp: JmapMethodResponse): JmapMethodResponse {
   return resp;
 }
 
+function strictMethodResponse(
+  data: JmapResponse,
+  method: string,
+  accountId: string,
+  callId: string,
+): Record<string, unknown> {
+  const responses: unknown = data.methodResponses;
+  if (!Array.isArray(responses) || responses.length !== 1) {
+    throw new Error("JMAP error: unexpected method response count");
+  }
+  const tuple: unknown = responses[0];
+  if (!Array.isArray(tuple) || tuple.length !== 3) {
+    throw new Error("JMAP error: malformed method response");
+  }
+  const name = tuple[0];
+  const body = tuple[1];
+  const id = tuple[2];
+  if (typeof name !== "string" || typeof id !== "string") {
+    throw new Error("JMAP error: malformed method response");
+  }
+  if (id !== callId) {
+    throw new Error("JMAP error: mismatched call id");
+  }
+  if (name === "error") {
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      throw new Error("JMAP error: malformed error response");
+    }
+    const envelope = body as Record<string, unknown>;
+    const type = envelope.type;
+    if (typeof type !== "string" || type.length === 0) {
+      throw new Error("JMAP error: malformed error response");
+    }
+    throw new JmapMethodError(type);
+  }
+  if (name !== method) {
+    throw new Error("JMAP error: unexpected method response");
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("JMAP error: malformed method response");
+  }
+  const record = body as Record<string, unknown>;
+  if (record.accountId !== accountId) {
+    throw new Error("JMAP error: mismatched account");
+  }
+  return record;
+}
 let session: JmapSession | null = null;
 let accountId: string | null = null;
 let accountIdCacheTime = 0;
@@ -843,6 +893,27 @@ export async function calendarEventQueryFreeSlots(params: {
   return data.methodResponses[0][1] as JmapMethodResponse;
 }
 
+export async function calendarEventQueryAvailability(
+  accountId: string,
+  query: AvailabilityQuery,
+  signal?: AbortSignal,
+  stillCurrent?: () => boolean,
+): Promise<AvailabilityResult> {
+  validateAvailabilityQuery(accountId, query);
+  const data = await jmapCall(
+    [["CalendarEvent/queryAvailability", { ...query, accountId }, "0"]],
+    undefined,
+    signal,
+    stillCurrent,
+  );
+  const body = strictMethodResponse(
+    data,
+    "CalendarEvent/queryAvailability",
+    accountId,
+    "0",
+  );
+  return checkedAvailability(accountId, query, body);
+}
 // ── Calendar A3: sharing, shared reads, occurrence edit, delegate, rooms, send update ──
 
 export async function calendarGetShared(
@@ -1049,6 +1120,126 @@ export async function galSearch(
   );
 }
 
+const MAX_JMAP_BIGINT_TEXT = "9223372036854775807";
+const MAX_DIRECTORY_SEARCH_TEXT = 200;
+
+function isCanonicalPositiveBigInt(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[1-9][0-9]*$/.test(value)) return false;
+  if (value.length !== MAX_JMAP_BIGINT_TEXT.length) {
+    return value.length < MAX_JMAP_BIGINT_TEXT.length;
+  }
+  return value <= MAX_JMAP_BIGINT_TEXT;
+}
+
+function checkedDirectoryAddresses(value: unknown): DirectoryAddress[] {
+  if (!Array.isArray(value)) {
+    throw new Error("JMAP error: malformed directory addresses");
+  }
+  const seen = new Set<string>();
+  let primarySeen = false;
+  return value.map((raw, position) => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    const record = raw as Record<string, unknown>;
+    const email = record.email;
+    if (
+      typeof email !== "string" ||
+      email.length === 0 ||
+      email.length > 254 ||
+      email !== email.trim() ||
+      email !== email.toLowerCase() ||
+      /\s/.test(email) ||
+      seen.has(email)
+    ) {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    const type = record.type;
+    if (type !== "primary" && type !== "alias" && type !== "upn") {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    const isPrimary = record.isPrimary;
+    if (typeof isPrimary !== "boolean") {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    if (isPrimary) {
+      if (primarySeen || position !== 0) {
+        throw new Error("JMAP error: malformed directory address set");
+      }
+      primarySeen = true;
+    }
+    seen.add(email);
+    return { email, type, isPrimary };
+  });
+}
+
+function checkedDirectoryCard(raw: unknown): ContactCard {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("JMAP error: malformed directory card");
+  }
+  const record = raw as Record<string, unknown>;
+  const id = record.id;
+  if (!isCanonicalPositiveBigInt(id)) {
+    throw new Error("JMAP error: malformed directory card id");
+  }
+  const email = record.email;
+  if (
+    typeof email !== "string" ||
+    email.length === 0 ||
+    email.length > 254 ||
+    email !== email.trim() ||
+    /\s/.test(email)
+  ) {
+    throw new Error("JMAP error: malformed directory card email");
+  }
+  const displayName = record.displayName;
+  if (typeof displayName !== "string" || displayName.trim().length === 0) {
+    throw new Error("JMAP error: malformed directory card name");
+  }
+  const addresses = checkedDirectoryAddresses(record.addresses);
+  return { id, email, addresses, displayName };
+}
+
+export async function calendarDirectorySearch(
+  accountId: string,
+  text: string,
+  signal?: AbortSignal,
+  stillCurrent?: () => boolean,
+): Promise<ContactCard[]> {
+  if (!isCanonicalPositiveBigInt(accountId)) {
+    throw new Error("Invalid primary account id");
+  }
+  if (typeof text !== "string") {
+    throw new Error("Directory search text is required");
+  }
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Directory search text is required");
+  }
+  if (trimmed.length > MAX_DIRECTORY_SEARCH_TEXT) {
+    throw new Error("Directory search text is too long");
+  }
+  const data = await jmapCall(
+    [["ContactCard/galSearch", { accountId, text: trimmed, limit: 20 }, "0"]],
+    undefined,
+    signal,
+    stillCurrent,
+  );
+  const body = strictMethodResponse(
+    data,
+    "ContactCard/galSearch",
+    accountId,
+    "0",
+  );
+  const list = body.list;
+  if (!Array.isArray(list)) {
+    throw new Error("JMAP error: malformed directory result");
+  }
+  if (list.length > 20) {
+    throw new Error("JMAP error: directory result too large");
+  }
+  return list.map(checkedDirectoryCard);
+}
 /** One find-duplicates cluster: an email shared by ≥2 of the caller's contacts. */
 export interface DuplicateCluster {
   email: string;
