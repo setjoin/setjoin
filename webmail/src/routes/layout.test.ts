@@ -431,10 +431,8 @@ describe('App route guard', () => {
 });
 
 // ── Guest route allowlist (P14/P11c, codex C-6) ─────────────────────────────
-// The guard's guest branch is a ROUTE ALLOWLIST ('/chat' + subroutes) with a
-// FIXED '/chat' fallback — it must never consult $jmapSession/$effectiveCaps/
-// $firstEnabledApp, so every case here leaves jmapSession at its default null
-// (the FALLBACK_CAPS trap the member branch would otherwise fall into).
+// Only the guest allowlist is relevant. Chat stays the fallback when caps are
+// missing. A pending /meet link waits without mounting a privileged child.
 
 describe('Guest route allowlist (P11c / C-6)', () => {
 	function guestMeetingSession(allowed: boolean) {

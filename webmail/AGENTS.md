@@ -30,7 +30,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Dependency policy](DOX.md#dependency-policy)
   - [Commit discipline](DOX.md#commit-discipline)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
-  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte)
+  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — guest Meet links wait for discovery before mounting
   - [Login (`src/routes/+page.svelte`)](DOX.md#login-srcroutespagesvelte)
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte)
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)

@@ -272,6 +272,12 @@ rejects the key so the separation-of-duty invariant cannot be bypassed.
 
 ### App shell (`src/routes/+layout.svelte`)
 
+On an authenticated guest visit to exactly `/meet`, keep the requested link
+while session discovery is pending. Mount the route child only when the existing
+guest app list includes Meet. Denied or unresolved access after discovery uses
+the ordinary guest fallback. This changes neither the anonymous lobby nor the
+separate creation policy. See [layout cases](src/routes/layout.test.ts).
+
 - **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, four consoles); theme toggle; settings gear; avatar/sign-out button.
 - **App visibility gating**: rail, mobile drawer, launcher tiles, and command palette all render from the per-user effective-access list in `/jmap/session`. A blocked app does not appear anywhere. Guest identity adds an independent, fail-closed shell projection: even while capabilities are absent, loading, or errored, a guest sees only the current guest-safe app set (Chat and, since G3, entitlement-backed Meet) plus theme/sign-out — never Settings, admin rows, mail/PIM navigation, compose surfaces, reminders, the welcome tour, or member palette actions. The backend remains authoritative; this client projection prevents fallback-capability flashes.
 - **52px per-app topbar**: title, search (where relevant), contextual actions.
