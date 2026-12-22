@@ -49,6 +49,76 @@
 		if (methods.length === 0) methods.push('password');
 		return methods;
 	});
+	const CONSENT_SCOPE_ORDER = [
+		'mail:read',
+		'calendar:read',
+		'drive:read',
+		'chat:read',
+		'mail:write_local',
+		'calendar:write_local',
+		'drive:write_local',
+		'mail:act',
+		'calendar:act',
+		'drive:act',
+		'chat:act',
+	] as const;
+
+	type ConsentScope = (typeof CONSENT_SCOPE_ORDER)[number];
+
+	const CONSENT_SCOPE_LABEL_KEYS: Record<ConsentScope, string> = {
+		'mail:read': 'agent.consent_review.scope_mail_read',
+		'calendar:read': 'agent.consent_review.scope_calendar_read',
+		'drive:read': 'agent.consent_review.scope_drive_read',
+		'chat:read': 'agent.consent_review.scope_chat_read',
+		'mail:write_local': 'agent.consent_review.scope_mail_write_local',
+		'calendar:write_local': 'agent.consent_review.scope_calendar_write_local',
+		'drive:write_local': 'agent.consent_review.scope_drive_write_local',
+		'mail:act': 'agent.consent_review.scope_mail_act',
+		'calendar:act': 'agent.consent_review.scope_calendar_act',
+		'drive:act': 'agent.consent_review.scope_drive_act',
+		'chat:act': 'agent.consent_review.scope_chat_act',
+	};
+
+	type ConsentScopeGroupDef = {
+		id: 'read' | 'write_local' | 'act';
+		titleKey: string;
+		scopes: readonly ConsentScope[];
+	};
+
+	const CONSENT_SCOPE_GROUP_DEFS: readonly ConsentScopeGroupDef[] = [
+		{
+			id: 'read',
+			titleKey: 'agent.consent_review.group_read',
+			scopes: ['mail:read', 'calendar:read', 'drive:read', 'chat:read'],
+		},
+		{
+			id: 'write_local',
+			titleKey: 'agent.consent_review.group_write_local',
+			scopes: ['mail:write_local', 'calendar:write_local', 'drive:write_local'],
+		},
+		{
+			id: 'act',
+			titleKey: 'agent.consent_review.group_act',
+			scopes: ['mail:act', 'calendar:act', 'drive:act', 'chat:act'],
+		},
+	];
+
+	function isConsentScope(scope: string): scope is ConsentScope {
+		return CONSENT_SCOPE_ORDER.some((supported) => supported === scope);
+	}
+
+	const consentScopeGroups = $derived.by(() => {
+		const requestedScopes = preview?.scopes ?? [];
+		return CONSENT_SCOPE_GROUP_DEFS.map((group) => ({
+			id: group.id,
+			titleKey: group.titleKey,
+			scopes: group.scopes.filter((scope) => requestedScopes.includes(scope)),
+		})).filter((group) => group.scopes.length > 0);
+	});
+
+	const unclassifiedScopes = $derived.by(() =>
+		(preview?.scopes ?? []).filter((scope) => !isConsentScope(scope)),
+	);
 
 	function readOAuthParams() {
 		const sp = page.url.searchParams;
@@ -338,10 +408,29 @@
 
 				<div class="oauth-scopes-block">
 					<span class="oauth-scopes-label">{t('agent.oauth.scopes_label')}</span>
-					<div class="oauth-scopes-list" data-testid="agent-oauth-scopes">
-						{#each preview.scopes as scope (scope)}
-							<Badge variant="neutral" label={scope} />
+					<div class="oauth-scopes-list oauth-scopes-list--grouped" data-testid="agent-oauth-scopes">
+						{#each consentScopeGroups as group (group.id)}
+							<section class="oauth-scope-group" aria-labelledby={`oauth-scope-group-${group.id}`}>
+								<h3 class="oauth-scope-group__title" id={`oauth-scope-group-${group.id}`}>
+									{t(group.titleKey)}
+								</h3>
+								<ul class="oauth-scope-list">
+									{#each group.scopes as scope (scope)}
+										<li class="oauth-scope-item">
+											<span class="oauth-scope-term">{t(CONSENT_SCOPE_LABEL_KEYS[scope])}</span>
+											<Badge variant="neutral" label={scope} />
+										</li>
+									{/each}
+								</ul>
+							</section>
 						{/each}
+						{#if unclassifiedScopes.length > 0}
+							<div class="oauth-scopes-list">
+								{#each unclassifiedScopes as scope, idx (scope + "-" + idx)}
+									<Badge variant="neutral" label={scope} />
+								{/each}
+							</div>
+						{/if}
 					</div>
 				</div>
 
@@ -476,6 +565,44 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-2);
+	}
+	.oauth-scopes-list--grouped {
+		min-width: 0;
+		flex-direction: column;
+		align-items: stretch;
+		gap: var(--space-3);
+	}
+	.oauth-scope-group {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+	.oauth-scope-group__title {
+		margin: 0;
+		font-size: var(--text-sm);
+		font-weight: var(--weight-medium);
+		color: var(--text-primary);
+	}
+	.oauth-scope-list {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	.oauth-scope-item {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2);
+		min-width: 0;
+	}
+	.oauth-scope-term {
+		min-width: 0;
+		font-size: var(--text-sm);
+		color: var(--text-primary);
+		overflow-wrap: anywhere;
 	}
 	.oauth-delegated {
 		margin-top: var(--space-4);

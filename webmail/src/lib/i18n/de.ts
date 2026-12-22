@@ -6832,6 +6832,20 @@ const de: Record<string, string> = {
   "agent.confirm.error_title": "Fehlerdetails",
 
   // ── OAuth 2.1 Browser-Einwilligung (/agent/oauth/authorize) ──
+  "agent.consent_review.group_read": "Lesezugriff",
+  "agent.consent_review.group_write_local": "Lokale Daten ändern",
+  "agent.consent_review.group_act": "Aktionen mit Bestätigung",
+  "agent.consent_review.scope_mail_read": "E-Mails lesen",
+  "agent.consent_review.scope_calendar_read": "Kalender lesen",
+  "agent.consent_review.scope_drive_read": "Dateien lesen",
+  "agent.consent_review.scope_chat_read": "Nachrichten lesen",
+  "agent.consent_review.scope_mail_write_local": "Entwürfe bearbeiten und E-Mails organisieren",
+  "agent.consent_review.scope_calendar_write_local": "Eigenen Kalender ohne Einladungen bearbeiten",
+  "agent.consent_review.scope_drive_write_local": "Lokale Dateiorganisation bearbeiten",
+  "agent.consent_review.scope_mail_act": "Senden oder Verschieben in den Papierkorb anfragen",
+  "agent.consent_review.scope_calendar_act": "Anfrage zum Ändern von Einladungen und Terminen",
+  "agent.consent_review.scope_drive_act": "Teilen oder Löschen von Dateien anfragen",
+  "agent.consent_review.scope_chat_act": "Veröffentlichen, Bearbeiten oder Löschen von Nachrichten anfragen",
   "agent.oauth.title": "KI-Agentenzugriff autorisieren",
   "agent.oauth.subtitle":
     "Prüfen Sie die angeforderten Berechtigungen, bevor Sie diesem Client eine delegierte OAuth-2.1-Berechtigung erteilen.",

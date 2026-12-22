@@ -6644,6 +6644,20 @@ const en: Record<string, string> = {
   "agent.confirm.error_title": "Error Details",
 
   // ── OAuth 2.1 Browser Consent (/agent/oauth/authorize) ──
+  "agent.consent_review.group_read": "Read access",
+  "agent.consent_review.group_write_local": "Modifying local data",
+  "agent.consent_review.group_act": "Actions requiring confirmation",
+  "agent.consent_review.scope_mail_read": "Read mail",
+  "agent.consent_review.scope_calendar_read": "Read calendar",
+  "agent.consent_review.scope_drive_read": "Read files",
+  "agent.consent_review.scope_chat_read": "Read messages",
+  "agent.consent_review.scope_mail_write_local": "Edit drafts and organize mail",
+  "agent.consent_review.scope_calendar_write_local": "Edit own calendar without invitations",
+  "agent.consent_review.scope_drive_write_local": "Edit local file organization",
+  "agent.consent_review.scope_mail_act": "Request to send mail or move messages to Trash",
+  "agent.consent_review.scope_calendar_act": "Request changes to invitations and events",
+  "agent.consent_review.scope_drive_act": "Request to share or delete files",
+  "agent.consent_review.scope_chat_act": "Request to post, edit or delete messages",
   "agent.oauth.title": "Authorize AI Agent Access",
   "agent.oauth.subtitle":
     "Review the requested permissions before granting an OAuth 2.1 delegated grant for this client.",
