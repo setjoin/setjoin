@@ -82,4 +82,13 @@ describe('apps launcher gating', () => {
     expect(get(jmapSession)?.branding?.name).toBe('Acme Mail');
     expect(screen.getByText('Acme Mail')).toBeTruthy();
   });
+
+  it('renders the launcher tagline in the active interface language', () => {
+    jmapSession.set(sessionWith({ mail: true }));
+    render(AppsPage);
+    expect(screen.getByRole('heading', { name: 'Apps' })).toBeVisible();
+    expect(screen.getByText('SetJoin')).toBeVisible();
+    expect(screen.queryByText('集合')).toBeNull();
+    expect(screen.getByText('Workspace')).toBeVisible();
+  });
 });
