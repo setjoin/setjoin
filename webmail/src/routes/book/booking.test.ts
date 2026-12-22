@@ -174,6 +174,167 @@ describe("/book/[slug] (public booking page)", () => {
   });
 });
 
+describe("booking dates and in-flight selection (#897)", () => {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const localSlot = (day: number, hour: number) => ({
+    start: new Date(2026, 2, day, hour).toISOString(),
+    end: new Date(2026, 2, day, hour, 30).toISOString(),
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 2, 8, 0, 5));
+    (page as { params: Record<string, string> }).params = { slug: META.slug };
+    getBookingPage.mockResolvedValue({
+      ...META,
+      timezone: new Date().getTimezoneOffset() < 0 ? "America/Los_Angeles" : "Asia/Shanghai",
+      questions: [{ id: "purpose", label: "Purpose", required: true }],
+    });
+    getBookingSlots.mockResolvedValue([localSlot(9, 14), localSlot(10, 10)]);
+    submitBooking.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    (page as { params: Record<string, string> }).params = {};
+  });
+
+  it("requests inclusive page dates but shows only starts in the local seven-day range", async () => {
+    // The LA browser crosses the March DST boundary in 167 elapsed hours.
+    // In Shanghai, the first local midnight still falls on March 7 in LA.
+    const east = new Date().getTimezoneOffset() < 0;
+    getBookingSlots.mockResolvedValue([
+      localSlot(7, 23), localSlot(8, 1), localSlot(14, 23), localSlot(15, 0),
+    ]);
+    render(PublicBookingPage);
+    await screen.findByText(META.title);
+    expect(getBookingSlots).toHaveBeenCalledWith(
+      META.slug,
+      east ? "2026-03-07" : "2026-03-08",
+      east ? "2026-03-14" : "2026-03-15",
+    );
+    const slots = screen.getAllByRole("button", { name: /\d:\d\d/ });
+    expect(slots).toHaveLength(2);
+    expect(slots[0]).toHaveAccessibleName(/Mar(?:ch)? 8.*01:00/);
+    expect(slots[1]).toHaveAccessibleName(/Mar(?:ch)? 14.*23:00/);
+    expect(document.body).toHaveTextContent(zone);
+    expect(document.body).toHaveTextContent(east ? "America/Los_Angeles" : "Asia/Shanghai");
+  });
+
+  it("announces both years and the local zone on an empty week, then moves forward and back", async () => {
+    vi.setSystemTime(new Date(2026, 11, 29, 12));
+    getBookingSlots.mockResolvedValue([]);
+    render(PublicBookingPage);
+    await screen.findByText(META.title);
+    expect(screen.queryByText(/just taken/i)).toBeNull();
+    expect(screen.getByText(/no times available this week/i)).toBeVisible();
+    const range = () => screen.getAllByRole("status").find((node) => node.textContent?.includes(zone));
+    expect(range()).toHaveAttribute("aria-live", "polite");
+    expect(range()).toHaveTextContent(/Dec(?:ember)? 29, 2026.*Jan(?:uary)? 4, 2027/);
+    await fireEvent.click(screen.getByRole("button", { name: "Next week" }));
+    await waitFor(() => expect(range()).toHaveTextContent(/Jan(?:uary)? 5, 2027.*Jan(?:uary)? 11, 2027/));
+    await fireEvent.click(screen.getByRole("button", { name: "Previous week" }));
+    await waitFor(() => expect(range()).toHaveTextContent(/Dec(?:ember)? 29, 2026.*Jan(?:uary)? 4, 2027/));
+    expect(getBookingSlots).toHaveBeenCalledTimes(3);
+  });
+
+  it("distinguishes the two autumn instants even when both clocks read 01:30", async () => {
+    vi.setSystemTime(new Date(2026, 9, 30, 12));
+    const first = { start: "2026-11-01T08:30:00Z", end: "2026-11-01T08:45:00Z" };
+    const second = { start: "2026-11-01T09:30:00Z", end: "2026-11-01T09:45:00Z" };
+    getBookingSlots.mockResolvedValue([first, second]);
+    render(PublicBookingPage);
+    await screen.findByText(META.title);
+    const slots = screen.getAllByRole("button", { name: /\d:\d\d/ });
+    expect(slots).toHaveLength(2);
+    expect(slots[0].textContent).not.toBe(slots[1].textContent);
+    expect(slots[0].getAttribute("aria-label")).not.toBe(slots[1].getAttribute("aria-label"));
+    await fireEvent.click(slots[1]);
+    await fillDetails();
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    expect(submitBooking).toHaveBeenCalledWith(META.slug, expect.objectContaining({ start: second.start }));
+  });
+
+  async function fillDetails() {
+    for (const [label, value] of [
+      ["Name", "Example"], ["Email", "booker@example.test"], ["Purpose", "Planning"],
+    ]) {
+      await fireEvent.input(screen.getByLabelText(label), { target: { value } });
+    }
+  }
+
+  async function startBooking() {
+    render(PublicBookingPage);
+    await fireEvent.click(await screen.findByRole("button", { name: /Mar(?:ch)? 9/ }));
+    await fillDetails();
+  }
+
+  it("locks selection and form data during submission and repeats the submitted slot on the receipt", async () => {
+    const pending = Promise.withResolvers<void>();
+    submitBooking.mockReturnValueOnce(pending.promise);
+    try {
+      await startBooking();
+      const book = screen.getByRole("button", { name: "Book" });
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      await fireEvent.click(book);
+      expect(book).toBeDisabled();
+      expect(cancel).toBeDisabled();
+      for (const label of ["Name", "Email", "Purpose"]) {
+        expect(screen.getByLabelText(label)).toBeDisabled();
+      }
+      await fireEvent.click(cancel);
+      await fireEvent.submit(book.closest("form")!);
+      expect(screen.queryByRole("button", { name: "Next week" })).toBeNull();
+      expect(submitBooking).toHaveBeenCalledOnce();
+      expect(submitBooking).toHaveBeenCalledWith(META.slug, {
+        start: localSlot(9, 14).start, email: "booker@example.test", name: "Example",
+        answers: { purpose: "Planning" }, website: "",
+      });
+      pending.resolve();
+      expect(await screen.findByText(/We sent a confirmation link to booker@example\.test/)).toBeVisible();
+      expect(document.body).toHaveTextContent(/Mar(?:ch)? 9.*14:00.*14:30/);
+      expect(screen.queryByText(/booking is confirmed/i)).toBeNull();
+    } finally {
+      pending.resolve();
+    }
+  });
+
+  it("keeps answers after a conflict, then submits the replacement slot exactly once", async () => {
+    getBookingSlots.mockResolvedValueOnce([localSlot(9, 14)]).mockResolvedValueOnce([localSlot(10, 10)]);
+    submitBooking.mockRejectedValueOnce(new BookingSlotGoneError());
+    await startBooking();
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    const alternative = await screen.findByRole("button", { name: /Mar(?:ch)? 10/ });
+    const notice = screen.getByText("That time was just taken — please pick another.");
+    expect(notice).toHaveAttribute("aria-live", "assertive");
+    expect(notice.compareDocumentPosition(alternative) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await fireEvent.click(alternative);
+    expect(screen.getByLabelText("Name")).toHaveValue("Example");
+    expect(screen.getByLabelText("Email")).toHaveValue("booker@example.test");
+    expect(screen.getByLabelText("Purpose")).toHaveValue("Planning");
+    expect(screen.queryByText(/just taken/i)).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    await screen.findByText(/We sent a confirmation link/);
+    expect(submitBooking).toHaveBeenCalledTimes(2);
+    expect(submitBooking).toHaveBeenLastCalledWith(META.slug, expect.objectContaining({
+      start: localSlot(10, 10).start, answers: { purpose: "Planning" },
+    }));
+  });
+
+  it("directs a booker to verify a lost submission without exposing the failure or offering an immediate repost", async () => {
+    submitBooking.mockRejectedValueOnce(new TypeError("private transport detail"));
+    await startBooking();
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent(/could not verify/i);
+    expect(warning).toHaveTextContent(/email/i);
+    expect(document.body).not.toHaveTextContent(/private transport detail|We sent a confirmation link/);
+    expect(screen.queryByRole("button", { name: /^(Book|Retry)$/ })).toBeNull();
+    expect(submitBooking).toHaveBeenCalledOnce();
+  });
+});
+
 describe("/book/confirm (email-verification + cancel landing)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -255,4 +416,85 @@ describe("/book/confirm (email-verification + cancel landing)", () => {
       expect(cancelBooking).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("keeps the verification link out of history and labels the operation before and after the receipt", async () => {
+    const previous = window.location.href;
+    const previousPath = page.url.pathname;
+    page.url.pathname = "/book/confirm";
+    page.url.searchParams.set("token", "sample-verify");
+    const pending = Promise.withResolvers<{ ok: true }>();
+    confirmBooking.mockReturnValueOnce(pending.promise);
+    try {
+      history.replaceState(history.state, "", "/book/confirm?token=sample-verify");
+      render(ConfirmPage);
+      expect(window.location.search).toBe("");
+      expect(screen.getByRole("heading", { name: "Confirming booking" })).toBeVisible();
+      expect(document.title).toContain("Confirming booking");
+      expect(screen.getByRole("status")).toHaveTextContent(/confirming/i);
+      pending.resolve({ ok: true });
+      expect(await screen.findByRole("heading", { name: "Booking confirmed" })).toBeVisible();
+      expect(document.title).toContain("Booking confirmed");
+      expect(screen.getByRole("status")).toHaveTextContent(/booking is confirmed/i);
+      expect(screen.getByRole("status")).toHaveTextContent(/contact the organizer/i);
+      expect(screen.queryByRole("button", { name: "Cancel this booking" })).toBeNull();
+      expect(confirmBooking).toHaveBeenCalledOnce();
+      expect(cancelBooking).not.toHaveBeenCalled();
+    } finally {
+      pending.resolve({ ok: true });
+      page.url.pathname = previousPath;
+      history.replaceState(history.state, "", previous);
+    }
+  });
+
+  it("does not act on a link with both operations", async () => {
+    page.url.searchParams.set("token", "sample-verify");
+    page.url.searchParams.set("cancel", "sample-cancel");
+    render(ConfirmPage);
+    expect(await screen.findByText(/invalid or has expired/i)).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/latest booking email/i);
+    expect(screen.getByRole("status")).toHaveTextContent(/organizer/i);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(confirmBooking).not.toHaveBeenCalled();
+    expect(cancelBooking).not.toHaveBeenCalled();
+  });
+
+  it.each(["confirmation", "cancellation"])(
+    "keeps a lost %s response distinct from an expired or successful link",
+    async (action) => {
+      const cancel = action === "cancellation";
+      page.url.searchParams.set(cancel ? "cancel" : "token", "sample-link");
+      const lost = new TypeError("private transport detail");
+      if (cancel) cancelBooking.mockRejectedValueOnce(lost);
+      else confirmBooking.mockRejectedValueOnce(lost);
+      render(ConfirmPage);
+      if (cancel) {
+        await fireEvent.click(screen.getByRole("button", { name: "Confirm cancellation" }));
+      }
+      const status = screen.getByRole("status");
+      await waitFor(() => expect(status).toHaveTextContent(/could not verify/i));
+      expect(status).toHaveTextContent(/organizer/i);
+      expect(document.body).not.toHaveTextContent(/private transport detail|sample-link|has expired|is confirmed|has been cancelled/i);
+      expect(screen.queryByRole("button", { name: /retry|cancel this booking/i })).toBeNull();
+      expect(confirmBooking).toHaveBeenCalledTimes(cancel ? 0 : 1);
+      expect(cancelBooking).toHaveBeenCalledTimes(cancel ? 1 : 0);
+    },
+  );
+
+  it("describes an explicit rate limit without claiming the result is unknown", async () => {
+    page.url.searchParams.set("token", "sample-verify");
+    confirmBooking.mockRejectedValueOnce(Object.assign(new Error("rate limit"), { status: 429 }));
+    render(ConfirmPage);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/temporarily unavailable/i));
+    expect(screen.getByRole("status")).not.toHaveTextContent(/expired|could not verify/i);
+    expect(confirmBooking).toHaveBeenCalledOnce();
+  });
+
+  it("explains an unavailable slot at confirmation without showing appointment details", async () => {
+    page.url.searchParams.set("token", "sample-verify");
+    confirmBooking.mockRejectedValueOnce(new BookingSlotGoneError());
+    render(ConfirmPage);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/time is no longer available/i));
+    expect(screen.getByRole("status")).not.toHaveTextContent(/expired|sample-verify/i);
+    expect(confirmBooking).toHaveBeenCalledOnce();
+  });
 });
