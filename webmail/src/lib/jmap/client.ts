@@ -1028,6 +1028,13 @@ export async function contactSet(
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
   const data = await jmapCall([["ContactCard/set", args, "0"]]);
+  if (destroy?.length) {
+    const receipt = contactResult(data, "ContactCard/set");
+    if (receipt.accountId !== undefined && receipt.accountId !== args.accountId) {
+      throw new Error("Unconfirmed contact deletion");
+    }
+    return receipt;
+  }
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
@@ -1061,7 +1068,7 @@ function duplicateContactId(value: unknown): string {
   return String(id);
 }
 
-function duplicateResult(data: JmapResponse, method: string): unknown {
+function contactResult(data: JmapResponse, method: string): JmapMethodResponse {
   const [reply] = data.methodResponses;
   if (data.methodResponses.length !== 1 || !reply || reply[2] !== "0") {
     throw new Error("Missing contact response");
@@ -1081,7 +1088,7 @@ export async function contactFindDuplicates(): Promise<DuplicateCluster[]> {
   const data = await jmapCall([
     ["ContactCard/findDuplicates", { accountId }, "0"],
   ]);
-  const raw = duplicateResult(data, "ContactCard/findDuplicates");
+  const raw: unknown = contactResult(data, "ContactCard/findDuplicates");
   if (!Array.isArray(raw)) throw new Error("Invalid duplicate search result");
   return raw.map((cluster: unknown) => {
     if (!cluster || typeof cluster !== "object" || !("email" in cluster) ||
@@ -1108,7 +1115,7 @@ export async function contactMerge(
   const data = await jmapCall([
     ["ContactCard/merge", { accountId, keepId, dropId }, "0"],
   ]);
-  const result = duplicateResult(data, "ContactCard/merge");
+  const result: unknown = contactResult(data, "ContactCard/merge");
   if (!result || typeof result !== "object" || !("merged" in result) ||
       duplicateContactId(result.merged) !== keepId) {
     throw new Error("Contact merge was not confirmed");

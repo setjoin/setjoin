@@ -115,10 +115,11 @@
 		| { kind: 'merge'; cluster: Cluster; keep: ContactCard; drop: ContactCard; book: string | null };
 	let review = $state.raw<Review | null>(null);
 	let reviewError = $state('');
-	let recovery = $state.raw<{ kind: Review['kind']; confirmed: boolean } | null>(null);
+	let recovery = $state.raw<{ kind: Review['kind']; confirmed: boolean; readFailed?: boolean } | null>(null);
 	let recovering = $state(false);
+	const contactRecovery = $derived(recovery?.kind === 'contact' && !review && showModal);
 	const personal = $derived(!directoryMode && !$isGAL && !selectedGroupId);
-	const busy = $derived(acting || saving || importing || forwarding);
+	const busy = $derived(acting || saving || importing || forwarding || recovering);
 	// Per-cluster keep choice (keyed by shared email); default = most-complete.
 	let keepChoice = $state<Record<string, string>>({});
 
@@ -283,7 +284,7 @@
 		refreshContacts();
 	}
 
-	async function refreshContacts() {
+	async function refreshContacts(personalOnly = false) {
 		if (!active()) return;
 		if (searchTimeout) {
 			clearTimeout(searchTimeout);
@@ -296,7 +297,7 @@
 		refreshError = '';
 		loading = true;
 		try {
-			if ($isGAL) {
+			if ($isGAL && !personalOnly) {
 				await searchGAL($searchText, signal);
 			} else {
 				await loadContacts($selectedAddressBookId, $searchText, signal);
@@ -492,7 +493,7 @@
 	}
 
 	async function saveContact() {
-		if (!active() || !personal || busy || uploading || discardOpen || review) return;
+		if (!active() || !personal || busy || uploading || discardOpen || review || recovery) return;
 		contactError = '';
 		if (editorBook !== $selectedAddressBookId ||
 			(editingContact && !$contacts.includes(editingContact))) {
@@ -649,15 +650,25 @@
 
 	async function runFindDuplicates() {
 		if (!active() || !personal || acting || duplicateLoading) return;
-		const ticket = ++duplicateRequest;
 		showDuplicates = true;
+		await scanDuplicates();
+	}
+
+	// Reconciliation also runs when the operator has since opened a group or
+	// directory. It must not change that selection or reopen a personal view.
+	async function scanDuplicates(): Promise<boolean> {
+		if (!active() || acting || duplicateLoading) return false;
+		const ticket = ++duplicateRequest;
 		duplicateLoading = true;
 		duplicateFailed = false;
 		try {
 			await findDuplicates();
-			if (active() && ticket === duplicateRequest) keepChoice = {};
+			if (!active() || ticket !== duplicateRequest) return false;
+			keepChoice = {};
+			return true;
 		} catch {
 			if (active() && ticket === duplicateRequest) duplicateFailed = true;
+			return false;
 		} finally {
 			if (active() && ticket === duplicateRequest) duplicateLoading = false;
 		}
@@ -798,13 +809,17 @@
 				await refreshGroups();
 				if (groupsFailed) return;
 			} else {
-				await refreshContacts();
-				if (!active() || refreshError) return;
+				const reading = refreshContacts(true);
+				const controller = abortController;
+				await reading;
+				if (!active() || controller !== abortController || controller?.signal.aborted || refreshError) return;
 				if (pending.kind === 'merge') {
-					await runFindDuplicates();
-					if (duplicateFailed) return;
+					if (!await scanDuplicates()) return;
 				} else if (editingContact && !$contacts.includes(editingContact)) {
-					dismissContact();
+					const id = editingContact.id;
+					const current = $contacts.find((card) => card.id === id);
+					if (current) editingContact = current;
+					else dismissContact();
 				}
 			}
 			if (active() && pending === recovery) {
@@ -813,6 +828,7 @@
 				recovery = null;
 			}
 		} finally {
+			if (active() && pending === recovery) recovery = { ...pending, readFailed: true };
 			recovering = false;
 		}
 	}
@@ -845,6 +861,16 @@
 		else void showList();
 	}
 </script>
+
+{#snippet recoveryNotice()}
+	{#if recovery}
+		<div class="contacts-error" role="alert">
+			<p>{recovery.confirmed ? t('contacts.review.' + recovery.kind + 'Done') : t('contacts.review.unknown')}</p>
+			{#if recovery.confirmed || recovery.readFailed}<p>{t('contacts.review.refresh')}</p>{/if}
+			<Button variant="secondary" disabled={recovering} onclick={() => void retryRead()}>{t('common.retry')}</Button>
+		</div>
+	{/if}
+{/snippet}
 
 <div class="contacts-shell" class:navigating>
 	<PimShell title={t('contacts.title')}>
@@ -942,12 +968,8 @@
 		{#snippet main()}
 			<section class="content" bind:this={content} tabindex="-1" aria-label={t('contacts.title')}>
 				{#if error}<div role="alert" class="contacts-error">{error}</div>{/if}
-				{#if recovery && !review}
-					<div class="contacts-error" role="alert">
-						<p>{recovery.confirmed ? t('contacts.review.' + recovery.kind + 'Done') : t('contacts.review.unknown')}</p>
-						<p>{t('contacts.review.refresh')}</p>
-						<Button variant="secondary" disabled={recovering} onclick={() => void retryRead()}>{t('common.retry')}</Button>
-					</div>
+				{#if recovery && !review && !contactRecovery}
+					{@render recoveryNotice()}
 				{:else if directoryMode}
 					{#if selectedDepartment}
 						<Button variant="ghost" onclick={() => { selectedDeptId = null; void browse(); }}>{t('directory.tree.back')}</Button>
@@ -1104,6 +1126,7 @@
 	>
 		{#snippet children()}
 			<form id={editorId} bind:this={editor} class="contacts-form" novalidate onsubmit={(e) => { e.preventDefault(); void saveContact(); }}>
+				{#if contactRecovery}{@render recoveryNotice()}{/if}
 				{#if contactError}<div role="alert" class="contacts-error">{contactError}</div>{/if}
 				<div class="form-group">
 					<label for="contact-photo">{t('contacts.editor.photo')}</label>
@@ -1187,7 +1210,7 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="form-actions">
-				<Button variant="primary" type="submit" form={editorId} disabled={busy || uploading}>
+				<Button variant="primary" type="submit" form={editorId} disabled={busy || uploading || !!recovery}>
 					{saving ? t('contacts.editor.saving') : (modalMode === 'create' ? t('contacts.editor.create') : t('common.save'))}
 				</Button>
 				{#if modalMode === 'edit'}
@@ -1208,6 +1231,7 @@
 	>
 		{#snippet children()}
 			<div class="detail-content">
+				{#if contactRecovery}{@render recoveryNotice()}{/if}
 				{#if contactError}<div role="alert" class="contacts-error">{contactError}</div>{/if}
 				<div class="detail-avatar">
 					{#if editingContact}
@@ -1279,7 +1303,7 @@
 						{t('common.delete')}
 					</Button>
 				{/if}
-				{#if $isGAL}
+				{#if $isGAL && !selectedGroupId}
 					<Button variant="primary" size="sm" disabled={importing} onclick={importFromGAL}>
 						{importing ? t('contacts.editor.importing') : t('contacts.editor.addToContacts')}
 					</Button>
@@ -1329,6 +1353,7 @@
 						<p>{reviewError}</p>
 						{#if recovery}
 							<p>{t('contacts.review.unknown')}</p>
+							{#if recovery.readFailed}<p>{t('contacts.review.refresh')}</p>{/if}
 							<Button variant="secondary" disabled={recovering} onclick={() => void retryRead()}>{t('common.retry')}</Button>
 						{/if}
 					</div>

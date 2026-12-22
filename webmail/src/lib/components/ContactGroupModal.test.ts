@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { contacts } from '$lib/stores/contacts';
-import { endMailLogin } from '$lib/offline/personalSession';
+import { endMailLogin, rotateMailCredentials } from '$lib/offline/personalSession';
 import ContactGroupModal from './ContactGroupModal.svelte';
 
 const groupMocks = vi.hoisted(() => ({
@@ -76,6 +76,44 @@ describe('ContactGroupModal behavior', () => {
 		expect(groupMocks.setMembers).not.toHaveBeenCalled();
 		expect(onSaved).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ kind: 'create', session: 'rotation' },
+		{ kind: 'rename', session: 'rotation' },
+		{ kind: 'create', session: 'logout' },
+		{ kind: 'rename', session: 'logout' }
+	])('observes completion of a delayed $kind during $session before checking group membership writes', async ({ kind, session }) => {
+		const receipt = Promise.withResolvers<string>();
+		const first = kind === 'create' ? groupMocks.createGroup : groupMocks.renameGroup;
+		first.mockReturnValueOnce(receipt.promise);
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const group = kind === 'create' ? null : { id: '7', name: 'Old team', memberCount: 0, members: [] };
+		render(ContactGroupModal, { open: true, group, onSaved, onClose });
+		await fireEvent.input(screen.getByLabelText('Group name'), { target: { value: 'New team' } });
+		await fireEvent.input(screen.getByLabelText('Add email address'), { target: { value: 'new@example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add email address' }));
+		const submit = screen.getByRole('button', { name: 'Save group' });
+		await fireEvent.click(submit);
+		expect(submit).toBeDisabled();
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(groupMocks.setMembers).not.toHaveBeenCalled();
+		if (session === 'logout') endMailLogin();
+		else rotateMailCredentials();
+		receipt.resolve('7');
+		// Leave the component mounted and wait for the entire submit handler,
+		// including any membership write and its completion callbacks.
+		await waitFor(() => expect(submit).toBeEnabled());
+		if (session === 'rotation') {
+			expect(groupMocks.setMembers).toHaveBeenCalledExactlyOnceWith('7', [{ email: 'new@example.test' }], []);
+			expect(onSaved).toHaveBeenCalledOnce();
+			expect(onClose).toHaveBeenCalledOnce();
+		} else {
+			expect(groupMocks.setMembers).not.toHaveBeenCalled();
+			expect(onSaved).not.toHaveBeenCalled();
+			expect(onClose).not.toHaveBeenCalled();
+		}
 	});
 
 	it('edits by exact member delta and keeps the dialog open on a server error', async () => {

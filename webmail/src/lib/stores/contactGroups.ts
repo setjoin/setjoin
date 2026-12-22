@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import { mailLoginGeneration } from '$lib/offline/personalSession';
 import {
 	contactGroupQuery,
 	contactGroupGet,
@@ -20,6 +21,9 @@ export function resetGroups(): void {
 
 let groupsLoadSeq = 0;
 
+// Groups can be populated by Compose without ever entering /contacts.
+mailLoginGeneration.subscribe(resetGroups);
+
 export async function loadGroups(): Promise<void> {
 	const seq = ++groupsLoadSeq;
 	const { ids } = await contactGroupQuery();
@@ -34,14 +38,17 @@ export async function loadGroups(): Promise<void> {
 }
 
 export async function createGroup(name: string): Promise<string | undefined> {
+	const owner = ownerRevision;
 	const res = await contactGroupSet({ k1: { name } }, null, null);
+	if (owner !== ownerRevision) return;
 	await loadGroups();
-	return res.created?.k1?.id;
+	return owner === ownerRevision ? res.created?.k1?.id : undefined;
 }
 
 export async function renameGroup(id: string, name: string): Promise<void> {
+	const owner = ownerRevision;
 	await contactGroupSet(null, { [id]: { name } }, null);
-	await loadGroups();
+	if (owner === ownerRevision) await loadGroups();
 }
 
 export async function deleteGroup(id: string): Promise<void | { refreshFailed: true }> {
@@ -68,8 +75,9 @@ export async function setMembers(
 	add: ContactGroupMember[],
 	remove: ContactGroupMember[]
 ): Promise<void> {
+	const owner = ownerRevision;
 	await contactGroupSet(null, null, null, { groupId, add, remove });
-	await loadGroups();
+	if (owner === ownerRevision) await loadGroups();
 }
 
 export async function expandGroup(id: string): Promise<ExpandedRecipient[]> {

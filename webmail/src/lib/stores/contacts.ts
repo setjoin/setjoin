@@ -1,4 +1,5 @@
 import { get, writable } from 'svelte/store';
+import { mailLoginGeneration } from '$lib/offline/personalSession';
 import {
 	addressBookGet,
 	contactQuery,
@@ -66,6 +67,11 @@ export async function loadAddressBooks(opts?: { isActive?: () => boolean }): Pro
 // newest of concurrently racing loads/searches may write the store.
 let contactsLoadSeq = 0;
 let galSearchSeq = 0;
+
+// Compose and sender cards can load the store before the contacts route.
+// This subscription lives for the lifetime of the shared store. A credential
+// refresh within a login does not advance mailLoginGeneration.
+mailLoginGeneration.subscribe(reset);
 
 export async function loadContacts(abId: string | null, text = '', signal?: AbortSignal): Promise<void> {
 	if (!abId) return;
