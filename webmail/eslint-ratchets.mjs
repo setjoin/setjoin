@@ -406,8 +406,7 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 	"src/routes/admin/(mail)/storage/+page.svelte": {
 		"occurrences": [
 			"{#each s.pools as pool}",
-			"{#each srv.drives as d}",
-			"{#each a.details as d}"
+			"{#each srv.drives as d}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},

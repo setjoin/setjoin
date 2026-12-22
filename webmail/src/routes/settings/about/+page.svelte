@@ -20,7 +20,7 @@
 		s3_status?: string;
 	}
 
-	let health: HealthStatus | null = $state(null);
+	let health = $state<HealthStatus | null>(null);
 	let loading = $state(true);
 	let error = $state('');
 
@@ -40,7 +40,8 @@
 	let brandName = $derived('SetJoin');
 	let userEmail = $derived($user?.email ?? '');
 
-	function displayStatus(value: unknown) {
+	function displayStatus(field: 'status' | 'db_status' | 's3_status') {
+		const value = health?.[field];
 		const raw = typeof value === 'string' ? value.trim() : '';
 		switch (raw.toLowerCase()) {
 			case 'healthy':
@@ -60,9 +61,9 @@
 		}
 	}
 
-	let serverStatus = $derived(displayStatus(health?.status));
-	let dbStatus = $derived(displayStatus(health?.db_status));
-	let s3Status = $derived(displayStatus(health?.s3_status));
+	let serverStatus = $derived(displayStatus('status'));
+	let dbStatus = $derived(displayStatus('db_status'));
+	let s3Status = $derived(displayStatus('s3_status'));
 </script>
 
 <div class="sj-about-page">
