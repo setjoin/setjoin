@@ -109,11 +109,17 @@
 
 {#if error}<div class="alert alert-danger" role="alert">{error}</div>{/if}
 
-<div class="search-bar">
+<div class="search-bar evidence-filters">
     <input class="input" type="search" placeholder="Keywords (body/subject search)" bind:value={keywords} />
     <input class="input" type="text" placeholder="From address" bind:value={fromAddr} />
-    <input class="input" type="date" bind:value={dateFrom} />
-    <input class="input" type="date" bind:value={dateTo} />
+    <label class="sj-filter-field" for="ediscovery-start-date">
+        <span>{t('admin.filter.start_date')}</span>
+        <input id="ediscovery-start-date" class="input" type="date" bind:value={dateFrom} />
+    </label>
+    <label class="sj-filter-field" for="ediscovery-end-date">
+        <span>{t('admin.filter.end_date')}</span>
+        <input id="ediscovery-end-date" class="input" type="date" bind:value={dateTo} />
+    </label>
     <button class="btn btn-primary" onclick={startSearch} disabled={loading || !hasPermission($adminPermissions, 'compliance.write')}>Search</button>
 </div>
 
@@ -168,3 +174,15 @@
         {/snippet}
     </Dialog>
 {/if}
+
+<style>
+    .evidence-filters {
+        flex-wrap: wrap;
+        align-items: end;
+    }
+
+    .evidence-filters > input {
+        flex: 1 1 22ch;
+        min-width: 0;
+    }
+</style>

@@ -83,7 +83,7 @@ describe('admin retention workflows', () => {
 
 	it('creates from a template and edits a forever policy', async () => {
 		await renderPage();
-		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'HR 1-Year' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Retention template' }), { target: { value: 'HR 1-Year' } });
 		let dialog = screen.getByRole('dialog');
 		expect(within(dialog).getByLabelText('Name')).toHaveValue('HR 1-Year');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
