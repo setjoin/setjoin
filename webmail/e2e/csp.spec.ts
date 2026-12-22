@@ -222,4 +222,70 @@ test.describe('Public API reference', () => {
 		await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 		await expect(link).toBeFocused();
 	});
+
+	test('reference search stays local and opens a matching operation from the keyboard', async ({ page }) => {
+		const requests: string[] = [];
+		page.on('request', (request) => requests.push(request.resourceType()));
+		const toggle = page.getByRole('button', { name: 'Navigation' });
+		const menu = page.locator('#docs-menu');
+		const search = menu.getByRole('textbox', { name: 'Search', exact: true });
+		const results = menu.getByRole('list', { name: 'Search results' });
+		const title = 'Read exact effective and configured access for a Drive node';
+		const heading = page.locator('.api-content h2').filter({ hasText: title });
+		const anchor = await heading.evaluate((element) => {
+			const section = element.closest('[data-section-id]');
+			if (!section?.id) throw new Error('The Drive operation needs a documentation anchor');
+			return decodeURIComponent(section.id);
+		});
+		const operation = results.getByRole('link', { name: /Read exact effective and configured access/ });
+
+		// Searching, clearing and closing should leave the reader in the same place.
+		await page.locator('.api-content h2').filter({ hasText: 'Query or export the Drive audit log' }).scrollIntoViewIfNeeded();
+		const position = await page.evaluate(() => window.scrollY);
+		expect(position).toBeGreaterThan(0);
+		await toggle.press('Enter');
+		await expect(search).toBeFocused();
+		await search.fill('not-an-operation-in-the-public-spec');
+		await expect(menu.getByRole('status')).toHaveText('No results found');
+		await expect(results.getByRole('link')).toHaveCount(0);
+		await menu.getByRole('button', { name: 'Clear search' }).press('Enter');
+		await expect(search).toHaveValue('');
+		await expect(search).toBeFocused();
+		await expect(results).toBeHidden();
+		await page.keyboard.press('Escape');
+		await expect(toggle).toBeFocused();
+		expect(await page.evaluate(() => window.scrollY)).toBe(position);
+
+		await page.keyboard.press('Enter');
+		await search.fill('EXACT EFFECTIVE');
+		await expect(operation).toBeVisible();
+		await search.clear();
+		await expect(results).toBeHidden();
+		await search.fill('reducer-computed capabilities');
+		await expect(operation).toBeVisible();
+		await search.clear();
+		await expect(results).toBeHidden();
+		await search.fill('/api/drive/nodes/{id}/access');
+		await expect(operation).toBeVisible();
+		await expect(operation).toHaveAttribute('href', /^#/);
+		await search.press('ArrowDown');
+		await expect(operation).toBeFocused();
+		await expect(operation).toHaveCSS('outline-style', 'solid');
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeHidden();
+		await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+		await expect(heading).toBeFocused();
+		await expect(heading).toBeInViewport();
+		await expect.poll(() => page.evaluate(() => decodeURIComponent(location.hash.slice(1)))).toBe(anchor);
+
+		// The wide sidebar also indexes the existing top-level tag descriptions.
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await expect(toggle).toBeHidden();
+		await search.fill('SCIM 2.0 provisioning');
+		await expect(results.getByRole('link', { name: 'scim', exact: true })).toBeVisible();
+		await search.press('Escape');
+		await expect(search).toHaveValue('');
+		await expect(search).toBeFocused();
+		expect(requests).toEqual([]);
+	});
 });
