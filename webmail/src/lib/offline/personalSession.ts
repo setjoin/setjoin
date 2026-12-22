@@ -12,6 +12,8 @@ import { MAIL_SCHEMA_VERSION } from './migrations';
 import { metadataHostCurrent, metadataOnlyHost } from './metadataBridge';
 
 const MAIL = 'urn:ietf:params:jmap:mail';
+const VENDOR = 'urn:setjoin:params:jmap:mail';
+const SUBMISSION = 'urn:ietf:params:jmap:submission';
 const login = writable(0);
 const metadataCredentials = writable(0);
 const revoked = writable(0);
@@ -27,9 +29,11 @@ export const personalIssueView = readonly(issueView);
 
 type Member = { userId: number; email: string };
 type Profile = { email: string; userId?: number; hasMailbox: boolean; accountType?: 'member' | 'guest' };
+type DelegatedRights = Readonly<{ mutate: boolean; submit: boolean }>;
 type Grant = Member & {
 	origin: string;
 	mailboxId: string;
+	delegates: Readonly<Record<string, DelegatedRights>>;
 	native: SetjoinNativeBridge;
 	paired: () => boolean;
 };
@@ -233,11 +237,15 @@ function hasPolicy(s: JmapSession): boolean {
 		policy.approvalState === 'approved' && parsePreviewProjection(payload.offline) !== null;
 }
 
+function mailboxIdString(id: unknown): id is string {
+	return typeof id === 'string' && id.length <= 19 && /^[1-9][0-9]*$/.test(id) &&
+		BigInt(id) <= 9223372036854775807n;
+}
+
 /** A primary mailbox is a canonical positive int64 owned by this response. */
 export function personalPrimary(s: JmapSession): string | null {
 	const id = s?.primaryAccounts?.[MAIL];
-	if (typeof id !== 'string' || id.length > 19 || !/^[1-9][0-9]*$/.test(id) ||
-		BigInt(id) > 9223372036854775807n || !Object.hasOwn(s, 'primaryAccounts') ||
+	if (!mailboxIdString(id) || !Object.hasOwn(s, 'primaryAccounts') ||
 		!Object.hasOwn(s.primaryAccounts, MAIL) || !Object.hasOwn(s, 'accounts') ||
 		!s.accounts || !Object.hasOwn(s.accounts, id) ||
 		s.accounts[id]?.isPersonal !== true || !Object.hasOwn(s.accounts[id], 'isPersonal')) return null;
@@ -254,6 +262,56 @@ function personalAccount(s: JmapSession, owner: Member, origin: string): string 
 	// preflight already verified a canonical HTTPS origin. Do not normalize
 	// aliases, default ports or dot segments in the response.
 	return s && Object.hasOwn(s, 'apiUrl') && s.apiUrl === origin + '/jmap' ? confirmedPrimary(s, owner) : null;
+}
+
+function capabilityObject(value: unknown): value is Record<string, unknown> {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function ownField(value: unknown, name: string): unknown {
+	if (!capabilityObject(value)) return undefined;
+	const field = Object.getOwnPropertyDescriptor(value, name);
+	return field?.enumerable && 'value' in field ? field.value : undefined;
+}
+
+// JMAP discovery reports distinct mail grants. A send-only delegate can
+// submit an existing draft even though the mailbox is read-only for edits.
+function delegatedRights(accounts: unknown, id: string): DelegatedRights | undefined {
+	const account = ownField(accounts, id);
+	if (ownField(account, 'isPersonal') !== false) return;
+	const caps = ownField(account, 'accountCapabilities');
+	if (!capabilityObject(ownField(caps, MAIL))) return;
+	const grants = ownField(ownField(caps, VENDOR), 'delegateGrants');
+	if (!Array.isArray(grants) || !grants.length || grants.length > 4) return;
+	const rights = new Set<string>();
+	for (let i = 0; i < grants.length; i++) {
+		const right: unknown = Object.getOwnPropertyDescriptor(grants, i)?.value;
+		if (right !== 'read' && right !== 'full_access' && right !== 'send_as' && right !== 'send_on_behalf') return;
+		if (rights.has(right)) return;
+		rights.add(right);
+	}
+	const full = rights.has('full_access');
+	return Object.freeze({
+		mutate: full && ownField(account, 'isReadOnly') === false,
+		submit: (full || rights.has('send_as') || rights.has('send_on_behalf')) &&
+			capabilityObject(ownField(caps, SUBMISSION))
+	});
+}
+
+// Copy only operation permissions before yielding to the second pairing
+// check. The subsequently published session can be changed by UI consumers.
+function snapshotDelegates(accounts: unknown) {
+	const snapshot: Record<string, DelegatedRights> = Object.create(null);
+	if (capabilityObject(accounts)) {
+		for (const id of Object.keys(accounts)) {
+			if (!mailboxIdString(id)) continue;
+			const rights = delegatedRights(accounts, id);
+			if (rights) snapshot[id] = rights;
+		}
+	}
+	return Object.freeze(snapshot);
 }
 
 function nativeReady(native: SetjoinNativeBridge): boolean {
@@ -440,6 +498,7 @@ async function discover(request: Discovery | DesktopBoot): Promise<JmapSession |
 			return null;
 		}
 		if (!request.current()) return null;
+		const delegates = snapshotDelegates(response?.accounts);
 		const after = await preflight(shell, latest);
 		if (!latest()) return null;
 		if (after.kind !== 'enrolled' || after.origin !== first.origin || !shell.active()) {
@@ -457,7 +516,7 @@ async function discover(request: Discovery | DesktopBoot): Promise<JmapSession |
 		if (!current()) return null;
 		discoveries.set(response, {
 			current: () => current() && permission === policyGeneration,
-			grant: { ...actor, origin: first.origin, mailboxId, native: shell.native, paired: shell.active }
+			grant: { ...actor, origin: first.origin, mailboxId, delegates, native: shell.native, paired: shell.active }
 		});
 		if (boot) {
 			history.displayOnly = false;
@@ -605,6 +664,21 @@ export function acceptsPersonalDiscovery(lease: PersonalLease, session: JmapSess
 	// A fresh denial has the same authority as a capability-change push.
 	revokeMailPolicy();
 	return false;
+}
+
+/** Enqueue requires the paired grant. Replay also requires a fresh matching
+ * discovery. A missing delegate never revokes the primary or its neighbors. */
+export function allowsDelegatedMail(
+	lease: PersonalLease, targetId: string, submission: boolean, fresh?: JmapSession
+): boolean {
+	const owner = grant;
+	if (!owner || lease !== currentLease || !lease.isCurrent() || isDisplayOnlySession(fresh ?? null) ||
+		!mailboxIdString(targetId) || targetId === lease.mailboxId || typeof submission !== 'boolean') return false;
+	const operation = submission ? 'submit' : 'mutate';
+	if (!owner.delegates[targetId]?.[operation]) return false;
+	if (fresh === undefined) return true;
+	return personalAccount(fresh, owner, lease.origin) === lease.mailboxId && hasPolicy(fresh) &&
+		delegatedRights(fresh.accounts, targetId)?.[operation] === true;
 }
 
 async function withIssueQueue<T>(

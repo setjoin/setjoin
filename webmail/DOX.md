@@ -1032,14 +1032,14 @@ operations to settle before admitting the next profile. An interrupted
 commit needs reconciliation from trusted storage. Never infer rollback
 from a missing response.
 
-Only new verified personal operations carry `_sjOwner`. The value binds the
-enrolled origin, user ID and primary mailbox inside SQLCipher. Never send it
-over JMAP. Preserve historical rows without assigning them to the current login.
-An unmarked `acct: null` stays in place across reconnects and account changes.
-Neither queue reader issues a replay handle for it. Its temporary and mapped
-message IDs still protect the cache during inbound sync. An absent `acct` key
-retains the existing quarantine path. The legacy dispatcher only sends an
-explicit nonblank account string and passes that delegated target unchanged.
+New protected operations carry `_sjOwner` only in SQLCipher. Version 1
+binds a personal edit to the enrolled origin, user and primary mailbox.
+Version 2 also binds a delegated edit to a distinct target mailbox.
+Never send this metadata over JMAP. Neither the personal inspector nor
+the old issue API exposes delegated failures. Keep historical null and
+explicit overrides without an owner in place. Both scans withhold replay
+handles, even if two users share access to the same target. A missing
+`acct` key retains the existing quarantine path.
 
 Plain browsers cannot queue changes. A browser-offline
 result means no local write. A submitted message, a local draft, a queued
@@ -1060,6 +1060,24 @@ capability request once. A malformed origin or changed bridge invalidates
 authority even during credential rotation. A dispatched request needs a new
 explicit refresh event. Check the exact enrolled HTTPS origin and `/jmap`
 path without rewriting the port or normalizing path segments.
+
+##### Delegated offline writes
+
+[Queue the batch](src/lib/jmap/offline-client.ts) only under a current lease.
+The verified pairing response supplies a snapshot of the initiating
+member's rights. Recheck the same target in fresh discovery before
+replay. `Email/set` requires writable full access. A submission needs
+the submission capability and full access, send-as or send-on-behalf.
+The server checks authorization on each request. A missing grant leaves
+the operation pending. Never use the personal mailbox as a fallback.
+
+A submission needs an existing server draft ID. Temporary delegated edits
+stay pending. Unscoped ID mappings protect the inbound cache across
+logins, but cannot identify a delegated draft. Acknowledgement requires
+the exact claimed operation, target and receipt. An uncertain outcome
+stays in `awaiting_receipt`. Never retry it automatically or clear personal
+dirty fields on a delegated acknowledgement. The hosted HTTPS transport
+is still required. The packaged mail bridge remains read-only.
 
 ##### Device cleanup and sign-in
 
