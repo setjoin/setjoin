@@ -362,17 +362,35 @@ impl Fixture<'_> {
                 .await?;
         }
         if label == "all-held" {
-            let mut changed: Vec<i64> = owner
+            let mut expected = Vec::new();
+            for account in [a, other] {
+                let received_at: String = owner
+                    .query_one(
+                        "SELECT to_jsonb(received_at) #>> '{}' FROM messages
+                         WHERE mailbox_id=$1 AND id=$2 AND NOT held",
+                        &[&account.mailbox, &account.two_labels],
+                    )
+                    .await?
+                    .try_get(0)?;
+                expected.push((account.two_labels, received_at));
+            }
+            let raw: String = owner
                 .query_one(
-                    "SELECT rust_compliance_message_hold($1,$2,true,'127.0.0.1')",
+                    "SELECT rust_compliance_message_hold($1,$2,true,'127.0.0.1',true)::text",
                     &[&a.user, &vec![a.two_labels, other.two_labels]],
                 )
                 .await?
-                .get(0);
+                .try_get(0)?;
+            let mut changed: Vec<_> = setjoin_compliance::decode_held_messages(&raw)
+                .map_err(|_| "invalid held message references")?
+                .into_iter()
+                .map(|message| (message.id, message.received_at))
+                .collect();
+            expected.sort_unstable();
             changed.sort_unstable();
             check::same(
-                "newly held messages",
-                &json!([a.two_labels, other.two_labels]),
+                "exact newly held references across both mailboxes",
+                &json!(expected),
                 &json!(changed),
             )?;
         }

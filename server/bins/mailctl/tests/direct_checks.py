@@ -11,19 +11,29 @@ CATALOG = sorted(
     (int(p.name[1:].split("__", 1)[0]), p.name)
     for p in (HERE.parents[3] / "sql/dbschema").glob("V*__*.sql")
 )
-SCHEMA_LATEST, MIGRATION = CATALOG[-1]
-PREVIOUS = CATALOG[-2][0] if len(CATALOG) > 1 else None
+SCHEMA_LATEST = CATALOG[-1][0]
+
+
+def pending_steps(case):
+    """Use the assigned predecessor, independent of the CLI's reported ledger."""
+    if case.get("schema") != "behind":
+        return []
+    start = case["schema_from"]
+    assert 1 <= start < SCHEMA_LATEST
+    assert [v for v, _ in CATALOG] == list(range(1, SCHEMA_LATEST + 1))
+    return CATALOG[start:]
 
 
 def schema(case, stderr):
     name = case["name"]
     target = SCHEMA_LATEST
+    migrations = [filename for _, filename in pending_steps(case)]
     if name in {"schema-current", "schema-owner-precedence", "schema-behind"}:
         behind = name == "schema-behind"
         status = {
-            "current": PREVIOUS if behind else target,
+            "current": case["schema_from"] if behind else target,
             "expected": target,
-            "pending": [MIGRATION] if behind else [],
+            "pending": migrations,
             "up_to_date": not behind,
         }
         return Report(int(behind), compact(status) + "\n")
@@ -52,22 +62,24 @@ def schema(case, stderr):
             "  dev:  bash scripts/load-test-schema.sh\n"
             "then re-run 'mailctl schema apply' for the forward migrations"
         )
-    pending = f"pending (current={PREVIOUS} → target={target}): {MIGRATION}\n"
+    start = case["schema_from"]
+    pending = f"pending (current={start} → target={target}): {', '.join(migrations)}\n"
     if name == "schema-cancel":
         return failure(
             "aborted",
             out=pending,
-            prefix="apply 1 database schema migration(s) — are you sure? (type 'yes' to confirm): ",
+            prefix=f"apply {len(migrations)} database schema migration(s) — are you sure? (type 'yes' to confirm): ",
         )
     if name == "schema-rollback":
         return failure(
-            f"{MIGRATION} failed (rolled back, schema unchanged): ERROR: fixture migration failure (SQLSTATE P0001)",
+            f"{migrations[0]} failed (rolled back, schema unchanged): ERROR: fixture migration failure (SQLSTATE P0001)",
             out=pending,
         )
     assert name in {"schema-apply", "schema-yes"}
     return Report(
         out=pending
-        + f"  applied {MIGRATION}\ndatabase schema is now at version {target}\n"
+        + "".join(f"  applied {step}\n" for step in migrations)
+        + f"database schema is now at version {target}\n"
     )
 
 
@@ -191,7 +203,8 @@ def verify(case, got):
     name = case["name"]
     effects = got["database_effects"].copy()
     applied = name in {"schema-apply", "schema-yes"}
-    if effects.pop("schema_added") != ([SCHEMA_LATEST] if applied else []):
+    added = [version for version, _ in pending_steps(case)] if applied else []
+    if effects.pop("schema_added") != added:
         raise AssertionError("migration count or version")
     if effects.pop("schema_removed") != []:
         raise AssertionError("lost migration")
