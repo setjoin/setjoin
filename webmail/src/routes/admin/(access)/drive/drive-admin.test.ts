@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
@@ -160,6 +161,39 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		const { container } = await renderWithPerms(['drive.view']);
 		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
 		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+	});
+
+	it('keeps the current space locks when an earlier space read resolves last', async () => {
+		let resolveFirst!: (value: { locks: DriveLockRow[] }) => void;
+		let resolveSecond!: (value: { locks: DriveLockRow[] }) => void;
+		const first = new Promise<{ locks: DriveLockRow[] }>((resolve) => {
+			resolveFirst = resolve;
+		});
+		const second = new Promise<{ locks: DriveLockRow[] }>((resolve) => {
+			resolveSecond = resolve;
+		});
+		listSpacesAdmin.mockResolvedValue([
+			SPACES[0],
+			{ id: 2, name: 'Quality Records', isPersonal: false, classification: 'gxp', role: 'admin', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
+		]);
+		listLocks.mockImplementation((id: number) => (id === 1 ? first : second));
+		await renderWithPerms(['drive.view', 'drive.manage']);
+		await waitFor(() => expect(listLocks).toHaveBeenCalledWith(1));
+
+		const manage = screen.getAllByRole('button', { name: t('drive.compliance.spacesTable.manage') });
+		expect(manage).toHaveLength(2);
+		await fireEvent.click(manage[1]);
+		await waitFor(() => expect(listLocks).toHaveBeenCalledWith(2));
+
+		resolveSecond({ locks: [lockRow({ nodeId: 502, name: 'current.docx' })] });
+		await waitFor(() => expect(screen.getByText('current.docx')).toBeInTheDocument());
+
+		resolveFirst({ locks: [lockRow({ nodeId: 501, name: 'stale.docx' })] });
+		await first;
+		await tick();
+
+		expect(screen.getByText('current.docx')).toBeInTheDocument();
+		expect(screen.queryByText('stale.docx')).not.toBeInTheDocument();
 	});
 
 	it('does not show the previous space locks when the new space lock read fails', async () => {
