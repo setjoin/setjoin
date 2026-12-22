@@ -24,7 +24,18 @@ export const listTasks = writable<Task[]>([]);
 export const listState = writable<string>('0');
 export const listLoadError = writable<{ listId: string; cause: unknown } | null>(null);
 
+const withdrawnListIds = new Set<string>();
+let accessRevision = 0;
+
+function isConfirmedListAccessLoss(err: unknown): boolean {
+	if (typeof err !== 'object' || err === null) return false;
+	const { status, jmapType } = err as { status?: unknown; jmapType?: unknown };
+	return status === 401 || status === 403 || jmapType === 'forbidden' || jmapType === 'notFound';
+}
+
 export function reset(): void {
+	withdrawnListIds.clear();
+	accessRevision++;
 	listsLoadSeq += 1;
 	viewLoadSeq += 1;
 	for (const [listId, seq] of listLoadSeq) {
@@ -41,8 +52,19 @@ export function reset(): void {
 let listsLoadSeq = 0;
 export async function loadLists(): Promise<void> {
 	const seq = ++listsLoadSeq;
+	const revision = accessRevision;
 	const lists = await taskListGet();
-	if (seq === listsLoadSeq) taskLists.set(lists);
+	if (seq !== listsLoadSeq) return;
+	const nextIds = new Set(lists.map((list) => list.id));
+	for (const list of get(taskLists)) {
+		if (!nextIds.has(list.id)) withdrawTaskList(list.id);
+	}
+	// Only a fresh later membership read can restore eligibility. It never
+	// restores rows, draft content, the withdrawn selection or an old request.
+	if (revision === accessRevision) {
+		for (const id of nextIds) withdrawnListIds.delete(id);
+	}
+	taskLists.set(lists.filter((list) => !withdrawnListIds.has(list.id)));
 }
 
 const listLoadSeq = new Map<string, number>();
@@ -53,12 +75,33 @@ function nextListLoadSeq(listId: string): number {
 	return seq;
 }
 
+function withdrawTaskList(listId: string): void {
+	withdrawnListIds.add(listId);
+	accessRevision++;
+	nextListLoadSeq(listId);
+	taskLists.update((lists) => lists.filter((list) => list.id !== listId));
+	assignedTasks.update((rows) => rows.filter((row) => row.listId !== listId));
+	const view = get(activeView);
+	if (view.kind === 'list' && view.listId === listId) {
+		viewLoadSeq += 1;
+		activeView.set({ kind: 'personal' });
+		listTasks.set([]);
+		listState.set('0');
+	}
+	if (get(listLoadError)?.listId === listId) listLoadError.set(null);
+}
+
 async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boolean): Promise<boolean> {
+	if (withdrawnListIds.has(listId)) {
+		withdrawTaskList(listId);
+		return false;
+	}
 	const listSeq = nextListLoadSeq(listId);
 	try {
 		const result = await taskListTasks(listId);
 		const view = get(activeView);
 		if (
+			withdrawnListIds.has(listId) ||
 			!isViewCurrent() ||
 			listLoadSeq.get(listId) !== listSeq ||
 			view.kind !== 'list' ||
@@ -71,6 +114,10 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 		if (get(listLoadError)?.listId === listId) listLoadError.set(null);
 		return true;
 	} catch (err) {
+		if (isConfirmedListAccessLoss(err) && listLoadSeq.get(listId) === listSeq) {
+			withdrawTaskList(listId);
+			return false;
+		}
 		if (isViewCurrent() && listLoadSeq.get(listId) === listSeq) throw err;
 		return false;
 	}
@@ -82,7 +129,9 @@ export async function loadActiveView(): Promise<void> {
 	const v = get(activeView);
 	if (v.kind === 'assigned') {
 		const rows = await taskAssignedGet();
-		if (seq === viewLoadSeq) assignedTasks.set(rows);
+		if (seq === viewLoadSeq) {
+			assignedTasks.set(rows.filter((row) => !row.listId || !withdrawnListIds.has(row.listId)));
+		}
 	} else if (v.kind === 'list') {
 		const listId = v.listId;
 		await fetchAndPublishListTasks(listId, () => {
@@ -163,14 +212,15 @@ export async function refreshListTaskTarget(listId: string, isCurrent: () => boo
 /** Optimistic status update with rollback on failure — the assigned-to-me
  *  view's only legal mutation. */
 export async function setAssignedStatus(taskId: string, status: string): Promise<void> {
-	const prev = get(assignedTasks);
-	assignedTasks.set(
-		prev.map((t) => (t.id === taskId ? { ...t, status: status as AssignedTask['status'] } : t))
-	);
+	const prev = get(assignedTasks).find((row) => row.id === taskId);
+	if (!prev) return;
+	const pending = { ...prev, status: status as AssignedTask['status'] };
+	assignedTasks.update((rows) => rows.map((row) => row === prev ? pending : row));
 	try {
 		await taskAssignedSetStatus(taskId, status);
 	} catch (err) {
-		assignedTasks.set(prev); // rollback
+		// A refresh, later edit or lost membership retires the optimistic row.
+		assignedTasks.update((rows) => rows.map((row) => row === pending ? prev : row));
 		throw err;
 	}
 }
