@@ -73,6 +73,10 @@
 	const mountedLogin = captureMailLogin();
 	let closed = false;
 	let revision = 0;
+	// Revision pair of our own programmatic reply-quote write. RichTextEditor
+	// reports setContent through handleUpdate, so only the signature fence may
+	// cross this exact own insertion and never a real user edit.
+	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
 	// Keep the window identity stable through edits. Server IDs are scoped to
@@ -661,7 +665,7 @@
 
 	async function loadSignatures() {
 		const source = session?.id;
-		const current = captureEditor();
+		const current = captureEditor(true);
 		const sender = compose.fromEmail;
 		try {
 			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
@@ -751,6 +755,13 @@
 		showTemplateMenu = false;
 	}
 
+	function applyOwnReplyQuote(quoteHTML: string) {
+		if (!editorRef) return;
+		const before = revision;
+		editorRef.setContent(editorRef.getHTML() + quoteHTML);
+		replyQuoteRevision = { before, after: revision };
+	}
+
 	async function loadReplyContext(replyToId: string) {
 		try {
 			await loadSession();
@@ -762,7 +773,7 @@
 				if (editorRef) {
 					if (replyBodyHTML) {
 						const safeHTML = sanitizeHTML(replyBodyHTML);
-						editorRef.setContent(editorRef.getHTML() + '<p><br></p><blockquote>' + safeHTML + '</blockquote>');
+						applyOwnReplyQuote('<p><br></p><blockquote>' + safeHTML + '</blockquote>');
 					} else {
 						// Plain-text boundary (occ_b60bbe1192d7e36f597f1d56): the text
 						// body is attacker-controlled plain TEXT — entity-encode it
@@ -770,7 +781,7 @@
 						// (`<img src="https://…">`) becomes real HTML in the editor
 						// and bypasses the remote-image gate sanitizeHTML enforces on
 						// the HTML branch above.
-						editorRef.setContent(editorRef.getHTML() + '<p></p><p>--- Original message ---</p><p>' + escapeHTML(replyBodyText).replace(/\n/g, '<br>') + '</p>');
+						applyOwnReplyQuote('<p></p><p>--- Original message ---</p><p>' + escapeHTML(replyBodyText).replace(/\n/g, '<br>') + '</p>');
 					}
 				}
 			}
@@ -820,14 +831,16 @@
 	// moved to ComposeStore (A6 slice 1). Body-reading methods take the editor handle
 	// as a parameter — the store never owns the `bind:this` editor ref.
 
-	function captureEditor() {
+	function captureEditor(acceptReplyQuote = false) {
 		const id = session?.id;
 		const account = compose.sharedAccountId;
 		const edit = revision;
 		const grant = sharedAccounts.find((a) => a.id === account);
 		const permission = grant?.grants.join(',');
 		return () => !closed && mountedLogin() && id !== undefined && session?.id === id &&
-			$composeStore.sessions.some((entry) => entry.id === id) && edit === revision &&
+			$composeStore.sessions.some((entry) => entry.id === id) &&
+			(edit === revision || (acceptReplyQuote && replyQuoteRevision !== null &&
+				replyQuoteRevision.before === edit && replyQuoteRevision.after === revision)) &&
 			compose.sharedAccountId === account &&
 			(account === null || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
 	}
