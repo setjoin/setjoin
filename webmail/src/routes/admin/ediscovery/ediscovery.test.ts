@@ -35,9 +35,14 @@ describe('admin eDiscovery', () => {
 		await renderPage();
 		await fireEvent.input(screen.getByPlaceholderText('Keywords (body/subject search)'), { target: { value: 'contract' } });
 		await fireEvent.input(screen.getByPlaceholderText('From address'), { target: { value: 'alice@test' } });
-		const dates = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="date"]'));
-		await fireEvent.input(dates[0], { target: { value: '2026-01-01' } });
-		await fireEvent.input(dates[1], { target: { value: '2026-01-31' } });
+		const start = screen.getByLabelText('Start date');
+		const end = screen.getByLabelText('End date');
+		expect(start).toHaveAttribute('type', 'date');
+		expect(end).toHaveAttribute('type', 'date');
+		await fireEvent.input(start, { target: { value: '2026-01-01' } });
+		await fireEvent.input(end, { target: { value: '2026-01-31' } });
+		expect(start).toHaveAccessibleName('Start date');
+		expect(end).toHaveAccessibleName('End date');
 		const callbacks: Array<() => void> = [];
 		const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void) => { callbacks.push(callback); return 1; }) as typeof setTimeout);
 		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));

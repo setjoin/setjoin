@@ -4,7 +4,7 @@
 	import type { DirectoryMember, DirectoryMembersResponse } from '$lib/stores/directory';
 	import { directoryMembers } from '$lib/stores/directory';
 	import { getPresence } from '$lib/chat/api';
-	import { Avatar, Pagination, type LocalPresence } from '$lib/components/ui';
+	import { Avatar, Button, Pagination, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { normalizeAddresses, addressKindKey } from '$lib/utils/directoryAddresses';
 	import { t } from '$lib/i18n';
@@ -20,6 +20,7 @@
 	let total = $state(0);
 	let offset = $state(0);
 	let loading = $state(false);
+	let failed = $state(false);
 	let fetchedPresence = $state<Record<string, LocalPresence>>({});
 	let loadSeq = 0;
 
@@ -54,40 +55,54 @@
 		}
 	}
 
-	async function load() {
-		if (!departmentId) return;
+	async function load(id: number, start: number) {
+		if (!Number.isSafeInteger(id) || id <= 0) return;
 		const seq = ++loadSeq;
 		loading = true;
+		failed = false;
+		offset = start;
+		members = [];
+		total = 0;
 		fetchedPresence = {};
 		try {
-			const res: DirectoryMembersResponse = await directoryMembers(departmentId, offset, limit);
-			if (seq !== loadSeq) return;
+			const res: DirectoryMembersResponse = await directoryMembers(id, start, limit);
+			if (seq !== loadSeq || departmentId !== id) return;
+			if (!Array.isArray(res.list) || (res.departmentId != null && res.departmentId !== String(id)) ||
+				(res.offset != null && res.offset !== start)) {
+				failed = true;
+				return;
+			}
 			members = res.list;
 			total = res.total;
 			void hydratePresence(res.list, seq);
 		} catch {
-			if (seq !== loadSeq) return;
-			members = [];
+			if (seq === loadSeq && departmentId === id) failed = true;
 		} finally {
-			if (seq === loadSeq) {
-				loading = false;
-			}
+			if (seq === loadSeq && departmentId === id) loading = false;
 		}
 	}
 
-	async function goToPage(p: number) {
-		offset = Math.max(0, (p - 1) * limit);
-		await load();
+	function goToPage(p: number) {
+		void load(departmentId, Math.max(0, (p - 1) * limit));
 	}
 
 	$effect(() => {
-		if (departmentId) { offset = 0; load(); }
+		// Only the department resets pagination. A page request never re-runs this effect.
+		void load(departmentId, 0);
+		return () => { loadSeq++; };
 	});
 </script>
 
 <div class="member-list">
-	{#if loading}
-		<p class="loading-text">{t('directory.members.loading')}</p>
+	{#if !Number.isSafeInteger(departmentId) || departmentId <= 0}
+		<p class="empty-text">{t('directory.members.choose')}</p>
+	{:else if loading}
+		<p class="loading-text" role="status">{t('directory.members.loading')}</p>
+	{:else if failed}
+		<div role="alert">
+			<p>{t('directory.members.error')}</p>
+			<Button variant="secondary" onclick={() => void load(departmentId, offset)}>{t('common.retry')}</Button>
+		</div>
 	{:else if members.length === 0}
 		<p class="empty-text">{t('directory.members.empty')}</p>
 	{:else}
@@ -147,17 +162,18 @@
 	.member-list {
 		display: flex;
 		flex-direction: column;
-		gap: 0.25rem;
+		overflow-wrap: anywhere;
+		gap: var(--space-1);
 	}
 	.loading-text, .empty-text {
 		color: var(--text-caption);
 		font-size: var(--text-sm);
-		padding: 1rem;
+		padding: var(--space-4);
 	}
 	.member-card {
 		display: flex;
-		gap: 0.75rem;
-		padding: 0.5rem;
+		gap: var(--space-3);
+		padding: var(--space-2);
 		border-radius: var(--radius-md);
 		border-bottom: 1px solid var(--border-default);
 	}
@@ -171,7 +187,7 @@
 	.member-name {
 		display: flex;
 		align-items: center;
-		gap: 0.25rem;
+		gap: var(--space-1);
 		font-weight: 600;
 		font-size: var(--text-md);
 		color: var(--text-primary);
@@ -190,7 +206,7 @@
 	}
 	.member-contact {
 		font-size: var(--text-xs);
-		margin-top: 0.15rem;
+		margin-top: var(--space-0-5);
 	}
 	.member-contact a {
 		color: var(--text-accent);
@@ -204,34 +220,49 @@
 	}
 	.member-addresses {
 		list-style: none;
-		margin: 0.15rem 0 0;
+		margin: var(--space-0-5) 0 0;
 		padding: 0;
 		display: flex;
 		flex-direction: column;
-		gap: 0.1rem;
+		gap: var(--space-0-5);
 	}
 	.member-addresses li {
 		font-size: var(--text-xs);
 		display: flex;
 		align-items: baseline;
-		gap: 0.35rem;
+		gap: var(--space-1);
 		min-width: 0;
 	}
 	.member-addresses a {
-		color: var(--text-accent);
+		color: var(--link);
 		text-decoration: none;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 	.member-addresses a:hover {
 		text-decoration: underline;
 	}
 	.address-kind {
 		flex: none;
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
 		text-transform: uppercase;
 		letter-spacing: var(--tracking-caps);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
+	}
+	.member-list :global(.sj-pagination) {
+		flex-wrap: wrap;
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.member-list :global(button),
+		.member-list :global(select),
+		.member-list a {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+
+		.member-list a {
+			display: inline-flex;
+			align-items: center;
+		}
 	}
 </style>

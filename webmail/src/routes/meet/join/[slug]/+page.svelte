@@ -25,7 +25,7 @@
 	else); this component only renders the outcome.
 -->
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { authenticated, authInitializing } from '$lib/stores/auth';
@@ -56,7 +56,7 @@
 	// gets admitted before ever touching the embedded PreJoin.
 	const DEFAULT_CHOICE: DeviceChoice = { micOn: false, camOn: false, codec: 'vp8', blurEnabled: false };
 
-	type View = 'form' | 'waiting' | 'in-room' | 'removed' | 'ended' | 'reconnecting';
+	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting';
 	let view = $state<View>('form');
 
 	let displayName = $state('');
@@ -68,6 +68,17 @@
 	let deviceChoice = $state<DeviceChoice | null>(null);
 	let askAgainPending = $state(false);
 	let askAgainError = $state('');
+	let leftWaiting = $state(false);
+	let reconciling = $state(false);
+	const nameId = $props.id();
+	let attempt = 0;
+	let opening: MeetRoom | null = null;
+
+	function currentAttempt() {
+		const id = attempt;
+		const target = slug;
+		return () => id === attempt && target === slug;
+	}
 
 	let room = $state<MeetRoom | null>(null);
 	let galleryView = $state<'gallery' | 'speaker'>('gallery');
@@ -82,9 +93,19 @@
 	// admitted poll, unconditional on captionsOn.
 	let guestCcIdentity = $state('');
 
-	// An authenticated visitor never sees the guest form at all.
+	// The same component can receive a new meeting link. Release the old
+	// attempt before accepting a different name or polling a different host.
+	$effect(() => {
+		void slug;
+		return () => {
+			leave();
+			displayName = '';
+		};
+	});
+
 	$effect(() => {
 		if (!$authInitializing && $authenticated && slug) {
+			untrack(leave);
 			void goto(`/meet?slug=${encodeURIComponent(slug)}`, { replaceState: true });
 		}
 	});
@@ -96,18 +117,22 @@
 	async function submitJoinRequest(e: Event): Promise<void> {
 		e.preventDefault();
 		const name = displayName.trim();
-		if (submitting || !name) return;
+		if (submitting || !name || view !== 'form' || $authenticated) return;
+		attempt++;
+		const current = currentAttempt();
+		leftWaiting = false;
 		submitting = true;
 		formError = '';
 		try {
 			const res = await meetApi.guestJoinRequest(slug, name);
+			if (!current()) return;
 			requestId = res.requestId;
 			secret = res.secret;
 			view = 'waiting';
 		} catch (err) {
-			formError = errText(err);
+			if (current()) formError = errText(err);
 		} finally {
-			submitting = false;
+			if (current()) submitting = false;
 		}
 	}
 
@@ -127,6 +152,7 @@
 	let pendingAdmittedToken = $state<MeetToken | null>(null);
 
 	function handleAdmitted(token: MeetToken, recordingActive: boolean, captionsOnAtAdmit: boolean, ccIdentity: string): void {
+		if (requestId === null) return;
 		guestCaptionsOn = captionsOnAtAdmit;
 		guestCcIdentity = ccIdentity;
 		if (recordingActive) {
@@ -138,6 +164,8 @@
 	}
 
 	async function connectRoom(token: MeetToken): Promise<void> {
+		if (requestId === null || opening) return;
+		const current = currentAttempt();
 		const choice = deviceChoice ?? DEFAULT_CHOICE;
 		// B3 retro fix (design findings #4/#5): the admitted grant's own
 		// ccIdentity ('cc:' || meetingId, meeting_lobby.sql) — the old gap
@@ -145,6 +173,8 @@
 		// failed closed to '') is dissolved; the guest attests real cc frames
 		// exactly like a member does.
 		const r = new MeetRoom(choice.codec, guestCcIdentity);
+		opening = r;
+		view = 'connecting';
 		r.localMuted = !choice.micOn;
 		r.localCameraOff = !choice.camOn;
 		// design #7: a direct listener on the underlying Room, not a reactive
@@ -153,11 +183,22 @@
 		// exactly the guard that skips a voluntary leave() (which sets view
 		// away from 'in-room' before the SDK's own Disconnected fires).
 		r.room.on(RoomEvent.Disconnected, () => {
-			if (view === 'in-room') void handlePostDisconnect();
+			if (current() && room === r && view === 'in-room') void handlePostDisconnect();
 		});
-		await r.connect(token.token, token.wsPath, { blurEnabled: choice.blurEnabled });
-		room = r;
-		view = 'in-room';
+		try {
+			await r.connect(token.token, token.wsPath, { blurEnabled: choice.blurEnabled });
+			if (!current()) {
+				r.disconnect();
+				return;
+			}
+			room = r;
+			view = 'in-room';
+		} catch {
+			r.disconnect();
+			if (current()) view = 'reconnecting';
+		} finally {
+			if (opening === r) opening = null;
+		}
 	}
 
 	// design #17: expired → "Ask again" — a fresh guestJoinRequest with the
@@ -165,23 +206,30 @@
 	// LobbyWaiting remounts and restarts its own pending/poll machine clean.
 	async function askAgain(): Promise<void> {
 		const name = displayName.trim();
+		if (!name || askAgainPending || view !== 'waiting') return;
+		const current = currentAttempt();
 		askAgainPending = true;
 		askAgainError = '';
 		try {
 			const res = await meetApi.guestJoinRequest(slug, name);
+			if (!current()) return;
 			requestId = res.requestId;
 			secret = res.secret;
 			deviceChoice = null;
 		} catch (err) {
-			askAgainError = errText(err);
+			if (current()) askAgainError = errText(err);
 		} finally {
-			askAgainPending = false;
+			if (current()) askAgainPending = false;
 		}
 	}
 
 	async function handlePostDisconnect(): Promise<void> {
-		if (requestId == null) return;
+		if (requestId == null || reconciling || opening) return;
+		const current = currentAttempt();
+		reconciling = true;
 		const outcome = await classifyPostDisconnect(slug, requestId, secret);
+		if (!current()) return;
+		reconciling = false;
 		if (outcome.kind === 'removed') {
 			room = null;
 			view = 'removed';
@@ -205,9 +253,36 @@
 	}
 
 	function leave(): void {
+		// Invalidate callbacks before disconnect can emit another room event.
+		attempt++;
+		view = 'form';
+		requestId = null;
+		secret = '';
+		pendingAdmittedToken = null;
+		deviceChoice = null;
+		guestCaptionsOn = false;
+		guestCcIdentity = '';
+		formError = '';
+		askAgainError = '';
+		submitting = false;
+		askAgainPending = false;
+		reconciling = false;
+		leftWaiting = false;
 		room?.disconnect();
 		room = null;
-		view = 'form';
+		if (opening) {
+			opening.localMuted = true;
+			opening.localCameraOff = true;
+			opening.disconnect();
+			opening = null;
+		}
+	}
+
+	async function leaveWaiting() {
+		leave();
+		leftWaiting = true;
+		await tick();
+		document.getElementById(nameId)?.focus();
 	}
 
 	// ponytail: the public lobby surface has no "roster with roles" read
@@ -224,7 +299,6 @@
 			: [],
 	);
 
-	onDestroy(() => room?.disconnect());
 </script>
 
 <svelte:head><title>{t('meet.guestJoin.heading')} · setjoin</title></svelte:head>
@@ -234,8 +308,11 @@
 		<div class="sj-guestjoin-inner">
 			<Card title={t('meet.guestJoin.heading')}>
 				<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
+				{#if leftWaiting}<p role="status">{t('meet.waiting.leftHere')}</p>{/if}
 				<form class="sj-guestjoin-form" onsubmit={submitJoinRequest}>
 					<Input
+						id={nameId}
+						disabled={submitting}
 						label={t('meet.guestJoin.nameLabel')}
 						placeholder={t('meet.guestJoin.namePlaceholder')}
 						bind:value={displayName}
@@ -262,10 +339,7 @@
 						pendingAdmittedToken = null;
 						if (token) void connectRoom(token);
 					}}
-					onDecline={() => {
-						pendingAdmittedToken = null;
-						view = 'form';
-					}}
+					onDecline={leave}
 				>
 					{#snippet children()}{/snippet}
 				</RecordingConsentGate>
@@ -285,7 +359,16 @@
 						{/snippet}
 					</LobbyWaiting>
 				{/key}
+				<Button variant="secondary" onclick={leaveWaiting}>{t('meet.waiting.leave')}</Button>
+				<p class="sj-guestjoin-trust">{t('meet.waiting.leaveHelp')}</p>
 			{/if}
+		</div>
+	</div>
+{:else if view === 'connecting'}
+	<div class="sj-guestjoin-page">
+		<div class="sj-guestjoin-reconnecting">
+			<p role="status">{t('meet.waiting.admitted')}</p>
+			<Button variant="secondary" onclick={leaveWaiting}>{t('meet.waiting.leave')}</Button>
 		</div>
 	</div>
 {:else if view === 'removed'}
@@ -297,7 +380,8 @@
 		<div class="sj-guestjoin-reconnecting">
 			<Spinner />
 			<p>{t('meet.guestJoin.reconnecting')}</p>
-			<Button variant="secondary" onclick={handlePostDisconnect}>{t('common.retry')}</Button>
+			<Button variant="secondary" disabled={reconciling} onclick={handlePostDisconnect}>{t('common.retry')}</Button>
+			<Button variant="ghost" onclick={leaveWaiting}>{t('meet.waiting.leave')}</Button>
 		</div>
 	</div>
 {:else if view === 'in-room' && room}
@@ -350,12 +434,19 @@
 	}
 	.sj-guestjoin-inner {
 		width: 100%;
-		max-width: 480px;
+		min-width: 0;
+		max-width: var(--drawer-width-wide);
+		overflow-wrap: anywhere;
 		margin: 0 auto;
-		padding: clamp(16px, 4vw, 32px) clamp(12px, 4vw, 20px) 48px;
+		padding: clamp(var(--space-4), 4vw, var(--space-8)) clamp(var(--space-3), 4vw, var(--space-5)) var(--space-12);
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
+	}
+	.sj-guestjoin-inner :global(.sj-input),
+	.sj-guestjoin-inner :global(.sj-field) {
+		min-width: 0;
+		max-width: 100%;
 	}
 	.sj-guestjoin-trust {
 		font-size: var(--text-sm);

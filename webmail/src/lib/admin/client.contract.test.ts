@@ -19,7 +19,7 @@ const contracts: Contract[] = [
 	['adminRetentionUpdate', [4, { retainDays: 30 }], '/api/admin/retention/policies/4', 'PUT'],
 	['adminRetentionDelete', [4], '/api/admin/retention/policies/4', 'DELETE'],
 	['adminLogRetention', [], '/api/admin/retention/logs'],
-	['adminLogRetentionSet', [{ messageTraceDays: 30 }], '/api/admin/retention/logs', 'PUT'],
+	['adminLogRetentionSet', [{ messageTraceDays: 30, mailboxAuditLogDays: null, authEventDays: null, webhookDeliveryDays: 15 }], '/api/admin/retention/logs', 'PUT'],
 	['adminRetentionPrune', [], '/api/admin/retention/prune', 'POST'],
 	['adminDomainList', [], '/api/admin/domains'],
 	['adminDomainCreate', [{ name: 'example.test' }], '/api/admin/domains', 'POST'],
@@ -157,12 +157,24 @@ describe('admin REST helper endpoint contracts', () => {
 
 	it.each(contracts)('%s preserves its endpoint and HTTP method', async (name, args, path, method = 'GET') => {
 		const invoke = admin[name] as unknown as (...values: unknown[]) => Promise<unknown>;
-		await invoke(...args);
+		// The retention adapter acknowledges creation by id. Its other writes
+		// (apart from prune) return no content rather than a JSON array.
+		if (name === 'adminRetentionCreate') {
+			fetchMock.mockResolvedValueOnce(Response.json({ id: 4 }, { status: 201 }));
+		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet') {
+			fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		}
+		const result = await invoke(...args);
+		if (name === 'adminRetentionCreate') expect(result).toEqual({ id: 4 });
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
 		expect(url).toContain(path);
 		expect(options.method ?? 'GET').toBe(method);
 		expect(options.credentials).toBe('include');
+		if (name === 'adminRetentionCreate' || name === 'adminRetentionUpdate' || name === 'adminLogRetentionSet') {
+			expect(JSON.parse(String(options.body))).toEqual(args.at(-1));
+		}
+		if (name === 'adminRetentionDelete') expect(options.body).toBeUndefined();
 		if (url.startsWith('/api/admin')) expect(options.cache).toBe('no-store');
 	});
 

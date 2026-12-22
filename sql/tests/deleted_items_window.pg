@@ -1,0 +1,58 @@
+-- #922. Pure calendar and configuration examples independent of the scheduler
+-- clock. This suite reads no messages and invokes no destructive entry point.
+BEGIN;
+SELECT plan(32);
+
+SELECT is(effective_deleted_purge_days(NULL, '0', false), 0, 'numeric zero disables');
+SELECT is(effective_deleted_purge_days(NULL, '"0"', false), 0, 'text zero disables');
+SELECT is(effective_deleted_purge_days(NULL, '30', false), 30, 'fresh numeric default');
+SELECT is(effective_deleted_purge_days(NULL, '"00014"', false), 14, 'digit strings retain decimal meaning');
+SELECT is(effective_deleted_purge_days(NULL, '7.0', false), 7, 'exact whole JSON numbers are valid');
+SELECT is(effective_deleted_purge_days(NULL, '2147483647', false), 2147483647, 'maximum int4');
+SELECT is(effective_deleted_purge_days(NULL, '"2147483648"', false), NULL::int, 'text overflow is unknown');
+SELECT is(effective_deleted_purge_days(NULL, '1.0000000000000001', false), NULL::int,
+          'a fractional value cannot round down to an earlier deadline');
+SELECT is(effective_deleted_purge_days(NULL, NULL, NULL), NULL::int, 'absence is not a seeded default');
+SELECT is(effective_deleted_purge_days(NULL, 'null', false), NULL::int, 'JSON null is unknown');
+SELECT is(effective_deleted_purge_days(NULL, '7', true), NULL::int, 'encrypted values are unknown');
+SELECT is(effective_deleted_purge_days(-1, '1', false), NULL::int, 'invalid override cannot inherit');
+SELECT is(effective_deleted_purge_days(0, '1', false), 0, 'mailbox zero wins');
+SELECT is(effective_deleted_purge_days(3, '0', false), 3, 'positive override wins over disabled default');
+SELECT is(effective_deleted_purge_days(3, NULL, NULL), 3, 'explicit days need no default row');
+SELECT is(effective_deleted_purge_days(3, '"broken"', false), 3, 'explicit days ignore an unreadable default');
+
+SET LOCAL TIME ZONE 'UTC';
+SELECT is(deleted_message_purge_due('2024-01-31 12:00+00', '2024-02-29 12:00+00', 30), false,
+          'the end of a short calendar month is too soon');
+SELECT is(deleted_message_purge_due('2024-01-31 12:00+00', '2024-03-01 11:59:59.999999+00', 30), false,
+          'one microsecond before the leap-year 30-day boundary');
+SELECT is(deleted_message_purge_due('2024-01-31 12:00+00', '2024-03-01 12:00+00', 30), true,
+          'leap-year 30-day boundary is inclusive');
+SELECT is(deleted_message_purge_due('2025-01-31 12:00+00', '2025-03-02 12:00+00', 30), true,
+          'in a common year the same window ends on March 2');
+SELECT is(deleted_message_purge_due('2024-02-29 12:00+00', '2024-03-01 12:00:00.000001+00', 1), true,
+          'one microsecond after the leap-day window');
+SELECT is(deleted_message_purge_due('1900-01-01 00:00+00', '2026-01-01 00:00+00', 2147483647), false,
+          'the largest window cannot overflow timestamp arithmetic');
+SELECT is(deleted_message_purge_due('1900-01-01 00:00+00', '2026-01-01 00:00+00', 0), false,
+          'zero is disabled, never an immediate expiry');
+SELECT is(deleted_message_purge_due('1900-01-01 00:00+00', '2026-01-01 00:00+00', NULL), false,
+          'unknown days never authorize deletion');
+SELECT is(deleted_message_purge_due(NULL, '2026-01-01 00:00+00', 1), false, 'missing deletion time');
+SELECT is(deleted_message_purge_due('-infinity', '2026-01-01 00:00+00', 1), false, 'nonfinite deletion time');
+SET LOCAL TIME ZONE 'America/New_York';
+SELECT is(deleted_message_purge_due('2024-03-09 12:00-05', '2024-03-10 12:00-04', 1), false,
+          'spring transition noon to noon is only 23 hours');
+SELECT is(deleted_message_purge_due('2024-03-09 12:00-05', '2024-03-10 13:00-04', 1), true,
+          'spring transition expires after 24 elapsed hours');
+SELECT is(deleted_message_purge_due('2024-11-02 12:00-04', '2024-11-03 11:00-05', 1), true,
+          'fall transition expires after 24 elapsed hours');
+
+SELECT ok(has_function_privilege('setjoin_app', 'public.effective_deleted_purge_days(integer,jsonb,boolean)', 'EXECUTE'),
+          'scoped discovery can resolve values without access to the sweep');
+SELECT ok(NOT has_function_privilege('setjoin_app', 'public.deleted_message_purge_due(timestamptz,timestamptz,integer)', 'EXECUTE'),
+          'the job-only time helper is outside the application grant');
+SELECT ok(has_function_privilege('setjoin_worker', 'public.deleted_message_purge_due(timestamptz,timestamptz,integer)', 'EXECUTE'),
+          'the worker can evaluate a deadline');
+SELECT * FROM finish();
+ROLLBACK;

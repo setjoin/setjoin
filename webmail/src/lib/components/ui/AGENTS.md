@@ -17,7 +17,7 @@ Owns shared Svelte primitives, barrel/helpers/tests; token authority is webmail 
   - [Key files](DOX.md#key-files)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
   - [Buttons](DOX.md#buttons)
-  - [Forms](DOX.md#forms)
+  - [Forms](DOX.md#forms) — native forwarding, field IDs, external descriptions and errors
   - [Display & Navigation](DOX.md#display--navigation)
   - [Feedback & Data Display](DOX.md#feedback--data-display)
   - [Controls](DOX.md#controls)

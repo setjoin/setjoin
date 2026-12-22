@@ -1215,47 +1215,173 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- purge_deleted_messages: cron function to auto-hard-delete after 30 days.
-CREATE OR REPLACE FUNCTION purge_deleted_messages()
-RETURNS INT AS $$
+-- #922. This worker finishes a soft deletion already accounted for in quota,
+-- Email changes and wakeups. Independent compliance and user-directed purges
+-- keep their own authority. Only GC may actually remove objects.
+CREATE OR REPLACE FUNCTION public.purge_deleted_messages()
+RETURNS integer
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
-  v_row RECORD;
-  v_count INT := 0;
-  v_shared INT;
+    v_now constant timestamptz := now();
+    v_limit constant integer := 1000;
+    v_inherited integer;
+    v_value jsonb;
+    v_encrypted boolean;
+    v_mailbox bigint;
+    v_days integer;
+    v_row record;
+    v_raw_ref text;
+    v_refs text[] := '{}';
 BEGIN
-  FOR v_row IN
-    SELECT id, received_at, raw_ref, mailbox_id
-    FROM messages
-    WHERE is_deleted AND deleted_at < NOW() - INTERVAL '1 month'
-    ORDER BY mailbox_id, id
-  LOOP
-    BEGIN
-      PERFORM 1 FROM mailboxes WHERE id = v_row.mailbox_id FOR KEY SHARE;
-      -- Deduplication check
-      SELECT COUNT(*) INTO v_shared
-      FROM messages
-      WHERE raw_ref = v_row.raw_ref
-        AND (id != v_row.id OR received_at != v_row.received_at);
+    -- A scoped request cannot see all live raw references, even if it has
+    -- accidentally been granted EXECUTE. Match the existing blob-GC boundary.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles
+        WHERE rolname = current_user AND (rolbypassrls OR rolsuper)
+    ) THEN
+        RAISE EXCEPTION 'Global mailbox visibility required for deleted-items cleanup'
+            USING ERRCODE = 'BZ003',
+                  HINT = '{"type":"forbidden","reason":"bypassrls_required"}';
+    END IF;
 
-      IF v_shared = 0 THEN
-        INSERT INTO orphaned_message_blobs(raw_ref)
-        VALUES (v_row.raw_ref)
+    SELECT public.effective_deleted_purge_days(NULL, c.value, c.encrypted)
+      INTO v_inherited FROM public.system_config c WHERE c.key = 'deleted_items_purge_days';
+
+    -- No write locks during discovery. Use the partial (mailbox_id, deleted_at)
+    -- index and exclude holds before either limit, including an outstanding
+    -- draft whose matching payload has a missing or malformed receipt time.
+    FOR v_row IN
+        SELECT batch.* FROM (
+            SELECT mb.id AS mailbox_id, due.id, due.received_at, due.deleted_at
+            FROM public.mailboxes mb
+            CROSS JOIN LATERAL (
+                SELECT m.id, m.received_at, m.deleted_at
+                FROM public.messages m
+                WHERE m.mailbox_id = mb.id AND m.is_deleted AND NOT m.held
+                  AND m.deleted_at <= v_now - interval '24 hours'
+                  AND public.deleted_message_purge_due(
+                      m.deleted_at, v_now, COALESCE(mb.deleted_purge_days, v_inherited))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM public.message_retention_tags t
+                      LEFT JOIN public.retention_policies p ON p.id = t.policy_id
+                      WHERE t.message_id = m.id AND t.received_at = m.received_at
+                        AND (p.id IS NULL OR p.action = 'hold' OR t.expires_at IS NULL OR t.expires_at > v_now)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM public.approval_requests a
+                      WHERE a.consumer_type = 'mail.external_send' AND a.status IN ('pending', 'approved')
+                        AND a.payload->>'p_mailbox_id' = m.mailbox_id::text
+                        AND a.payload->>'p_source_message_id' = m.id::text
+                        AND CASE
+                            WHEN a.payload->>'p_source_received_at' ~
+                                 '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                             AND pg_input_is_valid(a.payload->>'p_source_received_at', 'timestamptz')
+                            THEN (a.payload->>'p_source_received_at')::timestamptz = m.received_at
+                            ELSE true
+                        END
+                  )
+                ORDER BY m.deleted_at, m.id, m.received_at
+                LIMIT v_limit
+            ) due
+            WHERE NOT mb.litigation_hold AND COALESCE(mb.deleted_purge_days, v_inherited) > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.mailbox_lifecycle ml
+                  WHERE ml.mailbox_id = mb.id AND ml.binding_state = 'retained'
+                    AND ml.retention_until > v_now
+              )
+            ORDER BY due.deleted_at, mb.id, due.id, due.received_at
+            LIMIT v_limit
+        ) batch
+        ORDER BY batch.mailbox_id, batch.id, batch.received_at
+    LOOP
+        -- The shortlist conveys no authority. Lock policy once, then follow
+        -- the mailbox-first order of recovery and lifecycle transitions (#481).
+        IF v_mailbox IS NULL THEN
+            SELECT c.value, c.encrypted INTO v_value, v_encrypted
+            FROM public.system_config c WHERE c.key = 'deleted_items_purge_days' FOR SHARE;
+        END IF;
+        IF v_mailbox IS DISTINCT FROM v_row.mailbox_id THEN
+            v_mailbox := v_row.mailbox_id;
+            SELECT public.effective_deleted_purge_days(mb.deleted_purge_days, v_value, v_encrypted)
+              INTO v_days FROM public.mailboxes mb
+             WHERE mb.id = v_mailbox AND NOT mb.litigation_hold FOR UPDATE;
+            IF v_days > 0 THEN
+                PERFORM 1 FROM public.mailbox_lifecycle ml
+                 WHERE ml.mailbox_id = v_mailbox FOR SHARE;
+            END IF;
+        END IF;
+        CONTINUE WHEN v_days IS NULL OR v_days <= 0;
+
+        -- FOR UPDATE also fences new referencing tags through their FK. Lock
+        -- existing tag and policy rows before rechecking in a fresh statement.
+        PERFORM 1 FROM public.messages m
+         WHERE m.mailbox_id = v_mailbox AND m.id = v_row.id AND m.received_at = v_row.received_at
+           AND m.is_deleted AND NOT m.held AND m.deleted_at = v_row.deleted_at
+           AND public.deleted_message_purge_due(m.deleted_at, v_now, v_days)
+         FOR UPDATE;
+        CONTINUE WHEN NOT FOUND;
+        PERFORM 1 FROM public.message_retention_tags t
+        JOIN public.retention_policies p ON p.id = t.policy_id
+        WHERE t.message_id = v_row.id AND t.received_at = v_row.received_at
+        FOR SHARE OF t, p;
+
+        BEGIN
+            DELETE FROM public.messages m
+            USING public.mailboxes mb
+            WHERE m.mailbox_id = v_mailbox AND m.id = v_row.id AND m.received_at = v_row.received_at
+              AND m.is_deleted AND NOT m.held AND m.deleted_at = v_row.deleted_at
+              AND public.deleted_message_purge_due(m.deleted_at, v_now, v_days)
+              AND mb.id = m.mailbox_id AND NOT mb.litigation_hold
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.mailbox_lifecycle ml
+                  WHERE ml.mailbox_id = m.mailbox_id AND ml.binding_state = 'retained'
+                    AND ml.retention_until > v_now
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.message_retention_tags t
+                  LEFT JOIN public.retention_policies p ON p.id = t.policy_id
+                  WHERE t.message_id = m.id AND t.received_at = m.received_at
+                    AND (p.id IS NULL OR p.action = 'hold' OR t.expires_at IS NULL OR t.expires_at > v_now)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.approval_requests a
+                  WHERE a.consumer_type = 'mail.external_send' AND a.status IN ('pending', 'approved')
+                    AND a.payload->>'p_mailbox_id' = m.mailbox_id::text
+                    AND a.payload->>'p_source_message_id' = m.id::text
+                    AND CASE
+                        WHEN a.payload->>'p_source_received_at' ~
+                             '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+                         AND pg_input_is_valid(a.payload->>'p_source_received_at', 'timestamptz')
+                        THEN (a.payload->>'p_source_received_at')::timestamptz = m.received_at
+                        ELSE true
+                    END
+              )
+            RETURNING m.raw_ref INTO v_raw_ref;
+            CONTINUE WHEN NOT FOUND;
+        EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+            -- Only an actual litigation-hold refusal is a successful skip.
+            CONTINUE;
+        END;
+        v_refs := array_append(v_refs, v_raw_ref);
+    END LOOP;
+
+    -- Check the whole returned set only after the last deletion. The separate
+    -- object worker rechecks live roots, staging, WORM and queue references.
+    IF cardinality(v_refs) > 0 THEN
+        INSERT INTO public.orphaned_message_blobs(raw_ref)
+        SELECT DISTINCT r.ref FROM unnest(v_refs) AS r(ref)
+        WHERE NOT EXISTS (SELECT 1 FROM public.messages m WHERE m.raw_ref = r.ref)
+        ORDER BY r.ref
         ON CONFLICT DO NOTHING;
-      END IF;
-
-      DELETE FROM messages
-      WHERE id = v_row.id AND received_at = v_row.received_at;
-
-      v_count := v_count + 1;
-    EXCEPTION WHEN OTHERS THEN
-      -- Skip failures, they'll be retried next run
-      CONTINUE;
-    END;
-  END LOOP;
-
-  RETURN v_count;
+    END IF;
+    RETURN cardinality(v_refs);
 END;
-$$ LANGUAGE plpgsql;
+$$;
+
+REVOKE ALL ON FUNCTION public.purge_deleted_messages() FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.purge_deleted_messages() TO setjoin_worker;
 
 -- jmap_email_set_create: create new email messages (drafts / composed messages).
 --
