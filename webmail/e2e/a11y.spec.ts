@@ -118,7 +118,8 @@ test.describe('Accessibility basics (login page)', () => {
     const origin = new URL(page.url()).origin;
     const discovery = new URL('/api/discover?domain=test.local', origin).href;
     let reads = 0;
-    await page.route(discovery, async (route) => {
+    // A controlling service worker can own the same GET on a warm page.
+    await page.context().route((url) => url.href === discovery, async (route) => {
       expect(route.request().method()).toBe('GET');
       reads += 1;
       await route.fulfill({ status: 200, json: { url: origin, login_field: 'email' } });
