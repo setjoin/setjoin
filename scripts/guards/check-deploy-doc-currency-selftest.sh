@@ -3,8 +3,8 @@
 # check-deploy-doc-currency-selftest.sh — proves check-deploy-doc-currency.sh
 # actually FIRES (red-first proof, GA-readiness G1).
 #
-# Plants a synthetic docs/guides + deploy/scripts pair with three planted
-# defects (one per check: a dangling env var, a dangling script path, a dead
+# Plants defects in synthetic operator guides, deploy scripts and the OCI
+# README (a dangling env var, a dangling script path, a dead
 # systemd unit name) and asserts the guard fails each, naming the offending
 # line. Then asserts the guard passes clean against the REAL repo (no false
 # positives on the doc set it just protected). Never mutates real files.
@@ -13,7 +13,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 GUARD="$ROOT/scripts/guards/check-deploy-doc-currency.sh"
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 pass=0; fail=0
@@ -105,6 +105,58 @@ if [ "$rc_e" -eq 0 ]; then
   ok "(E) quoted systemctl prose is not parsed as a command"
 else
   bad "(E) quoted systemctl prose was treated as a unit:"$'\n'"$out_e"
+fi
+
+# HL-16 (#756). Run the real guard in a small copy of the default layout.
+# No new environment override may be needed to examine the OCI README.
+fixture="$TMP/operator tree"
+mkdir -p "$fixture"/{scripts/guards,deploy/{generated,oci,scripts/hooks},docs/guides/office/deeper} || exit 1
+cp "$ROOT/scripts/_base.sh" "$fixture/scripts/" || exit 1
+cp "$GUARD" "$fixture/scripts/guards/" || exit 1
+cp "$ROOT/deploy/generated/unit-catalog.sh" "$fixture/deploy/generated/" || exit 1
+cp "$ROOT"/deploy/*.socket.template "$fixture/deploy/" || exit 1
+touch "$fixture/deploy/setjoind.service.template" "$fixture/deploy/config.env.sample" || exit 1
+printf '# Guide\n' >"$fixture/docs/guides/README.md"
+guide="$fixture/docs/guides/office/deeper/live guide.md"
+hook="$fixture/deploy/scripts/hooks/upgrade.sh"
+oci="$fixture/deploy/oci/README.md"
+guard_copy="$fixture/scripts/guards/check-deploy-doc-currency.sh"
+printf 'Run `deploy/scripts/hooks/missing.sh`\n' >"$guide"
+printf 'systemctl stop setjoin-no-such-service\n' >"$hook"
+printf '# Operator setup\nSet `FAKE_OCI_OPTION`\n' >"$oci"
+if out=$(bash "$guard_copy" 2>&1); then
+  bad "HL-16 missed nested guides, nested scripts and OCI README"
+else
+  for defect in "$guide:1: path 'deploy/scripts/hooks/missing.sh'" \
+    "$hook:1: systemd reference names unit 'setjoin-no-such-service'" \
+    "$oci:2: \`FAKE_OCI_OPTION\`"; do
+    if grep -Fq "$defect" <<<"$out"; then
+      ok "HL-16 names $defect"
+    else
+      bad "HL-16 missing diagnostic for $defect"
+    fi
+  done
+fi
+
+printf 'Run `deploy/scripts/hooks/upgrade.sh`\n' >"$guide"
+printf 'systemctl stop setjoind\n' >"$hook"
+printf 'Use `SYS_ADMIN`\n' >"$oci"
+printf 'cap_add: [SYS_ADMIN]\n' >"$fixture/deploy/oci/compose.yml"
+mkdir -p "$TMP/outside" || exit 1
+printf 'Set `OUTSIDE_GUARD_INPUT`\n' >"$TMP/outside/ignored.md"
+ln -s "$TMP/outside" "$fixture/docs/guides/linked" || exit 1
+if out=$(bash "$guard_copy" 2>&1); then
+  ok "HL-16 nested references and a declared OCI capability pass without following linked directories"
+else
+  bad "HL-16 rejected valid references"$'\n'"$out"
+fi
+printf 'cap_add: []\n' >"$fixture/deploy/oci/compose.yml"
+if out=$(bash "$guard_copy" 2>&1); then
+  bad "HL-16 accepted the capability after its declaration disappeared"
+elif grep -Fq "$oci:1: \`SYS_ADMIN\`" <<<"$out"; then
+  ok "HL-16 verifies the documented capability against its source"
+else
+  bad "HL-16 wrong refusal for a missing capability"
 fi
 
 # ── Case F: the REAL repo doc set must PASS (no false positives) ──────────
