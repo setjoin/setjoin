@@ -1234,13 +1234,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/routes/admin/(mail)/background-jobs/+page.svelte": {
-		"occurrences": [
-			"<span title={item.label || ''}>",
-			"<span title={item.lastError || ''}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/routes/admin/(mail)/dmarc/+page.svelte": {
 		"occurrences": [
 			"<div title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>"

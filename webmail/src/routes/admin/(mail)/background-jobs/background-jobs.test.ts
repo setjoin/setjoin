@@ -212,7 +212,14 @@ describe('background-jobs page', () => {
 		}));
 		render(Page);
 		await screen.findByText('active');
-		expect(screen.getAllByTitle(long)[0]).toHaveTextContent(/…$/);
+		expect(screen.getByText(long.slice(0, 40) + '…')).toBeVisible();
+		expect(screen.getByText(long.slice(0, 48) + '…')).toBeVisible();
+		expect(screen.queryByText(long)).toBeNull();
+		for (const button of screen.getAllByRole('button', { name: /show full/i })) {
+			await fireEvent.click(button);
+			expect(button).toHaveAttribute('aria-expanded', 'true');
+		}
+		expect(screen.getAllByText(long)).toHaveLength(2);
 		expect(screen.getByText('done')).toBeTruthy();
 	});
 

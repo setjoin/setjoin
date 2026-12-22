@@ -447,7 +447,7 @@
 								{@const itemLabel = item.label || ''}
 								{@const itemKey = detailKey(id, item.id, 'item')}
 								<div class="sj-cell">
-									<span class="sj-item-cell" title={itemLabel}>{truncate(itemLabel, 40)}</span>
+									<span class="sj-item-cell">{truncate(itemLabel, 40)}</span>
 									{#if itemLabel.length > 40}
 										<button
 											type="button"
@@ -476,7 +476,6 @@
 									<span
 										class="sj-error-cell"
 										class:sj-error-cell--error={!!item.lastError}
-										title={item.lastError || ''}
 									>
 										{truncate(item.lastError || '—', 48)}
 									</span>
@@ -743,17 +742,15 @@
 
 	.sj-item-cell {
 		max-width: 240px;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		display: block;
-		white-space: nowrap;
+		white-space: normal;
 	}
 	.sj-error-cell {
 		max-width: 300px;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		display: block;
-		white-space: nowrap;
+		white-space: normal;
 		font-size: var(--text-sm);
 		color: var(--text-caption);
 	}
