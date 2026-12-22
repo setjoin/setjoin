@@ -509,4 +509,16 @@ describe('TasksApp behavior', () => {
 		expect(container.querySelector('.sj-spinner')).toBeNull();
 		expect(screen.getByRole('status', { name: 'Loading tasks…' }).getAttribute('aria-busy')).toBe('true');
 	});
+
+	it.each(['Enter', ' '])('does not open task detail when pressing %s on a kanban Start button', async (key) => {
+		h.viewMode.set('kanban');
+		render(TasksApp);
+		const card = await screen.findByRole('button', { name: /Prepare launch/ });
+		const start = within(card).getByRole('button', { name: 'Start' });
+		start.focus();
+		expect(start).toHaveFocus();
+		await fireEvent.keyDown(start, { key, code: key === ' ' ? 'Space' : key });
+		await settled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
 });
