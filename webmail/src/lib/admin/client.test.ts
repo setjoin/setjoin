@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  adminConfigSet,
+  adminLogRetentionSet,
+  adminRetentionCreate,
+  adminRetentionDelete,
+  adminRetentionUpdate,
+  adminRetentionPrune,
   adminHealth,
   adminSystemVersion,
   adminOfficeGet,
@@ -82,6 +88,53 @@ describe("admin client", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps unrelated configuration callers compatible while retention opts into 204 receipts", async () => {
+    const send = vi.fn()
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", send);
+    await expect(adminConfigSet("other_config", "unchanged")).resolves.toBeUndefined();
+    const strict = { requireNoContent: true };
+    await expect(adminConfigSet("spam_purge_days", "0", false, strict)).rejects.toThrow();
+    await expect(adminConfigSet("spam_purge_days", "0", false, strict)).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][0]).toBe("/api/admin/system/config/spam_purge_days");
+    expect(send.mock.calls[2][1].method).toBe("PUT");
+    expect(JSON.parse(send.mock.calls[2][1].body)).toEqual({ value: "0", encrypted: false });
+  });
+
+  it("preserves all four nullable log fields on the wire and requires no content", async () => {
+    const settings = { messageTraceDays: 16, mailboxAuditLogDays: null, authEventDays: null, webhookDeliveryDays: 72 };
+    const send = vi.fn().mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", send);
+    await expect(adminLogRetentionSet(settings)).rejects.toThrow();
+    await expect(adminLogRetentionSet(settings)).resolves.toBeUndefined();
+    expect(send.mock.calls[1][0]).toBe("/api/admin/retention/logs");
+    expect(send.mock.calls[1][1].method).toBe("PUT");
+    expect(JSON.parse(send.mock.calls[1][1].body)).toEqual(settings);
+  });
+
+  it("requires the documented retention receipts before reporting success", async () => {
+    const send = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: 4 }))
+      .mockResolvedValueOnce(Response.json({}, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ id: 4 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json([], { status: 202 }));
+    vi.stubGlobal("fetch", send);
+    const policy = { name: "Records", retainDays: 42, action: "hold" as const, isDefault: false };
+    await expect(adminRetentionCreate(policy)).rejects.toThrow();
+    await expect(adminRetentionCreate(policy)).rejects.toThrow();
+    await expect(adminRetentionCreate(policy)).resolves.toEqual({ id: 4 });
+    await expect(adminRetentionUpdate(4, policy)).rejects.toThrow();
+    await expect(adminRetentionDelete(4)).rejects.toThrow();
+    await expect(adminRetentionPrune()).rejects.toThrow();
+    expect(send).toHaveBeenCalledTimes(6);
   });
 
   it("adminHealth returns parsed response", async () => {
