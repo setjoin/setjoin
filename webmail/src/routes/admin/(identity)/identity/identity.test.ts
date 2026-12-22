@@ -806,4 +806,223 @@ describe('admin identity workflows', () => {
 		expect(secondLink).toHaveAttribute('aria-current', 'page');
 		expect(screen.getByRole('link', { name: /First conflict needs proof/ })).not.toHaveAttribute('aria-current', 'page');
 	});
+
+	it('clears the previous person and returns to the people list when the selected detail is missing', async () => {
+		const basePerson = await api.identityPersonDetail('fixture');
+		api.identityPersonDetail.mockClear();
+		const firstPerson = {
+			...basePerson,
+			userId: 'identity-910-person-a',
+			email: 'identity-910-person-a@identity-910.test',
+			displayName: 'Synthetic Identity Person A',
+			links: [{
+				...basePerson.links[0]!,
+				sourceKey: 'synthetic-910:directory',
+				subjectFingerprint: 'sha256:identity-910-person-a',
+			}],
+		};
+		const firstSummary = {
+			userId: firstPerson.userId,
+			email: firstPerson.email,
+			displayName: firstPerson.displayName,
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'synthetic-910:directory',
+			activeLinks: 1,
+			detachedLinks: 0,
+		};
+		const secondSummary = {
+			userId: 'identity-910-person-b',
+			email: 'identity-910-person-b@identity-910.test',
+			displayName: 'Synthetic Identity Person B',
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'synthetic-910:directory',
+			activeLinks: 1,
+			detachedLinks: 0,
+		};
+		api.identityPeople.mockResolvedValue([firstSummary, secondSummary]);
+		api.identityPersonDetail.mockImplementation((id: string) =>
+			id === firstPerson.userId
+				? Promise.resolve(firstPerson)
+				: Promise.reject(Object.assign(new Error('Synthetic person detail not found'), { status: 404 }))
+		);
+		const rendered = await renderIdentityConsole({
+			initialSection: 'people',
+			selectedId: firstPerson.userId,
+		});
+		expect(await screen.findByText('sha256:identity-910-person-a')).toBeInTheDocument();
+		await rendered.rerender({ initialSection: 'people', selectedId: secondSummary.userId });
+		await waitFor(() => expect(api.identityPersonDetail).toHaveBeenCalledWith(secondSummary.userId));
+		await waitFor(() => expect(screen.queryByText('sha256:identity-910-person-a')).not.toBeInTheDocument());
+		expect(screen.queryByRole('heading', { name: 'Synthetic Identity Person A' })).not.toBeInTheDocument();
+		const back = await screen.findByRole('link', { name: /back to people/i });
+		expect(back).toHaveAttribute('href', '/admin/identity/people');
+	});
+
+	it('clears prior conflict evidence and retries a temporary detail failure without any decision action', async () => {
+		const baseConflict = await api.identityConflictDetail('fixture');
+		api.identityConflictDetail.mockClear();
+		const firstId = '00000000-0000-4000-8000-000000009101';
+		const secondId = '00000000-0000-4000-8000-000000009102';
+		const firstConflict = {
+			...baseConflict,
+			id: firstId,
+			evidenceDigest: 'sha256:identity-910-conflict-a',
+			explanation: 'Synthetic conflict evidence A',
+			candidatePerson: {
+				userId: 'identity-910-person-a',
+				email: 'identity-910-person-a@identity-910.test',
+				displayName: 'Synthetic Identity Person A',
+				enabled: true,
+				protected: true,
+			},
+			decisionHistory: [{
+				id: 'decision-910-a',
+				decision: 'defer',
+				reason: 'Synthetic prior conflict decision',
+				decidedBy: '910',
+				occurredAt: '2026-08-01T00:00:00Z',
+			}],
+		};
+		const secondConflict = {
+			...baseConflict,
+			id: secondId,
+			evidenceDigest: 'sha256:identity-910-conflict-b',
+			explanation: 'Synthetic conflict evidence B',
+			candidatePerson: {
+				userId: 'identity-910-person-b',
+				email: 'identity-910-person-b@identity-910.test',
+				displayName: 'Synthetic Identity Person B',
+				enabled: true,
+				protected: false,
+			},
+			decisionHistory: [],
+		};
+		api.identityConflicts.mockResolvedValue([{
+			id: firstId,
+			sourceKey: 'synthetic-910:directory',
+			evidenceClass: 'soft',
+			state: 'pending',
+			generation: '1',
+			explanation: 'Synthetic conflict evidence A',
+		}, {
+			id: secondId,
+			sourceKey: 'synthetic-910:directory',
+			evidenceClass: 'soft',
+			state: 'pending',
+			generation: '1',
+			explanation: 'Synthetic conflict evidence B',
+		}]);
+		let secondAttempts = 0;
+		api.identityConflictDetail.mockImplementation((id: string) => {
+			if (id === firstId) return Promise.resolve(firstConflict);
+			secondAttempts += 1;
+			if (secondAttempts === 1) {
+				return Promise.reject(Object.assign(
+					new Error('Synthetic conflict detail temporarily unavailable'),
+					{ status: 503 },
+				));
+			}
+			return Promise.resolve(secondConflict);
+		});
+		const rendered = await renderIdentityConsole({ initialSection: 'conflicts', selectedId: firstId });
+		expect(await screen.findByText('sha256:identity-910-conflict-a')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Defer review' })).toBeInTheDocument();
+		await rendered.rerender({ initialSection: 'conflicts', selectedId: secondId });
+		await waitFor(() => expect(api.identityConflictDetail).toHaveBeenCalledWith(secondId));
+		await waitFor(() => expect(screen.queryByText('sha256:identity-910-conflict-a')).not.toBeInTheDocument());
+		expect(screen.queryByRole('button', { name: 'Defer review' })).not.toBeInTheDocument();
+		expect(await screen.findByText(/temporarily unavailable/i)).toBeInTheDocument();
+		const retry = await screen.findByRole('button', { name: /^retry(?! section)/i });
+		expect(api.identityConflictDecide).not.toHaveBeenCalled();
+		await fireEvent.click(retry);
+		expect(await screen.findByText('sha256:identity-910-conflict-b')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Defer review' })).toBeInTheDocument();
+		expect(api.identityConflictDecide).not.toHaveBeenCalled();
+		expect(secondAttempts).toBe(2);
+	});
+
+	it('rejects a person detail that belongs to the previous selection before showing its evidence', async () => {
+		const basePerson = await api.identityPersonDetail('fixture');
+		api.identityPersonDetail.mockClear();
+		const personA = {
+			...basePerson,
+			userId: 'identity-910-person-a',
+			email: 'identity-910-person-a@identity-910.test',
+			displayName: 'Synthetic Identity Person A',
+			links: [{
+				...basePerson.links[0]!,
+				sourceKey: 'synthetic-910:directory',
+				subjectFingerprint: 'sha256:identity-910-person-a',
+			}],
+			entitlementProvenance: [{
+				...basePerson.entitlementProvenance[0]!,
+				entitlementId: 'synthetic-grant-910-a',
+			}],
+		};
+		const personBId = 'identity-910-person-b';
+		api.identityPeople.mockResolvedValue([{
+			userId: personA.userId,
+			email: personA.email,
+			displayName: personA.displayName,
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'synthetic-910:directory',
+			activeLinks: 1,
+			detachedLinks: 0,
+		}, {
+			userId: personBId,
+			email: 'identity-910-person-b@identity-910.test',
+			displayName: 'Synthetic Identity Person B',
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'synthetic-910:directory',
+			activeLinks: 1,
+			detachedLinks: 0,
+		}]);
+		api.identityPersonDetail.mockResolvedValue(personA);
+		const rendered = await renderIdentityConsole({
+			initialSection: 'people',
+			selectedId: personA.userId,
+		});
+		expect(await screen.findByText('sha256:identity-910-person-a')).toBeInTheDocument();
+		await rendered.rerender({ initialSection: 'people', selectedId: personBId });
+		await waitFor(() => expect(api.identityPersonDetail).toHaveBeenCalledWith(personBId));
+		await waitFor(() => expect(screen.queryByText(/Loading identity data/)).not.toBeInTheDocument());
+		expect(screen.queryByText('sha256:identity-910-person-a')).not.toBeInTheDocument();
+		expect(screen.queryByRole('heading', { name: 'Synthetic Identity Person A' })).not.toBeInTheDocument();
+		expect(api.identityPersonDetail).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps an empty filtered people search clearable instead of reporting an empty inventory', async () => {
+		const searchPerson = {
+			userId: 'identity-910-person-search',
+			email: 'identity-910-person-search@identity-910.test',
+			displayName: 'Synthetic Identity Search Person',
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'synthetic-910:directory',
+			activeLinks: 1,
+			detachedLinks: 0,
+		};
+		api.identityPeople.mockImplementation((query?: string) =>
+			Promise.resolve(query ? [] : [searchPerson])
+		);
+		await renderIdentityConsole({ initialSection: 'people' });
+		expect(await screen.findByText('Synthetic Identity Search Person')).toBeInTheDocument();
+		await fireEvent.input(screen.getByLabelText('Search people'), {
+			target: { value: 'identity-910-no-match' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() => expect(api.identityPeople).toHaveBeenCalledWith('identity-910-no-match'));
+		await waitFor(() => expect(screen.queryByText(/Loading identity data/)).not.toBeInTheDocument());
+		expect(screen.getByDisplayValue('identity-910-no-match')).toBeInTheDocument();
+		expect(screen.queryByText('No normalized people are available')).not.toBeInTheDocument();
+		const clear = await screen.findByRole('button', { name: /clear/i });
+		await fireEvent.click(clear);
+		await waitFor(() => expect(api.identityPeople).toHaveBeenLastCalledWith(''));
+		expect(await screen.findByText('Synthetic Identity Search Person')).toBeInTheDocument();
+		expect(screen.getByLabelText('Search people')).toHaveValue('');
+	});
 });
