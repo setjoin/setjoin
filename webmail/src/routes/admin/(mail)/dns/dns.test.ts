@@ -14,7 +14,7 @@ vi.mock('$lib/admin/client', () => api);
 describe('DNS and outbound TLS policy page', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		api.adminGetTLSPolicy.mockResolvedValue({
+		api.adminGetTLSPolicy.mockReset().mockResolvedValue({
 			enforce_domains: ['secure.example'],
 			skip_domains: ['legacy.example'],
 			global_mode: 'opportunistic',
